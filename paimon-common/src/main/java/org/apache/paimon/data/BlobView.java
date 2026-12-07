@@ -60,7 +60,7 @@ public class BlobView implements Blob, Serializable {
     }
 
     public void resolve(UriReader reader, BlobDescriptor desc, boolean accessLogEnabled) {
-        this.resolvedBlob = new BlobRef(reader, desc, accessLogEnabled);
+        this.resolvedBlob = new BlobRef(reader, desc, accessLogEnabled ? viewStruct : null);
     }
 
     @Override

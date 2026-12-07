@@ -22,6 +22,7 @@ import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobAccessLogger;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.data.BlobRef;
+import org.apache.paimon.data.BlobViewStruct;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
@@ -40,7 +41,7 @@ abstract class AbstractBlobElementReader implements BlobElementSerializer.Reader
     private final String filePath;
     private final @Nullable SeekableInputStream in;
     private final boolean blobAsDescriptor;
-    private boolean accessLogEnabled;
+    @Nullable private BlobViewStruct accessLogReference;
 
     AbstractBlobElementReader(
             FileIO fileIO,
@@ -61,14 +62,14 @@ abstract class AbstractBlobElementReader implements BlobElementSerializer.Reader
         return blobAsDescriptor;
     }
 
-    void enableAccessLog() {
-        accessLogEnabled = true;
+    void setAccessLogReference(BlobViewStruct reference) {
+        accessLogReference = reference;
     }
 
     protected final Blob readBlob(long position, long length) {
         if (blobAsDescriptor) {
             return new BlobRef(
-                    uriReader, new BlobDescriptor(filePath, position, length), accessLogEnabled);
+                    uriReader, new BlobDescriptor(filePath, position, length), accessLogReference);
         }
         return Blob.fromData(readInlineBlob(position, length));
     }
@@ -88,8 +89,8 @@ abstract class AbstractBlobElementReader implements BlobElementSerializer.Reader
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
-        if (accessLogEnabled) {
-            BlobAccessLogger.logContent(filePath, position, length);
+        if (accessLogReference != null) {
+            BlobAccessLogger.logContent(accessLogReference);
         }
         return blobData;
     }
