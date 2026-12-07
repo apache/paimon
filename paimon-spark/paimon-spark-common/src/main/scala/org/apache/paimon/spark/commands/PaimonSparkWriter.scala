@@ -132,7 +132,7 @@ case class PaimonSparkWriter(
     import sparkSession.implicits._
 
     val sparseWriteType =
-      SparseUpdateSparkWrite.inputType(table, inputData.schema).filter(_ != writeType)
+      SparseUpdateSparkWrite.v1InputType(table, inputData).filter(_ != writeType)
     val data = if (sparseWriteType.isDefined) {
       // The V1 bucket assigners use table ordinals. Restore the table shape for routing and
       // project back to the supplied columns before handing the row to the table writer.

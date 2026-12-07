@@ -20,13 +20,16 @@ package org.apache.paimon.spark.write
 
 import org.apache.paimon.CoreOptions.MergeEngine.SPARSE_UPDATE
 import org.apache.paimon.spark.SparkTable
-import org.apache.paimon.spark.schema.SparkSystemColumns
+import org.apache.paimon.spark.schema.SparkSystemColumns.SPARK_SYSTEM_COLUMNS_NAME
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.types.RowType
 
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.types.StructType
+
+import scala.collection.JavaConverters._
 
 private[spark] object SparseUpdateSparkWrite {
 
@@ -48,11 +51,27 @@ private[spark] object SparseUpdateSparkWrite {
     if (table.coreOptions().mergeEngine() != SPARSE_UPDATE) {
       None
     } else {
-      val columns = SparkSystemColumns.filterSparkSystemColumns(dataSchema).fieldNames
       val tableType = table.rowType()
+      val columns = dataSchema.fieldNames.filter {
+        name => tableType.containsField(name) || !SPARK_SYSTEM_COLUMNS_NAME.contains(name)
+      }
       val unknown = columns.filterNot(name => tableType.containsField(name))
       require(unknown.isEmpty, s"Unknown sparse write columns: ${unknown.mkString(", ")}")
       Some(tableType.project(columns: _*))
+    }
+  }
+
+  def v1InputType(table: FileStoreTable, data: DataFrame): Option[RowType] = {
+    inputType(table, data.schema).map {
+      writeType =>
+        val resolver = data.sparkSession.sessionState.conf.resolver
+        val conflicts = table.rowType().getFieldNames.asScala.filter {
+          name => SPARK_SYSTEM_COLUMNS_NAME.exists(resolver(name, _))
+        }
+        require(
+          conflicts.isEmpty,
+          s"Spark V1 sparse updates reserve internal column names: ${conflicts.mkString(", ")}")
+        writeType
     }
   }
 }

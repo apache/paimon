@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.schema.KeyValueFieldsExtractor;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
@@ -41,6 +42,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.apache.paimon.CoreOptions.ChangelogProducer.FULL_COMPACTION;
+import static org.apache.paimon.CoreOptions.ChangelogProducer.LOOKUP;
 import static org.apache.paimon.KeyValue.UNKNOWN_SEQUENCE;
 import static org.apache.paimon.utils.InternalRowUtils.createFieldGetters;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -234,6 +237,16 @@ public class SparseUpdateMergeFunction implements MergeFunction<KeyValue> {
                 !schema.fieldNames().contains(UPDATE_COLUMNS.name()),
                 "Field name '%s' is reserved by sparse update.",
                 UPDATE_COLUMNS.name());
+    }
+
+    public static void validateIncrementalRead(CoreOptions options, List<DataFileMeta> files) {
+        CoreOptions.ChangelogProducer producer = options.changelogProducer();
+        // L0 append and input changelog files can contain raw patches from earlier commits.
+        if ((producer != LOOKUP && producer != FULL_COMPACTION)
+                || files.stream().anyMatch(file -> file.level() == 0)) {
+            throw new UnsupportedOperationException(
+                    "Sparse update incremental reads require changelog files produced by 'lookup' or 'full-compaction'.");
+        }
     }
 
     public static MergeFunctionFactory<KeyValue> factory(RowType rowType) {

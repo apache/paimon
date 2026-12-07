@@ -88,6 +88,8 @@ Java batch and streaming writers provide the column list through `withWriteType`
 Include primary-key and routing columns in the write.
 An upsert must provide any non-nullable column without a default. Flink validates its non-nullable
 columns before Paimon receives the row, so supply those columns explicitly in Flink SQL.
+Flink CDC sinks reject sparse-update tables. Spark V1 reserves `_bucket_` and `_row_kind_`
+for its internal write columns.
 
 For a table `profiles(id, city, score)` with primary key `id` and default score `0`, the
 following writes produce `(1, NULL, 25)` and `(2, 'Paris', 0)`.
@@ -100,6 +102,8 @@ INSERT INTO profiles (id, city) VALUES (1, CAST(NULL AS STRING)), (2, 'Paris');
 The engine uses Paimon's internal record ordering. Updates to the same field with equal sequences
 follow the merge order. The engine supports upserts through the write paths above. Record-level
 expiration, sequence configuration, and row retractions are unsupported.
+Incremental reads of change records require complete changelog files produced by
+`changelog-producer = lookup` or `full-compaction`.
 
 ## Streaming Results
 

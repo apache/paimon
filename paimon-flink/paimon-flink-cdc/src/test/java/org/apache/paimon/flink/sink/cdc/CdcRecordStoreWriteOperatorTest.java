@@ -90,6 +90,30 @@ public class CdcRecordStoreWriteOperatorTest {
     }
 
     @Test
+    public void testSparseUpdateRejectsCdcRecords() throws Exception {
+        FileStoreTable table =
+                createFileStoreTable(
+                        RowType.of(
+                                new DataType[] {DataTypes.INT(), DataTypes.STRING()},
+                                new String[] {"k", "v"}),
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        new Options()
+                                .set(
+                                        CoreOptions.MERGE_ENGINE,
+                                        CoreOptions.MergeEngine.SPARSE_UPDATE));
+        try (OneInputStreamOperatorTestHarness<CdcRecord, Committable> harness =
+                createTestHarness(table)) {
+            harness.open();
+            CdcRecord record = new CdcRecord(RowKind.INSERT, Collections.singletonMap("k", "1"));
+            assertThatThrownBy(() -> harness.processElement(record, 1))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining(
+                            "Flink CDC does not support 'merge-engine' = 'sparse-update'");
+        }
+    }
+
+    @Test
     @Timeout(30)
     public void testAddColumn() throws Exception {
         RowType rowType =

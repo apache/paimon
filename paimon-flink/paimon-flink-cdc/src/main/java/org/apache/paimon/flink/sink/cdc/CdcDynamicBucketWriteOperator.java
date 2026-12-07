@@ -78,13 +78,11 @@ public class CdcDynamicBucketWriteOperator extends TableWriteOperator<Tuple2<Cdc
     @Override
     public void processElement(StreamRecord<Tuple2<CdcRecord, Integer>> element) throws Exception {
         Tuple2<CdcRecord, Integer> record = element.getValue();
-        Optional<GenericRow> optionalConverted =
-                toGenericRow(record.f0, table.schema().fields(), logCorruptRecord);
+        Optional<GenericRow> optionalConverted = toGenericRow(record.f0, table, logCorruptRecord);
         if (!optionalConverted.isPresent()) {
             for (int retry = 0; retry < maxRetryNumTimes; ++retry) {
                 table = table.copyWithLatestSchema();
-                optionalConverted =
-                        toGenericRow(record.f0, table.schema().fields(), logCorruptRecord);
+                optionalConverted = toGenericRow(record.f0, table, logCorruptRecord);
                 if (optionalConverted.isPresent()) {
                     break;
                 }

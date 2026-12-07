@@ -18,6 +18,7 @@
 
 package org.apache.paimon.flink.sink.cdc;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogLoader;
 import org.apache.paimon.catalog.Identifier;
@@ -364,6 +365,7 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
     protected List<SchemaChange> extractSchemaChanges(
             SchemaManager schemaManager, CdcSchema updatedSchema) {
         TableSchema oldTableSchema = schemaManager.latest().get();
+        CdcRecordUtils.validateMergeEngine(new CoreOptions(oldTableSchema.options()));
         RowType oldRowType = oldTableSchema.logicalRowType();
         Map<String, DataField> oldFields = new HashMap<>();
         for (DataField oldField : oldRowType.getFields()) {

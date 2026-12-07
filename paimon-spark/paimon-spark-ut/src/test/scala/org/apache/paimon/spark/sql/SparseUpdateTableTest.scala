@@ -70,4 +70,40 @@ class SparseUpdateTableTest extends PaimonSparkTestBase {
       }
     }
   }
+
+  test("sparse V2 writes preserve table columns named like Spark V1 internal columns") {
+    withSparkSQLConf("spark.paimon.write.use-v2-write" -> "true") {
+      withTable("t") {
+        sql("""
+              |CREATE TABLE t (id INT, _row_kind_ STRING, _bucket_ STRING)
+              |TBLPROPERTIES ('primary-key' = 'id', 'merge-engine' = 'sparse-update',
+              |               'bucket' = '2')
+              |""".stripMargin)
+        sql("INSERT INTO t VALUES (1, 'kind', 'bucket')")
+        checkAnswer(sql("SELECT * FROM t"), Row(1, "kind", "bucket"))
+      }
+    }
+  }
+
+  test("sparse V1 writes reject collisions with internal column names") {
+    withSparkSQLConf(
+      "spark.paimon.write.use-v2-write" -> "false",
+      "spark.sql.caseSensitive" -> "false") {
+      withTable("t") {
+        sql("""
+              |CREATE TABLE t (id INT, _row_kind_ STRING, _BUCKET_ STRING)
+              |TBLPROPERTIES ('primary-key' = 'id', 'merge-engine' = 'sparse-update',
+              |               'bucket' = '2')
+              |""".stripMargin)
+        val error = intercept[Exception] {
+          sql("INSERT INTO t VALUES (1, 'kind', 'bucket')")
+        }
+        val cause = Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).toList.last
+        assert(cause.isInstanceOf[IllegalArgumentException])
+        assert(cause.getMessage.contains("Spark V1 sparse updates reserve internal column names"))
+        assert(cause.getMessage.contains("_row_kind_"))
+        assert(cause.getMessage.contains("_BUCKET_"))
+      }
+    }
+  }
 }
