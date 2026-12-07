@@ -138,6 +138,43 @@ public class DataEvolutionMaterializedTableRefreshTest {
         catalog.close();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"source", "target"})
+    void testReadScopeRejectsPrimaryKeyTables(String role) throws Exception {
+        FileStoreTable primaryKeyTable =
+                createTable(
+                        "primary_key",
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT().notNull())
+                                .primaryKey("id")
+                                .option(CoreOptions.BUCKET.key(), "1"));
+
+        assertThatThrownBy(
+                        () ->
+                                DataEvolutionMaterializedTableRefresh.validateReadScope(
+                                        primaryKeyTable, role))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("The materialized table %s must be an append-only table.", role);
+    }
+
+    @Test
+    void testReadScopeDistinguishesAppendTablesFromMultipleBranches() throws Exception {
+        FileStoreTable appendTable =
+                createTable("append_events", Schema.newBuilder().column("id", DataTypes.INT()));
+        DataEvolutionMaterializedTableRefresh.validateReadScope(appendTable, "source");
+        DataEvolutionMaterializedTableRefresh.validateReadScope(source, "source");
+
+        FileStoreTable fallbackSource =
+                appendTable.copy(
+                        new Options().set(CoreOptions.SCAN_FALLBACK_BRANCH, "fallback").toMap());
+        assertThatThrownBy(
+                        () ->
+                                DataEvolutionMaterializedTableRefresh.validateReadScope(
+                                        fallbackSource, "source"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("The materialized table source must read a single branch.");
+    }
+
     @Test
     void testRejectsWritingToTheSourceThroughALocalPathAlias() throws Exception {
         Path local = warehouse.resolve("db.db/events");
