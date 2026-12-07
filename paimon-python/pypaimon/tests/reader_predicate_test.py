@@ -32,6 +32,128 @@ from pypaimon.read.split import Split
 from pypaimon.schema.data_types import AtomicType, DataField
 
 
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('mode', ['append', 'pk', 'evolution'])
+@pytest.mark.parametrize('native', [False, True])
+def test_array_predicate_read(tmp_path, mode, native, monkeypatch):
+    from functools import partial
+    import pyarrow.parquet as pq
+
+    monkeypatch.setattr(pq, 'write_table', partial(pq.write_table, use_compliant_nested_type=True))
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('db', False)
+    schema = pa.schema([('id', pa.int64()), ('ids', pa.list_(pa.int32())), ('marker', pa.int32())])
+    options = {'file.format': 'parquet', 'bucket': '1' if mode == 'pk' else '-1',
+               'read.native.enabled': str(native).lower(), 'scan.native-plan.enabled': str(native).lower(),
+               'write.native.enabled': 'false'}
+    if mode == 'evolution':
+        options.update({'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(
+        schema, partition_keys=['marker'] if mode == 'append' else [],
+        primary_keys=['id'] if mode == 'pk' else [], options=options), False)
+    table = catalog.get_table('db.t')
+
+    def write(rows, columns=None):
+        wb = table.new_batch_write_builder()
+        writer, commit = wb.new_write(), wb.new_commit()
+        try:
+            if columns:
+                writer.with_write_type(columns)
+            writer.write_arrow(rows)
+            messages = writer.prepare_commit()
+            if columns:
+                for message in messages:
+                    for file in message.new_files:
+                        file.first_row_id = 0
+            commit.commit(messages)
+        finally:
+            writer.close()
+            commit.close()
+
+    data = pa.Table.from_pydict({'id': [1, 2, 3, 4, 5], 'ids': [None, [], [42, None], [7, 42, 42], [7]],
+                                 'marker': [0, 0, 1, 1, 1]}, schema=schema)
+    write(data.slice(0, 2))
+    write(data.slice(2))
+    if mode == 'pk':
+        write(data.slice(0, 2))  # overlapping keys require a real merge
+    if mode == 'evolution':
+        write(pa.Table.from_arrays([pa.array([1, 1], type=pa.int32())], names=['marker']), ['marker'])
+
+    pb = table.new_read_builder().new_predicate_builder()
+
+    def check(predicate, expected, limit=None):
+        builder = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+        if limit is not None:
+            builder.with_limit(limit)
+        splits = builder.new_scan().plan().splits()
+        if limit is not None and mode == 'append':
+            assert len(splits) == 2
+        read = builder.new_read()
+        assert sorted(read.to_arrow(splits)['id'].to_pylist()) == expected
+        assert sorted(row.get_field(0) for row in read.to_iterator(splits)) == expected
+
+    check(pb.array_contains('ids', 42), [3, 4])
+    check(pb.arrays_overlap('ids', [7, 99]), [4, 5])
+    check(pb.array_contains_all('ids', [42, 7, 42]), [4], limit=1)
+    check(pb.array_contains_all('ids', []), [2, 3, 4, 5])
+    check(pb.arrays_overlap('ids', [None, 42]), [3, 4])
+    check(pb.array_contains_all('ids', [42, None]), [])
+    check(pb.or_predicates([pb.equal('id', 1), pb.array_contains('ids', 7)]), [1, 4, 5])
+    if mode == 'evolution':
+        write(pa.Table.from_arrays([pa.array([[9], [42]], type=pa.list_(pa.int32()))], names=['ids']), ['ids'])
+        check(pb.array_contains('ids', 42), [2, 3, 4])
+    if mode == 'pk':
+        write(pa.Table.from_pydict({'id': [3], 'ids': [[9]], 'marker': [1]}, schema=schema))
+        check(pb.array_contains('ids', 42), [4])
+
+
+def test_array_predicate_nested_pk_rows(tmp_path, monkeypatch):
+    from datetime import date
+    from decimal import Decimal
+    from functools import partial
+    import pyarrow.parquet as pq
+
+    monkeypatch.setattr(pq, 'write_table', partial(pq.write_table, use_compliant_nested_type=True))
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('db', False)
+    schema = pa.schema([('id', pa.int64()), ('label', pa.string()),
+                        ('nested', pa.struct([('tags', pa.list_(pa.string()))])),
+                        ('attrs', pa.map_(pa.string(), pa.int32())),
+                        ('amounts', pa.list_(pa.decimal128(30, 4))), ('dates', pa.list_(pa.date32()))])
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, primary_keys=['id'], options={
+        'bucket': '1', 'write.native.enabled': 'false', 'file.format': 'parquet'}), False)
+    table = catalog.get_table('db.t')
+    data = pa.Table.from_pydict({'id': [1, 2], 'label': ['first', 'second'],
+                                 'nested': [{'tags': ['vip']}, {'tags': ['trial']}],
+                                 'attrs': [[('tier', 3)], None],
+                                 'amounts': [[Decimal('99999999999999999999.4321')], []],
+                                 'dates': [[0, 1], None]}, schema=schema)
+    for _ in range(2):
+        wb = table.new_batch_write_builder()
+        writer, commit = wb.new_write(), wb.new_commit()
+        try:
+            writer.write_arrow(data)
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+
+    builder = table.new_read_builder().with_projection(['id', 'nested.tags', 'attrs'])
+    pb = builder.new_predicate_builder()
+    builder.with_filter(pb.array_contains('nested_tags', 'vip'))
+    splits = builder.new_scan().plan().splits()
+    rows = [(r.get_field(0), r.get_field(1), r.get_field(2)) for r in builder.new_read().to_iterator(splits)]
+    assert rows == [(1, ['vip'], [{'key': 'tier', 'value': 3}])]
+    pb = table.new_read_builder().new_predicate_builder()
+    for pred in [pb.array_contains('dates', date(1970, 1, 1)),
+                 pb.or_predicates([pb.array_contains('amounts', Decimal('99999999999999999999.4321')),
+                                   pb.contains('label', 'third')])]:
+        builder = table.new_read_builder().with_filter(pred).with_projection(['id'])
+        splits = builder.new_scan().plan().splits()
+        assert builder.new_read().to_arrow(splits)['id'].to_pylist() == [1]
+
+
 @pytest.mark.parametrize('mode', ['append', 'pk-raw', 'pk-merge', 'first-row'])
 @pytest.mark.parametrize('batch_size', [1, 1024])
 def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_size):
@@ -129,6 +251,31 @@ def _write_timestamp_table(tmp_path, monkeypatch, data, native):
         writer.close()
         commit.close()
     return table
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('unit,edge', [('ns', -(2 ** 63)), ('ms', 253402300800000)])  # Minimum ns and year 10000.
+def test_array_timestamp_ticks(tmp_path, monkeypatch, unit, edge):
+    timestamp = pa.timestamp(unit)
+    times = pa.array([[edge, None], [0], [1], [None], None, []], type=pa.list_(timestamp))
+    data = pa.Table.from_arrays([pa.array(range(len(times))), times], names=['id', 'times'])
+    table = _write_timestamp_table(tmp_path, monkeypatch, data, native=False)
+    read = table.new_read_builder()
+    stored = read.new_read().to_arrow(read.new_scan().plan().splits())
+    assert stored.column('times').combine_chunks().flatten().cast(pa.int64()).to_pylist() == [edge, None, 0, 1, None]
+
+    pb = read.new_predicate_builder()
+    for literal, expected in [
+        (pa.scalar(0, type=timestamp), [1]),
+        (pa.scalar(edge, type=timestamp), [0]),
+        (pa.scalar(1, type=pa.timestamp('ns')), [2] if unit == 'ns' else []),
+        (pa.scalar(1000, type=pa.timestamp('us')), [2] if unit == 'ms' else []),
+    ]:
+        for predicate in (pb.array_contains('times', literal), pb.arrays_overlap('times', [None, literal]),
+                          pb.array_contains_all('times', [literal])):
+            read = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+            splits = read.new_scan().plan().splits()
+            assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
 
 
 @pytest.mark.execution_defaults
