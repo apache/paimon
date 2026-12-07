@@ -36,6 +36,7 @@ import org.apache.paimon.stats.SimpleStatsConverter;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.StatsCollectorFactories;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,6 +68,7 @@ public class KeyValueClusteringFileWriter
 
     private final SimpleStatsConverter keyStatsConverter;
     private final boolean thinMode;
+    private final CoreOptions options;
     private final boolean isExternalPath;
     private final SimpleStatsConverter valueStatsConverter;
     private final Projection clusteringProjection;
@@ -109,6 +111,7 @@ public class KeyValueClusteringFileWriter
 
         this.keyStatsConverter = new SimpleStatsConverter(keyType);
         this.thinMode = thinMode;
+        this.options = options;
         this.isExternalPath = isExternalPath;
         this.valueStatsConverter = new SimpleStatsConverter(valueType, options.statsDenseStore());
         this.clusteringProjection =
@@ -175,10 +178,14 @@ public class KeyValueClusteringFileWriter
         SimpleColStats[] valFieldStats = Arrays.copyOfRange(rowStats, offset, rowStats.length);
         SimpleColStats[] keyColStats = new SimpleColStats[keyType.getFieldCount()];
         for (int i = 0; i < keyStatMapping.length; i++) {
-            keyColStats[i] = valFieldStats[keyStatMapping[i]];
+            keyColStats[i] = thinMode ? valFieldStats[keyStatMapping[i]] : rowStats[i];
         }
 
         SimpleStats keyStats = keyStatsConverter.toBinaryAllMode(keyColStats);
+        if (thinMode) {
+            StatsCollectorFactories.filterValueStats(
+                    valFieldStats, options, valueType.getFieldNames());
+        }
         Pair<List<String>, SimpleStats> valueStatsPair =
                 valueStatsConverter.toBinary(valFieldStats);
 

@@ -1977,6 +1977,16 @@ public class CoreOptions implements Serializable {
                                                     + " reading engine requires at least version 0.9.1 or 1.0.0 or higher.")
                                     .build());
 
+    public static final ConfigOption<String> METADATA_STATS_COLUMNS =
+            key("metadata.stats-columns")
+                    .stringType()
+                    .defaultValue("")
+                    .withDescription(
+                            "Comma-separated top-level columns for data file value statistics. "
+                                    + "When set, it takes precedence over "
+                                    + "metadata.stats-keep-first-n-columns. "
+                                    + "An empty list uses the existing column selection rules.");
+
     public static final ConfigOption<Integer> METADATA_STATS_KEEP_FIRST_N_COLUMNS =
             key("metadata.stats-keep-first-n-columns")
                     .intType()
@@ -4961,6 +4971,13 @@ public class CoreOptions implements Serializable {
 
     public boolean statsDenseStore() {
         return options.get(METADATA_STATS_DENSE_STORE);
+    }
+
+    public Set<String> statsColumns() {
+        return Arrays.stream(options.get(METADATA_STATS_COLUMNS).split(","))
+                .map(String::trim)
+                .filter(column -> !column.isEmpty())
+                .collect(Collectors.toSet());
     }
 
     public int statsKeepFirstNColumns() {

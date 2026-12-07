@@ -66,9 +66,12 @@ import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -83,6 +86,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.TestKeyValueGenerator.DEFAULT_ROW_TYPE;
 import static org.apache.paimon.TestKeyValueGenerator.KEY_TYPE;
@@ -561,15 +565,18 @@ public class KeyValueFileReadWriteTest {
         }
     }
 
-    @Test
-    void testChangelogFile() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc", "avro"})
+    void testChangelogFile(String format) throws Exception {
         Options options = new Options();
         options.set(CoreOptions.METADATA_STATS_MODE, "FULL");
+        options.set(CoreOptions.METADATA_STATS_COLUMNS, "comment");
+        options.set(CoreOptions.DATA_FILE_THIN_MODE, true);
         options.setString("file-index.bloom-filter.columns", "comment");
         options.setString("file-index.in-manifest-threshold", "1B");
 
         KeyValueFileWriterFactory writerFactory =
-                createWriterFactory(tempDir.toString(), "avro", options);
+                createWriterFactory(tempDir.toString(), format, options);
 
         DataFileTestDataGenerator.Data data = gen.next();
         RollingFileWriter<KeyValue, DataFileMeta> dataWriter =
@@ -578,7 +585,9 @@ public class KeyValueFileReadWriteTest {
         dataWriter.close();
         List<DataFileMeta> dataFileMetas = dataWriter.result();
 
-        assertThat(dataFileMetas).isNotEmpty();
+        assertThat(dataFileMetas)
+                .isNotEmpty()
+                .allSatisfy(meta -> assertThat(meta.valueStatsCols()).containsExactly("comment"));
         assertThat(
                         dataFileMetas.stream()
                                 .anyMatch(
@@ -599,9 +608,87 @@ public class KeyValueFileReadWriteTest {
 
         assertThat(changelogMetas).isNotEmpty();
         for (DataFileMeta meta : changelogMetas) {
+            if (meta.valueStatsCols() == null) {
+                assertThat(meta.valueStats().minValues().getFieldCount())
+                        .isEqualTo(DEFAULT_ROW_TYPE.getFieldCount());
+            } else {
+                assertThat(meta.valueStatsCols())
+                        .contains("dt", "hr", "shopId", "orderId", "itemId", "comment");
+            }
             assertThat(meta.extraFiles())
                     .noneMatch(f -> f.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX));
         }
+    }
+
+    @ParameterizedTest
+    @MethodSource("valueStatsPaths")
+    void testValueStatsSelection(
+            String format, boolean dense, boolean clustering, boolean recordTtl, boolean thin)
+            throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.METADATA_STATS_MODE, "full");
+        options.set(CoreOptions.METADATA_STATS_COLUMNS, "comment");
+        options.set(CoreOptions.METADATA_STATS_KEEP_FIRST_N_COLUMNS, 1);
+        options.set(CoreOptions.METADATA_STATS_DENSE_STORE, dense);
+        options.set(CoreOptions.DATA_FILE_THIN_MODE, thin);
+        if (clustering) {
+            options.set(CoreOptions.CLUSTERING_COLUMNS, "shopId,orderId");
+        }
+        if (recordTtl) {
+            options.set(CoreOptions.RECORD_LEVEL_EXPIRE_TIME, Duration.ofHours(1));
+            options.set(CoreOptions.RECORD_LEVEL_TIME_FIELD, "shopId");
+        }
+        KeyValueFileWriterFactory factory =
+                createWriterFactory(tempDir.toString(), format, options);
+        DataFileTestDataGenerator.Data data = gen.next();
+        RollingFileWriter<KeyValue, DataFileMeta> writer =
+                clustering
+                        ? factory.createRollingClusteringFileWriter()
+                        : factory.createRollingMergeTreeFileWriter(0, FileSource.APPEND);
+        writer.write(CloseableIterator.fromList(data.content, kv -> {}));
+        writer.close();
+        assertThat(writer.result()).isNotEmpty();
+        for (DataFileMeta meta : writer.result()) {
+            assertThat(meta.keyStats().minValues().getFieldCount()).isEqualTo(2);
+            assertThat(meta.keyStats().minValues().isNullAt(0)).isFalse();
+            assertThat(meta.keyStats().minValues().isNullAt(1)).isFalse();
+            assertThat(meta.keyStats().maxValues().isNullAt(0)).isFalse();
+            assertThat(meta.keyStats().maxValues().isNullAt(1)).isFalse();
+            assertThat(meta.keyStats().nullCounts().isNullAt(0)).isFalse();
+            assertThat(meta.keyStats().nullCounts().isNullAt(1)).isFalse();
+            assertThat(meta.keyStats().nullCounts().getLong(0)).isZero();
+            assertThat(meta.keyStats().nullCounts().getLong(1)).isZero();
+            if (dense) {
+                assertThat(meta.valueStatsCols())
+                        .containsExactly(
+                                recordTtl
+                                        ? new String[] {"shopId", "comment"}
+                                        : new String[] {"comment"});
+            } else {
+                assertThat(meta.valueStatsCols()).isNull();
+                assertThat(meta.valueStats().nullCounts().isNullAt(2)).isEqualTo(!recordTtl);
+                assertThat(meta.valueStats().nullCounts().isNullAt(3)).isTrue();
+                assertThat(meta.valueStats().minValues().isNullAt(3)).isTrue();
+                assertThat(meta.valueStats().maxValues().isNullAt(3)).isTrue();
+                assertThat(meta.valueStats().nullCounts().isNullAt(6)).isFalse();
+            }
+        }
+    }
+
+    private static Stream<Arguments> valueStatsPaths() {
+        Stream.Builder<Arguments> paths = Stream.builder();
+        for (String format : new String[] {"parquet", "orc", "avro"}) {
+            for (boolean dense : new boolean[] {false, true}) {
+                for (boolean clustering : new boolean[] {false, true}) {
+                    for (boolean ttl : new boolean[] {false, true}) {
+                        for (boolean thin : new boolean[] {false, true}) {
+                            paths.add(Arguments.of(format, dense, clustering, ttl, thin));
+                        }
+                    }
+                }
+            }
+        }
+        return paths.build();
     }
 
     @ParameterizedTest

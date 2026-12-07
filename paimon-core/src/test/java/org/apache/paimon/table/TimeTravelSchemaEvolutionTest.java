@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.util.Collections;
@@ -183,6 +184,40 @@ public class TimeTravelSchemaEvolutionTest extends TableTestBase {
         assertHistoricalTable(historicalTable, historicalSchema);
         assertThat(historicalTable.options()).doesNotContainKey("blob.stored-descriptor-fields");
         assertThat(historicalTable.coreOptions().blobDescriptorField()).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testTimeTravelAfterRenamingStatsColumn(boolean historicalSelection)
+            throws Exception {
+        String statsOption = CoreOptions.METADATA_STATS_COLUMNS.key();
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("score", DataTypes.STRING());
+        if (historicalSelection) {
+            schema.option(statsOption, "score");
+        }
+        catalog.createTable(identifier(), schema.build(), false);
+        write(getTableDefault(), GenericRow.of(1, BinaryString.fromString("old value")));
+        catalog.alterTable(identifier(), SchemaChange.renameColumn("score", "quality"), false);
+        if (!historicalSelection) {
+            catalog.alterTable(identifier(), SchemaChange.setOption(statsOption, "quality"), false);
+        }
+        FileStoreTable table = getTableDefault();
+        assertThat(table.options()).containsEntry(statsOption, "quality");
+        write(table, GenericRow.of(2, BinaryString.fromString("new value")));
+        FileStoreTable historical =
+                table.copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "1"));
+        assertThat(historical.rowType().getFieldNames()).containsExactly("id", "score");
+        if (historicalSelection) {
+            assertThat(historical.options()).containsEntry(statsOption, "score");
+        } else {
+            assertThat(historical.options()).doesNotContainKey(statsOption);
+        }
+        assertThat(read(historical))
+                .extracting(row -> row.getString(1).toString())
+                .containsExactly("old value");
     }
 
     @Test

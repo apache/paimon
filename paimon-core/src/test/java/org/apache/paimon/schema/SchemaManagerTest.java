@@ -28,12 +28,14 @@ import org.apache.paimon.fs.FileIOFinder;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.iceberg.IcebergOptions;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
@@ -59,6 +61,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
@@ -896,6 +899,265 @@ public class SchemaManagerTest {
                 .containsEntry(
                         "fields.renamed.map.shared-shredding.column-placement-policy",
                         placementPolicy);
+    }
+
+    @ParameterizedTest
+    @MethodSource("statsRenamePaths")
+    public void testRenameColumnKeepsStats(String format, boolean refresh, boolean copyOptions)
+            throws Exception {
+        Path tableRoot = new Path(tempDir.toString(), "stats-rename");
+        SchemaManager localManager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
+        TableSchema original = localManager.createTable(statsColumnsSchema(format));
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tableRoot);
+        if (copyOptions) {
+            table = table.copyWithoutTimeTravel(new HashMap<>(table.options()));
+        }
+        String before = "before-renaming-a-long-feature-value";
+        DataFileMeta originalFile = writeStatsRow(table, 1, before);
+        assertThat(originalFile.valueStatsCols()).containsExactly("score");
+        assertThat(originalFile.valueStats().minValues().getString(0).toString()).isEqualTo(before);
+
+        TableSchema renamed =
+                localManager.commitChanges(SchemaChange.renameColumn("score", "quality"));
+        assertThat(renamed.fields().get(1).id()).isEqualTo(original.fields().get(1).id());
+        assertThat(renamed.options())
+                .containsEntry(CoreOptions.METADATA_STATS_COLUMNS.key(), "quality");
+
+        table =
+                refresh
+                        ? table.copyWithLatestSchema()
+                        : FileStoreTableFactory.create(LocalFileIO.create(), tableRoot);
+        assertThat(table.options())
+                .containsEntry(CoreOptions.METADATA_STATS_COLUMNS.key(), "quality");
+        String after = "after-renaming-a-long-feature-value";
+        DataFileMeta renamedFile = writeStatsRow(table, 2, after);
+        assertThat(renamedFile.valueStatsCols()).containsExactly("quality");
+        assertThat(renamedFile.valueStats().minValues().getString(0).toString()).isEqualTo(after);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testStatsColumnsRespectsExplicitTargetMode(boolean renameFirst) throws Exception {
+        Path root = new Path(tempDir.toString(), "stats-target-mode");
+        SchemaManager local = new FileSystemSchemaManager(LocalFileIO.create(), root);
+        local.createTable(statsColumnsSchema("parquet"));
+        local.commitChanges(SchemaChange.setOption("fields.score.stats-mode", "counts"));
+        SchemaChange rename = SchemaChange.renameColumn("score", "quality");
+        SchemaChange mode = SchemaChange.setOption("fields.quality.stats-mode", "none");
+        SchemaChange removeOldMode = SchemaChange.removeOption("fields.score.stats-mode");
+        TableSchema result =
+                local.commitChanges(
+                        renameFirst
+                                ? Arrays.asList(removeOldMode, rename, mode)
+                                : Arrays.asList(removeOldMode, mode, rename));
+        assertThat(result.options())
+                .containsEntry(CoreOptions.METADATA_STATS_COLUMNS.key(), "quality")
+                .containsEntry("fields.quality.stats-mode", "none")
+                .doesNotContainKey("fields.score.stats-mode");
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), root);
+        assertThat(writeStatsRow(table, 1, "after-rename").valueStatsCols()).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"score,quality", "quality", "score"})
+    public void testStatsColumnsDropAndRename(String selection) throws Exception {
+        Path root = new Path(tempDir.toString(), "stats-drop-rename");
+        SchemaManager local = new FileSystemSchemaManager(LocalFileIO.create(), root);
+        local.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("score", DataTypes.STRING())
+                        .column("quality", DataTypes.STRING())
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.METADATA_STATS_MODE.key(), "full")
+                        .option(CoreOptions.METADATA_STATS_COLUMNS.key(), selection)
+                        .build());
+        List<SchemaChange> changes =
+                Arrays.asList(
+                        SchemaChange.dropColumn("quality"),
+                        SchemaChange.renameColumn("score", "quality"));
+        if (selection.contains("quality")) {
+            List<SchemaChange> invalidChanges = changes;
+            assertThatThrownBy(() -> local.commitChanges(invalidChanges))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("metadata.stats-columns")
+                    .hasMessageContaining("quality");
+            assertThat(local.latest().get().id()).isZero();
+            changes = new ArrayList<>(changes);
+            changes.add(
+                    SchemaChange.setOption(CoreOptions.METADATA_STATS_COLUMNS.key(), "quality"));
+        }
+        TableSchema result = local.commitChanges(changes);
+        assertThat(result.options())
+                .containsEntry(CoreOptions.METADATA_STATS_COLUMNS.key(), "quality");
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), root);
+        DataFileMeta file =
+                writeStatsRow(table, 1, GenericRow.of(1, BinaryString.fromString("retained")));
+        assertThat(file.valueStatsCols()).containsExactly("quality");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testStatsColumnsDropWithSelectionUpdate(boolean updateFirst) throws Exception {
+        SchemaManager local =
+                new FileSystemSchemaManager(
+                        LocalFileIO.create(), new Path(tempDir.toString(), "stats-drop-update"));
+        local.createTable(statsColumnsSchema("parquet"));
+        SchemaChange update =
+                SchemaChange.setOption(CoreOptions.METADATA_STATS_COLUMNS.key(), "other");
+        SchemaChange drop = SchemaChange.dropColumn("score");
+        TableSchema result =
+                local.commitChanges(
+                        updateFirst ? Arrays.asList(update, drop) : Arrays.asList(drop, update));
+        assertThat(result.options())
+                .containsEntry(CoreOptions.METADATA_STATS_COLUMNS.key(), "other");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"a,b", "a,", " a", "a "})
+    public void testStatsColumnsRejectsUnrepresentableRename(String newName) throws Exception {
+        String statsKey = CoreOptions.METADATA_STATS_COLUMNS.key();
+        SchemaManager local =
+                new FileSystemSchemaManager(
+                        LocalFileIO.create(), new Path(tempDir.toString(), "stats-rename-invalid"));
+        TableSchema original =
+                local.createTable(
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT())
+                                .column("score", DataTypes.STRING())
+                                .column("a", DataTypes.STRING())
+                                .column("b", DataTypes.STRING())
+                                .option(CoreOptions.BUCKET.key(), "-1")
+                                .option(statsKey, "score")
+                                .build());
+        SchemaChange rename = SchemaChange.renameColumn("score", newName);
+        assertThatThrownBy(() -> local.commitChanges(rename))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cannot be represented")
+                .hasMessageContaining(statsKey);
+        assertThat(local.latest().get()).isEqualTo(original);
+
+        TableSchema renamed = local.commitChanges(rename, SchemaChange.removeOption(statsKey));
+        assertThat(renamed.fieldNames()).containsExactly("id", newName, "a", "b");
+        assertThat(renamed.options()).doesNotContainKey(statsKey);
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"other", ""})
+    public void testStatsColumnsRefreshPreservesOverride(String selection) throws Exception {
+        String statsKey = CoreOptions.METADATA_STATS_COLUMNS.key();
+        Path root = new Path(tempDir.toString(), "stats-refresh-override");
+        SchemaManager local = new FileSystemSchemaManager(LocalFileIO.create(), root);
+        local.createTable(statsColumnsSchema("parquet"));
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), root);
+        Map<String, String> options = new HashMap<>(table.options());
+        options.put(statsKey, selection);
+        table = table.copyWithoutTimeTravel(options);
+        table = table.copyWithoutTimeTravel(new HashMap<>(table.options()));
+        local.commitChanges(SchemaChange.renameColumn("score", "quality"));
+
+        for (int i = 0; i < 2; i++) {
+            table = table.copyWithLatestSchema();
+            if (selection == null) {
+                assertThat(table.options()).doesNotContainKey(statsKey);
+            } else {
+                assertThat(table.options()).containsEntry(statsKey, selection);
+            }
+            DataFileMeta file = writeStatsRow(table, i + 1, "after-rename");
+            if (selection == null || selection.isEmpty()) {
+                assertThat(file.valueStatsCols()).isNull();
+            } else {
+                assertThat(file.valueStatsCols()).containsExactly(selection);
+            }
+        }
+    }
+
+    private static Stream<Arguments> statsRenamePaths() {
+        return Stream.of("parquet", "orc", "avro")
+                .flatMap(
+                        format ->
+                                Stream.of(
+                                        Arguments.of(format, false, false),
+                                        Arguments.of(format, true, false),
+                                        Arguments.of(format, true, true)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "score.nested"})
+    public void testStatsColumnsValidation(String invalidColumn) throws Exception {
+        SchemaManager localManager =
+                new FileSystemSchemaManager(
+                        LocalFileIO.create(), new Path(tempDir.toString(), "stats-validation"));
+        Schema invalid =
+                Schema.newBuilder()
+                        .column("score", DataTypes.STRING())
+                        .option(CoreOptions.METADATA_STATS_COLUMNS.key(), invalidColumn)
+                        .build();
+        assertThatThrownBy(() -> localManager.createTable(invalid))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("metadata.stats-columns")
+                .hasMessageContaining(invalidColumn);
+        assertThat(localManager.latest()).isEmpty();
+
+        TableSchema original = localManager.createTable(statsColumnsSchema("parquet"));
+        assertThatThrownBy(
+                        () ->
+                                localManager.commitChanges(
+                                        SchemaChange.setOption(
+                                                CoreOptions.METADATA_STATS_COLUMNS.key(),
+                                                invalidColumn)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("metadata.stats-columns")
+                .hasMessageContaining(invalidColumn);
+        assertThat(localManager.latest().get().id()).isEqualTo(original.id());
+
+        assertThatThrownBy(() -> localManager.commitChanges(SchemaChange.dropColumn("score")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("metadata.stats-columns")
+                .hasMessageContaining("score");
+        TableSchema dropped =
+                localManager.commitChanges(
+                        SchemaChange.dropColumn("score"),
+                        SchemaChange.setOption(CoreOptions.METADATA_STATS_COLUMNS.key(), "other"));
+        assertThat(dropped.fieldNames()).containsExactly("id", "other");
+        assertThat(dropped.options())
+                .containsEntry(CoreOptions.METADATA_STATS_COLUMNS.key(), "other");
+    }
+
+    private Schema statsColumnsSchema(String format) {
+        return Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column("score", DataTypes.STRING())
+                .column("other", DataTypes.STRING())
+                .option(CoreOptions.BUCKET.key(), "-1")
+                .option(CoreOptions.FILE_FORMAT.key(), format)
+                .option(CoreOptions.METADATA_STATS_MODE.key(), "full")
+                .option(CoreOptions.METADATA_STATS_COLUMNS.key(), " score ")
+                .build();
+    }
+
+    private DataFileMeta writeStatsRow(FileStoreTable table, long commitId, String value)
+            throws Exception {
+        return writeStatsRow(
+                table,
+                commitId,
+                GenericRow.of(
+                        1, BinaryString.fromString(value), BinaryString.fromString("payload")));
+    }
+
+    private DataFileMeta writeStatsRow(FileStoreTable table, long commitId, InternalRow row)
+            throws Exception {
+        try (TableWriteImpl<?> write = table.newWrite("stats-rename");
+                TableCommitImpl commit = table.newCommit("stats-rename")) {
+            write.write(row);
+            commit.commit(commitId, write.prepareCommit(true, commitId));
+        }
+        return table.newScan().plan().splits().stream()
+                .flatMap(split -> ((DataSplit) split).dataFiles().stream())
+                .filter(file -> file.schemaId() == table.schema().id())
+                .findFirst()
+                .get();
     }
 
     private Schema mapStorageLayoutSchema(String layout) {

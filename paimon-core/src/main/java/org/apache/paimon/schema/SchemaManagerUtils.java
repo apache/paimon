@@ -63,9 +63,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -144,6 +147,8 @@ final class SchemaManagerUtils {
         AtomicInteger highestFieldId = new AtomicInteger(oldTableSchema.highestFieldId());
         String newComment = oldTableSchema.comment();
         List<String> newPrimaryKeys = oldTableSchema.primaryKeys();
+        String statsKey = CoreOptions.METADATA_STATS_COLUMNS.key();
+        Map<String, Integer> statsColumnIds = statsColumnIds(newOptions.get(statsKey), newFields);
         for (SchemaChange change : changes) {
             if (change instanceof SetOption) {
                 SetOption setOption = (SetOption) change;
@@ -161,8 +166,11 @@ final class SchemaManagerUtils {
                 if (hasSnapshots.get() && !unchanged) {
                     checkAlterTableOption(oldOptions, setOption.key(), oldValue, newValue);
                 }
-                if (!unchanged) {
+                if (!unchanged || statsKey.equals(setOption.key())) {
                     newOptions.put(setOption.key(), setOption.value());
+                }
+                if (statsKey.equals(setOption.key())) {
+                    statsColumnIds = statsColumnIds(setOption.value(), newFields);
                 }
             } else if (change instanceof RemoveOption) {
                 RemoveOption removeOption = (RemoveOption) change;
@@ -173,6 +181,9 @@ final class SchemaManagerUtils {
                     checkResetTableOption(oldOptions, removeOption.key());
                 }
                 newOptions.remove(removeOption.key());
+                if (statsKey.equals(removeOption.key())) {
+                    statsColumnIds.clear();
+                }
             } else if (change instanceof UpdateComment) {
                 UpdateComment updateComment = (UpdateComment) change;
                 newComment = updateComment.comment();
@@ -453,6 +464,8 @@ final class SchemaManagerUtils {
             }
         }
 
+        updateStatsColumns(newOptions, statsColumnIds, newFields);
+
         // We change TableSchema to Schema, because we want to deal with primary-key and
         // partition in options.
         Schema newSchema =
@@ -647,6 +660,49 @@ final class SchemaManagerUtils {
             throw new UnsupportedOperationException(
                     String.format("Cannot move itself for column %s", move.fieldName()));
         }
+    }
+
+    private static Map<String, Integer> statsColumnIds(String selection, List<DataField> fields) {
+        Map<String, Integer> selected = new LinkedHashMap<>();
+        if (StringUtils.isNullOrWhitespaceOnly(selection)) {
+            return selected;
+        }
+        Map<String, Integer> fieldIds =
+                fields.stream().collect(Collectors.toMap(DataField::name, DataField::id));
+        for (String column : selection.split(",")) {
+            String name = column.trim();
+            if (!name.isEmpty()) {
+                selected.put(name, fieldIds.get(name));
+            }
+        }
+        return selected;
+    }
+
+    private static void updateStatsColumns(
+            Map<String, String> options, Map<String, Integer> selected, List<DataField> fields) {
+        String statsKey = CoreOptions.METADATA_STATS_COLUMNS.key();
+        if (!options.containsKey(statsKey)) {
+            return;
+        }
+        Map<Integer, String> fieldNames =
+                fields.stream().collect(Collectors.toMap(DataField::id, DataField::name));
+        Set<String> renamed = new LinkedHashSet<>();
+        for (Map.Entry<String, Integer> column : selected.entrySet()) {
+            String name =
+                    column.getValue() == null ? column.getKey() : fieldNames.get(column.getValue());
+            Preconditions.checkArgument(
+                    name != null,
+                    "Column '%s' specified in '%s' was dropped. Remove it from the selection in the same ALTER.",
+                    column.getKey(),
+                    statsKey);
+            Preconditions.checkArgument(
+                    !name.contains(",") && name.equals(name.trim()),
+                    "Column '%s' cannot be represented in '%s'. Remove it from the selection in the same ALTER.",
+                    name,
+                    statsKey);
+            renamed.add(name);
+        }
+        options.put(statsKey, String.join(",", renamed));
     }
 
     static Map<String, String> applyRenameColumnsToOptions(

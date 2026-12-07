@@ -19,6 +19,7 @@
 package org.apache.paimon.utils;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.format.SimpleColStats;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.statistics.NoneSimpleColStatsCollector;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
@@ -28,6 +29,7 @@ import org.apache.paimon.table.SpecialFields;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static org.apache.paimon.CoreOptions.FIELDS_PREFIX;
@@ -58,6 +60,11 @@ public class StatsCollectorFactories {
     public static SimpleColStatsCollector.Factory[] createStatsFactories(
             String statsMode, CoreOptions coreOptions, List<String> fields, List<String> keyNames) {
         Options options = coreOptions.toConfiguration();
+        Set<String> statsColumns = coreOptions.statsColumns();
+        String timeField =
+                statsColumns.isEmpty() || coreOptions.recordLevelExpireTime() == null
+                        ? null
+                        : coreOptions.recordLevelTimeField();
         SimpleColStatsCollector.Factory[] modes =
                 new SimpleColStatsCollector.Factory[fields.size()];
         int columnCount = 0;
@@ -65,6 +72,11 @@ public class StatsCollectorFactories {
         for (int i = 0; i < fields.size(); i++) {
 
             String field = fields.get(i);
+            if (!isSelectedStatsColumn(field, statsColumns, keyNames, timeField)) {
+                modes[i] = NoneSimpleColStatsCollector::new;
+                columnCount++;
+                continue;
+            }
             String fieldMode = fieldMode(options, field);
             if (fieldMode != null) {
                 modes[i] = SimpleColStatsCollector.from(fieldMode);
@@ -79,7 +91,9 @@ public class StatsCollectorFactories {
                 // Field mode has the highest priority.
                 // If field mode is not set and columnCount has exceeded prefixColumnNum ignoring
                 // system field, rest columns' stats will be set to none.
-                if (prefixColumnNum >= 0 && columnCount >= prefixColumnNum) {
+                if (statsColumns.isEmpty()
+                        && prefixColumnNum >= 0
+                        && columnCount >= prefixColumnNum) {
                     modes[i] = NoneSimpleColStatsCollector::new;
                 } else {
                     modes[i] = SimpleColStatsCollector.from(statsMode);
@@ -96,17 +110,34 @@ public class StatsCollectorFactories {
      */
     public static SimpleColStatsCollector.Factory[] createStatsFactoriesForAvro(
             String statsMode, CoreOptions coreOptions, List<String> fields) {
+        return createStatsFactoriesForAvro(statsMode, coreOptions, fields, Collections.emptyList());
+    }
+
+    public static SimpleColStatsCollector.Factory[] createStatsFactoriesForAvro(
+            String statsMode, CoreOptions coreOptions, List<String> fields, List<String> keyNames) {
         Options options = coreOptions.toConfiguration();
+        Set<String> statsColumns = coreOptions.statsColumns();
+        String timeField =
+                statsColumns.isEmpty() || coreOptions.recordLevelExpireTime() == null
+                        ? null
+                        : coreOptions.recordLevelTimeField();
         SimpleColStatsCollector.Factory[] modes =
                 new SimpleColStatsCollector.Factory[fields.size()];
         int columnCount = 0;
         int prefixColumnNum = coreOptions.statsKeepFirstNColumns();
         for (int i = 0; i < fields.size(); i++) {
             String field = fields.get(i);
+            if (!isSelectedStatsColumn(field, statsColumns, keyNames, timeField)) {
+                modes[i] = NoneSimpleColStatsCollector::new;
+                columnCount++;
+                continue;
+            }
             String fieldMode = fieldMode(options, field);
             if (fieldMode != null) {
                 modes[i] = SimpleColStatsCollector.from(fieldMode);
-            } else if (prefixColumnNum >= 0 && columnCount >= prefixColumnNum) {
+            } else if (statsColumns.isEmpty()
+                    && prefixColumnNum >= 0
+                    && columnCount >= prefixColumnNum) {
                 modes[i] = NoneSimpleColStatsCollector::new;
             } else {
                 modes[i] = SimpleColStatsCollector.from(statsMode);
@@ -114,6 +145,36 @@ public class StatsCollectorFactories {
             columnCount++;
         }
         return modes;
+    }
+
+    private static boolean isSelectedStatsColumn(
+            String field, Set<String> columns, List<String> keyNames, String timeField) {
+        return columns.isEmpty()
+                || columns.contains(field)
+                || SpecialFields.isSystemField(field)
+                || keyNames.contains(SpecialFields.KEY_FIELD_PREFIX + field)
+                || field.equals(timeField);
+    }
+
+    /** Applies value-column selection after the required key statistics have been extracted. */
+    public static void filterValueStats(
+            SimpleColStats[] stats, CoreOptions coreOptions, List<String> fields) {
+        Set<String> statsColumns = coreOptions.statsColumns();
+        if (statsColumns.isEmpty()) {
+            return;
+        }
+        String expireTimeField =
+                coreOptions.recordLevelExpireTime() == null
+                        ? null
+                        : coreOptions.recordLevelTimeField();
+        for (int i = 0; i < fields.size(); i++) {
+            String field = fields.get(i);
+            if (!statsColumns.contains(field)
+                    && !SpecialFields.isSystemField(field)
+                    && !field.equals(expireTimeField)) {
+                stats[i] = SimpleColStats.NONE;
+            }
+        }
     }
 
     private static String fieldMode(Options options, String field) {
