@@ -37,6 +37,8 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -226,9 +228,12 @@ public class AppendCompactCoordinatorTest {
         assertThat(tasks.get(0).compactBefore()).containsExactlyInAnyOrderElementsOf(files);
     }
 
-    @Test
-    public void testBatchPlansOnlyPartitionsWithNewCandidates() throws Exception {
-        FileStoreTable table = createTable(tempDir.resolve("no-dv"), false);
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testBatchPlansOnlyPartitionsWithNewCandidates(boolean deletionVectors)
+            throws Exception {
+        FileStoreTable table =
+                createTable(tempDir.resolve("batch-plan-" + deletionVectors), deletionVectors);
         AppendCompactCoordinator batchCoordinator = new AppendCompactCoordinator(table, false);
         AtomicInteger plans = new AtomicInteger();
         batchCoordinator.subCoordinators.put(

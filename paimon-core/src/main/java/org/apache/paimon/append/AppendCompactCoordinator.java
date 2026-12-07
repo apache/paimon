@@ -86,8 +86,9 @@ public class AppendCompactCoordinator {
 
     final Map<BinaryRow, SubCoordinator> subCoordinators = new HashMap<>();
 
-    // Without deletion vectors, batch planning can revisit a partition only when new candidates
-    // arrive. Streaming ageing and deletion vector planning still use all pending coordinators.
+    // A batch coordinator scans a fixed snapshot, so a partition can be revisited only when new
+    // candidates arrive; only then does its file and deletion-vector layout need re-planning.
+    // Streaming ageing still revisits all pending coordinators on every scan.
     @Nullable private final Set<SubCoordinator> updatedCoordinators;
 
     private final boolean isStreaming;
@@ -134,8 +135,7 @@ public class AppendCompactCoordinator {
                         : null;
         this.filesIterator = new FilesIterator(table, isStreaming, partitionPredicate, snapshot);
         this.isStreaming = isStreaming;
-        this.updatedCoordinators =
-                !isStreaming && dvMaintainerCache == null ? new LinkedHashSet<>() : null;
+        this.updatedCoordinators = !isStreaming ? new LinkedHashSet<>() : null;
     }
 
     public List<AppendCompactTask> run() {
