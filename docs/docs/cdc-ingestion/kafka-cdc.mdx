@@ -151,7 +151,7 @@ Command syntax (square brackets indicate optional arguments):
 
 <ConfigTable html={kafkaSyncTableHtml} />
 
-### Compute columns from Kafka metadata
+### Compute columns from Kafka metadata {#table-compute-columns-from-kafka-metadata}
 
 For table synchronization into an append-only table without primary keys, computed columns can
 reference metadata columns enabled with `--metadata_column`. Include the configured metadata
@@ -257,6 +257,24 @@ Command syntax (square brackets indicate optional arguments):
 ```
 
 <ConfigTable html={kafkaSyncDatabaseHtml} />
+
+### Compute columns from Kafka metadata
+
+Database synchronization also allows computed columns to reference Kafka metadata columns. Enable
+the metadata columns with `--metadata_column`, set `--metadata_column_prefix` to a unique prefix,
+and use the prefixed name in `--computed_column`:
+
+```bash
+--metadata_column timestamp \
+--metadata_column_prefix __kafka_ \
+--computed_column 'dt=date_format(__kafka_timestamp,yyyy-MM-dd)'
+```
+
+Physical fields are not known until a source table is discovered, so computed columns can only
+reference metadata columns and computed columns defined earlier in the same action.
+
+See [Compute columns from Kafka metadata](#table-compute-columns-from-kafka-metadata) under
+Synchronizing Tables for expression rules and metadata value semantics.
 
 ## Additional Kafka Configuration {#additional-kafka_config}
 
