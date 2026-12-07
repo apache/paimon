@@ -1672,6 +1672,12 @@ class CoreOptions:
     def scan_watermark(self, default=None):
         return self.options.get(CoreOptions.SCAN_WATERMARK, default)
 
+    def scan_file_creation_time_millis(self, default=None):
+        return self.options.get(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS, default)
+
+    def scan_creation_time_millis(self, default=None):
+        return self.options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS, default)
+
     def source_split_target_size(self, default=None):
         return self.options.get(CoreOptions.SOURCE_SPLIT_TARGET_SIZE, default).get_bytes()
 

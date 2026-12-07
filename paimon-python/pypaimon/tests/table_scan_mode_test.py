@@ -106,6 +106,107 @@ class TableScanModeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not yet supported"):
             scan._validate_scan_mode()
 
+    def test_from_file_creation_time_requires_option(self):
+        scan = _scan({
+            CoreOptions.SCAN_MODE.key(): StartupMode.FROM_FILE_CREATION_TIME.value,
+        })
+
+        with self.assertRaisesRegex(
+                ValueError, "scan.file-creation-time-millis is not set"):
+            scan._validate_scan_mode()
+
+    def test_from_file_creation_time_accepts_option(self):
+        values = {
+            CoreOptions.SCAN_MODE.key(): StartupMode.FROM_FILE_CREATION_TIME.value,
+            CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): "123",
+        }
+
+        self.assertEqual(CoreOptions.from_dict(values).startup_mode(),
+                         StartupMode.FROM_FILE_CREATION_TIME)
+        _scan(values)._validate_scan_mode()
+
+    def test_from_file_creation_time_option_selects_mode_by_default(self):
+        values = {CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): "123"}
+
+        self.assertEqual(CoreOptions.from_dict(values).startup_mode(),
+                         StartupMode.FROM_FILE_CREATION_TIME)
+        _scan(values)._validate_scan_mode()
+
+    def test_from_file_creation_time_conflicts_with_snapshot_id(self):
+        scan = _scan({
+            CoreOptions.SCAN_MODE.key(): StartupMode.FROM_FILE_CREATION_TIME.value,
+            CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): "123",
+            CoreOptions.SCAN_SNAPSHOT_ID.key(): "1",
+        })
+
+        with self.assertRaisesRegex(ValueError, "scan.snapshot-id"):
+            scan._validate_scan_mode()
+
+    def test_from_creation_timestamp_requires_option(self):
+        scan = _scan({
+            CoreOptions.SCAN_MODE.key(): StartupMode.FROM_CREATION_TIMESTAMP.value,
+        })
+
+        with self.assertRaisesRegex(
+                ValueError, "scan.creation-time-millis is not set"):
+            scan._validate_scan_mode()
+
+    def test_from_creation_timestamp_accepts_option(self):
+        values = {
+            CoreOptions.SCAN_MODE.key(): StartupMode.FROM_CREATION_TIMESTAMP.value,
+            CoreOptions.SCAN_CREATION_TIME_MILLIS.key(): "123",
+        }
+
+        self.assertEqual(CoreOptions.from_dict(values).startup_mode(),
+                         StartupMode.FROM_CREATION_TIMESTAMP)
+        _scan(values)._validate_scan_mode()
+
+    def test_creation_time_modes_reject_data_evolution(self):
+        for mode, option in (
+                (StartupMode.FROM_FILE_CREATION_TIME,
+                 CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS),
+                (StartupMode.FROM_CREATION_TIMESTAMP,
+                 CoreOptions.SCAN_CREATION_TIME_MILLIS)):
+            with self.subTest(mode=mode):
+                scan = _scan({
+                    CoreOptions.SCAN_MODE.key(): mode.value,
+                    option.key(): "123",
+                    CoreOptions.DATA_EVOLUTION_ENABLED.key(): "true",
+                })
+
+                with self.assertRaisesRegex(ValueError, "Data Evolution"):
+                    scan._validate_scan_mode()
+
+    def test_creation_timestamp_skips_expired_boundary_snapshot(self):
+        from pypaimon.execution.python.read.table_scan import (
+            _resolve_creation_timestamp_snapshot)
+
+        snapshots = {1: Mock(id=1), 3: Mock(id=3), 4: Mock(id=4)}
+        manager = Mock()
+        manager.earlier_than_time_mills.return_value = 1
+        manager.get_snapshot_by_id.side_effect = snapshots.get
+        manager.get_latest_snapshot.return_value = snapshots[4]
+        table = Mock()
+        table.snapshot_manager.return_value = manager
+
+        self.assertIs(
+            _resolve_creation_timestamp_snapshot(table, 123),
+            snapshots[3],
+        )
+
+        manager.earlier_than_time_mills.return_value = 4
+        self.assertIsNone(_resolve_creation_timestamp_snapshot(table, 123))
+
+    def test_creation_time_modes_are_mutually_exclusive(self):
+        scan = _scan({
+            CoreOptions.SCAN_MODE.key(): StartupMode.FROM_CREATION_TIMESTAMP.value,
+            CoreOptions.SCAN_CREATION_TIME_MILLIS.key(): "123",
+            CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): "456",
+        })
+
+        with self.assertRaisesRegex(ValueError, "scan.file-creation-time-millis"):
+            scan._validate_scan_mode()
+
     def test_full_mode_maps_to_latest_full_with_deprecation_warning(self):
         options = CoreOptions.from_dict({
             CoreOptions.SCAN_MODE.key(): StartupMode.FULL.value,

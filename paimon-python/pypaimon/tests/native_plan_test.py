@@ -524,6 +524,17 @@ class NativePlanTest(unittest.TestCase):
             setattr(scan.table.catalog_environment.catalog_loader.context(), attr, object())
             self.assertTrue(NativeTableScan(scan)._native_plan_supported())
 
+    def test_plan_files_falls_back_for_creation_time_scan(self):
+        for key in (CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
+                    CoreOptions.SCAN_CREATION_TIME_MILLIS.key()):
+            with self.subTest(key=key):
+                fs = Mock(partition_key_predicate=None)
+                scan = _scan(native_enabled=True, file_scanner=fs)
+                scan.table.options.options.contains_key.side_effect = (
+                    lambda candidate, key=key: candidate == key)
+
+                self.assertIsNone(NativeTableScan(scan).plan_files(False, False))
+
     def test_plan_native_empty_preserves_snapshot_without_fallback(self):
         for snapshot_id in (None, 7):
             with self.subTest(snapshot_id=snapshot_id):

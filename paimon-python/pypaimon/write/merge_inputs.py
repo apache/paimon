@@ -396,9 +396,13 @@ def _is_self_merge(target_table, source, target_on, source_on) -> bool:
 
 
 def _has_selected_read_view(table):
+    from pypaimon.common.options.core_options import CoreOptions
     from pypaimon.snapshot.time_travel_util import SCAN_KEYS
     return ('_read_snapshot' in vars(table)
-            or any(key in table.table_schema.options for key in SCAN_KEYS))
+            or any(key in table.table_schema.options for key in SCAN_KEYS + [
+                CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
+                CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
+            ]))
 
 
 def _is_table_like(obj) -> bool:

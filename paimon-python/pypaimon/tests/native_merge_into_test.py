@@ -49,6 +49,25 @@ def _table(tmp_path, rows=None):
     return table
 
 
+def _append_table(tmp_path, rows=None):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('db', True)
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(_SCHEMA, options={
+        'write.native.enabled': 'false',
+    }), False)
+    table = catalog.get_table('db.t')
+    if rows:
+        builder = table.new_batch_write_builder()
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            writer.write_arrow(pa.Table.from_pylist(rows, schema=_SCHEMA))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+    return table
+
+
 def _rows(table):
     reader = table.new_read_builder()
     return sorted(reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist(),
@@ -405,13 +424,30 @@ def test_table_source_resolves_filesystem_blob_views_before_merge(tmp_path, nati
 def test_native_table_source_rejects_invalid_scan_options(tmp_path):
     target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
     source = _table(tmp_path / 'source', [dict(id=1, value=11, name='new')])
-    source = source.copy({'scan.mode': 'default', 'scan.file-creation-time-millis': '1'})
+    source = source.copy({'scan.mode': 'compacted-full'})
     before = set(tmp_path.rglob('*.parquet'))
     with pytest.raises(ValueError, match='not yet supported|conflicts'):
         target.new_batch_write_builder().new_update().merge_into(
             source, on=['id'], when_matched=[WhenMatched.update({'value': source_col('value')})])
     assert set(tmp_path.rglob('*.parquet')) == before
     assert _rows(target) == [dict(id=1, value=10, name='old')]
+
+
+def test_native_merge_falls_back_for_creation_time_source(tmp_path):
+    from pypaimon.execution.native.write.native_merge_into import create_native_merge_into
+    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+
+    target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
+    source = _append_table(tmp_path / 'source', [dict(id=1, value=11, name='new')])
+
+    assert create_native_merge_into(
+        target, source, ['id'], [], [WhenNotMatched('*')],
+        'merge', BATCH_COMMIT_IDENTIFIER) is not None
+
+    source = source.copy({'scan.file-creation-time-millis': '1'})
+    assert create_native_merge_into(
+        target, source, ['id'], [], [WhenNotMatched('*')],
+        'merge', BATCH_COMMIT_IDENTIFIER) is None
 
 
 def test_native_table_source_keeps_its_selected_branch(tmp_path):

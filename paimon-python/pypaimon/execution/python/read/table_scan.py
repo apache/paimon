@@ -64,6 +64,35 @@ def _resolve_incremental_snapshot_range(table):
     return start_id, end_id
 
 
+def _resolve_creation_timestamp_snapshot(table, creation_time_millis):
+    """Resolve the first retained snapshot committed at or after the timestamp.
+
+    Mirrors Java ``AbstractDataTableScan.createCreationTimestampStartingScanner``
+    for batch reads. When no retained snapshot is that new, Java falls back to
+    the latest snapshot with a data-file creation-time filter, represented here
+    by returning ``None``.
+
+    Expiration can leave gaps in snapshot IDs, so ``previous + 1`` may already
+    be gone. Starting at the head in that case would silently widen the read;
+    use the next retained snapshot instead.
+    """
+    snapshot_manager = table.snapshot_manager()
+    previous_snapshot_id = snapshot_manager.earlier_than_time_mills(creation_time_millis)
+    if previous_snapshot_id is None:
+        return None
+    starting_snapshot = snapshot_manager.get_snapshot_by_id(previous_snapshot_id + 1)
+    if starting_snapshot is not None:
+        return starting_snapshot
+    latest_snapshot = snapshot_manager.get_latest_snapshot()
+    if latest_snapshot is None:
+        return None
+    for snapshot_id in range(previous_snapshot_id + 2, latest_snapshot.id + 1):
+        starting_snapshot = snapshot_manager.get_snapshot_by_id(snapshot_id)
+        if starting_snapshot is not None:
+            return starting_snapshot
+    return None
+
+
 def _resolve_incremental_ids(table):
     start, end = table.options.incremental_between()
     tag_manager = table.tag_manager()
@@ -125,8 +154,9 @@ class PythonTableScan:
         manifest_list_manager = ManifestListManager(scan.table)
 
         from pypaimon.snapshot.time_travel_util import TimeTravelUtil, SCAN_KEYS
+        startup_mode = scan.table.options.startup_mode()
         has_time_travel = any(options.contains_key(key) for key in SCAN_KEYS)
-        has_incremental = scan.table.options.startup_mode() == StartupMode.INCREMENTAL
+        has_incremental = startup_mode == StartupMode.INCREMENTAL
 
         if has_incremental:
             snapshot_range = _resolve_incremental_snapshot_range(scan.table)
@@ -170,6 +200,43 @@ class PythonTableScan:
                 partition_predicate=scan.partition_predicate,
                 skip_level0=False,
                 is_streaming=True,
+            )
+
+        if startup_mode in (StartupMode.FROM_FILE_CREATION_TIME,
+                            StartupMode.FROM_CREATION_TIMESTAMP):
+            starting_snapshot = None
+            if startup_mode == StartupMode.FROM_FILE_CREATION_TIME:
+                creation_time_millis = scan.table.options.scan_file_creation_time_millis()
+            else:
+                creation_time_millis = scan.table.options.scan_creation_time_millis()
+                starting_snapshot = _resolve_creation_timestamp_snapshot(
+                    scan.table, creation_time_millis)
+
+            if starting_snapshot is not None:
+                def starting_snapshot_manifests():
+                    return manifest_list_manager.read_all(starting_snapshot), starting_snapshot
+
+                return FileScanner(
+                    scan.table,
+                    starting_snapshot_manifests,
+                    scan.predicate,
+                    scan.limit,
+                    partition_predicate=scan.partition_predicate,
+                    skip_level0=scan.table.options.batch_scan_skip_level0(),
+                )
+
+            def latest_manifests_with_creation_filter():
+                snapshot = snapshot_manager.get_latest_snapshot()
+                return manifest_list_manager.read_all(snapshot), snapshot
+
+            return FileScanner(
+                scan.table,
+                latest_manifests_with_creation_filter,
+                scan.predicate,
+                scan.limit,
+                partition_predicate=scan.partition_predicate,
+                skip_level0=scan.table.options.batch_scan_skip_level0(),
+                file_creation_time_millis=creation_time_millis,
             )
 
         if has_time_travel:

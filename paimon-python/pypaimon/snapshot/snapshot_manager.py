@@ -298,6 +298,67 @@ class SnapshotManager:
 
         return final_snapshot
 
+    def earlier_than_time_mills(self, timestamp: int) -> Optional[int]:
+        """Find the latest snapshot whose commit time is strictly earlier.
+
+        Mirrors Java ``TimeTravelUtil.earlierThanTimeMills`` for batch reads:
+        returns ``None`` when every retained snapshot is newer than the given
+        timestamp, and the id just before the earliest snapshot when that
+        snapshot is exactly at the timestamp (so ``id + 1`` is the first
+        snapshot at or after it).
+
+        Args:
+            timestamp: The timestamp to compare against
+
+        Returns:
+            The id of the latest snapshot with ``time_millis < timestamp``,
+            or ``None`` if no retained snapshot is earlier
+        """
+        latest_snap = self.get_latest_snapshot()
+
+        if latest_snap is None:
+            return None
+
+        earliest_snap = self.try_get_earliest_snapshot(latest_snap.id)
+        if earliest_snap is None:
+            return latest_snap.id - 1
+
+        if earliest_snap.time_millis > timestamp:
+            return None
+        if earliest_snap.time_millis == timestamp:
+            return earliest_snap.id - 1
+
+        earliest = earliest_snap.id
+        latest = latest_snap.id
+        final_snapshot_id = None
+
+        while earliest <= latest:
+            mid = earliest + (latest - earliest) // 2
+            snapshot = self.get_snapshot_by_id(mid)
+
+            # Handle gaps in snapshot sequence (expired snapshots)
+            if snapshot is None:
+                # Search forward to find next existing snapshot
+                found = False
+                for i in range(mid + 1, latest + 1):
+                    snapshot = self.get_snapshot_by_id(i)
+                    if snapshot is not None:
+                        mid = i
+                        found = True
+                        break
+                if not found:
+                    # No snapshots from mid to latest, search lower half
+                    latest = mid - 1
+                    continue
+
+            if snapshot.time_millis < timestamp:
+                final_snapshot_id = mid
+                earliest = mid + 1
+            else:
+                latest = mid - 1
+
+        return final_snapshot_id
+
     def list_snapshots(self) -> List[Snapshot]:
         """Return every persisted snapshot in ascending ID order.
 

@@ -187,6 +187,10 @@ class NativeTableScan:
 
     def plan_files(self, skip_level0, only_read_real_buckets):
         """Plan complete file metadata before query result transformations."""
+        # plan_files() skips the query-result transformations, but it must
+        # still honor scan selectors that change which files are visible.
+        if not self._native_plan_supported():
+            return None
         try:
             request = self._scan._scan_request()
             builder = native_builder._configure_native_read_builder(
@@ -272,6 +276,9 @@ class NativeTableScan:
         unsupported_scan_keys.update((
             CoreOptions.INCREMENTAL_BETWEEN.key(), CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE.key(),
             CoreOptions.INCREMENTAL_TO_AUTO_TAG.key(),
+            # File-creation-time filtering is implemented by the Python scanner.
+            CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
+            CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
         ))
         return not any(options.contains_key(k) for k in unsupported_scan_keys)
 

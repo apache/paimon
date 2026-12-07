@@ -228,6 +228,7 @@ class FileScanner:
         partition_predicate: Optional[Predicate] = None,
         skip_level0: bool = False,
         is_streaming: bool = False,
+        file_creation_time_millis: Optional[int] = None,
     ):
         from pypaimon.table.file_store_table import FileStoreTable
 
@@ -237,6 +238,9 @@ class FileScanner:
         self._partition_predicate = partition_predicate
         self._explicit_partition_filter = partition_predicate is not None
         self.limit = limit
+        # ``from-file-creation-time`` (and the ``from-creation-timestamp``
+        # fallback) only return data files created at or after this millis.
+        self.file_creation_time_millis = file_creation_time_millis
 
         self.snapshot_manager = table.snapshot_manager()
         self.manifest_list_manager = ManifestListManager(table)
@@ -825,10 +829,19 @@ class FileScanner:
             raise ValueError("Incremental delta manifests must contain only ADD entries")
         stats = self.scan_stats
         if stats is not None:
+            # Count inspected entries before the creation-time filter so
+            # explain() does not attribute entry-level pruning to manifest
+            # pruning.
             stats.entries_total += 1
             partition_key = tuple(entry.partition.values)
             stats.partition_keys_before.add(partition_key)
             stats.buckets_seen.add((partition_key, entry.bucket))
+        if self.file_creation_time_millis is not None:
+            creation_time = entry.file.creation_time_epoch_millis()
+            # Files written before the field existed cannot be classified;
+            # keep them, matching the unpruned behaviour for legacy metadata.
+            if creation_time is not None and creation_time < self.file_creation_time_millis:
+                return False
         # Stage 1: partition predicate. The early manifest-reader filter
         # only sees ``(bucket, total_buckets)`` and never enforces
         # partition predicates, so this check is the sole partition gate
