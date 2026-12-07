@@ -51,12 +51,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -73,7 +76,7 @@ class SparseUpdateTableTest {
         Identifier id = Identifier.create("db", "t");
         try (Catalog catalog = createCatalog();
                 IOManager ioManager = new IOManagerImpl(warehouse.toString())) {
-            catalog.createTable(id, schema(format, deletionVectors), false);
+            catalog.createTable(id, schema(format, deletionVectors).build(), false);
             Table table = catalog.getTable(id);
             BatchWriteBuilder builder = table.newBatchWriteBuilder();
             try (BatchTableWrite write = builder.newWrite();
@@ -161,10 +164,64 @@ class SparseUpdateTableTest {
     }
 
     @Test
+    void testFilterMatchesMergedColumnsInUncompactedDeletionVectorFiles() throws Exception {
+        Identifier id = Identifier.create("db", "t");
+        try (Catalog catalog = createCatalog()) {
+            catalog.createTable(
+                    id,
+                    schema("parquet", true)
+                            .option("write-only", "true")
+                            .option("deletion-vectors.merge-on-read", "true")
+                            .build(),
+                    false);
+            Table table = catalog.getTable(id);
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite();
+                    BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(1, 10, 99, 88));
+                commit.commit(write.prepareCommit());
+            }
+
+            builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite();
+                    BatchTableCommit commit = builder.newCommit()) {
+                write.withWriteType(table.rowType().project(Arrays.asList("id", "a")));
+                write.write(GenericRow.of(1, 11));
+                commit.commit(write.prepareCommit());
+            }
+
+            PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+            assertThat(
+                            read(
+                                    table.newReadBuilder()
+                                            .withFilter(
+                                                    PredicateBuilder.and(
+                                                            predicates.equal(1, 11),
+                                                            predicates.equal(2, 99)))))
+                    .containsExactly(Arrays.asList(1, 11, 99, 88));
+        }
+    }
+
+    @Test
+    void testRecordLevelExpirationIsRejected() throws Exception {
+        Identifier id = Identifier.create("db", "t");
+        try (Catalog catalog = createCatalog()) {
+            Schema schema =
+                    schema("parquet", false)
+                            .column("ts", DataTypes.BIGINT(), null, "1")
+                            .option("record-level.expire-time", "1 d")
+                            .option("record-level.time-field", "ts")
+                            .build();
+            assertThatThrownBy(() -> catalog.createTable(id, schema, false))
+                    .hasMessageContaining("Sparse update does not support record-level expiration");
+        }
+    }
+
+    @Test
     void testExplicitNullOnRequiredColumnIsRejected() throws Exception {
         Identifier id = Identifier.create("db", "t");
         try (Catalog catalog = createCatalog()) {
-            catalog.createTable(id, schema("parquet", false), false);
+            catalog.createTable(id, schema("parquet", false).build(), false);
             Table table = catalog.getTable(id);
             try (BatchTableWrite write = table.newBatchWriteBuilder().newWrite()) {
                 assertThatThrownBy(
@@ -179,28 +236,77 @@ class SparseUpdateTableTest {
         }
     }
 
-    @Test
-    void testMergeOfInterleavedSequencesKeepsLatestValuePerColumn() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMergeOfInterleavedSequencesKeepsLatestValuePerColumn(boolean legacyMetadata) {
         RowType type = RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT());
-        MergeFunction<KeyValue> merge = SparseUpdateMergeFunction.factory(type).create();
-        merge.reset();
-        merge.add(upsert(10, 10, null, 8, 0));
-        merge.add(upsert(30, null, null, 9, 1));
-        KeyValue compacted = merge.getResult();
+        UUID writer = new UUID(0L, 1L);
+        KeyValue compacted =
+                legacyMetadata
+                        ? legacyCompactedUpdate()
+                        : merge(
+                                type,
+                                upsert(writer, 10, 10, null, 8, 0),
+                                upsert(writer, 30, null, null, 9, 1));
 
-        MergeFunction<KeyValue> nextMerge = SparseUpdateMergeFunction.factory(type).create();
-        nextMerge.reset();
-        nextMerge.add(upsert(20, 20, 20, 9, 0, 1));
-        nextMerge.add(compacted);
-
-        InternalRow result = nextMerge.getResult().value();
+        InternalRow result = merge(type, upsert(writer, 20, 20, 20, 9, 0, 1), compacted).value();
         assertThat(result.getInt(0)).isEqualTo(20);
         assertThat(result.isNullAt(1)).isTrue();
         assertThat(result.getInt(2)).isEqualTo(8);
     }
 
+    private static KeyValue legacyCompactedUpdate() {
+        byte[] metadata =
+                ByteBuffer.allocate(Long.BYTES + 2 * (Integer.BYTES + Long.BYTES))
+                        .putLong(10)
+                        .putInt(0)
+                        .putLong(10)
+                        .putInt(1)
+                        .putLong(30)
+                        .array();
+        return new KeyValue()
+                .replace(
+                        GenericRow.of(1), 30, RowKind.INSERT, GenericRow.of(10, null, 8, metadata));
+    }
+
+    @Test
+    void testCompactionKeepsTheSameWinnerWhenWritersShareASequence() {
+        RowType type = RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT());
+        UUID firstWriter = new UUID(0L, 1L);
+        UUID secondWriter = new UUID(0L, 2L);
+        UUID thirdWriter = new UUID(0L, 3L);
+        KeyValue first =
+                merge(
+                        type,
+                        upsert(firstWriter, 0, 10, null, 8, 0),
+                        upsert(firstWriter, 1, null, 100, 8, 1));
+        KeyValue second =
+                merge(
+                        type,
+                        upsert(secondWriter, 0, 20, null, 9, 0),
+                        upsert(secondWriter, 2, null, 200, 9, 1));
+        KeyValue third = upsert(thirdWriter, 3, null, 300, 10, 1);
+
+        InternalRow previous = merge(type, first, second, third).value();
+        InternalRow afterCompaction = merge(type, second, merge(type, first, third)).value();
+        for (InternalRow row : Arrays.asList(previous, afterCompaction)) {
+            assertThat(row.getInt(0)).isEqualTo(20);
+            assertThat(row.getInt(1)).isEqualTo(300);
+            assertThat(row.getInt(2)).isEqualTo(8);
+        }
+    }
+
+    private static KeyValue merge(RowType type, KeyValue... inputs) {
+        MergeFunction<KeyValue> merge = SparseUpdateMergeFunction.factory(type).create();
+        merge.reset();
+        for (KeyValue input : inputs) {
+            merge.add(input);
+        }
+        return merge.getResult();
+    }
+
     private static KeyValue upsert(
-            long sequence, Integer a, Integer b, int fallback, int... supplied) {
+            UUID writer, long sequence, Integer a, Integer b, int fallback, int... supplied) {
         BitSet fields = new BitSet();
         for (int field : supplied) {
             fields.set(field);
@@ -211,10 +317,13 @@ class SparseUpdateTableTest {
                         sequence,
                         RowKind.INSERT,
                         GenericRow.of(
-                                a, b, fallback, SparseUpdateMergeFunction.writeMetadata(fields)));
+                                a,
+                                b,
+                                fallback,
+                                SparseUpdateMergeFunction.writeMetadata(fields, writer)));
     }
 
-    private static Schema schema(String format, boolean deletionVectors) {
+    private static Schema.Builder schema(String format, boolean deletionVectors) {
         return Schema.newBuilder()
                 .column("id", DataTypes.INT().notNull())
                 .column("a", DataTypes.INT())
@@ -225,8 +334,7 @@ class SparseUpdateTableTest {
                 .option("bucket", "1")
                 .option("file.format", format)
                 .option("deletion-vectors.enabled", Boolean.toString(deletionVectors))
-                .option("num-sorted-run.compaction-trigger", "10")
-                .build();
+                .option("num-sorted-run.compaction-trigger", "10");
     }
 
     private Catalog createCatalog() throws Exception {

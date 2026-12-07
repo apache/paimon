@@ -294,10 +294,10 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
     }
 
     private List<ManifestEntry> filterWholeBucketAllFiles(List<ManifestEntry> entries) {
-        if (!deletionVectorsEnabled
-                && (mergeEngine == PARTIAL_UPDATE
-                        || mergeEngine == SPARSE_UPDATE
-                        || mergeEngine == AGGREGATE)) {
+        // A sparse row can satisfy a predicate only after values from overlapping files merge.
+        if (mergeEngine == SPARSE_UPDATE
+                || (!deletionVectorsEnabled
+                        && (mergeEngine == PARTIAL_UPDATE || mergeEngine == AGGREGATE))) {
             return entries;
         }
 
