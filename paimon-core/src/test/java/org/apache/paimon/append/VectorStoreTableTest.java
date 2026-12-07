@@ -40,6 +40,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.DataEvolutionTestBase;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
@@ -62,6 +63,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -839,6 +841,139 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
 
     private static BinaryVector vector(float value) {
         return BinaryVector.fromPrimitiveArray(new float[] {value, 0});
+    }
+
+    @Test
+    public void testIncrementalReadOfABlobColumnNextToAVectorColumn() throws Exception {
+        // A delta that writes b for rows [2, 3] and u for [0, 3] has no normal file. The blob
+        // reader must cover the whole group, or the vector values land on the wrong row ids.
+        createTableWithBlobAndVector();
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("u"), vectors(10, 4));
+        updateVectors(2, Collections.singletonList("b"), blobs("b2", "b3"));
+
+        ReadBuilder readBuilder = incrementalBlobAndVectorRead(table, base, base + 2);
+        assertBlobAndVectorRows(
+                readBuilder.newRead().createReader(readBuilder.newScan().plan()),
+                "null@10.0@0",
+                "null@11.0@1",
+                "b2@12.0@2",
+                "b3@13.0@3");
+
+        ReadBuilder ranged = readBuilder.withRowRanges(Collections.singletonList(new Range(0, 3)));
+        assertBlobAndVectorRows(
+                ranged.newRead().createReader(ranged.newScan().plan()),
+                "null@10.0@0",
+                "null@11.0@1",
+                "b2@12.0@2",
+                "b3@13.0@3");
+    }
+
+    @Test
+    public void testIncrementalReadOfABlobColumnWithAPartialVectorColumn() throws Exception {
+        // u is rewritten for rows [1, 2] after covering [0, 3], so the vector read is planned by
+        // range. The blob file covers only [2, 3] and must still span the group's rows.
+        createTableWithBlobAndVector();
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("u"), vectors(10, 4));
+        updateVectors(1, Collections.singletonList("u"), vectors(100, 2));
+        updateVectors(2, Collections.singletonList("b"), blobs("b2", "b3"));
+
+        ReadBuilder readBuilder = incrementalBlobAndVectorRead(table, base, base + 3);
+        assertBlobAndVectorRows(
+                readBuilder.newRead().createReader(readBuilder.newScan().plan()),
+                "null@10.0@0",
+                "null@100.0@1",
+                "b2@101.0@2",
+                "b3@13.0@3");
+
+        ReadBuilder ranged = readBuilder.withRowRanges(Collections.singletonList(new Range(1, 2)));
+        assertBlobAndVectorRows(
+                ranged.newRead().createReader(ranged.newScan().plan()),
+                "null@100.0@1",
+                "b2@101.0@2");
+    }
+
+    /** Creates a table (id, b BLOB, u VECTOR) and writes id for rows [0, 3]. */
+    private void createTableWithBlobAndVector() throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("b", DataTypes.BLOB())
+                        .column("u", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.VECTOR_FILE_FORMAT.key(), "json")
+                        .option(CoreOptions.FILE_COMPRESSION.key(), "none")
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        try (BatchTableWrite write =
+                        table.newBatchWriteBuilder()
+                                .newWrite()
+                                .withWriteType(
+                                        table.rowType().project(Collections.singletonList("id")));
+                BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            for (int i = 0; i < 4; i++) {
+                write.write(GenericRow.of(i));
+            }
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    private static ReadBuilder incrementalBlobAndVectorRead(
+            FileStoreTable table, long fromSnapshot, long toSnapshot) {
+        return table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.INCREMENTAL_BETWEEN.key(),
+                                fromSnapshot + "," + toSnapshot))
+                .newReadBuilder()
+                .withReadType(
+                        RowType.of(
+                                table.rowType().getField("b"),
+                                table.rowType().getField("u"),
+                                SpecialFields.ROW_ID));
+    }
+
+    private static InternalRow[] vectors(float start, int count) {
+        InternalRow[] rows = new InternalRow[count];
+        for (int i = 0; i < count; i++) {
+            rows[i] = GenericRow.of(vector(start + i));
+        }
+        return rows;
+    }
+
+    private static InternalRow[] blobs(String... values) {
+        InternalRow[] rows = new InternalRow[values.length];
+        for (int i = 0; i < values.length; i++) {
+            rows[i] = GenericRow.of(new BlobData(values[i].getBytes(StandardCharsets.UTF_8)));
+        }
+        return rows;
+    }
+
+    private static void assertBlobAndVectorRows(
+            RecordReader<InternalRow> reader, String... expected) throws IOException {
+        List<String> rows = new ArrayList<>();
+        try (RecordReader<InternalRow> closeable = reader) {
+            closeable.forEachRemaining(
+                    row ->
+                            rows.add(
+                                    (row.isNullAt(0)
+                                                    ? null
+                                                    : new String(
+                                                            row.getBlob(0).toData(),
+                                                            StandardCharsets.UTF_8))
+                                            + "@"
+                                            + (row.isNullAt(1)
+                                                    ? null
+                                                    : row.getVector(1).toFloatArray()[0])
+                                            + "@"
+                                            + row.getLong(2)));
+        }
+        assertThat(rows).containsExactly(expected);
     }
 
     private void updateVectors(long firstRowId, List<String> columns, InternalRow... rows)

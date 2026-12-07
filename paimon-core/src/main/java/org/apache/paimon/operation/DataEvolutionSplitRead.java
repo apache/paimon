@@ -407,6 +407,13 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             @Nullable BitmapIndexResult groupSelection,
             @Nullable FileMetadataCache metadataCache)
             throws IOException {
+        Range groupRowRange = groupRowRangeWithoutNormalFile(needMergeFiles);
+        // Without a normal file an unread blob bunch would take the group's row-tracking fields
+        // and open a blob file with a read type holding no blob field.
+        List<DataFileMeta> bunchFiles =
+                groupRowRange == null
+                        ? needMergeFiles
+                        : dropUnreadBlobFiles(needMergeFiles, readRowType);
         List<DataEvolutionVectorReadPlanner.ReadRange> vectorRanges =
                 DataEvolutionVectorReadPlanner.plan(
                         needMergeFiles,
@@ -420,11 +427,12 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         if (vectorRanges != null) {
             List<FieldBunch> nonVectorBunches =
                     splitFieldBunches(
-                            needMergeFiles.stream()
+                            bunchFiles.stream()
                                     .filter(file -> !isVectorStoreFile(file.fileName()))
                                     .collect(Collectors.toList()),
                             file -> schemaFetcher.apply(file.schemaId()).logicalRowType(),
-                            rowRanges != null);
+                            rowRanges != null,
+                            groupRowRange);
             List<Range> selectedRanges = Range.sortAndMergeOverlap(rowRanges, true);
             List<ReaderSupplier<InternalRow>> suppliers = new ArrayList<>();
             for (DataEvolutionVectorReadPlanner.ReadRange vectorRange : vectorRanges) {
@@ -460,7 +468,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
 
         List<FieldBunch> fieldsFiles =
                 splitFieldBunches(
-                        needMergeFiles,
+                        bunchFiles,
                         file -> {
                             checkArgument(
                                     isBlobFile(file.fileName())
@@ -468,7 +476,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                     "Only blob/vector-store files need to call this method.");
                             return schemaFetcher.apply(file.schemaId()).logicalRowType();
                         },
-                        rowRanges != null);
+                        rowRanges != null,
+                        groupRowRange);
 
         return createUnionReader(
                 fieldsFiles,
@@ -1963,11 +1972,19 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             List<DataFileMeta> needMergeFiles,
             Function<DataFileMeta, RowType> fileToRowType,
             boolean rowIdPushDown) {
+        return splitFieldBunches(needMergeFiles, fileToRowType, rowIdPushDown, null);
+    }
+
+    private static List<FieldBunch> splitFieldBunches(
+            List<DataFileMeta> needMergeFiles,
+            Function<DataFileMeta, RowType> fileToRowType,
+            boolean rowIdPushDown,
+            @Nullable Range groupRowRange) {
         List<FieldBunch> fieldsFiles = new ArrayList<>();
         Map<Integer, BlobFileBunch> blobBunchMap = new HashMap<>();
         Map<VectorStoreBunchKey, VectorFileBunch> vectorStoreBunchMap = new TreeMap<>();
         long rowCount = -1;
-        Range rowRange = null;
+        Range rowRange = groupRowRange;
         for (DataFileMeta file : needMergeFiles) {
             if (isBlobFile(file.fileName())) {
                 RowType rowType = fileToRowType.apply(file);
@@ -1990,6 +2007,9 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                 key -> new VectorFileBunch(expectedRowCount, rowIdPushDown))
                         .add(file);
             } else {
+                checkArgument(
+                        groupRowRange == null,
+                        "A row range should only be passed for a group without a normal file.");
                 // Normal file, just add it to the current merge split
                 fieldsFiles.add(new DataBunch(file));
                 rowCount = file.rowCount();
@@ -1999,6 +2019,57 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         fieldsFiles.addAll(blobBunchMap.values());
         fieldsFiles.addAll(vectorStoreBunchMap.values());
         return fieldsFiles;
+    }
+
+    /**
+     * Drops blob files that hold no read field. Their bunch would otherwise take the row-tracking
+     * fields of the group and open a blob file with a read type holding no blob field. Only called
+     * for a group without a normal file, where the bunch's row range comes from the parameter.
+     */
+    private List<DataFileMeta> dropUnreadBlobFiles(List<DataFileMeta> files, RowType readRowType) {
+        Set<Integer> readFieldIds =
+                readRowType.getFields().stream().map(DataField::id).collect(Collectors.toSet());
+        List<DataFileMeta> kept = new ArrayList<>(files.size());
+        for (DataFileMeta file : files) {
+            if (!isBlobFile(file.fileName())) {
+                kept.add(file);
+                continue;
+            }
+            RowType fileType =
+                    schemaFetcher
+                            .apply(file.schemaId())
+                            .dataFileSchema(file.writeCols())
+                            .logicalRowType();
+            if (fileType.getFields().stream().anyMatch(f -> readFieldIds.contains(f.id()))) {
+                kept.add(file);
+            }
+        }
+        // Keep the files when nothing would be left to build a bunch from, so the reader reports
+        // that a blob format needs a blob field instead of failing on an empty bunch list.
+        return kept.isEmpty() ? files : kept;
+    }
+
+    /**
+     * The row-id span of a group without a normal file, or null when the group has one or has no
+     * row. Blob and vector-store files may each cover only part of it, so a bunch built from them
+     * must fill the rest with placeholders.
+     */
+    @Nullable
+    private static Range groupRowRangeWithoutNormalFile(List<DataFileMeta> files) {
+        long from = Long.MAX_VALUE;
+        long to = Long.MIN_VALUE;
+        for (DataFileMeta file : files) {
+            if (!isBlobFile(file.fileName()) && !isVectorStoreFile(file.fileName())) {
+                return null;
+            }
+            if (file.rowCount() <= 0) {
+                continue;
+            }
+            Range range = file.nonNullRowIdRange();
+            from = Math.min(from, range.from);
+            to = Math.max(to, range.to);
+        }
+        return from > to ? null : new Range(from, to);
     }
 
     /** Files for partial field. */
@@ -2044,8 +2115,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
 
         final List<DataFileMeta> files;
         final List<Range> ranges;
-        // The normal file owns the logical rows; a Blob column added later may physically cover
-        // only a subset of that anchor range.
+        // The group's row range: the normal file's range, or the union of the blob and
+        // vector-store files' ranges when the group has no normal file.
         @Nullable final Range expectedRowRange;
         final boolean rowIdPushdown;
 
@@ -2077,7 +2148,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                 for (Range range : merged) {
                     Preconditions.checkState(
                             range.from >= expectedRowRange.from && range.to <= expectedRowRange.to,
-                            "Blob file range %s should be within normal file range %s.",
+                            "Blob file range %s should be within the group's row range %s.",
                             range,
                             expectedRowRange);
                 }

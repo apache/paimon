@@ -488,13 +488,13 @@ public class DataEvolutionReadTest {
     }
 
     @Test
-    void testBlobBunchRejectsRangeOutsideNormalFile() {
+    void testBlobBunchRejectsRangeOutsideGroupRowRange() {
         BlobFileBunch blobBunch = new BlobFileBunch(new Range(100, 109), false);
         blobBunch.add(createBlobFile("blob", 99, 2, 1));
 
         assertThatThrownBy(blobBunch::rowCount)
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("should be within normal file range");
+                .hasMessageContaining("should be within the group's row range");
     }
 
     @Test
