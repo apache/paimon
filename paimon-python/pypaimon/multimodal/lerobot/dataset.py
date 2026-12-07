@@ -586,9 +586,18 @@ class PaimonDatasetReader(ABC):
                     if item[key] is not None and key not in getattr(self, "_depth_keys", ()):
                         item[key] = self.image_transforms(item[key])
             if depth_units:
-                convert_image_depth_units(
-                    item, {key: unit for key, unit in depth_units.items() if item.get(key) is not None},
-                    self._depth_output_unit)
+                for key, unit in depth_units.items():
+                    value = item.get(key)
+                    if isinstance(value, list):
+                        converted_values = []
+                        for frame in value:
+                            entry = {key: frame}
+                            if frame is not None:
+                                convert_image_depth_units(entry, {key: unit}, self._depth_output_unit)
+                            converted_values.append(entry[key])
+                        item[key] = converted_values
+                    elif value is not None:
+                        convert_image_depth_units(item, {key: unit}, self._depth_output_unit)
             result.append(item)
         if return_batch:
             return _collate_lerobot_batch(result, video_windows)
@@ -1391,7 +1400,7 @@ def _load_source_dataset(table, tag_name, dataset_index, dataset_id, _group=None
             _widen_frame_feature(feature, field)
     for feature in info.get("features", {}).values():
         feature["shape"] = tuple(feature["shape"])
-    stats = _numpy_stats(json.loads(source["stats"])) if source["stats"] is not None else None
+    stats = json.loads(source["stats"]) if source["stats"] is not None else None
     control_offsets = {"index": frame_offset, "episode_index": episode_offset}
     if stats is not None and source.get(_READ_CONTROL_STATS_COLUMN):
         for singular in ("task", "subtask"):
@@ -1406,7 +1415,7 @@ def _load_source_dataset(table, tag_name, dataset_index, dataset_id, _group=None
             if len(offsets) == 1:
                 control_offsets[name] = offsets.pop()
     metadata = _PaimonLeRobotMetadata(
-        str(table.identifier), tag_name, info, stats, episodes, tasks, subtasks, datasets)
+        str(table.identifier), tag_name, info, None, episodes, tasks, subtasks, datasets)
     metadata.dataset_id = source["id"]
     metadata._stats_loader = partial(
         _local_source_stats, source, episodes_table,

@@ -17,10 +17,12 @@
 
 """LeRobot 0.7 Dataset facades for Paimon readers; imported on demand."""
 
+from bisect import bisect_right
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import MISSING, fields
 from functools import partial
+from itertools import accumulate
 import json
 import operator
 
@@ -101,6 +103,10 @@ class _DatasetMetadata(_PaimonLeRobotMetadata, LeRobotDatasetMetadata):
         self.root = None
         self._depth_output_unit = depth_output_unit
         self._depth_stats_pending = bool(self.depth_keys)
+        unsupported = set(self.depth_keys).intersection(self.video_keys)
+        if unsupported:
+            raise ValueError("Depth video decoding is not supported: %s. Use depth images."
+                             % ", ".join(sorted(unsupported)))
         _validate_depth_definitions(self.datasets or ())
 
     @property
@@ -109,11 +115,27 @@ class _DatasetMetadata(_PaimonLeRobotMetadata, LeRobotDatasetMetadata):
 
     @_PaimonLeRobotMetadata.stats.getter
     def stats(self):
+        pending = self.__dict__.get("_depth_stats_pending", False)
         stats = _PaimonLeRobotMetadata.stats.fget(self)
-        if self.__dict__.pop("_depth_stats_pending", False):
-            self.stats = None if stats is None else dict(stats)
-            self.rescale_depth_stats(self._depth_output_unit)
+        if pending and not self.__dict__.get("_depth_stats_scaling", False):
+            self.__dict__["_depth_stats_pending"] = True
+            self.__dict__["_depth_stats_scaling"] = True
+            self.__dict__["stats"] = None if stats is None else dict(stats)
+            try:
+                self.rescale_depth_stats(self._depth_output_unit)
+            except BaseException:
+                self.__dict__["stats"] = stats
+                raise
+            else:
+                self.__dict__.pop("_depth_stats_pending", None)
+            finally:
+                self.__dict__.pop("_depth_stats_scaling", None)
         return self.__dict__["stats"]
+
+    @stats.setter
+    def stats(self, value):
+        _PaimonLeRobotMetadata.stats.fset(self, value)
+        self.__dict__.pop("_depth_stats_pending", None)
 
 
 class _PaimonDatasetInit:
@@ -122,20 +144,23 @@ class _PaimonDatasetInit:
     def __init__(self, *args, depth_output_unit=DEFAULT_DEPTH_UNIT, **kwargs):
         if depth_output_unit not in (DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT):
             raise ValueError("depth_output_unit must be 'm' or 'mm'.")
+        external_reader = isinstance(args[0] if args else kwargs.get("table"), PaimonDatasetReader)
         self._paimon_init(*args, **kwargs)
-        if isinstance(self.reader.meta, _DatasetMetadata):
-            if self.reader.meta._depth_output_unit != depth_output_unit:
-                raise ValueError("Create a separate reader to change depth_output_unit.")
-            self.meta = self.reader.meta
-        else:
-            try:
+        try:
+            if isinstance(self.reader.meta, _DatasetMetadata):
+                if self.reader.meta._depth_output_unit != depth_output_unit:
+                    raise ValueError("Create a separate reader to change depth_output_unit.")
+                self.meta = self.reader.meta
+            else:
                 self.meta = _DatasetMetadata(self.reader.meta, depth_output_unit)
-            except BaseException:
+            depth_units = image_depth_units(self.meta)
+        except BaseException:
+            if not external_reader:
                 self.reader.close()
-                raise
+            raise
         self.reader.meta = self.meta
         self.reader._depth_keys = self.meta.depth_keys
-        self.reader._image_depth_units = image_depth_units(self.meta)
+        self.reader._image_depth_units = depth_units
         self.reader._depth_output_unit = depth_output_unit
         self.repo_id = self.reader.repo_id
         self.revision = self.meta.revision
@@ -223,6 +248,11 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
                     child.meta.subtasks is None or "subtask_index" not in child.features
                     for child in self._datasets):
                 self.disabled_features.add("subtask")
+            invalid_windows = self.disabled_features.intersection(delta_timestamps or {})
+            if invalid_windows:
+                raise ValueError("delta_timestamps references incompatible Multi features: %s"
+                                 % ", ".join(sorted(invalid_windows)))
+            self._frame_ends = list(accumulate(len(child) for child in self._datasets))
             self.set_image_transforms(image_transforms)
             resources.pop_all()
 
@@ -250,6 +280,10 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
         return self._stats
 
     @property
+    def video(self):
+        return bool(self.video_frame_keys)
+
+    @property
     def depth_output_unit(self):
         return self._depth_output_unit
 
@@ -262,16 +296,34 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
         for child in self._datasets:
             child.return_uint8 = value
 
-    def __getitem__(self, index):
+    def _normalize_index(self, index):
         index = operator.index(index)
         if index < 0:
             index += len(self)
         if index < 0 or index >= len(self):
             raise IndexError("Index out of bounds.")
-        return super().__getitem__(index)
+        return index
+
+    def __getitem__(self, index):
+        return super().__getitem__(self._normalize_index(index))
 
     def get_items(self, indices):
-        return [self[index] for index in indices]
+        import torch
+
+        indices = [self._normalize_index(index) for index in indices]
+        groups = {}
+        for position, index in enumerate(indices):
+            child = bisect_right(self._frame_ends, index)
+            start = self._frame_ends[child - 1] if child else 0
+            groups.setdefault(child, []).append((position, index - start))
+        result = [None] * len(indices)
+        for child, positions in groups.items():
+            items = self._datasets[child].__getitems__([index for _, index in positions])
+            for (position, _), item in zip(positions, items):
+                item = {key: value for key, value in item.items() if key not in self.disabled_features}
+                item["dataset_index"] = torch.tensor(child)
+                result[position] = item
+        return result
 
     __getitems__ = get_items
 

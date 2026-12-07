@@ -514,3 +514,125 @@ def test_official_multi_reads_legacy_episode_table(tmp_path):
         for index in range(len(single)):
             assert dataset[index]["index"].item() == single[index]["index"].item()
             assert dataset[index]["dataset_index"].item() == 0
+
+
+def test_official_multi_batches_each_child_once(tmp_path):
+    from contextlib import ExitStack
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", [source(tmp_path / "a"), source(tmp_path / "b")])
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as dataset, ExitStack() as stack:
+        reads = [stack.enter_context(patch.object(child.reader, "get_items", wraps=child.reader.get_items))
+                 for child in dataset._datasets]
+        result = dataset.get_items([6, 0, -1, 6, 4])
+        assert [row["dataset_index"].item() for row in result] == [1, 0, 1, 1, 0]
+        assert [row["index"].item() for row in result] == [1, 0, 4, 1, 4]
+        reads[0].assert_called_once_with([0, 4])
+        reads[1].assert_called_once_with([1, 4, 1])
+        for read in reads:
+            read.reset_mock()
+        batch = next(iter(DataLoader(dataset, batch_size=10)))
+        assert batch["dataset_index"].tolist() == [0] * 5 + [1] * 5
+        for read in reads:
+            read.assert_called_once_with(list(range(5)))
+        assert dataset.get_items([]) == []
+
+
+def test_official_multi_rejects_disabled_time_windows(tmp_path):
+    from pypaimon.tests.lerobot_aggregate_test import add_frame_feature
+
+    inputs = [source(tmp_path / "a"), source(tmp_path / "b")]
+    for uri, size in zip(inputs, (2, 3)):
+        add_frame_feature(uri, "joints", "float32", [[1.] * size] * 5, shape=(size,))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs)
+    with pytest.raises(ValueError, match="delta_timestamps.*joints"):
+        pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"),
+                                     delta_timestamps={"joints": [-.1, 0., .1]})
+
+
+@pytest.mark.parametrize("stored_unit,output_unit,expected", [("m", "mm", 1000.), ("mm", "m", 1.)])
+def test_official_nullable_depth_windows(tmp_path, stored_unit, output_unit, expected):
+    uri = _depth_source(tmp_path / "input", stored_unit)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), depth_output_unit=output_unit,
+                                         delta_timestamps={"depth": [-.1, 0., .1]})) as dataset:
+        read = dataset.reader._frame_rows.read_indices
+
+        def nullable_read(indices, columns):
+            data = read(indices, columns)
+            if "depth" in columns:
+                values = data["depth"].to_pylist()
+                for position, index in enumerate(data["index"].to_pylist()):
+                    if index == 1:
+                        values[position] = None
+                data = data.set_column(data.schema.get_field_index("depth"), data.schema.field("depth"),
+                                       pa.array(values, type=data.schema.field("depth").type))
+            return data
+
+        with patch.object(dataset.reader._frame_rows, "read_indices", side_effect=nullable_read):
+            for item in dataset.__getitems__([0, 0]):
+                window = item["depth"]
+                assert len(window) == 3
+                assert window[2] is None
+                assert window[0].flatten().tolist() == [expected] * 6
+                assert window[1].flatten().tolist() == [expected] * 6
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_official_depth_video_rejected_without_closing_external_reader(tmp_path, external):
+    from pypaimon.multimodal.lerobot.dataset import _PaimonTableDatasetReader
+    from pypaimon.multimodal.lerobot.dataset_adapter import PaimonLeRobotDataset
+
+    uri = source(tmp_path / "input", video=True)
+    path = tmp_path / "input/meta/info.json"
+    info = json.loads(path.read_text())
+    info["features"]["camera"]["info"] = {"is_depth_map": True, "depth_unit": "m"}
+    path.write_text(json.dumps(info))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    table = conn.get_table("robot_frames")
+    reader = _PaimonTableDatasetReader(table, video_backend="pyav")
+    try:
+        with patch.object(reader, "close", wraps=reader.close) as close, \
+                patch.object(PaimonLeRobotDataset, "_reader_class", return_value=reader):
+            with pytest.raises(ValueError, match="Depth video decoding is not supported.*camera"):
+                PaimonLeRobotDataset(table=reader if external else table)
+            assert close.call_count == (0 if external else 1)
+    finally:
+        reader.close()
+
+
+def test_official_depth_stats_retry_and_lazy_storage(tmp_path):
+    uri = _depth_source(tmp_path / "input", "m")
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))) as dataset:
+        meta = dataset.meta
+        assert meta.__dict__["stats"] is None
+        assert "_stats_loader" in meta.__dict__
+        rescale = meta.rescale_depth_stats
+
+        def fail_after_scaling(unit):
+            rescale(unit)
+            raise ValueError("injected scaling failure")
+
+        with patch.object(meta, "rescale_depth_stats", side_effect=fail_after_scaling):
+            with pytest.raises(ValueError, match="injected scaling failure"):
+                _ = meta.stats
+        np.testing.assert_allclose(meta.stats["depth"]["mean"], [[[3000.]]])
+        np.testing.assert_allclose(meta.stats["depth"]["mean"], [[[3000.]]])
+        meta._depth_stats_pending = True
+        meta.stats = {"replacement": {}}
+        assert meta.stats == {"replacement": {}}
+        assert "_depth_stats_pending" not in meta.__dict__
+
+
+def test_official_multi_video_matches_enabled_features(tmp_path):
+    inputs = [source(tmp_path / "a", video=True), source(tmp_path / "b")]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs)
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as dataset:
+        assert dataset.video_frame_keys == []
+        assert not dataset.video

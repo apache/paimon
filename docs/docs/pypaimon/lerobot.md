@@ -300,10 +300,11 @@ Each source retains its feature definitions and statistics in `_datasets`.
 For a group with differing tensor shapes or component names, use
 `PaimonLeRobotDataset(table, dataset_index=N)` to read one source. This uses
 the selected Dataset's feature shapes, names, and statistics while preserving
-the group's frame indices and Episode ordinals. Both source and whole-group
+source-local frame indices and Episode IDs. Both source and whole-group
 training reads return widened numeric columns in the table's dtype. The
-source dtype remains available in `_datasets.info`. Whole-group training reads
-require compatible feature definitions.
+source dtype remains available in `_datasets.info`. LeRobot 0.7 Multi reads
+exclude incompatible features; the legacy combined view requires compatible
+feature definitions.
 
 Readers return `None` for missing features. The built-in training batch reader
 keeps columns containing missing features as lists with `None` entries; fully
@@ -634,7 +635,10 @@ retains its legacy combined view.
 
 On LeRobot 0.7, depth images and statistics use `depth_output_unit="mm"` by
 default; pass `"m"` for meters. Multi reads normalize each source before merging
-statistics; a shared column cannot mix depth and ordinary images.
+statistics; a shared column cannot mix depth and ordinary images. Depth videos
+are not supported. Time windows must reference enabled Multi features.
+Multi `fps` and `tolerance_s` follow LeRobot: `fps` is the first source's rate and
+`tolerance_s` is `1 / fps - 1e-4`. Reads use each child's FPS and configured tolerance.
 
 ```python
 from pypaimon.multimodal import PaimonLeRobotDataset, PaimonMultiLeRobotDataset
