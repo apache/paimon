@@ -97,10 +97,9 @@ INSERT INTO profiles (id, city, score) VALUES (1, 'London', 25);
 INSERT INTO profiles (id, city) VALUES (1, CAST(NULL AS STRING)), (2, 'Paris');
 ```
 
-The engine uses Paimon's internal record ordering. For equal sequences in newly written
-records, a stable writer identifier determines the winner across compactions. The engine
-supports upserts through the write paths above. Record-level expiration, sequence configuration,
-and row retractions are unsupported.
+The engine uses Paimon's internal record ordering. Updates to the same field with equal sequences
+follow the merge order. The engine supports upserts through the write paths above. Record-level
+expiration, sequence configuration, and row retractions are unsupported.
 
 ## Streaming Results
 

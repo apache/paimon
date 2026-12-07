@@ -59,7 +59,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
-import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -238,62 +237,43 @@ class SparseUpdateTableTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testMergeOfInterleavedSequencesKeepsLatestValuePerColumn(boolean legacyMetadata) {
+    void testMergeOfInterleavedSequencesKeepsLatestValuePerColumn(boolean draftMetadata) {
         RowType type = RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT());
-        UUID writer = new UUID(0L, 1L);
         KeyValue compacted =
-                legacyMetadata
-                        ? legacyCompactedUpdate()
-                        : merge(
-                                type,
-                                upsert(writer, 10, 10, null, 8, 0),
-                                upsert(writer, 30, null, null, 9, 1));
+                draftMetadata
+                        ? draftCompactedUpdate()
+                        : merge(type, upsert(10, 10, null, 8, 0), upsert(30, null, null, 9, 1));
+        KeyValue update = draftMetadata ? draftRawUpdate() : upsert(20, 20, 20, 9, 0, 1);
 
-        InternalRow result = merge(type, upsert(writer, 20, 20, 20, 9, 0, 1), compacted).value();
+        InternalRow result = merge(type, update, compacted).value();
         assertThat(result.getInt(0)).isEqualTo(20);
         assertThat(result.isNullAt(1)).isTrue();
         assertThat(result.getInt(2)).isEqualTo(8);
     }
 
-    private static KeyValue legacyCompactedUpdate() {
-        byte[] metadata =
-                ByteBuffer.allocate(Long.BYTES + 2 * (Integer.BYTES + Long.BYTES))
-                        .putLong(10)
-                        .putInt(0)
-                        .putLong(10)
-                        .putInt(1)
-                        .putLong(30)
-                        .array();
-        return new KeyValue()
-                .replace(
-                        GenericRow.of(1), 30, RowKind.INSERT, GenericRow.of(10, null, 8, metadata));
+    private static KeyValue draftCompactedUpdate() {
+        ByteBuffer metadata =
+                ByteBuffer.allocate(4 * Long.BYTES + 2 * (Integer.BYTES + 3 * Long.BYTES));
+        metadata.putLong(-3L);
+        putDraftVersion(metadata, 10);
+        putDraftVersion(metadata.putInt(0), 10);
+        putDraftVersion(metadata.putInt(1), 30);
+        return upsertWithMetadata(30, 10, null, 8, metadata.array());
     }
 
-    @Test
-    void testCompactionKeepsTheSameWinnerWhenWritersShareASequence() {
-        RowType type = RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT());
-        UUID firstWriter = new UUID(0L, 1L);
-        UUID secondWriter = new UUID(0L, 2L);
-        UUID thirdWriter = new UUID(0L, 3L);
-        KeyValue first =
-                merge(
-                        type,
-                        upsert(firstWriter, 0, 10, null, 8, 0),
-                        upsert(firstWriter, 1, null, 100, 8, 1));
-        KeyValue second =
-                merge(
-                        type,
-                        upsert(secondWriter, 0, 20, null, 9, 0),
-                        upsert(secondWriter, 2, null, 200, 9, 1));
-        KeyValue third = upsert(thirdWriter, 3, null, 300, 10, 1);
+    private static KeyValue draftRawUpdate() {
+        byte[] metadata =
+                ByteBuffer.allocate(3 * Long.BYTES + 1)
+                        .putLong(-2L)
+                        .putLong(7L)
+                        .putLong(11L)
+                        .put((byte) 0b11)
+                        .array();
+        return upsertWithMetadata(20, 20, 20, 9, metadata);
+    }
 
-        InternalRow previous = merge(type, first, second, third).value();
-        InternalRow afterCompaction = merge(type, second, merge(type, first, third)).value();
-        for (InternalRow row : Arrays.asList(previous, afterCompaction)) {
-            assertThat(row.getInt(0)).isEqualTo(20);
-            assertThat(row.getInt(1)).isEqualTo(300);
-            assertThat(row.getInt(2)).isEqualTo(8);
-        }
+    private static void putDraftVersion(ByteBuffer metadata, long sequence) {
+        metadata.putLong(sequence).putLong(7L).putLong(11L);
     }
 
     private static KeyValue merge(RowType type, KeyValue... inputs) {
@@ -306,21 +286,23 @@ class SparseUpdateTableTest {
     }
 
     private static KeyValue upsert(
-            UUID writer, long sequence, Integer a, Integer b, int fallback, int... supplied) {
+            long sequence, Integer a, Integer b, int fallback, int... supplied) {
         BitSet fields = new BitSet();
         for (int field : supplied) {
             fields.set(field);
         }
+        return upsertWithMetadata(
+                sequence, a, b, fallback, SparseUpdateMergeFunction.writeMetadata(fields));
+    }
+
+    private static KeyValue upsertWithMetadata(
+            long sequence, Integer a, Integer b, int fallback, byte[] metadata) {
         return new KeyValue()
                 .replace(
                         GenericRow.of(1),
                         sequence,
                         RowKind.INSERT,
-                        GenericRow.of(
-                                a,
-                                b,
-                                fallback,
-                                SparseUpdateMergeFunction.writeMetadata(fields, writer)));
+                        GenericRow.of(a, b, fallback, metadata));
     }
 
     private static Schema.Builder schema(String format, boolean deletionVectors) {

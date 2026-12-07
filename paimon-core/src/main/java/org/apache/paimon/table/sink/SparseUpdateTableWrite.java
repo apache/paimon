@@ -38,7 +38,6 @@ import java.util.BitSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -119,7 +118,6 @@ public class SparseUpdateTableWrite extends TableWriteImpl<KeyValue> {
 
         private final RowType rowType;
         private final Set<String> routingFields;
-        private final UUID writerId = UUID.randomUUID();
         private final KeyValue kv = new KeyValue();
         private final JoinedRow value = new JoinedRow();
 
@@ -178,9 +176,7 @@ public class SparseUpdateTableWrite extends TableWriteImpl<KeyValue> {
             inputGetters = createFieldGetters(inputType.getFieldTypes());
             inputToTable = fieldMapping;
             expanded = expandedRow;
-            metadata =
-                    GenericRow.of(
-                            SparseUpdateMergeFunction.writeMetadata(suppliedFields, writerId));
+            metadata = GenericRow.of(SparseUpdateMergeFunction.writeMetadata(suppliedFields));
             identityProjection = rowType.getFieldNames().equals(inputType.getFieldNames());
         }
 

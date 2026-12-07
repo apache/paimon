@@ -40,7 +40,6 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 import static org.apache.paimon.KeyValue.UNKNOWN_SEQUENCE;
 import static org.apache.paimon.utils.InternalRowUtils.createFieldGetters;
@@ -49,13 +48,12 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 /** Merges primary-key upserts by the latest write to each supplied field, including null writes. */
 public class SparseUpdateMergeFunction implements MergeFunction<KeyValue> {
 
-    // A raw row stores its writer ID and a bitmap. A merged row stores the creation version
-    // and (field ID, version) pairs. A version contains the internal sequence and writer ID.
-    private static final long RAW_WITH_WRITER = -2L;
-    private static final long MERGED_WITH_WRITER = -3L;
-    private static final UUID LEGACY_WRITER = new UUID(0L, 0L);
-    private static final int WRITER_ID_BYTES = 2 * Long.BYTES;
+    // An earlier draft included a 128-bit writer ID in each version.
+    private static final long DRAFT_RAW_WITH_WRITER = -2L;
+    private static final long DRAFT_MERGED_WITH_WRITER = -3L;
 
+    // Raw rows store UNKNOWN_SEQUENCE and a bitmap. Merged rows store the creation sequence
+    // followed by (field ID, sequence) pairs.
     private static final DataField UPDATE_COLUMNS =
             new DataField(Integer.MAX_VALUE - 6, "_SPARSE_UPDATE", DataTypes.BYTES().notNull());
 
@@ -63,12 +61,12 @@ public class SparseUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final InternalRow.FieldGetter[] getters;
     private final int[] fieldIds;
     private final Map<Integer, Integer> fieldPositions;
-    private final WriteVersion[] latestFieldVersions;
+    private final long[] latestFieldSequences;
     private final KeyValue result = new KeyValue();
 
     private InternalRow key;
     private GenericRow value;
-    private WriteVersion creationVersion;
+    private long creationSequence;
     private long latestSequence;
 
     private SparseUpdateMergeFunction(RowType valueType) {
@@ -80,7 +78,7 @@ public class SparseUpdateMergeFunction implements MergeFunction<KeyValue> {
         this.getters = createFieldGetters(valueType.getFieldTypes().subList(0, metadataIndex));
         this.fieldIds = new int[metadataIndex];
         this.fieldPositions = new HashMap<>();
-        this.latestFieldVersions = new WriteVersion[metadataIndex];
+        this.latestFieldSequences = new long[metadataIndex];
         for (int i = 0; i < fields.size(); i++) {
             fieldIds[i] = fields.get(i).id();
             fieldPositions.put(fieldIds[i], i);
@@ -91,9 +89,9 @@ public class SparseUpdateMergeFunction implements MergeFunction<KeyValue> {
     public void reset() {
         key = null;
         value = new GenericRow(metadataIndex + 1);
-        creationVersion = null;
+        creationSequence = Long.MAX_VALUE;
         latestSequence = UNKNOWN_SEQUENCE;
-        Arrays.fill(latestFieldVersions, null);
+        Arrays.fill(latestFieldSequences, UNKNOWN_SEQUENCE);
     }
 
     @Override
@@ -104,24 +102,25 @@ public class SparseUpdateMergeFunction implements MergeFunction<KeyValue> {
         InternalRow input = kv.value();
         ByteBuffer metadata = ByteBuffer.wrap(input.getBinary(metadataIndex));
         long header = metadata.getLong();
-        boolean original = header == RAW_WITH_WRITER || header == UNKNOWN_SEQUENCE;
-        boolean versioned = header == RAW_WITH_WRITER || header == MERGED_WITH_WRITER;
-        WriteVersion incomingCreation;
+        boolean original = header == UNKNOWN_SEQUENCE || header == DRAFT_RAW_WITH_WRITER;
+        int writerIdBytes =
+                header == DRAFT_RAW_WITH_WRITER || header == DRAFT_MERGED_WITH_WRITER
+                        ? 2 * Long.BYTES
+                        : 0;
+        long incomingCreationSequence = header;
         if (original) {
-            incomingCreation = WriteVersion.read(kv.sequenceNumber(), metadata, versioned);
-        } else if (versioned) {
-            incomingCreation = WriteVersion.read(metadata.getLong(), metadata, true);
-        } else {
-            // The initial draft stored an unversioned creation sequence directly in the header.
-            incomingCreation = new WriteVersion(header, LEGACY_WRITER);
+            incomingCreationSequence = kv.sequenceNumber();
+        } else if (header == DRAFT_MERGED_WITH_WRITER) {
+            incomingCreationSequence = metadata.getLong();
         }
+        metadata.position(metadata.position() + writerIdBytes);
 
         // Unwritten values come from the first upsert's defaults. Keep their original
-        // version independently of the latest update to the row.
-        if (creationVersion == null || incomingCreation.compareTo(creationVersion) < 0) {
-            creationVersion = incomingCreation;
+        // sequence independently of the latest update to the row.
+        if (incomingCreationSequence < creationSequence) {
+            creationSequence = incomingCreationSequence;
             for (int i = 0; i < fieldIds.length; i++) {
-                if (latestFieldVersions[i] == null) {
+                if (latestFieldSequences[i] == UNKNOWN_SEQUENCE) {
                     value.setField(i, getters[i].getFieldOrNull(input));
                 }
             }
@@ -131,24 +130,24 @@ public class SparseUpdateMergeFunction implements MergeFunction<KeyValue> {
             BitSet suppliedFields = BitSet.valueOf(metadata);
             for (int i = 0; i < fieldIds.length; i++) {
                 if (suppliedFields.get(fieldIds[i])) {
-                    updateField(input, i, incomingCreation);
+                    updateField(input, i, kv.sequenceNumber());
                 }
             }
         } else {
             while (metadata.hasRemaining()) {
                 Integer position = fieldPositions.get(metadata.getInt());
-                WriteVersion version = WriteVersion.read(metadata.getLong(), metadata, versioned);
+                long sequence = metadata.getLong();
+                metadata.position(metadata.position() + writerIdBytes);
                 if (position != null) {
-                    updateField(input, position, version);
+                    updateField(input, position, sequence);
                 }
             }
         }
     }
 
-    private void updateField(InternalRow input, int position, WriteVersion version) {
-        WriteVersion previous = latestFieldVersions[position];
-        if (previous == null || version.compareTo(previous) >= 0) {
-            latestFieldVersions[position] = version;
+    private void updateField(InternalRow input, int position, long sequence) {
+        if (sequence >= latestFieldSequences[position]) {
+            latestFieldSequences[position] = sequence;
             value.setField(position, getters[position].getFieldOrNull(input));
         }
     }
@@ -160,23 +159,17 @@ public class SparseUpdateMergeFunction implements MergeFunction<KeyValue> {
             return null;
         }
         int suppliedCount = 0;
-        for (WriteVersion version : latestFieldVersions) {
-            if (version != null) {
+        for (long sequence : latestFieldSequences) {
+            if (sequence != UNKNOWN_SEQUENCE) {
                 suppliedCount++;
             }
         }
         ByteBuffer metadata =
-                ByteBuffer.allocate(
-                        Long.BYTES
-                                + WriteVersion.BYTES
-                                + suppliedCount * (Integer.BYTES + WriteVersion.BYTES));
-        metadata.putLong(MERGED_WITH_WRITER);
-        creationVersion.writeTo(metadata);
+                ByteBuffer.allocate(Long.BYTES + suppliedCount * (Integer.BYTES + Long.BYTES));
+        metadata.putLong(creationSequence);
         for (int i = 0; i < fieldIds.length; i++) {
-            WriteVersion version = latestFieldVersions[i];
-            if (version != null) {
-                metadata.putInt(fieldIds[i]);
-                version.writeTo(metadata);
+            if (latestFieldSequences[i] != UNKNOWN_SEQUENCE) {
+                metadata.putInt(fieldIds[i]).putLong(latestFieldSequences[i]);
             }
         }
         value.setField(metadataIndex, metadata.array());
@@ -188,48 +181,13 @@ public class SparseUpdateMergeFunction implements MergeFunction<KeyValue> {
         return false;
     }
 
-    /** Original writes share a version across all supplied fields. */
-    public static byte[] writeMetadata(BitSet suppliedFields, UUID writerId) {
+    /** Original writes share one sequence across all supplied fields. */
+    public static byte[] writeMetadata(BitSet suppliedFields) {
         byte[] bitmap = suppliedFields.toByteArray();
-        return ByteBuffer.allocate(Long.BYTES + WRITER_ID_BYTES + bitmap.length)
-                .putLong(RAW_WITH_WRITER)
-                .putLong(writerId.getMostSignificantBits())
-                .putLong(writerId.getLeastSignificantBits())
+        return ByteBuffer.allocate(Long.BYTES + bitmap.length)
+                .putLong(UNKNOWN_SEQUENCE)
                 .put(bitmap)
                 .array();
-    }
-
-    private static class WriteVersion implements Comparable<WriteVersion> {
-
-        private static final int BYTES = Long.BYTES + WRITER_ID_BYTES;
-
-        private final long sequence;
-        private final UUID writer;
-
-        private WriteVersion(long sequence, UUID writer) {
-            this.sequence = sequence;
-            this.writer = writer;
-        }
-
-        private static WriteVersion read(long sequence, ByteBuffer metadata, boolean versioned) {
-            UUID writer =
-                    versioned ? new UUID(metadata.getLong(), metadata.getLong()) : LEGACY_WRITER;
-            return new WriteVersion(sequence, writer);
-        }
-
-        private void writeTo(ByteBuffer metadata) {
-            metadata.putLong(sequence)
-                    .putLong(writer.getMostSignificantBits())
-                    .putLong(writer.getLeastSignificantBits());
-        }
-
-        @Override
-        public int compareTo(WriteVersion other) {
-            int order = Long.compare(sequence, other.sequence);
-            // Writers may assign the same sequence to different events. Keep their tie-break
-            // independent of the order in which compacted records reach the merge function.
-            return order != 0 ? order : writer.compareTo(other.writer);
-        }
     }
 
     public static RowType storageType(RowType rowType) {
