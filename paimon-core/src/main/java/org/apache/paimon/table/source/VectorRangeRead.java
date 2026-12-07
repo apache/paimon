@@ -114,17 +114,15 @@ public final class VectorRangeRead implements Serializable {
             @Nullable PartitionPredicate partitionFilter,
             @Nullable Predicate filter,
             @Nullable Snapshot snapshot) {
-        validateScanOptions(table, options, snapshot);
+        Options effective = new Options(table.options(), options);
+        validateScanOptions(effective, snapshot);
         this.table = table;
         this.vectorColumn = vectorColumn;
         this.vector = vector == null ? null : vector.clone();
         this.distanceRange = distanceRange;
         this.options = new HashMap<>(options);
-        Map<String, String> effective = new HashMap<>(table.options());
-        effective.putAll(options);
-        Options configured = Options.fromMap(effective);
-        if (!configured.contains(CoreOptions.VECTOR_INDEX_SEARCH_MODE)
-                && !configured.contains(CoreOptions.GLOBAL_INDEX_SEARCH_MODE)) {
+        if (!effective.contains(CoreOptions.VECTOR_INDEX_SEARCH_MODE)
+                && !effective.contains(CoreOptions.GLOBAL_INDEX_SEARCH_MODE)) {
             this.options.put(
                     CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(),
                     CoreOptions.GlobalIndexSearchMode.DETAIL.toString());
@@ -134,16 +132,10 @@ public final class VectorRangeRead implements Serializable {
         this.snapshot = snapshot;
     }
 
-    private static void validateScanOptions(
-            FileStoreTable table,
-            Map<String, String> queryOptions,
-            @Nullable Snapshot pinnedSnapshot) {
+    private static void validateScanOptions(Options effective, @Nullable Snapshot pinnedSnapshot) {
         if (pinnedSnapshot != null) {
             return;
         }
-        Map<String, String> merged = new HashMap<>(table.options());
-        merged.putAll(queryOptions);
-        Options effective = Options.fromMap(merged);
         for (ConfigOption<?> unsupported :
                 Arrays.<ConfigOption<?>>asList(
                         CoreOptions.INCREMENTAL_BETWEEN,
@@ -205,15 +197,23 @@ public final class VectorRangeRead implements Serializable {
 
     /** Plans independent tasks from table metadata. Index files are opened during execution. */
     public List<Task> plan() {
-        validateScanOptions(table, options, snapshot);
+        Options effective = new Options(table.options(), options);
+        validateScanOptions(effective, snapshot);
+        Snapshot plannedSnapshot =
+                snapshot != null
+                        ? snapshot
+                        : TimeTravelUtil.tryTravelToSnapshot(
+                                        effective, table.snapshotManager(), table.tagManager())
+                                .orElseGet(() -> table.latestSnapshot().orElse(null));
+        if (plannedSnapshot == null) {
+            return Collections.emptyList();
+        }
         DataEvolutionVectorScan.ScanPlan plan =
-                new DataEvolutionVectorScan(
-                                table, partitionFilter, null, vectorColumn, options, snapshot)
-                        .scanWithIndexFiles();
+                new DataEvolutionVectorScan(table, partitionFilter, null, vectorColumn, options)
+                        .scanWithIndexFiles(plannedSnapshot);
         if (plan.splits().isEmpty()) {
             return Collections.emptyList();
         }
-        Snapshot plannedSnapshot = checkNotNull(plan.snapshot(), "Missing vector range snapshot.");
         List<Source> sources = new ArrayList<>();
         for (VectorSearchSplit split : plan.splits()) {
             if (split instanceof IndexVectorSearchSplit) {

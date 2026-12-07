@@ -443,6 +443,38 @@ public class VectorSearchBuilderTest extends TableTestBase {
     }
 
     @Test
+    public void testRangeSnapshotOptionDoesNotChangeTopKSnapshots() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(10, new GenericArray(new float[] {0, 0})));
+        String firstSnapshot = String.valueOf(table.snapshotManager().latestSnapshotId());
+        write(table, GenericRow.of(20, new GenericArray(new float[] {0, 0})));
+        long latestSnapshot = table.snapshotManager().latestSnapshotId();
+
+        VectorSearchBuilder builder =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withVector(new float[] {0, 0})
+                        .withOption(CoreOptions.SCAN_SNAPSHOT_ID.key(), firstSnapshot);
+        assertThat(builder.newVectorScan().scan().snapshot().id()).isEqualTo(latestSnapshot);
+        BatchVectorSearchBuilder batch =
+                table.newBatchVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withOption(CoreOptions.SCAN_SNAPSHOT_ID.key(), firstSnapshot);
+        assertThat(batch.newVectorScan().scan().snapshot().id()).isEqualTo(latestSnapshot);
+
+        VectorRangeRead range = builder.newVectorRangeRead(atMost(0.5));
+        RowType projection = table.rowType().project(Collections.singletonList("id"));
+        List<Integer> ids = new ArrayList<>();
+        for (VectorRangeRead.Task task : range.plan()) {
+            try (RecordReader<InternalRow> reader = range.createReader(task, projection)) {
+                reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+            }
+        }
+        assertThat(ids).containsExactly(10);
+    }
+
+    @Test
     public void testRangeReadsExpiredNumberedSnapshotFromTag() throws Exception {
         catalog.createTable(identifier(), schemaDefault(), false);
         FileStoreTable table = getTableDefault();

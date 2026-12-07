@@ -440,11 +440,6 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
     public boolean visitBatchVectorRangeSearch(
             BatchVectorRangeSearch search, BatchVectorRangeSearch.Consumer consumer)
             throws IOException {
-        return visitRangeShards(search, new RangeDelivery(consumer));
-    }
-
-    private boolean visitRangeShards(BatchVectorRangeSearch search, RangeDelivery delivery)
-            throws IOException {
         if (VectorIndexUtils.isMultiVector(fieldType)) {
             return false;
         }
@@ -452,21 +447,18 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
         if (vectorCount == 0 || (include != null && include.isEmpty())) {
             return true;
         }
+        RangeDelivery delivery = new RangeDelivery(consumer);
         RangeFilters filters = new RangeFilters(include, shardFilter != null);
         int probes = rangeProbes(search.options());
         float[][] vectors = search.vectors();
-        // Deliver callbacks on the caller so a slow consumer cannot occupy the shared index pool.
+        // Search shards synchronously so callbacks do not occupy the shared index pool.
         if (probes == routing.nlist()) {
             RangeQueries queries = new RangeQueries(vectors);
             for (List<CentroidIndexFile> centerShards : shards.values()) {
                 for (CentroidIndexFile shard : centerShards) {
-                    visitRangeShard(shard, search, queries, filters, delivery, delivery);
-                    if (delivery.stopped) {
-                        break;
+                    if (!visitRangeShard(shard, search, queries, filters, delivery)) {
+                        return delivery.unsupportedShard();
                     }
-                }
-                if (delivery.stopped) {
-                    break;
                 }
             }
         } else {
@@ -495,32 +487,27 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                 BatchVectorRangeSearch.Consumer mapped =
                         (i, rows, scores) -> delivery.accept(queryIndices.get(i), rows, scores);
                 for (CentroidIndexFile shard : shards.get(center)) {
-                    visitRangeShard(shard, search, queries, filters, delivery, mapped);
-                    if (delivery.stopped) {
-                        break;
+                    if (!visitRangeShard(shard, search, queries, filters, mapped)) {
+                        return delivery.unsupportedShard();
                     }
-                }
-                if (delivery.stopped) {
-                    break;
                 }
             }
         }
         checkRangeInterrupted();
-        return delivery.supported();
+        return true;
     }
 
-    private void visitRangeShard(
+    private boolean visitRangeShard(
             CentroidIndexFile shard,
             BatchVectorRangeSearch search,
             RangeQueries queries,
             RangeFilters filters,
-            RangeDelivery delivery,
             BatchVectorRangeSearch.Consumer consumer)
             throws IOException {
         checkRangeInterrupted();
         RangeBatchFilter batchFilter = filters.forShard(shard);
         if (batchFilter.empty) {
-            return;
+            return true;
         }
         RoaringNavigableMap64 rows = batchFilter.rows;
         byte[] sharedFilter = batchFilter.serialized;
@@ -530,7 +517,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                 rows = RoaringNavigableMap64.and(rows, batchFilter.rows);
             }
             if (rows.isEmpty()) {
-                return;
+                return true;
             }
             sharedFilter = null;
         }
@@ -545,14 +532,12 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                             consumer.accept(query, ids, scores);
                         };
         try (NativeVectorGlobalIndexReader reader = openShard(shard)) {
-            if (!reader.visitBatchVectorRangeSearch(
+            return reader.visitBatchVectorRangeSearch(
                     new BatchVectorRangeSearch(
                             queries.vectors(), search.distanceRange(), search.options(), rows),
                     queries,
                     sharedFilter,
-                    shardConsumer)) {
-                delivery.unsupported();
-            }
+                    shardConsumer);
         }
     }
 
@@ -610,50 +595,29 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
         }
     }
 
-    private static final class RangeSearchStopped extends IOException {
-        private static final long serialVersionUID = 1L;
-    }
-
     static final class RangeDelivery implements BatchVectorRangeSearch.Consumer {
         private final BatchVectorRangeSearch.Consumer consumer;
-        private volatile boolean stopped;
-        private boolean unsupported;
-        private boolean emitted;
+        // The SDK serializes callbacks and may invoke them on native worker threads.
+        private volatile boolean emitted;
 
         RangeDelivery(BatchVectorRangeSearch.Consumer consumer) {
             this.consumer = consumer;
         }
 
         @Override
-        public synchronized void accept(int query, long[] rows, float[] scores) throws IOException {
+        public void accept(int query, long[] rows, float[] scores) throws IOException {
             checkRangeInterrupted();
-            if (stopped) {
-                throw new RangeSearchStopped();
-            }
             emitted = true;
-            try {
-                consumer.accept(query, rows, scores);
-            } catch (IOException | RuntimeException | Error e) {
-                stop();
-                throw e;
-            }
+            consumer.accept(query, rows, scores);
         }
 
-        synchronized void unsupported() {
-            unsupported = true;
-            stop();
-        }
-
-        void stop() {
-            stopped = true;
-        }
-
-        synchronized boolean supported() throws IOException {
-            if (unsupported && emitted) {
+        boolean unsupportedShard() throws IOException {
+            checkRangeInterrupted();
+            if (emitted) {
                 throw new IOException(
                         "Centroid shard does not support batch vector range search after results were emitted.");
             }
-            return !unsupported;
+            return false;
         }
     }
 

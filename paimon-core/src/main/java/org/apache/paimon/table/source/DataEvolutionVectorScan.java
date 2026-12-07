@@ -100,26 +100,18 @@ public class DataEvolutionVectorScan implements VectorScan {
 
     @Override
     public Plan scan() {
-        return scanWithIndexFiles();
-    }
-
-    ScanPlan scanWithIndexFiles() {
         checkArgument(
                 table.coreOptions().startupMode() != CoreOptions.StartupMode.LATEST_DELTA,
                 "Data Evolution vector search does not support scan.mode 'latest-delta'.");
+        return scanWithIndexFiles(
+                pinnedSnapshot != null ? pinnedSnapshot : TimeTravelUtil.tryTravelOrLatest(table));
+    }
+
+    ScanPlan scanWithIndexFiles(@Nullable Snapshot snapshot) {
         Objects.requireNonNull(vectorColumn, "Vector column must be set");
 
         CoreOptions effectiveOptions = effectiveCoreOptions();
         Set<Integer> filterFieldIds = collectFieldIds(table.rowType(), filter);
-        @Nullable
-        Snapshot snapshot =
-                pinnedSnapshot != null
-                        ? pinnedSnapshot
-                        : TimeTravelUtil.tryTravelToSnapshot(
-                                        effectiveOptions.toConfiguration(),
-                                        table.snapshotManager(),
-                                        table.tagManager())
-                                .orElseGet(() -> table.latestSnapshot().orElse(null));
         IndexFileHandler indexFileHandler = table.store().newIndexFileHandler();
         Filter<IndexManifestEntry> indexFileFilter =
                 entry -> {

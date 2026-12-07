@@ -276,17 +276,13 @@ class CentroidVectorGlobalIndexTest {
         BatchVectorRangeSearch.Consumer count = (query, ids, scores) -> chunks.incrementAndGet();
         NativeCentroidRoutedIndexReader.RangeDelivery noHits =
                 new NativeCentroidRoutedIndexReader.RangeDelivery(count);
-        noHits.unsupported();
-        assertThat(noHits.supported()).isFalse();
-        assertThatThrownBy(() -> noHits.accept(0, new long[] {1}, new float[] {1F}))
-                .isInstanceOf(IOException.class);
+        assertThat(noHits.unsupportedShard()).isFalse();
         assertThat(chunks.get()).isZero();
 
         NativeCentroidRoutedIndexReader.RangeDelivery published =
                 new NativeCentroidRoutedIndexReader.RangeDelivery(count);
         published.accept(0, new long[] {1}, new float[] {1F});
-        published.unsupported();
-        assertThatThrownBy(published::supported)
+        assertThatThrownBy(published::unsupportedShard)
                 .isInstanceOf(IOException.class)
                 .hasMessageContaining("after results were emitted");
         assertThat(chunks.get()).isOne();
@@ -804,16 +800,30 @@ class CentroidVectorGlobalIndexTest {
                     assertThat(fullRows)
                             .allSatisfy(rows -> assertThat(rows).hasSize(vectors.length));
                     assertThat(probedExecutor).isTrue();
+                    BatchVectorRangeSearch singleQuery =
+                            new BatchVectorRangeSearch(
+                                    new float[][] {vectors[0]},
+                                    atMost(Float.MAX_VALUE),
+                                    Collections.emptyMap(),
+                                    null);
+                    openedShards.set(0);
+                    IOException consumerFailure = new IOException("Range consumer failed.");
+                    assertThatThrownBy(
+                                    () ->
+                                            full.visitBatchVectorRangeSearch(
+                                                    singleQuery,
+                                                    (queryIndex, ids, scores) -> {
+                                                        throw consumerFailure;
+                                                    }))
+                            .isSameAs(consumerFailure);
+                    assertThat(openedShards.get()).isOne();
+
                     openedShards.set(0);
                     try {
                         assertThatThrownBy(
                                         () ->
                                                 full.visitBatchVectorRangeSearch(
-                                                        new BatchVectorRangeSearch(
-                                                                new float[][] {vectors[0]},
-                                                                atMost(Float.MAX_VALUE),
-                                                                Collections.emptyMap(),
-                                                                null),
+                                                        singleQuery,
                                                         (queryIndex, ids, scores) ->
                                                                 caller.interrupt()))
                                 .isInstanceOf(InterruptedIOException.class);
