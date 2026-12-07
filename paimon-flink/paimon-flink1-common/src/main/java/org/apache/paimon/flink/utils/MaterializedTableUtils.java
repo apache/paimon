@@ -20,6 +20,9 @@ package org.apache.paimon.flink.utils;
 
 import org.apache.flink.table.catalog.CatalogMaterializedTable;
 import org.apache.flink.table.catalog.IntervalFreshness;
+import org.apache.flink.table.catalog.TableChange;
+
+import javax.annotation.Nullable;
 
 /** Utility methods about Flink {@link CatalogMaterializedTable} to resolve compatibility issues. */
 public class MaterializedTableUtils {
@@ -32,8 +35,33 @@ public class MaterializedTableUtils {
         return IntervalFreshness.of(interval, IntervalFreshness.TimeUnit.valueOf(timeUnit));
     }
 
+    /** Flink has CREATE OR ALTER MATERIALIZED TABLE since 2.3. */
+    public static boolean supportsCreateOrAlter() {
+        return false;
+    }
+
+    /** Before Flink 2.3 a materialized table has one query, the original query is not used. */
     public static CatalogMaterializedTable.Builder definitionQuery(
-            CatalogMaterializedTable.Builder builder, String definitionQuery) {
+            CatalogMaterializedTable.Builder builder,
+            String definitionQuery,
+            @Nullable String originalQuery) {
         return builder.definitionQuery(definitionQuery);
+    }
+
+    @Nullable
+    public static String originalQuery(CatalogMaterializedTable table) {
+        return null;
+    }
+
+    /** Flink 1.x has no query change. */
+    @Nullable
+    public static String originalQuery(TableChange change) {
+        return null;
+    }
+
+    /** Flink 1.x has no query change. */
+    @Nullable
+    public static String definitionQuery(TableChange change) {
+        return null;
     }
 }

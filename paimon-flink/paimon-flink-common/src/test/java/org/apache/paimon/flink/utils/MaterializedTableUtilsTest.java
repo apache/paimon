@@ -22,6 +22,7 @@ import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.catalog.CatalogMaterializedTable;
 import org.apache.flink.table.catalog.IntervalFreshness;
+import org.apache.flink.table.catalog.TableChange;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -33,7 +34,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 public class MaterializedTableUtilsTest {
 
-    private static final String DEFINITION_QUERY = "SELECT id, region FROM T";
+    private static final String ORIGINAL_QUERY = "SELECT id, region FROM T";
+    private static final String DEFINITION_QUERY = "SELECT `T`.`id`, `T`.`region` FROM `db`.`T`";
+    // the Flink 2 profile builds this module with Flink 2.3 or later, the Flink 1 profile with
+    // Flink 1.20
+    private static final boolean FLINK_2_3_OR_LATER =
+            !System.getProperty("test.flink.main.version").startsWith("1.");
 
     @Test
     void testStoredFreshnessTimeUnits() {
@@ -44,10 +50,18 @@ public class MaterializedTableUtilsTest {
     }
 
     @Test
+    void testSupportsCreateOrAlter() {
+        // Flink has CREATE OR ALTER MATERIALIZED TABLE since 2.3
+        assertThat(MaterializedTableUtils.supportsCreateOrAlter()).isEqualTo(FLINK_2_3_OR_LATER);
+    }
+
+    @Test
     void testDefinitionQuery() {
         CatalogMaterializedTable table =
                 MaterializedTableUtils.definitionQuery(
-                                CatalogMaterializedTable.newBuilder(), DEFINITION_QUERY)
+                                CatalogMaterializedTable.newBuilder(),
+                                DEFINITION_QUERY,
+                                ORIGINAL_QUERY)
                         .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
                         .freshness(IntervalFreshness.ofMinute("3"))
                         .logicalRefreshMode(CatalogMaterializedTable.LogicalRefreshMode.AUTOMATIC)
@@ -56,6 +70,16 @@ public class MaterializedTableUtilsTest {
                         .build();
 
         assertThat(table.getDefinitionQuery()).isEqualTo(DEFINITION_QUERY);
+        // a materialized table has an original query since Flink 2.3
+        assertThat(MaterializedTableUtils.originalQuery(table))
+                .isEqualTo(FLINK_2_3_OR_LATER ? ORIGINAL_QUERY : null);
+    }
+
+    @Test
+    void testQueriesOfChangeThatIsNoQueryChange() {
+        TableChange change = TableChange.set("k", "v");
+        assertThat(MaterializedTableUtils.originalQuery(change)).isNull();
+        assertThat(MaterializedTableUtils.definitionQuery(change)).isNull();
     }
 
     private static void assertFreshness(IntervalFreshness freshness, String timeUnit) {

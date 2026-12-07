@@ -163,6 +163,7 @@ import static org.apache.paimon.flink.FlinkCatalogOptions.DISABLE_CREATE_TABLE_I
 import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_INTERVAL_FRESHNESS;
 import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT;
 import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_LOGICAL_REFRESH_MODE;
+import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_ORIGINAL_QUERY;
 import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_REFRESH_HANDLER_BYTES;
 import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_REFRESH_HANDLER_DESCRIPTION;
 import static org.apache.paimon.flink.FlinkMaterializedTableOptions.MATERIALIZED_TABLE_REFRESH_MODE;
@@ -403,6 +404,14 @@ public class FlinkCatalog extends AbstractCatalog {
         Table table;
         try {
             table = catalog.getTable(toIdentifier(tablePath));
+            if (MaterializedTableUtils.supportsCreateOrAlter() && isMaterializedTable(table)) {
+                // Flink decides from the stored refresh status and refresh handler what it does
+                // with the refresh job, and another catalog object can have changed them. So on
+                // Flink 2.3 and later a materialized table is not taken from the cache of the
+                // catalog.
+                catalog.invalidateTable(toIdentifier(tablePath));
+                table = catalog.getTable(toIdentifier(tablePath));
+            }
         } catch (Catalog.TableNotExistException e) {
             Optional<CatalogBaseTable> view = getView(tablePath, timestamp);
             if (view.isPresent()) {
@@ -432,6 +441,12 @@ public class FlinkCatalog extends AbstractCatalog {
         } else {
             return new SystemCatalogTable(table);
         }
+    }
+
+    private static boolean isMaterializedTable(Table table) {
+        return TableType.MATERIALIZED_TABLE
+                .toString()
+                .equals(table.options().get(CoreOptions.TYPE.key()));
     }
 
     private Optional<CatalogBaseTable> getView(ObjectPath tablePath, @Nullable Long timestamp) {
@@ -560,6 +575,10 @@ public class FlinkCatalog extends AbstractCatalog {
         Options mtOptions = new Options();
         mtOptions.set(CoreOptions.TYPE, TableType.MATERIALIZED_TABLE);
         mtOptions.set(MATERIALIZED_TABLE_DEFINITION_QUERY, mt.getDefinitionQuery());
+        String originalQuery = MaterializedTableUtils.originalQuery(mt);
+        if (originalQuery != null) {
+            mtOptions.set(MATERIALIZED_TABLE_ORIGINAL_QUERY, originalQuery);
+        }
         mtOptions.set(
                 MATERIALIZED_TABLE_INTERVAL_FRESHNESS, mt.getDefinitionFreshness().getInterval());
         mtOptions.set(
@@ -605,8 +624,24 @@ public class FlinkCatalog extends AbstractCatalog {
     private List<SchemaChange> toSchemaChange(
             TableChange change,
             Map<String, Integer> oldTableNonPhysicalColumnIndex,
-            @Nullable String primaryKeyConstraintName) {
+            @Nullable String primaryKeyConstraintName,
+            boolean queryStatement,
+            Table table,
+            CatalogBaseTable newTable) {
         List<SchemaChange> schemaChanges = new ArrayList<>();
+        if (queryStatement) {
+            // CREATE OR ALTER MATERIALIZED TABLE or ALTER MATERIALIZED TABLE ... AS. The table
+            // takes the query of the statement. Every other change of the statement has to leave
+            // the table as it is, otherwise the statement is refused and nothing is stored.
+            if (handleDefinitionQueryChange(change, schemaChanges)
+                    || (change instanceof MaterializedTableChange
+                            && handleMaterializedTableChange(change, schemaChanges))
+                    || changesNothing(change, table, newTable)) {
+                return schemaChanges;
+            }
+            throw new UnsupportedOperationException(
+                    "Change is not supported: " + change.getClass());
+        }
         if (change instanceof AddColumn) {
             if (((AddColumn) change).getColumn().isPhysical()) {
                 AddColumn add = (AddColumn) change;
@@ -775,6 +810,109 @@ public class FlinkCatalog extends AbstractCatalog {
         return false;
     }
 
+    /**
+     * Since Flink 2.3 a query change carries the original query next to the definition query.
+     * CREATE OR ALTER MATERIALIZED TABLE sends one whenever a query of the statement differs in
+     * text from the stored one, and ALTER MATERIALIZED TABLE ... AS sends one always. The text that
+     * Flink derives from a query depends on the Flink version, on the kind of statement and on the
+     * name of the catalog, so the texts are not compared here. The table takes both queries of the
+     * change.
+     *
+     * @return true, if the change is handled. Otherwise, false.
+     */
+    private boolean handleDefinitionQueryChange(
+            TableChange change, List<SchemaChange> schemaChanges) {
+        String newDefinitionQuery = MaterializedTableUtils.definitionQuery(change);
+        String newOriginalQuery = MaterializedTableUtils.originalQuery(change);
+        if (newDefinitionQuery == null || newOriginalQuery == null) {
+            return false;
+        }
+        schemaChanges.add(
+                SchemaChange.setOption(
+                        MATERIALIZED_TABLE_DEFINITION_QUERY.key(), newDefinitionQuery));
+        schemaChanges.add(
+                SchemaChange.setOption(MATERIALIZED_TABLE_ORIGINAL_QUERY.key(), newOriginalQuery));
+        return true;
+    }
+
+    /**
+     * Whether a change of a CREATE OR ALTER MATERIALIZED TABLE statement leaves the stored table as
+     * it is. Flink 2.3 sends such changes also when the statement is the one that created the
+     * table, because it does not get everything from the catalog that Paimon stores.
+     */
+    private static boolean changesNothing(
+            TableChange change, Table table, CatalogBaseTable newTable) {
+        if (change instanceof ResetOption) {
+            // Flink resets every option that the statement does not declare. Paimon also returns
+            // options that no statement declared, such as path, type and the table defaults of the
+            // catalog. So a reset is ignored, and an option removed from the statement stays.
+            return true;
+        } else if (change instanceof SetOption) {
+            String key = ((SetOption) change).getKey();
+            String value = ((SetOption) change).getValue();
+            if (CoreOptions.PRIMARY_KEY.key().equals(key)
+                    || CoreOptions.PARTITION.key().equals(key)) {
+                // Paimon stores these two as the keys of the table and not as options
+                return SchemaManager.isUnchangedNormalizedKey(
+                        key, null, value, table.primaryKeys(), table.partitionKeys());
+            } else if (CONNECTOR.key().equals(key)) {
+                // Paimon does not store the connector
+                return FlinkCatalogFactory.IDENTIFIER.equals(value);
+            }
+            return Objects.equals(value, table.options().get(key));
+        } else if (change instanceof TableChange.ModifyColumnComment) {
+            // Paimon does not get the column comments of a materialized table from Flink when the
+            // table is created, and returns none. So Flink sends the comments of the statement
+            // every time, and they are not stored here either.
+            return true;
+        } else if (change instanceof TableChange.ModifyUniqueConstraint) {
+            // Paimon does not store the name of the primary key constraint
+            return ((TableChange.ModifyUniqueConstraint) change)
+                    .getNewConstraint()
+                    .getColumns()
+                    .equals(table.primaryKeys());
+        } else if (change instanceof TableChange.DropConstraint) {
+            // The statement declares its key as the option primary-key and not as a constraint.
+            // The option is checked above, it names the stored key.
+            return newTable.getOptions().containsKey(CoreOptions.PRIMARY_KEY.key());
+        }
+        // Paimon does not store a distribution
+        return change instanceof TableChange.AddDistribution;
+    }
+
+    /**
+     * When the refresh job of a changed query fails to start, Flink 2.3 calls the catalog with the
+     * suspended table as it was and without changes, and starts the old job again. A query change
+     * stores nothing but the two queries, so these two are put back. A table of an older Flink
+     * version has no original query and Flink gets its definition query as one, so that table has
+     * none again.
+     */
+    private static void restoreQueries(
+            CatalogMaterializedTable storedTable,
+            CatalogMaterializedTable suspendedTable,
+            List<SchemaChange> schemaChanges) {
+        String definitionQuery = suspendedTable.getDefinitionQuery();
+        String originalQuery = MaterializedTableUtils.originalQuery(suspendedTable);
+        boolean suspended =
+                storedTable.getRefreshMode() == CatalogMaterializedTable.RefreshMode.CONTINUOUS
+                        && storedTable.getRefreshStatus()
+                                == CatalogMaterializedTable.RefreshStatus.SUSPENDED;
+        boolean sameQueries =
+                definitionQuery.equals(storedTable.getDefinitionQuery())
+                        && Objects.equals(
+                                originalQuery, MaterializedTableUtils.originalQuery(storedTable));
+        if (!suspended || sameQueries) {
+            return;
+        }
+        schemaChanges.add(
+                SchemaChange.setOption(MATERIALIZED_TABLE_DEFINITION_QUERY.key(), definitionQuery));
+        schemaChanges.add(
+                definitionQuery.equals(originalQuery)
+                        ? SchemaChange.removeOption(MATERIALIZED_TABLE_ORIGINAL_QUERY.key())
+                        : SchemaChange.setOption(
+                                MATERIALIZED_TABLE_ORIGINAL_QUERY.key(), originalQuery));
+    }
+
     @Override
     public void alterTable(
             ObjectPath tablePath, CatalogBaseTable newTable, boolean ignoreIfNotExists)
@@ -846,6 +984,11 @@ public class FlinkCatalog extends AbstractCatalog {
                 "Only support alter data table, but is: " + table.getClass());
         CatalogBaseTable oldCatalogTable = toCatalogTable(table);
         validateAlterTable(oldCatalogTable, newTable);
+        // CREATE OR ALTER MATERIALIZED TABLE exists since Flink 2.3. What this method does for it
+        // applies to a materialized table on these Flink versions only.
+        boolean createOrAlter =
+                MaterializedTableUtils.supportsCreateOrAlter()
+                        && oldCatalogTable instanceof CatalogMaterializedTable;
         Map<String, Integer> oldTableNonPhysicalColumnIndex =
                 FlinkCatalogPropertiesUtil.nonPhysicalColumns(
                         table.options(), table.rowType().getFieldNames());
@@ -879,6 +1022,18 @@ public class FlinkCatalog extends AbstractCatalog {
                     }
                 });
         if (null != tableChanges) {
+            // For a materialized table only CREATE OR ALTER MATERIALIZED TABLE and ALTER
+            // MATERIALIZED TABLE ... AS send a query or an option.
+            boolean queryStatement =
+                    createOrAlter
+                            && tableChanges.stream()
+                                    .anyMatch(
+                                            change ->
+                                                    change instanceof SetOption
+                                                            || change instanceof ResetOption
+                                                            || MaterializedTableUtils
+                                                                            .definitionQuery(change)
+                                                                    != null);
             List<SchemaChange> schemaChanges =
                     tableChanges.stream()
                             .flatMap(
@@ -886,10 +1041,24 @@ public class FlinkCatalog extends AbstractCatalog {
                                             toSchemaChange(
                                                     tableChange,
                                                     oldTableNonPhysicalColumnIndex,
-                                                    primaryKeyConstraintName)
+                                                    primaryKeyConstraintName,
+                                                    queryStatement,
+                                                    table,
+                                                    newTable)
                                                     .stream())
                             .collect(Collectors.toList());
             changes.addAll(schemaChanges);
+            if (createOrAlter && tableChanges.isEmpty()) {
+                restoreQueries(
+                        (CatalogMaterializedTable) oldCatalogTable,
+                        (CatalogMaterializedTable) newTable,
+                        changes);
+            }
+        }
+
+        if (createOrAlter && changes.isEmpty()) {
+            // a statement that changes nothing writes no new schema
+            return;
         }
 
         try {
@@ -1228,6 +1397,8 @@ public class FlinkCatalog extends AbstractCatalog {
             org.apache.flink.table.api.Schema schema,
             Options options) {
         String definitionQuery = options.get(MATERIALIZED_TABLE_DEFINITION_QUERY);
+        // null if no original query is stored, e.g. in a table of Flink 2.2 or older
+        String originalQuery = options.get(MATERIALIZED_TABLE_ORIGINAL_QUERY);
         IntervalFreshness freshness =
                 MaterializedTableUtils.intervalFreshness(
                         options.get(MATERIALIZED_TABLE_INTERVAL_FRESHNESS),
@@ -1245,7 +1416,7 @@ public class FlinkCatalog extends AbstractCatalog {
         // remove materialized table related options
         allMaterializedTableAttributes().forEach(newOptions::remove);
         return MaterializedTableUtils.definitionQuery(
-                        CatalogMaterializedTable.newBuilder(), definitionQuery)
+                        CatalogMaterializedTable.newBuilder(), definitionQuery, originalQuery)
                 .schema(schema)
                 .comment(table.comment().orElse(""))
                 .partitionKeys(table.partitionKeys())
@@ -1889,6 +2060,7 @@ public class FlinkCatalog extends AbstractCatalog {
     private List<String> allMaterializedTableAttributes() {
         return Arrays.asList(
                 MATERIALIZED_TABLE_DEFINITION_QUERY.key(),
+                MATERIALIZED_TABLE_ORIGINAL_QUERY.key(),
                 MATERIALIZED_TABLE_INTERVAL_FRESHNESS.key(),
                 MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT.key(),
                 MATERIALIZED_TABLE_REFRESH_MODE.key(),
