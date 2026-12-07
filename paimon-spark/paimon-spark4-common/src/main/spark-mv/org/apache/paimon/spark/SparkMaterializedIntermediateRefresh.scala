@@ -24,6 +24,7 @@ import org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH
 import org.apache.paimon.spark.utils.CatalogUtils.toIdentifier
 import org.apache.paimon.table.{FileStoreTable, SpecialFields}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh
+import org.apache.paimon.table.materialized.MaterializedTableFields.DISTINCT_MEMBER_COUNT
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, AttributeSet, Cast, Expression, Literal, NamedExpression, RowNumber, WindowExpression}
@@ -310,7 +311,8 @@ private[spark] object SparkMaterializedIntermediateRefresh {
               aggregate.aggregateExpressions.size == keys.size + 1 && !keys.contains(member) &&
               SparkGroupedAggregateRefresh.projectsAllGroupKeys(aggregate, aggregate.output) =>
           val memberKeys = keys :+ member
-          val copies = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "__mv_count")()
+          val copies =
+            Alias(Count(Seq(Literal(1))).toAggregateExpression(), DISTINCT_MEMBER_COUNT)()
           val groups = aggregate.copy(
             groupingExpressions = memberKeys,
             aggregateExpressions = memberKeys :+ copies)

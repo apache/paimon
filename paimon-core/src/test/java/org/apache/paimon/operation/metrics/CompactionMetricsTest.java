@@ -55,11 +55,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Tests for {@link CompactionMetrics}. */
 public class CompactionMetricsTest {
 
+    private static final Identifier TABLE_IDENTIFIER = Identifier.create("myDatabase", "myTable");
+
     @TempDir java.nio.file.Path tempDir;
 
     @Test
     public void testSortBufferMetrics() {
-        CompactionMetrics metrics = new CompactionMetrics(new TestMetricRegistry(), "myTable");
+        CompactionMetrics metrics =
+                new CompactionMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER);
 
         // no reporters yet: gauges return -1 (no data)
         assertThat(getMetric(metrics, CompactionMetrics.MAX_SORT_BUFFER_USED_BYTES)).isEqualTo(-1L);
@@ -102,7 +105,8 @@ public class CompactionMetricsTest {
 
     @Test
     public void testReportMetrics() {
-        CompactionMetrics metrics = new CompactionMetrics(new TestMetricRegistry(), "myTable");
+        CompactionMetrics metrics =
+                new CompactionMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER);
         assertThat(getMetric(metrics, CompactionMetrics.MAX_LEVEL0_FILE_COUNT)).isEqualTo(-1L);
         assertThat(getMetric(metrics, CompactionMetrics.AVG_LEVEL0_FILE_COUNT)).isEqualTo(-1.0);
         assertThat(getMetric(metrics, CompactionMetrics.COMPACTION_THREAD_BUSY)).isEqualTo(0.0);

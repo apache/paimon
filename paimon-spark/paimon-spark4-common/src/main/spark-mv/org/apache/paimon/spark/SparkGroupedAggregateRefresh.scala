@@ -18,7 +18,9 @@
 
 package org.apache.paimon.spark
 
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeSet, Cast, Coalesce, Divide, EqualNullSafe, EqualTo, EvalMode, Expression, GreaterThan, Greatest, If, IsNotNull, Least, Literal, Multiply, NamedExpression, Not, Or}
+import org.apache.paimon.table.materialized.MaterializedTableFields.AGGREGATE_STATE_PREFIX
+
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeSet, Cast, Coalesce, Divide, EqualNullSafe, EqualTo, EvalMode, Expression, GreaterThan, Greatest, If, IsNotNull, Least, Literal, Multiply, NamedExpression, Not, NumericEvalContext, Or}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LogicalPlan, Project, Union}
@@ -48,6 +50,46 @@ private[spark] object SparkGroupedAggregateRefresh {
         })
       case _ => false
     }
+
+  def withAverageState(aggregate: Aggregate): Aggregate = {
+    val outputs = values(aggregate)
+    val keys = groupingPositions(aggregate, outputs)
+    val averages = outputs.collect {
+      case call @ AggregateExpression(average: Average, _, false, _, _) => call -> average.child
+    }
+    if (
+      averages.isEmpty || keys.contains(-1) || keys.distinct.size != keys.size ||
+      keys.size + averages.size != outputs.size
+    ) return aggregate
+
+    val exactInputs = averages.forall {
+      case (call, value) =>
+        maxMagnitude(value).isDefined &&
+        SparkMaterializedQueryRefresh.canProbeExpressions(value +: call.filter.toSeq)
+    }
+    if (!exactInputs || !SparkMaterializedQueryRefresh.canProbeKeys(aggregate.child)) {
+      return aggregate
+    }
+
+    val sumsAndCounts = averages.flatMap {
+      case (call, value) =>
+        val sum =
+          call.copy(
+            aggregateFunction = Sum(value, NumericEvalContext(EvalMode.TRY)),
+            resultId = NamedExpression.newExprId)
+        val count =
+          call.copy(aggregateFunction = Count(Seq(value)), resultId = NamedExpression.newExprId)
+        Seq(sum, count)
+    }
+    val state =
+      if (keys.isEmpty) sumsAndCounts
+      else Count(Seq(Literal(1))).toAggregateExpression() +: sumsAndCounts
+    val hidden = state.zipWithIndex.map {
+      case (expression, index) =>
+        Alias(expression, s"$AGGREGATE_STATE_PREFIX$index")()
+    }
+    aggregate.copy(aggregateExpressions = aggregate.aggregateExpressions ++ hidden)
+  }
 
   def bind(aggregate: Aggregate): Option[Plan] = {
     val outputs = values(aggregate)

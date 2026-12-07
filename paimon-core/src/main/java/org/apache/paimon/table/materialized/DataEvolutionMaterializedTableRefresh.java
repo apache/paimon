@@ -42,6 +42,7 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.operation.FileStoreCommit.CommitLockAcquisitionException;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.PredicateVisitor;
@@ -91,6 +92,7 @@ import java.util.stream.Collectors;
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 import static org.apache.paimon.table.BucketMode.UNAWARE_BUCKET;
 import static org.apache.paimon.table.SpecialFields.rowTypeWithRowId;
+import static org.apache.paimon.table.materialized.MaterializedTableFields.SOURCE_ROW_ID;
 import static org.apache.paimon.table.sink.BatchWriteBuilder.COMMIT_IDENTIFIER;
 import static org.apache.paimon.utils.DataEvolutionUtils.retrieveAnchorFile;
 import static org.apache.paimon.utils.ExceptionUtils.findThrowable;
@@ -101,8 +103,6 @@ import static org.apache.paimon.utils.Preconditions.checkState;
 /** Refreshes a Data Evolution materialization of a deterministic single-table projection. */
 @Experimental
 public final class DataEvolutionMaterializedTableRefresh {
-
-    public static final String SOURCE_ROW_ID = "source_row_id";
 
     private static final int MAX_TARGET_LOOKUP_RANGES = 128;
     private static final int MAX_TARGET_LOOKUP_VALUES_PER_COLUMN = 128;
@@ -116,10 +116,11 @@ public final class DataEvolutionMaterializedTableRefresh {
 
     /**
      * The projection receives the named source columns in the supplied order. An unpartitioned
-     * target with the projection schema keeps the source row IDs. Targets with an explicit BIGINT
-     * source_row_id field use that field to track source rows. Use a dedicated target for each
-     * source and projection. The caller must serialize refreshes with each other and with other
-     * writes to the target. Reload the table handles when their schemas change.
+     * target with the projection schema keeps the source row IDs. A target with an explicit BIGINT
+     * {@link MaterializedTableFields#SOURCE_ROW_ID} field uses it to track source rows. Use a
+     * dedicated target for each source and projection. The caller must serialize refreshes with
+     * each other and with other writes to the target. Reload the table handles when their schemas
+     * change.
      */
     public DataEvolutionMaterializedTableRefresh(
             FileStoreTable source,
@@ -451,6 +452,17 @@ public final class DataEvolutionMaterializedTableRefresh {
         if (filter != null) {
             builder.withFilter(filter);
         }
+        RowType partitionType = target.schema().logicalPartitionType();
+        if (partitionType.getFieldCount() > 0) {
+            ProjectedRow partition = ProjectedRow.from(partitionType, type);
+            InternalRowSerializer serializer = new InternalRowSerializer(partitionType);
+            Set<BinaryRow> affectedPartitions =
+                    remaining.keySet().stream()
+                            .map(row -> serializer.toBinaryRow(partition.replaceRow(row)).copy())
+                            .collect(Collectors.toSet());
+            builder.withPartitionFilter(
+                    PartitionPredicate.fromMultiple(partitionType, affectedPartitions));
+        }
         ProjectedRow values = ProjectedRow.from(type, readType);
         InternalRowSerializer serializer = new InternalRowSerializer(type);
         TableRead reader = builder.newRead();
@@ -672,6 +684,10 @@ public final class DataEvolutionMaterializedTableRefresh {
     static void validateSource(FileStoreTable source, FileStoreTable target) {
         checkArgument(
                 source.coreOptions().dataEvolutionEnabled(), "Expected a Data Evolution source.");
+        validateAppendSource(source, target);
+    }
+
+    static void validateAppendSource(FileStoreTable source, FileStoreTable target) {
         checkArgument(
                 !source.location().equals(target.location())
                         && !source.uuid().equals(target.uuid()),
@@ -757,7 +773,8 @@ public final class DataEvolutionMaterializedTableRefresh {
     }
 
     /**
-     * Returns target columns in schema order, excluding source_row_id, or null for a filtered row.
+     * Returns target columns in schema order, excluding {@link
+     * MaterializedTableFields#SOURCE_ROW_ID}, or null for a filtered row.
      */
     @FunctionalInterface
     public interface Projection {

@@ -18,6 +18,7 @@
 
 package org.apache.paimon.operation.metrics;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.metrics.Gauge;
@@ -38,7 +39,7 @@ import static org.assertj.core.api.Assertions.offset;
 /** Tests for {@link CommitMetrics}. */
 public class CommitMetricsTest {
 
-    private static final String TABLE_NAME = "myTable";
+    private static final Identifier TABLE_IDENTIFIER = Identifier.create("myDatabase", "myTable");
 
     /** Tests that the metrics are updated properly. */
     @SuppressWarnings("unchecked")
@@ -243,6 +244,6 @@ public class CommitMetricsTest {
     }
 
     private CommitMetrics getCommitMetrics() {
-        return new CommitMetrics(new TestMetricRegistry(), TABLE_NAME);
+        return new CommitMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER);
     }
 }

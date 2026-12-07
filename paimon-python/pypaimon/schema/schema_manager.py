@@ -405,8 +405,9 @@ def _check_alter_table_option(options: dict, key: str, old_value: Optional[str],
                     "this may result in data duplication. If you are confident, you can set table option "
                     "'deletion-vectors.modifiable' = 'true' to allow deletion vectors modification.")
 
-    if key in ("ignore-delete", "ignore-update-before"):
-        # The writers read ignore-update-before as the literal "true" only.
+    if key in ("ignore-delete", "ignore-update-before", "partial-update.remove-record-on-delete"):
+        # The writers read ignore-update-before and partial-update.remove-record-on-delete as the
+        # literal "true" only, like Java Boolean.parseBoolean.
         parse = _option_bool if key == "ignore-delete" else (lambda v: str(v).lower() == "true")
         old_ignore = parse(raw_old)
         new_ignore = parse(raw_new)
@@ -425,7 +426,7 @@ def _check_reset_table_option(options: dict, key: str):
         raise NotImplementedError(f"Cannot reset {key}.")
 
     if key in ("deletion-vectors.enabled", "data-evolution.nested-field.enabled",
-               "ignore-delete", "ignore-update-before"):
+               "ignore-delete", "ignore-update-before", "partial-update.remove-record-on-delete"):
         _check_alter_table_option(options, key, options.get(key), "false")
 
     if key == "clustering.columns" and "pk-clustering-override" in options:
@@ -642,6 +643,38 @@ def _validate_sequence_group_ordering_fields(
                     f"'{protected_field}', which is not allowed. Primary key columns "
                     f"cannot be put in sequence-group."
                 )
+
+
+def _validate_partial_update_delete_options(options: dict, primary_keys: List[str]):
+    """Mirror the delete checks in Java PartialUpdateMergeFunction.Factory, which Java runs on
+    every schema change through SchemaValidation#validateMergeFunction."""
+    from pypaimon.common.options.core_options import MergeEngine
+
+    core_options = CoreOptions(Options(options))
+    if not primary_keys or core_options.merge_engine() != MergeEngine.PARTIAL_UPDATE:
+        return
+
+    ignore_delete = core_options.ignore_delete()
+    remove_record_on_delete = _option_bool(options.get("partial-update.remove-record-on-delete"))
+    remove_record_on_sequence_group = options.get("partial-update.remove-record-on-sequence-group")
+    sequence_fields = set()
+    for option_key in options:
+        if (option_key.startswith("fields.") and option_key.endswith(".sequence-group")
+                and len(option_key) > len("fields..sequence-group")):
+            sequence_fields.update(option_key[len("fields."): -len(".sequence-group")].split(","))
+
+    conflict = "{} and {} have conflicting behavior so should not be enabled at the same time."
+    if remove_record_on_delete and ignore_delete:
+        raise ValueError(conflict.format("ignore-delete", "partial-update.remove-record-on-delete"))
+    if remove_record_on_sequence_group is not None and ignore_delete:
+        raise ValueError(conflict.format("ignore-delete", "partial-update.remove-record-on-sequence-group"))
+    if remove_record_on_delete and sequence_fields:
+        raise ValueError(conflict.format("sequence-group", "partial-update.remove-record-on-delete"))
+    if remove_record_on_sequence_group is not None and not sequence_fields.issuperset(
+            _option_text(remove_record_on_sequence_group).split(",")):
+        raise ValueError(
+            f"field '{_option_text(remove_record_on_sequence_group)}' defined in "
+            "'partial-update.remove-record-on-sequence-group' option must be part of sequence groups")
 
 
 def _validate_primary_key_blob_fields(
@@ -1113,6 +1146,7 @@ class SchemaManager:
             new_schema.partition_keys,
         )
         _validate_row_tracking(new_schema.options, new_schema.primary_keys)
+        _validate_partial_update_delete_options(new_schema.options, new_schema.primary_keys)
         schema_path = self._to_schema_path(new_schema.id)
         try:
             result = self.file_io.try_to_write_atomic(schema_path, JSON.to_json(new_schema, indent=2))

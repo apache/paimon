@@ -20,9 +20,55 @@ package org.apache.paimon.spark.sql
 
 import org.apache.paimon.Snapshot
 
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{AnalysisException, Row}
+
+import scala.collection.JavaConverters._
 
 class DataEvolutionMaterializedScalarDeltaTest extends DataEvolutionMaterializedQueryTestBase {
+
+  test("keep scalar AVG state internal without a maintenance property") {
+    withTable("events", "pose_mv", "consumer_mv", "average_copy") {
+      sql(s"CREATE TABLE events (id INT, v INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1, 10), (2, NULL)")
+      val source = table("events")
+      val oldFile = deltaFiles(source, source.latestSnapshot().get()).head.fileName()
+      val definition = "SELECT AVG(v) AS mean FROM events"
+      createView(definition)
+
+      val view = table("pose_mv")
+      assert(!view.options().containsKey("materialized-table.maintenance-columns"))
+      val hidden = view.rowType().getFieldNames().asScala.filterNot(_ == "mean")
+      assert(hidden.size == 2)
+      assert(sql("SELECT * FROM pose_mv").columns.toSeq == Seq("mean"))
+      intercept[AnalysisException] {
+        sql(s"SELECT ${hidden.head} FROM pose_mv")
+      }
+      sql("CREATE MATERIALIZED VIEW consumer_mv AS SELECT * FROM pose_mv")
+      sql("CREATE TABLE average_copy LIKE pose_mv")
+      assert(sql("SELECT * FROM average_copy").columns.toSeq == Seq("mean"))
+
+      insertEvents("(3, 30)")
+      checkQueryRefreshWithoutFile("events", oldFile, definition)
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(20.0))
+      sql("REFRESH MATERIALIZED VIEW consumer_mv")
+      checkAnswer(sql("SELECT * FROM consumer_mv"), Row(20.0))
+
+      sql("TRUNCATE TABLE events")
+      checkQueryRefresh("*", definition, Seq("events"))
+      checkAnswer(sql("SELECT * FROM pose_mv"), Row(null))
+    }
+  }
+
+  test("reject a materialized view output using the reserved internal column prefix") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (v INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      val error = intercept[IllegalArgumentException] {
+        createView("SELECT AVG(v) AS _PAIMON_MV_STATE_0 FROM events")
+      }
+      assert(error.getMessage.contains("reserved for materialized view refreshes"))
+      assert(!spark.catalog.tableExists("pose_mv"))
+    }
+  }
 
   test("apply scalar counts, sums, and averages without reading unchanged rows") {
     withTable("events", "pose_mv") {

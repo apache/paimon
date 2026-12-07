@@ -416,11 +416,28 @@ class DataEvolutionMaterializedGroupViewTest extends PaimonSparkTestBase {
     }
   }
 
+  test("refresh a grouping expression that needs the original guarded input") {
+    withTable("events", "group_mv") {
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        createEvents("STRING")
+        sql("INSERT INTO events VALUES (1, 1, '10', true, 1, 0), (2, 2, 'bad', false, 1, 0)")
+        val query = """SELECT CAST(v AS INT) AS k, COUNT(*) AS n FROM events
+                      |WHERE enabled GROUP BY CAST(v AS INT)""".stripMargin
+        createAndCheck(query)
+        sql("INSERT INTO events VALUES (3, 1, '20', true, 1, 0), (4, 2, 'bad', false, 1, 0)")
+        sql("REFRESH MATERIALIZED VIEW group_mv")
+        checkResult(query)
+        assert(checkProgress().commitKind() == Snapshot.CommitKind.OVERWRITE)
+        checkAnswer(sql("SELECT * FROM group_mv"), Seq(Row(10, 1L), Row(20, 1L)))
+      }
+    }
+  }
+
   test("reject grouping shapes and aggregate functions outside the supported scope") {
     withTable("events", "group_mv") {
       createEvents()
       val unsupported = Seq(
-        "SELECT g + 1, COUNT(*) FROM events GROUP BY g + 1",
+        "SELECT CAST(g AS DOUBLE), COUNT(*) FROM events GROUP BY CAST(g AS DOUBLE)",
         "SELECT g, FIRST(v) FROM events GROUP BY g",
         "SELECT g, SUM(DISTINCT v) FROM events GROUP BY g"
       )

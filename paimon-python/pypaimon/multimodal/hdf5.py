@@ -28,6 +28,7 @@ import pyarrow as pa
 import pyarrow.fs as pafs
 
 from pypaimon.common.options import Options
+from pypaimon.common.uri_reader import UriReaderFactory
 from pypaimon.filesystem.local_file_io import _file_uri_path
 from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
@@ -166,6 +167,7 @@ def _load_hdf5_files(table, files, transform, source_file_io, h5py):
 
     try:
         table_write = write_builder.new_write()
+        table_write.with_blob_uri_reader_factory(UriReaderFactory.from_file_io(source_file_io))
         table_commit = write_builder.new_commit()
         table_commit.add_commit_callback(snapshot_recorder)
 

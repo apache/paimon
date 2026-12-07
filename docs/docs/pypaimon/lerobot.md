@@ -425,6 +425,31 @@ frames are available. Frame timestamps must match the source video. Remux uses
 a 1 MiB input buffer and retains up to 64 MiB of remote source blocks per writer
 for reuse across adjacent Episodes.
 
+## Export a LeRobot Dataset
+
+Export one Dataset to an existing Object Table. Pass the table-group prefix
+(`PaimonLeRobotWriter` groups use the Frames table name). For groups with
+multiple Datasets, select one by `_datasets.id`; use `tag_name` for a fixed snapshot.
+
+```python
+conn.export_to_lerobot(
+    "robot_merged", output_table="exports",
+    version="v2.1", dataset_id="<Dataset UUID>",
+)
+```
+
+Supported versions: `v2.0`, `v2.1`, `v3.0`. Video export requires PyAV in every
+version. V3 copies encoded MP4s; v2 re-encodes per-Episode MP4s without depth or audio.
+Task and subtask IDs must be contiguous from zero; sparse vocabularies are rejected.
+V3 preserves null `subtask_index` values. LeRobot 0.4.4 cannot read those frames
+when a subtask dictionary is present.
+The exporter writes to `<Object Table>/<dataset_id>/` and rejects an existing
+directory. Run only one exporter per Dataset ID at a time; use a different Object
+Table for another export of the same Dataset.
+Retry only after cleanup is confirmed. If an upload or rename result is uncertain, resolve
+outstanding requests before checking `meta/info.json` and removing an unpublished
+Dataset prefix; otherwise use another Object Table.
+
 ## Capture LeRobot frames directly into Paimon
 
 `PaimonLeRobotWriter` implements the write-side surface used by LeRobot's

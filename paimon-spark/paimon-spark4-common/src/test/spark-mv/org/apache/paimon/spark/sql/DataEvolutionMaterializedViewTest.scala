@@ -27,7 +27,7 @@ import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
 import org.apache.paimon.fs.Path
 import org.apache.paimon.io.{BundleRecords, DataFileMeta}
 import org.apache.paimon.reader.RecordReaderIterator
-import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog}
+import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog, SparkGenericCatalog}
 import org.apache.paimon.spark.catalog.WithPaimonCatalog
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.SpecialFields.{rowTypeWithRowId, ROW_ID}
@@ -36,6 +36,7 @@ import org.apache.paimon.table.source.{DataSplit, EndOfScanException}
 import org.apache.paimon.types.VectorType.isVectorStoreFile
 import org.apache.paimon.utils.DataEvolutionUtils
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, Row}
 
 import scala.collection.JavaConverters._
@@ -74,7 +75,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
         sql(s"USE paimon.$dbName0")
       }
       val target = table("pose_mv")
-      assert(!target.rowType().containsField("source_row_id"))
+      assert(!target.rowType().containsField("_paimon_mv_source_row_id"))
       assert(target.options().get(CoreOptions.TYPE.key()) == TableType.MATERIALIZED_TABLE.toString)
       assert(
         target.options().keySet().asScala.filter(_.startsWith("materialized-table.")).toSet ==
@@ -86,7 +87,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
         sql("SELECT * FROM pose_mv").schema.fieldNames.toSeq ==
           Seq("id", "pose_200", "separator"))
       intercept[AnalysisException] {
-        sql("SELECT source_row_id FROM pose_mv")
+        sql("SELECT _paimon_mv_source_row_id FROM pose_mv")
       }
       assert(
         target
@@ -146,6 +147,100 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       } finally {
         sql("UNCACHE TABLE pose_mv")
       }
+    }
+  }
+
+  test("maintain the hidden source row id in an explicit materialized backing table") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      val sourceRowId = "_paimon_mv_source_row_id"
+      sql(s"""CREATE TABLE pose_mv (id INT, $sourceRowId BIGINT NOT NULL)
+             |TBLPROPERTIES ($dataEvolutionOptions,
+             |'type' = 'materialized-table',
+             |'materialized-table.definition-query' = 'SELECT id FROM events')""".stripMargin)
+      insertEvents("(10), (20)")
+
+      sql("REFRESH MATERIALIZED VIEW pose_mv")
+      checkAnswer(sql("SELECT * FROM pose_mv"), Seq(Row(10), Row(20)))
+      assert(rowIds("pose_mv", sourceRowId) == rowIds("events"))
+      intercept[AnalysisException] {
+        sql(s"SELECT $sourceRowId FROM pose_mv")
+      }
+
+      sql("DELETE FROM events WHERE id = 10")
+      refreshAndCheck("id")
+      assert(rowIds("pose_mv", sourceRowId) == rowIds("events"))
+    }
+  }
+
+  test("reject global temp materialized view targets with a Paimon session catalog") {
+    withDatabase("paimon.global_temp") {
+      sql("CREATE DATABASE paimon.global_temp")
+      withTable("events") {
+        sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+        insertEvents("(1)")
+        val definition = s"SELECT id FROM paimon.$dbName0.events"
+        val target = "paimon.global_temp.pose_mv"
+        val session = spark.newSession()
+        session.conf.set("spark.sql.catalog.spark_catalog", classOf[SparkGenericCatalog].getName)
+        session.conf.set("spark.sql.catalog.spark_catalog.warehouse", tempDBDir.getCanonicalPath)
+        session.sql(s"USE paimon.$dbName0")
+        val reservedNames = Seq("global_temp.pose_mv", "GLOBAL_TEMP.default.pose_mv")
+
+        def assertRejected(command: String): Unit = {
+          val error = intercept[IllegalArgumentException](session.sql(command))
+          assert(error.getMessage.contains("global temporary namespace"))
+        }
+
+        reservedNames.foreach(
+          name => assertRejected(s"CREATE MATERIALIZED VIEW $name AS $definition"))
+        assert(!spark.catalog.tableExists(target))
+
+        session.sql(s"CREATE MATERIALIZED VIEW $target AS $definition")
+        insertEvents("(2)")
+        reservedNames.foreach(name => assertRejected(s"REFRESH MATERIALIZED VIEW $name"))
+        checkAnswer(session.sql(s"SELECT id FROM $target"), Row(1))
+        session.sql(s"REFRESH MATERIALIZED VIEW $target")
+        checkAnswer(session.sql(s"SELECT id FROM $target"), Seq(Row(1), Row(2)))
+      }
+    }
+  }
+
+  test("propagate catalog loading failures when resolving materialized view targets") {
+    withTable("events", "pose_mv") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1)")
+      val view = s"$dbName0.pose_mv"
+      val target = s"paimon.$view"
+      val definition = s"SELECT id FROM paimon.$dbName0.events"
+      val plugin = "missing.catalog.Plugin"
+      withSparkSQLConf(s"spark.sql.catalog.$dbName0" -> plugin) {
+        val expected = intercept[SparkException](spark.sessionState.catalogManager.catalog(dbName0))
+        val createError = intercept[SparkException] {
+          sql(s"CREATE MATERIALIZED VIEW $view AS $definition")
+        }
+        assert(createError.getMessage == expected.getMessage)
+        assert(!spark.catalog.tableExists(target))
+
+        sql(s"CREATE MATERIALIZED VIEW $target AS $definition")
+        insertEvents("(2)")
+        val refreshError = intercept[SparkException](sql(s"REFRESH MATERIALIZED VIEW $view"))
+        assert(refreshError.getMessage == expected.getMessage)
+        checkAnswer(sql(s"SELECT id FROM $target"), Row(1))
+      }
+    }
+  }
+
+  test("resolve database-qualified materialized view targets in the current catalog") {
+    val view = "default.pose_mv"
+    withTable("events", s"paimon.$view") {
+      sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      insertEvents("(1)")
+      sql(s"CREATE MATERIALIZED VIEW $view AS SELECT id FROM paimon.$dbName0.events")
+      checkAnswer(sql(s"SELECT id FROM paimon.$view"), Row(1))
+      insertEvents("(2)")
+      sql(s"REFRESH MATERIALIZED VIEW $view")
+      checkAnswer(sql(s"SELECT id FROM paimon.$view"), Seq(Row(1), Row(2)))
     }
   }
 
@@ -480,12 +575,14 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     withTable("events", "pose_mv", "copy_of_pose") {
       sql(s"CREATE TABLE events (id INT) TBLPROPERTIES ($dataEvolutionOptions)")
       sql("INSERT INTO events VALUES (1)")
-      assertCreateRejected("SELECT id AS source_row_id FROM events", "source_row_id is reserved")
+      assertCreateRejected(
+        "SELECT id AS _PAIMON_MV_SOURCE_ROW_ID FROM events",
+        "Column names starting with _paimon_mv_ are reserved")
       withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
         assertCreateRejected("SELECT 10 DIV (id - 1) AS value FROM events", "DIVIDE_BY_ZERO")
       }
 
-      sql("CREATE MATERIALIZED VIEW pose_mv AS SELECT id FROM events WHERE id = 1")
+      createMaterializedView("id AS source_row_id", "id = 1")
       sql("CREATE MATERIALIZED VIEW IF NOT EXISTS pose_mv AS SELECT id FROM events WHERE id = 2")
       val target = table("pose_mv")
       val first = target.snapshotManager().latestSnapshot()
@@ -493,10 +590,10 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
         sql("INSERT INTO pose_mv VALUES (2)")
       }
       intercept[AnalysisException] {
-        sql("DELETE FROM pose_mv WHERE id = 1")
+        sql("DELETE FROM pose_mv WHERE source_row_id = 1")
       }
       assert(target.snapshotManager().latestSnapshot() == first)
-      checkAnswer(sql("SELECT * FROM pose_mv"), Row(1))
+      checkAnswer(sql("SELECT source_row_id FROM pose_mv"), Row(1))
 
       sql("CREATE TABLE copy_of_pose LIKE pose_mv")
       sql("INSERT INTO copy_of_pose SELECT * FROM pose_mv")
@@ -931,9 +1028,9 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     assert(progress.sourceSnapshots().asScala.toMap == Map(sourceId -> Long.box(source.id())))
   }
 
-  private def rowIds(name: String): Map[Int, Long] = {
+  private def rowIds(name: String, field: String = ROW_ID.name()): Map[Int, Long] = {
     val dataTable = table(name)
-    val readType = rowTypeWithRowId(dataTable.rowType()).project(Seq("id", ROW_ID.name()).asJava)
+    val readType = rowTypeWithRowId(dataTable.rowType()).project(Seq("id", field).asJava)
     val builder = dataTable.newReadBuilder().withReadType(readType)
     val rows = new RecordReaderIterator(builder.newRead().createReader(builder.newScan().plan()))
     try rows.asScala.map(row => row.getInt(0) -> row.getLong(1)).toMap

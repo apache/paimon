@@ -50,9 +50,11 @@ import scala.collection.mutable
  * <p>Most of the content of this class is referenced from Iceberg's IcebergSqlExtensionsAstBuilder.
  *
  * @param delegate
- *   The extension parser.
+ *   The Spark parser that CALL arguments are parsed with.
+ * @param delegateParse
+ *   Parses the Spark statement that a CREATE TABLE LIKE is rebuilt into.
  */
-class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface)
+class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface, delegateParse: String => LogicalPlan)
   extends PaimonSqlExtensionsBaseVisitor[AnyRef]
   with Logging {
 
@@ -120,6 +122,7 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface)
       CreatePaimonMaterializedViewCommand(
         typedVisit[Seq[String]](ctx.multipartIdentifier),
         definition,
+        ctx.partitionColumns.asScala.map(_.getText).toSeq,
         ctx.EXISTS() != null)
     }
 
@@ -331,7 +334,7 @@ class PaimonSqlExtensionsAstBuilder(delegate: ParserInterface)
 
   private def sparkCreateTableLikeCommand(
       ctx: CreateTableLikeContext): SparkCreateTableLikeCommand = {
-    delegate.parsePlan(createSparkCreateTableLikeSql(ctx)) match {
+    delegateParse(createSparkCreateTableLikeSql(ctx)) match {
       case command: SparkCreateTableLikeCommand => command
       case plan =>
         throw new UnsupportedOperationException(

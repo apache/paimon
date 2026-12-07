@@ -64,7 +64,8 @@ class DataEvolutionMaterializedGroupedDeltaTest extends DataEvolutionMaterialize
       assert(targetSnapshot.nextRowId() == initial.nextRowId())
       checkAnswer(
         sql(
-          s"SELECT __mv_count FROM $stageName WHERE week_id = 10 AND channel = 1 AND user_id = 7"),
+          s"SELECT _paimon_mv_member_count FROM $stageName " +
+            "WHERE week_id = 10 AND channel = 1 AND user_id = 7"),
         Row(3L))
 
       deleteWithDv(1)

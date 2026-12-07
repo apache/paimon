@@ -1282,13 +1282,14 @@ public class CoreOptions implements Serializable {
                                     + "merged without them first, for example when written in the same commit, "
                                     + "the older aggregate is kept.");
 
-    @Immutable
     public static final ConfigOption<Boolean> PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE =
             key("partial-update.remove-record-on-delete")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Whether to remove the whole row in partial-update engine when -D records are received.");
+                            "Whether to remove the whole row in partial-update engine when -D records are received. "
+                                    + "It can be changed from false to true on an existing table through ALTER TABLE, "
+                                    + "but not back to false, and not through dynamic options.");
 
     @Immutable
     public static final ConfigOption<String> PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP =
