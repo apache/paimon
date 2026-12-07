@@ -507,6 +507,28 @@ Retry only after cleanup is confirmed. If an upload or rename result is uncertai
 outstanding requests before checking `meta/info.json` and removing an unpublished
 Dataset prefix; otherwise use another Object Table.
 
+## Merge stored Datasets
+
+Merge stored Datasets into one Dataset in a new group; sources remain unchanged.
+
+```python
+dataset_id = conn.merge_lerobot_datasets(
+    "robot_merged", "robot_data_frames",
+    dataset_ids=["<dataset-a-uuid>", "<dataset-b-uuid>"],
+)
+```
+
+Omit `dataset_ids` to merge all in UUID order. Indices and task IDs are rebuilt.
+Source versions, FPS, robot types, features, and Dataset extensions must match.
+Pause source writes or set `source_tag`.
+If any subtask vocabulary is missing, subtask IDs stay source-local and the
+result has no subtask vocabulary.
+Feature quantiles use count-weighted source summaries.
+Numeric summaries must cover every source frame; sampled media summaries must
+cover every source Episode. Keep destination tables exclusive during the merge.
+Failed merges abort unpublished files but retain created tables. Inspect the
+destination before removing it or retry with a new name.
+
 ## Capture LeRobot frames directly into Paimon
 
 `PaimonLeRobotWriter` implements the write-side surface used by LeRobot's

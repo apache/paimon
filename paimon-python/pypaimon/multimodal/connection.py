@@ -224,6 +224,17 @@ class MultimodalConnection:
             dataset_id=dataset_id, tag_name=tag_name, batch_size=batch_size,
             output_table=output_table)
 
+    def merge_lerobot_datasets(
+            self, table_name: str, source_table: str, *, dataset_ids=None,
+            dataset_name=None, batch_size=1024, options=None,
+            source_tag=None, tag_name=None):
+        """Merge stored Datasets into a new group; return its Dataset UUID."""
+        from pypaimon.multimodal.lerobot import merge_lerobot_datasets
+        return merge_lerobot_datasets(
+            self, table_name, source_table, dataset_ids=dataset_ids,
+            dataset_name=dataset_name, batch_size=batch_size, options=options,
+            source_tag=source_tag, tag_name=tag_name)
+
     def recover_lerobot_append(self, table_name: str):
         """Recover a three-table group after an interrupted append."""
         from pypaimon.multimodal.lerobot.aggregate import _recover_incomplete_append
