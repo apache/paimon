@@ -1439,7 +1439,7 @@ public class TableCommitTest {
                                 null,
                                 new ConsumerManager(LocalFileIO.create(), path),
                                 expireExecutionMode,
-                                table.name(),
+                                table.identifier(),
                                 false,
                                 table.coreOptions().fileOperationThreadNum())) {
             write.write(GenericRow.of(1));
