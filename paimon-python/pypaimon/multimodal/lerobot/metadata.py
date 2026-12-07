@@ -358,7 +358,7 @@ def _append_arrow(table, data, allow_empty=False):
     return _append_arrow_tables(table, [data], allow_empty=allow_empty)
 
 
-def _overwrite_arrow(table, data):
+def _overwrite_arrow(table, data, snapshot_properties=None):
     target_schema = _target_schema(table)
     if not arrow_schemas_compatible(data.schema, target_schema):
         raise ValueError(
@@ -372,7 +372,7 @@ def _overwrite_arrow(table, data):
         table_write.write_arrow(data)
         messages = table_write.prepare_commit()
         commit_started = True
-        table_commit.commit(messages)
+        table_commit.commit(messages, snapshot_properties=snapshot_properties)
     except BaseException:
         if not commit_started:
             table_write.abort()

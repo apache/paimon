@@ -504,8 +504,8 @@ episode statistics are appended to the episodes table. Image statistics use
 the encoded PNG frames and LeRobot's sampling, downsampling, CHW, and `[0,1]`
 normalization rules. Each flush aggregates the accepted episode statistics and
 replaces the Dataset row's global statistics; it does not rescan frame data.
-Resume rebuilds global statistics from stored Episode statistics and lengths,
-using the running LeRobot version's aggregation and image count rules.
+Resume reuses global statistics when their saved convention matches the running
+LeRobot version; otherwise it rebuilds them from stored Episode statistics and lengths.
 Historical Episode rows retain their original statistics.
 
 `save_episode` accepts the current episode and writes it to a long-lived Paimon

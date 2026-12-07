@@ -786,9 +786,49 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         rows = _catalog_rows(self.connection, "invalid_episode_stats_episodes")
         rows[0]["stats/action/std"] = [None]
         _overwrite_arrow(episodes, pa.Table.from_pylist(rows, schema=_target_schema(episodes)))
+        datasets = self.connection.get_table("invalid_episode_stats_datasets").raw_table
+        _overwrite_arrow(datasets, _read_arrow(datasets).cast(_target_schema(datasets)))
         with self.assertRaisesRegex(ValueError, "episode statistics are invalid") as error:
             PaimonLeRobotWriter(self.connection, "invalid_episode_stats", fps=10, features=features)
         self.assertIsInstance(error.exception.__cause__, (TypeError, ValueError))
+
+    def test_resume_rejects_inconsistent_episode_feature_counts(self):
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        for feature in ("action", "task_index"):
+            with self.subTest(feature=feature):
+                name = "invalid_count_" + feature
+                writer = PaimonLeRobotWriter(self.connection, name, fps=10, features=features)
+                for value in (0, 10):
+                    for _ in range(2):
+                        writer.add_frame({"action": np.array([value], np.float32), "task": "pick"})
+                    writer.save_episode()
+                writer.finalize()
+                episodes = self.connection.get_table(name + "_episodes").raw_table
+                rows = _catalog_rows(self.connection, name + "_episodes")
+                rows[1]["stats/%s/count" % feature] = [1]
+                _overwrite_arrow(episodes, pa.Table.from_pylist(rows, schema=_target_schema(episodes)))
+                # Simulate historical tables without an aggregation convention.
+                datasets = self.connection.get_table(name + "_datasets").raw_table
+                _overwrite_arrow(datasets, _read_arrow(datasets).cast(_target_schema(datasets)))
+                with self.assertRaisesRegex(ValueError, "episode statistics are invalid") as error:
+                    PaimonLeRobotWriter(self.connection, name, fps=10, features=features)
+                self.assertIn(feature, str(error.exception.__cause__))
+
+    def test_resume_reuses_matching_dataset_statistics(self):
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        writer = PaimonLeRobotWriter(self.connection, "same_convention", fps=10, features=features)
+        writer.add_frame({"action": np.array([2], np.float32), "task": "pick"})
+        writer.save_episode()
+        writer.finalize()
+        with patch.object(PaimonLeRobotWriter, "_restore_episode_stats",
+                          side_effect=AssertionError("Matching statistics must not be rebuilt")):
+            resumed = PaimonLeRobotWriter(self.connection, "same_convention", fps=10, features=features)
+        resumed.add_frame({"action": np.array([4], np.float32), "task": "pick"})
+        resumed.save_episode()
+        resumed.finalize()
+        stats = json.loads(_dataset_row(self.connection, "same_convention")["stats"])
+        self.assertEqual([2], stats["action"]["count"])
+        np.testing.assert_allclose(stats["action"]["mean"], [3])
 
     def test_resume_statistics_ignore_split_order_across_commits(self):
         features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
@@ -802,6 +842,8 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         writer.finalize()
 
         episodes_path = self.connection.get_table("split_order_episodes").raw_table.table_path
+        datasets = self.connection.get_table("split_order_datasets").raw_table
+        _overwrite_arrow(datasets, _read_arrow(datasets).cast(_target_schema(datasets)))
         get_table = self.connection.catalog.get_table
         plan_scan = TableScan.plan
         observed = []

@@ -136,12 +136,13 @@ def test_resume_across_versions_matches_current_statistics(source_connection, ca
     assert frames.snapshot_manager().get_latest_snapshot().id == snapshot_id
 
 
-def test_resume_preserves_dataset_consistency_check(source_connection):
+@pytest.mark.parametrize("feature", ["index", "action"])
+def test_resume_preserves_dataset_consistency_check(source_connection, feature):
     conn, _ = source_connection
     datasets = conn.get_table("numeric_datasets").raw_table
     row = _dataset_row(conn, "numeric")
     stats = json.loads(row["stats"])
-    stats["index"]["count"] = [1]
+    stats[feature]["count"] = [1]
     row["stats"] = json.dumps(stats)
     _overwrite_arrow(datasets, pa.Table.from_pylist([row], schema=_target_schema(datasets)))
     with pytest.raises(ValueError, match="stats metadata is inconsistent"):

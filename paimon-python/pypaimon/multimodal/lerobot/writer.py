@@ -77,6 +77,7 @@ _STATE_VERSION = _STATE_PREFIX + "state-version"
 _STATE_VERSION_VALUE = "1"
 _NEXT_INDEX = _STATE_PREFIX + "next-index"
 _NEXT_EPISODE_INDEX = _STATE_PREFIX + "next-episode-index"
+_STATS_CONVENTION = _STATE_PREFIX + "stats-convention"
 _STAT_NAMES = (
     "min", "max", "mean", "std", "count",
     "q01", "q10", "q50", "q90", "q99",
@@ -113,9 +114,10 @@ def _lerobot_stats_functions():
             compute_episode_stats, get_feature_stats, sample_indices)
 
 
-def _lerobot_version():
+def _stats_convention():
     from lerobot import __version__
-    return Version(__version__)
+    # 0.4/0.6 share sampled-image counts and weighted quantiles.
+    return "0.7" if Version(__version__) >= Version("0.7") else "0.4"
 
 
 def _nested_list_type(value_type, depth):
@@ -171,7 +173,7 @@ def _image_stats(values):
     stats = get_feature_stats(
         np.stack(images), axis=(0, 2, 3), keepdims=True)
     # LeRobot 0.7 weights sampled image estimates by the full episode length.
-    if _lerobot_version() >= Version("0.7"):
+    if _stats_convention() == "0.7":
         stats["count"] = np.array([len(values)], dtype=np.int64)
     return {
         name: value if name == "count" else np.squeeze(
@@ -421,7 +423,12 @@ class PaimonLeRobotWriter:
         return self._state_from_companion_tables()
 
     def _state_from_companion_tables(self):
-        sources = _read_arrow(self._metadata_tables["datasets"]).to_pylist()
+        datasets = self._metadata_tables["datasets"]
+        snapshot = datasets.snapshot_manager().get_latest_snapshot()
+        if snapshot is None:
+            raise ValueError("Existing LeRobot Dataset metadata is invalid.")
+        # Read the aggregate and its convention from the same committed snapshot.
+        sources = _read_arrow(datasets.copy({"scan.snapshot-id": str(snapshot.id)})).to_pylist()
         if len(sources) != 1:
             raise ValueError("Existing LeRobot Dataset metadata is invalid.")
         source_row = sources[0]
@@ -513,18 +520,19 @@ class PaimonLeRobotWriter:
         except (TypeError, ValueError) as error:
             raise ValueError(
                 "Existing LeRobot stats metadata is invalid.") from error
-        if set(numpy_stats["index"]) != set(_STAT_NAMES) \
-                or numpy_stats["index"]["count"].tolist() != [next_index]:
+        if any(numpy_stats[name]["count"].tolist() != [next_index]
+               for name in expected_stats if self.features[name].get("dtype") != "image"):
             raise ValueError(
                 "Existing LeRobot stats metadata is inconsistent.")
-        # Dataset aggregates can use another version's image weights and quantiles.
-        try:
-            numpy_stats = self._restore_episode_stats()
-            _aggregate_stats([numpy_stats], self.features)
-        except (TypeError, ValueError) as error:
-            raise ValueError("Existing LeRobot episode statistics are invalid.") from error
-        if numpy_stats["index"]["count"].tolist() != [next_index]:
-            raise ValueError("Existing LeRobot episode statistics are inconsistent.")
+        if (snapshot.properties or {}).get(_STATS_CONVENTION) != _stats_convention():
+            # Unknown or different image weights and quantiles require rebuilding.
+            try:
+                numpy_stats = self._restore_episode_stats()
+                _aggregate_stats([numpy_stats], self.features)
+            except (TypeError, ValueError) as error:
+                raise ValueError("Existing LeRobot episode statistics are invalid.") from error
+            if numpy_stats["index"]["count"].tolist() != [next_index]:
+                raise ValueError("Existing LeRobot episode statistics are inconsistent.")
         return (next_index, len(episode_rows), task_indices, numpy_stats,
                 subtasks, source_id)
 
@@ -537,7 +545,7 @@ class PaimonLeRobotWriter:
         ]
         builder = self._metadata_tables["episodes"].new_read_builder().with_projection(columns)
         sample_indices = _lerobot_stats_functions()[4]
-        use_episode_length = _lerobot_version() >= Version("0.7")
+        use_episode_length = _stats_convention() == "0.7"
         stats = None
         with builder.new_read()._to_managed_arrow_batch_reader(
                 builder.new_scan().plan().splits(), parallelism=1) as reader:
@@ -554,6 +562,8 @@ class PaimonLeRobotWriter:
                                 count = (row["length"] if use_episode_length
                                          else len(sample_indices(row["length"])))
                                 episode_stats[name]["count"] = np.array([count], dtype=np.int64)
+                            elif episode_stats[name]["count"].tolist() != [row["length"]]:
+                                raise ValueError("Existing LeRobot episode %s count is inconsistent." % name)
                         stats = (_aggregate_stats([stats, episode_stats], self.features)
                                  if stats is not None else episode_stats)
         if stats is None:
@@ -767,7 +777,8 @@ class PaimonLeRobotWriter:
             }
             _overwrite_arrow(
                 self._metadata_tables["datasets"],
-                pa.Table.from_pylist([dataset_row], schema=_DATASETS_SCHEMA))
+                pa.Table.from_pylist([dataset_row], schema=_DATASETS_SCHEMA),
+                snapshot_properties={_STATS_CONVENTION: _stats_convention()})
             commit_started = True
             self._table_commit.commit(
                 messages,
