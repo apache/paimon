@@ -62,7 +62,7 @@ with labels including `database="my_database"` and `table="word_count"`.
 :::info
 
 1. Please refer to [System Scope](https://nightlies.apache.org/flink/flink-docs-master/docs/ops/metrics/#system-scope) to understand Flink `scope`
-2. Scan metrics in the JobManager source enumerator scope are supported by Flink versions >= 1.18.
+2. Scan metrics in the JobManager source enumerator and sink coordinator scopes require Flink >= 1.18.
 
 :::
 
@@ -91,7 +91,7 @@ with labels including `database="my_database"` and `table="word_count"`.
             <td>paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.scan</td>
         </tr>
         <tr>
-            <td>Scan Metrics (Sink Coordinator)</td>
+            <td>Scan Metrics (Sink Coordinator, Flink >= 1.18)</td>
             <td>&lt;host&gt;.jobmanager.&lt;job_name&gt;</td>
             <td>&lt;writer_operator_name&gt;.coordinator.paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.scan</td>
         </tr>
@@ -146,9 +146,10 @@ and start at zero after a restart, until the next scan completes.
 Sink scan metrics measure manifest scans used to initialize or recover writers. With
 `sink.writer-coordinator.enabled = false`, scans are reported by each writer subtask on the TaskManager.
 With writer coordination enabled, writer subtasks initially delegate recovery to the coordinator, so use
-the JobManager sink coordinator metrics for those scans. The coordinator reports both manifest prefetch
-scans and scans for individual partition/bucket requests in the same metric group, including prefetch
-during startup and metadata refresh.
+the JobManager sink coordinator metrics for those scans on Flink >= 1.18. On Flink 1.16 and 1.17,
+coordinated restore scans do not report scan metrics because the coordinator metrics API is unavailable.
+The coordinator reports both manifest prefetch scans and scans for individual partition/bucket requests
+in the same metric group, including prefetch during startup and metadata refresh.
 
 If a live configuration refresh replaces the sink writer, the replacement uses local restore even when
 writer coordination is enabled. For example, this happens when `sink.writer-refresh-detectors` includes

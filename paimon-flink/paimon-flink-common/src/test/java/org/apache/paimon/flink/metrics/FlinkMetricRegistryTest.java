@@ -89,7 +89,6 @@ class FlinkMetricRegistryTest extends TableTestBase {
             commit.withMetricRegistry(registry);
             write.write(GenericRow.of(1));
             commit.commit(write.prepareCommit());
-            table.newScan().withMetricRegistry(registry).plan();
 
             assertGauge(
                     listener,
@@ -97,13 +96,6 @@ class FlinkMetricRegistryTest extends TableTestBase {
                     table.name(),
                     CommitMetrics.GROUP_NAME,
                     CommitMetrics.LAST_DELTA_RECORDS_APPENDED,
-                    1L);
-            assertGauge(
-                    listener,
-                    database,
-                    table.name(),
-                    ScanMetrics.GROUP_NAME,
-                    ScanMetrics.LAST_SCANNED_SNAPSHOT_ID,
                     1L);
             assertThat(
                             listener.getGauge(
@@ -126,6 +118,18 @@ class FlinkMetricRegistryTest extends TableTestBase {
                                     CompactionMetrics.MAX_LEVEL0_FILE_COUNT))
                     .isPresent();
         }
+
+        MetricListener batchListener = new MetricListener();
+        table.newScan()
+                .withMetricRegistry(new FlinkMetricRegistry(batchListener.getMetricGroup()))
+                .plan();
+        assertGauge(
+                batchListener,
+                database,
+                table.name(),
+                ScanMetrics.GROUP_NAME,
+                ScanMetrics.LAST_SCANNED_SNAPSHOT_ID,
+                1L);
 
         MetricListener streamListener = new MetricListener();
         table.newStreamScan()
