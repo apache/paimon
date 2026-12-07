@@ -35,6 +35,8 @@ trait SparkVersionSupport {
   lazy val gteqSpark4_1: Boolean = sparkVersion >= "4.1"
 
   lazy val gteqSpark4_2: Boolean = sparkVersion >= "4.2"
+
+  lazy val gteqSpark4_3: Boolean = sparkVersion >= "4.3"
 }
 
 object SparkVersionSupport extends SparkVersionSupport {}

@@ -87,6 +87,7 @@ statement
     | CREATE TABLE (IF NOT EXISTS)? target=multipartIdentifier
         LIKE source=multipartIdentifier ( . )*?                                             #createTableLike
     | CREATE MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier
+      (PARTITIONED BY '(' partitionColumns+=identifier (',' partitionColumns+=identifier)* ')')?
       AS query=materializedViewQuery                                                        #createMaterializedView
     | REFRESH MATERIALIZED VIEW multipartIdentifier                                         #refreshMaterializedView
     | COPY INTO targetPath=STRING
@@ -226,7 +227,7 @@ quotedIdentifier
 nonReserved
     : ALTER | AS | CALL | CREATE | DAYS | DELETE | EXISTS | HOURS | IF | LIKE
     | NOT | OF | OR | TABLE | REPLACE | RETAIN | VERSION | TAG
-    | MATERIALIZED | REFRESH | VIEW
+    | MATERIALIZED | REFRESH | VIEW | PARTITIONED | BY
     | TRUE | FALSE
     | ARRAY | MAP
     | COPY | INTO | FROM | FILE_FORMAT | PATTERN | FORCE | ON_ERROR | ABORT_STATEMENT | CONTINUE | SKIP_FILE | OVERWRITE
@@ -237,6 +238,7 @@ nonReserved
 
 ALTER: 'ALTER';
 AS: 'AS';
+BY: 'BY';
 CALL: 'CALL';
 CREATE: 'CREATE';
 DAYS: 'DAYS';
@@ -250,6 +252,7 @@ MINUTES: 'MINUTES';
 NOT: 'NOT';
 OF: 'OF';
 OR: 'OR';
+PARTITIONED: 'PARTITIONED';
 REFRESH: 'REFRESH';
 RENAME: 'RENAME';
 REPLACE: 'REPLACE';

@@ -86,7 +86,8 @@ public class AppendTableCompactor {
         this.compactionMetrics =
                 metricGroup == null
                         ? null
-                        : new CompactionMetrics(new FlinkMetricRegistry(metricGroup), table.name());
+                        : new CompactionMetrics(
+                                new FlinkMetricRegistry(metricGroup), table.identifier());
         this.metricsReporter =
                 compactionMetrics == null
                         ? null

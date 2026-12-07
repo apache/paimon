@@ -130,6 +130,8 @@ case class PaimonStrategy(spark: SparkSession)
       PaimonCallExec(c.output, procedure, input) :: Nil
 
     case lvs: LateralVectorSearch =>
+      PaimonBaseScan.requireSingleSnapshotForIndexSearch(
+        CoreOptions.fromMap(lvs.innerTable.options()))
       LateralVectorSearchExec(
         lvs.innerTable,
         lvs.columnName,
@@ -449,6 +451,8 @@ case class LateralVectorSearchExec(
   private def createSearchContext(
       rightProjection: UnsafeProjection,
       readerTracker: LateralVectorSearchReaderTracker): LateralVectorSearchContext = {
+    val metaColumnsOnly =
+      VectorSearchResultUtils.isVectorSearchMetaOnly(vectorSearchOutput.map(_.name))
     val rowType = innerTable.rowType()
     val readFieldNames = vectorSearchOutput
       .filterNot(
@@ -489,8 +493,8 @@ case class LateralVectorSearchExec(
     pushSearchFilters(Seq(readBuilder, physicalReadBuilder), vectorSearchBuilder)
 
     val vectorPlan = vectorSearchBuilder.newVectorScan().scan()
-    val batchSize =
-      Math.max(1, new CoreOptions(innerTable.options()).vectorSearchLateralJoinBatchSize())
+    val coreOptions = CoreOptions.fromMap(innerTable.options())
+    val batchSize = Math.max(1, coreOptions.vectorSearchLateralJoinBatchSize())
 
     LateralVectorSearchContext(
       readBuilder,
@@ -500,8 +504,7 @@ case class LateralVectorSearchExec(
       scoreMetadataColumns,
       sparkRow,
       rowIdOrdinal = resultRowType.getFieldIndex(SpecialFields.ROW_ID.name()),
-      metaColumnsOnly =
-        VectorSearchResultUtils.isVectorSearchMetaOnly(vectorSearchOutput.map(_.name)),
+      metaColumnsOnly = metaColumnsOnly,
       projectionInputOrdinals = vectorSearchOutput.map {
         attr =>
           if (attr.name == PaimonMetadataColumn.SEARCH_SCORE_COLUMN) {

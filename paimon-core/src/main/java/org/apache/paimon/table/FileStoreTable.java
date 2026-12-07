@@ -20,11 +20,13 @@ package org.apache.paimon.table;
 
 import org.apache.paimon.FileStore;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.operation.LocalOrphanFilesClean;
 import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.table.query.LocalTableQuery;
@@ -123,6 +125,15 @@ public interface FileStoreTable extends DataTable {
     DataTableScan newScan(SnapshotReaderFactory snapshotReaderFactory);
 
     CatalogEnvironment catalogEnvironment();
+
+    /** Returns the catalog identifier, falling back to the table location. */
+    default Identifier identifier() {
+        Identifier identifier = catalogEnvironment().identifier();
+        return identifier == null
+                ? SchemaManager.identifierFromPath(
+                        location().toString(), true, coreOptions().branch())
+                : identifier;
+    }
 
     /**
      * Copies the table definition with dynamic options. Immutable option changes fail immediately;

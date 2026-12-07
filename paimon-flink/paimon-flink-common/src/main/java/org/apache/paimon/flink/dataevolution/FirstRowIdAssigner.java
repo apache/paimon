@@ -29,38 +29,45 @@ import org.apache.flink.api.java.functions.KeySelector;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.util.Collector;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
-import java.util.List;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.NavigableMap;
 
-/**
- * Assign first row id for each row through binary search. Rows with invalid row ids are filtered
- * out.
- */
+/** Assigns a first row id to source rows covered by a target file range. */
 public class FirstRowIdAssigner extends RichFlatMapFunction<RowData, Tuple2<Long, RowData>> {
 
-    private static final Logger LOG = LoggerFactory.getLogger(FirstRowIdAssigner.class);
-
-    private final FirstRowIdLookup firstRowIdLookup;
-    private final long maxRowId;
-
+    private final long[] firstRowIds;
+    private final long[] lastRowIds;
     private final int rowIdFieldIndex;
 
-    public FirstRowIdAssigner(List<Long> firstRowIds, long maxRowId, RowType rowType) {
-        this.firstRowIdLookup = new FirstRowIdLookup(firstRowIds);
-        this.maxRowId = maxRowId;
+    public FirstRowIdAssigner(NavigableMap<Long, Long> lastRowIdByFirst, RowType rowType) {
+        this.firstRowIds = new long[lastRowIdByFirst.size()];
+        this.lastRowIds = new long[lastRowIdByFirst.size()];
+        int rangeIndex = 0;
+        for (Map.Entry<Long, Long> range : lastRowIdByFirst.entrySet()) {
+            firstRowIds[rangeIndex] = range.getKey();
+            lastRowIds[rangeIndex] = range.getValue();
+            rangeIndex++;
+        }
         this.rowIdFieldIndex = rowType.getFieldNames().indexOf(SpecialFields.ROW_ID.name());
         Preconditions.checkState(this.rowIdFieldIndex >= 0, "Do not found _ROW_ID column.");
     }
 
     @Override
     public void flatMap(RowData value, Collector<Tuple2<Long, RowData>> out) throws Exception {
+        if (value.isNullAt(rowIdFieldIndex)) {
+            return;
+        }
+
         long rowId = value.getLong(rowIdFieldIndex);
-        if (rowId >= 0 && rowId <= maxRowId) {
-            out.collect(new Tuple2<>(firstRowIdLookup.lookup(rowId), value));
-        } else {
-            LOG.warn("Invalid Row id {} is out of range [0, {}].", rowId, maxRowId);
+        int rangeIndex = Arrays.binarySearch(firstRowIds, rowId);
+        if (rangeIndex < 0) {
+            // Convert the insertion point to the preceding range.
+            rangeIndex = -rangeIndex - 2;
+        }
+        if (rangeIndex >= 0 && rowId <= lastRowIds[rangeIndex]) {
+            out.collect(Tuple2.of(firstRowIds[rangeIndex], value));
         }
     }
 

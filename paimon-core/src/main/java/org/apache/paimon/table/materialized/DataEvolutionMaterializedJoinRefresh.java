@@ -68,6 +68,8 @@ public final class DataEvolutionMaterializedJoinRefresh {
         validateReadScope(target, "target");
         validateSource(left.table, target);
         validateSource(right.table, target);
+        DataEvolutionMaterializedQueryRefresh.validateSourceNames(
+                Arrays.asList(left.table.name(), right.table.name()));
         this.target = target;
         this.left = left;
         this.right = right;
@@ -81,18 +83,8 @@ public final class DataEvolutionMaterializedJoinRefresh {
         checkArgument(
                 !sameSource(left.table, right.table),
                 "A materialized JOIN requires two distinct sources.");
-        String leftId = MaterializedSource.sourceIdentity(left.table);
-        String rightId = MaterializedSource.sourceIdentity(right.table);
-        if (leftId.equals(rightId)) {
-            // Filesystem catalogs can assign the same fallback UUID to tables in different
-            // warehouses.
-            leftId = MaterializedSource.qualifyIdentity(leftId, left.table);
-            rightId = MaterializedSource.qualifyIdentity(rightId, right.table);
-        }
-        MaterializedSource leftHead =
-                new MaterializedSource(left.table, left.columns, leftId, previous);
-        MaterializedSource rightHead =
-                new MaterializedSource(right.table, right.columns, rightId, previous);
+        MaterializedSource leftHead = new MaterializedSource(left.table, left.columns, previous);
+        MaterializedSource rightHead = new MaterializedSource(right.table, right.columns, previous);
         RefreshState state = MaterializedSource.progress(leftHead, rightHead);
         if (leftHead.unchanged && rightHead.unchanged && state.equals(previous)) {
             return;

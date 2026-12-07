@@ -18,6 +18,7 @@
 
 package org.apache.paimon.utils;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -60,7 +61,8 @@ public class ObjectsCacheTest {
                                                 .map(r -> (InternalRow) r)
                                                 .iterator()));
 
-        ScanMetrics scanMetrics = new ScanMetrics(new TestMetricRegistry(), "table");
+        ScanMetrics scanMetrics =
+                new ScanMetrics(new TestMetricRegistry(), Identifier.create("db", "table"));
         cache.withCacheMetrics(scanMetrics.getCacheMetrics());
         // test empty
         map.put("k1", Collections.emptyList());
