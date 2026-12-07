@@ -198,7 +198,7 @@ class CentroidTableInteropTest {
                 table.newVectorSearchBuilder()
                         .withVectorColumn("cos")
                         .withOption("centroid.nprobe", "1")
-                        .newBatchVectorRangeRead(atMost(0.1));
+                        .newVectorRangeRead(atMost(0.1));
         Map<Integer, List<Long>> hits = new HashMap<>();
         for (VectorRangeRead.Task task : read.plan()) {
             read.searchBatch(
@@ -246,7 +246,7 @@ class CentroidTableInteropTest {
         VectorRangeRead read =
                 table.newVectorSearchBuilder()
                         .withVectorColumn("vec")
-                        .newBatchVectorRangeRead(atMost(0.1));
+                        .newVectorRangeRead(atMost(0.1));
         fileIO.forbiddenOpen = index.fileName();
         List<VectorRangeRead.Task> tasks = read.plan();
         assertThat(tasks).hasSize(2);
@@ -358,7 +358,7 @@ class CentroidTableInteropTest {
         VectorRangeRead unboundedAbove =
                 table.newVectorSearchBuilder()
                         .withVectorColumn("vec")
-                        .newBatchVectorRangeRead(atLeast(0));
+                        .newVectorRangeRead(atLeast(0));
         List<VectorRangeRead.Task> unboundedTasks = unboundedAbove.plan();
         assertThat(unboundedTasks).hasSize(1);
         assertThatThrownBy(
@@ -375,7 +375,7 @@ class CentroidTableInteropTest {
         VectorRangeRead finiteUpper =
                 table.newVectorSearchBuilder()
                         .withVectorColumn("vec")
-                        .newBatchVectorRangeRead(atMost(10.0));
+                        .newVectorRangeRead(atMost(10.0));
         List<VectorRangeRead.Task> finiteTasks = finiteUpper.plan();
         assertThat(finiteTasks).hasSize(1);
         if ("l2".equals(metric)) {
@@ -508,7 +508,7 @@ class CentroidTableInteropTest {
                 table.newVectorSearchBuilder()
                         .withVectorColumn("v")
                         .withFilter(filter)
-                        .newBatchVectorRangeRead(atMost(Float.MAX_VALUE));
+                        .newVectorRangeRead(atMost(Float.MAX_VALUE));
         List<Long> first = new ArrayList<>();
         List<Long> second = new ArrayList<>();
         int initialOpens = fileIO.dataFileOpens.get();

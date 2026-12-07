@@ -117,7 +117,7 @@ class LuminaVectorRangeReadTest {
         VectorRangeRead read =
                 table.newVectorSearchBuilder()
                         .withVectorColumn("vec")
-                        .newBatchVectorRangeRead(atMost(0.25));
+                        .newVectorRangeRead(atMost(0.25));
         List<VectorRangeRead.Task> tasks = read.plan();
         assertThat(tasks).hasSize(2);
         byte[] rawTask = InstantiationUtil.serializeObject(tasks.get(1));

@@ -149,15 +149,20 @@ public class VectorSearchBuilderTest extends TableTestBase {
                 getTableDefault()
                         .newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
-                        .withVector(new float[] {0, 0})
                         .withLimit(limit);
 
         assertThatThrownBy(() -> builder.newVectorRangeRead(atMost(1.0)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("withLimit");
-        assertThatThrownBy(() -> builder.newBatchVectorRangeRead(atLeast(0.25)))
+        assertThatThrownBy(
+                        () ->
+                                getTableDefault()
+                                        .newVectorSearchBuilder()
+                                        .withVectorColumn(VECTOR_FIELD_NAME)
+                                        .withVector(new float[] {0, 0})
+                                        .newVectorRangeRead(atMost(1.0)))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("withLimit");
+                .hasMessageContaining("searchBatch");
     }
 
     @ParameterizedTest
@@ -181,15 +186,17 @@ public class VectorSearchBuilderTest extends TableTestBase {
                 branchRead
                         .newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
-                        .withVector(new float[] {1, 0})
                         .withOption(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "detail");
         assertThatThrownBy(() -> builder.newVectorRangeRead(atMost(0.1)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("branch fallback");
-        assertThatThrownBy(() -> builder.newBatchVectorRangeRead(atMost(0.1)))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("branch fallback");
-        assertThat(builder.withLimit(1).executeLocal().results().getLongCardinality()).isOne();
+        assertThat(
+                        builder.withVector(new float[] {1, 0})
+                                .withLimit(1)
+                                .executeLocal()
+                                .results()
+                                .getLongCardinality())
+                .isOne();
     }
 
     @Test
@@ -199,7 +206,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
         writeVectors(table, new float[][] {{0, 0}, {0.5F, 0}, {1, 0}, {2, 0}});
         VectorSearchBuilder builder =
                 table.newVectorSearchBuilder().withVectorColumn(VECTOR_FIELD_NAME);
-        VectorRangeRead batch = builder.newBatchVectorRangeRead(closed(0.25, 1.0));
+        VectorRangeRead batch = builder.newVectorRangeRead(closed(0.25, 1.0));
         List<Long> first = new ArrayList<>();
         List<Long> second = new ArrayList<>();
         for (VectorRangeRead.Task task : batch.plan()) {
@@ -216,13 +223,18 @@ public class VectorSearchBuilderTest extends TableTestBase {
         assertThat(second).containsExactly(2L);
 
         RowType projection = table.rowType().project(Collections.singletonList("id"));
-        VectorRangeRead single =
-                builder.withVector(new float[] {0, 0}).newVectorRangeRead(closed(0.25, 0.25));
+        VectorRangeRead single = builder.newVectorRangeRead(closed(0.25, 0.25));
         List<Integer> ids = new ArrayList<>();
         for (VectorRangeRead.Task task : single.plan()) {
-            try (RecordReader<InternalRow> reader = single.createReader(task, projection)) {
-                reader.forEachRemaining(row -> ids.add(row.getInt(0)));
-            }
+            single.searchBatch(
+                    task,
+                    new float[][] {{0, 0}},
+                    (query, rowIds, scores) -> {
+                        try (RecordReader<InternalRow> reader =
+                                single.createBatchReader(task, rowIds, scores, projection)) {
+                            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+                        }
+                    });
         }
         assertThat(ids).containsExactly(1);
     }
@@ -236,7 +248,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
         VectorRangeRead read =
                 table.newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
-                        .newBatchVectorRangeRead(atMost(0.5));
+                        .newVectorRangeRead(atMost(0.5));
         VectorRangeRead workerRead = InstantiationUtil.clone(read);
         RoaringNavigableMap64 matched = new RoaringNavigableMap64();
         AtomicInteger chunks = new AtomicInteger();
@@ -262,7 +274,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         table.newVectorSearchBuilder()
                                 .withVectorColumn(VECTOR_FIELD_NAME)
                                 .withOption(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "fast")
-                                .newBatchVectorRangeRead(atMost(0.5))
+                                .newVectorRangeRead(atMost(0.5))
                                 .plan())
                 .isEmpty();
     }
@@ -290,23 +302,15 @@ public class VectorSearchBuilderTest extends TableTestBase {
             Map<String, String> opt = Collections.singletonMap(entry.getKey(), entry.getValue());
             FileStoreTable configured = table.copy(opt);
             VectorSearchBuilder fromTable =
-                    configured
-                            .newVectorSearchBuilder()
-                            .withVectorColumn(VECTOR_FIELD_NAME)
-                            .withVector(new float[] {0, 0});
+                    configured.newVectorSearchBuilder().withVectorColumn(VECTOR_FIELD_NAME);
             assertThatThrownBy(() -> fromTable.newVectorRangeRead(atMost(1.0)))
-                    .isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> fromTable.newBatchVectorRangeRead(atMost(1.0)))
                     .isInstanceOf(IllegalArgumentException.class);
 
             VectorSearchBuilder fromQuery =
                     table.newVectorSearchBuilder()
                             .withVectorColumn(VECTOR_FIELD_NAME)
-                            .withVector(new float[] {0, 0})
                             .withOptions(opt);
             assertThatThrownBy(() -> fromQuery.newVectorRangeRead(atMost(1.0)))
-                    .isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> fromQuery.newBatchVectorRangeRead(atMost(1.0)))
                     .isInstanceOf(IllegalArgumentException.class);
         }
 
@@ -321,12 +325,8 @@ public class VectorSearchBuilderTest extends TableTestBase {
                                     Collections.singletonMap(
                                             CoreOptions.SCAN_MODE.key(), unsupportedMode))
                             .newVectorSearchBuilder()
-                            .withVectorColumn(VECTOR_FIELD_NAME)
-                            .withVector(new float[] {0, 0});
+                            .withVectorColumn(VECTOR_FIELD_NAME);
             assertThatThrownBy(() -> builder.newVectorRangeRead(atMost(1.0)))
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("scan.mode");
-            assertThatThrownBy(() -> builder.newBatchVectorRangeRead(atMost(1.0)))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("scan.mode");
         }
@@ -345,13 +345,8 @@ public class VectorSearchBuilderTest extends TableTestBase {
         }
         assertThat(diffIds).containsExactly(1);
         VectorSearchBuilder diffRangeBuilder =
-                diffTable
-                        .newVectorSearchBuilder()
-                        .withVectorColumn(VECTOR_FIELD_NAME)
-                        .withVector(new float[] {0, 0});
+                diffTable.newVectorSearchBuilder().withVectorColumn(VECTOR_FIELD_NAME);
         assertThatThrownBy(() -> diffRangeBuilder.newVectorRangeRead(atMost(1.0)))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> diffRangeBuilder.newBatchVectorRangeRead(atMost(1.0)))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -368,7 +363,6 @@ public class VectorSearchBuilderTest extends TableTestBase {
         VectorRangeRead read =
                 table.newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
-                        .withVector(new float[] {0, 0})
                         .newVectorRangeRead(atMost(0.5));
         List<VectorRangeRead.Task> tasks = read.plan();
         // 4 indexed tasks + 1 packed raw task covering all 5 unindexed gaps.
@@ -376,70 +370,17 @@ public class VectorSearchBuilderTest extends TableTestBase {
         List<Integer> matchedIds = new ArrayList<>();
         RowType idProjection = table.rowType().project(Collections.singletonList("id"));
         for (VectorRangeRead.Task task : tasks) {
-            try (RecordReader<InternalRow> reader = read.createReader(task, idProjection)) {
-                reader.forEachRemaining(row -> matchedIds.add(row.getInt(0)));
-            }
+            read.searchBatch(
+                    task,
+                    new float[][] {{0, 0}},
+                    (query, rowIds, scores) -> {
+                        try (RecordReader<InternalRow> reader =
+                                read.createBatchReader(task, rowIds, scores, idProjection)) {
+                            reader.forEachRemaining(row -> matchedIds.add(row.getInt(0)));
+                        }
+                    });
         }
         assertThat(matchedIds).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
-    }
-
-    @Test
-    public void testInterleavedPullReadersBoundThreadsAndDeliverAllRows() throws Exception {
-        catalog.createTable(identifier(), schemaDefault(), false);
-        FileStoreTable table = getTableDefault();
-        // 8,500 matching rows produce 3 hit chunks (4096 + 4096 + 308) per reader.
-        int totalRows = 8500;
-        writeVectors(table, new float[totalRows][2]);
-        VectorRangeRead read =
-                table.newVectorSearchBuilder()
-                        .withVectorColumn(VECTOR_FIELD_NAME)
-                        .withVector(new float[] {0, 0})
-                        .newVectorRangeRead(atMost(0.5));
-        List<VectorRangeRead.Task> tasks = read.plan();
-        assertThat(tasks).hasSize(1);
-        RowType projection = table.rowType().project(Collections.singletonList("id"));
-
-        int readerCount = 48;
-        int maxProducers = 3;
-        RangeChunkReader.ProducerPool pool = new RangeChunkReader.ProducerPool(maxProducers);
-        List<RecordReader<InternalRow>> readers = new ArrayList<>(readerCount);
-        List<RoaringNavigableMap64> seenByReader = new ArrayList<>(readerCount);
-        try {
-            for (int i = 0; i < readerCount; i++) {
-                readers.add(
-                        read.createReader(InstantiationUtil.clone(tasks.get(0)), projection, pool));
-                seenByReader.add(new RoaringNavigableMap64());
-            }
-            boolean anyActive = true;
-            while (anyActive) {
-                anyActive = false;
-                for (int i = 0; i < readerCount; i++) {
-                    RecordReader.RecordIterator<InternalRow> batch = readers.get(i).readBatch();
-                    assertThat(pool.liveThreadCount()).isLessThanOrEqualTo(maxProducers);
-                    if (batch != null) {
-                        anyActive = true;
-                        try {
-                            InternalRow row;
-                            while ((row = batch.next()) != null) {
-                                long id = row.getInt(0);
-                                assertThat(seenByReader.get(i).contains(id)).isFalse();
-                                seenByReader.get(i).add(id);
-                            }
-                        } finally {
-                            batch.releaseBatch();
-                        }
-                    }
-                }
-            }
-            for (RoaringNavigableMap64 seen : seenByReader) {
-                assertThat(seen.getLongCardinality()).isEqualTo(totalRows);
-            }
-        } finally {
-            for (RecordReader<InternalRow> reader : readers) {
-                reader.close();
-            }
-            pool.shutdown();
-        }
     }
 
     @Test
@@ -463,13 +404,23 @@ public class VectorSearchBuilderTest extends TableTestBase {
                         .withOption(CoreOptions.SCAN_SNAPSHOT_ID.key(), firstSnapshot);
         assertThat(batch.newVectorScan().scan().snapshot().id()).isEqualTo(latestSnapshot);
 
-        VectorRangeRead range = builder.newVectorRangeRead(atMost(0.5));
+        VectorRangeRead range =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withOption(CoreOptions.SCAN_SNAPSHOT_ID.key(), firstSnapshot)
+                        .newVectorRangeRead(atMost(0.5));
         RowType projection = table.rowType().project(Collections.singletonList("id"));
         List<Integer> ids = new ArrayList<>();
         for (VectorRangeRead.Task task : range.plan()) {
-            try (RecordReader<InternalRow> reader = range.createReader(task, projection)) {
-                reader.forEachRemaining(row -> ids.add(row.getInt(0)));
-            }
+            range.searchBatch(
+                    task,
+                    new float[][] {{0, 0}},
+                    (query, rowIds, scores) -> {
+                        try (RecordReader<InternalRow> reader =
+                                range.createBatchReader(task, rowIds, scores, projection)) {
+                            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+                        }
+                    });
         }
         assertThat(ids).containsExactly(10);
     }
@@ -498,7 +449,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
                 tagged.newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
                         .withFilter(new PredicateBuilder(table.rowType()).greaterThan(0, 0))
-                        .newBatchVectorRangeRead(atMost(0.5));
+                        .newVectorRangeRead(atMost(0.5));
         List<Integer> ids = new ArrayList<>();
         for (VectorRangeRead.Task task : read.plan()) {
             read.searchBatch(
@@ -533,7 +484,6 @@ public class VectorSearchBuilderTest extends TableTestBase {
         VectorRangeRead range =
                 table.newVectorSearchBuilder()
                         .withVectorColumn(VECTOR_FIELD_NAME)
-                        .withVector(new float[] {0, 0})
                         .withFilter(new PredicateBuilder(table.rowType()).greaterThan(0, 0))
                         .newVectorRangeRead(atMost(0.25));
         List<VectorRangeRead.Task> tasks = range.plan();
@@ -541,35 +491,42 @@ public class VectorSearchBuilderTest extends TableTestBase {
         write(table, GenericRow.of(5, new GenericArray(new float[] {0, 0})));
 
         Map<Integer, Float> scores = new HashMap<>();
+        RowType projection = table.rowType().project(Collections.singletonList("id"));
         for (VectorRangeRead.Task task : tasks) {
             ByteArrayOutputStream serialized = new ByteArrayOutputStream();
             try (ObjectOutputStream out = new ObjectOutputStream(serialized)) {
                 out.writeObject(task);
             }
+            VectorRangeRead.Task deserialized;
             try (ObjectInputStream in =
-                            new ObjectInputStream(
-                                    new ByteArrayInputStream(serialized.toByteArray()));
-                    RecordReader<InternalRow> reader =
-                            range.createReader(
-                                    (VectorRangeRead.Task) in.readObject(),
-                                    table.rowType().project(Collections.singletonList("id")))) {
-                RecordReader.RecordIterator<InternalRow> batch;
-                while ((batch = reader.readBatch()) != null) {
-                    try {
-                        InternalRow row;
-                        while ((row = batch.next()) != null) {
-                            assertThat(
-                                            scores.put(
-                                                    row.getInt(0),
-                                                    ((ScoreRecordIterator<?>) batch)
-                                                            .returnedScore()))
-                                    .isNull();
-                        }
-                    } finally {
-                        batch.releaseBatch();
-                    }
-                }
+                    new ObjectInputStream(new ByteArrayInputStream(serialized.toByteArray()))) {
+                deserialized = (VectorRangeRead.Task) in.readObject();
             }
+            range.searchBatch(
+                    deserialized,
+                    new float[][] {{0, 0}},
+                    (query, rowIds, hitScores) -> {
+                        try (RecordReader<InternalRow> reader =
+                                range.createBatchReader(
+                                        deserialized, rowIds, hitScores, projection)) {
+                            RecordReader.RecordIterator<InternalRow> batch;
+                            while ((batch = reader.readBatch()) != null) {
+                                try {
+                                    InternalRow row;
+                                    while ((row = batch.next()) != null) {
+                                        assertThat(
+                                                        scores.put(
+                                                                row.getInt(0),
+                                                                ((ScoreRecordIterator<?>) batch)
+                                                                        .returnedScore()))
+                                                .isNull();
+                                    }
+                                } finally {
+                                    batch.releaseBatch();
+                                }
+                            }
+                        }
+                    });
         }
         assertThat(scores).containsOnlyKeys(1, 2).containsEntry(1, 1F).containsEntry(2, 0.8F);
     }

@@ -410,9 +410,10 @@ single-vector column. The bounds are finite and inclusive.
 | `VectorDistanceRange.atLeast(min)` | `distance >= min` |
 | `VectorDistanceRange.closed(min, max)` | `min <= distance <= max` |
 
-Results are uncapped and their order is unspecified. Calling `withLimit(k)` before either
-range read method is an error. Range search reads a single snapshot (or time-travel target) on a
-single branch; it rejects branch fallback reads and incremental or file-subset scan modes.
+Results are uncapped and their order is unspecified. Query vectors are passed at execution time to
+`searchBatch`; calling `withVector(...)` or `withLimit(k)` before `newVectorRangeRead` is an error.
+Range search reads a single snapshot (or time-travel target) on a single branch; it rejects branch
+fallback reads and incremental or file-subset scan modes.
 
 Use the distance units of the index metric.
 
@@ -422,42 +423,27 @@ Use the distance units of the index metric.
 | Cosine | `1 - cosine similarity`. Finite distance estimates are clamped to `[0, 2]`. |
 | Inner product | Negative dot product |
 
-The following example uses the cosine index on `embedding` built above.
-
-```java
-Table table = catalog.getTable(identifier);
-VectorRangeRead rangeRead = table.newVectorSearchBuilder()
-        .withVectorColumn("embedding")
-        .withVector(new float[] {1.0f, 2.0f, 3.0f})
-        .newVectorRangeRead(VectorDistanceRange.closed(0.05, 0.2));
-
-RowType projection = table.rowType().project(Collections.singletonList("id"));
-for (VectorRangeRead.Task task : rangeRead.plan()) {
-    try (RecordReader<InternalRow> reader = rangeRead.createReader(task, projection)) {
-        reader.forEachRemaining(row -> System.out.println(row.getInt(0)));
-    }
-}
-```
-
-Each task reads from the snapshot selected during planning. Engines can distribute these tasks
-to workers. For batch queries, `searchBatch` calls back with the zero-based index of the input
-query and a chunk of row IDs and scores. Use `createBatchReader` when the query also needs
-table columns.
+The following example uses the cosine index on `embedding` built above. Each task reads from the
+snapshot selected during planning, so engines can distribute tasks to workers. `searchBatch` calls
+back with the zero-based index of the input query and a chunk of up to 4,096 row IDs and scores.
+Use `createBatchReader` when the query also needs table columns.
 
 Range search uses compatible centroid bitmaps for scalar predicates where available.
 Other scalar predicates are evaluated from table data at the task's snapshot, including
 predicates on columns that have standalone scalar global indexes.
 
 ```java
+Table table = catalog.getTable(identifier);
+RowType projection = table.rowType().project(Collections.singletonList("id"));
 float[][] queries = {{1.0f, 2.0f, 3.0f}, {3.0f, 2.0f, 1.0f}};
-VectorRangeRead batchRead = table.newVectorSearchBuilder()
+VectorRangeRead rangeRead = table.newVectorSearchBuilder()
         .withVectorColumn("embedding")
-        .newBatchVectorRangeRead(VectorDistanceRange.atMost(0.2));
+        .newVectorRangeRead(VectorDistanceRange.closed(0.05, 0.2));
 
-for (VectorRangeRead.Task task : batchRead.plan()) {
-    batchRead.searchBatch(task, queries, (queryIndex, rowIds, scores) -> {
+for (VectorRangeRead.Task task : rangeRead.plan()) {
+    rangeRead.searchBatch(task, queries, (queryIndex, rowIds, scores) -> {
         try (RecordReader<InternalRow> rows =
-                batchRead.createBatchReader(task, rowIds, scores, projection)) {
+                rangeRead.createBatchReader(task, rowIds, scores, projection)) {
             rows.forEachRemaining(row -> System.out.println(queryIndex + ": " + row.getInt(0)));
         }
     });

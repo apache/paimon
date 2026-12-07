@@ -98,7 +98,6 @@ public final class VectorRangeRead implements Serializable {
 
     private final FileStoreTable table;
     private final DataField vectorColumn;
-    @Nullable private final float[] vector;
     private final VectorDistanceRange distanceRange;
     private final Map<String, String> options;
     @Nullable private final PartitionPredicate partitionFilter;
@@ -108,7 +107,6 @@ public final class VectorRangeRead implements Serializable {
     VectorRangeRead(
             FileStoreTable table,
             DataField vectorColumn,
-            @Nullable float[] vector,
             VectorDistanceRange distanceRange,
             Map<String, String> options,
             @Nullable PartitionPredicate partitionFilter,
@@ -118,7 +116,6 @@ public final class VectorRangeRead implements Serializable {
         validateScanOptions(effective, snapshot);
         this.table = table;
         this.vectorColumn = vectorColumn;
-        this.vector = vector == null ? null : vector.clone();
         this.distanceRange = distanceRange;
         this.options = new HashMap<>(options);
         if (!effective.contains(CoreOptions.VECTOR_INDEX_SEARCH_MODE)
@@ -407,81 +404,6 @@ public final class VectorRangeRead implements Serializable {
     }
 
     /**
-     * Opens a reader for one task. Batches expose the corresponding vector search score through
-     * {@link ScoreRecordIterator}. Result order is unspecified.
-     */
-    public RecordReader<InternalRow> createReader(Task task, RowType readType) throws IOException {
-        return createReader(task, readType, null);
-    }
-
-    RecordReader<InternalRow> createReader(
-            Task task, RowType readType, @Nullable RangeChunkReader.ProducerPool pool) {
-        float[] query = checkNotNull(vector, "Use searchBatch for a query batch.");
-        validateQuery(query);
-        float[][] singleBatch = new float[][] {query};
-        RoaringNavigableMap64 emittedRows = new RoaringNavigableMap64();
-        RangeChunkReader.Producer<HitChunk> producer =
-                consumer -> {
-                    if (emittedRows.isEmpty()) {
-                        searchBatch(
-                                task,
-                                singleBatch,
-                                (ordinal, ids, scores) ->
-                                        consumer.accept(new HitChunk(ids, scores)));
-                        return;
-                    }
-                    long[] bufIds = new long[BatchVectorRangeSearch.CHUNK_SIZE];
-                    float[] bufScores = new float[BatchVectorRangeSearch.CHUNK_SIZE];
-                    int[] count = new int[1];
-                    searchBatch(
-                            task,
-                            singleBatch,
-                            (ordinal, ids, scores) -> {
-                                for (int i = 0; i < ids.length; i++) {
-                                    if (!emittedRows.contains(ids[i])) {
-                                        bufIds[count[0]] = ids[i];
-                                        bufScores[count[0]++] = scores[i];
-                                        if (count[0] == bufIds.length) {
-                                            consumer.accept(
-                                                    new HitChunk(
-                                                            Arrays.copyOf(bufIds, count[0]),
-                                                            Arrays.copyOf(bufScores, count[0])));
-                                            count[0] = 0;
-                                        }
-                                    }
-                                }
-                            });
-                    if (count[0] > 0) {
-                        consumer.accept(
-                                new HitChunk(
-                                        Arrays.copyOf(bufIds, count[0]),
-                                        Arrays.copyOf(bufScores, count[0])));
-                    }
-                };
-        java.util.function.Consumer<HitChunk> onQueued =
-                chunk -> {
-                    for (long id : chunk.ids) {
-                        emittedRows.add(id);
-                    }
-                };
-        IOFunction<HitChunk, RecordReader<InternalRow>> openChunk =
-                chunk -> createBatchReader(task, chunk.ids, chunk.scores, readType);
-        return pool == null
-                ? new RangeChunkReader<>(producer, onQueued, openChunk)
-                : new RangeChunkReader<>(producer, onQueued, openChunk, pool);
-    }
-
-    private static final class HitChunk {
-        private final long[] ids;
-        private final float[] scores;
-
-        private HitChunk(long[] ids, float[] scores) {
-            this.ids = ids;
-            this.scores = scores;
-        }
-    }
-
-    /**
      * Searches one task for the query batch. The query index identifies the input vector, and each
      * callback contains at most one chunk of that query's scored row IDs. Each index task checks
      * its metric before emitting hits. A conflicting task can fail after other tasks have emitted.
@@ -496,7 +418,11 @@ public final class VectorRangeRead implements Serializable {
         new EvolutionRead(task).searchBatch(task, queries, consumer);
     }
 
-    /** Reads the live rows selected by one batch range result chunk at the task's snapshot. */
+    /**
+     * Reads the live rows selected by one batch range result chunk at the task's snapshot. Batches
+     * expose the corresponding vector search score through {@link ScoreRecordIterator}. Result
+     * order is unspecified.
+     */
     public RecordReader<InternalRow> createBatchReader(
             Task task, long[] ids, float[] scores, RowType readType) throws IOException {
         checkArgument(ids.length == scores.length, "Vector range IDs and scores must align.");
@@ -507,7 +433,7 @@ public final class VectorRangeRead implements Serializable {
                 .createReader(task.selectRows(table, partitionFilter, result));
     }
 
-    void validateQuery(float[] query) {
+    private void validateQuery(float[] query) {
         checkArgument(query != null && query.length > 0, "Query vector must not be empty.");
         for (float value : query) {
             checkArgument(Float.isFinite(value), "Query vector values must be finite.");

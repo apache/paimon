@@ -174,26 +174,16 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
 
     @Override
     public VectorRangeRead newVectorRangeRead(VectorDistanceRange distanceRange) {
-        checkNotNull(vector, "Vector must be set via withVector()");
-        VectorRangeRead read = createVectorRangeRead(vector, distanceRange);
-        read.validateQuery(vector);
-        return read;
-    }
-
-    @Override
-    public VectorRangeRead newBatchVectorRangeRead(VectorDistanceRange distanceRange) {
-        return createVectorRangeRead(null, distanceRange);
-    }
-
-    private VectorRangeRead createVectorRangeRead(
-            @Nullable float[] query, VectorDistanceRange distanceRange) {
         validateSearch();
         checkArgument(!limitSet, "Vector range search cannot be combined with withLimit().");
+        checkArgument(
+                vector == null && multiVector == null,
+                "Pass query vectors to VectorRangeRead.searchBatch(); do not set withVector() or withMultiVector().");
         checkNotNull(distanceRange, "Vector distance range must be set.");
         checkNotNull(vectorColumn, "Vector column must be set via withVectorColumn()");
         checkArgument(
-                multiVector == null && !VectorIndexUtils.isMultiVector(vectorColumn.type()),
-                "Vector range search requires a single-vector column and query.");
+                !VectorIndexUtils.isMultiVector(vectorColumn.type()),
+                "Vector range search requires a single-vector column.");
         checkArgument(
                 table.coreOptions().dataEvolutionEnabled(),
                 "Vector range search requires a Data Evolution table.");
@@ -203,7 +193,6 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
         return new VectorRangeRead(
                 table,
                 vectorColumn,
-                query,
                 distanceRange,
                 options,
                 partitionFilter,
