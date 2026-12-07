@@ -30,6 +30,16 @@ from datetime import datetime, timedelta, timezone
 from pypaimon.common.json_util import JSON
 
 
+def _parse_table_identifier(table_identifier: str, label: str = 'table identifier'):
+    """Parse and validate a ``database.table`` identifier."""
+    parts = table_identifier.split('.')
+    if len(parts) != 2 or not all(part.strip() for part in parts):
+        print(f"Error: Invalid {label} '{table_identifier}'. "
+              f"Expected format: 'database.table'", file=sys.stderr)
+        sys.exit(1)
+    return parts[0], parts[1]
+
+
 def cmd_table_read(args):
     """
     Execute the 'table read' command.
@@ -50,13 +60,7 @@ def cmd_table_read(args):
     
     # Parse table identifier
     table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    database_name, table_name = _parse_table_identifier(table_identifier)
     
     # Get table
     snapshot_id = args.snapshot_id
@@ -180,13 +184,7 @@ def cmd_table_explain(args):
     catalog = create_catalog(config)
 
     table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    database_name, table_name = parts
-
+    database_name, table_name = _parse_table_identifier(table_identifier)
     snapshot_id = args.snapshot_id
     target = f"table '{table_identifier}'"
     try:
@@ -281,13 +279,7 @@ def cmd_table_full_text_search(args):
     catalog = create_catalog(config)
 
     table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-
-    database_name, table_name = parts
+    database_name, table_name = _parse_table_identifier(table_identifier)
 
     try:
         table = catalog.get_table(f"{database_name}.{table_name}")
@@ -782,13 +774,7 @@ def cmd_table_rollback(args):
     catalog = create_catalog(config)
 
     table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-
-    database_name, table_name = parts
+    database_name, table_name = _parse_table_identifier(table_identifier)
     try:
         table = catalog.get_table(f"{database_name}.{table_name}")
     except Exception as e:
@@ -839,13 +825,7 @@ def cmd_table_create(args):
     
     # Parse table identifier
     table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    database_name, table_name = _parse_table_identifier(table_identifier)
     
     # Load schema from JSON file
     schema_file = args.schema
@@ -901,13 +881,7 @@ def cmd_table_import(args):
     
     # Parse table identifier
     table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    database_name, table_name = _parse_table_identifier(table_identifier)
     
     # Get table
     try:
@@ -1000,13 +974,7 @@ def cmd_table_drop(args):
     
     # Parse table identifier
     table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    database_name, table_name = _parse_table_identifier(table_identifier)
     
     # Drop table
     try:
@@ -1038,17 +1006,8 @@ def cmd_table_rename(args):
     source_table = args.table
     target_table = args.target
 
-    source_parts = source_table.split('.')
-    if len(source_parts) != 2:
-        print(f"Error: Invalid source table identifier '{source_table}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-
-    target_parts = target_table.split('.')
-    if len(target_parts) != 2:
-        print(f"Error: Invalid target table identifier '{target_table}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
+    _parse_table_identifier(source_table, label='source table identifier')
+    _parse_table_identifier(target_table, label='target table identifier')
 
     try:
         catalog.rename_table(source_table, target_table)
@@ -1083,13 +1042,7 @@ def cmd_table_alter(args):
 
     # Parse table identifier
     table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-
-    database_name, table_name = parts
+    database_name, table_name = _parse_table_identifier(table_identifier)
 
     # Build schema change based on alter subcommand
     alter_command = args.alter_command
@@ -1169,11 +1122,7 @@ def cmd_table_list_partitions(args):
 
     # Parse table identifier
     table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
+    _parse_table_identifier(table_identifier)
 
     # List partitions with pagination
     pattern = getattr(args, 'pattern', None)
@@ -1238,11 +1187,7 @@ def cmd_table_drop_partition(args):
 
     # Parse table identifier
     table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
+    _parse_table_identifier(table_identifier)
 
     # Parse partition specs
     partition_strings = args.partition
@@ -1285,13 +1230,7 @@ def _open_schema_table(args):
     
     # Parse table identifier
     table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2 or not all(parts):
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    database_name, table_name = _parse_table_identifier(table_identifier)
     
     try:
         # Load catalog configuration
@@ -1359,11 +1298,7 @@ def _open_snapshot_manager(args):
     
     # Parse table identifier
     table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2 or not all(parts):
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
+    _parse_table_identifier(table_identifier)
     
     try:
         # Load catalog configuration

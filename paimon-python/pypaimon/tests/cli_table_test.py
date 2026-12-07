@@ -2913,6 +2913,38 @@ class CliTableTest(unittest.TestCase):
                 # argparse rejects the missing mutually-exclusive group.
                 self.assertNotEqual(ctx.exception.code, 0)
 
+    def test_cli_table_invalid_identifiers(self):
+        """All table commands reject malformed database.table identifiers consistently."""
+        invalid_identifiers = ('db', '.t', 'db.', ' .t', 'db. ', 'db.t.extra')
+        commands = (
+            lambda ident: ('read', ident),
+            lambda ident: ('explain', ident),
+            lambda ident: ('get', ident),
+            lambda ident: ('list-schemas', ident),
+            lambda ident: ('snapshot', ident),
+            lambda ident: ('list-snapshots', ident),
+            lambda ident: ('list-manifests', ident),
+            lambda ident: ('list-files', ident),
+            lambda ident: ('rollback', ident, '--snapshot-id', '1'),
+            lambda ident: ('create', ident, '--schema', 'schema.json'),
+            lambda ident: ('import', ident, '--input', 'data.json'),
+            lambda ident: ('drop', ident),
+            lambda ident: ('rename', ident, 'test_db.target'),
+            lambda ident: ('rename', 'test_db.users', ident),
+            lambda ident: ('alter', ident, 'set-option', '-k', 'k', '-v', 'v'),
+            lambda ident: ('list-partitions', ident),
+            lambda ident: ('drop-partition', ident, '--partition', 'dt=2024-01-01'),
+            lambda ident: ('full-text-search', ident, '--column', 'c', '--query', 'q'),
+        )
+        for make_args in commands:
+            for table in invalid_identifiers:
+                argv = make_args(table)
+                with self.subTest(argv=argv):
+                    out, err, code = self._run_table_command(*argv)
+                    self.assertEqual(('', 1), (out, code))
+                    self.assertIn("Expected format: 'database.table'", err)
+                    self.assertIn(table, err)
+
 
 if __name__ == '__main__':
     unittest.main()
