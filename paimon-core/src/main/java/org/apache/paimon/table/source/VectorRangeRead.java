@@ -65,10 +65,11 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_THREAD_NUM;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
+import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /**
- * Plans snapshot-scoped range searches and opens one search and row reader per task. Engines can
- * distribute the tasks before any index results have been produced.
+ * Plans snapshot-scoped range searches into independent tasks for batch search and chunked row
+ * reads. Engines can distribute the tasks before any index results have been produced.
  *
  * <p>Scalar predicates use a compatible centroid bitmap when available. Other predicates are
  * evaluated from table data at the task's snapshot.
@@ -201,26 +202,36 @@ public final class VectorRangeRead implements Serializable {
             return Collections.emptyList();
         }
         List<Source> sources = new ArrayList<>();
+        String rawIndexType = null;
+        String minIndexedType = null;
         for (VectorSearchSplit split : plan.splits()) {
             if (split instanceof IndexVectorSearchSplit) {
                 IndexVectorSearchSplit indexed = (IndexVectorSearchSplit) split;
+                String type = indexed.vectorIndexFiles().get(0).indexType();
+                if (minIndexedType == null || type.compareTo(minIndexedType) < 0) {
+                    minIndexedType = type;
+                }
                 sources.add(
                         new Source(
                                 new Range(indexed.rowRangeStart(), indexed.rowRangeEnd()),
-                                indexed,
-                                indexed.vectorIndexFiles().get(0).indexType()));
+                                indexed));
             } else {
                 RawVectorSearchSplit raw = (RawVectorSearchSplit) split;
+                if (rawIndexType == null) {
+                    rawIndexType = raw.indexType();
+                }
                 for (Range range : raw.rowRanges()) {
-                    sources.add(new Source(range, null, raw.indexType()));
+                    sources.add(new Source(range, null));
                 }
             }
+        }
+        if (rawIndexType == null) {
+            rawIndexType = minIndexedType;
         }
         sources.sort(Comparator.comparingLong(source -> source.range.from));
         List<Task> tasks = new ArrayList<>();
         List<Range> pendingRawRanges = new ArrayList<>();
         long pendingRawRows = 0;
-        String pendingRawIndexType = null;
         for (int i = 0; i < sources.size(); ) {
             Source first = sources.get(i++);
             long end = first.range.to;
@@ -232,9 +243,6 @@ public final class VectorRangeRead implements Serializable {
             if (!overlaps && first.indexed != null) {
                 tasks.add(new Task(plannedSnapshot, first.indexed));
                 continue;
-            }
-            if (pendingRawIndexType == null && first.indexType != null) {
-                pendingRawIndexType = first.indexType;
             }
             // Overlapping indexes can both emit a row ID. Score their union once from the data,
             // and pack non-overlapping raw gaps up to RAW_TASK_ROWS per task.
@@ -251,7 +259,7 @@ public final class VectorRangeRead implements Serializable {
                                     new RawVectorSearchSplit(
                                             new ArrayList<>(pendingRawRanges),
                                             Collections.emptyList(),
-                                            pendingRawIndexType)));
+                                            rawIndexType)));
                     pendingRawRanges.clear();
                     pendingRawRows = 0;
                 }
@@ -268,7 +276,7 @@ public final class VectorRangeRead implements Serializable {
                             new RawVectorSearchSplit(
                                     new ArrayList<>(pendingRawRanges),
                                     Collections.emptyList(),
-                                    pendingRawIndexType)));
+                                    rawIndexType)));
         }
         return tasks;
     }
@@ -287,12 +295,15 @@ public final class VectorRangeRead implements Serializable {
      */
     public void searchBatch(Task task, float[][] queries, BatchVectorRangeSearch.Consumer consumer)
             throws IOException {
-        checkArgument(queries.length > 0, "Vector query batch must not be empty.");
+        checkNotNull(task, "Vector range task must not be null.");
+        checkArgument(
+                queries != null && queries.length > 0, "Vector query batch must not be empty.");
+        checkNotNull(consumer, "Vector range consumer must not be null.");
         for (float[] query : queries) {
             validateQuery(query);
             checkArgument(query.length == queries[0].length, "Query vector dimensions must match.");
         }
-        new EvolutionRead(task).searchBatch(task, queries, consumer);
+        new EvolutionRead(task).searchBatch(queries, consumer);
     }
 
     /**
@@ -302,6 +313,10 @@ public final class VectorRangeRead implements Serializable {
      */
     public RecordReader<InternalRow> createBatchReader(
             Task task, long[] ids, float[] scores, RowType readType) throws IOException {
+        checkNotNull(task, "Vector range task must not be null.");
+        checkNotNull(ids, "Vector range IDs must not be null.");
+        checkNotNull(scores, "Vector range scores must not be null.");
+        checkNotNull(readType, "Read type must not be null.");
         checkArgument(ids.length == scores.length, "Vector range IDs and scores must align.");
         ScoredGlobalIndexResult result = result(ids, scores);
         return table.newReadBuilder()
@@ -429,19 +444,18 @@ public final class VectorRangeRead implements Serializable {
 
         private final Range range;
         @Nullable private final IndexVectorSearchSplit indexed;
-        @Nullable private final String indexType;
 
-        private Source(
-                Range range, @Nullable IndexVectorSearchSplit indexed, @Nullable String indexType) {
+        private Source(Range range, @Nullable IndexVectorSearchSplit indexed) {
             this.range = range;
             this.indexed = indexed;
-            this.indexType = indexType;
         }
     }
 
     private final class EvolutionRead extends AbstractDataEvolutionVectorRead {
 
         private static final long serialVersionUID = 1L;
+
+        private final Task task;
 
         private EvolutionRead(Task task) {
             super(
@@ -451,11 +465,11 @@ public final class VectorRangeRead implements Serializable {
                     0,
                     VectorRangeRead.this.vectorColumn,
                     VectorRangeRead.this.options);
+            this.task = task;
             this.planSnapshot = task.snapshot;
         }
 
-        private void searchBatch(
-                Task task, float[][] queries, BatchVectorRangeSearch.Consumer consumer)
+        private void searchBatch(float[][] queries, BatchVectorRangeSearch.Consumer consumer)
                 throws IOException {
             VectorSearchSplit split = task.split;
             if (split instanceof IndexVectorSearchSplit) {
@@ -463,7 +477,7 @@ public final class VectorRangeRead implements Serializable {
                 Range range = new Range(index.rowRangeStart(), index.rowRangeEnd());
                 GlobalIndexer indexer = createGlobalIndexer(Collections.singletonList(index));
                 IndexCandidates candidates =
-                        task.indexCandidates(() -> prepareIndexCandidates(task, index, range));
+                        task.indexCandidates(() -> prepareIndexCandidates(index, range));
                 try (GlobalIndexReader reader =
                         openReader(index, range, indexer, candidates.shardFilter)) {
                     if (reader.visitBatchVectorRangeSearch(
@@ -474,7 +488,6 @@ public final class VectorRangeRead implements Serializable {
                     }
                 }
                 scanBatch(
-                        task.snapshot,
                         Collections.singletonList(range),
                         rawSearchMetric(indexer),
                         queries,
@@ -483,13 +496,20 @@ public final class VectorRangeRead implements Serializable {
                 RawVectorSearchSplit raw = (RawVectorSearchSplit) split;
                 String metric =
                         rawSearchMetric(rawSearchIndexer(Collections.singletonList(raw), null));
-                scanBatch(task.snapshot, raw.rowRanges(), metric, queries, consumer);
+                scanBatch(raw.rowRanges(), metric, queries, consumer);
             }
         }
 
-        private IndexCandidates prepareIndexCandidates(
-                Task task, IndexVectorSearchSplit index, Range range) {
-            RoaringNavigableMap64 live = liveRows(range, Collections.singletonList(range));
+        private IndexCandidates prepareIndexCandidates(IndexVectorSearchSplit index, Range range) {
+            RoaringNavigableMap64 live =
+                    GlobalIndexLiveRowFilter.forRange(
+                            GlobalIndexLiveRowFilter.liveRows(
+                                    table,
+                                    planSnapshot,
+                                    partitionFilter,
+                                    Collections.singletonList(range)),
+                            range.from,
+                            range.to);
             IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter =
                     CentroidBitmapFilter.create(
                             table, filter, index.vectorIndexFiles(), new HashMap<>());
@@ -514,7 +534,6 @@ public final class VectorRangeRead implements Serializable {
         }
 
         private void scanBatch(
-                Snapshot snapshot,
                 List<Range> ranges,
                 String metric,
                 float[][] queries,
@@ -527,7 +546,7 @@ public final class VectorRangeRead implements Serializable {
                         ranges,
                         null,
                         true,
-                        snapshotReader(table, snapshot, partitionFilter),
+                        snapshotReader(table, planSnapshot, partitionFilter),
                         (id, row, index) -> {
                             float[] stored = getVector(row, index);
                             checkVectorDimension(queries[0], stored);
@@ -575,13 +594,6 @@ public final class VectorRangeRead implements Serializable {
                             query, Arrays.copyOf(hitIds, size), Arrays.copyOf(scores, size));
                 }
             }
-        }
-
-        private RoaringNavigableMap64 liveRows(Range range, List<Range> ranges) {
-            return GlobalIndexLiveRowFilter.forRange(
-                    GlobalIndexLiveRowFilter.liveRows(table, planSnapshot, partitionFilter, ranges),
-                    range.from,
-                    range.to);
         }
 
         private GlobalIndexReader openReader(

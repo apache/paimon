@@ -443,13 +443,14 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
         if (VectorIndexUtils.isMultiVector(fieldType)) {
             return false;
         }
+        checkArgument(!closed, "Centroid reader is closed.");
+        int probes = rangeProbes(search.options());
         RoaringNavigableMap64 include = search.includeRowIds();
         if (vectorCount == 0 || (include != null && include.isEmpty())) {
             return true;
         }
         RangeDelivery delivery = new RangeDelivery(consumer);
         RangeFilters filters = new RangeFilters(include, shardFilter != null);
-        int probes = rangeProbes(search.options());
         float[][] vectors = search.vectors();
         // Search shards synchronously so callbacks do not occupy the shared index pool.
         if (probes == routing.nlist()) {
@@ -619,6 +620,10 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
     }
 
     private int rangeProbes(Map<String, String> options) {
+        if ("diskann".equals(indexType) && options.containsKey("ivf.nprobe")) {
+            throw new IllegalArgumentException(
+                    "Use centroid.nprobe for DiskANN outer routing and diskann.l_search for graph search");
+        }
         String width = options.get("centroid.nprobe");
         int probes = width == null ? routing.nlist() : Integer.parseInt(width);
         checkArgument(probes > 0, "centroid.nprobe must be greater than 0");

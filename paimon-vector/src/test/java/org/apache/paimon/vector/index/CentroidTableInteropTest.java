@@ -218,7 +218,7 @@ class CentroidTableInteropTest {
         assertThat(tasks).hasSize(2);
         fileIO.forbiddenOpen = null;
         List<Long> hits = new ArrayList<>();
-        // An independently scheduled raw task can run before the reference index task.
+        // Tasks are independent and can execute in any order.
         Collections.reverse(tasks);
         for (VectorRangeRead.Task task : tasks) {
             read.searchBatch(

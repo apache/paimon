@@ -240,7 +240,7 @@ public class VectorSearchBuilderTest extends TableTestBase {
     }
 
     @Test
-    public void testBatchVectorRangeReadStreamsRawMatchesInChunks() throws Exception {
+    public void testVectorRangeReadStreamsRawMatchesInChunks() throws Exception {
         catalog.createTable(identifier(), schemaDefault(), false);
         FileStoreTable table = getTableDefault();
         float[][] stored = new float[4100][2];

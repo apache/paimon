@@ -838,6 +838,7 @@ class CentroidVectorGlobalIndexTest {
             }
 
             // The first batch may already have opened shards near either query. Count fresh opens.
+            GlobalIndexReader closedFresh;
             try (GlobalIndexReader fresh =
                     indexer.createReader(fileReader, metas, rowCount, null, executor)) {
                 opened.clear();
@@ -883,7 +884,34 @@ class CentroidVectorGlobalIndexTest {
                                 Collections.singletonMap("centroid.nprobe", "0"));
                 assertThatThrownBy(() -> fresh.visitVectorSearch(invalid).get())
                         .hasRootCauseInstanceOf(IllegalArgumentException.class);
+                if (diskann) {
+                    assertThatThrownBy(
+                                    () ->
+                                            fresh.visitBatchVectorRangeSearch(
+                                                    new BatchVectorRangeSearch(
+                                                            queries,
+                                                            atMost(1.0),
+                                                            Collections.singletonMap(
+                                                                    "ivf.nprobe", "1"),
+                                                            new RoaringNavigableMap64()),
+                                                    (q, ids, scores) -> {}))
+                            .isInstanceOf(IllegalArgumentException.class)
+                            .hasMessageContaining("centroid.nprobe");
+                }
+                closedFresh = fresh;
             }
+            GlobalIndexReader closedReader = closedFresh;
+            assertThatThrownBy(
+                            () ->
+                                    closedReader.visitBatchVectorRangeSearch(
+                                            new BatchVectorRangeSearch(
+                                                    queries,
+                                                    atMost(1.0),
+                                                    Collections.emptyMap(),
+                                                    null),
+                                            (q, ids, scores) -> {}))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("closed");
 
             try (GlobalIndexReader pruning =
                     indexer.createReader(fileReader, metas, rowCount, null, executor)) {
