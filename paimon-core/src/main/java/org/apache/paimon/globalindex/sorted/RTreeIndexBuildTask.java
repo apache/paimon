@@ -41,6 +41,7 @@ import org.apache.paimon.utils.Range;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -114,6 +115,9 @@ public final class RTreeIndexBuildTask implements Serializable {
                 }
             }
 
+            if (sortBuffer.isEmpty()) {
+                return Collections.emptyList();
+            }
             MutableObjectIterator<BinaryRow> sorted = sortBuffer.sortedIterator();
             BinaryRow reuse = new BinaryRow(sortType.getFieldCount());
             return indexWriter.buildForSinglePartition(

@@ -74,11 +74,6 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
     }
 
     @Override
-    public boolean requiresSourceRowCount() {
-        return true;
-    }
-
-    @Override
     public MultiValueBitmapIndexWriter createWriter(GlobalIndexFileWriter fileWriter)
             throws IOException {
         return new MultiValueBitmapIndexWriter(

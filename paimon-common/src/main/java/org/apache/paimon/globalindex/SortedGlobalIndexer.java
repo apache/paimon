@@ -26,9 +26,4 @@ public interface SortedGlobalIndexer extends GlobalIndexer {
      * writer.
      */
     GlobalIndexKeyExtractor keyExtractor();
-
-    /** Whether the writer needs the source-row count supplied independently of the sorted keys. */
-    default boolean requiresSourceRowCount() {
-        return false;
-    }
 }

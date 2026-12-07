@@ -126,7 +126,7 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
     }
 
     @Test
-    public void testRTreeTaskWriterUsesSharedFileRotation() throws Exception {
+    public void testRTreeTaskWriterWritesOneFilePerShard() throws Exception {
         catalog.createTable(
                 identifier(),
                 Schema.newBuilder()
@@ -162,7 +162,7 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
                     .allSatisfy(entries -> assertThat(entries).hasSize(1))
                     .flatExtracting(entries -> entries)
                     .extracting(ResultEntry::rowCount)
-                    .containsExactly(6L, 1L);
+                    .containsExactly(7L);
         }
 
         SortedGlobalIndexWriter defaultRTreeWriter =
@@ -171,16 +171,16 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
         SortedGlobalIndexWriter defaultBTreeWriter =
                 new SortedGlobalIndexWriter(getTableDefault(), "btree")
                         .withIndexFields(Collections.singletonList("id"));
-        assertThat(defaultRTreeWriter.recordsPerRange())
-                .isEqualTo(defaultBTreeWriter.recordsPerRange())
-                .isEqualTo(30_000_000L);
+        assertThat(defaultRTreeWriter.targetRecordsPerFile())
+                .isEqualTo(defaultBTreeWriter.targetRecordsPerFile())
+                .isEqualTo(25_000_000L);
 
         Options invalidOptions = new Options();
         invalidOptions.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 0L);
         SortedGlobalIndexWriter invalidWriter =
                 new SortedGlobalIndexWriter(getTableDefault(), "rtree", invalidOptions)
                         .withIndexFields(Collections.singletonList("geom"));
-        assertThatThrownBy(() -> invalidWriter.createTaskWriter(new Range(0, 2)))
+        assertThatThrownBy(invalidWriter::targetRecordsPerFile)
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("sorted-index.records-per-file");
     }

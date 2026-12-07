@@ -67,7 +67,6 @@ public class SortedGlobalIndexWriter implements Serializable {
 
     private List<DataField> indexFields;
     private GlobalIndexKeyExtractor keyExtractor;
-    private boolean requiresSourceRowCount;
     private transient GlobalIndexFileReadWrite fileReadWrite;
 
     public SortedGlobalIndexWriter(Table table, String indexType) {
@@ -100,9 +99,7 @@ public class SortedGlobalIndexWriter implements Serializable {
                 indexer instanceof SortedGlobalIndexer,
                 "Index algorithm %s does not expose sorted index keys.",
                 indexType);
-        SortedGlobalIndexer sortedIndexer = (SortedGlobalIndexer) indexer;
-        this.keyExtractor = sortedIndexer.keyExtractor();
-        this.requiresSourceRowCount = sortedIndexer.requiresSourceRowCount();
+        this.keyExtractor = ((SortedGlobalIndexer) indexer).keyExtractor();
         return this;
     }
 
@@ -157,12 +154,12 @@ public class SortedGlobalIndexWriter implements Serializable {
 
     /** Creates a task writer which owns file rotation and source-row coverage semantics. */
     public SortedSingleColumnIndexWriter createTaskWriter(Range rowRange) throws IOException {
-        if (requiresSourceRowCount) {
-            return SortedSingleColumnIndexWriter.forSourceRowCount(
-                    rowRange.count(), createWriter(), keyExtractor::toWriterKey);
+        if (keyExtractor.isIdentity()) {
+            return new SortedSingleColumnIndexWriter(
+                    recordsPerRange(), this::createWriter, keyExtractor::toWriterKey);
         }
-        return new SortedSingleColumnIndexWriter(
-                recordsPerRange(), this::createWriter, keyExtractor::toWriterKey);
+        return SortedSingleColumnIndexWriter.forSourceRowCount(
+                rowRange.count(), createWriter(), keyExtractor::toWriterKey);
     }
 
     public GlobalIndexSingleColumnWriter createWriter() throws IOException {
