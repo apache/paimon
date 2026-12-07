@@ -20,6 +20,7 @@ package org.apache.paimon.table.source.snapshot;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.codegen.CodeGenUtils;
 import org.apache.paimon.codegen.RecordComparator;
 import org.apache.paimon.consumer.ConsumerManager;
@@ -100,7 +101,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
     private final SplitGenerator splitGenerator;
     private final BiConsumer<FileStoreScan, Predicate> nonPartitionFilterConsumer;
     private final FileStorePathFactory pathFactory;
-    private final String tableName;
+    private final Identifier tableIdentifier;
     private final IndexFileHandler indexFileHandler;
     @Nullable private final DVMetaCache dvMetaCache;
 
@@ -119,7 +120,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
             SplitGenerator splitGenerator,
             BiConsumer<FileStoreScan, Predicate> nonPartitionFilterConsumer,
             FileStorePathFactory pathFactory,
-            String tableName,
+            Identifier tableIdentifier,
             IndexFileHandler indexFileHandler,
             @Nullable DVMetaCache dvMetaCache) {
         this.scan = scan;
@@ -137,7 +138,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
         this.nonPartitionFilterConsumer = nonPartitionFilterConsumer;
         this.pathFactory = pathFactory;
 
-        this.tableName = tableName;
+        this.tableIdentifier = tableIdentifier;
         this.indexFileHandler = indexFileHandler;
         this.dvMetaCache = dvMetaCache;
     }
@@ -333,7 +334,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
 
     @Override
     public SnapshotReader withMetricRegistry(MetricRegistry registry) {
-        ScanMetrics scanMetrics = new ScanMetrics(registry, tableName);
+        ScanMetrics scanMetrics = new ScanMetrics(registry, tableIdentifier);
         dvMetaCacheMetrics = scanMetrics.getDvMetaCacheMetrics();
         scan.withMetrics(scanMetrics);
         return this;

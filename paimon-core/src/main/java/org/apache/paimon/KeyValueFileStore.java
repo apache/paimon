@@ -18,6 +18,7 @@
 
 package org.apache.paimon;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.codegen.RecordEqualiser;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
@@ -73,9 +74,16 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
             RowType valueType,
             KeyValueFieldsExtractor keyValueFieldsExtractor,
             MergeFunctionFactory<KeyValue> mfFactory,
-            String tableName,
+            Identifier tableIdentifier,
             CatalogEnvironment catalogEnvironment) {
-        super(fileIO, schemaManager, schema, tableName, options, partitionType, catalogEnvironment);
+        super(
+                fileIO,
+                schemaManager,
+                schema,
+                tableIdentifier,
+                options,
+                partitionType,
+                catalogEnvironment);
         this.crossPartitionUpdate = crossPartitionUpdate;
         this.keyType = keyType;
         this.valueType = valueType;
@@ -164,7 +172,7 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
                     snapshotManager(),
                     newScan(),
                     options,
-                    tableName,
+                    tableIdentifier,
                     writeId);
         }
         return newFixedBucketWrite(commitUser, options);
@@ -214,7 +222,7 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
                 primaryKeyIndexMaintainerFactory,
                 writeOptions,
                 keyValueFieldsExtractor,
-                tableName);
+                tableIdentifier);
     }
 
     @Override

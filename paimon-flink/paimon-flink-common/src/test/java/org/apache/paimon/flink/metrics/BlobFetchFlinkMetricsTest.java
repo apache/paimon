@@ -18,6 +18,7 @@
 
 package org.apache.paimon.flink.metrics;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.operation.metrics.BlobFetchMetrics;
 
 import org.apache.flink.metrics.testutils.MetricListener;
@@ -33,7 +34,9 @@ class BlobFetchFlinkMetricsTest {
         MetricListener listener = new MetricListener();
         BlobFetchMetrics metrics =
                 new BlobFetchMetrics(
-                        new FlinkMetricRegistry(listener.getMetricGroup()), "media", true);
+                        new FlinkMetricRegistry(listener.getMetricGroup()),
+                        Identifier.create("media_db", "media"),
+                        true);
         metrics.recordSuccess(7);
         metrics.recordTransfer(7, 7, 50, true);
         metrics.recordTransfer(4, 2, 30, false);
@@ -49,7 +52,15 @@ class BlobFetchFlinkMetricsTest {
     }
 
     private static void assertCounter(MetricListener listener, String name, long expected) {
-        assertThat(listener.getCounter("paimon", "table", "media", "blobFetch", name))
+        assertThat(
+                        listener.getCounter(
+                                "paimon",
+                                "database",
+                                "media_db",
+                                "table",
+                                "media",
+                                "blobFetch",
+                                name))
                 .hasValueSatisfying(counter -> assertThat(counter.getCount()).isEqualTo(expected));
     }
 }
