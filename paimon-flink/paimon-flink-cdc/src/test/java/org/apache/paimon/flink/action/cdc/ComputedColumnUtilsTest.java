@@ -75,8 +75,7 @@ public class ComputedColumnUtilsTest {
         assertEquals(1, columns.size());
         assertEquals("update_tm", columns.get(0).columnName());
         assertEquals(DataTypes.STRING(), columns.get(0).columnType());
-        assertEquals(
-                "2026-12-04 10:00:00", columns.get(0).eval("2026-12-04 10:00:00.123"));
+        assertEquals("2026-12-04 10:00:00", columns.get(0).eval("2026-12-04 10:00:00.123"));
     }
 
     @Test

@@ -73,9 +73,7 @@ class CdcActionCommonUtilsTest {
         Schema sourceSchema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
-                        .column(
-                                "__kafka_timestamp",
-                                DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))
+                        .column("__kafka_timestamp", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))
                         .build();
         CdcMetadataConverter converter =
                 new PrefixedMetadataConverter(

@@ -22,9 +22,6 @@ import org.apache.paimon.flink.action.MultiTablesSinkMode;
 import org.apache.paimon.flink.action.MultipleParameterToolAdapter;
 import org.apache.paimon.flink.action.cdc.SyncDatabaseActionFactoryBase;
 
-import java.util.Arrays;
-
-import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.METADATA_COLUMN;
 import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.MYSQL_CONF;
 
 /** Factory to create {@link MySqlSyncDatabaseAction}. */
@@ -59,9 +56,6 @@ public class MySqlSyncDatabaseActionFactory
                 .mergeShards(
                         !params.has(MERGE_SHARDS) || Boolean.parseBoolean(params.get(MERGE_SHARDS)))
                 .withMode(MultiTablesSinkMode.fromString(params.get(MODE)));
-        if (params.has(METADATA_COLUMN)) {
-            action.withMetadataColumns(Arrays.asList(params.get(METADATA_COLUMN).split(",")));
-        }
     }
 
     @Override
