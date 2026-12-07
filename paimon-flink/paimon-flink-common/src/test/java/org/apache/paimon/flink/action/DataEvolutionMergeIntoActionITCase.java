@@ -19,10 +19,29 @@
 package org.apache.paimon.flink.action;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BlobDescriptor;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.flink.dataevolution.DataEvolutionPartialWriteOperator;
+import org.apache.paimon.flink.sink.Committable;
+import org.apache.paimon.flink.sink.CommittableTypeInfo;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.table.BlobDescriptorReaderFactory;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.types.RowType;
 
+import org.apache.flink.api.common.ExecutionConfig;
+import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
+import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.apache.flink.table.functions.ScalarFunction;
 import org.apache.flink.table.planner.factories.TestValuesTableFactory;
 import org.apache.flink.types.Row;
@@ -33,10 +52,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -1545,6 +1566,276 @@ public class DataEvolutionMergeIntoActionITCase extends ActionITCaseBase {
                                         .run());
         assertTrue(thrown.getMessage().contains("video-frame field"));
         assertTrue(thrown.getMessage().contains("frame"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    public void testDirectRowIdMergeAfterDroppingPartition(int droppedPartition) throws Exception {
+        sEnv.executeSql(
+                "CREATE TABLE gap_target (id INT, v INT, p INT) PARTITIONED BY (p) "
+                        + "WITH ('bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true')");
+        insertInto("gap_target", "(10, 1, 0)");
+        insertInto("gap_target", "(20, 2, 1)");
+        insertInto("gap_target", "(30, 3, 2)", "(31, 4, 2)");
+        sEnv.executeSql("CREATE TABLE gap_source (rid BIGINT, v INT)");
+        bEnv.executeSql(
+                        "INSERT INTO gap_source SELECT _ROW_ID, v + 10 "
+                                + "FROM `gap_target$row_tracking` WHERE id <> 31")
+                .await();
+        sEnv.executeSql("ALTER TABLE gap_target DROP PARTITION (p = " + droppedPartition + ")");
+        long sequenceBeforeMerge = maxSequence("gap_target");
+
+        builder(warehouse, database, "gap_target")
+                .withMergeCondition("gap_target._ROW_ID = gap_source.rid")
+                .withMatchedUpdateSet("gap_target.v = gap_source.v")
+                .withSourceTable("gap_source")
+                .withSinkParallelism(1)
+                .build()
+                .run();
+
+        testBatchRead(
+                "SELECT id, v, p FROM gap_target ORDER BY id",
+                Arrays.asList(
+                        droppedPartition == 0
+                                ? changelogRow("+I", 20, 12, 1)
+                                : changelogRow("+I", 10, 11, 0),
+                        changelogRow("+I", 30, 13, 2),
+                        changelogRow("+I", 31, 4, 2)));
+        assertEquals(
+                2L,
+                collect(
+                                "SELECT COUNT(*) FROM `gap_target$files` WHERE max_sequence_number > "
+                                        + sequenceBeforeMerge)
+                        .get(0)
+                        .getField(0));
+    }
+
+    @Test
+    public void testDirectRowIdMergeWithNullSourceRowId() throws Exception {
+        sEnv.executeSql("CREATE TABLE null_source (rid BIGINT, name STRING)");
+        bEnv.executeSql(
+                        "INSERT INTO null_source SELECT _ROW_ID, 'updated' "
+                                + "FROM `T$row_tracking` WHERE id = 2 "
+                                + "UNION ALL SELECT CAST(NULL AS BIGINT), 'unmatched'")
+                .await();
+
+        builder(warehouse, database, "T")
+                .withMergeCondition("T._ROW_ID = null_source.rid")
+                .withMatchedUpdateSet("T.name = null_source.name")
+                .withSourceTable("null_source")
+                .withSinkParallelism(1)
+                .build()
+                .run();
+
+        testBatchRead(
+                "SELECT id, name FROM T WHERE id IN (1, 2, 3) ORDER BY id",
+                Arrays.asList(
+                        changelogRow("+I", 1, "name1"),
+                        changelogRow("+I", 2, "updated"),
+                        changelogRow("+I", 3, "name3")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDirectRowIdMergeSkipsDeletionVectorRows(boolean includeLiveRows)
+            throws Exception {
+        sEnv.executeSql(
+                "CREATE TABLE dv_target (id INT, v INT) "
+                        + "WITH ('bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true', "
+                        + "'sink.parallelism' = '1')");
+        insertInto("dv_target", "(1, 1)", "(2, 2)", "(3, 3)", "(4, 4)");
+        String filesQuery = "SELECT file_path, first_row_id, record_count FROM `dv_target$files`";
+        List<Row> originalFiles = collect(filesQuery);
+        assertEquals(1, originalFiles.size());
+        assertEquals(4L, originalFiles.get(0).getField(2));
+
+        sEnv.executeSql("CREATE TABLE dv_source (rid BIGINT, v INT)");
+        bEnv.executeSql(
+                        "INSERT INTO dv_source SELECT _ROW_ID, v + 10 "
+                                + "FROM `dv_target$row_tracking` WHERE id IN "
+                                + (includeLiveRows ? "(1, 2, 4)" : "(2)"))
+                .await();
+        if (includeLiveRows) {
+            insertInto("dv_source", "(CAST(-1 AS BIGINT), 99)", "(CAST(4 AS BIGINT), 99)");
+        }
+        createAction(
+                        DeleteAction.class,
+                        "delete",
+                        "--warehouse",
+                        warehouse,
+                        "--database",
+                        database,
+                        "--table",
+                        "dv_target",
+                        "--where",
+                        "id = 2",
+                        "--sink_parallelism",
+                        "1")
+                .run();
+
+        assertEquals(originalFiles, collect(filesQuery));
+        testBatchRead(
+                "SELECT id, v FROM dv_target",
+                Arrays.asList(
+                        changelogRow("+I", 1, 1),
+                        changelogRow("+I", 3, 3),
+                        changelogRow("+I", 4, 4)));
+
+        builder(warehouse, database, "dv_target")
+                .withMergeCondition("dv_target._ROW_ID = dv_source.rid")
+                .withMatchedUpdateSet("dv_target.v = dv_source.v")
+                .withSourceTable("dv_source")
+                .withSinkParallelism(1)
+                .build()
+                .run();
+
+        testBatchRead(
+                "SELECT id, v FROM dv_target",
+                Arrays.asList(
+                        changelogRow("+I", 1, includeLiveRows ? 11 : 1),
+                        changelogRow("+I", 3, 3),
+                        changelogRow("+I", 4, includeLiveRows ? 14 : 4)));
+        List<Row> mergedFiles = collect(filesQuery);
+        assertTrue(mergedFiles.containsAll(originalFiles));
+        assertEquals(includeLiveRows ? 2 : 1, mergedFiles.size());
+        if (includeLiveRows) {
+            for (Row file : mergedFiles) {
+                assertEquals(originalFiles.get(0).getField(1), file.getField(1));
+                assertEquals(4L, file.getField(2));
+            }
+        }
+    }
+
+    @Test
+    public void testDirectRowIdWriterScansDeletionVectorManifestOnce() throws Exception {
+        sEnv.executeSql(
+                "CREATE TABLE dv_target (id INT, v INT, p INT) PARTITIONED BY (p) "
+                        + "WITH ('bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true', "
+                        + "'sink.parallelism' = '1')");
+        FileStoreTable target = getFileStoreTable("dv_target");
+        BatchWriteBuilder builder = target.newBatchWriteBuilder();
+        List<Row> expected = new ArrayList<>();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int p = 0; p < 9; p++) {
+                write.write(GenericRow.of(1, 1, p));
+                write.write(GenericRow.of(2, 2, p));
+                expected.add(changelogRow("+I", 1, p == 0 ? 11 : 1, p));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        List<Row> updates =
+                collect(
+                        "SELECT _ROW_ID, v + 10 FROM `dv_target$row_tracking` "
+                                + "WHERE (id = 2 AND p < 8) OR (id = 1 AND p = 0) ORDER BY _ROW_ID");
+        assertEquals(9, updates.size());
+        createAction(
+                        DeleteAction.class,
+                        "delete",
+                        "--warehouse",
+                        warehouse,
+                        "--database",
+                        database,
+                        "--table",
+                        "dv_target",
+                        "--where",
+                        "id = 2",
+                        "--sink_parallelism",
+                        "1")
+                .run();
+
+        String filesQuery =
+                "SELECT file_path, first_row_id, record_count, `partition` FROM `dv_target$files`";
+        List<Row> originalFiles = collect(filesQuery);
+        assertEquals(9, originalFiles.size(), originalFiles::toString);
+        CountingIndexManifestFileIO fileIO = new CountingIndexManifestFileIO();
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, target.location());
+        Snapshot snapshot = table.snapshotManager().latestSnapshot();
+        fileIO.manifest =
+                table.store().newIndexFileHandler().indexManifestFilePath(snapshot.indexManifest());
+        table.store()
+                .newIndexFileHandler()
+                .scan("DELETION_VECTORS")
+                .forEach(entry -> fileIO.deletionVectorOpens.put(entry.indexFile().fileName(), 0));
+        assertEquals(9, fileIO.deletionVectorOpens.size());
+        fileIO.manifestOpens = 0;
+
+        RowType sourceType = RowType.of(table.rowType().getFields().get(1), SpecialFields.ROW_ID);
+        try (OneInputStreamOperatorTestHarness<InternalRow, Committable> idle =
+                        partialWriter(table, snapshot, sourceType);
+                OneInputStreamOperatorTestHarness<InternalRow, Committable> active =
+                        partialWriter(table, snapshot, sourceType)) {
+            idle.open();
+            idle.endInput();
+            assertTrue(idle.getOutput().isEmpty());
+            active.open();
+            assertEquals(0, fileIO.manifestOpens);
+            Collections.reverse(updates);
+            for (Row update : updates) {
+                active.processElement(
+                        new StreamRecord<>(GenericRow.of(update.getField(1), update.getField(0))));
+            }
+            active.endInput();
+            assertEquals(1, fileIO.manifestOpens);
+            assertEquals(8, fileIO.deletionVectorOpens.values().stream().mapToInt(i -> i).sum());
+            assertEquals(
+                    8, fileIO.deletionVectorOpens.values().stream().filter(i -> i == 1).count());
+
+            assertEquals(1, active.getOutput().size());
+            Committable committable = active.extractOutputValues().get(0);
+            try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+                commit.commit(Collections.singletonList(committable.commitMessage()));
+            }
+        }
+
+        testBatchRead("SELECT id, v, p FROM dv_target", expected);
+        List<Row> mergedFiles = collect(filesQuery);
+        assertTrue(mergedFiles.containsAll(originalFiles));
+        assertEquals(10, mergedFiles.size());
+        mergedFiles.removeAll(originalFiles);
+        Row written = mergedFiles.get(0);
+        assertEquals(2L, written.getField(2));
+        assertTrue(
+                originalFiles.stream()
+                        .anyMatch(
+                                file ->
+                                        file.getField(1).equals(written.getField(1))
+                                                && file.getField(3).equals(written.getField(3))));
+    }
+
+    private OneInputStreamOperatorTestHarness<InternalRow, Committable> partialWriter(
+            FileStoreTable table, Snapshot snapshot, RowType sourceType) throws Exception {
+        DataEvolutionPartialWriteOperator operator =
+                new DataEvolutionPartialWriteOperator(
+                        table,
+                        sourceType,
+                        Collections.singletonList("v"),
+                        snapshot.id(),
+                        BlobDescriptorReaderFactory.create(table),
+                        true,
+                        1);
+        OneInputStreamOperatorTestHarness<InternalRow, Committable> harness =
+                new OneInputStreamOperatorTestHarness<>(operator);
+        harness.setup(new CommittableTypeInfo().createSerializer(new ExecutionConfig()));
+        return harness;
+    }
+
+    private static class CountingIndexManifestFileIO extends LocalFileIO {
+        private Path manifest;
+        private int manifestOpens;
+        private final Map<String, Integer> deletionVectorOpens = new HashMap<>();
+
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            if (path.equals(manifest)) {
+                manifestOpens++;
+            }
+            deletionVectorOpens.computeIfPresent(path.getName(), (name, count) -> count + 1);
+            return super.newInputStream(path);
+        }
     }
 
     private List<Row> collect(String query) throws Exception {

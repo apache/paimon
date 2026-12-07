@@ -107,6 +107,27 @@ abstract class PaimonOptimizationTestBase extends PaimonSparkTestBase with Expre
     }
   }
 
+  test("Paimon Optimization: merge scalar subqueries over a query-auth table") {
+    // Only the plan is checked, so no catalog has to authorize the scans.
+    def scanColumns(props: String): Seq[Seq[String]] = {
+      var columns: Seq[Seq[String]] = Seq.empty
+      withTable("T") {
+        sql(s"CREATE TABLE T (a INT, b INT) $props")
+        columns =
+          sql("SELECT (SELECT sum(a) FROM T), (SELECT sum(b) FROM T)").queryExecution.optimizedPlan
+            .collectWithSubqueries {
+              case r: DataSourceV2ScanRelation => r.scan.readSchema().fieldNames.toSeq.sorted
+            }
+            // The optimizer inlines a merged subquery at each of its references.
+            .distinct
+            .sortBy(_.mkString(","))
+      }
+      columns
+    }
+    assert(scanColumns("") == Seq(Seq("a", "b")))
+    assert(scanColumns("TBLPROPERTIES ('query-auth.enabled' = 'true')") == Seq(Seq("a"), Seq("b")))
+  }
+
   test("Paimon Optimization: paimon scan equals") {
     withTable("T") {
       spark.sql(s"CREATE TABLE T (id INT, name STRING, pt STRING) PARTITIONED BY (pt)")

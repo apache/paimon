@@ -18,6 +18,7 @@
 
 from pypaimon.multimodal.lerobot.api import load_from_lerobot
 from pypaimon.multimodal.lerobot.export import export_to_lerobot
+from pypaimon.multimodal.lerobot.merge import merge_lerobot_datasets
 from pypaimon.multimodal.lerobot.dataset import (
     PaimonDatasetReader,
     PaimonLeRobotDataset,
@@ -31,4 +32,5 @@ __all__ = [
     "PaimonLeRobotWriter",
     "load_from_lerobot",
     "export_to_lerobot",
+    "merge_lerobot_datasets",
 ]

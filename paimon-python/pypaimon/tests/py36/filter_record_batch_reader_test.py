@@ -15,18 +15,23 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import sys
 import unittest
 from datetime import datetime, timedelta, timezone, tzinfo
+from decimal import Decimal
 from unittest.mock import patch
 
 import pandas as pd
+import polars
 import pyarrow as pa
 import pytest
+from parameterized import parameterized
 
 from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import (FilterRecordBatchReader)
 from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 
 
 class _Batches(RecordBatchReader):
@@ -41,6 +46,39 @@ class _Batches(RecordBatchReader):
 
 
 class FilterRecordBatchReaderTest(unittest.TestCase):
+    def test_array_or_preserves_arrow_scalar_membership(self):
+        fields = [DataField(0, 'a', ArrayType(True, AtomicType('INT'))), DataField(1, 'x', AtomicType('DOUBLE'))]
+        pb = PredicateBuilder(fields)
+        predicate = pb.or_predicates([pb.array_contains('a', 1), pb.is_in('x', [float('nan')])])
+        batch = pa.RecordBatch.from_arrays([pa.array([[0], [1], []]), pa.array([float('nan'), 0., 7.])],
+                                           names=['a', 'x'])
+        reader = FilterRecordBatchReader(_Batches([batch]), predicate, schema_fields=fields)
+        self.assertEqual(reader.read_arrow_batch().column(0).to_pylist(), [[0], [1]])
+
+    def test_array_membership_uses_masked_values_with_scalar_or(self):
+        fields = [DataField(0, 'amounts', ArrayType(True, AtomicType('DECIMAL(8,2)'))),
+                  DataField(1, '_paimon_array_filter_0', AtomicType('STRING'))]
+        builder = PredicateBuilder(fields)
+        predicate = builder.or_predicates([builder.array_contains('amounts', Decimal('1.25')),
+                                           builder.contains('_paimon_array_filter_0', 'keep')])
+        amounts = pa.list_(pa.decimal128(8, 2))
+        batch = pa.RecordBatch.from_arrays([pa.array([[Decimal('1.25')], [], None], type=amounts),
+                                            pa.array(['miss', 'hit', 'keep'])],
+                                           names=[f.name for f in fields])
+
+        def masked_view(source):
+            return pa.RecordBatch.from_arrays([pa.array([None, [Decimal('1.25')], []], type=amounts),
+                                               source.column(1)], schema=source.schema)
+
+        reader = FilterRecordBatchReader(_Batches([batch]), predicate, schema_fields=fields, filter_view=masked_view)
+        try:
+            result = reader.read_arrow_batch()
+            self.assertEqual(result.schema, batch.schema)
+            self.assertEqual(result.column(0).to_pylist(), [[], None])
+            self.assertEqual(result.column(1).to_pylist(), ['hit', 'keep'])
+        finally:
+            reader.close()
+
     def test_wide_integer_compound_uses_arrow_filtering(self):
         schema = pa.schema([
             ('id', pa.int64()), ('name', pa.string()), ('n', pa.int64()),
@@ -87,6 +125,161 @@ class FilterRecordBatchReaderTest(unittest.TestCase):
             self.assertIsNone(reader.read_arrow_batch())
         finally:
             reader.close()
+
+
+class RecordBatchReaderTest(unittest.TestCase):
+    @parameterized.expand([
+        (name + '_' + api, api, data_type, values, expected)
+        for name, data_type, values, expected in [
+            ('decimal_array', pa.list_(pa.decimal128(8, 2)),
+             [[Decimal('1.25')], [], None], [[Decimal('1.25')], [], None]),
+            ('binary_array', pa.list_(pa.binary()),
+             [[b'vip'], [], None], [[b'vip'], [], None]),
+            ('row_with_array', pa.struct([('tags', pa.list_(pa.string()))]),
+             [{'tags': ['vip']}, {'tags': []}, None], [{'tags': ['vip']}, {'tags': []}, None]),
+            ('row_with_null_field', pa.struct([('tags', pa.list_(pa.string()))]),
+             [None, {'tags': None}, {'tags': []}], [None, {'tags': None}, {'tags': []}]),
+            ('string_array', pa.list_(pa.string()),
+             [['vip'], [], None], [['vip'], [], None]),
+            ('map', pa.map_(pa.string(), pa.int64()),
+             [[('a', None), ('a', 2)], [], None],
+             [[{'key': 'a', 'value': None}, {'key': 'a', 'value': 2}], [], None]),
+            ('row_with_map', pa.struct([('m', pa.map_(pa.string(), pa.int64()))]),
+             [{'m': [('a', None), ('a', 2)]}, {'m': []}, {'m': None}],
+             [{'m': [{'key': 'a', 'value': None}, {'key': 'a', 'value': 2}]}, {'m': []}, {'m': None}]),
+        ]
+        for api in ['tuple_iterator', 'read_batch']
+    ])
+    def test_nested_row_iteration(self, name, api, data_type, values, expected):
+        schema = pa.schema([
+            ('id', pa.int64()), pa.field('value', data_type, metadata={b'field': b'kept'}),
+        ], metadata={b'schema': b'kept'})
+        array = pa.array([None] + values + [None], type=data_type).slice(1, len(values))
+        batch = pa.RecordBatch.from_arrays([pa.array([1, 2, 3]), array], schema=schema)
+        reader = _Batches([batch])
+        try:
+            actual = self._read_rows(reader, api)
+            self.assertEqual(actual, [(1, expected[0]), (2, expected[1]), (3, expected[2])])
+            self.assertIsInstance(actual[0][1], type(expected[0]))
+            if name.startswith('decimal_array'):
+                self.assertIsInstance(actual[0][1][0], Decimal)
+            self.assertIsNone(self._read_rows(reader, api))
+            self.assertTrue(batch.schema.equals(schema, check_metadata=True))
+            self.assertEqual(batch.column(1).to_pylist(), values)
+        finally:
+            reader.close()
+
+    @parameterized.expand([
+        (name + '_' + api, api, data_type, values)
+        for name, data_type, values in [
+            ('timestamp_ns', pa.timestamp('ns'), [-9223372036854775808, 0, None]),
+            ('timestamp_ltz', pa.timestamp('us', tz='UTC'), [0, 1000000, None]),
+        ]
+        for api in ['tuple_iterator', 'read_batch']
+    ])
+    def test_nested_columns_preserve_scalar_timestamps(self, name, api, data_type, values):
+        if data_type.tz and sys.version_info < (3, 9) and hasattr(polars.DataFrame, 'iter_rows'):
+            try:
+                import backports.zoneinfo  # noqa: F401
+            except ImportError:
+                self.skipTest('Install polars[timezone] to test timezone-aware row conversion')
+        ids = pa.array([1, 2, 3])
+        timestamps = pa.array(values, type=data_type)
+        tags = [['vip'], [], None]
+        scalar = pa.RecordBatch.from_arrays([ids, timestamps], names=['id', 'ts'])
+        nested = pa.RecordBatch.from_arrays([
+            ids, pa.array(tags, type=pa.list_(pa.string())), timestamps,
+        ], names=['id', 'tags', 'ts'])
+        scalar_reader = _Batches([scalar])
+        reader = _Batches([nested.slice(0, 0), nested])
+        try:
+            expected = self._read_rows(scalar_reader, api)
+            self.assertEqual(self._read_rows(reader, api), [])
+            actual = self._read_rows(reader, api)
+            # Adding an array must not change timestamp values or their Python types.
+            self.assertEqual(actual, [(row[0], tag, row[1]) for row, tag in zip(expected, tags)])
+            for row, original in zip(actual, expected):
+                self.assertIs(type(row[2]), type(original[1]))
+            self.assertIsNone(self._read_rows(reader, api))
+        finally:
+            scalar_reader.close()
+            reader.close()
+
+    @parameterized.expand([
+        (name + '_' + api, api, data_type, values)
+        for name, data_type, values in [
+            ('scalar', pa.int64(), [10, None, 20]),
+            ('nested', pa.list_(pa.decimal128(8, 2)), [[Decimal('1.25')], [], None]),
+        ]
+        for api in ['tuple_iterator', 'read_batch']
+    ])
+    def test_empty_and_successive_batches(self, name, api, data_type, values):
+        batch = pa.RecordBatch.from_arrays([pa.array(values, type=data_type)], names=['value'])
+        batches = [batch.slice(0, 1), batch.slice(1)]
+        if name.startswith('nested'):
+            batches.insert(0, batch.slice(0, 0))
+        reader = _Batches(batches)
+        try:
+            if name.startswith('nested'):
+                self.assertEqual(self._read_rows(reader, api), [])
+            self.assertEqual(self._read_rows(reader, api), [(values[0],)])
+            self.assertEqual(self._read_rows(reader, api), [(values[1],), (values[2],)])
+            self.assertIsNone(self._read_rows(reader, api))
+        finally:
+            reader.close()
+
+    def test_read_batch_preserves_row_metadata(self):
+        batch = pa.RecordBatch.from_arrays([
+            pa.array([1]), pa.array([['vip']], type=pa.list_(pa.string())),
+        ], names=['id', 'tags'])
+        reader = _Batches([batch])
+        reader.file_io = object()
+        reader.blob_field_indices = [0]
+        reader.vector_field_indices = [1]
+        reader.descriptor_field_indices = [0]
+        reader.blob_view_lookup = object()
+        try:
+            iterator = reader.read_batch()
+            row = iterator.next()
+            self.assertEqual(len(row), 2)
+            self.assertIs(row._file_io, reader.file_io)
+            self.assertEqual(row._blob_field_indices, frozenset([0]))
+            self.assertEqual(row._vector_field_indices, frozenset([1]))
+            self.assertEqual(row._descriptor_field_indices, frozenset([0]))
+            self.assertIs(row._blob_view_lookup, reader.blob_view_lookup)
+            self.assertIsNone(iterator.next())
+            self.assertIsNone(reader.read_batch())
+        finally:
+            reader.close()
+
+    @unittest.skipIf(hasattr(polars.DataFrame, 'iter_rows'), 'Only old Polars accepts duplicate column names')
+    def test_read_batch_uses_materialized_width(self):
+        batch = pa.RecordBatch.from_arrays([pa.array([3]), pa.array([3])], names=['id', 'id'])
+        reader = _Batches([batch])
+        try:
+            iterator = reader.read_batch()
+            row = iterator.next()
+            # Old Polars materializes duplicate names as one column.
+            self.assertEqual(len(row), 1)
+            self.assertEqual(row.get_field(0), 3)
+            self.assertIsNone(iterator.next())
+        finally:
+            reader.close()
+
+    @staticmethod
+    def _read_rows(reader, api):
+        iterator = getattr(reader, api)()
+        if iterator is None:
+            return None
+        if api == 'tuple_iterator':
+            return list(iterator)
+        result = []
+        while True:
+            row = iterator.next()
+            if row is None:
+                return result
+            # The iterator reuses its row, so copy fields before reading again.
+            result.append(tuple(row.get_field(i) for i in range(len(row))))
 
 
 @pytest.fixture

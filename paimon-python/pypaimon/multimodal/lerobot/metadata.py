@@ -381,7 +381,7 @@ def _append_arrow(table, data, allow_empty=False):
     return _append_arrow_tables(table, [data], allow_empty=allow_empty)
 
 
-def _overwrite_arrow(table, data):
+def _overwrite_arrow(table, data, snapshot_properties=None):
     target_schema = _target_schema(table)
     if not arrow_schemas_compatible(data.schema, target_schema):
         raise ValueError(
@@ -395,7 +395,7 @@ def _overwrite_arrow(table, data):
         table_write.write_arrow(data)
         messages = table_write.prepare_commit()
         commit_started = True
-        table_commit.commit(messages)
+        table_commit.commit(messages, snapshot_properties=snapshot_properties)
     except BaseException:
         if not commit_started:
             table_write.abort()
@@ -925,10 +925,6 @@ def _task_indices(tasks_table, total_tasks):
 def _subtask_indices(subtasks_table, info):
     has_feature = "subtask_index" in info["features"]
     if subtasks_table is None:
-        if has_feature:
-            raise ValueError(
-                "LeRobot frames declare subtask_index but "
-                "meta/subtasks.parquet is missing.")
         return None
     if not has_feature:
         raise ValueError(

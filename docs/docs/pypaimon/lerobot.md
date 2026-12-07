@@ -156,9 +156,13 @@ repository into the [three-table model](#data-model) above.
 its source dtype in `_datasets.info`. With schema evolution enabled, mixing
 these timestamp types widens the frame column to `DOUBLE`.
 
-Frames with a null `subtask_index` are imported. `PaimonLeRobotDataset[index]`
-returns `None` for `subtask_index` and `subtask`. DataLoader batches use a
-validity mask for missing indices (see training below).
+Frames with a null `subtask_index` are imported. Readers preserve null indices;
+DataLoader batches use a validity mask for missing indices (see training below).
+
+`meta/subtasks.parquet` is optional. Without it, numeric IDs are preserved and
+samples omit `subtask`. Single-source subtask statistics are retained;
+multi-source views with unresolved IDs omit the global subtask vocabulary and
+statistics.
 
 The frame table's `pypaimon.lerobot.<component>-table` options identify the
 components created.
@@ -167,7 +171,7 @@ components created.
 pip install 'pypaimon[lerobot]'
 ```
 
-Python 3.10–3.11 uses LeRobot 0.4.x; Python 3.12+ uses LeRobot 0.6.x.
+Python 3.10–3.11 uses LeRobot 0.4.x; Python 3.12+ uses LeRobot 0.7.x.
 
 ```python
 conn.load_from_lerobot(
@@ -503,6 +507,28 @@ Retry only after cleanup is confirmed. If an upload or rename result is uncertai
 outstanding requests before checking `meta/info.json` and removing an unpublished
 Dataset prefix; otherwise use another Object Table.
 
+## Merge stored Datasets
+
+Merge stored Datasets into one Dataset in a new group; sources remain unchanged.
+
+```python
+dataset_id = conn.merge_lerobot_datasets(
+    "robot_merged", "robot_data_frames",
+    dataset_ids=["<dataset-a-uuid>", "<dataset-b-uuid>"],
+)
+```
+
+Omit `dataset_ids` to merge all in UUID order. Indices and task IDs are rebuilt.
+Source versions, FPS, robot types, features, and Dataset extensions must match.
+Pause source writes or set `source_tag`.
+If any subtask vocabulary is missing, subtask IDs stay source-local and the
+result has no subtask vocabulary.
+Feature quantiles use count-weighted source summaries.
+Numeric summaries must cover every source frame; sampled media summaries must
+cover every source Episode. Keep destination tables exclusive during the merge.
+Failed merges abort unpublished files but retain created tables. Inspect the
+destination before removing it or retry with a new name.
+
 ## Capture LeRobot frames directly into Paimon
 
 `PaimonLeRobotWriter` implements the write-side surface used by LeRobot's
@@ -557,6 +583,12 @@ episode statistics are appended to the episodes table. Image statistics use
 the encoded PNG frames and LeRobot's sampling, downsampling, CHW, and `[0,1]`
 normalization rules. Each flush aggregates the accepted episode statistics and
 replaces the Dataset row's global statistics; it does not rescan frame data.
+Resume reuses global statistics when their saved convention matches the running
+LeRobot version; otherwise it rebuilds them from stored Episode statistics and lengths.
+Historical Episode rows are unchanged. Reaggregation does not repair older errors
+such as LeRobot 0.4.4's incorrect image variance; repairing them requires frame data.
+Writing with LeRobot 0.7 upgrades the Dataset metadata format. Older PyPaimon
+writers cannot resume that format, even after switching LeRobot back to 0.4.
 
 `save_episode` accepts the current episode and writes it to a long-lived Paimon
 batch writer. The default `episodes_per_commit=-1` keeps all completed episodes
@@ -576,8 +608,8 @@ The writer creates a missing table group and appends to an existing compatible
 group. Before writing, it requires the root columns, order, Arrow types,
 nullability, LeRobot feature metadata, managed options, companion schemas, and
 component counts to match. On resume, new `index` and `episode_index` values
-continue after the published metadata; task and subtask mappings and global
-statistics come from the Dataset row. The episode-local `frame_index` starts
+continue after the published metadata; task and subtask mappings come from the
+Dataset row. The episode-local `frame_index` starts
 again at zero. Snapshot properties retain only the next global frame and
 episode indices; resume does not scan frame data.
 
@@ -593,7 +625,7 @@ pin one named snapshot on every component.
 For datasets with `subtask_index`, `to_dataloader()` always returns integer
 `subtask_index` tensors and matching boolean `subtask_index_is_valid` masks,
 including time windows. Missing labels use `-1` with a false mask; individual
-sample reads retain `None`.
+sample reads retain `None`. Only nulls are marked missing.
 If a source feature uses the mask name, underscores are prepended until the name is unused.
 
 For map-style training, pass an image- or video-backed table group with LeRobot
