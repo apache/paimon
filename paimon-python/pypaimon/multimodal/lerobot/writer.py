@@ -74,10 +74,15 @@ _DEFAULT_FEATURES = {
 }
 _STATE_PREFIX = "pypaimon.lerobot."
 _STATE_VERSION = _STATE_PREFIX + "state-version"
-_STATE_VERSION_VALUE = "2"
+_STATE_VERSION_VALUE = "1"
 _NEXT_INDEX = _STATE_PREFIX + "next-index"
 _NEXT_EPISODE_INDEX = _STATE_PREFIX + "next-episode-index"
 _STATS_CONVENTION = _STATE_PREFIX + "stats-convention"
+_WRITER_FORMAT_COLUMN = "writer_format_version"
+_WRITER_FORMAT_DESCRIPTION = "pypaimon.lerobot.writer-format-version"
+_WRITER_DATASETS_SCHEMA = _DATASETS_SCHEMA.append(pa.field(
+    _WRITER_FORMAT_COLUMN, pa.int32(),
+    metadata={b"description": _WRITER_FORMAT_DESCRIPTION.encode("utf-8")}))
 _STAT_NAMES = (
     "min", "max", "mean", "std", "count",
     "q01", "q10", "q50", "q90", "q99",
@@ -378,7 +383,8 @@ class PaimonLeRobotWriter:
         return {
             "episodes_schema": _episode_schema(features).append(
                 pa.field("dataset_id", pa.string(), nullable=False)),
-            "datasets_table": pa.Table.from_pylist([], schema=_DATASETS_SCHEMA),
+            "datasets_table": pa.Table.from_pylist([], schema=(
+                _WRITER_DATASETS_SCHEMA if _stats_convention() == "0.7" else _DATASETS_SCHEMA)),
         }
 
     @staticmethod
@@ -395,10 +401,16 @@ class PaimonLeRobotWriter:
             for name, identifier in identifiers.items()
         }
         for name, table in tables.items():
-            if not arrow_schemas_compatible(_target_schema(table), expected[name]):
+            actual = _target_schema(table)
+            supported = (_DATASETS_SCHEMA, _WRITER_DATASETS_SCHEMA) if name == "datasets" else (expected[name],)
+            if not any(arrow_schemas_compatible(actual, schema) for schema in supported):
                 raise ValueError(
                     "LeRobot %s companion schema does not match "
                     "PaimonLeRobotWriter." % name)
+            if name == "datasets" and _WRITER_FORMAT_COLUMN in actual.names and (
+                    actual.field(_WRITER_FORMAT_COLUMN).metadata or {}).get(b"description") != \
+                    _WRITER_FORMAT_DESCRIPTION.encode("utf-8"):
+                raise ValueError("LeRobot writer format column is not managed by PyPaimon.")
         return tables
 
     def _load_existing_state(self):
@@ -432,6 +444,9 @@ class PaimonLeRobotWriter:
         if len(sources) != 1:
             raise ValueError("Existing LeRobot Dataset metadata is invalid.")
         source_row = sources[0]
+        if source_row.get(_WRITER_FORMAT_COLUMN) not in (None, 2):
+            raise ValueError("Unsupported LeRobot writer format version %r."
+                             % source_row[_WRITER_FORMAT_COLUMN])
         try:
             source_id = source_row["id"]
             if str(uuid.UUID(source_id)) != source_id \
@@ -572,7 +587,7 @@ class PaimonLeRobotWriter:
 
     @staticmethod
     def _state_from_snapshot_properties(properties):
-        if properties[_STATE_VERSION] not in ("1", _STATE_VERSION_VALUE):
+        if properties[_STATE_VERSION] not in (_STATE_VERSION_VALUE, "2"):
             raise ValueError(
                 "Unsupported LeRobot snapshot state version %r."
                 % properties[_STATE_VERSION])
@@ -588,7 +603,7 @@ class PaimonLeRobotWriter:
 
     def _snapshot_properties(self):
         return {
-            _STATE_VERSION: _STATE_VERSION_VALUE if _stats_convention() == "0.7" else "1",
+            _STATE_VERSION: _STATE_VERSION_VALUE,
             _NEXT_INDEX: str(self.num_frames),
             _NEXT_EPISODE_INDEX: str(self.num_episodes),
         }
@@ -741,6 +756,17 @@ class PaimonLeRobotWriter:
             return None
         commit_started = False
         try:
+            datasets = self._metadata_tables["datasets"]
+            if _stats_convention() == "0.7" and _WRITER_FORMAT_COLUMN not in _target_schema(datasets).names:
+                from pypaimon.schema.data_types import AtomicType
+                from pypaimon.schema.schema_change import SchemaChange
+
+                # The metadata schema remains a compatibility boundary across maintenance snapshots.
+                self._table.catalog.alter_table(datasets.identifier, [SchemaChange.add_column(
+                    _WRITER_FORMAT_COLUMN, AtomicType("INT"), comment=_WRITER_FORMAT_DESCRIPTION)])
+                datasets = _metadata_write_tables({
+                    "datasets": self._table.catalog.get_table(datasets.identifier)})["datasets"]
+                self._metadata_tables["datasets"] = datasets
             messages = self._table_write.prepare_commit()
             _append_arrow(
                 self._metadata_tables["episodes"],
@@ -775,9 +801,12 @@ class PaimonLeRobotWriter:
                 "subtasks": subtask_rows,
                 "stats": json.dumps(_json_value(self._stats), ensure_ascii=False),
             }
+            dataset_schema = _target_schema(datasets)
+            if _WRITER_FORMAT_COLUMN in dataset_schema.names:
+                dataset_row[_WRITER_FORMAT_COLUMN] = 2
             _overwrite_arrow(
-                self._metadata_tables["datasets"],
-                pa.Table.from_pylist([dataset_row], schema=_DATASETS_SCHEMA),
+                datasets,
+                pa.Table.from_pylist([dataset_row], schema=dataset_schema),
                 snapshot_properties={_STATS_CONVENTION: _stats_convention()})
             commit_started = True
             self._table_commit.commit(
@@ -788,18 +817,9 @@ class PaimonLeRobotWriter:
                 raise RuntimeError(
                     "LeRobot batch committed without reporting a snapshot id.")
             self._close_batch()
-            from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
-
-            index_messages = GlobalIndexBuilder(self._table.raw_table, "index").build()
-            if not any(message.index_adds for message in index_messages):
+            if self._table.raw_table.create_global_index("index", index_type="btree") <= 0:
                 raise RuntimeError(
                     "LeRobot frames committed without a readable index.")
-            index_commit = self._table.raw_table.new_batch_write_builder().new_commit()
-            try:
-                # The latest snapshot must retain the writer compatibility guard.
-                index_commit.commit(index_messages, snapshot_properties=self._snapshot_properties())
-            finally:
-                index_commit.close()
         except BaseException:
             self._fail_batch(abort=not commit_started)
             raise

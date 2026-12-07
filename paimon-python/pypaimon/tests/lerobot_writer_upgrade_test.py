@@ -186,28 +186,39 @@ def _check_previous_writer(root, previous_source):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     previous_writer = module.PaimonLeRobotWriter
-    conn = connect(options={"warehouse": str(root)})
-    for case in ("images", "numeric", "textured_images"):
-        tables = [conn.get_table(case + suffix).raw_table for suffix in ("", "_episodes", "_datasets")]
-        snapshots = [table.snapshot_manager().get_latest_snapshot().id for table in tables]
-        with pytest.raises(ValueError, match="Unsupported LeRobot snapshot state version '2'"):
-            previous_writer(conn, case, fps=10, features=_features(case))
-        assert [table.snapshot_manager().get_latest_snapshot().id for table in tables] == snapshots
+    with tempfile.TemporaryDirectory() as warehouse:
+        protected = Path(warehouse) / "protected"
+        shutil.copytree(root, protected)
+        conn = connect(options={"warehouse": str(protected)})
+        for case in ("images", "numeric", "textured_images"):
+            tables = [conn.get_table(case + suffix).raw_table for suffix in ("", "_episodes", "_datasets")]
+            for maintenance in (None, (tables[0], "task_index"), (tables[2], "id")):
+                if maintenance is not None:
+                    table, column = maintenance
+                    assert table.create_global_index(column) > 0
+                    assert table.snapshot_manager().get_latest_snapshot().properties is None
+                snapshots = [table.snapshot_manager().get_latest_snapshot().id for table in tables]
+                with pytest.raises(ValueError, match="datasets companion schema"):
+                    previous_writer(conn, case, fps=10, features=_features(case))
+                assert [table.snapshot_manager().get_latest_snapshot().id for table in tables] == snapshots
+            row = _dataset_row(conn, case)
+            row["writer_format_version"] = 3
+            _overwrite_arrow(tables[2], pa.Table.from_pylist([row], schema=_target_schema(tables[2])))
+            with pytest.raises(ValueError, match="Unsupported LeRobot writer format version 3"):
+                PaimonLeRobotWriter(conn, case, fps=10, features=_features(case))
 
     with tempfile.TemporaryDirectory() as warehouse:
-        downgraded = Path(warehouse) / "downgraded"
-        shutil.copytree(root, downgraded)
-        conn = connect(options={"warehouse": str(downgraded)})
+        conn = connect(options={"warehouse": warehouse})
         writer = PaimonLeRobotWriter(conn, "images", fps=10, features=_features("images"))
-        _write_episodes(writer, "images", [255])
-        writer.finalize()
-        writer = previous_writer(conn, "images", fps=10, features=_features("images"))
         _write_episodes(writer, "images", [0])
         writer.finalize()
+        writer = previous_writer(conn, "images", fps=10, features=_features("images"))
+        _write_episodes(writer, "images", [255])
+        writer.finalize()
         stats = json.loads(_dataset_row(conn, "images")["stats"])["camera"]
-        assert stats["count"] == [300]
-        np.testing.assert_allclose(stats["mean"], 1 / 3)
-    print("Previous writer: 3 incompatible rollbacks rejected; compatible continuation passed")
+        assert stats["count"] == [200]
+        np.testing.assert_allclose(stats["mean"], 0.5)
+    print("Previous writer rejected before/after index maintenance; legacy format continuation passed")
 
 
 if __name__ == "__main__":

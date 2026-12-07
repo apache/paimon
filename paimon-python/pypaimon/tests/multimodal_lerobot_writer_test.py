@@ -27,7 +27,6 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pyarrow as pa
-from packaging.version import Version
 
 import pypaimon.multimodal as pmm
 from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
@@ -44,10 +43,8 @@ except ImportError:
 
 try:
     importlib.import_module("lerobot.datasets.compute_stats")
-    LEROBOT_VERSION = Version(importlib.import_module("lerobot").__version__)
     LEROBOT_AVAILABLE = True
 except ImportError:
-    LEROBOT_VERSION = None
     LEROBOT_AVAILABLE = False
 
 
@@ -400,7 +397,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
             "resume").raw_table.snapshot_manager()
         self.assertEqual(2, manager.get_latest_snapshot().id)
         snapshot = manager.get_snapshot_by_id(1)
-        self.assertEqual("2" if LEROBOT_VERSION >= Version("0.7") else "1", snapshot.properties[
+        self.assertEqual("1", snapshot.properties[
             "pypaimon.lerobot.state-version"])
         with patch(
                 "pypaimon.multimodal.table.MultimodalTable.scan",
@@ -455,8 +452,8 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         manager = self.connection.get_table(
             "snapshot_state").raw_table.snapshot_manager()
         self.assertEqual(2, manager.get_latest_snapshot().id)
-        snapshot = manager.get_latest_snapshot()
-        self.assertEqual("2" if LEROBOT_VERSION >= Version("0.7") else "1", snapshot.properties[
+        snapshot = manager.get_snapshot_by_id(1)
+        self.assertEqual("1", snapshot.properties[
             "pypaimon.lerobot.state-version"])
         self.assertNotIn(
             "pypaimon.lerobot.task-indices", snapshot.properties)
