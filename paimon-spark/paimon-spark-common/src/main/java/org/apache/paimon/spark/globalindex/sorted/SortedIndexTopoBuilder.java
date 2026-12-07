@@ -25,6 +25,7 @@ import org.apache.paimon.data.serializer.BinaryRowSerializer;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.ScanResult;
+import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
@@ -45,6 +46,8 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
@@ -204,15 +207,23 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                 && indexOptions.get(
                                         SortedIndexOptions
                                                 .SORTED_INDEX_NULL_BITMAP_SHUFFLE_ENABLED);
+                boolean preserveNanos =
+                        BTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)
+                                && extraFields.isEmpty()
+                                && indexField.type().is(DataTypeFamily.TIMESTAMP)
+                                && DataTypeChecks.getPrecision(indexField.type()) > 6;
                 Dataset<Row> input =
-                        createBuildInput(
-                                spark,
-                                relation,
-                                table,
-                                indexNames,
-                                taskIdField,
-                                buildTasks,
-                                taskSplits);
+                        preserveNanos
+                                ? TimestampIndexInput.read(
+                                        spark, table, readType, taskIdField, taskSplits)
+                                : createBuildInput(
+                                        spark,
+                                        relation,
+                                        table,
+                                        indexNames,
+                                        taskIdField,
+                                        buildTasks,
+                                        taskSplits);
                 Dataset<Row> partitioned =
                         sortBuildTaskInput(
                                 input, partitionNum, taskIdField, indexField.name(), compressNulls);
@@ -226,7 +237,11 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 }
                 JavaRDD<byte[]> written =
                         sortedRows
-                                .map(row -> (InternalRow) (new SparkRow(normalizedReadType, row)))
+                                .map(
+                                        row ->
+                                                preserveNanos
+                                                        ? TimestampIndexInput.decode(row)
+                                                        : new SparkRow(normalizedReadType, row))
                                 .mapPartitions(
                                         (FlatMapFunction<Iterator<InternalRow>, byte[]>)
                                                 iter ->
