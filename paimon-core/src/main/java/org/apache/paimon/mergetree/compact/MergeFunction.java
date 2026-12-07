@@ -51,7 +51,7 @@ public interface MergeFunction<T> {
     /**
      * Checks that this merge function accepts the given retraction, and throws if it does not. A
      * writer that does not merge records, such as the postpone bucket writer, uses it to reject
-     * unsupported retractions early.
+     * unsupported retractions early. It is called for every retraction.
      *
      * <p>The default implementation merges the retraction alone and resets the state afterwards.
      * Implementations that override it decide without computing a merged result.
@@ -61,14 +61,6 @@ public interface MergeFunction<T> {
         add(kv);
         getResult();
         reset();
-    }
-
-    /**
-     * Returns what the result of {@link #validateRetract} depends on, so that a writer only
-     * validates the first retraction of each key. The default is the row kind.
-     */
-    default Object retractValidationKey(KeyValue kv) {
-        return kv.valueKind();
     }
 
     /** Require copy input kv, this may cache kv in memory. */

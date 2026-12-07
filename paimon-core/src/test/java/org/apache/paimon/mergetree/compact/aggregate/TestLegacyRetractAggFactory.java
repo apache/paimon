@@ -22,9 +22,12 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.types.DataType;
 
+import static org.apache.paimon.utils.Preconditions.checkState;
+
 /**
- * Factory of an aggregator that only implements {@code agg} and {@code retract}, as a third-party
- * aggregator written before {@link FieldAggregator#validateRetract} existed.
+ * Factory of an aggregator that only implements {@code agg}, {@code retract} and {@code reset}, as
+ * a third-party aggregator written before {@link FieldAggregator#validateRetract} existed. It
+ * initializes its state in {@code reset}, so it fails when it is used before a reset.
  */
 public class TestLegacyRetractAggFactory implements FieldAggregatorFactory {
 
@@ -36,6 +39,13 @@ public class TestLegacyRetractAggFactory implements FieldAggregatorFactory {
 
             private static final long serialVersionUID = 1L;
 
+            private boolean initialized;
+
+            @Override
+            public void reset() {
+                initialized = true;
+            }
+
             @Override
             public Object agg(Object accumulator, Object inputField) {
                 return inputField;
@@ -43,6 +53,7 @@ public class TestLegacyRetractAggFactory implements FieldAggregatorFactory {
 
             @Override
             public Object retract(Object accumulator, Object retractField) {
+                checkState(initialized, "The aggregator is used before reset().");
                 return null;
             }
         };

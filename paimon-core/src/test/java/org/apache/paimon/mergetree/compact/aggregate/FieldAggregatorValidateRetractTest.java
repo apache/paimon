@@ -19,6 +19,8 @@
 package org.apache.paimon.mergetree.compact.aggregate;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.factories.FactoryUtil;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.types.DataType;
@@ -29,7 +31,9 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -82,6 +86,8 @@ class FieldAggregatorValidateRetractTest {
                     // the aggregate function does not accept this type
                     continue;
                 }
+                // merge functions reset their aggregators before using them
+                aggregator.reset();
                 UnsupportedOperationException unsupported = retractUnsupported(aggregator);
                 if (unsupported == null) {
                     assertThatCode(() -> aggregator.validateRetract(null, null))
@@ -141,7 +147,41 @@ class FieldAggregatorValidateRetractTest {
         FieldAggregator legacy =
                 FieldAggregatorFactory.create(
                         DataTypes.INT(), "f", TestLegacyRetractAggFactory.NAME, OPTIONS);
+        legacy.reset();
         assertThatCode(() -> legacy.validateRetract(1, 1)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void testNestedUpdateChecksNullNestedKeys() {
+        Map<String, String> options = new HashMap<>();
+        options.put("fields.f.nested-key", "k");
+        options.put("fields.f.nested-key-null-strategy", "error");
+        FieldAggregator nested =
+                FieldAggregatorFactory.create(
+                        DataTypes.ARRAY(
+                                DataTypes.ROW(
+                                        DataTypes.FIELD(0, "k", DataTypes.INT()),
+                                        DataTypes.FIELD(1, "v", DataTypes.INT()))),
+                        "f",
+                        "nested_update",
+                        CoreOptions.fromMap(options));
+        GenericArray valid = new GenericArray(new Object[] {GenericRow.of(1, 1)});
+        GenericArray nullKey = new GenericArray(new Object[] {GenericRow.of(null, 1)});
+        String message = "Nested key contains null values. Primary key fields must not be null.";
+
+        // the check rejects a null nested key in the accumulator or the retraction, as retract
+        assertThatCode(() -> nested.validateRetract(valid, valid)).doesNotThrowAnyException();
+        for (Object[] inputs : new Object[][] {{valid, nullKey}, {nullKey, valid}}) {
+            assertThatThrownBy(() -> nested.retract(inputs[0], inputs[1]))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage(message);
+            assertThatThrownBy(() -> nested.validateRetract(inputs[0], inputs[1]))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage(message);
+        }
+        // retract returns early without an accumulator or a retraction
+        assertThatCode(() -> nested.validateRetract(null, nullKey)).doesNotThrowAnyException();
+        assertThatCode(() -> nested.validateRetract(nullKey, null)).doesNotThrowAnyException();
     }
 
     private static UnsupportedOperationException retractUnsupported(FieldAggregator aggregator) {

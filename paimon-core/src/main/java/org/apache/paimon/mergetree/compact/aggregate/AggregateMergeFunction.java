@@ -126,7 +126,8 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
             return;
         }
         for (int i = 0; i < getters.length; i++) {
-            // add() retracts from the empty row of a fresh merge
+            // add() retracts from the empty row of a fresh merge, after reset()
+            aggregators[i].reset();
             aggregators[i].validateRetract(null, getters[i].getFieldOrNull(kv.value()));
         }
     }

@@ -20,6 +20,7 @@ package org.apache.paimon.table;
 
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
@@ -232,6 +233,55 @@ class PartialUpdateFirstRetractTableTest {
         writeStream(table, 0, minRow(1L, "+I"));
         writeStream(table, 1, minRow(2L, "-U"));
         assertThat(table.newSnapshotReader().read().dataSplits()).isNotEmpty();
+    }
+
+    @Test
+    void testPostponeWriterChecksNestedKeyOfEveryRetraction() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.BIGINT().notNull(),
+                            DataTypes.ARRAY(
+                                    DataTypes.ROW(
+                                            DataTypes.FIELD(4, "k", DataTypes.INT()),
+                                            DataTypes.FIELD(5, "v", DataTypes.INT()))),
+                            DataTypes.BIGINT(),
+                            DataTypes.STRING()
+                        },
+                        new String[] {"id", "items", "seq", "op"});
+        Options options = new Options();
+        options.set("bucket", "-2");
+        options.set("merge-engine", "partial-update");
+        options.set("fields.seq.sequence-group", "items");
+        options.set("fields.items.aggregate-function", "nested_update");
+        options.set("fields.items.nested-key", "k");
+        options.set("fields.items.nested-key-null-strategy", "error");
+        options.set("rowkind.field", "op");
+        FileStoreTable table = createTable(rowType, options);
+        writeStream(table, 0, nestedRow(1, 1L, "+I"));
+
+        // a new writer rejects a retraction whose nested key is null, as a merge does
+        assertThatThrownBy(() -> writeStream(table, 1, nestedRow(null, 2L, "-U")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(
+                        "Nested key contains null values. Primary key fields must not be null.");
+        // a writer that accepted a retraction still checks the next one
+        StreamWriteBuilder builder = table.newStreamWriteBuilder();
+        try (StreamTableWrite write = builder.newWrite()) {
+            write.write(nestedRow(1, 3L, "-U"));
+            assertThatThrownBy(() -> write.write(nestedRow(null, 4L, "-U")))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage(
+                            "Nested key contains null values. Primary key fields must not be null.");
+        }
+    }
+
+    private GenericRow nestedRow(Integer key, long sequence, String op) {
+        return GenericRow.of(
+                1L,
+                new GenericArray(new Object[] {GenericRow.of(key, 1)}),
+                sequence,
+                BinaryString.fromString(op));
     }
 
     private void writeStream(FileStoreTable table, long commitId, InternalRow row)

@@ -21,6 +21,7 @@ package org.apache.paimon.mergetree.compact;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.mergetree.compact.aggregate.AggregateMergeFunction;
+import org.apache.paimon.mergetree.compact.aggregate.TestLegacyRetractAggFactory;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -70,7 +71,8 @@ class ValidateRetractTest {
         "bool_or",
         "listagg",
         "collect",
-        "merge_map"
+        "merge_map",
+        TestLegacyRetractAggFactory.NAME
     };
 
     /**

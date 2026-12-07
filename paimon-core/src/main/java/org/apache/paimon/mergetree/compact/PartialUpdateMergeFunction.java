@@ -41,7 +41,6 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -52,7 +51,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 
 import static org.apache.paimon.CoreOptions.FIELDS_PREFIX;
 import static org.apache.paimon.CoreOptions.FIELDS_SEPARATOR;
@@ -145,8 +143,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final boolean fieldSequenceEnabled;
     private final List<WrapperWithFieldIndex<FieldAggregator>> fieldAggregators;
     private final Map<Integer, Object> emptyAccumulators;
-    /** Fields whose nullness, with the row kind, decides {@link #validateRetract}. */
-    private final int[] retractValidationFields;
 
     private final boolean removeRecordOnDelete;
     private final Map<Integer, FieldsComparator> deleteGroupComparators;
@@ -190,17 +186,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                         emptyAccumulators.put(i, nullables[i] ? null : emptyAccumulator);
                     }
                 });
-        boolean[] sequenceFields = new boolean[getters.length];
-        fieldSeqComparators
-                .values()
-                .forEach(
-                        c ->
-                                Arrays.stream(c.compareFields())
-                                        .forEach(f -> sequenceFields[f] = true));
-        this.retractValidationFields =
-                IntStream.range(0, getters.length)
-                        .filter(i -> !nullables[i] || sequenceFields[i])
-                        .toArray();
         this.fieldSequenceEnabled = fieldSequenceEnabled;
         this.removeRecordOnDelete = removeRecordOnDelete;
         this.deleteGroupComparators = new HashMap<>();
@@ -571,10 +556,12 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                         isProcessedSequenceField[field] = true;
                     }
                 } else if (aggregator != null) {
-                    // retractWithSequenceGroup retracts from the row that the retraction seeded
+                    // retractWithSequenceGroup retracts from the row that the retraction seeded,
+                    // after reset() has reset the aggregator
                     Object field = getters[i].getFieldOrNull(kv.value());
                     Object accumulator =
                             emptyAccumulators.containsKey(i) ? emptyAccumulators.get(i) : field;
+                    aggregator.reset();
                     aggregator.validateRetract(accumulator, field);
                 }
             }
@@ -583,27 +570,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         if (!removeRecordOnDelete) {
             throw new IllegalArgumentException(RETRACT_NOT_SUPPORTED);
         }
-    }
-
-    @Override
-    public Object retractValidationKey(KeyValue kv) {
-        // validateRetract depends on the row kind, on the sequence groups that the retraction sets
-        // and on null values of non-nullable fields, that is, on which of those fields are null
-        if (retractValidationFields.length < Long.SIZE) {
-            long key = kv.valueKind() == RowKind.DELETE ? 1 : 0;
-            for (int j = 0; j < retractValidationFields.length; j++) {
-                if (kv.value().isNullAt(retractValidationFields[j])) {
-                    key |= 1L << (j + 1);
-                }
-            }
-            return key;
-        }
-        BitSet key = new BitSet();
-        key.set(0, kv.valueKind() == RowKind.DELETE);
-        for (int j = 0; j < retractValidationFields.length; j++) {
-            key.set(j + 1, kv.value().isNullAt(retractValidationFields[j]));
-        }
-        return key;
     }
 
     @Override
