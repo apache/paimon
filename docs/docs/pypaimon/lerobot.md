@@ -508,6 +508,8 @@ Resume reuses global statistics when their saved convention matches the running
 LeRobot version; otherwise it rebuilds them from stored Episode statistics and lengths.
 Historical Episode rows are unchanged. Reaggregation does not repair older errors
 such as LeRobot 0.4.4's incorrect image variance; repairing them requires frame data.
+PyPaimon writers predating 0.7 support cannot resume tables last committed with
+LeRobot 0.7.
 
 `save_episode` accepts the current episode and writes it to a long-lived Paimon
 batch writer. The default `episodes_per_commit=-1` keeps all completed episodes

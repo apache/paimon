@@ -74,7 +74,7 @@ _DEFAULT_FEATURES = {
 }
 _STATE_PREFIX = "pypaimon.lerobot."
 _STATE_VERSION = _STATE_PREFIX + "state-version"
-_STATE_VERSION_VALUE = "1"
+_STATE_VERSION_VALUE = "2"
 _NEXT_INDEX = _STATE_PREFIX + "next-index"
 _NEXT_EPISODE_INDEX = _STATE_PREFIX + "next-episode-index"
 _STATS_CONVENTION = _STATE_PREFIX + "stats-convention"
@@ -572,7 +572,7 @@ class PaimonLeRobotWriter:
 
     @staticmethod
     def _state_from_snapshot_properties(properties):
-        if properties[_STATE_VERSION] != _STATE_VERSION_VALUE:
+        if properties[_STATE_VERSION] not in ("1", _STATE_VERSION_VALUE):
             raise ValueError(
                 "Unsupported LeRobot snapshot state version %r."
                 % properties[_STATE_VERSION])
@@ -588,7 +588,7 @@ class PaimonLeRobotWriter:
 
     def _snapshot_properties(self):
         return {
-            _STATE_VERSION: _STATE_VERSION_VALUE,
+            _STATE_VERSION: _STATE_VERSION_VALUE if _stats_convention() == "0.7" else "1",
             _NEXT_INDEX: str(self.num_frames),
             _NEXT_EPISODE_INDEX: str(self.num_episodes),
         }
@@ -788,10 +788,18 @@ class PaimonLeRobotWriter:
                 raise RuntimeError(
                     "LeRobot batch committed without reporting a snapshot id.")
             self._close_batch()
-            if self._table.raw_table.create_global_index(
-                    "index", index_type="btree") <= 0:
+            from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
+
+            index_messages = GlobalIndexBuilder(self._table.raw_table, "index").build()
+            if not any(message.index_adds for message in index_messages):
                 raise RuntimeError(
                     "LeRobot frames committed without a readable index.")
+            index_commit = self._table.raw_table.new_batch_write_builder().new_commit()
+            try:
+                # The latest snapshot must retain the writer compatibility guard.
+                index_commit.commit(index_messages, snapshot_properties=self._snapshot_properties())
+            finally:
+                index_commit.close()
         except BaseException:
             self._fail_batch(abort=not commit_started)
             raise

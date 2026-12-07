@@ -398,6 +398,18 @@ jobs:
               assert cases, "No writer compatibility tests ran"
               assert not any(case.find("skipped") is not None for case in cases), "Writer compatibility tests must not skip"
           PYTEST_REPORT
+      - name: Test rollback to the previous PyPaimon writer
+        if: matrix.python == '3.12' && matrix.lerobot == '0.7.0'
+        working-directory: paimon-python
+        run: |
+          # Pin the writer before LeRobot 0.7 statistics support.
+          previous_revision=1fa696b206263da9ae4fe745290abb80541950d0
+          previous_writer="$RUNNER_TEMP/lerobot-previous-writer.py"
+          git fetch --depth=1 origin "$previous_revision"
+          git show "$previous_revision:paimon-python/pypaimon/multimodal/lerobot/writer.py" > "$previous_writer"
+          PYTHONPATH="$PWD" "$RUNNER_TEMP/lerobot-061/bin/python" \
+            pypaimon/tests/lerobot_writer_upgrade_test.py --check-previous-writer \
+            "$RUNNER_TEMP/lerobot-07-tables" "$previous_writer"
       - name: Test LeRobot import, export, training reads and writer
         if: matrix.torchcodec != '0.2.1'
         working-directory: paimon-python

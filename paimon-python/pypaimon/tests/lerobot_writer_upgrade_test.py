@@ -17,10 +17,12 @@
 
 """Prepare tables with one LeRobot version, then test resume with another."""
 
+import importlib.util
 import json
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -178,5 +180,38 @@ def test_resume_preserves_dataset_consistency_check(source_connection, feature):
         PaimonLeRobotWriter(conn, "numeric", fps=10, features=_features("numeric"))
 
 
+def _check_previous_writer(root, previous_source):
+    assert Version(lerobot.__version__) == Version("0.6.1")
+    spec = importlib.util.spec_from_file_location("previous_pypaimon_writer", previous_source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    previous_writer = module.PaimonLeRobotWriter
+    conn = connect(options={"warehouse": str(root)})
+    for case in ("images", "numeric", "textured_images"):
+        tables = [conn.get_table(case + suffix).raw_table for suffix in ("", "_episodes", "_datasets")]
+        snapshots = [table.snapshot_manager().get_latest_snapshot().id for table in tables]
+        with pytest.raises(ValueError, match="Unsupported LeRobot snapshot state version '2'"):
+            previous_writer(conn, case, fps=10, features=_features(case))
+        assert [table.snapshot_manager().get_latest_snapshot().id for table in tables] == snapshots
+
+    with tempfile.TemporaryDirectory() as warehouse:
+        downgraded = Path(warehouse) / "downgraded"
+        shutil.copytree(root, downgraded)
+        conn = connect(options={"warehouse": str(downgraded)})
+        writer = PaimonLeRobotWriter(conn, "images", fps=10, features=_features("images"))
+        _write_episodes(writer, "images", [255])
+        writer.finalize()
+        writer = previous_writer(conn, "images", fps=10, features=_features("images"))
+        _write_episodes(writer, "images", [0])
+        writer.finalize()
+        stats = json.loads(_dataset_row(conn, "images")["stats"])["camera"]
+        assert stats["count"] == [300]
+        np.testing.assert_allclose(stats["mean"], 1 / 3)
+    print("Previous writer: 3 incompatible rollbacks rejected; compatible continuation passed")
+
+
 if __name__ == "__main__":
-    _source_tables(Path(sys.argv[1]))
+    if sys.argv[1] == "--check-previous-writer":
+        _check_previous_writer(Path(sys.argv[2]), Path(sys.argv[3]))
+    else:
+        _source_tables(Path(sys.argv[1]))
