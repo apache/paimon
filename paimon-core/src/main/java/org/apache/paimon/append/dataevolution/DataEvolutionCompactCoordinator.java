@@ -647,51 +647,31 @@ public class DataEvolutionCompactCoordinator {
                 return null;
             }
 
-            DataEvolutionNormalCompactTask task =
-                    new DataEvolutionNormalCompactTask(
-                            partition,
-                            selected,
-                            protectedRanges,
-                            selected.size() < dataFiles.size());
+            DataEvolutionNormalCompactTask task;
+            boolean partialRewrite = selected.size() < dataFiles.size();
             // Only the size trigger added below compaction.min.file-num needs the layout check.
             // Count and split triggers keep their existing rewrite behavior.
             boolean sizeOnlyTrigger = dataFiles.size() < compactMinFileNum && !split;
-            return normalFilesNeedRewrite(task, sizeOnlyTrigger) ? task : null;
-        }
-
-        private boolean normalFilesNeedRewrite(
-                DataEvolutionNormalCompactTask task, boolean sizeOnlyTrigger) {
-            if (!splitLargeFiles || task.partialRewrite() || !sizeOnlyTrigger) {
-                return true;
-            }
-            List<DataFileMeta> inputs = task.compactBefore();
-            // Overlapping normal ranges are identical. Consolidating their column versions
-            // improves the layout even if the total file count does not decrease.
-            if (inputs.stream().mapToLong(DataFileMeta::nonNullFirstRowId).distinct().count()
-                    < inputs.size()) {
-                return true;
-            }
-
-            // Merging adjacent ranges must save at least one file and avoid recreating an oversized
-            // file that the split trigger would select on a later invocation.
-            List<Range> outputs = task.planOutputRanges(targetFileSize, inputs.size());
-            if (outputs.size() >= inputs.size()) {
-                return false;
-            }
-            for (Range output : outputs) {
-                double estimatedSize = 0;
-                for (DataFileMeta input : inputs) {
-                    Range overlap = Range.intersection(output, input.nonNullRowIdRange());
-                    if (overlap != null) {
-                        estimatedSize +=
-                                input.fileSize() * ((double) overlap.count() / input.rowCount());
-                    }
+            if (splitLargeFiles && sizeOnlyTrigger && !partialRewrite) {
+                // Size-only merges are planned at existing input-file boundaries so whole-file
+                // sizes bound every output. This keeps skewed rows from producing a file above the
+                // split threshold that the next invocation would split again. Carrying the plan on
+                // the task keeps execution identical to this rewrite check.
+                List<Range> planned =
+                        DataEvolutionNormalCompactTask.planMergeOutputRanges(
+                                selected, protectedRanges, targetFileSize, largeFileThreshold);
+                if (planned == null) {
+                    return null;
                 }
-                if (estimatedSize > largeFileThreshold) {
-                    return false;
-                }
+                task =
+                        new DataEvolutionNormalCompactTask(
+                                partition, selected, protectedRanges, partialRewrite, planned);
+            } else {
+                task =
+                        new DataEvolutionNormalCompactTask(
+                                partition, selected, protectedRanges, partialRewrite);
             }
-            return true;
+            return task;
         }
 
         private List<DataFileMeta> vectorStoreFilesToCompact(List<DataFileMeta> vectorStoreFiles) {

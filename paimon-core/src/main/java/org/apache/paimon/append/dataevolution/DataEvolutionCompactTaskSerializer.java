@@ -43,7 +43,7 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBinaryRow;
 public class DataEvolutionCompactTaskSerializer
         implements VersionedSerializer<DataEvolutionCompactTask> {
 
-    private static final int CURRENT_VERSION = 5;
+    private static final int CURRENT_VERSION = 6;
 
     private final DataFileMetaSerializer dataFileSerializer;
 
@@ -84,6 +84,18 @@ public class DataEvolutionCompactTaskSerializer
                 view.writeLong(range.to);
             }
             view.writeBoolean(((DataEvolutionNormalCompactTask) task).partialRewrite());
+            // Only size-only merges carry precomputed ranges. Count and split tasks recompute
+            // their output ranges at execution time.
+            List<Range> plannedRanges =
+                    ((DataEvolutionNormalCompactTask) task).plannedOutputRanges();
+            view.writeBoolean(plannedRanges != null);
+            if (plannedRanges != null) {
+                view.writeInt(plannedRanges.size());
+                for (Range range : plannedRanges) {
+                    view.writeLong(range.from);
+                    view.writeLong(range.to);
+                }
+            }
         } else if (task.type() == DataEvolutionCompactTask.TaskType.MATERIALIZE_DELETION) {
             DeletionFile.serializeList(
                     view, ((DataEvolutionMaterializeDeletionCompactTask) task).deletionFiles());
@@ -133,8 +145,17 @@ public class DataEvolutionCompactTaskSerializer
                 for (int i = 0; i < rangeCount; i++) {
                     ranges.add(new Range(view.readLong(), view.readLong()));
                 }
+                boolean partialRewrite = view.readBoolean();
+                List<Range> plannedRanges = null;
+                if (view.readBoolean()) {
+                    int plannedCount = readCount(view, getClass().getSimpleName());
+                    plannedRanges = new ArrayList<>(presizedCapacity(plannedCount));
+                    for (int i = 0; i < plannedCount; i++) {
+                        plannedRanges.add(new Range(view.readLong(), view.readLong()));
+                    }
+                }
                 return new DataEvolutionNormalCompactTask(
-                        partition, files, ranges, view.readBoolean());
+                        partition, files, ranges, partialRewrite, plannedRanges);
             case BLOB:
                 return new DataEvolutionBlobCompactTask(partition, files);
             case VECTOR:
