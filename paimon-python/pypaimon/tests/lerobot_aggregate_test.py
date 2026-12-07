@@ -26,6 +26,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
@@ -1563,7 +1564,7 @@ def test_selected_source_stats_match_local_control_indices(setup):
 
 
 @pytest.mark.parametrize("source_count, ordinal", [(1, 0), (2, 0), (2, 1)])
-@pytest.mark.parametrize("name", ["index", "episode_index"])
+@pytest.mark.parametrize("name", ["index", "episode_index", "task_index", "subtask_index"])
 def test_single_reader_uses_cached_local_statistics_when_source_stats_are_missing(
         setup, source_count, ordinal, name):
     pytest.importorskip("datasets")
@@ -1590,6 +1591,67 @@ def test_single_reader_uses_cached_local_statistics_when_source_stats_are_missin
             actual = dataset.meta.stats[name]
         for metric, value in expected.items():
             np.testing.assert_allclose(actual[metric], value)
+    assert rows(conn, "robot_datasets").to_pylist() == before
+
+
+@pytest.mark.parametrize("tag_name", [None, "train"])
+@pytest.mark.parametrize("sparse", [False, True])
+def test_single_reader_rebuilds_missing_task_stats_after_vocabulary_reordering(setup, tag_name, sparse):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    import pickle
+    from pypaimon.multimodal.lerobot import dataset as dataset_module
+
+    conn, sources = setup
+    root = Path(sources[1][7:])
+    for singular, labels in (("task", ["place", "pick"]), ("subtask", ["grasp", "reach"])):
+        indices = [9, 17] if sparse and singular == "task" else [0, 1]
+        pq.write_table(pa.table({singular + "_index": indices, singular: labels}),
+                       root / ("meta/" + singular + "s.parquet"))
+    if sparse:
+        path = root / "data/chunk-000/file-000.parquet"
+        frames = pq.read_table(path)
+        frames = frames.set_column(frames.schema.get_field_index("task_index"), "task_index",
+                                   pa.array([9, 9, 17, 17, 17]))
+        frames = frames.set_column(frames.schema.get_field_index("subtask_index"), "subtask_index",
+                                   pa.array([0, None, 0, 1, None], type=pa.int64()))
+        pq.write_table(frames, path)
+        path = root / "meta/info.json"
+        info = json.loads(path.read_text())
+        info["features"]["subtask_index"]["nullable"] = True
+        path.write_text(json.dumps(info))
+    path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    episodes = episodes.set_column(episodes.schema.get_field_index("tasks"), "tasks",
+                                   pa.array([["place"], ["pick"]]))
+    missing = ("task_index", "subtask_index")
+    pq.write_table(episodes.select([field for field in episodes.column_names
+                                   if not any(field.startswith("stats/%s/" % name) for name in missing)]), path)
+    path = root / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    for name in missing:
+        del stats[name]
+    path.write_text(json.dumps(stats))
+    conn.load_from_lerobot("robot", sources, tag_name="train")
+    before = rows(conn, "robot_datasets").to_pylist()
+    with closing(pm.PaimonLeRobotDataset(
+            conn.get_table("robot_frames"), dataset_index=1, tag_name=tag_name)) as dataset:
+        items = dataset.get_items(range(len(dataset)))
+        # A later unpublished append must not change this reader's summary.
+        frames = rows(conn, "robot_frames")
+        extra = frames.filter(pc.equal(frames["dataset_id"], dataset.dataset_id)).slice(0, 1)
+        conn.get_table("robot_frames").add(extra)
+        with closing(pickle.loads(pickle.dumps(dataset))) as restored:
+            with patch.object(dataset_module, "_local_frame_control_stats",
+                              wraps=dataset_module._local_frame_control_stats) as read_stats:
+                actual = restored.meta.stats
+                assert restored.meta.stats is actual
+                for name in missing:
+                    expected = _batch_stats([int(item[name]) for item in items if item[name] is not None])
+                    for metric, value in expected.items():
+                        np.testing.assert_allclose(actual[name][metric], value)
+                read_stats.assert_called_once()
+                assert set(read_stats.call_args.args[2]) == set(missing)
     assert rows(conn, "robot_datasets").to_pylist() == before
 
 

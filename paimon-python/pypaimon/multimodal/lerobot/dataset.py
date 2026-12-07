@@ -41,7 +41,7 @@ import pyarrow.compute as pc
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.lerobot.aggregate import (
     _CONTROLS, _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION,
-    _append_stats_arrays, _merge_stats, _merge_stats_arrays,
+    _append_stats_arrays, _batch_stats, _merge_stats, _merge_stats_arrays,
 )
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.multimodal.lerobot.metadata import (
@@ -722,6 +722,9 @@ class _PaimonTableDatasetReader(PaimonDatasetReader):
             return_uint8=return_uint8,
             _resolved_meta=True,
         )
+        if "dataset_id" in self.meta.__dict__:
+            self.meta._stats_loader = partial(
+                self.meta._stats_loader, frames_table=self._read_table)
 
     def read_indices(self, indices, columns):
         return self._frame_rows.read_indices(indices, columns)
@@ -1334,7 +1337,8 @@ def _load_source_dataset(table, tag_name, dataset_index, dataset_id):
     ranges = _source_dataset_ranges(source_rows)
     table_total_frames = ranges[-1][4]
     source = _select_source(source_rows, dataset_index, dataset_id)
-    _, episode_offset, _, frame_offset, _ = ranges[source_rows.index(source)]
+    source_ordinal = source_rows.index(source)
+    _, episode_offset, _, frame_offset, _ = ranges[source_ordinal]
     source_local_layout = "dataset_id" in _target_schema(episodes_table).names
     datasets = [{key: source[key] for key in ("id", "name", "info")}] if source_local_layout else None
     episodes = _episode_dataset(
@@ -1352,18 +1356,31 @@ def _load_source_dataset(table, tag_name, dataset_index, dataset_id):
     for feature in info.get("features", {}).values():
         feature["shape"] = tuple(feature["shape"])
     stats = _numpy_stats(json.loads(source["stats"])) if source["stats"] is not None else None
+    control_offsets = {"index": frame_offset, "episode_index": episode_offset}
+    if stats is not None and source.get(_READ_CONTROL_STATS_COLUMN):
+        for singular in ("task", "subtask"):
+            name, kind = singular + "_index", singular + "s"
+            if name in stats or not source.get(kind):
+                continue
+            by_text = {}
+            for previous in source_rows[:source_ordinal + 1]:
+                for entry in sorted(previous.get(kind) or (), key=lambda row: row[name]):
+                    by_text.setdefault(entry[singular], len(by_text))
+            offsets = {by_text[entry[singular]] - entry[name] for entry in source[kind]}
+            if len(offsets) == 1:
+                control_offsets[name] = offsets.pop()
     metadata = _PaimonLeRobotMetadata(
         str(table.identifier), tag_name, info, stats, episodes, tasks, subtasks, datasets)
     metadata.dataset_id = source["id"]
     metadata._stats_loader = partial(
         _local_source_stats, source, episodes_table,
-        control_offsets={"index": frame_offset, "episode_index": episode_offset})
+        control_offsets=control_offsets)
     metadata._table_total_frames = table_total_frames
     metadata._compress_episodes = True
     return frames, metadata
 
 
-def _local_source_stats(source, episodes_table, control_offsets=None):
+def _local_source_stats(source, episodes_table, control_offsets=None, frames_table=None):
     if source["stats"] is None:
         return None
     stats = json.loads(source["stats"])
@@ -1372,7 +1389,7 @@ def _local_source_stats(source, episodes_table, control_offsets=None):
     summaries = json.loads(source.get(_READ_CONTROL_STATS_COLUMN) or "{}")
     for name, offset in (control_offsets or {}).items():
         if name in missing and name in summaries:
-            # Saved index summaries include the source's group offset.
+            # Only constant ID shifts can be undone from summary statistics.
             summary = dict(summaries[name])
             for metric in ("min", "max", "mean", "q01", "q10", "q50", "q90", "q99"):
                 if summary.get(metric) is not None:
@@ -1392,7 +1409,28 @@ def _local_source_stats(source, episodes_table, control_offsets=None):
         for name in missing:
             if name in derived:
                 stats[name] = derived[name]
+        missing = [name for name in missing if name not in stats]
+    if missing and frames_table is not None:
+        stats.update(_local_frame_control_stats(frames_table, source["id"], missing))
     return _numpy_stats(stats)
+
+
+def _local_frame_control_stats(table, dataset_id, columns):
+    builder = table.new_read_builder()
+    if "dataset_id" in _target_schema(table).names:
+        builder.with_filter(builder.new_predicate_builder().equal("dataset_id", dataset_id))
+    builder.with_projection(columns)
+    plan = builder.new_scan().plan()
+    stats = {}
+    with builder.new_read().to_arrow_batch_reader(plan.splits()) as batches:
+        for batch in batches:
+            for name in columns:
+                values = pc.drop_null(batch[name])
+                if len(values):
+                    summary = _batch_stats(values.to_numpy(zero_copy_only=False))
+                    stats[name] = (_merge_stats([stats[name], summary])
+                                   if name in stats else summary)
+    return stats
 
 
 def _select_source(sources, dataset_index, dataset_id):
