@@ -338,8 +338,8 @@ public final class VectorRangeRead implements Serializable {
             Set<Pair<Range, String>> indexedTaskGroups) {
         IndexPathFactory paths = table.store().pathFactory().globalIndexFileFactory();
         String resolved = null;
-        IndexFileMeta legacyReference = null;
-        List<IndexFileMeta> extraLegacy = new ArrayList<>();
+        IndexFileMeta referenceFile = null;
+        List<IndexFileMeta> extraMetricFiles = new ArrayList<>();
         List<Map.Entry<Pair<Range, String>, List<IndexFileMeta>>> orderedGroups =
                 new ArrayList<>(metricGroups.entrySet());
         orderedGroups.sort(
@@ -360,35 +360,42 @@ public final class VectorRangeRead implements Serializable {
                 resolved = normalized;
             } else {
                 IndexFileMeta sample = files.get(0);
-                if (legacyReference == null) {
-                    legacyReference = sample;
+                if (referenceFile == null) {
+                    referenceFile = sample;
                 } else if (!indexedTaskGroups.contains(entry.getKey())) {
-                    extraLegacy.add(sample);
+                    extraMetricFiles.add(sample);
                 }
             }
         }
-        return new MetricPlan(resolved, legacyReference, extraLegacy);
+        return new MetricPlan(resolved, referenceFile, extraMetricFiles);
     }
 
     @Nullable
     private String metadataMetric(List<IndexFileMeta> files, IndexPathFactory paths) {
-        IndexFileMeta first = files.get(0);
-        GlobalIndexMeta meta = checkNotNull(first.globalIndexMeta());
+        GlobalIndexer indexer = metricIndexer(files.get(0));
+        if (!(indexer instanceof VectorGlobalIndexer)) {
+            return null;
+        }
+        return ((VectorGlobalIndexer) indexer).metadataMetric(indexIOMetas(files, paths));
+    }
+
+    private GlobalIndexer metricIndexer(IndexFileMeta file) {
+        GlobalIndexMeta meta = checkNotNull(file.globalIndexMeta());
         List<DataField> fields =
                 meta.extraFieldIds() == null || CentroidIndexMeta.hasBitmapFields(meta)
                         ? Collections.singletonList(vectorColumn)
                         : meta.getIndexedFields(table.rowType());
-        GlobalIndexer indexer =
-                GlobalIndexer.createForRead(
-                        first.indexType(), fields, table.coreOptions().toConfiguration());
-        if (!(indexer instanceof VectorGlobalIndexer)) {
-            return null;
-        }
+        return GlobalIndexer.createForRead(
+                file.indexType(), fields, table.coreOptions().toConfiguration());
+    }
+
+    private static List<GlobalIndexIOMeta> indexIOMetas(
+            List<IndexFileMeta> files, IndexPathFactory paths) {
         List<GlobalIndexIOMeta> ioMetas = new ArrayList<>(files.size());
         for (IndexFileMeta file : files) {
             ioMetas.add(CentroidIndexMeta.file(file, paths));
         }
-        return ((VectorGlobalIndexer) indexer).metadataMetric(ioMetas);
+        return ioMetas;
     }
 
     private static void checkMetric(String expected, String actual) {
@@ -531,20 +538,20 @@ public final class VectorRangeRead implements Serializable {
                 ThreadLocal.withInitial(IndexFileMetaSerializer::new);
 
         @Nullable private final String resolvedMetric;
-        @Nullable private transient IndexFileMeta legacyReference;
-        private transient List<IndexFileMeta> extraLegacyFiles;
+        @Nullable private transient IndexFileMeta referenceFile;
+        private transient List<IndexFileMeta> extraMetricFiles;
         @Nullable private transient String cachedBaseMetric;
 
         private MetricPlan(
                 @Nullable String resolvedMetric,
-                @Nullable IndexFileMeta legacyReference,
-                List<IndexFileMeta> extraLegacyFiles) {
+                @Nullable IndexFileMeta referenceFile,
+                List<IndexFileMeta> extraMetricFiles) {
             this.resolvedMetric = resolvedMetric;
-            this.legacyReference = legacyReference;
-            this.extraLegacyFiles =
-                    extraLegacyFiles.isEmpty()
+            this.referenceFile = referenceFile;
+            this.extraMetricFiles =
+                    extraMetricFiles.isEmpty()
                             ? Collections.emptyList()
-                            : new ArrayList<>(extraLegacyFiles);
+                            : new ArrayList<>(extraMetricFiles);
         }
 
         private void writeObject(ObjectOutputStream out) throws IOException {
@@ -552,11 +559,11 @@ public final class VectorRangeRead implements Serializable {
             out.writeInt(VERSION);
             IndexFileMetaSerializer serializer = INDEX_SERIALIZER.get();
             DataOutputViewStreamWrapper view = new DataOutputViewStreamWrapper(out);
-            view.writeBoolean(legacyReference != null);
-            if (legacyReference != null) {
-                serializer.serialize(legacyReference, view);
+            view.writeBoolean(referenceFile != null);
+            if (referenceFile != null) {
+                serializer.serialize(referenceFile, view);
             }
-            serializer.serializeList(extraLegacyFiles, view);
+            serializer.serializeList(extraMetricFiles, view);
         }
 
         private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
@@ -567,8 +574,8 @@ public final class VectorRangeRead implements Serializable {
             }
             IndexFileMetaSerializer serializer = INDEX_SERIALIZER.get();
             DataInputViewStreamWrapper view = new DataInputViewStreamWrapper(in);
-            this.legacyReference = view.readBoolean() ? serializer.deserialize(view) : null;
-            this.extraLegacyFiles = serializer.deserializeList(view);
+            this.referenceFile = view.readBoolean() ? serializer.deserialize(view) : null;
+            this.extraMetricFiles = serializer.deserializeList(view);
         }
 
         private synchronized String resolveBase(
@@ -577,14 +584,14 @@ public final class VectorRangeRead implements Serializable {
                 return cachedBaseMetric;
             }
             String metric = resolvedMetric;
-            if (legacyReference != null) {
-                String ref = read.storedMetric(Collections.singletonList(legacyReference));
+            if (referenceFile != null) {
+                String ref = read.storedMetric(Collections.singletonList(referenceFile));
                 if (metric != null) {
                     checkMetric(metric, ref);
                 }
                 metric = ref;
             }
-            for (IndexFileMeta extra : extraLegacyFiles) {
+            for (IndexFileMeta extra : extraMetricFiles) {
                 String stored = read.storedMetric(Collections.singletonList(extra));
                 if (metric != null) {
                     checkMetric(metric, stored);
@@ -741,10 +748,10 @@ public final class VectorRangeRead implements Serializable {
                         ((IndexVectorSearchSplit) task.split).vectorIndexFiles();
                 IndexPathFactory paths = table.store().pathFactory().globalIndexFileFactory();
                 if (metadataMetric(local, paths) == null
-                        && (plan.legacyReference == null
+                        && (plan.referenceFile == null
                                 || !local.get(0)
                                         .fileName()
-                                        .equals(plan.legacyReference.fileName()))) {
+                                        .equals(plan.referenceFile.fileName()))) {
                     checkMetric(base, storedMetric(local));
                 }
             }
@@ -752,7 +759,16 @@ public final class VectorRangeRead implements Serializable {
         }
 
         private String storedMetric(List<IndexFileMeta> files) {
-            return rawSearchMetric(createMetricIndexer(files));
+            GlobalIndexer indexer = metricIndexer(files.get(0));
+            if (indexer instanceof VectorGlobalIndexer) {
+                IndexPathFactory paths = table.store().pathFactory().globalIndexFileFactory();
+                indexer =
+                        ((VectorGlobalIndexer) indexer)
+                                .forRead(
+                                        file -> table.fileIO().newInputStream(file.filePath()),
+                                        indexIOMetas(files, paths));
+            }
+            return rawSearchMetric(indexer);
         }
 
         private void searchBatch(

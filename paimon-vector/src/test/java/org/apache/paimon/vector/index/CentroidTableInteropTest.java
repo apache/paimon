@@ -218,8 +218,8 @@ class CentroidTableInteropTest {
     }
 
     @Test
-    void plansLegacyNativeRangesWithoutOpeningTheIndex() throws Exception {
-        Path location = tablePath("legacy");
+    void plansNativeRangesWithoutOpeningTheIndex() throws Exception {
+        Path location = tablePath("native_range");
         Schema schema =
                 Schema.newBuilder()
                         .column("vec", DataTypes.ARRAY(DataTypes.FLOAT()))
@@ -241,13 +241,13 @@ class CentroidTableInteropTest {
             write.write(GenericRow.of(new GenericArray(stored)));
             commit.commit(write.prepareCommit());
         }
-        IndexFileMeta legacy = commitLegacyIndex(table, stored, 0, "cosine");
-        assertThat(VectorIndexMeta.read(descriptor(legacy)).metric()).isNull();
+        IndexFileMeta index = commitNativeIndex(table, stored, 0, "cosine");
+        assertThat(VectorIndexMeta.read(descriptor(index)).metric()).isNull();
         VectorRangeRead read =
                 table.newVectorSearchBuilder()
                         .withVectorColumn("vec")
                         .newBatchVectorRangeRead(atMost(0.1));
-        fileIO.forbiddenOpen = legacy.fileName();
+        fileIO.forbiddenOpen = index.fileName();
         List<VectorRangeRead.Task> tasks = read.plan();
         assertThat(tasks).hasSize(2);
         fileIO.forbiddenOpen = null;
@@ -266,7 +266,7 @@ class CentroidTableInteropTest {
         }
         assertThat(hits).containsExactlyInAnyOrder(0L, 1L);
 
-        commitLegacyIndex(table, stored, 1, "l2");
+        commitNativeIndex(table, stored, 1, "l2");
         List<VectorRangeRead.Task> mixed = read.plan();
         assertThat(mixed).hasSize(2);
         assertThatThrownBy(
@@ -403,7 +403,7 @@ class CentroidTableInteropTest {
         }
     }
 
-    private IndexFileMeta commitLegacyIndex(
+    private IndexFileMeta commitNativeIndex(
             FileStoreTable table, float[] stored, long rowId, String metric) throws Exception {
         DataField field = table.rowType().getField("vec");
         Options options = new Options();
@@ -430,7 +430,7 @@ class CentroidTableInteropTest {
                         "ivf-flat",
                         entries);
         assertThat(files).hasSize(1);
-        try (TableCommitImpl commit = table.newCommit("legacy-native-vector-" + rowId)) {
+        try (TableCommitImpl commit = table.newCommit("native-vector-" + rowId)) {
             commit.commit(
                     Collections.singletonList(
                             new CommitMessageImpl(

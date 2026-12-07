@@ -33,7 +33,7 @@ public interface VectorGlobalIndexer extends GlobalIndexer {
         return null;
     }
 
-    /** Bind exact scoring to the persisted metric of a routed index. */
+    /** Bind exact scoring to the metric stored by the index files. */
     default VectorGlobalIndexer forRead(
             GlobalIndexFileReader reader, List<GlobalIndexIOMeta> files) {
         return this;

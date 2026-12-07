@@ -192,25 +192,17 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
     }
 
     protected GlobalIndexer createGlobalIndexer(List<IndexVectorSearchSplit> splits) {
-        return createGlobalIndexer(
-                firstVectorIndexFile(splits), splits.get(0).vectorIndexFiles(), false);
-    }
-
-    protected GlobalIndexer createMetricIndexer(List<IndexFileMeta> files) {
-        return createGlobalIndexer(files.get(0), files, true);
-    }
-
-    private GlobalIndexer createGlobalIndexer(
-            IndexFileMeta firstFile, List<IndexFileMeta> files, boolean bindPersistedMetric) {
+        IndexFileMeta firstFile = firstVectorIndexFile(splits);
         GlobalIndexMeta firstMeta = checkNotNull(firstFile.globalIndexMeta());
         GlobalIndexer indexer = createGlobalIndexer(firstFile.indexType(), firstMeta);
-        if ((bindPersistedMetric || CentroidIndexMeta.isWrapped(firstMeta.indexMeta()))
+        if (CentroidIndexMeta.isWrapped(firstMeta.indexMeta())
                 && indexer instanceof VectorGlobalIndexer) {
             return ((VectorGlobalIndexer) indexer)
                     .forRead(
                             file -> table.fileIO().newInputStream(file.filePath()),
                             buildIOMetaList(
-                                    table.store().pathFactory().globalIndexFileFactory(), files));
+                                    table.store().pathFactory().globalIndexFileFactory(),
+                                    splits.get(0).vectorIndexFiles()));
         }
         return indexer;
     }

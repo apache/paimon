@@ -147,14 +147,9 @@ public class NativeVectorGlobalIndexer implements VectorGlobalIndexer {
     @Override
     @Nullable
     public String metadataMetric(List<GlobalIndexIOMeta> files) {
-        if (files.isEmpty()) {
-            return null;
-        }
-        GlobalIndexIOMeta first = files.get(0);
-        if (first instanceof CentroidIndexFile) {
-            return NativeCentroidVectorGlobalIndexer.storedMetric(files);
-        }
-        return VectorIndexMeta.read(first.metadata()).metric();
+        return !files.isEmpty() && files.get(0) instanceof CentroidIndexFile
+                ? NativeCentroidVectorGlobalIndexer.storedMetric(files)
+                : null;
     }
 
     @Override
