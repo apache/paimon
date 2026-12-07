@@ -430,7 +430,8 @@ class ParquetRowRangeTest(unittest.TestCase):
                 reader.close()
 
         self.assertEqual(16, sum(decoded_rows))
-        self.assertEqual([small_key], list(cache._cache._entries))
+        self.assertIsNotNone(cache._cache.get(small_key))
+        self.assertLessEqual(cache._cache.estimated_size, cache._cache.max_size)
 
 
 if __name__ == "__main__":

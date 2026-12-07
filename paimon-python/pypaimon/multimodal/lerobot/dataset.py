@@ -1215,15 +1215,19 @@ def _source_vocabulary(sources, singular):
         for source, value in zip(sources, values))
     if singular == "subtask":
         values = [value if value is not None else [] for value in values]
-    elif any(value is None for value in values):
-        raise ValueError("LeRobot sources disagree on %s metadata." % field)
+    elif any(not value for value in values):
+        raise ValueError("LeRobot sources have invalid %s metadata." % field)
     by_text, rows, maps = {}, [], []
     for ordinal, entries in enumerate(values):
+        if not isinstance(entries, (list, tuple)):
+            raise ValueError("LeRobot source %d has invalid %s metadata." % (ordinal, field))
         labels = {}
         seen = set()
         for entry in entries:
-            local, label = entry[index], entry[singular]
-            if not isinstance(local, int) or local < 0 or local in labels \
+            if not isinstance(entry, dict):
+                raise ValueError("LeRobot source %d has invalid %s metadata." % (ordinal, field))
+            local, label = entry.get(index), entry.get(singular)
+            if not isinstance(local, int) or isinstance(local, bool) or local < 0 or local in labels \
                     or not isinstance(label, str) or label in seen:
                 raise ValueError("LeRobot source %d has invalid %s metadata." %
                                  (ordinal, field))

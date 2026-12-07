@@ -419,6 +419,7 @@ jobs:
             pypaimon/tests/multimodal_lerobot_test.py \
             pypaimon/tests/lerobot_aggregate_test.py \
             pypaimon/tests/lerobot_export_test.py \
+            pypaimon/tests/lerobot_merge_test.py \
             pypaimon/tests/lerobot_text_fields_test.py \
             pypaimon/tests/lerobot_video_timestamps_test.py \
             pypaimon/tests/lerobot_native_reader_test.py \
