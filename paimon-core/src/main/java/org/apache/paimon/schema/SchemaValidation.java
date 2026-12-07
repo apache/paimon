@@ -36,6 +36,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.TemplateEntropyInjectExternalPathProvider;
 import org.apache.paimon.iceberg.IcebergOptions;
 import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
+import org.apache.paimon.mergetree.compact.SparseUpdateMergeFunction;
 import org.apache.paimon.mergetree.compact.aggregate.AggregateMergeFunction;
 import org.apache.paimon.mergetree.compact.aggregate.FieldAggregator;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
@@ -204,7 +205,7 @@ public class SchemaValidation {
 
         validateSequenceGroupSortOrder(schema, options);
 
-        validateMergeFunction(schema);
+        validateMergeFunction(schema, options);
 
         ChangelogProducer changelogProducer = options.changelogProducer();
         if (schema.primaryKeys().isEmpty() && changelogProducer != ChangelogProducer.NONE) {
@@ -936,7 +937,10 @@ public class SchemaValidation {
         }
     }
 
-    private static void validateMergeFunction(TableSchema schema) {
+    private static void validateMergeFunction(TableSchema schema, CoreOptions options) {
+        if (options.mergeEngine() == MergeEngine.SPARSE_UPDATE) {
+            SparseUpdateMergeFunction.validate(schema, options);
+        }
         if (schema.primaryKeys().isEmpty()) {
             return;
         }

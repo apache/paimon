@@ -53,6 +53,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.MergeEngine.AGGREGATE;
 import static org.apache.paimon.CoreOptions.MergeEngine.PARTIAL_UPDATE;
+import static org.apache.paimon.CoreOptions.MergeEngine.SPARSE_UPDATE;
 
 /** {@link FileStoreScan} for {@link KeyValueFileStore}. */
 public class KeyValueFileStoreScan extends AbstractFileStoreScan {
@@ -231,6 +232,7 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
         }
 
         return mergeEngine != PARTIAL_UPDATE
+                && mergeEngine != SPARSE_UPDATE
                 && mergeEngine != AGGREGATE
                 && !deletionVectorsEnabled
                 && valueFilter == null
@@ -293,7 +295,9 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
 
     private List<ManifestEntry> filterWholeBucketAllFiles(List<ManifestEntry> entries) {
         if (!deletionVectorsEnabled
-                && (mergeEngine == PARTIAL_UPDATE || mergeEngine == AGGREGATE)) {
+                && (mergeEngine == PARTIAL_UPDATE
+                        || mergeEngine == SPARSE_UPDATE
+                        || mergeEngine == AGGREGATE)) {
             return entries;
         }
 

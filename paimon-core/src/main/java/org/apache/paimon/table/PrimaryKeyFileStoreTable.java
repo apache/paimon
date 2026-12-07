@@ -26,6 +26,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.mergetree.compact.LookupMergeFunction;
 import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
+import org.apache.paimon.mergetree.compact.SparseUpdateMergeFunction;
 import org.apache.paimon.operation.AbstractFileStoreWrite;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.operation.KeyValueFileStoreScan;
@@ -33,6 +34,7 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.KeyValueFieldsExtractor;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.query.LocalTableQuery;
+import org.apache.paimon.table.sink.SparseUpdateTableWrite;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.DataTableScan;
 import org.apache.paimon.table.source.InnerTableRead;
@@ -82,8 +84,11 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
     protected KeyValueFileStore createStore(TableSchema runtimeSchema) {
         RowType rowType = runtimeSchema.logicalRowType();
         CoreOptions options = coreOptions();
+        boolean sparseUpdate = options.mergeEngine() == CoreOptions.MergeEngine.SPARSE_UPDATE;
         KeyValueFieldsExtractor extractor =
-                PrimaryKeyTableUtils.PrimaryKeyFieldsExtractor.EXTRACTOR;
+                sparseUpdate
+                        ? SparseUpdateMergeFunction.fieldsExtractor()
+                        : PrimaryKeyTableUtils.PrimaryKeyFieldsExtractor.EXTRACTOR;
 
         RowType keyType = new RowType(extractor.keyFields(runtimeSchema));
         List<String> deleteNotNullFields = deleteNotNullFields(options);
@@ -98,6 +103,9 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
                                                                 ? field
                                                                 : field.copy(true))
                                         .collect(Collectors.toList()));
+        if (sparseUpdate) {
+            valueType = SparseUpdateMergeFunction.storageType(valueType);
+        }
 
         MergeFunctionFactory<KeyValue> mfFactory =
                 PrimaryKeyTableUtils.createMergeFunctionFactory(runtimeSchema);
@@ -161,12 +169,17 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
 
     @Override
     public InnerTableRead newRead() {
-        return new KeyValueTableRead(
-                () -> store().newRead(),
-                () -> store().newBatchRawFileRead(),
-                schema(),
-                coreOptions(),
-                catalogEnvironment.dependencyReadContext());
+        CoreOptions options = coreOptions();
+        KeyValueTableRead read =
+                new KeyValueTableRead(
+                        () -> store().newRead(),
+                        () -> store().newBatchRawFileRead(),
+                        schema(),
+                        options,
+                        catalogEnvironment.dependencyReadContext());
+        return options.mergeEngine() == CoreOptions.MergeEngine.SPARSE_UPDATE
+                ? read.withReadType(rowType())
+                : read;
     }
 
     @Override
@@ -200,8 +213,13 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
     }
 
     private TableWriteImpl<KeyValue> newWrite(AbstractFileStoreWrite<KeyValue> storeWrite) {
+        CoreOptions options = coreOptions();
+        if (options.mergeEngine() == CoreOptions.MergeEngine.SPARSE_UPDATE) {
+            return new SparseUpdateTableWrite(
+                    schema(), options, storeWrite, this::createRowKeyExtractor, rowKindGenerator());
+        }
         KeyValue kv = new KeyValue();
-        List<String> deleteNotNullFields = deleteNotNullFields(coreOptions());
+        List<String> deleteNotNullFields = deleteNotNullFields(options);
         return new TableWriteImpl<>(
                 rowType(),
                 storeWrite,
@@ -213,7 +231,7 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
                                 rowKind,
                                 record.row()),
                 rowKindGenerator(),
-                RowKindFilter.of(coreOptions()),
+                RowKindFilter.of(options),
                 deleteNotNullFields);
     }
 
