@@ -40,11 +40,11 @@ public interface SortedIndexTopoSink {
     /** Validates the target table before planning or building the index. */
     void validateTable(FileStoreTable table);
 
-    /** Returns the new index files as committables for the shared index committer. */
+    /** Builds the planned row-ID shards and returns committables for the shared committer. */
     Optional<DataStream<Committable>> sink(
             StreamExecutionEnvironment env,
             FileStoreTable table,
-            Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits,
+            Map<BinaryRow, Map<Range, List<Split>>> partitionShards,
             ReadBuilder readBuilder,
             SortedGlobalIndexWriter indexWriter,
             long scanSnapshotId)

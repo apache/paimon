@@ -61,7 +61,7 @@ public final class RTreeIndexTopoSink implements SortedIndexTopoSink {
     public Optional<DataStream<Committable>> sink(
             StreamExecutionEnvironment env,
             FileStoreTable table,
-            Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits,
+            Map<BinaryRow, Map<Range, List<Split>>> partitionShards,
             ReadBuilder readBuilder,
             SortedGlobalIndexWriter indexWriter,
             long scanSnapshotId)
@@ -69,10 +69,7 @@ public final class RTreeIndexTopoSink implements SortedIndexTopoSink {
         validateTable(table);
         int partitionFieldCount = table.partitionKeys().size();
         List<RTreeIndexBuildTask> shards =
-                RTreeIndexBuildTask.plan(
-                        partitionRangeSplits,
-                        partitionFieldCount,
-                        indexWriter.targetRecordsPerFile());
+                RTreeIndexBuildTask.fromShards(partitionShards, partitionFieldCount);
         if (shards.isEmpty()) {
             return Optional.empty();
         }

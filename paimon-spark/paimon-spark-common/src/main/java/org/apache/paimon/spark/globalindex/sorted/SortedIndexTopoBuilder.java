@@ -85,6 +85,7 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.groupSplitsByRange;
+import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardPartitionSplitsByRowRange;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardSplitsByRowRange;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.splitByContiguousRowRange;
 
@@ -180,7 +181,9 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         final byte[] serializedWriter = InstantiationUtil.serializeObject(indexWriter);
         if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
             List<RTreeIndexBuildTask> shards =
-                    RTreeIndexBuildTask.plan(partitionRangeSplits, partitionKeyNum, rowsPerFile);
+                    RTreeIndexBuildTask.fromShards(
+                            shardPartitionSplitsByRowRange(partitionRangeSplits, rowsPerFile),
+                            partitionKeyNum);
             List<CommitMessage> messages = new ArrayList<>();
             if (!shards.isEmpty()) {
                 ReadBuilder readBuilder = table.newReadBuilder().withReadType(readType);

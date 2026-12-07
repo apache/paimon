@@ -44,8 +44,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardSplitsByRowRange;
-
 /** Builds one R-tree file for a contiguous row-ID shard within a table partition. */
 public final class RTreeIndexBuildTask implements Serializable {
 
@@ -61,20 +59,15 @@ public final class RTreeIndexBuildTask implements Serializable {
         this.splits = splits;
     }
 
-    public static List<RTreeIndexBuildTask> plan(
-            Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits,
-            int partitionFieldCount,
-            long rowsPerFile)
+    public static List<RTreeIndexBuildTask> fromShards(
+            Map<BinaryRow, Map<Range, List<Split>>> partitionShards, int partitionFieldCount)
             throws IOException {
         BinaryRowSerializer serializer = new BinaryRowSerializer(partitionFieldCount);
         List<RTreeIndexBuildTask> tasks = new ArrayList<>();
         for (Map.Entry<BinaryRow, Map<Range, List<Split>>> partitionEntry :
-                partitionRangeSplits.entrySet()) {
+                partitionShards.entrySet()) {
             byte[] partition = serializer.serializeToBytes(partitionEntry.getKey());
-            // A shard writes one file after locally sorting its Hilbert keys.
-            Map<Range, List<Split>> shards =
-                    shardSplitsByRowRange(partitionEntry.getValue(), rowsPerFile);
-            for (Map.Entry<Range, List<Split>> shard : shards.entrySet()) {
+            for (Map.Entry<Range, List<Split>> shard : partitionEntry.getValue().entrySet()) {
                 tasks.add(new RTreeIndexBuildTask(partition, shard.getKey(), shard.getValue()));
             }
         }

@@ -93,7 +93,7 @@ import java.util.Optional;
 import java.util.function.Supplier;
 
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.groupSplitsByRange;
-import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardSplitsByRowRange;
+import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardPartitionSplitsByRowRange;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.splitByContiguousRowRange;
 import static org.apache.paimon.io.CompactIncrement.emptyIncrement;
 import static org.apache.paimon.io.DataIncrement.deleteIndexIncrement;
@@ -191,6 +191,14 @@ public class SortedIndexTopoBuilder {
             SortedGlobalIndexWriter indexWriter =
                     new SortedGlobalIndexWriter(table, indexType, userOptions)
                             .withIndexFields(indexColumns);
+            long rowsPerFile = indexWriter.targetRecordsPerFile();
+            GlobalIndexKeyExtractor keyExtractor = indexWriter.keyExtractor();
+            // R-tree and Multivalue sort locally and write one index file per row-ID shard.
+            // Range-sorted indexes build over each original contiguous range and roll files later.
+            Map<BinaryRow, Map<Range, List<Split>>> buildRanges =
+                    topoSink != null || !keyExtractor.oneKeyPerRow()
+                            ? shardPartitionSplitsByRowRange(partitionRangeSplits, rowsPerFile)
+                            : partitionRangeSplits;
             ReadBuilder readBuilder = table.newReadBuilder().withReadType(dataReadType);
             DataStream<Committable> commitMessages;
             if (topoSink != null) {
@@ -198,7 +206,7 @@ public class SortedIndexTopoBuilder {
                         topoSink.sink(
                                 env,
                                 table,
-                                partitionRangeSplits,
+                                buildRanges,
                                 readBuilder,
                                 indexWriter,
                                 scanResult.scanSnapshotId());
@@ -208,7 +216,6 @@ public class SortedIndexTopoBuilder {
                 commitMessages = written.get();
             } else {
                 String indexColumn = indexColumns.get(0);
-                long rowsPerFile = indexWriter.targetRecordsPerFile();
                 int maxParallelism =
                         indexWriter
                                 .indexOptions()
@@ -216,7 +223,6 @@ public class SortedIndexTopoBuilder {
                 CoreOptions coreOptions = table.coreOptions();
                 int partitionFieldSize = table.partitionKeys().size();
                 String buildTaskIdField = buildTaskIdFieldName(dataReadType);
-                GlobalIndexKeyExtractor keyExtractor = indexWriter.keyExtractor();
                 RowType sortReadType =
                         normalizedReadType(
                                 dataReadType,
@@ -232,18 +238,11 @@ public class SortedIndexTopoBuilder {
                 List<SortedBuildTask> buildTasks = new ArrayList<>();
                 List<SortedSplitTask> splitTasks = new ArrayList<>();
                 for (Map.Entry<BinaryRow, Map<Range, List<Split>>> partitionEntry :
-                        partitionRangeSplits.entrySet()) {
+                        buildRanges.entrySet()) {
                     BinaryRow partition = partitionEntry.getKey();
                     byte[] partitionBytes = binaryRowSerializer.serializeToBytes(partition);
-                    // With one key per source row, range-sort each contiguous row-ID range,
-                    // including composite BTree keys. Files rolled by the writer share that range.
-                    Map<Range, List<Split>> ranges =
-                            keyExtractor.oneKeyPerRow()
-                                    ? partitionEntry.getValue()
-                                    // Multivalue sorts each shard locally and writes one file per
-                                    // shard, so rowsPerFile sets the shard size.
-                                    : shardSplitsByRowRange(partitionEntry.getValue(), rowsPerFile);
-                    for (Map.Entry<Range, List<Split>> entry : ranges.entrySet()) {
+                    for (Map.Entry<Range, List<Split>> entry :
+                            partitionEntry.getValue().entrySet()) {
                         Range range = entry.getKey();
                         List<Split> rangeSplits = entry.getValue();
                         if (rangeSplits.isEmpty()) {
