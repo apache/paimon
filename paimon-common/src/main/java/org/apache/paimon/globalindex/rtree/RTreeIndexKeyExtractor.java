@@ -81,7 +81,15 @@ final class RTreeIndexKeyExtractor implements GlobalIndexKeyExtractor {
 
     @Override
     public void extract(@Nullable Object value, KeyConsumer consumer) throws IOException {
-        consumer.accept(value == null ? null : key(BoundingBox.fromWkb((byte[]) value)));
+        if (value == null) {
+            consumer.accept(null);
+            return;
+        }
+        BoundingBox envelope =
+                value instanceof BoundingBox
+                        ? (BoundingBox) value
+                        : BoundingBox.fromWkb((byte[]) value);
+        consumer.accept(key(envelope));
     }
 
     private InternalRow key(BoundingBox bounds) {

@@ -18,8 +18,10 @@
 
 package org.apache.paimon.globalindex.sorted;
 
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ResultEntry;
@@ -30,7 +32,11 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.IteratorRecordReader;
 import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
@@ -38,6 +44,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.Closeable;
+import java.nio.file.Files;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -45,6 +52,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
 import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.geo.WkbTestUtils.point;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -183,6 +191,49 @@ public class SortedGlobalIndexWriterTest extends TableTestBase {
         assertThatThrownBy(invalidWriter::targetRecordsPerFile)
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("sorted-index.records-per-file");
+    }
+
+    @Test
+    public void testRTreeBuildScansSourceOnceAndRemovesStagingFile() throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder().column("geom", DataTypes.GEOMETRY()).build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        SortedGlobalIndexWriter writer =
+                new SortedGlobalIndexWriter(table, "rtree")
+                        .withIndexFields(Collections.singletonList("geom"));
+        List<InternalRow> rows = new ArrayList<>();
+        rows.add(GenericRow.of(null, 0L));
+        rows.add(GenericRow.of(point(Double.NaN, Double.NaN), 1L));
+        for (long rowId = 2; rowId < 4096; rowId++) {
+            rows.add(GenericRow.of(point(-rowId, rowId), rowId));
+        }
+
+        ReadBuilder readBuilder = mock(ReadBuilder.class);
+        TableRead tableRead = mock(TableRead.class);
+        List<Split> splits = Collections.singletonList(mock(Split.class));
+        when(readBuilder.newRead()).thenReturn(tableRead);
+        when(tableRead.createReader(splits))
+                .thenAnswer(ignored -> new IteratorRecordReader<>(rows.iterator()));
+        Range range = new Range(0, rows.size() - 1);
+        RTreeIndexBuildTask task =
+                RTreeIndexBuildTask.fromShards(
+                                Collections.singletonMap(
+                                        BinaryRow.EMPTY_ROW,
+                                        Collections.singletonMap(range, splits)),
+                                0)
+                        .get(0);
+
+        java.nio.file.Path spillDir = Files.createDirectory(tempPath.resolve("rtree-spill"));
+        try (IOManager ioManager = IOManager.create(spillDir.toString())) {
+            assertThat(task.build(readBuilder, writer, table.coreOptions(), ioManager, 0, 1L))
+                    .hasSize(1);
+            verify(tableRead).createReader(splits);
+            try (Stream<java.nio.file.Path> files = Files.walk(spillDir)) {
+                assertThat(files.filter(Files::isRegularFile)).isEmpty();
+            }
+        }
     }
 
     @Test

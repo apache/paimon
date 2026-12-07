@@ -48,11 +48,13 @@ CALL sys.create_global_index(
 ```
 
 Flink and Spark split contiguous row-ID ranges within each partition into shards
-using `sorted-index.records-per-file`. Each shard reads its geometry envelopes
-to find its XY bounds. It then reads the same rows to map envelope centers onto a
-16-bit grid per axis, sorts the resulting Hilbert keys locally, and writes one
-index file. The local sorter can spill to disk. Subsequent builds index new or
-changed row-ID ranges.
+using `sorted-index.records-per-file`. Each shard scans the source rows once to
+compute its XY bounds and writes the geometry envelopes and row IDs to a local
+temporary file, recording null and empty geometries separately. Once the bounds
+are known, it reads the temporary file, maps envelope centers onto a 16-bit grid
+per axis, and sorts the resulting Hilbert keys locally before writing one index
+file. The local sorter can spill to disk. Subsequent builds index new or changed
+row-ID ranges.
 
 Queries can prune files using the XY bounds in index metadata before opening
 them. When each row-ID shard contains rows scattered over the same area, the file

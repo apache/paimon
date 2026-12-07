@@ -107,7 +107,7 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
         return new RTreeIndexKeyExtractor();
     }
 
-    /** Extracts Hilbert keys on a 16-bit grid per axis within one build shard. */
+    /** Extracts Hilbert keys from WKB or prepared envelopes on a 16-bit grid per axis. */
     public static GlobalIndexKeyExtractor normalizedKeyExtractor(BoundingBox shardBounds) {
         return new RTreeIndexKeyExtractor(shardBounds);
     }
