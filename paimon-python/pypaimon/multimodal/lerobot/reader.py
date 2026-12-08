@@ -21,20 +21,22 @@ import os
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 
 
 class _PaimonTableFrameReader:
     """Read logical frame rows from one indexed Paimon table."""
 
-    def __init__(self, frames_table, *, columns):
+    def __init__(self, frames_table, *, columns, row_group_cache=None, require_index=False):
+        self._row_group_cache = row_group_cache
+        self._require_index = require_index
         self._table, self.snapshot_id, splits = _indexed_read_table(
             frames_table, columns)
         from pypaimon.read.read_dispatch import configure_indexed_read
         self._table = configure_indexed_read(self._table)
-        snapshot = self._table.snapshot_manager().get_snapshot_by_id(
-            self.snapshot_id)
-        # Keep the schema used to plan the read. A live ALTER can publish a
-        # wider schema before an append commits any file under that schema.
+        snapshot = TimeTravelUtil.resolve_snapshot(self._table)
+        if snapshot is None or snapshot.id != self.snapshot_id:
+            raise ValueError("LeRobot frame snapshot changed after planning.")
         self._table = self._table._copy_with_snapshot(snapshot)
         self.num_rows = snapshot.next_row_id
         self.file_io = self._table.file_io
@@ -71,18 +73,27 @@ class _PaimonTableFrameReader:
         from pypaimon.read.read_dispatch import plan_indexed_read
         builder.with_filter(predicate)
         plan = plan_indexed_read(builder.new_scan())
+        if plan is not None and self._require_index:
+            from pypaimon.globalindex.indexed_split import IndexedSplit
+            if any(not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
+                   for split in plan.splits()):
+                plan = None
         if plan is not None:
-            return builder.new_read().to_arrow(plan.splits())
-        builder = self._table.new_read_builder().with_projection(columns)
-        splits, needs_filter = (
-            self._locator.locate(indices) if indices is not None
-            else self._locator.locate_predicate(predicate))
-        if needs_filter:
-            builder = builder.with_filter(predicate)
-        return builder.new_read().to_arrow(splits)
+            splits = plan.splits()
+        else:
+            builder = self._table.new_read_builder().with_projection(columns)
+            splits, needs_filter = (
+                self._locator.locate(indices) if indices is not None
+                else self._locator.locate_predicate(predicate))
+            if needs_filter:
+                builder = builder.with_filter(predicate)
+        read = builder.new_read()
+        read._parquet_row_group_cache = self._row_group_cache
+        return read.to_arrow(splits)
 
     def close(self):
         self._locator.close()
+        self._row_group_cache = None
 
 
 class _FrameLocator:
@@ -209,6 +220,10 @@ def _indexed_read_table(raw_table, projection):
     read_table = raw_table.copy({
         CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"
     })
+    snapshot = TimeTravelUtil.resolve_snapshot(read_table)
+    if snapshot is None:
+        raise ValueError("Paimon LeRobot frames table has no snapshot.")
+    read_table = read_table._copy_with_snapshot(snapshot)
     plan = read_table.new_read_builder().with_projection(
         projection).new_scan().plan()
     splits = plan.splits()

@@ -171,16 +171,23 @@ class _FileFormatDatasetCache:
 
 
 class _DecodedRowGroupCache:
+    _OVERSIZED = object()
+
     def __init__(self, max_size: int):
         self._cache = _FileFormatDatasetCache(max_size)
 
+    def can_cache(self, key, estimated_size):
+        cached = self._cache.get(key)
+        return (cached is not self._OVERSIZED
+                and (cached is not None or 0 < estimated_size <= self._cache.max_size))
+
     def iter_or_load(self, key, loader):
         cached = self._cache.get(key)
-        if cached is not None:
+        if cached is not None and cached is not self._OVERSIZED:
             yield from cached
             return
 
-        batches = []
+        batches = None if cached is self._OVERSIZED else []
         size = 0
         for batch in loader():
             # Yield while loading so one oversized row group is never
@@ -191,6 +198,8 @@ class _DecodedRowGroupCache:
                     batches.append(batch)
                 else:
                     batches = None
+                    # Retain the rejection in the same bounded LRU as cached batches.
+                    self._cache.put(key, self._OVERSIZED, 1)
             yield batch
         if batches is not None:
             self._cache.put(key, batches, size)
@@ -595,17 +604,29 @@ class FormatPyArrowReader(RecordBatchReader):
                     fragment = next(iter(self.dataset.get_fragments()))
                     metadata = parquet_metadata_with_arrow_schema(fragment.metadata, physical_parquet_schema)
                 self._parquet_file = pq.ParquetFile(self._parquet_source, metadata=metadata)
+                columns = self._row_group_read_columns()
                 if (self._selected_parquet_row_groups is not None
                         and options is not None
-                        and options.parquet_column_index_enabled()
-                        and self._row_group_cache is None):
-                    from pypaimon.execution.python.read.reader.parquet_page_index_reader import (
-                        ParquetPageIndexReader,
-                    )
-                    self._page_index_reader = ParquetPageIndexReader.create(
-                        self._parquet_source, self._parquet_file,
-                        self._row_group_read_columns(),
-                        self._selected_parquet_row_groups, batch_size)
+                        and options.parquet_column_index_enabled()):
+                    cache_leaves = []
+                    if self._row_group_cache is not None:
+                        cache_columns = set(columns)
+                        cache_leaves = [index for index, path in enumerate(self._parquet_file.reader.column_paths)
+                                        if any('.'.join(path[:depth]) in cache_columns
+                                               for depth in range(1, len(path) + 1))]
+                    if self._row_group_cache is None or any(
+                            not self._row_group_cache.can_cache(
+                                self._row_group_cache_key(group, columns),
+                                sum(self._parquet_file.metadata.row_group(group).column(leaf).total_uncompressed_size
+                                    for leaf in cache_leaves))
+                            for group in self._selected_parquet_row_groups):
+                        from pypaimon.execution.python.read.reader.parquet_page_index_reader import (
+                            ParquetPageIndexReader,
+                        )
+                        self._page_index_reader = ParquetPageIndexReader.create(
+                            self._parquet_source, self._parquet_file,
+                            columns,
+                            self._selected_parquet_row_groups, batch_size)
             except BaseException:
                 self._parquet_source.close()
                 raise
@@ -654,24 +675,7 @@ class FormatPyArrowReader(RecordBatchReader):
     def _iter_row_group_batches(self):
         columns = self._row_group_read_columns()
         for row_group in self._surviving_row_group_ids():
-            if (self._row_group_cache is not None
-                    and self._selected_parquet_row_groups is not None):
-                key = (
-                    self._row_group_cache_filesystem,
-                    self._row_group_cache_path,
-                    row_group,
-                    tuple(columns),
-                    self._scan_batch_size,
-                )
-                batches = self._row_group_cache.iter_or_load(
-                    key,
-                    lambda: self._read_parquet_row_group_batches(
-                        row_group, columns),
-                )
-            else:
-                batches = self._read_parquet_row_group_batches(
-                    row_group, columns)
-            for batch in batches:
+            for batch in self._cached_row_group_batches(row_group, columns):
                 if self._has_nested_path:
                     filtered_batches = [batch]
                     if self._scan_filter is not None:
@@ -698,6 +702,7 @@ class FormatPyArrowReader(RecordBatchReader):
 
     def _iter_page_index_batches(self, selected_infos, runs):
         select = self._select_nested_fields if self._has_nested_path else self._select_existing_fields
+        columns = self._row_group_read_columns()
         run_index = 0
         for group, (offset, count) in zip(
                 self._selected_parquet_row_groups, selected_infos):
@@ -710,10 +715,14 @@ class FormatPyArrowReader(RecordBatchReader):
                 local_runs.append((max(0, lower - offset),
                                    min(count - 1, upper - offset)))
                 position += 1
-            batches = self._page_index_reader.read_row_group(group, local_runs)
+            size = sum(self._parquet_file.metadata.row_group(group).column(leaf).total_uncompressed_size
+                       for index in self._page_index_reader.columns
+                       for leaf in self._page_index_reader.fields[index][1])
+            cache_group = self._row_group_cache is not None and self._row_group_cache.can_cache(
+                self._row_group_cache_key(group, columns), size)
+            batches = None if cache_group else self._page_index_reader.read_row_group(group, local_runs)
             if batches is None:
-                raw = self._read_parquet_row_group_batches(
-                    group, self._row_group_read_columns())
+                raw = self._cached_row_group_batches(group, columns)
                 slicer = _RowRunSlicer([(0, count)], local_runs)
                 while True:
                     batch = slicer.next_batch(raw)
@@ -726,6 +735,18 @@ class FormatPyArrowReader(RecordBatchReader):
                         yield select(batch)
                 finally:
                     batches.close()
+
+    def _row_group_cache_key(self, row_group, columns):
+        return (self._row_group_cache_filesystem, self._row_group_cache_path,
+                row_group, tuple(columns), self._scan_batch_size)
+
+    def _cached_row_group_batches(self, row_group, columns):
+        if self._row_group_cache is not None and self._selected_parquet_row_groups is not None:
+            yield from self._row_group_cache.iter_or_load(
+                self._row_group_cache_key(row_group, columns),
+                lambda: self._read_parquet_row_group_batches(row_group, columns))
+        else:
+            yield from self._read_parquet_row_group_batches(row_group, columns)
 
     def _read_parquet_row_group_batches(self, row_group, columns):
         return self._parquet_file.iter_batches(
