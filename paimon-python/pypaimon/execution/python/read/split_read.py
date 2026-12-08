@@ -156,11 +156,6 @@ class SplitRead(ABC):
 
         self.trimmed_primary_key = self.table.trimmed_primary_keys
         self.read_fields = read_type
-        if isinstance(self, MergeFileSplitRead):
-            # Streaming splits carry materialized change events and do not merge them.
-            self.read_fields = (self._create_key_value_fields(read_type)
-                                if getattr(split, 'is_streaming', False)
-                                else self._key_value_storage_fields(read_type))
         self._cached_nested_path_by_name = self._compute_nested_path_by_name()
         self.schema_id_2_fields = {}
         self.deletion_file_readers = {}
@@ -170,11 +165,9 @@ class SplitRead(ABC):
         # the *original* table schema; if `read_type` is narrower or reordered,
         # that index no longer matches the OffsetRow handed to
         # FilterRecordReader (which would otherwise raise IndexError).
-        # We use `read_type` here, not `self.read_fields`: MergeFileSplitRead
-        # augments `read_fields` with _KEY_*/_SEQ/_KIND prefixes, but
-        # KeyValueUnwrapRecordReader returns kv.value whose arity equals
-        # len(read_type) and whose coordinate space is read_type — that is
-        # the space FilterRecordReader actually evaluates against.
+        # MergeFileSplitRead adds physical fields to `read_fields` when it
+        # opens a reader. `read_type` describes the unwrapped value row that
+        # FilterRecordReader evaluates.
         read_type_names = {f.name for f in read_type}
         if (
                 self.predicate is not None
@@ -1322,12 +1315,14 @@ class MergeFileSplitRead(SplitRead):
     def create_reader(self) -> RecordReader:
         self._genarate_deletion_file_readers()
         if getattr(self.split, 'is_streaming', False):
+            self.read_fields = self._create_key_value_fields(self.value_fields)
             # Java streaming PK reads concatenate physical changes, including
             # retracts, without merging versions. Respect explicitly supplied DVs.
             kv_reader = ConcatRecordReader([
                 partial(self.kv_reader_supplier, file,
                         self.deletion_file_readers.get(file.file_name)) for file in self.split.files])
         else:
+            self.read_fields = self._key_value_storage_fields(self.value_fields)
             sections = IntervalPartition(self.split.files).partition()
             concat_reader = ConcatRecordReader([
                 partial(self.section_reader_supplier, section) for section in sections])

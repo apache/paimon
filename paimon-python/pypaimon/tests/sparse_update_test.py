@@ -110,6 +110,24 @@ def test_sparse_update_batch_and_stream(tmp_path, file_format, deletion_vectors)
     assert _read(filtered, filtered.new_scan().with_shard(1, 32)).num_rows == 0
 
 
+def test_sparse_update_changelog_projects_logical_columns(tmp_path):
+    _, table = _create_table(tmp_path, {'changelog-producer': 'input'})
+    _write(table, _batch(id=[1], a=[10]))
+    start = table.snapshot_manager().get_latest_snapshot().id
+    _write(table, _batch(id=[1], b=[30]))
+    end = table.snapshot_manager().get_latest_snapshot().id
+
+    assert _read(table.new_read_builder()).to_pydict() == {'id': [1], 'a': [10], 'b': [30], 'c': [8]}
+    builder = table.copy({
+        'incremental-between': '{},{}'.format(start, end),
+        'incremental-between-scan-mode': 'changelog',
+    }).new_read_builder()
+    rows = builder.new_read().to_iterator(builder.new_scan().plan().splits())
+    assert [(row.get_row_kind(), tuple(row.get_field(i) for i in range(len(row)))) for row in rows] == [
+        (RowKind.INSERT, (1, None, 30, 8)),
+    ]
+
+
 def test_sparse_update_keeps_original_defaults_across_schema_changes(tmp_path):
     catalog, table = _create_table(tmp_path)
     _write(table, _batch(id=[1, 2], a=[10, 20]))
