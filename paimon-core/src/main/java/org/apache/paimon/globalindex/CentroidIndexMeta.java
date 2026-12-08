@@ -22,6 +22,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
+import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
 
@@ -38,7 +39,8 @@ public final class CentroidIndexMeta {
     private static final byte ROUTER = 'R';
     private static final byte SHARD = 'S';
     private static final byte BITMAP = 'B';
-    private static final int HEADER_SIZE = MAGIC.length + 2 + Integer.BYTES;
+    private static final int FILE_RANGE_POSITION = MAGIC.length + 2 + Integer.BYTES;
+    private static final int HEADER_SIZE = FILE_RANGE_POSITION + 2 * Long.BYTES;
 
     private CentroidIndexMeta() {}
 
@@ -55,10 +57,8 @@ public final class CentroidIndexMeta {
     }
 
     public static boolean isRoutingModel(IndexFileMeta file) {
-        return file.globalIndexMeta() != null && isRoutingModel(file.globalIndexMeta().indexMeta());
-    }
-
-    public static boolean isRoutingModel(@Nullable byte[] meta) {
+        GlobalIndexMeta globalMeta = file.globalIndexMeta();
+        byte[] meta = globalMeta == null ? null : globalMeta.indexMeta();
         return isWrapped(meta) && role(meta) == ROUTER;
     }
 
@@ -68,7 +68,8 @@ public final class CentroidIndexMeta {
         byte[] descriptor = meta == null ? null : meta.indexMeta();
         return file.fileSize() == 0
                 && file.rowCount() == 0
-                && isRoutingModel(descriptor)
+                && isWrapped(descriptor)
+                && role(descriptor) == ROUTER
                 && ByteBuffer.wrap(descriptor).getInt(MAGIC.length + 2) == 0;
     }
 
@@ -102,39 +103,104 @@ public final class CentroidIndexMeta {
     }
 
     public static ResultEntry router(ResultEntry file, int nlist) {
-        return wrap(file, ROUTER, nlist);
+        return wrap(file, ROUTER, nlist, 0, 0);
     }
 
-    public static ResultEntry shard(ResultEntry file, int centroid) {
-        return wrap(file, SHARD, centroid);
+    public static ResultEntry shard(
+            ResultEntry file, int centroid, long rowIdOffset, long rowRangeSize) {
+        return wrap(file, SHARD, centroid, rowIdOffset, rowRangeSize);
     }
 
-    public static ResultEntry scalarIndex(ResultEntry file, int fieldId) {
-        return wrap(file, BITMAP, fieldId);
+    public static ResultEntry scalarIndex(
+            ResultEntry file, int fieldId, long rowIdOffset, long rowRangeSize) {
+        return wrap(file, BITMAP, fieldId, rowIdOffset, rowRangeSize);
     }
 
-    private static ResultEntry wrap(ResultEntry file, byte role, int countOrId) {
+    private static ResultEntry wrap(
+            ResultEntry file, byte role, int countOrId, long rowIdOffset, long rowRangeSize) {
         checkArgument(countOrId >= 0, "Invalid centroid descriptor.");
+        checkFileRange(role, rowIdOffset, rowRangeSize);
         byte[] payload = file.meta();
         ByteBuffer out =
                 ByteBuffer.allocate(
                         Math.addExact(HEADER_SIZE, payload == null ? 0 : payload.length));
-        out.put(MAGIC).put(VERSION).put(role).putInt(countOrId);
+        out.put(MAGIC)
+                .put(VERSION)
+                .put(role)
+                .putInt(countOrId)
+                .putLong(rowIdOffset)
+                .putLong(rowRangeSize);
         if (payload != null) {
             out.put(payload);
         }
         return new ResultEntry(file.filePath(), file.rowCount(), out.array());
     }
 
-    public static GlobalIndexIOMeta file(IndexFileMeta file, IndexPathFactory paths) {
-        return file(
-                paths.toPath(file),
-                file.fileSize(),
-                file.rowCount(),
-                checkNotNull(file.globalIndexMeta()).indexMeta());
+    private static void checkFileRange(byte role, long rowIdOffset, long rowRangeSize) {
+        checkArgument(
+                role == ROUTER
+                        ? rowIdOffset == 0 && rowRangeSize == 0
+                        : rowIdOffset >= 0
+                                && rowRangeSize > 0
+                                && rowIdOffset <= Long.MAX_VALUE - rowRangeSize,
+                "Invalid centroid file range: offset %s, size %s.",
+                rowIdOffset,
+                rowRangeSize);
     }
 
-    public static GlobalIndexIOMeta file(Path path, long size, long rows, @Nullable byte[] meta) {
+    /** Keep the file's encoded positions while extending its enclosing index range. */
+    public static IndexFileMeta extendRange(IndexFileMeta file, long end) {
+        GlobalIndexMeta meta = checkNotNull(file.globalIndexMeta());
+        checkArgument(end > meta.rowRangeEnd(), "Centroid index range must be extended.");
+        byte[] descriptor = checkNotNull(meta.indexMeta());
+        checkArgument(isWrapped(descriptor), "Expected centroid metadata.");
+        return new IndexFileMeta(
+                file.indexType(),
+                file.fileName(),
+                file.fileSize(),
+                file.rowCount(),
+                new GlobalIndexMeta(
+                        meta.rowRangeStart(),
+                        end,
+                        meta.indexFieldId(),
+                        meta.extraFieldIds(),
+                        descriptor,
+                        meta.sourceMeta()),
+                file.externalPath());
+    }
+
+    /** Source range used to build an index file, within the enclosing manifest range. */
+    static Range fileRowRange(GlobalIndexMeta meta) {
+        Range range = meta.rowRange();
+        byte[] descriptor = checkNotNull(meta.indexMeta());
+        byte role = role(descriptor);
+        if (role == ROUTER) {
+            return range;
+        }
+        ByteBuffer in = ByteBuffer.wrap(descriptor, FILE_RANGE_POSITION, 2 * Long.BYTES);
+        long offset = in.getLong();
+        long size = in.getLong();
+        checkFileRange(role, offset, size);
+        checkArgument(offset + size <= range.count(), "Centroid file range exceeds %s.", range);
+        long start = range.from + offset;
+        return new Range(start, start + size - 1);
+    }
+
+    public static GlobalIndexIOMeta file(IndexFileMeta file, IndexPathFactory paths) {
+        GlobalIndexMeta meta = checkNotNull(file.globalIndexMeta());
+        GlobalIndexIOMeta entry =
+                decode(paths.toPath(file), file.fileSize(), file.rowCount(), meta.indexMeta());
+        if (entry instanceof CentroidIndexFile) {
+            CentroidIndexFile centroid = (CentroidIndexFile) entry;
+            checkArgument(
+                    centroid.rowIdOffset() + centroid.rowRangeSize() <= meta.rowRange().count(),
+                    "Centroid file range exceeds index range %s.",
+                    meta.rowRange());
+        }
+        return entry;
+    }
+
+    public static GlobalIndexIOMeta decode(Path path, long size, long rows, @Nullable byte[] meta) {
         if (!isWrapped(meta)) {
             return new GlobalIndexIOMeta(path, size, rows, meta);
         }
@@ -143,12 +209,23 @@ public final class CentroidIndexMeta {
         in.position(MAGIC.length + 2);
         int countOrId = in.getInt();
         checkArgument(countOrId >= 0, "Invalid centroid descriptor.");
+        long rowIdOffset = in.getLong();
+        long rowRangeSize = in.getLong();
+        checkFileRange(role, rowIdOffset, rowRangeSize);
         byte[] payload = null;
         if (in.hasRemaining()) {
             payload = new byte[in.remaining()];
             in.get(payload);
         }
         return new CentroidIndexFile(
-                path, size, rows, payload, role == ROUTER, role == BITMAP, countOrId);
+                path,
+                size,
+                rows,
+                payload,
+                role == ROUTER,
+                role == BITMAP,
+                countOrId,
+                rowIdOffset,
+                rowRangeSize);
     }
 }

@@ -41,6 +41,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.Triple;
 
 import javax.annotation.Nullable;
 
@@ -150,6 +151,9 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
     private static Map<Pair<BinaryRow, Integer>, RefreshGroup> collectRefreshGroups(
             List<IndexManifestEntry> indexEntries, List<DataField> indexedFields) {
         Map<Pair<BinaryRow, Integer>, RefreshGroup> groups = new HashMap<>();
+        Map<Triple<Pair<BinaryRow, Integer>, Pair<String, Integer>, Range>, Set<Range>>
+                centroidShardRanges = new HashMap<>();
+        List<Integer> centroidRouters = new ArrayList<>();
         for (int i = 0; i < indexEntries.size(); i++) {
             IndexManifestEntry indexEntry = indexEntries.get(i);
             GlobalIndexMeta indexMeta = indexEntry.indexFile().globalIndexMeta();
@@ -164,17 +168,53 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
                 // Legacy indexes have no trustworthy scan baseline and require an explicit rebuild.
                 continue;
             }
+            boolean centroid = CentroidIndexMeta.isWrapped(indexMeta.indexMeta());
+            if (centroid && CentroidIndexMeta.isRoutingModel(indexEntry.indexFile())) {
+                centroidRouters.add(i);
+                continue;
+            }
             long scanSnapshotId =
                     DataEvolutionIndexSourceMeta.deserialize(sourceMeta).scanSnapshotId();
+            Range range =
+                    centroid ? CentroidIndexMeta.fileRowRange(indexMeta) : indexMeta.rowRange();
+            if (centroid) {
+                centroidShardRanges
+                        .computeIfAbsent(centroidGroup(indexEntry), ignored -> new HashSet<>())
+                        .add(range);
+            }
             groups.computeIfAbsent(
                             Pair.of(indexEntry.partition(), indexEntry.bucket()),
                             key -> new RefreshGroup())
-                    .addIndex(i, indexMeta.rowRange(), scanSnapshotId);
+                    .addIndex(i, range, scanSnapshotId);
+        }
+        for (int ordinal : centroidRouters) {
+            IndexManifestEntry router = indexEntries.get(ordinal);
+            GlobalIndexMeta meta = router.indexFile().globalIndexMeta();
+            Set<Range> populated =
+                    centroidShardRanges.getOrDefault(centroidGroup(router), Collections.emptySet());
+            long baseline =
+                    DataEvolutionIndexSourceMeta.fromIndexFile(router.indexFile()).scanSnapshotId();
+            // Only the router records coverage for spans that had no vectors when indexed.
+            for (Range range : meta.rowRange().exclude(new ArrayList<>(populated))) {
+                groups.computeIfAbsent(
+                                Pair.of(router.partition(), router.bucket()),
+                                key -> new RefreshGroup())
+                        .addIndex(ordinal, range, baseline);
+            }
         }
         for (RefreshGroup group : groups.values()) {
             group.finishAddingIndexes();
         }
         return groups;
+    }
+
+    private static Triple<Pair<BinaryRow, Integer>, Pair<String, Integer>, Range> centroidGroup(
+            IndexManifestEntry entry) {
+        GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+        return Triple.of(
+                Pair.of(entry.partition(), entry.bucket()),
+                Pair.of(entry.indexFile().indexType(), meta.indexFieldId()),
+                meta.rowRange());
     }
 
     private static void collectDeletedIdentifiers(
@@ -324,10 +364,31 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
             group.markIndexesToRefresh(indexesToRefresh);
         }
 
+        Set<Triple<Pair<BinaryRow, Integer>, Pair<String, Integer>, Range>>
+                centroidGroupsToRefresh = new HashSet<>();
         List<IndexManifestEntry> result = new ArrayList<>();
         for (int i = 0; i < indexEntries.size(); i++) {
             if (indexesToRefresh[i]) {
-                result.add(indexEntries.get(i));
+                IndexManifestEntry entry = indexEntries.get(i);
+                result.add(entry);
+                if (CentroidIndexMeta.isWrapped(entry.indexFile().globalIndexMeta().indexMeta())) {
+                    centroidGroupsToRefresh.add(centroidGroup(entry));
+                }
+            }
+        }
+        if (centroidGroupsToRefresh.isEmpty()) {
+            return result;
+        }
+        result.clear();
+        for (int i = 0; i < indexEntries.size(); i++) {
+            IndexManifestEntry entry = indexEntries.get(i);
+            GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+            if (indexesToRefresh[i]
+                    || (entry.kind() == FileKind.ADD
+                            && meta != null
+                            && CentroidIndexMeta.isWrapped(meta.indexMeta())
+                            && centroidGroupsToRefresh.contains(centroidGroup(entry)))) {
+                result.add(entry);
             }
         }
         return result;

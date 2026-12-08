@@ -1732,6 +1732,16 @@ public class CoreOptions implements Serializable {
                             "Level threshold of lookup to generate remote lookup files. "
                                     + "Level files below this threshold will not generate remote lookup files.");
 
+    public static final ConfigOption<Boolean> LOOKUP_REMOTE_POSITION_AND_SEQUENCE_ENABLED =
+            key("lookup.remote-file.position-and-sequence.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Store only sequence-field values alongside row positions in compaction remote lookup files. "
+                                    + "Applies to deduplicate tables with deletion vectors, configured sequence fields, "
+                                    + "no lookup changelog and no record-level expiration. "
+                                    + "This option is to avoid invalidating old remote lookup files for existing tables.");
+
     public static final ConfigOption<Integer> READ_BATCH_SIZE =
             key("read.batch-size")
                     .intType()
@@ -2772,6 +2782,17 @@ public class CoreOptions implements Serializable {
                                     + "target scans for shuffle and executor-local disk storage. "
                                     + "Requires Spark adaptive query execution and adaptive partition "
                                     + "coalescing; otherwise the original join path is used.");
+
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_MERGE_INTO_NARROW_SOURCE =
+            key("data-evolution.merge-into.join-reuse.narrow-source.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether Spark MERGE join reuse excludes INSERT-only source columns from "
+                                    + "the shared result and reads them again from a pinned source snapshot. "
+                                    + "Requires join reuse, a simple Paimon append source and an INT or BIGINT "
+                                    + "equality key. It reduces shared shuffle and cache size at the cost of "
+                                    + "another source scan. Unsupported sources use the original shared result.");
 
     public static final ConfigOption<Boolean> DATA_EVOLUTION_COMPACTION_SPLIT_LARGE_FILES =
             key("data-evolution.compaction.split-large-files")
@@ -3924,6 +3945,10 @@ public class CoreOptions implements Serializable {
         return options.get(LOOKUP_REMOTE_LEVEL_THRESHOLD);
     }
 
+    public boolean lookupRemotePositionAndSequenceEnabled() {
+        return options.get(LOOKUP_REMOTE_POSITION_AND_SEQUENCE_ENABLED);
+    }
+
     public double lookupCacheHighPrioPoolRatio() {
         return options.get(LOOKUP_CACHE_HIGH_PRIO_POOL_RATIO);
     }
@@ -4902,6 +4927,10 @@ public class CoreOptions implements Serializable {
         return options.get(DATA_EVOLUTION_MERGE_INTO_JOIN_REUSE);
     }
 
+    public boolean dataEvolutionMergeIntoNarrowSource() {
+        return options.get(DATA_EVOLUTION_MERGE_INTO_NARROW_SOURCE);
+    }
+
     public boolean blobCompactionEnabled() {
         return options.get(BLOB_COMPACTION_ENABLED);
     }
@@ -5389,7 +5418,8 @@ public class CoreOptions implements Serializable {
      * Resolves implementation defaults and field overrides for either table mode.
      *
      * <p>The shared field JSON object takes precedence over the legacy JSON object. Short keys are
-     * qualified with the implementation's existing option prefix.
+     * qualified with the implementation's existing option prefix. Fully qualified sorted index
+     * options in the shared field JSON keep their {@code sorted-index.} prefix.
      */
     public Options globalIndexOptions(@Nullable String type, String column) {
         Options resolved = new Options(options.toMap(), options);
@@ -5418,7 +5448,11 @@ public class CoreOptions implements Serializable {
                 checkArgument(
                         value != null, "%s value for key %s must not be null.", optionKey, key);
                 String qualified =
-                        key.startsWith(prefix) || key.startsWith("fields.") ? key : prefix + key;
+                        key.startsWith(prefix)
+                                        || key.startsWith("fields.")
+                                        || (shared && key.startsWith("sorted-index."))
+                                ? key
+                                : prefix + key;
                 String previous = resolved.get(qualified);
                 checkArgument(
                         shared || previous == null || previous.equals(value),
@@ -5516,6 +5550,8 @@ public class CoreOptions implements Serializable {
         DEDUPLICATE("deduplicate", "De-duplicate and keep the last row."),
 
         PARTIAL_UPDATE("partial-update", "Partial update non-null fields."),
+
+        SPARSE_UPDATE("sparse-update", "Update supplied fields, including explicit nulls."),
 
         AGGREGATE("aggregation", "Aggregate fields with same primary key."),
 
@@ -6075,7 +6111,9 @@ public class CoreOptions implements Serializable {
 
         ENTROPY_INJECT(
                 "entropy-inject",
-                "When writing a new file, a path is chosen based on the hash value of the file's content."),
+                "When writing a new file, a path is chosen from data-file.external-paths in turn, "
+                        + "and hash directories computed from the file name are added under the bucket directory "
+                        + "to spread object storage prefixes."),
 
         ENTROPY_INJECT_TEMPLATE(
                 "entropy-inject-template",

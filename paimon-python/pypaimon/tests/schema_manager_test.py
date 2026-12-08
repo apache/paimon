@@ -19,6 +19,7 @@ import os
 import tempfile
 import unittest
 from copy import deepcopy
+from datetime import date
 from unittest.mock import patch
 
 from pypaimon import CatalogFactory
@@ -27,11 +28,12 @@ from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
 from pypaimon.common.file_io import FileIO
+from pypaimon.common.json_util import JSON
 from pypaimon.common.options.core_options import CoreOptions, MergeEngine
 from pypaimon.common.options.options import Options
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         MapType, MultisetType, RowType, VectorType)
-from pypaimon.schema.default_value import validate_default_value
+from pypaimon.schema.default_value import convert_default_value, validate_default_value
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import (RemoveOption, SchemaChange, SetOption,
                                            UpdateColumnDefaultValue)
@@ -589,6 +591,49 @@ class TestOptionValidation(unittest.TestCase):
         return Schema(fields=fields, primary_keys=list(primary_keys),
                       options={"bucket": "1" if primary_keys else "-1",
                                "merge-engine": "partial-update", **options})
+
+    def test_create_rejects_empty_sequence_field(self):
+        key = CoreOptions.SEQUENCE_FIELD.key()
+        manager = SchemaManager(self.file_io, self.table_path)
+        with self.assertRaisesRegex(ValueError, r"'sequence\.field' must not be empty"):
+            manager.create_table(self._group_schema({key: ""}))
+        self.assertIsNone(manager.latest())
+
+    def test_alter_rejects_empty_sequence_field(self):
+        key = CoreOptions.SEQUENCE_FIELD.key()
+        manager = SchemaManager(self.file_io, self.table_path)
+        original = manager.create_table(self._group_schema({key: "ts"}))
+
+        with self.assertRaisesRegex(RuntimeError, r"'sequence\.field' must not be empty"):
+            manager.commit_changes([SetOption(key, "")])
+
+        persisted = SchemaManager(self.file_io, self.table_path).latest()
+        self.assertEqual(persisted.id, original.id)
+        self.assertEqual(persisted.options[key], "ts")
+
+    def test_alter_legacy_empty_sequence_field(self):
+        key = CoreOptions.SEQUENCE_FIELD.key()
+        manager = SchemaManager(self.file_io, self.table_path)
+        legacy = TableSchema.from_schema(0, self._group_schema({key: ""}))
+        self.assertTrue(self.file_io.try_to_write_atomic(manager._to_schema_path(0), JSON.to_json(legacy)))
+        self.assertEqual(manager.latest().options[key], "")
+
+        manager.commit_changes([SetOption("write-only", "true")])
+
+        persisted = SchemaManager(self.file_io, self.table_path).latest()
+        self.assertEqual(persisted.id, 1)
+        self.assertEqual(persisted.options["write-only"], "true")
+        self.assertEqual(persisted.options[key], "")
+
+        with self.assertRaisesRegex(RuntimeError, r"'sequence\.field' must not be empty"):
+            manager.commit_changes([SetOption(key, "")])
+        self.assertEqual(SchemaManager(self.file_io, self.table_path).latest().id, 1)
+
+        manager.commit_changes([RemoveOption(key)])
+
+        persisted = SchemaManager(self.file_io, self.table_path).latest()
+        self.assertEqual(persisted.id, 2)
+        self.assertNotIn(key, persisted.options)
 
     def test_create_rejects_invalid_sequence_group_sort_order(self):
         group = "fields.ts.sequence-group"
@@ -1205,6 +1250,20 @@ class TestUpdateColumnDefaultValue(unittest.TestCase):
             self.manager.commit_changes([
                 UpdateColumnDefaultValue(["missing"], "1"),
             ])
+
+    def test_default_dates_outside_datetime_year_range(self):
+        def legacy_weekday(year, month, day):
+            # Python 3.6 computes calendar weekdays directly with datetime.date.
+            return date(year, month, day).weekday()
+
+        with patch('calendar.weekday', side_effect=legacy_weekday):
+            validate_default_value(AtomicType('DATE'), '0000-02-29')
+            timestamp_type = AtomicType('TIMESTAMP(3)')
+            validate_default_value(timestamp_type, '+12345-01-01')
+            self.assertEqual(
+                convert_default_value(timestamp_type, '+12000-02-31'),
+                convert_default_value(timestamp_type, '+12000-02-29'),
+            )
 
     def test_accepts_scalar_defaults_java_accepts(self):
         cases = [

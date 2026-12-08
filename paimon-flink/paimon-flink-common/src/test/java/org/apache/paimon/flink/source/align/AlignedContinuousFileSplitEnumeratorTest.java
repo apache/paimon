@@ -34,8 +34,10 @@ import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.source.DataFilePlan;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.StreamTableScan;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -54,6 +56,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 
 import static org.apache.paimon.io.DataFileTestUtils.row;
@@ -207,6 +210,40 @@ public class AlignedContinuousFileSplitEnumeratorTest
                         new Condition<>(consumer -> consumer.nextSnapshot() == 3L, "condition"));
     }
 
+    @Test
+    public void testScanLimitResetsAfterAlignedCheckpoint() throws Exception {
+        TreeMap<Long, TableScan.Plan> plans = new TreeMap<>();
+        for (long snapshotId = 1; snapshotId <= 2; snapshotId++) {
+            DataSplit split = createDataSplit(snapshotId, 0, Collections.emptyList());
+            plans.put(snapshotId, new DataFilePlan(Collections.singletonList(split)));
+        }
+        TestingAsyncSplitEnumeratorContext<FileStoreSourceSplit> context =
+                new TestingAsyncSplitEnumeratorContext<>(1);
+        context.registerReader(0, "test-host");
+        AlignedContinuousFileSplitEnumerator enumerator =
+                new Builder()
+                        .setSplitEnumeratorContext(context)
+                        .setScan(new MockScan(plans))
+                        .setMaxSnapshotCount(1)
+                        .build();
+        enumerator.start();
+        scanNextSnapshot(context);
+        enumerator.handleSplitRequest(0, "test-host");
+        assertThat(enumerator.snapshotState(1L).currentSnapshotId()).isEqualTo(2L);
+        context.getSplitAssignments().clear();
+
+        enumerator.handleSplitRequest(0, "test-host");
+        scanNextSnapshot(context);
+        assertThat(context.getSplitAssignments()).isEmpty();
+
+        enumerator.notifyCheckpointComplete(1L);
+        scanNextSnapshot(context);
+        assertThat(context.getSplitAssignments()).containsOnlyKeys(0);
+        assertThat(toDataSplits(context.getSplitAssignments().get(0).getAssignedSplits()))
+                .extracting(DataSplit::snapshotId)
+                .containsExactly(2L);
+    }
+
     private static class Builder {
         private SplitEnumeratorContext<FileStoreSourceSplit> context;
         private Collection<FileStoreSourceSplit> initialSplits = Collections.emptyList();
@@ -215,6 +252,7 @@ public class AlignedContinuousFileSplitEnumeratorTest
         private StreamTableScan scan;
 
         private long timeout = 30000L;
+        private int maxSnapshotCount = -1;
 
         public Builder setSplitEnumeratorContext(
                 SplitEnumeratorContext<FileStoreSourceSplit> context) {
@@ -242,6 +280,11 @@ public class AlignedContinuousFileSplitEnumeratorTest
             return this;
         }
 
+        public Builder setMaxSnapshotCount(int maxSnapshotCount) {
+            this.maxSnapshotCount = maxSnapshotCount;
+            return this;
+        }
+
         public AlignedContinuousFileSplitEnumerator build() {
             return new AlignedContinuousFileSplitEnumerator(
                     context,
@@ -253,7 +296,7 @@ public class AlignedContinuousFileSplitEnumeratorTest
                     timeout,
                     10,
                     false,
-                    -1,
+                    maxSnapshotCount,
                     10);
         }
     }

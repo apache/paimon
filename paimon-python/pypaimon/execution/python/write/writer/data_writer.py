@@ -463,7 +463,7 @@ class DataWriter(ABC):
                     value_stats_cols=collector.columns)
 
     def _file_value_stats_collector(self, data, is_changelog=False):
-        fields = (self.table.fields if self.table.is_primary_key_table else
+        fields = (self.table.table_schema.data_file_fields(None) if self.table.is_primary_key_table else
                   PyarrowFieldParser.to_paimon_schema(data.schema))
         return self._value_stats_collector(fields, is_changelog)
 

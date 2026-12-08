@@ -17,7 +17,7 @@
 
 from typing import Dict, List, Optional, Set
 
-from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate import ARRAY_METHODS, Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.schema.data_types import AtomicType, DataField
 
@@ -26,7 +26,9 @@ _UNSAFE_ARROW_FILTER_METHODS = frozenset([
     'endsWith',
     'contains',
     'like',
-])
+    'notLike',
+    'isNaN',
+]) | ARRAY_METHODS
 
 _FLOATING_POINT_TYPES = frozenset(['FLOAT', 'DOUBLE'])
 
@@ -187,6 +189,14 @@ def _get_all_fields(predicate: Predicate) -> Set[str]:
     return predicate_field_names(predicate)
 
 
+def has_array_predicate(predicate):
+    if predicate is None:
+        return False
+    if predicate.method in ('and', 'or'):
+        return any(has_array_predicate(child) for child in predicate.literals)
+    return predicate.method in ARRAY_METHODS
+
+
 def predicate_supports_arrow_filter(predicate: Optional[Predicate]) -> bool:
     """Whether ``predicate.to_arrow()`` is safe for batch filtering.
 
@@ -194,6 +204,7 @@ def predicate_supports_arrow_filter(predicate: Optional[Predicate]) -> bool:
     isin, but string match compute functions do not accept dataset expressions.
     Predicate.to_arrow() currently falls back to a truthy expression or None for
     those methods, which is safe for file pruning but not for final row filters.
+    NOT LIKE and IS_NAN are evaluated by the row reader.
     """
     if predicate is None:
         return True
