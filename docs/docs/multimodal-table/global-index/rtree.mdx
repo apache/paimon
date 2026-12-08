@@ -63,17 +63,19 @@ Geometry data can be queried through Paimon's Java API or the
 [Spatial predicates in Spark SQL](#spark-sql) described below.
 
 
-The Java SPI writer packs one index file from `BoundingBox` values supplied in
-Hilbert order. Pass `null` for a null geometry and `BoundingBox.empty()` for
-an empty geometry.
+The Java SPI writer packs one index file from `BoundingBox` values. The caller
+orders the source rows by the Hilbert keys of their envelopes before writing.
+`BoundingBox.fromWkb` converts a non-null WKB value to its envelope, including
+an empty envelope for an empty geometry. Pass `null` for a null geometry.
 
 ```java
 GlobalIndexer indexer = GlobalIndexer.create(
         "rtree", Collections.singletonList(geometryField), options);
 GlobalIndexSingleColumnWriter writer =
         (GlobalIndexSingleColumnWriter) indexer.createWriter(fileWriter);
-// Submit one entry for each source row, in Hilbert order.
-writer.write(BoundingBox.of(minX, minY, maxX, maxY), relativeRowId);
+// Repeat for each source row in Hilbert order.
+BoundingBox envelope = wkbGeometry == null ? null : BoundingBox.fromWkb(wkbGeometry);
+writer.write(envelope, relativeRowId);
 List<ResultEntry> files = writer.finish();
 ```
 
