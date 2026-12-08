@@ -37,7 +37,7 @@ import org.apache.paimon.spark.schema.SparkSystemColumns.{BUCKET_COL, ROW_KIND_C
 import org.apache.paimon.spark.sort.TableSorter
 import org.apache.paimon.spark.util.OptionUtils.paimonExtensionEnabled
 import org.apache.paimon.spark.util.SparkRowUtils
-import org.apache.paimon.spark.write.{PaimonDataWrite, WriteHelper, WriteTaskResult}
+import org.apache.paimon.spark.write.{PaimonDataWrite, SparseUpdateSparkWrite, WriteHelper, WriteTaskResult}
 import org.apache.paimon.table.{FileStoreTable, SpecialFields}
 import org.apache.paimon.table.BucketMode._
 import org.apache.paimon.table.sink._
@@ -126,10 +126,12 @@ case class PaimonSparkWriter(
     }
   }
 
-  def write(data: DataFrame): Seq[CommitMessage] = {
-    val sparkSession = data.sparkSession
+  def write(inputData: DataFrame): Seq[CommitMessage] = {
+    val sparkSession = inputData.sparkSession
     val uriReaderFactory = uriReaderFactoryForBlobDescriptor
     import sparkSession.implicits._
+
+    val (data, sparseWriteType) = SparseUpdateSparkWrite.prepareV1Input(table, inputData)
 
     val directPostponeBucketNum =
       if (
@@ -178,7 +180,8 @@ case class PaimonSparkWriter(
         fullCompactionDeltaCommits,
         batchId,
         uriReaderFactory,
-        postponePartitionBucketComputer
+        postponePartitionBucketComputer,
+        sparseWriteType
       )
 
     def sparkParallelism = {
@@ -366,7 +369,7 @@ case class PaimonSparkWriter(
             .bucketKeys()
             .asScala
             .map(tableSchema.fieldNames().indexOf(_))
-            .map(x => col(data.schema.fieldNames(x)))
+            .map(x => col(BucketExpression.quote(data.schema.fieldNames(x))))
             .toSeq
           val args = Seq(
             lit(new CoreOptions(tableSchema.options()).bucketFunctionType().toString),
@@ -588,7 +591,7 @@ case class PaimonSparkWriter(
       .partitionKeys()
       .asScala
       .map(tableSchema.fieldNames().indexOf(_))
-      .map(x => col(inputSchema.fieldNames(x)))
+      .map(x => col(BucketExpression.quote(inputSchema.fieldNames(x))))
       .toSeq
   }
 

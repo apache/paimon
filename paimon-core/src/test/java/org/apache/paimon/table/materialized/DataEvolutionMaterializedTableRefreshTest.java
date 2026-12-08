@@ -74,6 +74,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -577,6 +578,77 @@ public class DataEvolutionMaterializedTableRefreshTest {
                 .containsOnly(entry(0L, 100F), entry(1L, 110F), entry(2L, 120F));
     }
 
+    @ParameterizedTest
+    @EnumSource(CoreOptions.StreamScanMode.class)
+    void testPinnedSnapshotIgnoresInternalStreamScanMode(CoreOptions.StreamScanMode mode)
+            throws Exception {
+        Snapshot first = append(source, event(10, 100, true));
+        append(source, event(11, 110, true));
+        FileStoreTable configured =
+                source.copy(new Options().set(CoreOptions.STREAM_SCAN_MODE, mode).toMap());
+
+        assertThat(readIds(DataEvolutionMaterializedTableRefresh.atSnapshot(configured, first)))
+                .containsExactly(10);
+        assertThat(configured.coreOptions().toConfiguration().get(CoreOptions.STREAM_SCAN_MODE))
+                .isEqualTo(mode);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testQueryRefreshKeepsPinnedRowsAndProgressDuringConcurrentAppend(boolean fileMonitor)
+            throws Exception {
+        append(source, event(10, 100, true));
+        Snapshot pinned = append(source, event(11, 110, true));
+        FileStoreTable input =
+                fileMonitor
+                        ? source.copy(
+                                new Options()
+                                        .set(
+                                                CoreOptions.STREAM_SCAN_MODE,
+                                                CoreOptions.StreamScanMode.FILE_MONITOR)
+                                        .toMap())
+                        : source;
+        FileStoreTable output =
+                createTable("pinned_result", dataEvolutionSchema().column("id", DataTypes.INT()));
+        DataEvolutionMaterializedQueryRefresh refresh =
+                new DataEvolutionMaterializedQueryRefresh(
+                        output,
+                        Collections.singletonList(
+                                new DataEvolutionMaterializedQueryRefresh.Source(
+                                        input, Collections.singletonList("id"))));
+        AtomicBoolean appendDuringRead = new AtomicBoolean(true);
+        DataEvolutionMaterializedQueryRefresh.QueryWriter writer =
+                (inputs, full, sink) -> {
+                    if (appendDuringRead.getAndSet(false)) {
+                        append(source, event(12, 120, true));
+                    }
+                    ReadBuilder read =
+                            inputs.get(0).after().newReadBuilder().withReadType(output.rowType());
+                    if (!full) {
+                        read.withRowRanges(inputs.get(0).ranges());
+                    }
+                    try (RecordReaderIterator<InternalRow> rows =
+                                    new RecordReaderIterator<>(
+                                            read.newRead().createReader(read.newScan().plan()));
+                            BatchTableWrite write =
+                                    sink.writeTable().newBatchWriteBuilder().newWrite()) {
+                        while (rows.hasNext()) {
+                            write.write(rows.next());
+                        }
+                        sink.addFiles(write.prepareCommit());
+                    }
+                };
+        refresh.refresh(writer);
+        assertThat(readIds(output)).containsExactlyInAnyOrder(10, 11);
+        assertThat(latest(output).refreshState().sourceSnapshots())
+                .containsOnly(entry(source.name(), pinned.id()));
+
+        refresh.refresh(writer);
+        assertThat(readIds(output)).containsExactlyInAnyOrder(10, 11, 12);
+        assertThat(latest(output).refreshState().sourceSnapshots())
+                .containsOnly(entry(source.name(), latest(source).id()));
+    }
+
     @Test
     void testQueryRebuildsWhenTheStartingSnapshotExpiresAfterPlanning() throws Exception {
         Snapshot initial = append(source, event(10, 100, true));
@@ -841,6 +913,16 @@ public class DataEvolutionMaterializedTableRefreshTest {
 
     private String sourceId() {
         return source.name();
+    }
+
+    private static List<Integer> readIds(FileStoreTable table) throws Exception {
+        ReadBuilder read = table.newReadBuilder().withReadType(table.rowType().project("id"));
+        List<Integer> values = new ArrayList<>();
+        try (RecordReaderIterator<InternalRow> rows =
+                new RecordReaderIterator<>(read.newRead().createReader(read.newScan().plan()))) {
+            rows.forEachRemaining(row -> values.add(row.getInt(0)));
+        }
+        return values;
     }
 
     private static List<Integer> readIntValues(FileStoreTable table) throws Exception {

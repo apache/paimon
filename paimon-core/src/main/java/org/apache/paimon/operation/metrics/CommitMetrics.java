@@ -76,6 +76,7 @@ public class CommitMetrics {
     public static final String LAST_COMPACTION_INPUT_FILE_SIZE = "lastCompactionInputFileSize";
     public static final String LAST_COMPACTION_OUTPUT_FILE_SIZE = "lastCompactionOutputFileSize";
     public static final String LAST_COMMITTED_SNAPSHOT_ID = "lastCommittedSnapshotId";
+    public static final String LAST_COMMITTED_SCHEMA_ID = "lastCommittedSchemaId";
 
     private void registerGenericCommitMetrics() {
         metricGroup.gauge(
@@ -131,6 +132,9 @@ public class CommitMetrics {
         metricGroup.gauge(
                 LAST_COMMITTED_SNAPSHOT_ID,
                 () -> latestCommit == null ? -1L : latestCommit.getLastCommittedSnapshotId());
+        metricGroup.gauge(
+                LAST_COMMITTED_SCHEMA_ID,
+                () -> latestCommit == null ? -1L : latestCommit.getLastCommittedSchemaId());
     }
 
     public void reportCommit(CommitStats commitStats) {
