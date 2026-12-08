@@ -1645,7 +1645,15 @@ public class DataEvolutionMergeIntoActionITCase extends ActionITCaseBase {
                         + "WITH ('bucket' = '-1', 'row-tracking.enabled' = 'true', "
                         + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true', "
                         + "'sink.parallelism' = '1')");
-        insertInto("dv_target", "(1, 1)", "(2, 2)", "(3, 3)", "(4, 4)");
+        FileStoreTable target = getFileStoreTable("dv_target");
+        BatchWriteBuilder writeBuilder = target.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int id = 1; id <= 4; id++) {
+                write.write(GenericRow.of(id, id));
+            }
+            commit.commit(write.prepareCommit());
+        }
         String filesQuery = "SELECT file_path, first_row_id, record_count FROM `dv_target$files`";
         List<Row> originalFiles = collect(filesQuery);
         assertEquals(1, originalFiles.size());
