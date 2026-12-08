@@ -155,7 +155,8 @@ class _SplitSearchRead(_SearchRead):
         return self._native_reader
 
     def read(self, splits):
-        splits = list(splits)
+        if not isinstance(splits, (list, tuple)):
+            splits = list(splits)
         reader = self._reader_for(splits=splits)
         if reader is not self._native_reader:
             from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
