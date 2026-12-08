@@ -1,0 +1,123 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.table;
+
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.JsonSerdeUtil;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class ArrayFieldPredicateTableTest extends TableTestBase {
+
+    @Override
+    protected Schema schemaDefault() {
+        return Schema.newBuilder()
+                .column("clip_id", DataTypes.STRING())
+                .column("data_revision", DataTypes.BIGINT())
+                .column(
+                        "collection_tag_details",
+                        DataTypes.ARRAY(
+                                DataTypes.ROW(
+                                        DataTypes.FIELD(10, "id", DataTypes.BIGINT()),
+                                        DataTypes.FIELD(11, "key", DataTypes.STRING()),
+                                        DataTypes.FIELD(12, "value", DataTypes.STRING()))))
+                .option("bucket", "-1")
+                .option("row-tracking.enabled", "true")
+                .option("data-evolution.enabled", "true")
+                .build();
+    }
+
+    @Test
+    void filtersClipRevisionsAndPreservesProjectionAcrossSerialization() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        write(
+                table,
+                clip("a", 1, tag(123, "场景", "厨房")),
+                clip("a", 2, tag(456, "场景", "客厅")),
+                clip("b", 1, tag(789, "场景", "客厅"), tag(790, "地点", "厨房")),
+                clip("c", 1, null, tag(123, "场景", "厨房"), tag(123, "场景", "厨房")),
+                GenericRow.of(str("d"), 1L, null),
+                clip("e", 1));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        String tags = "collection_tag_details";
+        Predicate contains = builder.arrayContains(tags + ".id", 123L);
+        Predicate overlaps = builder.arraysOverlap(tags + ".id", Arrays.asList(123L, 789L));
+        Predicate all = builder.arrayContainsAll(tags + ".id", Arrays.asList(789L, 790L));
+        Predicate independent =
+                PredicateBuilder.and(
+                        builder.arrayContains(tags + ".key", str("场景")),
+                        builder.arrayContains(tags + ".value", str("厨房")));
+        assertThat(read(table, contains)).containsExactly("a@1", "c@1");
+        assertThat(read(table, overlaps)).containsExactly("a@1", "b@1", "c@1");
+        assertThat(read(table, all)).containsExactly("b@1");
+        assertThat(read(table, independent)).containsExactly("a@1", "b@1", "c@1");
+        for (Predicate filter : Arrays.asList(contains, overlaps, all, independent)) {
+            List<String> expected = read(table, filter);
+            assertThat(read(table, InstantiationUtil.clone(filter))).isEqualTo(expected);
+            assertThat(
+                            read(
+                                    table,
+                                    JsonSerdeUtil.fromJson(
+                                            JsonSerdeUtil.toJson(filter), Predicate.class)))
+                    .isEqualTo(expected);
+        }
+    }
+
+    private List<String> read(FileStoreTable table, Predicate filter) throws Exception {
+        ReadBuilder builder =
+                table.newReadBuilder().withFilter(filter).withProjection(new int[] {0, 1});
+        List<String> result = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                builder.newRead().executeFilter().createReader(builder.newScan().plan())) {
+            reader.forEachRemaining(row -> result.add(row.getString(0) + "@" + row.getLong(1)));
+        }
+        Collections.sort(result);
+        return result;
+    }
+
+    private static GenericRow clip(String id, long revision, Object... tags) {
+        return GenericRow.of(str(id), revision, new GenericArray(tags));
+    }
+
+    private static GenericRow tag(long id, String key, String value) {
+        return GenericRow.of(id, str(key), str(value));
+    }
+
+    private static BinaryString str(String value) {
+        return BinaryString.fromString(value);
+    }
+}
