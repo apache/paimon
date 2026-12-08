@@ -510,6 +510,74 @@ class GlobalIndexEvaluatorTest {
     }
 
     @Test
+    void testGroupedContainsClipsSparseCandidatesWithoutExpandingRanges() {
+        RowType type =
+                RowType.of(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "text", DataTypes.STRING()));
+        long rowCount = 2_000_000;
+        Range shard = new Range(999_001, 1_000_000);
+        long lastLocalRow = shard.count() - 1;
+        RoaringNavigableMap64 liveRows = new RoaringNavigableMap64();
+        for (long row = 0; row < rowCount; row += 2) {
+            liveRows.add(row);
+        }
+        List<Long> localLiveRows = new ArrayList<>();
+        for (long row = 1; row <= lastLocalRow; row += 2) {
+            localLiveRows.add(row);
+        }
+
+        GlobalIndexReader siblingReader =
+                new StubGlobalIndexReader(
+                        new BitmapOnlyIndexResult(
+                                GlobalIndexResult.fromRange(new Range(0, rowCount - 1)))) {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitGreaterOrEqual(
+                            FieldRef fieldRef, Object literal) {
+                        return CompletableFuture.completedFuture(Optional.of(result));
+                    }
+                };
+        GlobalIndexReader textReader =
+                new StubContainsRefiningGlobalIndexReader() {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsCandidates(
+                            FieldRef fieldRef,
+                            List<Object> literals,
+                            GlobalIndexResult candidates) {
+                        assertThat(candidates.results()).containsExactlyElementsOf(localLiveRows);
+                        return CompletableFuture.completedFuture(
+                                Optional.of(resultOf(1, lastLocalRow)));
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsConjunction(
+                            FieldRef fieldRef,
+                            List<Object> literals,
+                            GlobalIndexResult candidates) {
+                        assertThat(candidates.results()).containsExactly(1L, lastLocalRow);
+                        return CompletableFuture.completedFuture(
+                                Optional.of(resultOf(lastLocalRow)));
+                    }
+                };
+        GlobalIndexReader shardReader =
+                new OffsetGlobalIndexReader(textReader, shard.from, shard.to);
+        PredicateBuilder builder = new PredicateBuilder(type);
+        Predicate predicate =
+                PredicateBuilder.and(
+                        builder.greaterOrEqual(0, 0),
+                        builder.contains(1, BinaryString.fromString("needle")));
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(
+                        type,
+                        id -> Collections.singletonList(id == 0 ? siblingReader : shardReader))) {
+            GlobalIndexEvaluator.Evaluation evaluation =
+                    evaluator.evaluateWithContributingFields(predicate, liveRows).get();
+            assertThat(evaluation.allPredicatesEvaluated()).isTrue();
+            assertThat(evaluation.result().results()).containsExactly(shard.to);
+        }
+    }
+
+    @Test
     void testContainsCoarseIsSkippedWhenExactSiblingIsEmpty() {
         RowType rowType = rowType();
         AtomicInteger coarseCalls = new AtomicInteger();
@@ -1594,6 +1662,33 @@ class GlobalIndexEvaluatorTest {
         assertThat(bitmap.getLongCardinality()).isEqualTo(expected.length);
         for (long val : expected) {
             assertThat(bitmap.contains(val)).isTrue();
+        }
+    }
+
+    private static final class BitmapOnlyIndexResult implements GlobalIndexResult {
+
+        private final RoaringNavigableMap64 rows =
+                new RoaringNavigableMap64() {
+                    @Override
+                    public List<Range> toRangeList() {
+                        throw new AssertionError(
+                                "Grouped CONTAINS candidates must stay compressed");
+                    }
+                };
+
+        private BitmapOnlyIndexResult(GlobalIndexResult result) {
+            rows.or(result.results());
+        }
+
+        @Override
+        public RoaringNavigableMap64 results() {
+            return rows;
+        }
+
+        @Override
+        public GlobalIndexResult and(GlobalIndexResult other) {
+            // Retain the range guard after each candidate intersection.
+            return new BitmapOnlyIndexResult(GlobalIndexResult.super.and(other));
         }
     }
 
