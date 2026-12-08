@@ -17,6 +17,7 @@
 
 import json
 import logging
+import random
 import time
 import urllib.parse
 from abc import ABC, abstractmethod
@@ -25,6 +26,7 @@ from typing import Callable, Dict, Optional, Type, TypeVar
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3 import Retry
+from urllib3.exceptions import InvalidHeader, ProtocolError, ReadTimeoutError
 
 from pypaimon.api.api_response import ErrorResponse
 from pypaimon.api.rest_exception import (AlreadyExistsException,
@@ -175,7 +177,8 @@ class ExponentialRetry:
             'raise_on_status': False,
             'raise_on_redirect': False,
         }
-        retry_methods = ["GET", "HEAD", "PUT", "DELETE", "TRACE", "OPTIONS"]
+        # GET retries are handled above the adapter to regenerate signed headers.
+        retry_methods = ["HEAD", "PUT", "DELETE", "TRACE", "OPTIONS"]
         retry_instance = Retry()
         if hasattr(retry_instance, 'allowed_methods'):
             retry_kwargs['allowed_methods'] = retry_methods
@@ -321,21 +324,21 @@ class HttpClient(RESTClient):
 
     def get(self, path: str, response_type: Type[T],
             rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
-        auth_headers = _get_headers(path, "GET", {}, "", rest_auth_function)
         url = self._get_request_url(path, None)
 
-        return self._execute_request("GET", url, headers=auth_headers,
-                                     response_type=response_type)
+        return self._execute_request(
+            "GET", url, response_type=response_type,
+            headers_factory=lambda: _get_headers(path, "GET", {}, "", rest_auth_function))
 
     def get_with_params(self, path: str, query_params: Dict[str, str],
                         response_type: Type[T],
                         rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
                         *, preserve_encoded_dots: bool = False) -> T:
-        auth_headers = _get_headers(path, "GET", query_params, None, rest_auth_function)
         url = self._get_request_url(path, query_params)
-        return self._execute_request("GET", url, headers=auth_headers,
-                                     response_type=response_type,
-                                     encoded_dot_path=path if preserve_encoded_dots else None)
+        return self._execute_request(
+            "GET", url, response_type=response_type,
+            encoded_dot_path=path if preserve_encoded_dots else None,
+            headers_factory=lambda: _get_headers(path, "GET", query_params, None, rest_auth_function))
 
     def post(self, path: str, body: RESTRequest,
              rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
@@ -403,7 +406,8 @@ class HttpClient(RESTClient):
                          headers: Optional[Dict[str, str]] = None,
                          response_type: Optional[Type[T]] = None,
                          encoded_dot_path: Optional[str] = None,
-                         expected_status: Optional[int] = None) -> T:
+                         expected_status: Optional[int] = None,
+                         headers_factory: Optional[Callable[[], Dict[str, str]]] = None) -> T:
         try:
             start_time = int(time.time() * 1_000_000_000)
             payload = data.encode('utf-8') if data else None
@@ -416,21 +420,56 @@ class HttpClient(RESTClient):
                     for offset, segment in enumerate(reversed(encoded_dot_path.split('/')), start=1)
                     if segment in ('%2E', '%2E%2E')
                 }
-            if encoded_dot_segments:
-                prepared = self.session.prepare_request(requests.Request(method, url, headers=headers, data=payload))
-                prepared_url = urllib.parse.urlsplit(prepared.url)
-                segments = prepared_url.path.split('/')
-                # Requests unescapes encoded dots. Restore only the signed resource segments,
-                # counting from the end so normalization of the base URI remains intact.
-                for offset, segment in encoded_dot_segments.items():
-                    segments[-offset] = segment
-                prepared.url = prepared_url._replace(path='/'.join(segments)).geturl()
-                settings = self.session.merge_environment_settings(prepared.url, {}, None, None, None)
-                response = self.session.send(prepared, timeout=self._timeout,
-                                             allow_redirects=allow_redirects, **settings)
-            else:
-                response = self.session.request(method=method, url=url, data=payload, headers=headers,
-                                                timeout=self._timeout, allow_redirects=allow_redirects)
+            retries = self._MAX_RETRIES if method == "GET" and headers_factory is not None else 0
+            connect_retries = 0
+            for attempt in range(retries + 1):
+                if headers_factory is not None:
+                    headers = headers_factory()
+                try:
+                    if encoded_dot_segments:
+                        prepared = self.session.prepare_request(requests.Request(method, url, headers=headers, data=payload))
+                        prepared_url = urllib.parse.urlsplit(prepared.url)
+                        segments = prepared_url.path.split('/')
+                        # Requests unescapes encoded dots. Restore only the signed resource segments,
+                        # counting from the end so normalization of the base URI remains intact.
+                        for offset, segment in encoded_dot_segments.items():
+                            segments[-offset] = segment
+                        prepared.url = prepared_url._replace(path='/'.join(segments)).geturl()
+                        settings = self.session.merge_environment_settings(prepared.url, {}, None, None, None)
+                        response = self.session.send(prepared, timeout=self._timeout,
+                                                     allow_redirects=allow_redirects, **settings)
+                    else:
+                        response = self.session.request(method=method, url=url, data=payload, headers=headers,
+                                                        timeout=self._timeout, allow_redirects=allow_redirects)
+                except (requests.ConnectionError, requests.Timeout,
+                        requests.exceptions.ChunkedEncodingError) as error:
+                    if attempt == retries or isinstance(error, requests.exceptions.SSLError):
+                        raise
+                    connect_error = isinstance(error, requests.ConnectTimeout) or (
+                        isinstance(error, requests.ConnectionError)
+                        and not (error.args and isinstance(error.args[0], (ProtocolError, ReadTimeoutError))))
+                    if connect_error:
+                        if connect_retries == 2:
+                            raise
+                        delay = random.uniform(0.1, 0.2) * (2 ** connect_retries)
+                        connect_retries += 1
+                    else:
+                        delay = min(2 ** attempt, 64)
+                        delay += random.uniform(0, delay * 0.1)
+                else:
+                    if attempt == retries or response.status_code not in (429, 502, 503, 504):
+                        break
+                    retry_after = response.headers.get('Retry-After')
+                    response.close()
+                    delay = min(2 ** attempt, 64)
+                    if retry_after:
+                        try:
+                            delay = Retry().parse_retry_after(retry_after) or delay
+                        except InvalidHeader:
+                            pass
+                    delay += random.uniform(0, delay * 0.1)
+                self.logger.warning("Retrying REST GET (%d/%d)", attempt + 1, retries)
+                time.sleep(delay)
             duration_ms = (int(time.time() * 1_000_000_000) - start_time) // 1_000_000
             response_request_id = response.headers.get(self.REQUEST_ID_KEY, self.DEFAULT_REQUEST_ID)
 
