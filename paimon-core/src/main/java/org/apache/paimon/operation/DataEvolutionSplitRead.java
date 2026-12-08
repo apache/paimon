@@ -25,6 +25,7 @@ import org.apache.paimon.append.ForceSingleBatchReader;
 import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.casting.CastFieldGetter;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.PartitionInfo;
 import org.apache.paimon.deletionvectors.ApplyDeletionVectorReader;
@@ -450,6 +451,12 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                 // Providers are newest-first within this range. Keep fields from the same
                 // physical file together so the column planner opens that file only once.
                 vectorRange.files.forEach(file -> bunches.add(new DataBunch(file)));
+                if (bunches.isEmpty()) {
+                    // No file supplies a projected field here, and the group's blob files are not
+                    // projected. Emit the row ids with NULL fields without opening any file.
+                    suppliers.add(() -> new RowIdRangesReader(readRanges, readRowType));
+                    continue;
+                }
                 suppliers.add(
                         () ->
                                 createUnionReader(
@@ -2070,6 +2077,68 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             to = Math.max(to, range.to);
         }
         return from > to ? null : new Range(from, to);
+    }
+
+    /** Emits rows of the given ranges holding only row ids, with every other field NULL. */
+    private static class RowIdRangesReader implements RecordReader<InternalRow> {
+
+        private final List<Range> ranges;
+        private final int rowIdIndex;
+        private final int sequenceNumberIndex;
+        private final int fieldCount;
+        private boolean returned;
+
+        private RowIdRangesReader(List<Range> ranges, RowType readRowType) {
+            this.ranges = ranges;
+            this.rowIdIndex = readRowType.getFieldIndex(SpecialFields.ROW_ID.name());
+            this.sequenceNumberIndex =
+                    readRowType.getFieldIndex(SpecialFields.SEQUENCE_NUMBER.name());
+            this.fieldCount = readRowType.getFieldCount();
+        }
+
+        @Nullable
+        @Override
+        public RecordIterator<InternalRow> readBatch() {
+            if (returned) {
+                return null;
+            }
+            returned = true;
+            return new RecordIterator<InternalRow>() {
+                private int rangeIndex = 0;
+                private long nextRowId = ranges.isEmpty() ? 0 : ranges.get(0).from;
+
+                @Nullable
+                @Override
+                public InternalRow next() {
+                    if (rangeIndex >= ranges.size()) {
+                        return null;
+                    }
+                    GenericRow row = new GenericRow(fieldCount);
+                    if (rowIdIndex >= 0) {
+                        row.setField(rowIdIndex, nextRowId);
+                    }
+                    if (sequenceNumberIndex >= 0) {
+                        // Same marker as a blob placeholder row: no file wrote this row.
+                        row.setField(sequenceNumberIndex, -1L);
+                    }
+                    if (nextRowId >= ranges.get(rangeIndex).to) {
+                        rangeIndex++;
+                        if (rangeIndex < ranges.size()) {
+                            nextRowId = ranges.get(rangeIndex).from;
+                        }
+                    } else {
+                        nextRowId++;
+                    }
+                    return row;
+                }
+
+                @Override
+                public void releaseBatch() {}
+            };
+        }
+
+        @Override
+        public void close() {}
     }
 
     /** Files for partial field. */

@@ -896,6 +896,50 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                 "b2@101.0@2");
     }
 
+    @Test
+    public void testIncrementalVectorOnlyReadKeepsRowsWithoutAVectorProvider() throws Exception {
+        // b covers [0, 3] and u only [2, 3]. Projecting u keeps b in the scan to span rows 0 and
+        // 1, but the reader must return those rows with a NULL vector without opening b.
+        createTableWithBlobAndVector();
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("b"), blobs("b0", "b1", "b2", "b3"));
+        updateVectors(2, Collections.singletonList("u"), vectors(12, 2));
+
+        ReadBuilder readBuilder =
+                table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.INCREMENTAL_BETWEEN.key(),
+                                        base + "," + (base + 2)))
+                        .newReadBuilder()
+                        .withReadType(
+                                RowType.of(table.rowType().getField("u"), SpecialFields.ROW_ID));
+        assertVectorRows(
+                readBuilder.newRead().createReader(readBuilder.newScan().plan()),
+                "null@0",
+                "null@1",
+                "12.0@2",
+                "13.0@3");
+
+        ReadBuilder ranged = readBuilder.withRowRanges(Collections.singletonList(new Range(1, 2)));
+        assertVectorRows(
+                ranged.newRead().createReader(ranged.newScan().plan()), "null@1", "12.0@2");
+    }
+
+    private static void assertVectorRows(RecordReader<InternalRow> reader, String... expected)
+            throws IOException {
+        List<String> rows = new ArrayList<>();
+        try (RecordReader<InternalRow> closeable = reader) {
+            closeable.forEachRemaining(
+                    row ->
+                            rows.add(
+                                    (row.isNullAt(0) ? null : row.getVector(0).toFloatArray()[0])
+                                            + "@"
+                                            + row.getLong(1)));
+        }
+        assertThat(rows).containsExactly(expected);
+    }
+
     /** Creates a table (id, b BLOB, u VECTOR) and writes id for rows [0, 3]. */
     private void createTableWithBlobAndVector() throws Exception {
         catalog.createTable(
