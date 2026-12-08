@@ -467,19 +467,25 @@ public class DataEvolutionFileStoreScanTest {
                         "data-e1-0.vector.avro", "data-e1-3.vector.avro", "data-e2-0.vector.avro");
     }
 
-    @Test
-    public void testReadTypePruningKeepsRowIdCoverageOfBlobOnlyGroup() {
-        // A delta of only blob files: b1 backfilled for [0, 3], b2 for [2, 3]. Keeping only b2
-        // would drop rows 0 and 1, so the whole group is kept.
-        schemas.put(0L, TableSchema.create(0L, createSchema("v", "b1", "b2")));
-        List<ManifestEntry> group =
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testReadTypePruningKeepsAnchorCheckForGroupWithBlobFiles(boolean deltaScan) {
+        // A group with a blob file and no normal file has no reader that aligns row ids yet
+        // (#11513), so with deletion vectors it is rejected in every scan, delta scans included.
+        schemas.put(0L, TableSchema.create(0L, createSchema("v", "b1", "e1")));
+        List<ManifestEntry> mixed =
+                Arrays.asList(
+                        singleColumnEntry("data-e1-0.vector.avro", "e1", 5L, 0L, 4L),
+                        singleColumnEntry("data-b1-2.blob", "b1", 6L, 2L, 2L));
+        List<ManifestEntry> blobOnly =
                 Arrays.asList(
                         singleColumnEntry("data-b1-0.blob", "b1", 5L, 0L, 4L),
-                        singleColumnEntry("data-b2-2.blob", "b2", 6L, 2L, 2L));
+                        singleColumnEntry("data-b1-4.blob", "b1", 6L, 4L, 2L));
 
-        assertThat(prune(group, "b2", false, true))
-                .extracting(e -> e.file().fileName())
-                .containsExactlyInAnyOrder("data-b1-0.blob", "data-b2-2.blob");
+        assertThatThrownBy(() -> prune(mixed, "b1", true, deltaScan))
+                .hasMessageContaining("must contain a normal");
+        assertThatThrownBy(() -> prune(blobOnly, "b1", true, deltaScan))
+                .hasMessageContaining("must contain a normal");
     }
 
     /**

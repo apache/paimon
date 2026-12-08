@@ -272,7 +272,9 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
 
         List<List<DataFileMeta>> splitByRowId = mergeRangesAndSort(files);
         for (List<DataFileMeta> needMergeFiles : splitByRowId) {
-            if (needMergeFiles.size() == 1 || readRowType.getFields().isEmpty()) {
+            if (needMergeFiles.size() == 1
+                    || (readRowType.getFields().isEmpty()
+                            && firstFileCoversGroup(needMergeFiles))) {
                 // No need to merge fields, just create a single file reader
                 suppliers.add(
                         () -> {
@@ -386,6 +388,22 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             return reader.transform(partitionRow::replaceRow);
         }
         return reader;
+    }
+
+    /**
+     * Whether the first file of a group holds every row of it. An empty projection reads only that
+     * file to count rows, which fails to count a group of vector-store files that no single file
+     * spans, so such a group goes through the range planner.
+     */
+    private static boolean firstFileCoversGroup(List<DataFileMeta> files) {
+        if (files.stream().noneMatch(file -> isVectorStoreFile(file.fileName()))
+                || files.stream().anyMatch(file -> !isVectorStoreFile(file.fileName()))) {
+            return true;
+        }
+        Range first = files.get(0).nonNullRowIdRange();
+        return files.stream()
+                .map(DataFileMeta::nonNullRowIdRange)
+                .allMatch(range -> first.from <= range.from && range.to <= first.to);
     }
 
     private RecordReader<InternalRow> createReader(IndexedSplit indexedSplit) throws IOException {

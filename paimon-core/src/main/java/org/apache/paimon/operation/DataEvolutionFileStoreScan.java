@@ -291,13 +291,14 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
      * a row-disjoint pre-ALTER group), one file is kept as a row-count representative so the reader
      * can emit the right number of NULL-filled rows. A group without a normal file, which delta
      * scans and scans by file creation time can see, is kept whole unless the files holding read or
-     * filter columns cover all of its row ids.
+     * filter columns cover all of its row ids. This holds only for a group of vector-store files,
+     * whose reader plans by row id range.
      *
      * <p>If Deletion-Vector is enabled, we always keep the oldest normal file for each group as the
      * anchor file to lookup corresponding Deletion Files. A group without a normal file is then
-     * rejected, except in a delta or changelog scan, whose splits attach no deletion files. Without
-     * deletion vectors, the anchor is still kept when the kept files are all blob/vector-store
-     * files, which may cover only part of the group's row-id range.
+     * rejected, except a vector-store-only group in a delta or changelog scan, whose splits attach
+     * no deletion files. Without deletion vectors, the anchor is still kept when the kept files are
+     * all blob/vector-store files, which may cover only part of the group's row-id range.
      */
     private List<ManifestEntry> pruneByReadType(List<ManifestEntry> group) {
         if (readType == null || group.size() <= 1) {
@@ -333,8 +334,13 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             boolean deltaScan,
             Function<ManifestEntry, Set<Integer>> fileFieldIds) {
         boolean hasNormalFile = !group.stream().allMatch(e -> isDedicatedFile(e.file()));
+        // Only a group of vector-store files alone may lack the anchor, because its reader plans
+        // by row id range. A group with blob files has no such reader yet (#10406, #11513).
+        boolean vectorStoreOnly =
+                !hasNormalFile
+                        && group.stream().allMatch(e -> isVectorStoreFile(e.file().fileName()));
         checkState(
-                hasNormalFile || !deletionVectorsEnabled || deltaScan,
+                hasNormalFile || !deletionVectorsEnabled || (deltaScan && vectorStoreOnly),
                 "A data-evolution row range group must contain a normal (non-blob, non-vector-store) anchor file.");
         ManifestEntry anchor =
                 deletionVectorsEnabled && hasNormalFile
@@ -359,9 +365,8 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             }
         }
         // The reader NULL-fills the rows that a read vector column misses in a vector-store-only
-        // group. A group with blob files and no normal file can still fail, drop rows, or put
-        // values on the wrong row ids on read (#10406, #11513).
-        if (!hasNormalFile) {
+        // group.
+        if (vectorStoreOnly) {
             return rowIdCoverage(kept).equals(rowIdCoverage(group)) ? kept : group;
         }
         if (anchor != null && !kept.contains(anchor)) {
@@ -369,6 +374,7 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         }
         if (anchor == null
                 && !kept.isEmpty()
+                && hasNormalFile
                 && kept.stream().allMatch(e -> isDedicatedFile(e.file()))) {
             kept.add(retrieveAnchorFile(group, ManifestEntry::file));
         }

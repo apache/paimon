@@ -689,6 +689,48 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                 .containsExactly("null@null@0", "null@null@1", "null@200.0@2", "null@200.0@3");
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testStreamingCountOverVectorOnlyChangesWithoutAFileCoveringTheGroup(
+            boolean deletionVectors) throws Exception {
+        // embedding covers rows [0, 2] and embedding_v2 covers [2, 3] in one delta, so no single
+        // file spans the group. An empty projection must still count the union, four rows.
+        createTableWithEmbeddingV2(
+                vectorSchema("json")
+                        .option(
+                                CoreOptions.DELETION_VECTORS_ENABLED.key(),
+                                String.valueOf(deletionVectors)));
+        ReadBuilder rowIdBuilder =
+                getTableDefault().newReadBuilder().withReadType(RowType.of(SpecialFields.ROW_ID));
+        ReadBuilder countBuilder = getTableDefault().newReadBuilder().withProjection(new int[0]);
+        StreamTableScan rowIdScan = rowIdBuilder.newStreamScan();
+        StreamTableScan countScan = countBuilder.newStreamScan();
+        rowIdScan.plan();
+        countScan.plan();
+
+        List<CommitMessage> messages =
+                new ArrayList<>(
+                        writeVectors(
+                                0, Collections.singletonList("embedding"), vectorRows(3, 300)));
+        messages.addAll(
+                writeVectors(2, Collections.singletonList("embedding_v2"), vectorRows(2, 200)));
+        commitVectors(messages);
+
+        List<Long> rowIds = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                rowIdBuilder.newRead().createReader(rowIdScan.plan())) {
+            reader.forEachRemaining(row -> rowIds.add(row.getLong(0)));
+        }
+        assertThat(rowIds).containsExactly(0L, 1L, 2L, 3L);
+
+        AtomicInteger count = new AtomicInteger();
+        try (RecordReader<InternalRow> reader =
+                countBuilder.newRead().createReader(countScan.plan())) {
+            reader.forEachRemaining(row -> count.incrementAndGet());
+        }
+        assertThat(count.get()).isEqualTo(4);
+    }
+
     @Test
     public void testFileCreationTimeScanOfVectorOnlyChangesWithDeletionVectorsFailsToPlan()
             throws Exception {
