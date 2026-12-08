@@ -262,6 +262,50 @@ class ConsumerManagerTest(unittest.TestCase):
         # Verify test-backup remains
         self.assertIsNotNone(self.manager.consumer("test-backup"))
 
+    def test_clear_consumers_matches_complete_ids(self):
+        self.manager.reset_consumer("job", Consumer(1))
+        self.manager.reset_consumer("job-backup", Consumer(2))
+        self.manager.reset_consumer("other", Consumer(3))
+
+        self.manager.clear_consumers("job")
+
+        self.assertEqual(self.manager.consumers(), {"job-backup": 2, "other": 3})
+
+    def test_clear_consumers_exclusion_matches_complete_ids(self):
+        self.manager.reset_consumer("job", Consumer(1))
+        self.manager.reset_consumer("job-backup", Consumer(2))
+        self.manager.reset_consumer("other", Consumer(3))
+
+        self.manager.clear_consumers("job.*", "job")
+
+        self.assertEqual(self.manager.consumers(), {"job": 1, "other": 3})
+
+    def test_clear_consumers_with_explicit_prefix_patterns(self):
+        self.manager.reset_consumer("job", Consumer(1))
+        self.manager.reset_consumer("job-backup", Consumer(2))
+        self.manager.reset_consumer("other", Consumer(3))
+
+        self.manager.clear_consumers(".*", "job.*")
+        self.assertEqual(self.manager.consumers(), {"job": 1, "job-backup": 2})
+
+        self.manager.clear_consumers("job.*")
+        self.assertEqual(self.manager.consumers(), {})
+
+    def test_clear_consumers_isolated_by_branch(self):
+        for manager in (self.manager, self.consumer_manager_branch):
+            manager.reset_consumer("job", Consumer(1))
+            manager.reset_consumer("job-backup", Consumer(2))
+
+        self.manager.clear_consumers("job")
+
+        self.assertEqual(self.manager.consumers(), {"job-backup": 2})
+        self.assertEqual(self.consumer_manager_branch.consumers(), {"job": 1, "job-backup": 2})
+
+        self.consumer_manager_branch.clear_consumers("job.*")
+
+        self.assertEqual(self.consumer_manager_branch.consumers(), {})
+        self.assertEqual(self.manager.consumers(), {"job-backup": 2})
+
     def test_with_branch(self):
         """Test with_branch method."""
         # Create consumer on main branch
