@@ -158,10 +158,10 @@ also accepts a bucket assigned upstream.
 
 For append tables, configure `with_write_type()` before the first effective
 write. Empty batches and ignored events do not lock the selection. Row-to-Arrow
-encoding failures before execution starts also leave it configurable. After writing, the same ordered
-selection can be set again, but changing its columns or their order is rejected,
-including after `prepare_commit()` or idle writer cleanup. Create a new writer
-to use a different write type.
+encoding failures before execution starts also leave it configurable. After
+writing, the same ordered selection can be set again, but changing its columns
+or their order is rejected, including after `prepare_commit()` or idle writer
+cleanup. Create a new writer to use a different write type.
 
 Changing `with_blob_consumer()` affects newly created partition/bucket writers.
 Active bucket writers retain their consumer across stream
@@ -194,7 +194,8 @@ write_builder = table.new_batch_write_builder().overwrite({'dt': '2024-01-01'})
 Create the table with `merge-engine=sparse-update`. Batch and stream writers use
 `with_write_type()` to select the top-level columns in the next write. Include
 primary-key and routing columns and every non-nullable column without a default.
-Each writer can change the selection between writes.
+Each writer can change the selection between writes. For other primary-key merge
+engines, `with_write_type()` accepts only the full table schema.
 
 ```python
 table_write.with_write_type(['id', 'city']).write_arrow(pa.table({

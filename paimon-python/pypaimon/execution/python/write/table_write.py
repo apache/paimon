@@ -162,13 +162,15 @@ class PythonTableWrite:
 
     def write_row(self, row):
         values_by_name = self._row_input_values(row)
-        selected = self.file_store_write.write_cols
+        write_cols = self.file_store_write.write_cols
         if self._sparse_update():
-            require_columns(values_by_name, selected if selected is not None else self.table.field_names, "write_row")
-        require_columns(values_by_name, self.table.partition_keys, "write_row")
+            require_columns(values_by_name, write_cols if write_cols is not None else self.table.field_names,
+                            "write_row")
+        else:
+            require_columns(values_by_name, self.table.partition_keys, "write_row")
+            if set(values_by_name) != set(self.table.field_names):
+                write_cols = list(values_by_name)
         from pypaimon.write.row_kind import skip_write_row
-        write_cols = (self.file_store_write.write_cols
-                      if set(values_by_name) == set(self.table.field_names) else list(values_by_name))
         if skip_write_row(self.table, values_by_name, row.get_row_kind(), write_cols):
             return
         partition, bucket = (

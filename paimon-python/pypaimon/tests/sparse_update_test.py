@@ -159,6 +159,21 @@ def test_sparse_update_write_type_requires_routing_columns(tmp_path):
         writer.close()
 
 
+def test_sparse_update_named_row_validates_only_selected_columns(tmp_path):
+    _, table = _create_table(tmp_path)
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        fields = [table.field_dict[name] for name in ('id', 'a', 'c')]
+        writer.with_write_type(['id', 'a']).write_row(GenericRow([1, 21, None], fields))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+
+    assert _read(table.new_read_builder()).to_pydict() == {'id': [1], 'a': [21], 'b': [7], 'c': [8]}
+
+
 def test_sparse_update_postpone_buffers_each_input_projection(tmp_path):
     _, table = _create_table(tmp_path, {'bucket': '-2'}, partitioned=True)
     builder = table.new_postpone_fixed_bucket_write_builder()

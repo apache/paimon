@@ -26,7 +26,6 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate_json_parser import (
     _collect_all_field_refs_from_transform, extract_referenced_fields)
-from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.data.map_shared_shredding import map_selected_keys_field
 from pypaimon.execution.python.read.merge_engine_support import validate_read
 from pypaimon.read.push_down_utils import (
@@ -478,8 +477,7 @@ class PythonTableRead:
             nested_name_paths = list(nested_name_paths) + [
                 [f.name] for f in effective_read_type[len(nested_name_paths):]]
         if read.table.is_primary_key_table and (
-                getattr(split, 'is_streaming', False) or not split.raw_convertible
-                or read.table.options.merge_engine() == MergeEngine.SPARSE_UPDATE):
+                getattr(split, 'is_streaming', False) or not split.raw_convertible):
             inner_read_type = scan_read_type
             outer_extract_name_paths: Optional[List[List[str]]] = None
             if nested_name_paths and any(

@@ -87,7 +87,7 @@ class PrimaryKeyTableSplitGenerator(AbstractSplitGenerator):
             levels = {f.level for f in data_files}
             one_level = len(levels) == 1
 
-            use_optimized_path = self.merge_engine != MergeEngine.SPARSE_UPDATE and raw_convertible and (
+            use_optimized_path = raw_convertible and (
                 self.deletion_vectors_enabled or merge_engine_first_row or one_level
             )
 
