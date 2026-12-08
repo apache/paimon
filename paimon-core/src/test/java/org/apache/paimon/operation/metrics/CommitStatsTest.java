@@ -79,6 +79,7 @@ public class CommitStatsTest {
                         0,
                         0,
                         1,
+                        -1L,
                         -1L);
         assertThat(commitStats.getTableFilesAdded()).isEqualTo(0);
         assertThat(commitStats.getTableFilesDeleted()).isEqualTo(0);
@@ -96,6 +97,7 @@ public class CommitStatsTest {
         assertThat(commitStats.getDuration()).isEqualTo(0);
         assertThat(commitStats.getAttempts()).isEqualTo(1);
         assertThat(commitStats.getLastCommittedSnapshotId()).isEqualTo(-1);
+        assertThat(commitStats.getLastCommittedSchemaId()).isEqualTo(-1);
     }
 
     @Test
@@ -109,7 +111,8 @@ public class CommitStatsTest {
                         3000,
                         1,
                         2,
-                        5L);
+                        5L,
+                        0L);
         assertThat(commitStats.getTableFilesAdded()).isEqualTo(2);
         assertThat(commitStats.getTableFilesDeleted()).isEqualTo(0);
         assertThat(commitStats.getTableFilesAppended()).isEqualTo(2);
@@ -126,6 +129,7 @@ public class CommitStatsTest {
         assertThat(commitStats.getDuration()).isEqualTo(3000);
         assertThat(commitStats.getAttempts()).isEqualTo(2);
         assertThat(commitStats.getLastCommittedSnapshotId()).isEqualTo(5);
+        assertThat(commitStats.getLastCommittedSchemaId()).isEqualTo(0);
     }
 
     @Test
@@ -139,7 +143,8 @@ public class CommitStatsTest {
                         3000,
                         2,
                         2,
-                        10L);
+                        10L,
+                        3L);
         assertThat(commitStats.getTableFilesAdded()).isEqualTo(4);
         assertThat(commitStats.getTableFilesDeleted()).isEqualTo(1);
         assertThat(commitStats.getTableFilesAppended()).isEqualTo(2);
@@ -156,5 +161,6 @@ public class CommitStatsTest {
         assertThat(commitStats.getDuration()).isEqualTo(3000);
         assertThat(commitStats.getAttempts()).isEqualTo(2);
         assertThat(commitStats.getLastCommittedSnapshotId()).isEqualTo(10);
+        assertThat(commitStats.getLastCommittedSchemaId()).isEqualTo(3);
     }
 }

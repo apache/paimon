@@ -405,6 +405,11 @@ Lookup metrics are available for local partial lookup. They are reported at look
             <td>Gauge</td>
             <td>The snapshot ID created by the last commit. -1 if no commit has occurred.</td>
         </tr>
+        <tr>
+            <td>lastCommittedSchemaId</td>
+            <td>Gauge</td>
+            <td>The schema ID recorded in the snapshot created by the last successful commit from this committer. -1 until this committer successfully commits a snapshot. Schema changes are reflected after the next successful snapshot commit.</td>
+        </tr>
     </tbody>
 </table>
 
