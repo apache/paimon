@@ -20,9 +20,12 @@ package org.apache.paimon.vector.index;
 
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.globalindex.AbstractVectorGlobalIndexReader;
+import org.apache.paimon.globalindex.CentroidBatchIndexReader;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidShardFilterReader;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
+import org.apache.paimon.globalindex.GlobalIndexReader;
+import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.ScoreGetter;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.VectorIndexUtils;
@@ -65,7 +68,7 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Routes queries to shard files using row IDs relative to their shared range. */
 final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexReader
-        implements CentroidShardFilterReader {
+        implements CentroidShardFilterReader, CentroidBatchIndexReader {
     private static final int JOINT_OUTER_PROBES = 4;
     private static final int[] NO_CENTERS = new int[0];
 
@@ -181,8 +184,52 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                 files, Collections.singletonList(shard), fieldType, executor, indexType);
     }
 
+    @Override
+    public int[] route(float[] vector, int nprobe) {
+        if (vectorCount == 0) {
+            return NO_CENTERS;
+        }
+        int width = Math.min(nprobe, routing.nlist());
+        return Arrays.stream(model().findNearestCentroids(vector, width))
+                .filter(shards::containsKey)
+                .toArray();
+    }
+
+    @Override
+    public GlobalIndexReader openCentroidShard(int centroidId) {
+        List<CentroidIndexFile> filesForCentroid = shards.get(centroidId);
+        if (filesForCentroid == null) {
+            return null;
+        }
+        if (filesForCentroid.size() == 1 && shardFilter == null) {
+            CentroidIndexFile file = filesForCentroid.get(0);
+            long offset = file.rowIdOffset();
+            return new OffsetGlobalIndexReader(
+                    openShard(file), offset, offset + file.rowRangeSize() - 1);
+        }
+
+        // Reuse the normal per-file filters, row ID translation and top-K merge. The outer
+        // routing step has already selected this centroid, so never widen to other centroids.
+        return new AbstractVectorGlobalIndexReader() {
+            @Override
+            public CompletableFuture<List<Optional<ScoredGlobalIndexResult>>>
+                    visitBatchVectorSearch(BatchVectorSearch batch) {
+                checkArgument(
+                        batch.options().containsKey(CENTROID_NPROBE),
+                        "Explicit centroid.nprobe required.");
+                return search(
+                        Collections.nCopies(batch.vectorCount(), new int[] {centroidId}), batch);
+            }
+
+            @Override
+            public void close() {
+                // Each search round owns and closes its physical readers.
+            }
+        };
+    }
+
     private int initialWidth(VectorSearch query) {
-        String width = query.options().get("centroid.nprobe");
+        String width = query.options().get(CENTROID_NPROBE);
         if ("diskann".equals(indexType) && query.options().containsKey("ivf.nprobe")) {
             throw new IllegalArgumentException(
                     "Use centroid.nprobe for DiskANN outer routing and diskann.l_search for graph search");
@@ -433,7 +480,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
     }
 
     private boolean automatic(VectorSearch query) {
-        return !query.options().containsKey("centroid.nprobe");
+        return !query.options().containsKey(CENTROID_NPROBE);
     }
 
     @Override
@@ -797,7 +844,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
             Route route = plans.get(i);
             if (route.centers.length > 0) {
                 int visited = route.visited.size();
-                if (!batch.options().containsKey("centroid.nprobe")
+                if (!batch.options().containsKey(CENTROID_NPROBE)
                         && visited < routing.nlist()
                         && route.matches.size() < required) {
                     int width = (int) Math.min(routing.nlist(), (long) visited * 2);
