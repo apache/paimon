@@ -96,7 +96,9 @@ public class FileIOUtils {
             writer.flush();
         } catch (Throwable writeFailure) {
             try {
-                out.close();
+                if (out != null) {
+                    out.close();
+                }
             } catch (Throwable closeFailure) {
                 // HDFS can rethrow the same failure from flush and close.
                 ExceptionUtils.firstOrSuppressed(closeFailure, writeFailure);
