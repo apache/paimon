@@ -380,13 +380,19 @@ A Dataset commit can succeed even if its response is lost; recovery returning
 compare them after recovery, with group writes paused:
 
 ```python
+def dataset_ids():
+    table = conn.catalog.get_table("default.robot_merged_datasets")
+    builder = table.new_read_builder().with_projection(["id"])
+    rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    return set(rows["id"].to_pylist())
+
+
 # Before the append.
-before = conn.get_table("robot_merged_datasets").scan().select(["id"]).to_arrow()
+before = dataset_ids()
 
 # After an append error, reopen the Dataset table after recovery.
 conn.recover_lerobot_append("robot_merged")
-after = conn.get_table("robot_merged_datasets").scan().select(["id"]).to_arrow()
-published_ids = set(after["id"].to_pylist()) - set(before["id"].to_pylist())
+published_ids = dataset_ids() - before
 ```
 
 Retry only if `published_ids` is empty. New IDs mean the sources were published;
