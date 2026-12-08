@@ -288,6 +288,117 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
         assertThat(afterExpiry.visibleIn(latest)).isEqualTo(!relocate);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDiscardExpiredCheckpointAfterRollback(boolean advanceAllocation)
+            throws Exception {
+        createTableWithDeletionVectors();
+        FileStoreTable table = getTableDefault();
+        writeRows(table, 0, 3);
+        buildIndex(table, false);
+        writeRows(table, 3, 2);
+        Snapshot append = table.snapshotManager().latestSnapshot();
+        List<ManifestEntry> appendedFiles =
+                table.store()
+                        .newScan()
+                        .withSnapshot(append)
+                        .withKind(ScanMode.DELTA)
+                        .plan()
+                        .files();
+        GlobalIndexVisibilityChecker checker =
+                GlobalIndexVisibilityChecker.create(table, append, appendedFiles);
+
+        writeRows(table, 5, 10);
+        Snapshot discarded = table.snapshotManager().latestSnapshot();
+        assertThat(checker.visibleIn(discarded)).isFalse();
+        table.rollbackTo(append.id());
+        commitDeletionVector(table, appendedFiles.get(0).file(), 0);
+        materializeDeletionVectors(table, table.snapshotManager().latestSnapshot());
+        Snapshot materialized = table.snapshotManager().latestSnapshot();
+        assertThat(materialized.id()).isGreaterThan(discarded.id());
+        assertThat(materialized.nextRowId()).isLessThan(discarded.nextRowId());
+        if (advanceAllocation) {
+            writeRows(table, 15, 10);
+        }
+        Snapshot latest = table.snapshotManager().latestSnapshot();
+        if (advanceAllocation) {
+            assertThat(latest.nextRowId()).isGreaterThan(discarded.nextRowId());
+        }
+        expireAllButLatest(table);
+        assertThat(table.snapshotManager().withoutCache().earliestSnapshotId())
+                .isEqualTo(latest.id());
+
+        assertThat(
+                        GlobalIndexVisibilityChecker.create(table, append, appendedFiles)
+                                .visibleIn(latest))
+                .isFalse();
+        assertThat(checker.visibleIn(latest)).isFalse();
+        buildIndex(table, true);
+        assertThat(checker.visibleIn(table.snapshotManager().latestSnapshot())).isTrue();
+    }
+
+    @Test
+    public void testFollowReplacementAfterPredecessorExpires() throws Exception {
+        createTableWithDeletionVectors();
+        FileStoreTable table = getTableDefault();
+        writeRows(table, 0, 3);
+        buildIndex(table, false);
+        writeRows(table, 3, 2);
+        Snapshot append = table.snapshotManager().latestSnapshot();
+        List<ManifestEntry> appendedFiles =
+                table.store()
+                        .newScan()
+                        .withSnapshot(append)
+                        .withKind(ScanMode.DELTA)
+                        .plan()
+                        .files();
+        GlobalIndexVisibilityChecker checker =
+                GlobalIndexVisibilityChecker.create(table, append, appendedFiles);
+
+        writeRows(table, 5, 2);
+        commitDeletionVector(table, appendedFiles.get(0).file(), 0);
+        Snapshot deleted = table.snapshotManager().latestSnapshot();
+        assertThat(checker.visibleIn(deleted)).isFalse();
+        materializeDeletionVectors(table, deleted);
+        Snapshot materialized = table.snapshotManager().latestSnapshot();
+        buildIndex(table, true);
+        Snapshot indexed = table.snapshotManager().latestSnapshot();
+        expireSnapshots(table, 2);
+        assertThat(table.snapshotManager().withoutCache().earliestSnapshotId())
+                .isEqualTo(materialized.id());
+
+        ManifestEntry anchor = appendedFiles.get(0);
+        assertThat(
+                        table.fileIO()
+                                .exists(
+                                        table.store()
+                                                .pathFactory()
+                                                .createDataFilePathFactory(
+                                                        anchor.partition(), anchor.bucket())
+                                                .toPath(anchor.file())))
+                .isFalse();
+        assertThat(
+                        GlobalIndexVisibilityChecker.create(table, append, appendedFiles)
+                                .visibleIn(indexed))
+                .isTrue();
+        assertThat(checker.visibleIn(indexed)).isTrue();
+
+        // The expired interval does not include later appends.
+        writeRows(table, 7, 1);
+        assertThat(checker.visibleIn(table.snapshotManager().latestSnapshot())).isTrue();
+    }
+
+    private void createTableWithDeletionVectors() throws Exception {
+        createTableDefault();
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.setOption(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"),
+                        SchemaChange.setOption(
+                                CoreOptions.VISIBILITY_CALLBACK_ENABLED.key(), "false")),
+                false);
+    }
+
     @Test
     public void testStopWaitingWhenUnindexedRowsAreRemoved() throws Exception {
         createTableDefault();
@@ -430,7 +541,10 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
                 snapshots.deleteSnapshot(id);
             }
             snapshots.commitEarliestHint(latest.id());
-            assertThat(checker.visibleIn(latest)).isTrue();
+            // Without the checkpoint, the retained history cannot prove which rows relocated.
+            assertThat(checker.visibleIn(latest)).isFalse();
+            buildIndex(table, true);
+            assertThat(checker.visibleIn(table.snapshotManager().latestSnapshot())).isTrue();
         } else {
             buildIndex(table, true);
             assertThat(
@@ -610,9 +724,13 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
     }
 
     private void expireAllButLatest(FileStoreTable table) throws Exception {
+        expireSnapshots(table, 1);
+    }
+
+    private void expireSnapshots(FileStoreTable table, int retained) throws Exception {
         Options retention = new Options();
-        retention.set(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN, 1);
-        retention.set(CoreOptions.SNAPSHOT_NUM_RETAINED_MAX, 1);
+        retention.set(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN, retained);
+        retention.set(CoreOptions.SNAPSHOT_NUM_RETAINED_MAX, retained);
         try (TableCommitImpl commit =
                 table.copy(retention.toMap()).newCommit("visibility-expire")) {
             commit.expireSnapshots();

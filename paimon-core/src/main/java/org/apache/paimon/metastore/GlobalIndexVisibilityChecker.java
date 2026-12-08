@@ -272,7 +272,8 @@ class GlobalIndexVisibilityChecker {
         } catch (FileNotFoundException e) {
             Long earliest = snapshots.earliestSnapshotId();
             if (earliest != null && earliest > checkpoint.id()) {
-                return true;
+                // Once expired, a checkpoint cannot distinguish expiry from rollback and expiry.
+                return false;
             }
             throw e;
         }
