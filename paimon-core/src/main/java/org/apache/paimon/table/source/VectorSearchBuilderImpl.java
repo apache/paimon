@@ -175,10 +175,11 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
     @Override
     public VectorRangeRead newVectorRangeRead(VectorDistanceRange distanceRange) {
         validateSearch();
-        checkArgument(!limitSet, "Vector range search cannot be combined with withLimit().");
+        checkArgument(
+                !limitSet || limit > 0, "withLimit() must be positive for vector range search.");
         checkArgument(
                 vector == null && multiVector == null,
-                "Pass query vectors to VectorRangeRead.searchBatch(); do not set withVector() or withMultiVector().");
+                "Pass query vectors to VectorRangeRead.searchBatch() or searchTopK(); do not set withVector() or withMultiVector().");
         checkNotNull(distanceRange, "Vector distance range must be set.");
         checkNotNull(vectorColumn, "Vector column must be set via withVectorColumn()");
         checkArgument(
@@ -194,6 +195,7 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
                 table,
                 vectorColumn,
                 distanceRange,
+                limitSet ? limit : 0,
                 options,
                 partitionFilter,
                 filter,

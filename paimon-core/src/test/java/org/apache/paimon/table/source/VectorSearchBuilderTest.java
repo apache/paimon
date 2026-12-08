@@ -142,8 +142,8 @@ public class VectorSearchBuilderTest extends TableTestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {0, 2})
-    public void testRangeRejectsExplicitLimit(int limit) throws Exception {
+    @ValueSource(ints = {0, -1})
+    public void testRangeRejectsNonPositiveLimit(int limit) throws Exception {
         catalog.createTable(identifier(), schemaDefault(), false);
         VectorSearchBuilder builder =
                 getTableDefault()
@@ -154,6 +154,11 @@ public class VectorSearchBuilderTest extends TableTestBase {
         assertThatThrownBy(() -> builder.newVectorRangeRead(atMost(1.0)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("withLimit");
+    }
+
+    @Test
+    public void testRangeRejectsBuilderQueryVector() throws Exception {
+        catalog.createTable(identifier(), schemaDefault(), false);
         assertThatThrownBy(
                         () ->
                                 getTableDefault()
@@ -237,6 +242,60 @@ public class VectorSearchBuilderTest extends TableTestBase {
                     });
         }
         assertThat(ids).containsExactly(1);
+    }
+
+    @Test
+    public void testVectorRangeTopKAggregatesTasksAndReadsFromSearchSnapshot() throws Exception {
+        catalog.createTable(
+                identifier(),
+                vectorSchemaBuilder(VECTOR_FIELD_NAME)
+                        .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true")
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        float[][] indexed = {{0, 0}, {2, 0}, {1, 0}, {3, 0}};
+        writeVectors(table, indexed);
+        buildAndCommitIndex(table, indexed);
+        write(
+                table,
+                GenericRow.of(4, new GenericArray(new float[] {1, 0})),
+                GenericRow.of(5, new GenericArray(new float[] {-1, 0})),
+                GenericRow.of(6, new GenericArray(new float[] {4, 0})));
+
+        VectorRangeRead read =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withLimit(2)
+                        .newVectorRangeRead(closed(1, 4));
+        float[][] queries = {{0, 0}, {3, 0}, {6, 0}, {10, 0}};
+        List<VectorRangeRead.Task> tasks = read.plan();
+        assertThat(tasks).hasSize(2);
+        assertThatThrownBy(
+                        () -> read.searchBatch(tasks.get(0), queries, (query, ids, scores) -> {}))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("searchTopK");
+
+        VectorRangeRead.TopKResult result = read.searchTopK(queries);
+        List<ScoredGlobalIndexResult> matches = result.results();
+        assertThat(matches).hasSize(queries.length);
+        assertThat(matches.get(0).results()).containsExactly(2L, 4L);
+        assertThat(matches.get(1).results()).containsExactly(1L, 6L);
+        assertThat(matches.get(2).results()).containsExactly(6L);
+        assertThat(matches.get(2).scoreGetter().score(6)).isEqualTo(0.2F);
+        assertThat(matches.get(3).results()).isEmpty();
+
+        commitDeletionVectors(table, 2L);
+        assertThat(read.searchTopK(new float[][] {{0, 0}}).results().get(0).results())
+                .containsExactly(4L, 5L);
+        RowType projection = table.rowType().project(Collections.singletonList("id"));
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = read.createTopKReader(result, 0, projection)) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        assertThat(ids).containsExactlyInAnyOrder(2, 4);
+        try (RecordReader<InternalRow> reader = read.createTopKReader(result, 3, projection)) {
+            assertThat(reader.readBatch()).isNull();
+        }
     }
 
     @Test

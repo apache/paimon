@@ -410,10 +410,10 @@ single-vector column. The bounds are finite and inclusive.
 | `VectorDistanceRange.atLeast(min)` | `distance >= min` |
 | `VectorDistanceRange.closed(min, max)` | `min <= distance <= max` |
 
-Results are uncapped and their order is unspecified. Query vectors are passed at execution time to
-`searchBatch`; calling `withVector(...)` or `withLimit(k)` before `newVectorRangeRead` is an error.
-Range search reads a single snapshot (or time-travel target) on a single branch; it rejects branch
-fallback reads and incremental or file-subset scan modes.
+Pass query vectors at execution time. Use `searchBatch` to stream uncapped matches or set a positive
+`withLimit(k)` and use `searchTopK` to select up to `k` matches per query. Range search reads a
+single snapshot (or time-travel target) on a single branch. It rejects branch fallback reads and
+incremental or file-subset scan modes.
 
 Use the distance units of the index metric.
 
@@ -447,6 +447,23 @@ for (VectorRangeRead.Task task : rangeRead.plan()) {
             rows.forEachRemaining(row -> System.out.println(queryIndex + ": " + row.getInt(0)));
         }
     });
+}
+```
+
+To select the nearest matches in the range, set the limit on the builder and call `searchTopK`.
+It searches every planned task locally and ranks the matches by score, breaking ties by smaller
+row ID. It returns one scored row-ID set per query. Use `createTopKReader` to fetch the selected
+rows at the search snapshot. The reader can return rows in any order.
+
+```java
+VectorRangeRead topKRead = table.newVectorSearchBuilder()
+        .withVectorColumn("embedding")
+        .withLimit(10)
+        .newVectorRangeRead(VectorDistanceRange.closed(0.05, 0.2));
+VectorRangeRead.TopKResult result = topKRead.searchTopK(queries);
+
+try (RecordReader<InternalRow> rows = topKRead.createTopKReader(result, 0, projection)) {
+    rows.forEachRemaining(row -> System.out.println(row.getInt(0)));
 }
 ```
 
