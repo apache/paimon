@@ -80,6 +80,8 @@ import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
+import scala.Function2;
+
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_ROW_COUNT_PER_SHARD;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.groupSplitsByRange;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardSplitsByRowRange;
@@ -187,7 +189,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
 
         List<CommitMessage> allMessages = new ArrayList<>();
         GlobalIndexKeyExtractor keyExtractor = indexWriter.keyExtractor();
-        String taskIdField = buildTaskIdFieldName(readType);
+        String taskIdField = buildTaskIdFieldName(spark, readType);
         RowType normalizedReadType =
                 normalizedReadType(readType, taskIdField, indexField, keyExtractor.keyType());
         final int partitionKeyNum = table.partitionKeys().size();
@@ -526,12 +528,17 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         return (int) Math.min(parallelism, maxParallelism);
     }
 
-    private static String buildTaskIdFieldName(RowType readType) {
+    private static String buildTaskIdFieldName(SparkSession spark, RowType readType) {
+        Function2<String, String, Object> resolver = spark.sessionState().conf().resolver();
         String fieldName = BUILD_TASK_ID_FIELD;
-        while (readType.containsField(fieldName)) {
+        while (true) {
+            String candidate = fieldName;
+            if (readType.getFieldNames().stream()
+                    .noneMatch(name -> (boolean) resolver.apply(name, candidate))) {
+                return fieldName;
+            }
             fieldName = "_" + fieldName;
         }
-        return fieldName;
     }
 
     private static RowType normalizedReadType(
