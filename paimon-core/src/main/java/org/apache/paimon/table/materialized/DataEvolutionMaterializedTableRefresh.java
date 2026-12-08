@@ -674,11 +674,11 @@ public final class DataEvolutionMaterializedTableRefresh {
     }
 
     static void validateReadScope(FileStoreTable table, String role) {
+        validateReadOptions(table.coreOptions(), role);
         checkArgument(
                 table instanceof AppendOnlyFileStoreTable,
                 "The materialized table %s must be an append-only table.",
                 role);
-        validateReadOptions(table.coreOptions(), role);
     }
 
     static void validateSource(FileStoreTable source, FileStoreTable target) {

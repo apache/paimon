@@ -55,6 +55,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -193,6 +194,31 @@ public class DataEvolutionMaterializedTableRefreshTest {
                         () ->
                                 DataEvolutionMaterializedTableRefresh.validateReadScope(
                                         fallbackSource, "source"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("The materialized table source must read a single branch.");
+    }
+
+    @Test
+    void testQueryRefreshRejectsCatalogLoadedFallbackSourceWithBranchDiagnostic() throws Exception {
+        FileStoreTable appendTable =
+                createTable("fallback_events", Schema.newBuilder().column("id", DataTypes.INT()));
+        appendTable.createBranch("fallback");
+        Identifier identifier = Identifier.create("db", "fallback_events");
+        catalog.alterTable(
+                identifier,
+                SchemaChange.setOption(CoreOptions.SCAN_FALLBACK_BRANCH.key(), "fallback"),
+                false);
+        FileStoreTable reloaded = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(reloaded).isInstanceOf(FallbackReadFileStoreTable.class);
+
+        assertThatThrownBy(
+                        () ->
+                                new DataEvolutionMaterializedQueryRefresh(
+                                        target,
+                                        Collections.singletonList(
+                                                new DataEvolutionMaterializedQueryRefresh.Source(
+                                                        reloaded,
+                                                        Collections.singletonList("id")))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("The materialized table source must read a single branch.");
     }
