@@ -425,6 +425,7 @@ class HttpClient(RESTClient):
             for attempt in range(retries + 1):
                 if headers_factory is not None:
                     headers = headers_factory()
+                response = None
                 try:
                     if encoded_dot_segments:
                         prepared = self.session.prepare_request(requests.Request(method, url, headers=headers, data=payload))
@@ -435,14 +436,22 @@ class HttpClient(RESTClient):
                         for offset, segment in encoded_dot_segments.items():
                             segments[-offset] = segment
                         prepared.url = prepared_url._replace(path='/'.join(segments)).geturl()
-                        settings = self.session.merge_environment_settings(prepared.url, {}, None, None, None)
+                        settings = self.session.merge_environment_settings(prepared.url, {}, method == "GET", None, None)
                         response = self.session.send(prepared, timeout=self._timeout,
                                                      allow_redirects=allow_redirects, **settings)
                     else:
                         response = self.session.request(method=method, url=url, data=payload, headers=headers,
-                                                        timeout=self._timeout, allow_redirects=allow_redirects)
+                                                        timeout=self._timeout, allow_redirects=allow_redirects,
+                                                        stream=method == "GET")
+                    if method == "GET":
+                        # urllib3 1.x otherwise accepts a truncated Content-Length body.
+                        if response.raw is not None:
+                            response.raw.enforce_content_length = True
+                        _ = response.content
                 except (requests.ConnectionError, requests.Timeout,
                         requests.exceptions.ChunkedEncodingError) as error:
+                    if response is not None:
+                        response.close()
                     if attempt == retries or isinstance(error, requests.exceptions.SSLError):
                         raise
                     connect_error = isinstance(error, requests.ConnectTimeout) or (
