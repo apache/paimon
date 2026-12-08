@@ -1415,9 +1415,14 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
     public void testMetadataComputedColumnInCreatedTableSchema() throws Exception {
         Map<String, String> mySqlConfig = getBasicMySqlConfig();
         mySqlConfig.put("database-name", "metadata");
+        Map<String, String> tableConfig = getBasicTableConfig();
+        // Bucketed append tables need a fixed bucket number and a bucket-key; dynamic bucket
+        // (bucket = -1) does not support bucket-key.
+        tableConfig.put("bucket", "1");
+        tableConfig.put("bucket-key", "k");
         MySqlSyncDatabaseAction action =
                 syncDatabaseActionBuilder(mySqlConfig)
-                        .withTableConfig(getBasicTableConfig())
+                        .withTableConfig(tableConfig)
                         .withMetadataColumn(Collections.singletonList("op_ts"))
                         .withComputedColumnArgs(
                                 Collections.singletonList("dt=date_format(op_ts,yyyy-MM-dd)"))
