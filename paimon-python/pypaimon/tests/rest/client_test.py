@@ -29,9 +29,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
 import requests
+from urllib3.exceptions import ProtocolError
 
 from pypaimon.api.client import HttpClient, _parse_error_response
-from pypaimon.api.rest_exception import RESTException
+from pypaimon.api.rest_exception import (
+    AlreadyExistsException, BadRequestException, ForbiddenException, NoSuchResourceException,
+    NotAuthorizedException, RESTException, ServiceFailureException, ServiceUnavailableException)
 
 
 @contextmanager
@@ -211,6 +214,26 @@ class HttpClientGetRetryTest(unittest.TestCase):
                 if actions[-1] == 'disconnect':
                     self.assertIn('retry wait budget', str(error.exception))
 
+    def test_retry_wait_budget_preserves_transport_cause(self):
+        errors = (requests.ConnectionError(ProtocolError('disconnected')),
+                  requests.ReadTimeout('read timed out'),
+                  requests.exceptions.ChunkedEncodingError('truncated body'))
+        for cause in errors:
+            with self.subTest(cause=type(cause).__name__):
+                client = HttpClient('http://localhost')
+                response = mock.Mock(status_code=503, headers={'Retry-After': '63'}, ok=False)
+                try:
+                    with mock.patch.object(client.session, 'request', side_effect=[response, cause]) as request, \
+                            mock.patch('pypaimon.api.client.random.uniform', return_value=0), \
+                            mock.patch('pypaimon.api.client.time.sleep') as sleep:
+                        with self.assertRaisesRegex(RESTException, 'retry wait budget') as error:
+                            client.get('/v1/config', None, lambda _: {})
+                        self.assertIs(error.exception.get_cause(), cause)
+                        self.assertEqual(request.call_count, 2)
+                        sleep.assert_called_once_with(63)
+                finally:
+                    client.session.close()
+
     def test_retry_jitter_stays_within_wait_budget(self):
         for retry_after in ('60', '64'):
             with self.subTest(retry_after=retry_after), \
@@ -334,7 +357,8 @@ class HttpClientGetRetryTest(unittest.TestCase):
                 thread.join()
 
     def test_connect_and_read_failures_have_bounded_budgets(self):
-        for error, expected in ((requests.ConnectTimeout(), 3), (requests.ReadTimeout(), 6)):
+        for error, expected in ((requests.ConnectTimeout(), 1), (requests.ReadTimeout(), 6),
+                                (requests.ConnectionError(), 3)):
             with self.subTest(error=type(error).__name__):
                 client = HttpClient('http://localhost')
                 try:
@@ -362,17 +386,53 @@ class HttpClientGetRetryTest(unittest.TestCase):
             self.assertEqual(sleep.call_count, 5)
 
     def test_get_does_not_retry_permanent_errors(self):
-        for status in (400, 401, 403, 404):
-            with self.subTest(status=status), flaky_server([status]) as (uri, received), \
+        errors = {400: BadRequestException, 401: NotAuthorizedException, 403: ForbiddenException,
+                  404: NoSuchResourceException, 500: ServiceFailureException}
+        for status, expected in errors.items():
+            for body in ('complete', 'truncated'):
+                with self.subTest(status=status, body=body), \
+                        flaky_server([(status, body, None)],
+                                     {'x-request-id': 'permanent-error'}) as (uri, received), \
+                        mock.patch('pypaimon.api.client.time.sleep') as sleep:
+                    client = HttpClient(uri)
+                    try:
+                        with self.assertRaises(expected) as error:
+                            client.get('/v1/config', None, lambda _: {})
+                        self.assertIn('requestId:permanent-error', str(error.exception))
+                    finally:
+                        client.session.close()
+                    self.assertEqual(len(received), 1)
+                    sleep.assert_not_called()
+
+    def test_retry_logs_include_context_without_query_parameters(self):
+        for action, reason in (('disconnect', 'ConnectionError'), (503, '503')):
+            with self.subTest(action=action), flaky_server([action, 200]) as (uri, _), \
+                    mock.patch('pypaimon.api.client.random.uniform', return_value=0), \
+                    mock.patch('pypaimon.api.client.time.sleep'):
+                client = HttpClient(uri)
+                try:
+                    with self.assertLogs(client.logger, level='WARNING') as logs:
+                        client.get_with_params('/v1/config', {'warehouse': 'private-value'}, None, lambda _: {})
+                    self.assertEqual(len(logs.output), 1)
+                    self.assertIn('/v1/config', logs.output[0])
+                    self.assertIn(reason, logs.output[0])
+                    self.assertIn('waiting 1.000s', logs.output[0])
+                    self.assertNotIn('private-value', logs.output[0])
+                finally:
+                    client.session.close()
+
+    def test_zero_retry_after_uses_backoff(self):
+        for retry_after in ('0', 'Thu, 01 Jan 1970 00:00:00 GMT'):
+            with self.subTest(retry_after=retry_after), \
+                    flaky_server([(503, 'complete', retry_after), 200]) as (uri, _), \
+                    mock.patch('pypaimon.api.client.random.uniform', return_value=0), \
                     mock.patch('pypaimon.api.client.time.sleep') as sleep:
                 client = HttpClient(uri)
                 try:
-                    with self.assertRaises(RESTException):
-                        client.get('/v1/config', None, lambda _: {})
+                    client.get('/v1/config', None, lambda _: {})
+                    sleep.assert_called_once_with(1)
                 finally:
                     client.session.close()
-                self.assertEqual(len(received), 1)
-                sleep.assert_not_called()
 
     def test_get_does_not_retry_invalid_tls_or_json(self):
         client = HttpClient('http://localhost')
@@ -405,8 +465,6 @@ class HttpClientGetRetryTest(unittest.TestCase):
                     client.session.close()
                 self.assertEqual(len(received), 1)
                 sleep.assert_not_called()
-from pypaimon.api.rest_exception import (AlreadyExistsException, NoSuchResourceException,
-                                         ServiceUnavailableException)
 
 
 class HttpClientTest(unittest.TestCase):

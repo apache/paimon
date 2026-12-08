@@ -157,16 +157,9 @@ class ExponentialRetry:
 
     @staticmethod
     def __create_retry_strategy(max_retries: int) -> Retry:
-        # Aligned with the Java client's retry triggers:
-        # - only 429 / 503 responses are retried; 502 / 504 are not,
-        #   because by then the gateway has consumed the request's
-        #   signature nonce, and retrying with the same signed headers is
-        #   rejected with "Specified signature nonce was used already"
-        # - read errors (including read timeouts) are not retried for the
-        #   same reason: the request has likely reached the server
-        # - connect failures are intentionally non-retriable: a connect
-        #   error usually means the host is wrong or the listener is down,
-        #   and burning the budget on it just delays the failure.
+        # Keep native retries limited to the existing 429 / 503 status policy.
+        # GET retries run in HttpClient to regenerate signatures. Transport
+        # retries stay disabled here to avoid reusing headers or stacking budgets.
         retry_kwargs = {
             'total': max_retries,
             'read': 0,
@@ -296,7 +289,8 @@ class HttpClient(RESTClient):
     _CONNECT_TIMEOUT_SECONDS = 180
     _READ_TIMEOUT_SECONDS = 180
     _MAX_RETRIES = 5
-    # Total backoff wait across GET attempts, including jitter.
+    _RETRYABLE_GET_STATUSES = (429, 502, 503, 504)
+    # Total backoff wait, including jitter; excludes time spent in requests.
     _MAX_RETRY_WAIT_SECONDS = 64
 
     def __init__(self, uri: str, user_agent_value: Optional[str] = None):
@@ -410,6 +404,7 @@ class HttpClient(RESTClient):
         delay = min(2 ** attempt, 64)
         if retry_after:
             try:
+                # Zero or expired Retry-After still uses backoff to avoid busy retries.
                 delay = Retry().parse_retry_after(retry_after) or delay
             except InvalidHeader:
                 pass
@@ -444,6 +439,7 @@ class HttpClient(RESTClient):
                     headers = headers_factory()
                 response = None
                 response_body_complete = False
+                last_error = None
                 try:
                     if encoded_dot_segments:
                         prepared = self.session.prepare_request(
@@ -471,15 +467,17 @@ class HttpClient(RESTClient):
                     response_body_complete = True
                 except (requests.ConnectionError, requests.Timeout,
                         requests.exceptions.ChunkedEncodingError) as error:
+                    last_error = error
                     if response is not None:
                         response.close()
-                    if attempt == retries or isinstance(error, requests.exceptions.SSLError):
+                        if not response.ok and response.status_code not in self._RETRYABLE_GET_STATUSES:
+                            break
+                    if attempt == retries or isinstance(error, (requests.ConnectTimeout, requests.exceptions.SSLError)):
                         if response is not None and not response.ok:
                             break
                         raise
-                    connect_error = isinstance(error, requests.ConnectTimeout) or (
-                        isinstance(error, requests.ConnectionError)
-                        and not (error.args and isinstance(error.args[0], (ProtocolError, ReadTimeoutError))))
+                    connect_error = isinstance(error, requests.ConnectionError) and not (
+                        error.args and isinstance(error.args[0], (ProtocolError, ReadTimeoutError)))
                     if connect_error:
                         if connect_retries == 2:
                             raise
@@ -489,7 +487,7 @@ class HttpClient(RESTClient):
                         retry_after = response.headers.get('Retry-After') if response is not None else None
                         delay = self._retry_delay(attempt, retry_after, remaining_wait)
                 else:
-                    if attempt == retries or response.status_code not in (429, 502, 503, 504):
+                    if attempt == retries or response.status_code not in self._RETRYABLE_GET_STATUSES:
                         break
                     retry_after = response.headers.get('Retry-After')
                     response.close()
@@ -498,9 +496,11 @@ class HttpClient(RESTClient):
                     # Keep the received HTTP error's type, body and request ID.
                     if response is not None and not response.ok:
                         break
-                    raise RESTException("REST GET retry wait budget exceeded")
+                    raise RESTException("REST GET retry wait budget exceeded", cause=last_error)
                 remaining_wait -= delay
-                self.logger.warning("Retrying REST GET (%d/%d)", attempt + 1, retries)
+                reason = type(last_error).__name__ if last_error is not None else 'HTTP {}'.format(response.status_code)
+                self.logger.warning("Retrying REST GET %s (%d/%d): %s; waiting %.3fs",
+                                    urllib.parse.urlsplit(url).path, attempt + 1, retries, reason, delay)
                 time.sleep(delay)
             duration_ms = (int(time.time() * 1_000_000_000) - start_time) // 1_000_000
             response_request_id = response.headers.get(self.REQUEST_ID_KEY, self.DEFAULT_REQUEST_ID)
