@@ -19,6 +19,7 @@
 package org.apache.paimon.operation.metrics;
 
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BlobFetchMetricReporter;
 import org.apache.paimon.metrics.Counter;
 import org.apache.paimon.metrics.MetricGroup;
@@ -74,14 +75,14 @@ public class BlobFetchMetrics implements BlobFetchMetricReporter {
     @Nullable private final Counter failedWrittenBytesCounter;
     @Nullable private final Counter http503Counter;
 
-    public BlobFetchMetrics(MetricRegistry registry, String tableName) {
-        this(registry, tableName, false);
+    public BlobFetchMetrics(MetricRegistry registry, Identifier tableIdentifier) {
+        this(registry, tableIdentifier, false);
     }
 
     public BlobFetchMetrics(
-            MetricRegistry registry, String tableName, boolean transferMetricsEnabled) {
+            MetricRegistry registry, Identifier tableIdentifier, boolean transferMetricsEnabled) {
         this.transferMetricsEnabled = transferMetricsEnabled;
-        this.metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableName);
+        this.metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableIdentifier);
         this.totalCounter = metricGroup.counter(BLOB_FETCH_TOTAL);
         this.successCounter = metricGroup.counter(BLOB_FETCH_SUCCESS);
         this.successBytesCounter = metricGroup.counter(BLOB_FETCH_SUCCESS_BYTES);

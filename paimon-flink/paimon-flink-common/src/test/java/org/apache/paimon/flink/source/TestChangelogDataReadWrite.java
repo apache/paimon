@@ -20,6 +20,7 @@ package org.apache.paimon.flink.source;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.codegen.RecordEqualiser;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
@@ -203,7 +204,7 @@ public class TestChangelogDataReadWrite {
                         null,
                         options,
                         EXTRACTOR,
-                        tablePath.getName());
+                        Identifier.create(Identifier.UNKNOWN_DATABASE, tablePath.getName()));
         write.withIgnorePreviousFiles(true);
         RecordWriter<KeyValue> writer = write.createWriterContainer(partition, bucket).writer;
         ((MemoryOwner) writer)

@@ -19,6 +19,7 @@
 package org.apache.paimon.operation.metrics;
 
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.metrics.Counter;
 import org.apache.paimon.metrics.MetricGroup;
 import org.apache.paimon.metrics.MetricRegistry;
@@ -38,8 +39,8 @@ public class PartialLookupMetrics {
     private final Counter lookupCount;
     private final Counter remoteAccessCount;
 
-    public PartialLookupMetrics(MetricRegistry registry, String tableName) {
-        this.metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableName);
+    public PartialLookupMetrics(MetricRegistry registry, Identifier tableIdentifier) {
+        this.metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableIdentifier);
         this.lookupCount = metricGroup.counter(PARTIAL_LOOKUP_COUNT);
         this.remoteAccessCount = metricGroup.counter(PARTIAL_LOOKUP_REMOTE_ACCESS_COUNT);
     }

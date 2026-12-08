@@ -54,9 +54,10 @@ class SparkMetricGroup(
   }
 
   private def register(name: String, value: () => AnyRef): Unit = {
+    // Escape the separator and escape character so distinct identifiers cannot share a path.
     val path = (Seq(groupName) ++ variables.asScala.toSeq.sortBy(_._1).flatMap {
       case (key, variable) => Seq(key, variable)
-    } :+ name).mkString(".")
+    } :+ name).map(_.replace("%", "%25").replace(".", "%2E")).mkString(".")
     val jmxGauge = new CodahaleGauge[AnyRef] {
       override def getValue: AnyRef = value()
     }

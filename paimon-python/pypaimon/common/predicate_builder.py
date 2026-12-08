@@ -17,8 +17,9 @@
 
 from typing import Any, List, Optional
 
-from pypaimon.common.predicate import Predicate
-from pypaimon.schema.data_types import DataField
+from pypaimon.common.like_optimization import try_optimize_like
+from pypaimon.common.predicate import ARRAY_METHODS, ArrayLiterals, Predicate
+from pypaimon.schema.data_types import AtomicType, DataField
 
 
 class PredicateBuilder:
@@ -26,6 +27,7 @@ class PredicateBuilder:
 
     def __init__(self, row_field: List[DataField]):
         self.field_names = [field.name for field in row_field]
+        self._field_types = [field.type for field in row_field]
 
     def _get_field_index(self, field: str) -> int:
         """Get the index of a field in the schema."""
@@ -37,6 +39,8 @@ class PredicateBuilder:
     def _build_predicate(self, method: str, field: str, literals: Optional[List[Any]] = None) -> Predicate:
         """Build a predicate with the given method, field, and literals."""
         index = self._get_field_index(field)
+        if method in ARRAY_METHODS:
+            literals = ArrayLiterals(field, self._field_types[index], literals)
         return Predicate(
             method=method,
             index=index,
@@ -76,6 +80,10 @@ class PredicateBuilder:
         """Create an is-not-null predicate."""
         return self._build_predicate('isNotNull', field)
 
+    def is_nan(self, field: str) -> Predicate:
+        """Match floating-point NaN values."""
+        return self._build_predicate('isNaN', field)
+
     def startswith(self, field: str, pattern_literal: Any) -> Predicate:
         """Create a starts-with predicate."""
         return self._build_predicate('startsWith', field, [pattern_literal])
@@ -87,6 +95,18 @@ class PredicateBuilder:
     def contains(self, field: str, pattern_literal: Any) -> Predicate:
         """Create a contains predicate."""
         return self._build_predicate('contains', field, [pattern_literal])
+
+    def array_contains(self, field: str, element_literal: Any) -> Predicate:
+        """Test whether an array contains the given non-null element."""
+        return self._build_predicate('arrayContains', field, [element_literal])
+
+    def arrays_overlap(self, field: str, element_literals: List[Any]) -> Predicate:
+        """Test whether an array contains any non-null candidate."""
+        return self._build_predicate('arraysOverlap', field, element_literals)
+
+    def array_contains_all(self, field: str, element_literals: List[Any]) -> Predicate:
+        """Test whether a non-null array contains every candidate."""
+        return self._build_predicate('arrayContainsAll', field, element_literals)
 
     def is_in(self, field: str, literals: List[Any]) -> Predicate:
         """Create an in predicate."""
@@ -106,7 +126,21 @@ class PredicateBuilder:
 
     def like(self, field: str, pattern_literal: Any) -> Predicate:
         """Create a SQL LIKE predicate. Supports '%' (any sequence) and '_' (any single char)."""
-        return self._build_predicate('like', field, [pattern_literal])
+        predicate = self._build_predicate('like', field, [pattern_literal])
+        field_type = self._field_types[predicate.index]
+        if not isinstance(pattern_literal, str) or not isinstance(field_type, AtomicType):
+            return predicate
+        if field_type.type.upper().partition('(')[0].strip() in ('STRING', 'CHAR', 'VARCHAR'):
+            optimized = try_optimize_like(pattern_literal)
+            if optimized is not None:
+                method, literal = optimized
+                predicate.method = {'starts_with': 'startsWith', 'ends_with': 'endsWith'}.get(method, method)
+                predicate.literals = [literal]
+        return predicate
+
+    def not_like(self, field: str, pattern_literal: Any) -> Predicate:
+        """Match non-null strings that do not match the SQL LIKE pattern."""
+        return self._build_predicate('notLike', field, [pattern_literal])
 
     @staticmethod
     def and_predicates(predicates: List[Predicate]) -> Optional[Predicate]:

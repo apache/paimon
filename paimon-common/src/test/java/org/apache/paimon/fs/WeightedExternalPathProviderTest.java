@@ -21,6 +21,8 @@ package org.apache.paimon.fs;
 import org.apache.paimon.CoreOptions;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,12 +37,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Tests for {@link WeightedExternalPathProvider}. */
 public class WeightedExternalPathProviderTest {
 
-    @Test
-    public void testEqualWeights() {
+    @ParameterizedTest
+    @ValueSource(ints = {10, 1_000_000_000, Integer.MAX_VALUE})
+    public void testEqualWeights(int weight) {
         int fileNum = 30000;
-        int[] weights = {10, 10, 10};
+        int[] weights = {weight, weight, weight};
         Map<String, Integer> pathCounts = generatePaths(fileNum, weights);
 
+        assertThat(pathCounts)
+                .containsOnlyKeys(
+                        "s3://bucket1/data", "oss://bucket2/data", "hdfs://namenode/data");
         int expectedCount = fileNum / 3;
         for (int count : pathCounts.values()) {
             assertThat(count).isBetween(expectedCount - 1000, expectedCount + 1000);

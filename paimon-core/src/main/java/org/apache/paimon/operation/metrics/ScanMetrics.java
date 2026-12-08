@@ -19,6 +19,7 @@
 package org.apache.paimon.operation.metrics;
 
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.metrics.Histogram;
 import org.apache.paimon.metrics.MetricGroup;
 import org.apache.paimon.metrics.MetricRegistry;
@@ -46,8 +47,8 @@ public class ScanMetrics {
 
     private ScanStats latestScan;
 
-    public ScanMetrics(MetricRegistry registry, String tableName) {
-        metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableName);
+    public ScanMetrics(MetricRegistry registry, Identifier tableIdentifier) {
+        metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableIdentifier);
         metricGroup.gauge(
                 LAST_SCAN_DURATION, () -> latestScan == null ? 0L : latestScan.getDuration());
         durationHistogram = metricGroup.histogram(SCAN_DURATION, HISTOGRAM_WINDOW_SIZE);
@@ -79,6 +80,17 @@ public class ScanMetrics {
     public void reportScan(ScanStats scanStats) {
         latestScan = scanStats;
         durationHistogram.update(scanStats.getDuration());
+    }
+
+    /** Updates the file counts after DIFF planning, keeping the end inventory's scan metrics. */
+    public void reportDiffFileCounts(long additionallySkipped, long resulted) {
+        latestScan =
+                new ScanStats(
+                        latestScan.getDuration(),
+                        latestScan.getScannedSnapshotId(),
+                        latestScan.getScannedManifests(),
+                        latestScan.getSkippedTableFiles() + additionallySkipped,
+                        resulted);
     }
 
     public CacheMetrics getCacheMetrics() {

@@ -20,6 +20,7 @@ package org.apache.paimon.postpone;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
 import org.apache.paimon.disk.IOManager;
@@ -93,9 +94,9 @@ public class PostponeBucketFileStoreWrite extends MemoryFileStoreWrite<KeyValue>
             SnapshotManager snapshotManager,
             FileStoreScan scan,
             CoreOptions options,
-            String tableName,
+            Identifier tableIdentifier,
             @Nullable Integer writeId) {
-        super(snapshotManager, scan, options, partitionType, null, null, null, tableName);
+        super(snapshotManager, scan, options, partitionType, null, null, null, tableIdentifier);
         this.fileIO = fileIO;
         this.pathFactory = pathFactory;
         this.mfFactory = mfFactory;

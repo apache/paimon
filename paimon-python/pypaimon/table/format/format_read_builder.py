@@ -19,7 +19,7 @@ from typing import List, Optional
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.push_down_utils import extract_partition_spec_from_predicate
+from pypaimon.read.push_down_utils import extract_partition_spec_from_predicate, has_array_predicate
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.format.format_table import FormatTable
 from pypaimon.table.format.format_table_scan import FormatTableScan
@@ -34,6 +34,8 @@ class FormatReadBuilder:
         self._partition_filter: Optional[dict] = None
 
     def with_filter(self, predicate: Predicate) -> "FormatReadBuilder":
+        if has_array_predicate(predicate):
+            raise NotImplementedError("Array membership filters require a FileStore table")
         ok = (
             self._partition_filter is None
             and self.table.partition_keys
