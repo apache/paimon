@@ -25,8 +25,8 @@ import org.apache.paimon.spark.commands.SparkDataFileMeta
 import org.apache.paimon.spark.metric.SparkMetricRegistry
 import org.apache.paimon.spark.rowops.PaimonCopyOnWriteScan
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.{FILE_PATH, ROW_ID, SEQUENCE_NUMBER}
-import org.apache.paimon.table.{FileStoreTable, SpecialFields}
-import org.apache.paimon.table.sink.{BatchWriteBuilder, CommitMessage, CommitMessageImpl}
+import org.apache.paimon.table.{BucketMode, FileStoreTable, SpecialFields}
+import org.apache.paimon.table.sink.{BatchWriteBuilder, CommitMessage, CommitMessageImpl, InnerTableCommit}
 import org.apache.paimon.utils.UriReaderFactory
 
 import org.apache.spark.sql.connector.metric.CustomTaskMetric
@@ -130,6 +130,11 @@ abstract class PaimonBatchWriteBase(
     commitStarted = true
     logInfo(s"Committing to table ${table.name()}")
     val batchTableCommit = batchWriteBuilder.newCommit()
+    if (copyOnWriteScan.isDefined && table.bucketMode() == BucketMode.HASH_FIXED) {
+      // A write-only writer of an unordered fixed-bucket append table restores no files, so it
+      // cannot check the bucket number. Check it when committing appended files.
+      batchTableCommit.asInstanceOf[InnerTableCommit].appendCommitCheckConflict(true)
+    }
     batchTableCommit.withMetricRegistry(metricRegistry)
     val operation = operationType.getOrElse(
       if (overwritePartitions.isDefined) Snapshot.Operation.OVERWRITE else Snapshot.Operation.WRITE)

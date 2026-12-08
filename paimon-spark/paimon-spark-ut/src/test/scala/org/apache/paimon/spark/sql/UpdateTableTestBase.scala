@@ -21,6 +21,7 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.{CoreOptions, Snapshot}
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.catalyst.analysis.Update
+import org.apache.paimon.utils.ExceptionUtils
 
 import org.apache.spark.sql.Row
 import org.assertj.core.api.Assertions.{assertThat, assertThatThrownBy}
@@ -477,6 +478,32 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
         val latestSnapshot = table.latestSnapshot().get()
         assert(latestSnapshot.id == before + 1)
         assert(latestSnapshot.commitKind.equals(Snapshot.CommitKind.OVERWRITE))
+      }
+    }
+  }
+
+  test("Paimon update: rewriting a fixed-bucket table after changing bucket number fails") {
+    for (ordered <- Seq(true, false)) {
+      withTable("t") {
+        sql(s"""
+               |CREATE TABLE t (id INT, v INT) TBLPROPERTIES (
+               |  'bucket' = '2',
+               |  'bucket-key' = 'id',
+               |  'bucket-append-ordered' = '$ordered')
+               |""".stripMargin)
+        sql("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60)")
+        sql("ALTER TABLE t SET TBLPROPERTIES ('bucket' = '4')")
+        val table = loadTable("t")
+        assert(table.store().newScan().plan().files().size() == 2)
+        val before = table.latestSnapshot().get().id
+
+        // The rewrite adds files with the new bucket number while the file of the other bucket
+        // stays.
+        val error = intercept[Exception](sql("UPDATE t SET v = 0 WHERE id = 1"))
+        val trace = ExceptionUtils.stringifyException(error)
+        assert(trace.contains("new bucket num 4, but the previous bucket num is 2"), trace)
+        assert(table.latestSnapshot().get().id == before)
+        checkAnswer(sql("SELECT count(*), sum(v) FROM t"), Row(6, 210))
       }
     }
   }
