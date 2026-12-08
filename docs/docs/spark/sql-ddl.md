@@ -403,6 +403,9 @@ ALTER TABLE T REPLACE TAG `TAG-4` AS OF VERSION 2 RETAIN 24 HOURS;
 
 -- Create the tag if missing, or replace it if it exists.
 ALTER TABLE T CREATE OR REPLACE TAG `TAG-5` AS OF VERSION 2 RETAIN 24 HOURS;
+
+-- Without RETAIN, a missing tag uses tag.default-time-retained and an existing tag keeps its retention.
+ALTER TABLE T CREATE OR REPLACE TAG `TAG-5` AS OF VERSION 2;
 ```
 When `tag.automatic-creation` is enabled, only one automatic tag can be created per snapshot.
 
