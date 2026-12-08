@@ -190,7 +190,9 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
 
     /**
      * Builds the computed columns from metadata columns and computed columns defined earlier. No
-     * source table is known yet, so physical fields cannot be referenced.
+     * source table is known yet, so physical fields cannot be referenced. Record-driven sources
+     * such as Kafka expose a table's physical fields only when a record arrives, so a referenced
+     * field that is absent from a record evaluates to null.
      */
     protected void resolveComputedColumns() {
         this.computedColumns =
