@@ -233,7 +233,8 @@ public class DataEvolutionFullTextRead implements FullTextRead {
         RoaringNavigableMap64 matched = new RoaringNavigableMap64();
         if (!decidedByIndex.isEmpty()) {
             Optional<GlobalIndexEvaluator.Evaluation> evaluation =
-                    evaluateWithIndexes(scalarIndexFiles, planSnapshot, prefilterMode, schema);
+                    evaluateWithIndexes(
+                            scalarIndexFiles, planSnapshot, prefilterMode, schema, decidedByIndex);
             if (evaluation.isPresent()) {
                 RoaringNavigableMap64 fromIndex =
                         RoaringNavigableMap64.and(
@@ -274,7 +275,8 @@ public class DataEvolutionFullTextRead implements FullTextRead {
             Set<IndexFileMeta> scalarIndexFiles,
             @Nullable Snapshot planSnapshot,
             GlobalIndexSearchMode prefilterMode,
-            DataEvolutionIndexSchema schema) {
+            DataEvolutionIndexSchema schema,
+            RoaringNavigableMap64 eligibleRows) {
         Optional<DataEvolutionGlobalIndexScanner> optionalScanner =
                 DataEvolutionGlobalIndexScanner.createForScalarFilters(
                         table,
@@ -287,7 +289,7 @@ public class DataEvolutionFullTextRead implements FullTextRead {
             return Optional.empty();
         }
         try (DataEvolutionGlobalIndexScanner scanner = optionalScanner.get()) {
-            return scanner.scanWithCoverage(filter);
+            return scanner.scanWithCoverage(filter, eligibleRows);
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
