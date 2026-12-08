@@ -1732,6 +1732,16 @@ public class CoreOptions implements Serializable {
                             "Level threshold of lookup to generate remote lookup files. "
                                     + "Level files below this threshold will not generate remote lookup files.");
 
+    public static final ConfigOption<Boolean> LOOKUP_REMOTE_POSITION_AND_SEQUENCE_ENABLED =
+            key("lookup.remote-file.position-and-sequence.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Store only sequence-field values alongside row positions in compaction remote lookup files. "
+                                    + "Applies to deduplicate tables with deletion vectors, configured sequence fields, "
+                                    + "no lookup changelog and no record-level expiration. "
+                                    + "This option is to avoid invalidating old remote lookup files for existing tables.");
+
     public static final ConfigOption<Integer> READ_BATCH_SIZE =
             key("read.batch-size")
                     .intType()
@@ -3933,6 +3943,10 @@ public class CoreOptions implements Serializable {
 
     public int lookupRemoteLevelThreshold() {
         return options.get(LOOKUP_REMOTE_LEVEL_THRESHOLD);
+    }
+
+    public boolean lookupRemotePositionAndSequenceEnabled() {
+        return options.get(LOOKUP_REMOTE_POSITION_AND_SEQUENCE_ENABLED);
     }
 
     public double lookupCacheHighPrioPoolRatio() {
