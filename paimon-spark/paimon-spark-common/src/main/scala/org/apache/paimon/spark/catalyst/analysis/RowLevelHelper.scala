@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, BinaryExpression, EqualTo, Expression, ExprId, OuterReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, LogicalPlan, MergeIntoTable, Project, UpdateTable}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.types.{CharType, VarcharType}
 
 trait RowLevelHelper extends SQLConfHelper {
 
@@ -182,5 +183,48 @@ trait RowLevelHelper extends SQLConfHelper {
     }
 
     if (padded.isEmpty) expression else pad(expression)
+  }
+
+  /**
+   * Checks if the condition references a CHAR/VARCHAR partition column. When there are both
+   * partition and non-partition conditions (triggering the row-level path), the partition filter
+   * pushdown would use unpadded values while SELECT uses padded values, causing inconsistency.
+   */
+  protected def hasCharVarcharPartitionCondition(
+      target: LogicalPlan,
+      relation: DataSourceV2Relation,
+      partitionKeys: Seq[String],
+      condition: Expression): Boolean = {
+    val partitionKeySet = partitionKeys.toSet
+    val hasNonPartitionCondition = condition.collectFirst {
+      case a: AttributeReference if !partitionKeySet.exists(conf.resolver(_, a.name)) =>
+        a
+    }.isDefined
+
+    if (!hasNonPartitionCondition) {
+      return false
+    }
+
+    // Find CHAR/VARCHAR partition columns in the condition
+    EliminateSubqueryAliases(target) match {
+      case Project(projectList, child) if child eq relation =>
+        val charVarcharPartitions = projectList
+          .zip(relation.output)
+          .collect {
+            case (alias: Alias, attr)
+                if partitionKeySet.exists(conf.resolver(_, attr.name)) &&
+                  (attr.dataType.isInstanceOf[CharType] ||
+                    attr.dataType.isInstanceOf[VarcharType]) =>
+              attr.exprId
+          }
+          .toSet
+
+        condition.collectFirst {
+          case a: AttributeReference if charVarcharPartitions.contains(a.exprId) =>
+            a
+        }.isDefined
+
+      case _ => false
+    }
   }
 }

@@ -36,7 +36,8 @@ import org.apache.spark.sql.functions.lit
 case class DeleteFromPaimonTableCommand(
     relation: DataSourceV2Relation,
     override val table: FileStoreTable,
-    condition: Expression)
+    condition: Expression,
+    useRowLevelOnly: Boolean = false)
   extends PaimonRowLevelCommand
   with ExpressionHelper
   with SupportsSubquery {
@@ -70,7 +71,9 @@ case class DeleteFromPaimonTableCommand(
   private def performNonPrimaryKeyDelete(sparkSession: SparkSession): Seq[CommitMessage] = {
     val readSnapshot = table.snapshotManager().latestSnapshot()
     // Step1: the candidate data splits which are filtered by Paimon Predicate.
-    val candidateDataSplits = findCandidateDataSplits(condition, relation)
+    // When useRowLevelOnly is true, skip partition filter pushdown to avoid inconsistency
+    // between padded read (SELECT) and unpadded evaluation (DELETE).
+    val candidateDataSplits = findCandidateDataSplits(condition, relation, useRowLevelOnly)
     val dataFilePathToMeta = candidateFileMap(candidateDataSplits)
 
     if (deletionVectorsEnabled) {
