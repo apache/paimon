@@ -294,12 +294,21 @@ class ConsumerManagerTest(unittest.TestCase):
             {"job": 1, "job-backup": 2, "other": 3, "prefix-other": 4},
         )
 
-    def test_clear_consumers_exclusion_matches_complete_ids(self):
+    def test_clear_consumers_preserves_existing_prefix_exclusions(self):
+        self.manager.reset_consumer("prod", Consumer(41))
+        self.manager.reset_consumer("prod-backup", Consumer(42))
+        self.manager.reset_consumer("other", Consumer(43))
+
+        self.manager.clear_consumers(".*", excluding_pattern="prod")
+
+        self.assertEqual(self.manager.consumers(), {"prod": 41, "prod-backup": 42})
+
+    def test_clear_consumers_with_exact_exclusion_pattern(self):
         self.manager.reset_consumer("job", Consumer(1))
         self.manager.reset_consumer("job-backup", Consumer(2))
         self.manager.reset_consumer("other", Consumer(3))
 
-        self.manager.clear_consumers("job.*", "job")
+        self.manager.clear_consumers("job.*", "job$")
 
         self.assertEqual(self.manager.consumers(), {"job": 1, "other": 3})
 
