@@ -207,8 +207,8 @@ For an existing key, an omitted column keeps its stored value. For a new key,
 an omitted column receives its scalar default or NULL. A supplied NULL sets a
 nullable column to NULL, even when the column has a default.
 
-Sparse-update tables use the Python execution path and share the Java file
-format. Python writes produce level-0 files. On deletion-vector tables, set
+The Python backend supports sparse updates with the Java file format. Python
+writes produce level-0 files. On deletion-vector tables, set
 `deletion-vectors.merge-on-read=true` to include those files before Java
 compaction. Python can read changelogs produced by Java `lookup` or
 `full-compaction` writers.

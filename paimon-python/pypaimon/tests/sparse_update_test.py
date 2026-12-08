@@ -32,6 +32,14 @@ from pypaimon.table.row.key_value import KeyValue
 from pypaimon.table.row.row_kind import RowKind
 
 
+pytestmark = [
+    pytest.mark.python_plan,
+    pytest.mark.python_read,
+    pytest.mark.python_write,
+    pytest.mark.python_commit,
+]
+
+
 def _create_table(tmp_path, options=None, partitioned=False):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -70,14 +78,11 @@ def _read(builder, scan=None):
     return builder.new_read().to_arrow(scan.plan().splits())
 
 
-@pytest.mark.execution_defaults
 @pytest.mark.parametrize('file_format,deletion_vectors', [('parquet', False), ('orc', False), ('parquet', True)])
 def test_sparse_update_batch_and_stream(tmp_path, file_format, deletion_vectors):
     _, table = _create_table(tmp_path, {
         'file.format': file_format, 'deletion-vectors.enabled': str(deletion_vectors).lower(),
         'deletion-vectors.merge-on-read': 'true',
-        'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
-        'write.native.enabled': 'true', 'commit.native.enabled': 'true',
     })
     _write(table, _batch(id=[1], a=[10], b=[99], c=[88]))
 

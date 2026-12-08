@@ -1740,21 +1740,16 @@ class CoreOptions:
         return self.options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR, default)
 
     def native_plan_enabled(self, default=None):
-        # The native runtime does not yet implement sparse-update's storage schema.
-        return (self.options.get(CoreOptions.SCAN_NATIVE_PLAN_ENABLED, default)
-                and self.merge_engine() != MergeEngine.SPARSE_UPDATE)
+        return self.options.get(CoreOptions.SCAN_NATIVE_PLAN_ENABLED, default)
 
     def native_read_enabled(self, default=None):
-        return (self.options.get(CoreOptions.READ_NATIVE_ENABLED, default)
-                and self.merge_engine() != MergeEngine.SPARSE_UPDATE)
+        return self.options.get(CoreOptions.READ_NATIVE_ENABLED, default)
 
     def native_commit_enabled(self, default=None):
-        return (self.options.get(CoreOptions.COMMIT_NATIVE_ENABLED, default)
-                and self.merge_engine() != MergeEngine.SPARSE_UPDATE)
+        return self.options.get(CoreOptions.COMMIT_NATIVE_ENABLED, default)
 
     def native_write_enabled(self, default=None):
-        return (self.options.get(CoreOptions.WRITE_NATIVE_ENABLED, default)
-                and self.merge_engine() != MergeEngine.SPARSE_UPDATE)
+        return self.options.get(CoreOptions.WRITE_NATIVE_ENABLED, default)
 
     def changelog_producer(self, default=None):
         return self.options.get(CoreOptions.CHANGELOG_PRODUCER, default)
