@@ -309,6 +309,12 @@ def _parse_decimal(text: str, target_scale: int) -> None:
             "Cannot rescale {} to scale {}".format(text, target_scale))
 
 
+def _days_in_month(year: int, month: int) -> int:
+    # Python 3.6's calendar uses datetime.date, whose years stop at 9999.
+    # Month lengths repeat over a 400-year Gregorian cycle.
+    return monthrange(2000 + year % 400, month)[1]
+
+
 def _parse_date(text: str) -> int:
     if _JAVA_NUMERIC_RE.fullmatch(text):
         return _parse_integral(text, "INT")
@@ -325,7 +331,7 @@ def _parse_date(text: str) -> int:
     year, month, day = values + [1] * (3 - len(values))
     # Java DATE permits year zero, unlike datetime.
     if not (0 <= year <= 9999 and 1 <= month <= 12
-            and 1 <= day <= monthrange(year, month)[1]):
+            and 1 <= day <= _days_in_month(year, month)):
         raise ValueError("Cannot parse {!r} as DATE.".format(text))
     return _date_to_epoch_day(year, month, day)
 
@@ -401,7 +407,7 @@ def _parse_timestamp(text: str):
     year, month, day, hour, minute, second, fraction = match.groups()
     year, month, day = int(year), int(month), int(day)
     _check_timestamp_date(year, month, day)
-    epoch_day = _date_to_epoch_day(year, month, min(day, monthrange(year, month)[1]))
+    epoch_day = _date_to_epoch_day(year, month, min(day, _days_in_month(year, month)))
     if hour is None:
         return epoch_day * 86400, 0
     hour, minute, second = int(hour), int(minute), int(second or "0")
