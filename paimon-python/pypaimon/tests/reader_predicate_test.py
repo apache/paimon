@@ -253,6 +253,86 @@ def _write_timestamp_table(tmp_path, monkeypatch, data, native):
     return table
 
 
+@pytest.fixture(params=['none', 'full'])
+def scalar_predicate_table(tmp_path, monkeypatch, request):
+    from decimal import Decimal
+    from functools import partial
+
+    data = pa.table({
+        'id': pa.array([1, 2, 3], type=pa.int32()), 'name': ['hit'] * 3,
+        'amount': [Decimal('1.10'), Decimal('2.20'), Decimal('3.30')],
+        'ts': pa.array([1000, 1001, 1002], type=pa.timestamp('ns')),
+    })
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('db', False)
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(data.schema, options={
+        'bucket': '-1', 'file.format': 'parquet', 'metadata.stats-mode': request.param,
+        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
+        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
+    }), False)
+    table = catalog.get_table('db.t')
+    monkeypatch.setattr(table.file_io, 'write_parquet', partial(table.file_io.write_parquet, version='2.6'))
+    for batch in (data.slice(0, 2), data.slice(2)):
+        builder = table.new_batch_write_builder()
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            writer.write_arrow(batch)
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+    return table, data, request.param
+
+
+@pytest.mark.parametrize('row_filter', [False, True])
+def test_read_arrow_scalar_literals(scalar_predicate_table, row_filter):
+    table, data, stats = scalar_predicate_table
+    pb = table.new_read_builder().new_predicate_builder()
+    scalar = data.column('id')[1]
+    null = pa.scalar(None, type=pa.int32())
+    equal = pb.equal('id', scalar)
+    for predicate, expected in [
+        (equal, [2]), (pb.equal('id', 2), [2]),
+        (pb.equal('amount', data.column('amount')[1]), [2]),
+        (pb.or_predicates([pb.less_than('id', scalar), equal]), [1, 2]),
+        (pb.is_in('id', [null, scalar]), [2]), (pb.is_not_in('id', [null, scalar]), []),
+        (pb.between('id', scalar, 3), [2, 3]), (pb.not_between('id', 1, scalar), [3]),
+    ]:
+        if row_filter:
+            predicate = pb.and_predicates([predicate, pb.contains('name', pa.scalar('hit'))])
+        read = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+        splits = read.new_scan().plan().splits()
+        if expected == [2]:
+            assert sum(len(split.files) for split in splits) == (1 if stats == 'full' else 2)
+        assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
+        assert [row.get_field(0) for row in read.new_read().to_iterator(splits)] == expected
+    assert equal.literals[0] is scalar
+
+
+@pytest.mark.parametrize('row_filter', [False, True])
+def test_read_timestamp_scalar_literals(scalar_predicate_table, row_filter):
+    table, data, stats = scalar_predicate_table
+    pb = table.new_read_builder().new_predicate_builder()
+    instant = data.column('ts')[1]
+    earliest = pa.DictionaryArray.from_arrays(
+        pa.array([0]), pa.array([-(2 ** 63)], type=pa.timestamp('ns')))[0]
+    for predicate, expected in [
+        (pb.equal('ts', instant), [2]), (pb.greater_or_equal('ts', instant), [2, 3]),
+        (pb.is_in('ts', [instant, pa.scalar(1, type=pa.timestamp('us'))]), [1, 2]),
+        (pb.is_in('ts', [instant, pa.scalar(1000, type=pa.timestamp('ns', 'UTC'))]), [2]),
+        (pb.greater_than('ts', earliest), [1, 2, 3]),
+        (pb.between('ts', instant, data.column('ts')[2]), [2, 3]),
+    ]:
+        if row_filter:
+            predicate = pb.and_predicates([predicate, pb.contains('name', 'hit')])
+        read = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+        splits = read.new_scan().plan().splits()
+        if expected == [2] and stats == 'full':
+            assert sum(len(split.files) for split in splits) == 1
+        assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
+        assert [row.get_field(0) for row in read.new_read().to_iterator(splits)] == expected
+
+
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize('unit,edge', [('ns', -(2 ** 63)), ('ms', 253402300800000)])  # Minimum ns and year 10000.
 def test_array_timestamp_ticks(tmp_path, monkeypatch, unit, edge):
@@ -417,6 +497,28 @@ class ReaderPredicateTest(unittest.TestCase):
         splits: list[Split] = read_builder.new_scan().plan().splits()
         self.assertEqual(len(splits), 1)
         self.assertEqual(splits[0].partition.to_dict().get("pt"), 1003)
+
+    @pytest.mark.python_plan
+    @pytest.mark.python_read
+    def test_arrow_scalar_partition_filter(self):
+        pb = self.table.new_read_builder().new_predicate_builder()
+        scalar = pa.scalar(1003)
+        predicate = pb.equal('pt', scalar)
+        for method in ('with_filter', 'with_partition_filter'):
+            read = self.table.new_read_builder()
+            getattr(read, method)(predicate)
+            splits = read.new_scan().plan().splits()
+            self.assertEqual([s.partition.to_dict()['pt'] for s in splits], [1003])
+            self.assertEqual(read.new_read().to_arrow(splits).column('a').to_pylist(), [3])
+        self.assertIs(predicate.literals[0], scalar)
+
+        stream = self.table.new_stream_read_builder().with_filter(predicate)
+        scan = stream.new_streaming_scan()
+        try:
+            splits = scan.plan().splits()
+            self.assertEqual(stream.new_read().to_arrow(splits).column('a').to_pylist(), [3])
+        finally:
+            scan.close()
 
     def test_trim_predicate(self):
         predicate_builder = self.table.new_read_builder().new_predicate_builder()
