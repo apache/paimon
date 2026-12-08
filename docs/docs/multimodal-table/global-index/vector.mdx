@@ -399,6 +399,64 @@ Search applies the deletion vectors from its query snapshot before selecting
 top-K results, so logical deletes do not require rebuilding the index. Logical
 deletion does not physically remove vectors from existing index files.
 
+## Vector Range Search
+
+Use the Java API to retrieve rows within a distance threshold on a Data Evolution table with a
+single-vector column. The bounds are finite and inclusive.
+
+| Range | Matching distance |
+|---|---|
+| `VectorDistanceRange.atMost(max)` | `distance <= max` |
+| `VectorDistanceRange.atLeast(min)` | `distance >= min` |
+| `VectorDistanceRange.closed(min, max)` | `min <= distance <= max` |
+
+Results are uncapped and their order is unspecified. Query vectors are passed at execution time to
+`searchBatch`; calling `withVector(...)` or `withLimit(k)` before `newVectorRangeRead` is an error.
+Range search reads a single snapshot (or time-travel target) on a single branch; it rejects branch
+fallback reads and incremental or file-subset scan modes.
+
+Use the distance units of the index metric.
+
+| Metric | Distance used for the threshold |
+|---|---|
+| L2 | Squared Euclidean distance. Finite negative distance estimates are treated as zero. |
+| Cosine | `1 - cosine similarity`. Finite distance estimates are clamped to `[0, 2]`. |
+| Inner product | Negative dot product |
+
+The following example uses the cosine index on `embedding` built above. Each task reads from the
+snapshot selected during planning, so engines can distribute tasks to workers. `searchBatch` calls
+back with the zero-based index of the input query and a chunk of up to 4,096 row IDs and scores.
+Use `createBatchReader` when the query also needs table columns.
+
+Range search uses compatible centroid bitmaps for scalar predicates where available.
+Other scalar predicates are evaluated from table data at the task's snapshot, including
+predicates on columns that have standalone scalar global indexes.
+
+```java
+Table table = catalog.getTable(identifier);
+RowType projection = table.rowType().project(Collections.singletonList("id"));
+float[][] queries = {{1.0f, 2.0f, 3.0f}, {3.0f, 2.0f, 1.0f}};
+VectorRangeRead rangeRead = table.newVectorSearchBuilder()
+        .withVectorColumn("embedding")
+        .newVectorRangeRead(VectorDistanceRange.closed(0.05, 0.2));
+
+for (VectorRangeRead.Task task : rangeRead.plan()) {
+    rangeRead.searchBatch(task, queries, (queryIndex, rowIds, scores) -> {
+        try (RecordReader<InternalRow> rows =
+                rangeRead.createBatchReader(task, rowIds, scores, projection)) {
+            rows.forEachRemaining(row -> System.out.println(queryIndex + ": " + row.getInt(0)));
+        }
+    });
+}
+```
+
+Without a table or query search-mode setting, `detail` also searches uncovered rows using their
+original vectors. Set `vector-index.search-mode` to `fast` to restrict the search to index coverage.
+Range search probes all centroid shards and IVF lists and uses exhaustive DiskANN search by default.
+You can set `centroid.nprobe`, `ivf.nprobe`, or `diskann.l_search` to reduce search work. Narrower
+probing can miss matching rows. Quantized indexes use estimated distances, so some rows can
+cross a boundary in either direction even with full probing.
+
 ## Choose an Index Type
 
 | Index type | Layout | When to use it |
@@ -584,7 +642,8 @@ while one on `image_embedding` uses `nlist=512` and trains with half of its non-
 
 ## Search Options
 
-Search-time options are passed with each vector search request:
+The following options and defaults apply to Top-K vector search. See
+[Vector Range Search](#vector-range-search) for range search defaults.
 
 | Option | Default | Description |
 |---|---|---|
@@ -619,7 +678,7 @@ and Python can open and search concurrently for single and batch queries. The
 setting must be a positive integer and defaults to `32`. The number of splits
 also bounds concurrency. Set the option to `1` for serial shard searches.
 
-The setting applies to paimon-vindex and Lumina indexes. Parallel searches
+The setting applies to paimon-vindex and Lumina indexes. Parallel Top-K searches
 preserve score and row-ID tie ordering. Each shard can also use native search
 and I/O threads, so account for those threads and available memory when choosing
 the value. Python raw-vector fallback uses table read parallelism.
