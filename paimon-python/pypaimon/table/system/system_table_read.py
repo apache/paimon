@@ -33,7 +33,7 @@ import pandas
 import pyarrow
 from pyarrow import dataset as pyarrow_dataset
 
-from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_field_units
+from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_field_units, _unwrap_encoded_scalar
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import (
     AtomicType, DataField, PyarrowFieldParser)
@@ -45,22 +45,11 @@ if TYPE_CHECKING:  # pragma: no cover - type-only import
 
 _PREDICATE_NOT_SUPPORTED = "This predicate is not supported on system tables"
 _STRING_PREDICATES = ("startsWith", "endsWith", "contains", "like", "notLike")
-_ENCODED_SCALAR_TYPES = (pyarrow.DictionaryScalar, pyarrow.UnionScalar, pyarrow.ExtensionScalar)
-if hasattr(pyarrow, "RunEndEncodedScalar"):
-    _ENCODED_SCALAR_TYPES += (pyarrow.RunEndEncodedScalar,)
 
 # Value comparisons (equal / greater-than / is-in / ...) have no PyArrow
 # compute kernel for nested columns such as ``$files.write_cols`` or
 # ``$table_indexes.dv_ranges``; only null checks work there.
 _COMPARISON_NEEDS_SCALAR = ("isNull", "isNotNull")
-
-
-def _unwrap_encoded_scalar(value):
-    # as_py() can turn a valid encoded timestamp into pandas.NaT.
-    # Custom extension scalar classes can give their storage a different meaning.
-    while type(value) in _ENCODED_SCALAR_TYPES and value.is_valid:
-        value = value.value
-    return value
 
 
 class SystemTableRead:

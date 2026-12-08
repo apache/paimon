@@ -41,6 +41,17 @@ from pypaimon.table.row.internal_row import InternalRow
 
 
 _TIMESTAMP_UNIT_SCALE = {'s': 9, 'ms': 6, 'us': 3, 'ns': 0}
+_ENCODED_SCALAR_TYPES = (pyarrow.DictionaryScalar, pyarrow.UnionScalar, pyarrow.ExtensionScalar)
+if hasattr(pyarrow, "RunEndEncodedScalar"):
+    _ENCODED_SCALAR_TYPES += (pyarrow.RunEndEncodedScalar,)
+
+
+def _unwrap_encoded_scalar(value):
+    # as_py() can turn a valid encoded timestamp into pandas.NaT.
+    # Custom extension scalar classes can give their storage a different meaning.
+    while type(value) in _ENCODED_SCALAR_TYPES and value.is_valid:
+        value = value.value
+    return value
 
 
 def _combine_arrow_expressions(expressions, combine):
@@ -85,6 +96,59 @@ def _timestamp_literal_in_field_units(value, unit):
     return Decimal((int(nanos < 0), tuple(int(digit) for digit in str(abs(nanos))), -scale))
 
 
+class TimeLiterals(list):
+    """Preserve nanoseconds that datetime.time cannot represent."""
+
+    def __init__(self, values):
+        super().__init__(values)
+        self.nanos = [self.to_nanos(v) if v is not None else None for v in values]
+
+    @staticmethod
+    def to_nanos(value):
+        if isinstance(value, pyarrow.Time64Scalar):
+            # PyArrow 6 does not expose Time64Scalar.value.
+            return value.value if hasattr(value, 'value') else value.cast(pyarrow.int64()).as_py()
+        seconds = (value.hour * 60 + value.minute) * 60 + value.second
+        return (seconds * 1000000 + value.microsecond) * 1000
+
+
+class TimestampLiterals(list):
+    """Keep Arrow timestamps for the reader and reuse exact ticks for Python comparisons."""
+
+    def __init__(self, values, method):
+        super().__init__(values)
+        self._membership = method in ('in', 'notIn')
+        self._ticks = {}
+
+    def in_units(self, unit, aware):
+        key = (unit, aware)
+        if key not in self._ticks:
+            self._ticks[key] = self._convert(unit, aware)
+        return self._ticks[key]
+
+    def _convert(self, unit, aware):
+        ticks = []
+        for value in self:
+            if value is None:
+                ticks.append(None)
+                continue
+            if isinstance(value, pyarrow.TimestampScalar):
+                literal_aware = value.type.tz is not None
+            elif isinstance(value, datetime) and value is not pandas.NaT:
+                literal_aware = value.utcoffset() is not None
+            else:
+                return None
+            if literal_aware != aware:
+                if self._membership:
+                    continue  # A naive timestamp cannot equal an aware one.
+                return None
+            tick = _timestamp_literal_in_field_units(value, unit)
+            if self._membership and not isinstance(tick, int):
+                continue  # A fractional tick cannot equal any stored value.
+            ticks.append(tick)
+        return ticks
+
+
 @dataclass
 class Predicate:
     method: str
@@ -123,6 +187,13 @@ class Predicate:
         field_value = record.get_field(self.index)
         tester = Predicate.testers.get(self.method)
         if tester:
+            if isinstance(self.literals, TimeLiterals) and isinstance(field_value, time):
+                return tester.test_by_value(self.literals.to_nanos(field_value), self.literals.nanos)
+            if (isinstance(self.literals, TimestampLiterals)
+                    and isinstance(field_value, datetime) and field_value is not pandas.NaT):
+                ticks = self.literals.in_units('ns', field_value.utcoffset() is not None)
+                if ticks is not None:
+                    return tester.test_by_value(_timestamp_literal_in_field_units(field_value, 'ns'), ticks)
             return tester.test_by_value(field_value, self.literals)
         raise ValueError(f"Unsupported predicate method: {self.method}")
 
@@ -175,6 +246,17 @@ class Predicate:
 
         tester = Predicate.testers.get(self.method)
         if tester:
+            if isinstance(self.literals, TimeLiterals) and isinstance(min_value, time):
+                return tester.test_by_stats(self.literals.to_nanos(min_value), self.literals.to_nanos(max_value),
+                                            self.literals.nanos)
+            if isinstance(self.literals, TimestampLiterals) and isinstance(min_value, datetime):
+                if min_value is pandas.NaT or max_value is pandas.NaT:
+                    return True
+                ticks = self.literals.in_units('ns', min_value.utcoffset() is not None)
+                if ticks is None:
+                    return True  # Incomparable bounds cannot exclude this file.
+                return tester.test_by_stats(_timestamp_literal_in_field_units(min_value, 'ns'),
+                                            _timestamp_literal_in_field_units(max_value, 'ns'), ticks)
             return tester.test_by_stats(min_value, max_value, self.literals)
         raise ValueError(f"Unsupported predicate method: {self.method}")
 
@@ -251,8 +333,19 @@ class Predicate:
 
         field = pyarrow_dataset.field(self.field)
         literals = self.literals
+        if isinstance(literals, TimeLiterals):
+            time_type = pyarrow.time64('ns')
+            return self._temporal_arrow_expression(field.cast(time_type), time_type, literals.nanos)
         if schema is not None and self.field in schema.names:
             field_type = schema.field(self.field).type
+            if (field_type == pyarrow.time32('ms') and literals
+                    and all(value is None or isinstance(value, time) for value in literals)):
+                # PyArrow 6 requires matching time units. Only widen the column
+                # when a literal would lose precision at millisecond resolution.
+                if any(value is not None and value.microsecond % 1000 for value in literals):
+                    field_type = pyarrow.time64('us')
+                    field = field.cast(field_type)
+                return self._temporal_arrow_expression(field, field_type, literals)
             if (pyarrow.types.is_integer(field_type) and literals
                     and all(value is None or (isinstance(value, int) and not isinstance(value, bool))
                             for value in literals)
@@ -264,19 +357,30 @@ class Predicate:
                 integer_type = pyarrow.decimal128(20, 0)
                 return decimal_arrow_expression(
                     field.cast(integer_type), integer_type, self.method, literals)
-            if (pyarrow.types.is_timestamp(field_type) and literals
-                    and any(getattr(value, 'nanosecond', 0) for value in literals)
-                    and all(value is None or (isinstance(value, datetime)
-                                              and (value.utcoffset() is None) == (field_type.tz is None))
-                            for value in literals)):
+            if pyarrow.types.is_timestamp(field_type) and literals:
                 # Arrow otherwise infers datetime subclasses at microsecond
                 # resolution. Compare exact column units without promoting
                 # wide ms/us columns or companion literals into bounded ns.
                 # Reuse DECIMAL's floor/ceiling and SQL membership semantics.
-                units_type = pyarrow.decimal128(19, 0)
-                return decimal_arrow_expression(
-                    field.cast(pyarrow.int64()).cast(units_type), units_type, self.method,
-                    [_timestamp_literal_in_field_units(value, field_type.unit) for value in literals])
+                ticks = None
+                if isinstance(literals, TimestampLiterals):
+                    ticks = literals.in_units(field_type.unit, field_type.tz is not None)
+                    if ticks is not None:
+                        # Keep the column typed for row-group pruning. A file may use
+                        # finer units, so Arrow must be able to promote the literals safely.
+                        nanos = 10 ** _TIMESTAMP_UNIT_SCALE[field_type.unit]
+                        if all(t is None or (isinstance(t, int) and -2 ** 63 <= t * nanos < 2 ** 63) for t in ticks):
+                            return self._temporal_arrow_expression(field, field_type, ticks)
+                        field = field.cast(field_type)
+                elif (any(getattr(value, 'nanosecond', 0) for value in literals)
+                      and all(value is None or (isinstance(value, datetime)
+                                                and (value.utcoffset() is None) == (field_type.tz is None))
+                              for value in literals)):
+                    ticks = [_timestamp_literal_in_field_units(value, field_type.unit) for value in literals]
+                if ticks is not None:
+                    units_type = pyarrow.decimal128(19, 0)
+                    return decimal_arrow_expression(
+                        field.cast(pyarrow.int64()).cast(units_type), units_type, self.method, ticks)
             if (
                 pyarrow.types.is_decimal(field_type)
                 and literals
@@ -309,6 +413,15 @@ class Predicate:
             return tester.test_by_arrow(field, literals)
 
         raise ValueError("Unsupported predicate method: {}".format(self.method))
+
+    def _temporal_arrow_expression(self, field, field_type, ticks):
+        if self.method in ('in', 'notIn'):
+            if self.method == 'notIn' and None in ticks:
+                return field.is_valid() & field.is_null()
+            matches = field.isin(pyarrow.array(ticks, type=field_type))
+            return (matches if self.method == 'in' else ~matches) & field.is_valid()
+        literals = [pyarrow.scalar(t, type=field_type) for t in ticks]
+        return self.testers[self.method].test_by_arrow(field, literals)
 
 
 class RegisterMeta(ABCMeta):
