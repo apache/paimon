@@ -38,6 +38,7 @@ class TestExponentialRetryStrategy(unittest.TestCase):
         # Connect failures are intentionally non-retriable — see the
         # comment on ``ExponentialRetry.__create_retry_strategy``.
         self.assertEqual(retry.connect, 0)
+        self.assertEqual(retry.other, 0)
         self.assertEqual(retry.status, 5)
         # GET retries must re-sign above the adapter, without nested retry budgets.
         self.assertNotIn("GET", retry.allowed_methods)

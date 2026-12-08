@@ -17,6 +17,10 @@
 
 import unittest
 import socket
+import shutil
+import ssl
+import subprocess
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -31,7 +35,7 @@ from pypaimon.api.rest_exception import RESTException
 
 
 @contextmanager
-def flaky_server(actions):
+def flaky_server(actions, headers=None):
     received = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -50,6 +54,8 @@ def flaky_server(actions):
             self.send_header('Connection', 'close')
             if retry_after is not None:
                 self.send_header('Retry-After', retry_after)
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(b'{' if action == 'truncated' else b'{}')
 
@@ -176,7 +182,7 @@ class HttpClientGetRetryTest(unittest.TestCase):
                     mock.patch('pypaimon.api.client.time.sleep') as sleep:
                 client = HttpClient(uri)
                 try:
-                    with self.assertRaisesRegex(RESTException, 'retry wait budget'):
+                    with self.assertRaises(RESTException):
                         client.get('/v1/config', None, lambda _: {})
                 finally:
                     client.session.close()
@@ -188,6 +194,7 @@ class HttpClientGetRetryTest(unittest.TestCase):
             ([(503, 'complete', '40')], 40),
             ([(503, 'truncated', '40')], 40),
             (['disconnect', (504, 'complete', '64')], 1),
+            ([(503, 'complete', '63'), 'disconnect'], 63),
         ]
         for actions, expected_wait in cases:
             with self.subTest(actions=actions), flaky_server(actions) as (uri, received), \
@@ -195,12 +202,14 @@ class HttpClientGetRetryTest(unittest.TestCase):
                     mock.patch('pypaimon.api.client.time.sleep') as sleep:
                 client = HttpClient(uri)
                 try:
-                    with self.assertRaisesRegex(RESTException, 'retry wait budget'):
+                    with self.assertRaises(RESTException) as error:
                         client.get('/v1/config', None, lambda _: {})
                 finally:
                     client.session.close()
                 self.assertEqual(len(received), 2)
                 sleep.assert_called_once_with(expected_wait)
+                if actions[-1] == 'disconnect':
+                    self.assertIn('retry wait budget', str(error.exception))
 
     def test_retry_jitter_stays_within_wait_budget(self):
         for retry_after in ('60', '64'):
@@ -215,6 +224,71 @@ class HttpClientGetRetryTest(unittest.TestCase):
                     client.session.close()
                 self.assertEqual(len(received), 2)
                 sleep.assert_called_once_with(64)
+
+    def test_wait_budget_preserves_service_error_and_request_id(self):
+        for body in ('complete', 'truncated'):
+            with self.subTest(body=body), \
+                    flaky_server([(503, body, '65'), 200],
+                                 {'x-request-id': 'retry-budget-request'}) as (uri, received), \
+                    mock.patch('pypaimon.api.client.time.sleep') as sleep:
+                client = HttpClient(uri)
+                try:
+                    with mock.patch.object(client.error_handler, 'accept', wraps=client.error_handler.accept) as accept:
+                        with self.assertRaises(ServiceUnavailableException) as error:
+                            client.get('/v1/config', None, lambda _: {})
+                        self.assertIn('requestId:retry-budget-request', str(error.exception))
+                        accept.assert_called_once()
+                        parsed, request_id = accept.call_args[0]
+                        self.assertEqual(parsed.code, 503)
+                        self.assertEqual(request_id, 'retry-budget-request')
+                finally:
+                    client.session.close()
+                self.assertEqual(len(received), 1)
+                sleep.assert_not_called()
+
+    @unittest.skipUnless(shutil.which('openssl'), 'requires openssl')
+    def test_certificate_verification_failure_has_one_handshake(self):
+        handshakes = []
+        with tempfile.TemporaryDirectory() as directory:
+            cert, key = directory + '/cert.pem', directory + '/key.pem'
+            subprocess.run([
+                'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=localhost',
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+
+            class TLSServer(HTTPServer):
+                def get_request(self):
+                    connection, address = super().get_request()
+                    handshakes.append(address)
+                    connection.settimeout(5)
+                    try:
+                        return context.wrap_socket(connection, server_side=True), address
+                    except OSError:
+                        connection.close()
+                        raise
+
+            server = TLSServer(('127.0.0.1', 0), BaseHTTPRequestHandler)
+            thread = threading.Thread(target=server.serve_forever)
+            thread.daemon = True
+            thread.start()
+            client = HttpClient('https://127.0.0.1:{}'.format(server.server_port))
+            client.session.trust_env = False
+            auth = mock.Mock(return_value={})
+            try:
+                with mock.patch('pypaimon.api.client.time.sleep') as sleep:
+                    with self.assertRaises(RESTException) as error:
+                        client.get('/v1/config', None, auth)
+                    self.assertIsInstance(error.exception.get_cause(), requests.exceptions.SSLError)
+                    self.assertEqual(len(handshakes), 1)
+                    auth.assert_called_once()
+                    sleep.assert_not_called()
+            finally:
+                client.session.close()
+                server.shutdown()
+                server.server_close()
+                thread.join()
 
     def test_connect_and_read_failures_have_bounded_budgets(self):
         for error, expected in ((requests.ConnectTimeout(), 3), (requests.ReadTimeout(), 6)):

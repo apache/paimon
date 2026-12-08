@@ -171,6 +171,8 @@ class ExponentialRetry:
             'total': max_retries,
             'read': 0,
             'connect': 0,
+            # allowed_methods does not guard TLS and other transport errors.
+            'other': 0,
             'status': max_retries,
             'backoff_factor': 1,
             'status_forcelist': [429, 503],
@@ -404,7 +406,7 @@ class HttpClient(RESTClient):
         return self.uri
 
     @staticmethod
-    def _retry_delay(attempt: int, retry_after: Optional[str], remaining_wait: float) -> float:
+    def _retry_delay(attempt: int, retry_after: Optional[str], remaining_wait: float) -> Optional[float]:
         delay = min(2 ** attempt, 64)
         if retry_after:
             try:
@@ -412,7 +414,7 @@ class HttpClient(RESTClient):
             except InvalidHeader:
                 pass
         if delay > remaining_wait:
-            raise RESTException("REST GET retry wait budget exceeded")
+            return None
         return delay + random.uniform(0, min(delay * 0.1, remaining_wait - delay))
 
     def _execute_request(self, method: str, url: str,
@@ -441,6 +443,7 @@ class HttpClient(RESTClient):
                 if headers_factory is not None:
                     headers = headers_factory()
                 response = None
+                response_body_complete = False
                 try:
                     if encoded_dot_segments:
                         prepared = self.session.prepare_request(
@@ -465,6 +468,7 @@ class HttpClient(RESTClient):
                         if response.raw is not None:
                             response.raw.enforce_content_length = True
                         _ = response.content
+                    response_body_complete = True
                 except (requests.ConnectionError, requests.Timeout,
                         requests.exceptions.ChunkedEncodingError) as error:
                     if response is not None:
@@ -488,7 +492,10 @@ class HttpClient(RESTClient):
                     retry_after = response.headers.get('Retry-After')
                     response.close()
                     delay = self._retry_delay(attempt, retry_after, remaining_wait)
-                if delay > remaining_wait:
+                if delay is None or delay > remaining_wait:
+                    # Keep the received HTTP error's type, body and request ID.
+                    if response is not None and not response.ok:
+                        break
                     raise RESTException("REST GET retry wait budget exceeded")
                 remaining_wait -= delay
                 self.logger.warning("Retrying REST GET (%d/%d)", attempt + 1, retries)
@@ -504,7 +511,7 @@ class HttpClient(RESTClient):
                 response.status_code,
                 duration_ms
             )
-            response_body_str = response.text if response.text else None
+            response_body_str = response.text if response_body_complete and response.text else None
 
             if not response.ok:
                 error = _parse_error_response(response_body_str, response.status_code)
