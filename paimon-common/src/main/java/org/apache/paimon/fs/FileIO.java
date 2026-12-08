@@ -736,8 +736,7 @@ public interface FileIO extends Serializable, Closeable {
         }
 
         // check access
-        try {
-            FileIO io = fileIO.load(path);
+        try (FileIO io = fileIO.load(path)) {
             io.configure(config);
             io.exists(path);
         } catch (RuntimeException | LinkageError e) {

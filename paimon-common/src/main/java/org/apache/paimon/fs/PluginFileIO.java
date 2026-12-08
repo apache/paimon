@@ -147,6 +147,19 @@ public abstract class PluginFileIO implements FileIO, HadoopOptionsProvider {
         return lazyFileIO;
     }
 
+    @Override
+    public synchronized void close() throws IOException {
+        FileIO toClose = lazyFileIO;
+        lazyFileIO = null;
+        if (toClose != null) {
+            wrap(
+                    () -> {
+                        toClose.close();
+                        return null;
+                    });
+        }
+    }
+
     protected abstract FileIO createFileIO(Path path);
 
     protected abstract ClassLoader pluginClassLoader();
