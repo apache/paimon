@@ -22,12 +22,15 @@ import unittest
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
+import pytest
 
+import pypaimon.multimodal as pm
 from pypaimon.execution.python.read.search.vector_search_read import (
     BatchVectorSearchReadImpl,
     DataEvolutionVectorRead,
     _raw_search_metric,
 )
+from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.tests.vector_search_filter_test import (
     _StubTable, _entry, _field, _install_raw_vector_read_builder)
 from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
@@ -38,6 +41,59 @@ from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolu
 def _scores(result):
     getter = result.score_getter()
     return {row_id: getter(row_id) for row_id in result.results()}
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("category, expected, index_opens", [
+    ("keep", [{"id": 0}], 1),
+    ("absent", [], 0),
+    ("raw", [{"id": 2}], None),
+])
+def test_filtered_ranges_preserve_raw_metric(tmp_path, batch, category, expected, index_opens):
+    pytest.importorskip("paimon_vindex")
+    items = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+        "items",
+        schema=pa.schema({
+            "id": pa.int32(), "category": pa.string(), "embedding": pa.list_(pa.float32(), 2),
+        }),
+        options={
+            "scan.native-plan.enabled": "false",
+            "read.native.enabled": "false",
+            "write.native.enabled": "false",
+            "global-index.row-count-per-shard": "1",
+            "vector-index.search-mode": "full",
+        },
+    )
+    items.add([{"id": 0, "category": "keep", "embedding": [1.0, 0.0]}])
+    items.add([{"id": 1, "category": "skip", "embedding": [0.0, 1.0]}])
+    assert items.create_index("embedding", "ivf-flat", options={
+        "ivf-flat.nlist": "1", "ivf-flat.distance.metric": "cosine",
+    }) == 2
+    items.add([
+        # Cosine prefers id=2. L2 and inner product both prefer id=3.
+        {"id": 2, "category": "raw", "embedding": [0.2, 0.0]},
+        {"id": 3, "category": "raw", "embedding": [1.0, 0.2]},
+    ])
+    items.create_index("category", "btree")
+
+    opened = []
+    open_stream = LocalFileIO.new_input_stream
+
+    def trace_open(file_io, path):
+        if "vector-ivf-flat-global-index-" in str(path):
+            opened.append(path)
+        return open_stream(file_io, path)
+
+    pre_filter = "category = '%s'" % category
+    vector = [1.0, 0.0]
+    with patch.object(LocalFileIO, "new_input_stream", trace_open):
+        query = (items.search_vectors([vector, vector], pre_filter=pre_filter)
+                 if batch else items.search(vector, pre_filter=pre_filter))
+        result = query.limit(1).select("id").to_list()
+
+    assert result == ([expected, expected] if batch else expected)
+    if index_opens is not None:
+        assert len(opened) == index_opens
 
 
 @unittest.skipUnless(importlib.util.find_spec("paimon_vindex"), "paimon-vindex is not installed")

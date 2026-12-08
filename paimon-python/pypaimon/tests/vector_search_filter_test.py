@@ -1081,15 +1081,13 @@ class VectorSearchFilterTest(unittest.TestCase):
                                      [f.file_name for f in raw[0].scalar_index_files])
 
     def test_read_threads_prefilter_bitmap_as_include_row_ids(self):
-        """preFilter bitmap from scanner.scan(filter) must reach each split's
-        VectorSearch, offset-rebased to local coords by OffsetGlobalIndexReader.
-        Also: the vector reader's io_meta carries external_path."""
+        """The matching split receives local Row IDs and its external index path."""
         filter_pred = Predicate(method="greaterOrEqual", index=0, field="id",
-                                literals=[5])
+                                literals=[6])
         scan_plan = self._builder(filter_pred).new_vector_search_scan().scan()
 
         bitmap = RoaringBitmap64()
-        for rid in range(5, 10):
+        for rid in range(6, 10):
             bitmap.add(rid)
         scanner = mock.MagicMock()
         scanner.scan.return_value = GlobalIndexResult.create(bitmap)
@@ -1136,22 +1134,15 @@ class VectorSearchFilterTest(unittest.TestCase):
         self.assertEqual(1, scanner.scan.call_count)
         self.assertIs(filter_pred, scanner.scan.call_args[0][0])
 
-        # [0,4] sees empty local bitmap; [5,9] is fully included and stays None.
-        include_summary = sorted(
-            ("all", None)
-            if vs.include_row_ids is None
-            else ("bitmap", vs.include_row_ids.cardinality())
-            for vs in captured_searches
-        )
-        self.assertEqual([("all", None), ("bitmap", 0)], include_summary)
+        # Skip [0,4] and rebase the matching IDs in [5,9].
+        self.assertEqual(1, len(captured_searches))
+        self.assertEqual([1, 2, 3, 4], captured_searches[0].include_row_ids.to_list())
 
         # Vector reader io_meta carries external_path from IndexFileMeta.
         seen_paths = {meta.external_path
                       for metas in captured_io_metas
                       for meta in metas}
-        self.assertEqual(
-            {"oss://bucket/vec-0.index", "oss://bucket/vec-1.index"},
-            seen_paths)
+        self.assertEqual({"oss://bucket/vec-1.index"}, seen_paths)
 
     def test_indexed_vector_search_filters_deleted_rows(self):
         from pypaimon.globalindex.vector_search_result import (
