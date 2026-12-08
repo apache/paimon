@@ -26,17 +26,17 @@ files.
 """
 
 import re
+from datetime import datetime
 from typing import Any, Iterator, List, Optional, TYPE_CHECKING
 
 import pandas
 import pyarrow
 from pyarrow import dataset as pyarrow_dataset
 
-from pypaimon.common.predicate import Like, Predicate
+from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_field_units
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import (
     AtomicType, DataField, PyarrowFieldParser)
-from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.system.system_table_scan import SystemSplit
 
 if TYPE_CHECKING:  # pragma: no cover - type-only import
@@ -45,11 +45,22 @@ if TYPE_CHECKING:  # pragma: no cover - type-only import
 
 _PREDICATE_NOT_SUPPORTED = "This predicate is not supported on system tables"
 _STRING_PREDICATES = ("startsWith", "endsWith", "contains", "like", "notLike")
+_ENCODED_SCALAR_TYPES = (pyarrow.DictionaryScalar, pyarrow.UnionScalar, pyarrow.ExtensionScalar)
+if hasattr(pyarrow, "RunEndEncodedScalar"):
+    _ENCODED_SCALAR_TYPES += (pyarrow.RunEndEncodedScalar,)
 
 # Value comparisons (equal / greater-than / is-in / ...) have no PyArrow
 # compute kernel for nested columns such as ``$files.write_cols`` or
 # ``$table_indexes.dv_ranges``; only null checks work there.
 _COMPARISON_NEEDS_SCALAR = ("isNull", "isNotNull")
+
+
+def _unwrap_encoded_scalar(value):
+    # as_py() can turn a valid encoded timestamp into pandas.NaT.
+    # Custom extension scalar classes can give their storage a different meaning.
+    while type(value) in _ENCODED_SCALAR_TYPES and value.is_valid:
+        value = value.value
+    return value
 
 
 class SystemTableRead:
@@ -156,26 +167,89 @@ class SystemTableRead:
     def _filter_rows(
         self, arrow_table: pyarrow.Table, predicate: Predicate, fields: List[DataField]
     ) -> pyarrow.Table:
-        # String to_arrow() conversions may silently fall back to True or None.
-        # Evaluate the whole tree locally, including AND / OR.
-        columns = [arrow_table.column(f.name).to_pylist() for f in fields]
+        # Keep timestamps as scalars until their comparison is reached.
+        columns = []
+        for field in fields:
+            column = arrow_table.column(field.name)
+            columns.append(column if pyarrow.types.is_timestamp(column.type) else column.to_pylist())
+        literal_cache = {}
         mask = pyarrow.array([
-            self._test_row(predicate, GenericRow(list(values), fields))
-            for values in zip(*columns)
+            self._test_row(predicate, row, literal_cache) for row in zip(*columns)
         ], type=pyarrow.bool_())
         return arrow_table.filter(mask)
 
-    def _test_row(self, predicate: Predicate, row: GenericRow) -> bool:
+    def _test_row(self, predicate: Predicate, row: tuple, literal_cache: dict) -> bool:
         if predicate.method in ("and", "or"):
-            results = (self._test_row(child, row) for child in predicate.literals)
+            results = (self._test_row(child, row, literal_cache) for child in predicate.literals)
             return all(results) if predicate.method == "and" else any(results)
+        value = row[predicate.index]
         if predicate.method == "like":
-            value = row.get_field(predicate.index)
             # SQL '_' matches a newline too, as in Java's Like predicate.
             return value is not None and re.fullmatch(
                 Like._sql_like_to_regex(predicate.literals[0]), value, flags=re.DOTALL
             ) is not None
-        return predicate.test(row)
+
+        # Leaves on the same field can need different representations.
+        key = id(predicate)
+        if key not in literal_cache:
+            literal_cache[key] = self._prepare_literals(value, predicate)
+        nanos, literals = literal_cache[key]
+        tester = Predicate.testers[predicate.method]
+        if nanos is not None:
+            matches = tester.test_by_value(_timestamp_literal_in_field_units(value, "ns"), nanos)
+            if not literals:
+                return matches
+            # Only mixed membership lists also need a Python comparison.
+            if predicate.method == "in":
+                return matches or tester.test_by_value(value.as_py(), literals)
+            return matches and tester.test_by_value(value.as_py(), literals)
+        if isinstance(value, pyarrow.TimestampScalar):
+            value = value.as_py()
+        return tester.test_by_value(value, literals)
+
+    def _prepare_literals(self, value, predicate):
+        literals = predicate.literals or []
+        nanos = None
+        if isinstance(value, pyarrow.TimestampScalar):
+            nanos, literals = self._timestamp_literals(value.type, literals, predicate.method in ("in", "notIn"))
+        # Keep valid TimestampScalars on the original comparison path.
+        return nanos, [
+            v.as_py() if isinstance(v, pyarrow.Scalar) and (
+                not isinstance(v, pyarrow.TimestampScalar) or not v.is_valid) else v
+            for v in literals]
+
+    @staticmethod
+    def _timestamp_literals(field_type, literals, membership):
+        """Return exact nanoseconds and the literals that still need Python comparison."""
+        nanos = []
+        fallback = []
+        for value in literals:
+            try:
+                value = _unwrap_encoded_scalar(value)
+                if value is None or (isinstance(value, pyarrow.Scalar) and not value.is_valid):
+                    nanos.append(None)
+                    continue
+                if isinstance(value, pyarrow.TimestampScalar):
+                    naive = value.type.tz is None
+                elif isinstance(value, datetime) and value is not pandas.NaT:
+                    naive = value.utcoffset() is None
+                else:
+                    naive = None
+                if naive == (field_type.tz is None):
+                    if isinstance(value, pandas.Timestamp):
+                        value = pyarrow.scalar(value.asm8)
+                    nanos.append(_timestamp_literal_in_field_units(value, "ns"))
+                    continue
+                if membership and naive is not None:
+                    # A timestamp with opposite timezone awareness cannot be equal.
+                    continue
+            except (OverflowError, ValueError):
+                # A datetime's UTC offset can be unrepresentable at a calendar boundary.
+                pass
+            if not membership:
+                return None, [_unwrap_encoded_scalar(v) for v in literals]
+            fallback.append(value)
+        return nanos, fallback
 
     def _validate_filter(self, predicate: Predicate) -> bool:
         """Validate operands and report whether exact row evaluation is needed.
