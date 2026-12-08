@@ -107,10 +107,10 @@ abstract class PaimonBatchWriteBase(
         createPaimonMetadataAwareDataWriter(uriReaderFactory)
       } else {
         PaimonV2DataWriter(
-          batchWriteBuilder,
+          dataWriteBuilder,
           inputSchema,
           dataSchema,
-          coreOptions,
+          writeOptions,
           uriReaderFactory,
           paimonWriteType = sparseWriteType)
       }
