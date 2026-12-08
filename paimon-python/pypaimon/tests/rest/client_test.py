@@ -18,7 +18,9 @@
 import unittest
 import socket
 import threading
+import time
 from contextlib import contextmanager
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
@@ -162,6 +164,57 @@ class HttpClientGetRetryTest(unittest.TestCase):
                 self.assertEqual(elapsed[0], 60)
                 self.assertEqual([nonce for _, nonce in received], ['0', '1'])
                 self.assertEqual(auth.call_count, 2)
+
+    def test_retry_after_exceeding_wait_budget_fails_without_retry(self):
+        cases = [(status, body, '3600')
+                 for status in (429, 502, 503, 504)
+                 for body in ('complete', 'truncated')]
+        cases.append((504, 'complete', formatdate(time.time() + 3600, usegmt=True)))
+        for status, body, retry_after in cases:
+            with self.subTest(status=status, body=body, retry_after=retry_after), \
+                    flaky_server([(status, body, retry_after), 200]) as (uri, received), \
+                    mock.patch('pypaimon.api.client.time.sleep') as sleep:
+                client = HttpClient(uri)
+                try:
+                    with self.assertRaisesRegex(RESTException, 'retry wait budget'):
+                        client.get('/v1/config', None, lambda _: {})
+                finally:
+                    client.session.close()
+                self.assertEqual(len(received), 1)
+                sleep.assert_not_called()
+
+    def test_retry_wait_budget_is_cumulative(self):
+        cases = [
+            ([(503, 'complete', '40')], 40),
+            ([(503, 'truncated', '40')], 40),
+            (['disconnect', (504, 'complete', '64')], 1),
+        ]
+        for actions, expected_wait in cases:
+            with self.subTest(actions=actions), flaky_server(actions) as (uri, received), \
+                    mock.patch('pypaimon.api.client.random.uniform', return_value=0), \
+                    mock.patch('pypaimon.api.client.time.sleep') as sleep:
+                client = HttpClient(uri)
+                try:
+                    with self.assertRaisesRegex(RESTException, 'retry wait budget'):
+                        client.get('/v1/config', None, lambda _: {})
+                finally:
+                    client.session.close()
+                self.assertEqual(len(received), 2)
+                sleep.assert_called_once_with(expected_wait)
+
+    def test_retry_jitter_stays_within_wait_budget(self):
+        for retry_after in ('60', '64'):
+            with self.subTest(retry_after=retry_after), \
+                    flaky_server([(503, 'complete', retry_after), 200]) as (uri, received), \
+                    mock.patch('pypaimon.api.client.random.uniform', side_effect=lambda low, high: high), \
+                    mock.patch('pypaimon.api.client.time.sleep') as sleep:
+                client = HttpClient(uri)
+                try:
+                    client.get('/v1/config', None, lambda _: {})
+                finally:
+                    client.session.close()
+                self.assertEqual(len(received), 2)
+                sleep.assert_called_once_with(64)
 
     def test_connect_and_read_failures_have_bounded_budgets(self):
         for error, expected in ((requests.ConnectTimeout(), 3), (requests.ReadTimeout(), 6)):

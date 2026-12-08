@@ -294,6 +294,8 @@ class HttpClient(RESTClient):
     _CONNECT_TIMEOUT_SECONDS = 180
     _READ_TIMEOUT_SECONDS = 180
     _MAX_RETRIES = 5
+    # Total backoff wait across GET attempts, including jitter.
+    _MAX_RETRY_WAIT_SECONDS = 64
 
     def __init__(self, uri: str, user_agent_value: Optional[str] = None):
         self.logger = logging.getLogger(self.__class__.__name__)
@@ -402,14 +404,16 @@ class HttpClient(RESTClient):
         return self.uri
 
     @staticmethod
-    def _retry_delay(attempt: int, retry_after: Optional[str] = None) -> float:
+    def _retry_delay(attempt: int, retry_after: Optional[str], remaining_wait: float) -> float:
         delay = min(2 ** attempt, 64)
         if retry_after:
             try:
                 delay = Retry().parse_retry_after(retry_after) or delay
             except InvalidHeader:
                 pass
-        return delay + random.uniform(0, delay * 0.1)
+        if delay > remaining_wait:
+            raise RESTException("REST GET retry wait budget exceeded")
+        return delay + random.uniform(0, min(delay * 0.1, remaining_wait - delay))
 
     def _execute_request(self, method: str, url: str,
                          data: Optional[str] = None,
@@ -432,6 +436,7 @@ class HttpClient(RESTClient):
                 }
             retries = self._MAX_RETRIES if method == "GET" and headers_factory is not None else 0
             connect_retries = 0
+            remaining_wait = self._MAX_RETRY_WAIT_SECONDS
             for attempt in range(retries + 1):
                 if headers_factory is not None:
                     headers = headers_factory()
@@ -476,13 +481,16 @@ class HttpClient(RESTClient):
                         connect_retries += 1
                     else:
                         retry_after = response.headers.get('Retry-After') if response is not None else None
-                        delay = self._retry_delay(attempt, retry_after)
+                        delay = self._retry_delay(attempt, retry_after, remaining_wait)
                 else:
                     if attempt == retries or response.status_code not in (429, 502, 503, 504):
                         break
                     retry_after = response.headers.get('Retry-After')
                     response.close()
-                    delay = self._retry_delay(attempt, retry_after)
+                    delay = self._retry_delay(attempt, retry_after, remaining_wait)
+                if delay > remaining_wait:
+                    raise RESTException("REST GET retry wait budget exceeded")
+                remaining_wait -= delay
                 self.logger.warning("Retrying REST GET (%d/%d)", attempt + 1, retries)
                 time.sleep(delay)
             duration_ms = (int(time.time() * 1_000_000_000) - start_time) // 1_000_000
