@@ -43,9 +43,10 @@ from pypaimon.tests.lerobot_aggregate_test import ray_cluster  # noqa: F401
 pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot requires Python 3.10+")
 
 
-def precreated(tmp_path, video=False, empty_snapshots=False, timestamp_type=None, video_storage=True):
+def precreated(tmp_path, video=False, empty_snapshots=False, timestamp_type=None, video_storage=True,
+               connection=None):
     uri = source(tmp_path / "source", video=video)
-    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn = connection or pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("reference", uri)
     for component in ("frames", "episodes", "datasets"):
         reference = conn.get_table("reference_" + component).raw_table
@@ -386,6 +387,73 @@ def test_lost_dataset_commit_response_preserves_published_first_import(tmp_path)
     assert rows(conn, "empty_frames").num_rows == 5
     assert rows(conn, "empty_episodes").num_rows == 2
     assert_dataset_uuids(conn, "empty", 1)
+
+
+@pytest.mark.python_commit
+@pytest.mark.parametrize("append_only", [False, True])
+@pytest.mark.parametrize("outcome", [
+    "delayed", "published", "published-retry", "fence-rejected", "fence-lost-response", "rollback-failed",
+])
+def test_initial_recovery_fences_delayed_dataset_commit(tmp_path, native_rest_catalog, append_only, outcome):
+    from pypaimon.multimodal.connection import MultimodalConnection
+    from pypaimon.multimodal.lerobot.dataset import _read_arrow
+    from pypaimon.table.file_store_table import FileStoreTable
+
+    conn, uri = precreated(tmp_path, connection=MultimodalConnection(native_rest_catalog))
+    if append_only:
+        for component in ("episodes", "datasets"):
+            name = conn._identifier("empty_" + component)
+            schema = _target_schema(conn.catalog.get_table(name))
+            conn.catalog.drop_table(name, False)
+            conn.catalog.create_table(name, PaimonSchema.from_pyarrow_schema(
+                schema, options={"bucket": "-1", "row-tracking.enabled": "true"}), False)
+    conn.catalog.alter_table(conn._identifier("empty_datasets"), [
+        SchemaChange.set_option("commit.max-retries", "1" if outcome == "published-retry" else "0"),
+    ])
+    original = type(conn.catalog).commit_snapshot
+    rollback_to = FileStoreTable.rollback_to
+    pending = []
+
+    def defer_dataset(catalog, *args):
+        identifier, _, _, snapshot, _ = args
+        if identifier.get_full_name() == conn._identifier("empty_datasets"):
+            if snapshot.delta_record_count:
+                pending.append((catalog, *args))
+                raise TimeoutError("injected Dataset commit timeout")
+            if pending:
+                if outcome.startswith("published") and snapshot.id == pending[0][4].id:
+                    assert original(*pending[0])
+                elif outcome == "fence-rejected":
+                    raise TimeoutError("injected recovery fence failure")
+                elif outcome == "fence-lost-response":
+                    assert original(catalog, *args)
+                    raise TimeoutError("injected recovery fence response loss")
+        return original(catalog, *args)
+
+    def fail_rollback(table, snapshot_id):
+        if outcome == "rollback-failed" and table.identifier.get_full_name() == conn._identifier("empty_episodes"):
+            raise OSError("injected Episode rollback failure")
+        return rollback_to(table, snapshot_id)
+
+    with patch.object(type(conn.catalog), "commit_snapshot", defer_dataset), \
+            patch.object(FileStoreTable, "rollback_to", fail_rollback):
+        with pytest.raises(RuntimeError, match="Commit failed|automatic recovery failed"):
+            conn.load_from_lerobot("empty", uri, append=True)
+    assert len(pending) == (2 if outcome == "published-retry" else 1)
+    actual = tuple(_read_arrow(conn.catalog.get_table(conn._identifier("empty_" + name))).num_rows
+                   for name in ("frames", "episodes", "datasets"))
+    expected = {"delayed": (0, 0, 0), "published": (5, 2, 1), "published-retry": (5, 2, 1),
+                "fence-rejected": (5, 2, 0), "fence-lost-response": (5, 2, 0),
+                "rollback-failed": (0, 2, 0)}
+    assert actual == expected[outcome]
+    conn.recover_lerobot_append("empty")
+    # The server must reject a request still carrying the pre-recovery UUID.
+    assert all(not original(*request) for request in pending)
+    if not outcome.startswith("published"):
+        conn.load_from_lerobot("empty", uri, append=True)
+    for name, count in (("frames", 5), ("episodes", 2), ("datasets", 1)):
+        assert _read_arrow(conn.catalog.get_table(conn._identifier("empty_" + name))).num_rows == count
+    assert conn.recover_lerobot_append("empty") == []
 
 
 @pytest.mark.parametrize("published", [False, True])

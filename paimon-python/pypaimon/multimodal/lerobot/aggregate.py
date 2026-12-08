@@ -118,9 +118,20 @@ def _recover_incomplete_append(connection, table_name):
     source_rows = _read_arrow(datasets, ["id", "info"]).sort_by("id").to_pylist()
     if not source_rows:
         rollbacks = _initial_append_rollbacks(frames, episodes, datasets)
-        for _, table, snapshot_id in rollbacks:
-            table.rollback_to(snapshot_id)
-        return [name for name, _, _ in rollbacks]
+        if not rollbacks:
+            return []
+        marker = rollbacks[0][1].snapshot_manager().get_latest_snapshot().properties[_INITIAL_APPEND_PROPERTY]
+        # Advance the Dataset UUID before rolling back components: a timed-out
+        # REST request may still publish against the previous empty snapshot.
+        fence = datasets.copy({"snapshot.ignore-empty-commit": "false"})
+        with closing(fence.new_batch_write_builder().new_commit()) as commit:
+            _commit_messages(commit, [], snapshot_properties={_INITIAL_APPEND_PROPERTY: marker})
+        source_rows = _read_arrow(datasets, ["id", "info"]).sort_by("id").to_pylist()
+        if not source_rows:
+            rollbacks = _initial_append_rollbacks(frames, episodes, datasets)
+            for _, table, snapshot_id in rollbacks:
+                table.rollback_to(snapshot_id)
+            return [name for name, _, _ in rollbacks]
     ranges = _source_dataset_ranges(source_rows)
     expected = {"frames": ranges[-1][4], "episodes": ranges[-1][2]}
     restored = []
@@ -157,22 +168,20 @@ def _initial_append_rollbacks(frames, episodes, datasets):
         boundary = json.loads(marker)
         if boundary["group"] != frames.table_path:
             raise ValueError("Different table group.")
-        snapshot = datasets.snapshot_manager().get_latest_snapshot()
-        if snapshot is None or not snapshot.uuid or boundary["snapshots"]["datasets"] != {
-                "id": snapshot.id, "uuid": snapshot.uuid}:
-            raise ValueError("Dataset snapshot changed after the initial import boundary.")
-        for name, table, latest in components:
+        for name, table, latest in components + [
+                ("datasets", datasets, datasets.snapshot_manager().get_latest_snapshot())]:
             recorded = boundary["snapshots"][name]
             manager = table.snapshot_manager()
             baseline = manager.get_snapshot_by_id(recorded["id"])
             if baseline is None or not baseline.uuid or baseline.uuid != recorded["uuid"] or baseline.next_row_id != 0 \
-                    or latest is None or latest.id < baseline.id:
+                    or latest is None or not latest.uuid or latest.id < baseline.id:
                 raise ValueError("Missing empty snapshot.")
             for snapshot_id in range(baseline.id + 1, latest.id + 1):
                 snapshot = manager.get_snapshot_by_id(snapshot_id)
-                if snapshot is None or (snapshot.properties or {}).get(_INITIAL_APPEND_PROPERTY) != marker:
+                if snapshot is None or (snapshot.properties or {}).get(_INITIAL_APPEND_PROPERTY) != marker \
+                        or (name == "datasets" and snapshot.next_row_id != 0):
                     raise ValueError("Independent or expired commit.")
-            if latest.id != baseline.id:
+            if name != "datasets" and latest.id != baseline.id:
                 rollbacks.append((name, table, baseline.id))
     except (KeyError, TypeError, ValueError) as error:
         raise RuntimeError(

@@ -375,6 +375,8 @@ the original snapshot or a Tag created before the append.
 
 Recovery rolls unfinished Frame and Episode commits back to the Dataset metadata
 boundary. For an empty group, only the recorded initial import can be rolled back.
+Recovery blocks delayed Dataset commits before rolling back a first import.
+If recovery fails, keep writes paused and rerun it after resolving the error.
 A Dataset commit can succeed even if its response is lost; recovery returning
 `[]` does not mean the import failed. Record Dataset IDs before appending and
 compare them after recovery, with group writes paused:
