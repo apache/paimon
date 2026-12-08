@@ -95,7 +95,8 @@ object PaimonReplaceTableAsSelectStrategy {
           case s: DataSourceV2ScanRelation =>
             s.scan match {
               case scan: PaimonScan if pin.matches(s.relation, scan.table.options()) =>
-                s.copy(scan = scan.copy(table = pin.pin(scan.table).asInstanceOf[InnerTable]))
+                s.copy(scan = scan.copy(table =
+                  pin.pin(scan.table, s.output.map(_.name)).asInstanceOf[InnerTable]))
               case _ => s
             }
         }

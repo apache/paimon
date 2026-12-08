@@ -753,6 +753,105 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon DDL: self-referencing RTAS on a table with a fallback branch is rejected") {
+    withTable("q") {
+      sql("CREATE TABLE q (id INT, p INT) USING paimon PARTITIONED BY (p)")
+      sql("INSERT INTO q VALUES (1, 0)")
+      sql("CALL paimon.sys.create_branch(table => 'test.q', branch => 'fb')")
+      sql("INSERT INTO q VALUES (2, 0)")
+      // Newer than the last commit of the main branch, so a pinned read would miss it.
+      sql("INSERT INTO `q$branch_fb` VALUES (4, 1)")
+      sql("ALTER TABLE q SET TBLPROPERTIES ('scan.fallback-branch' = 'fb')")
+      val rows = sql("SELECT * FROM q ORDER BY id").collect().toSeq
+      assert(rows.size == 3, rows.mkString(","))
+
+      assertCannotReplace(
+        "REPLACE TABLE q PARTITIONED BY (p) AS SELECT * FROM q",
+        "has a fallback branch")
+
+      checkAnswer(sql("SELECT * FROM q ORDER BY id"), rows)
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS through another catalog of the same warehouse") {
+    withTable("q", "src") {
+      val alias = "paimon_alias"
+      val conf = s"spark.sql.catalog.$alias"
+      spark.conf.set(conf, classOf[SparkCatalog].getName)
+      // The same directory as the paimon catalog, spelled as a URI instead of an absolute path.
+      spark.conf.set(s"$conf.warehouse", "file://" + tempDBDir.getCanonicalPath)
+      try {
+        sql("CREATE TABLE src (id INT, dt STRING) USING paimon")
+        sql("INSERT INTO src VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        sql("CREATE TABLE q (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
+        sql("INSERT INTO q VALUES (7, 'a'), (8, 'b')")
+        val rows = Row(7, "a") :: Row(8, "b") :: Nil
+        checkAnswer(sql(s"SELECT * FROM $alias.test.q ORDER BY id"), rows)
+
+        // In place, the read through the alias is pinned to the rows before the truncate.
+        sql(s"REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM $alias.test.q")
+        checkAnswer(sql("SELECT * FROM q ORDER BY id"), rows)
+
+        assertCannotReplace(s"REPLACE TABLE q AS SELECT * FROM $alias.test.q", nonAtomicReplace)
+
+        // A system table, read after the truncate, is recognized through the alias too.
+        val systemTable = s"$alias.test.`q$$snapshots`"
+        assertCannotReplace(
+          s"REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM src " +
+            s"WHERE id <= (SELECT count(*) FROM $systemTable)",
+          "which is read after the replace"
+        )
+        assertCannotReplace(
+          s"REPLACE TABLE q AS SELECT * FROM src WHERE id <= (SELECT count(*) FROM $systemTable)",
+          nonAtomicReplace)
+
+        checkAnswer(sql("SELECT * FROM q ORDER BY id"), rows)
+      } finally {
+        Seq(conf, s"$conf.warehouse").foreach(spark.conf.unset)
+      }
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS reading a column changed after the last commit") {
+    // The columns change after the last commit, so the pinned snapshot has other columns.
+    Seq(
+      "ALTER TABLE t ADD COLUMNS (c INT)" -> "SELECT a, b, c FROM t",
+      "ALTER TABLE t RENAME COLUMN b TO b2" -> "SELECT a, b2 FROM t",
+      "ALTER TABLE t ALTER COLUMN b TYPE BIGINT" -> "SELECT a, b FROM t"
+    ).foreach {
+      case (alter, select) =>
+        withTable("t") {
+          sql("CREATE TABLE t (a INT, b INT) USING paimon")
+          sql("INSERT INTO t VALUES (1, 2)")
+          sql(alter)
+          val rows = sql("SELECT * FROM t").collect().toSeq
+
+          assertCannotReplace(s"REPLACE TABLE t AS $select", "changed after the last commit")
+
+          checkAnswer(sql("SELECT * FROM t"), rows)
+        }
+    }
+    // Columns the query does not read, comments and options can change, so these replace in
+    // place and read the old rows.
+    Seq(
+      "ALTER TABLE t ADD COLUMNS (c INT)" -> "SELECT a, b FROM t",
+      "ALTER TABLE t ALTER COLUMN b COMMENT 'x'" -> "SELECT a, b FROM t",
+      "ALTER TABLE t SET TBLPROPERTIES ('k' = 'v')" -> "SELECT * FROM t"
+    ).foreach {
+      case (alter, select) =>
+        withTable("t") {
+          sql("CREATE TABLE t (a INT, b INT) USING paimon")
+          sql("INSERT INTO t VALUES (1, 2)")
+          sql(alter)
+
+          sql(s"REPLACE TABLE t AS $select")
+
+          checkAnswer(sql("SELECT a, b FROM t"), Row(1, 2) :: Nil)
+          checkAnswer(sql("SELECT max(schema_id) FROM `t$schemas`"), Row(2L) :: Nil)
+        }
+    }
+  }
+
   private val nonAtomicReplace = "requires a non-atomic drop-and-create"
   private val marker = SparkCatalog.REPLACE_READS_TABLE
   private val catalogRejected = "the catalog cannot replace it in place."
@@ -892,6 +991,7 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
       }
 
       checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1) :: Row(2) :: Nil)
+      checkAnswer(sql("SELECT max(schema_id) FROM `t$schemas`"), Row(1L) :: Nil)
     }
   }
 

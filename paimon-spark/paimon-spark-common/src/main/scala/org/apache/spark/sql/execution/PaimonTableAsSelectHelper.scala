@@ -32,7 +32,7 @@ import org.apache.paimon.spark.execution.LateralVectorSearchExec
 import org.apache.paimon.spark.format.PaimonFormatTable
 import org.apache.paimon.spark.read.BaseScan
 import org.apache.paimon.spark.utils.{CatalogUtils => SparkCatalogUtils}
-import org.apache.paimon.table.{DataTable, FileStoreTable, FormatTable, Table => PaimonTable}
+import org.apache.paimon.table.{DataTable, FallbackReadFileStoreTable, FileStoreTable, FormatTable, Table => PaimonTable}
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil
 import org.apache.paimon.utils.BranchManager
 
@@ -40,8 +40,8 @@ import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
 import org.apache.spark.sql.catalyst.catalog.CatalogUtils
-import org.apache.spark.sql.catalyst.expressions.Literal
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, TableSpec}
+import org.apache.spark.sql.catalyst.expressions.{AttributeSet, Literal}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, SetOperation, TableSpec, Union}
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog}
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.connector.read.Scan
@@ -115,9 +115,10 @@ object PaimonTableAsSelectHelper {
     def matches(
         relation: DataSourceV2Relation,
         readOptions: java.util.Map[String, String]): Boolean = {
-      val readsBranch = isRelationOf(catalog, ident, Some(target.location()), relation) &&
-        CoreOptions.branch(readOptions) == targetBranch &&
-        !TimeTravelUtil.hasTimeTravelOptions(Options.fromMap(readOptions))
+      val readsBranch =
+        isRelationOf(catalog, ident, Some(locationId(target.location())), relation) &&
+          CoreOptions.branch(readOptions) == targetBranch &&
+          !TimeTravelUtil.hasTimeTravelOptions(Options.fromMap(readOptions))
       // The table derives the mode from other scan options too, such as incremental-to-auto-tag.
       val effective = Options.fromMap(readOptions)
       CoreOptions.setDefaultValues(effective)
@@ -134,12 +135,51 @@ object PaimonTableAsSelectHelper {
       }
     }
 
-    def pin(table: PaimonTable): PaimonTable = {
+    /** `columns` are the names of the target's columns that the query reads through the pin. */
+    def pin(table: PaimonTable, columns: Seq[String]): PaimonTable = {
+      // The fallback branch is read as of the pinned main snapshot's time, which can be older
+      // than the latest snapshot the original query reads, so the pin would drop its newer rows.
+      if (table.isInstanceOf[FallbackReadFileStoreTable]) {
+        throw new UnsupportedOperationException(
+          s"Cannot replace table $ident because the replacement query reads from the same table " +
+            "and the table has a fallback branch, whose latest rows cannot be pinned. " +
+            "Write the query result to a temporary table first.")
+      }
+      checkSameColumns(columns)
       val options = new java.util.HashMap[String, String]()
       // An explicit latest mode would reject the snapshot id.
       options.put(CoreOptions.SCAN_MODE.key(), StartupMode.FROM_SNAPSHOT.toString)
       options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), snapshotId.toString)
       table.copy(options)
+    }
+
+    // A read at the snapshot uses the snapshot's columns, see AbstractFileStoreTable.tryTimeTravel,
+    // and every scan copies the table again, so a pin cannot keep the columns the query was
+    // analyzed with. Reject a read of a column that is not the same one, with the same type, at
+    // the snapshot, such as a column added, renamed or retyped after the last commit.
+    private def checkSameColumns(columns: Seq[String]): Unit = {
+      val snapshotSchemaId = target.snapshotManager().snapshot(snapshotId).schemaId()
+      if (snapshotSchemaId != target.schema().id()) {
+        val atSnapshot = target.schemaManager().schema(snapshotSchemaId).fields().asScala
+        val current = target.schema().fields().asScala
+        val changed = columns.distinct.filter {
+          name =>
+            // Metadata columns such as __paimon_file_path are not in the schema.
+            current.find(_.name() == name).exists {
+              field =>
+                !atSnapshot.exists(
+                  old =>
+                    old.id() == field.id() && old.name() == name && old.`type`() == field.`type`())
+            }
+        }
+        if (changed.nonEmpty) {
+          throw new UnsupportedOperationException(
+            s"Cannot replace table $ident because the replacement query reads from the same " +
+              s"table columns ${changed.mkString(", ")}, which changed after the last commit, " +
+              "so the rows it has to read cannot be pinned. " +
+              "Write the query result to a temporary table first.")
+        }
+      }
     }
   }
 
@@ -173,6 +213,7 @@ object PaimonTableAsSelectHelper {
       ident: Identifier,
       query: LogicalPlan): LogicalPlan = snapshotPin(catalog, ident) match {
     case Some(pin) =>
+      val read = readAttributes(query)
       query.transformDownWithSubqueries {
         case r: DataSourceV2Relation =>
           r.table match {
@@ -191,12 +232,26 @@ object PaimonTableAsSelectHelper {
               }
               SparkShimLoader.shim.copyDataSourceV2Relation(
                 r,
-                SparkTable.of(pin.pin(sparkTable.getTable)),
+                SparkTable.of(
+                  pin.pin(sparkTable.getTable, r.output.filter(read.contains).map(_.name))),
                 r.output)
             case _ => r
           }
       }
     case None => query
+  }
+
+  /**
+   * The attributes the query reads: its output, the references of every node, and the outputs of
+   * the children of a set operation, which match their columns by position, not by reference.
+   */
+  private def readAttributes(query: LogicalPlan): AttributeSet = {
+    val read = query.collectWithSubqueries {
+      case u: Union => AttributeSet(u.children.flatMap(_.output))
+      case s: SetOperation => AttributeSet(s.children.flatMap(_.output))
+      case node => node.references
+    }
+    read.foldLeft(query.outputSet)(_ ++ _)
   }
 
   private def withReadOptions(
@@ -268,6 +323,9 @@ object PaimonTableAsSelectHelper {
 
     private val location: Option[Path] = target.flatMap(tableLocation)
 
+    // Another catalog can reach the same storage under a differently spelled path.
+    private val locationKey: Option[String] = location.map(locationId)
+
     /** The replace truncates the main branch, the catalog rejects a branch target. */
     def isMainBranch(table: PaimonTable): Boolean =
       BranchManager.isMainBranch(CoreOptions.branch(table.options()))
@@ -298,15 +356,15 @@ object PaimonTableAsSelectHelper {
           .makeQualified(path)).toOption
 
     def reads(relation: DataSourceV2Relation): Boolean =
-      isRelationOf(catalog, ident, location, relation) ||
-        isBranchOrSystemTableOf(catalog, ident, relation)
+      isRelationOf(catalog, ident, locationKey, relation) ||
+        isBranchOrSystemTableOf(catalog, ident, locationKey, relation)
 
     def isTable(table: PaimonTable): Boolean =
-      location.isDefined && paimonTableLocation(table) == location
+      locationKey.isDefined && paimonTableLocation(table).map(locationId) == locationKey
 
     /** A system table of the main branch, which no pin applies to. */
     def isSystemTable(relation: DataSourceV2Relation): Boolean =
-      isBranchOrSystemTableOf(catalog, ident, relation) &&
+      isBranchOrSystemTableOf(catalog, ident, locationKey, relation) &&
         tableLocation(relation.table).isEmpty &&
         relation.identifier.exists {
           other =>
@@ -359,25 +417,57 @@ object PaimonTableAsSelectHelper {
     }
   }
 
+  /**
+   * Identifies a location so that spellings Paimon resolves to the same directory compare equal,
+   * such as `/w/db.db/t`, `file:/w/db.db/t` and `file:///w/db.db/t`, or a host name in another
+   * case. Like `FileIO.get`, a path without a scheme is local; the Hadoop default file system is
+   * not consulted, so a local path and a path on another file system never match.
+   */
+  private def locationId(path: Path): String = {
+    val uri = path.toUri
+    val scheme = Option(uri.getScheme).getOrElse("file").toLowerCase(java.util.Locale.ROOT)
+    val authority = Option(uri.getAuthority).getOrElse("").toLowerCase(java.util.Locale.ROOT)
+    s"$scheme://$authority${uri.getPath}"
+  }
+
+  /** `location` is the target's [[locationId]]. */
   private def isRelationOf(
       catalog: TableCatalog,
       ident: Identifier,
-      location: Option[Path],
+      location: Option[String],
       relation: DataSourceV2Relation): Boolean = {
     (relation.catalog.contains(catalog) && relation.identifier.contains(ident)) ||
-    (location.isDefined && tableLocation(relation.table) == location)
+    (location.isDefined && tableLocation(relation.table).map(locationId) == location)
   }
 
+  /**
+   * Whether the relation is a branch or system table of the target. Through the target's own
+   * catalog this is decided by name. Through another catalog, the base table of the relation is
+   * loaded and compared by location, because two catalogs can share the same storage.
+   */
   private def isBranchOrSystemTableOf(
       catalog: TableCatalog,
       ident: Identifier,
+      location: Option[String],
       relation: DataSourceV2Relation): Boolean = {
-    relation.catalog.contains(catalog) && relation.identifier.exists {
-      other =>
-        other.namespace.length == ident.namespace.length &&
-        other.namespace.zip(ident.namespace).forall { case (a, b) => sameName(catalog, a, b) } &&
-        Try(new PaimonIdentifier("", other.name).getTableName).toOption
-          .exists(sameName(catalog, _, ident.name))
+    relation.catalog match {
+      case Some(other) if other == catalog =>
+        relation.identifier.exists {
+          id =>
+            id.namespace.length == ident.namespace.length &&
+            id.namespace.zip(ident.namespace).forall { case (a, b) => sameName(catalog, a, b) } &&
+            Try(new PaimonIdentifier("", id.name).getTableName).toOption
+              .exists(sameName(catalog, _, ident.name))
+        }
+      case Some(other: TableCatalog) if location.isDefined =>
+        relation.identifier.exists {
+          id =>
+            id.name.contains("$") && Try {
+              val base = Identifier.of(id.namespace, new PaimonIdentifier("", id.name).getTableName)
+              tableLocation(other.loadTable(base)).map(locationId)
+            }.toOption.flatten == location
+        }
+      case _ => false
     }
   }
 
