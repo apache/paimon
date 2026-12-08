@@ -246,6 +246,49 @@ class HttpClientGetRetryTest(unittest.TestCase):
                 self.assertEqual(len(received), 1)
                 sleep.assert_not_called()
 
+    def test_retry_limit_preserves_service_error_and_request_id(self):
+        for body in ('complete', 'truncated'):
+            for with_params in (False, True):
+                with self.subTest(body=body, with_params=with_params), \
+                        flaky_server([(503, body, '1')],
+                                     {'x-request-id': 'retry-limit-request'}) as (uri, received), \
+                        mock.patch('pypaimon.api.client.time.sleep') as sleep:
+                    client = HttpClient(uri)
+                    auth = mock.Mock(return_value={})
+                    try:
+                        with mock.patch.object(client.error_handler, 'accept',
+                                               wraps=client.error_handler.accept) as accept:
+                            with self.assertRaises(ServiceUnavailableException) as error:
+                                if with_params:
+                                    client.get_with_params('/v1/config', {'warehouse': 'test'}, None, auth)
+                                else:
+                                    client.get('/v1/config', None, auth)
+                            self.assertIn('requestId:retry-limit-request', str(error.exception))
+                            accept.assert_called_once()
+                            parsed, request_id = accept.call_args[0]
+                            self.assertEqual(parsed.code, 503)
+                            self.assertEqual(request_id, 'retry-limit-request')
+                    finally:
+                        client.session.close()
+                    self.assertEqual(len(received), 6)
+                    self.assertEqual(auth.call_count, 6)
+                    self.assertEqual(sleep.call_count, 5)
+
+    def test_truncated_success_response_exhausts_retries(self):
+        with flaky_server(['truncated']) as (uri, received), \
+                mock.patch('pypaimon.api.client.time.sleep') as sleep:
+            client = HttpClient(uri)
+            try:
+                with mock.patch.object(client.error_handler, 'accept') as accept:
+                    with self.assertRaises(RESTException) as error:
+                        client.get('/v1/config', None, lambda _: {})
+                    self.assertIsInstance(error.exception.get_cause(), requests.exceptions.ChunkedEncodingError)
+                    accept.assert_not_called()
+            finally:
+                client.session.close()
+            self.assertEqual(len(received), 6)
+            self.assertEqual(sleep.call_count, 5)
+
     @unittest.skipUnless(shutil.which('openssl'), 'requires openssl')
     def test_certificate_verification_failure_has_one_handshake(self):
         handshakes = []

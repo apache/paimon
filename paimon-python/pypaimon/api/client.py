@@ -474,6 +474,8 @@ class HttpClient(RESTClient):
                     if response is not None:
                         response.close()
                     if attempt == retries or isinstance(error, requests.exceptions.SSLError):
+                        if response is not None and not response.ok:
+                            break
                         raise
                     connect_error = isinstance(error, requests.ConnectTimeout) or (
                         isinstance(error, requests.ConnectionError)
