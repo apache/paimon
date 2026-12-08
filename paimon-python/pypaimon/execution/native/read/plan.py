@@ -270,15 +270,13 @@ class NativeTableScan:
                 and not scan.table.trimmed_primary_keys:
             return False
         options = scan.table.options.options
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        unsupported_scan_keys = set(SCAN_KEYS) - _NATIVE_TIME_TRAVEL_OPTIONS
-        # Snapshot/tag ranges and explicit incremental modes use the Python scanner.
+        from pypaimon.snapshot.time_travel_util import READ_VIEW_KEYS
+        unsupported_scan_keys = set(READ_VIEW_KEYS) - _NATIVE_TIME_TRAVEL_OPTIONS
+        # File-creation-time filtering and explicit incremental modes use the
+        # Python scanner.
         unsupported_scan_keys.update((
             CoreOptions.INCREMENTAL_BETWEEN.key(), CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE.key(),
             CoreOptions.INCREMENTAL_TO_AUTO_TAG.key(),
-            # File-creation-time filtering is implemented by the Python scanner.
-            CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
-            CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
         ))
         return not any(options.contains_key(k) for k in unsupported_scan_keys)
 

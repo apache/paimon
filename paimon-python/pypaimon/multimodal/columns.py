@@ -31,7 +31,7 @@ from pypaimon.multimodal.table import (
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+from pypaimon.snapshot.time_travel_util import READ_VIEW_KEYS
 from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
@@ -80,10 +80,7 @@ class ColumnUpdateError(RuntimeError):
 
 
 def _validate_update(table):
-    selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
-        CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
-        CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
-    ]
+    selectors = READ_VIEW_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS
     if (hasattr(table, "_read_snapshot")
             or any(table.table_schema.options.get(key) is not None for key in selectors)
             or table.table_schema.options.get("scan.mode", "default")

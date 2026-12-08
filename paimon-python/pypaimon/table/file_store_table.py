@@ -500,11 +500,8 @@ class FileStoreTable(Table):
 
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
-            CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
-            CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
-        ]
+        from pypaimon.snapshot.time_travel_util import READ_VIEW_KEYS
+        selectors = READ_VIEW_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS
         options = {key: None for key in selectors if key in self.table_schema.options}
         options[CoreOptions.SCAN_MODE.key()] = "from-snapshot" if snapshot is not None else "default"
         if snapshot is not None:
@@ -549,11 +546,9 @@ class FileStoreTable(Table):
         # Cumulative copy() overrides (removals kept as None) vs the on-disk schema.
         applied_options = {**getattr(self, '_applied_dynamic_options', {}), **options}
 
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+        from pypaimon.snapshot.time_travel_util import READ_VIEW_KEYS
         preserve_snapshot = hasattr(self, "_read_snapshot") and not any(
-            key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
-                CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
-                CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
+            key in options for key in READ_VIEW_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
                 CoreOptions.SCAN_MODE.key(), CoreOptions.BRANCH.key()])
 
         # Re-encode the branch into the identifier when the option changes, so
