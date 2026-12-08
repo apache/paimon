@@ -31,8 +31,10 @@ import org.apache.paimon.lookup.LookupStrategy;
 import org.apache.paimon.mergetree.LookupLevels;
 import org.apache.paimon.mergetree.MergeSorter;
 import org.apache.paimon.mergetree.SortedRun;
+import org.apache.paimon.mergetree.lookup.PositionedKeyValue;
 import org.apache.paimon.mergetree.lookup.RemoteLookupFileManager;
 import org.apache.paimon.options.VectorIndexOptions;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FieldsComparator;
 import org.apache.paimon.utils.UserDefinedSeqComparator;
 
@@ -44,11 +46,13 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.function.IntFunction;
 
 import static org.apache.paimon.mergetree.compact.ChangelogMergeTreeRewriter.UpgradeStrategy.CHANGELOG_NO_REWRITE;
 import static org.apache.paimon.mergetree.compact.ChangelogMergeTreeRewriter.UpgradeStrategy.CHANGELOG_WITH_REWRITE;
 import static org.apache.paimon.mergetree.compact.ChangelogMergeTreeRewriter.UpgradeStrategy.NO_CHANGELOG_NO_REWRITE;
+import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /**
  * A {@link MergeTreeCompactRewriter} which produces changelog files by lookup for the compaction
@@ -219,18 +223,55 @@ public class LookupMergeTreeCompactRewriter<T> extends ChangelogMergeTreeRewrite
                 @Nullable BucketedDvMaintainer deletionVectorsMaintainer) {
             return new LookupChangelogMergeFunctionWrapper<>(
                     mfFactory,
-                    key -> {
-                        try {
-                            return lookupLevels.lookup(key, outputLevel + 1);
-                        } catch (IOException e) {
-                            throw new UncheckedIOException(e);
-                        }
-                    },
+                    higherLevelLookup(lookupLevels, outputLevel),
                     valueEqualiser,
                     lookupStrategy,
                     deletionVectorsMaintainer,
                     userDefinedSeqComparator);
         }
+    }
+
+    /** A {@link MergeFunctionWrapperFactory} for sequence lookups. */
+    public static class SequenceLookupMergeFunctionWrapperFactory
+            implements MergeFunctionWrapperFactory<PositionedKeyValue> {
+
+        private final int[] projection;
+        private final UserDefinedSeqComparator sequenceComparator;
+        private final boolean ignoreDelete;
+
+        public SequenceLookupMergeFunctionWrapperFactory(
+                RowType valueType, RowType lookupType, CoreOptions options) {
+            this.projection = valueType.getFieldIndices(lookupType.getFieldNames());
+            this.sequenceComparator =
+                    checkNotNull(UserDefinedSeqComparator.create(lookupType, options));
+            this.ignoreDelete = options.ignoreDelete();
+        }
+
+        @Override
+        public MergeFunctionWrapper<ChangelogResult> create(
+                MergeFunctionFactory<KeyValue> mfFactory,
+                int outputLevel,
+                LookupLevels<PositionedKeyValue> lookupLevels,
+                @Nullable BucketedDvMaintainer deletionVectorsMaintainer) {
+            return new SequenceLookupMergeFunctionWrapper(
+                    mfFactory.create(),
+                    higherLevelLookup(lookupLevels, outputLevel),
+                    checkNotNull(deletionVectorsMaintainer),
+                    ignoreDelete,
+                    projection,
+                    sequenceComparator);
+        }
+    }
+
+    private static <T> Function<InternalRow, T> higherLevelLookup(
+            LookupLevels<T> levels, int outputLevel) {
+        return key -> {
+            try {
+                return levels.lookup(key, outputLevel + 1);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        };
     }
 
     /** A {@link MergeFunctionWrapperFactory} for first row. */
@@ -243,15 +284,8 @@ public class LookupMergeTreeCompactRewriter<T> extends ChangelogMergeTreeRewrite
                 int outputLevel,
                 LookupLevels<Boolean> lookupLevels,
                 @Nullable BucketedDvMaintainer deletionVectorsMaintainer) {
-            return new FirstRowMergeFunctionWrapper(
-                    mfFactory,
-                    key -> {
-                        try {
-                            return lookupLevels.lookup(key, outputLevel + 1) != null;
-                        } catch (IOException e) {
-                            throw new UncheckedIOException(e);
-                        }
-                    });
+            Function<InternalRow, Boolean> lookup = higherLevelLookup(lookupLevels, outputLevel);
+            return new FirstRowMergeFunctionWrapper(mfFactory, key -> lookup.apply(key) != null);
         }
     }
 }

@@ -1646,9 +1646,10 @@ public class DataEvolutionMergeIntoActionITCase extends ActionITCaseBase {
                         + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true', "
                         + "'sink.parallelism' = '1')");
         // Write one anchor file so the assertions can distinguish partial-column files.
-        BatchWriteBuilder targetBuilder = getFileStoreTable("dv_target").newBatchWriteBuilder();
-        try (BatchTableWrite write = targetBuilder.newWrite();
-                BatchTableCommit commit = targetBuilder.newCommit()) {
+        FileStoreTable target = getFileStoreTable("dv_target");
+        BatchWriteBuilder writeBuilder = target.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
             for (int id = 1; id <= 4; id++) {
                 write.write(GenericRow.of(id, id));
             }

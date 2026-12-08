@@ -199,6 +199,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     private RowIdCheck rowIdCheck = RowIdCheck.DEFAULT;
     @Nullable private RuntimeException rangeSortConflict;
     private long lastCommittedSnapshotId = -1L;
+    private long lastCommittedSchemaId = -1L;
     @Nullable private Snapshot.Operation operation;
     @Nullable private IOManager ioManager;
 
@@ -500,7 +501,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         commitDuration,
                         generatedSnapshot,
                         attempts,
-                        lastCommittedSnapshotId);
+                        lastCommittedSnapshotId,
+                        lastCommittedSchemaId);
             }
         }
         return generatedSnapshot;
@@ -514,7 +516,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             long commitDuration,
             int generatedSnapshots,
             int attempts,
-            long lastCommittedSnapshotId) {
+            long lastCommittedSnapshotId,
+            long lastCommittedSchemaId) {
         CommitStats commitStats =
                 new CommitStats(
                         appendTableFiles,
@@ -524,7 +527,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         commitDuration,
                         generatedSnapshots,
                         attempts,
-                        lastCommittedSnapshotId);
+                        lastCommittedSnapshotId,
+                        lastCommittedSchemaId);
         commitMetrics.reportCommit(commitStats);
     }
 
@@ -691,7 +695,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         commitDuration,
                         generatedSnapshot,
                         attempts,
-                        lastCommittedSnapshotId);
+                        lastCommittedSnapshotId,
+                        lastCommittedSchemaId);
             }
         }
         return generatedSnapshot;
@@ -1435,6 +1440,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         && snapshot.commitIdentifier() == identifier
                         && snapshot.commitKind() == commitKind) {
                     lastCommittedSnapshotId = snapshot.id();
+                    lastCommittedSchemaId = snapshot.schemaId();
                     return new SuccessCommitResult();
                 }
             }
@@ -1838,6 +1844,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 commitKind.name());
         snapshotConflictChecker.onCommitSuccess(newSnapshotId);
         lastCommittedSnapshotId = newSnapshotId;
+        lastCommittedSchemaId = newSnapshot.schemaId();
         CommitCallback.Context context =
                 new CommitCallback.Context(
                         finalBaseFiles, finalDeltaFiles, indexFiles, newSnapshot, identifier);
