@@ -2778,7 +2778,7 @@ public class SparkChainTableITCase {
                         + "PARTITION (dt = '20250813') VALUES (1, 1, 's1'), (2, 1, 's2')");
         spark.sql(
                 "INSERT INTO TABLE `my_db1`.`chain_fallback_delete$branch_delta` "
-                        + "PARTITION (dt = '20250813') VALUES (3, 1, 'd3'), (4, 1, 'd4')");
+                        + "PARTITION (dt = '20250814') VALUES (3, 1, 'd3'), (4, 1, 'd4')");
 
         // A row-level DELETE must only touch rows matching the original partition predicate.
         // The missing partition must not be widened to the historical 20250813 partition.
@@ -2787,11 +2787,9 @@ public class SparkChainTableITCase {
                         + "WHERE dt = '20250820' AND t1 = 1");
 
         assertThat(fallbackRows(spark, "chain_fallback_delete", "dt = '20250813'"))
-                .containsExactlyInAnyOrder(
-                        "[1,1,s1,20250813]",
-                        "[2,1,s2,20250813]",
-                        "[3,1,d3,20250813]",
-                        "[4,1,d4,20250813]");
+                .containsExactlyInAnyOrder("[1,1,s1,20250813]", "[2,1,s2,20250813]");
+        assertThat(fallbackRows(spark, "chain_fallback_delete", "dt = '20250814'"))
+                .containsExactlyInAnyOrder("[3,1,d3,20250814]", "[4,1,d4,20250814]");
 
         spark.sql("DROP TABLE IF EXISTS `my_db1`.`chain_fallback_delete`;");
         spark.close();
