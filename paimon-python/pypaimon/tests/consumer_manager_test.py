@@ -271,6 +271,29 @@ class ConsumerManagerTest(unittest.TestCase):
 
         self.assertEqual(self.manager.consumers(), {"job-backup": 2, "other": 3})
 
+    def test_clear_consumers_with_alternation_pattern(self):
+        self.manager.reset_consumer("job", Consumer(1))
+        self.manager.reset_consumer("job-backup", Consumer(2))
+        self.manager.reset_consumer("other", Consumer(3))
+        self.manager.reset_consumer("prefix-other", Consumer(4))
+
+        self.manager.clear_consumers("job|other")
+
+        self.assertEqual(self.manager.consumers(), {"job-backup": 2, "prefix-other": 4})
+
+    def test_clear_consumers_with_empty_including_pattern(self):
+        self.manager.reset_consumer("job", Consumer(1))
+        self.manager.reset_consumer("job-backup", Consumer(2))
+        self.manager.reset_consumer("other", Consumer(3))
+        self.manager.reset_consumer("prefix-other", Consumer(4))
+
+        self.manager.clear_consumers("")
+
+        self.assertEqual(
+            self.manager.consumers(),
+            {"job": 1, "job-backup": 2, "other": 3, "prefix-other": 4},
+        )
+
     def test_clear_consumers_exclusion_matches_complete_ids(self):
         self.manager.reset_consumer("job", Consumer(1))
         self.manager.reset_consumer("job-backup", Consumer(2))

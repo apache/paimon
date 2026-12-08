@@ -168,14 +168,14 @@ class ConsumerManager:
             including_pattern: Regex pattern for consumers to delete
             excluding_pattern: Optional regex pattern for consumers to keep
         """
-        consumer_ids = self._list_consumer_ids()
         including_re = re.compile(including_pattern)
         excluding_re = (
             re.compile(excluding_pattern) if excluding_pattern else None
         )
+        consumer_ids = self._list_consumer_ids()
 
         for consumer_id in consumer_ids:
-            should_delete = including_re.fullmatch(consumer_id)
+            should_delete = bool(including_re.fullmatch(consumer_id))
             if excluding_re:
                 should_delete = should_delete and not excluding_re.fullmatch(
                     consumer_id
