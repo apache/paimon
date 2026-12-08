@@ -41,6 +41,7 @@ import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ArrayFieldPredicateTableTest extends TableTestBase {
 
@@ -139,6 +140,41 @@ class ArrayFieldPredicateTableTest extends TableTestBase {
             assertThat(read(table, JsonSerdeUtil.fromJson(json, Predicate.class)))
                     .containsExactly("a@1", "c@2");
         }
+    }
+
+    @Test
+    void rejectsSavedLongLiteralRoundedByDoubleSchemaEvolution() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        write(
+                table,
+                clip("a", 1, tag(Long.MAX_VALUE, "scene", "kitchen")),
+                clip("b", 1, tag(Long.MAX_VALUE - 1, "scene", "office")),
+                clip("c", 1, tag(Long.MAX_VALUE - 2, "scene", "office")));
+        Predicate original =
+                new PredicateBuilder(table.rowType())
+                        .arrayContains("collection_tag_details.id", Long.MAX_VALUE);
+        assertThat(read(table, original)).containsExactly("a@1");
+        String json = JsonSerdeUtil.toJson(original);
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.updateColumnType(
+                        new String[] {"collection_tag_details", "element", "id"},
+                        DataTypes.DOUBLE(),
+                        true),
+                false);
+        FileStoreTable evolved = getTableDefault();
+        assertThat(
+                        read(
+                                evolved,
+                                new PredicateBuilder(evolved.rowType())
+                                        .arrayContains(
+                                                "collection_tag_details.id",
+                                                (double) Long.MAX_VALUE)))
+                .containsExactly("a@1", "b@1", "c@1");
+        assertThatThrownBy(() -> read(evolved, JsonSerdeUtil.fromJson(json, Predicate.class)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Cannot safely remap");
     }
 
     private List<String> read(FileStoreTable table, Predicate filter) throws Exception {

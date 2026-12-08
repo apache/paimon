@@ -155,6 +155,133 @@ class ArrayFieldTransformTest {
     }
 
     @Test
+    void rejectsNumericRoundingHiddenBySaturatingRoundTrips() throws Exception {
+        DataType[] from = {
+            DataTypes.BIGINT(),
+            DataTypes.BIGINT(),
+            DataTypes.INT(),
+            DataTypes.BIGINT(),
+            DataTypes.DECIMAL(24, 0)
+        };
+        DataType[] to = {
+            DataTypes.DOUBLE(),
+            DataTypes.FLOAT(),
+            DataTypes.FLOAT(),
+            DataTypes.DOUBLE(),
+            DataTypes.DOUBLE()
+        };
+        Object[] values = {
+            Long.MAX_VALUE,
+            Long.MAX_VALUE,
+            Integer.MAX_VALUE,
+            (1L << 53) + 1,
+            Decimal.fromBigDecimal(new BigDecimal("1e23"), 24, 0)
+        };
+        for (int i = 0; i < from.length; i++) {
+            RowType source = arrayFieldType(from[i]);
+            RowType target = arrayFieldType(to[i]);
+            PredicateBuilder b = new PredicateBuilder(source);
+            for (Predicate predicate :
+                    Arrays.asList(
+                            b.arrayContains("f0.value", values[i]),
+                            b.arraysOverlap("f0.value", Arrays.asList(values[i])),
+                            b.arrayContainsAll("f0.value", Arrays.asList(values[i])))) {
+                Predicate restored =
+                        JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
+                assertThatThrownBy(() -> PredicateRemapper.remap(restored, target))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("Cannot safely remap");
+            }
+        }
+    }
+
+    @Test
+    void rejectsDecimalReverseCastOverflowWithoutNullPointerException() throws Exception {
+        PredicateBuilder b = new PredicateBuilder(arrayFieldType(DataTypes.DECIMAL(2, 1)));
+        RowType target = arrayFieldType(DataTypes.DECIMAL(2, 0));
+        Decimal value = Decimal.fromBigDecimal(new BigDecimal("9.9"), 2, 1);
+        for (Predicate predicate :
+                Arrays.asList(
+                        b.arrayContains("f0.value", value),
+                        b.arraysOverlap("f0.value", Arrays.asList(value)),
+                        b.arrayContainsAll("f0.value", Arrays.asList(value)))) {
+            Predicate restored =
+                    JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
+            assertThatThrownBy(() -> PredicateRemapper.remap(restored, target))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Cannot safely remap");
+        }
+    }
+
+    @Test
+    void preservesExactRemappingAndSpecialFloatingValues() throws Exception {
+        DataType[] from = {
+            DataTypes.BIGINT(),
+            DataTypes.BIGINT(),
+            DataTypes.INT(),
+            DataTypes.FLOAT(),
+            DataTypes.FLOAT(),
+            DataTypes.FLOAT(),
+            DataTypes.FLOAT(),
+            DataTypes.DOUBLE(),
+            DataTypes.TIMESTAMP(3)
+        };
+        DataType[] to = {
+            DataTypes.DOUBLE(),
+            DataTypes.DOUBLE(),
+            DataTypes.FLOAT(),
+            DataTypes.DOUBLE(),
+            DataTypes.DOUBLE(),
+            DataTypes.DOUBLE(),
+            DataTypes.DOUBLE(),
+            DataTypes.DECIMAL(5, 2),
+            DataTypes.DATE()
+        };
+        Object[] before = {
+            Long.MIN_VALUE,
+            1L << 53,
+            1 << 24,
+            0.1F,
+            Float.NaN,
+            Float.NEGATIVE_INFINITY,
+            -0.0F,
+            0.5D,
+            Timestamp.fromEpochMillis(0)
+        };
+        Object[] after = {
+            (double) Long.MIN_VALUE,
+            (double) (1L << 53),
+            (float) (1 << 24),
+            (double) 0.1F,
+            Double.NaN,
+            Double.NEGATIVE_INFINITY,
+            -0.0D,
+            Decimal.fromBigDecimal(new BigDecimal("0.50"), 5, 2),
+            0
+        };
+        for (int i = 0; i < from.length; i++) {
+            Predicate predicate =
+                    new PredicateBuilder(arrayFieldType(from[i]))
+                            .arrayContains("f0.value", before[i]);
+            Predicate restored =
+                    JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
+            Predicate remapped = PredicateRemapper.remap(restored, arrayFieldType(to[i]));
+            GenericRow row =
+                    GenericRow.of(new GenericArray(new Object[] {GenericRow.of(after[i])}));
+            assertThat(remapped.test(row)).isTrue();
+            assertThat(InstantiationUtil.clone(remapped).test(row)).isTrue();
+            assertThat(
+                            JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(remapped), Predicate.class)
+                                    .test(row))
+                    .isTrue();
+        }
+    }
+
+    private static RowType arrayFieldType(DataType child) {
+        return RowType.of(DataTypes.ARRAY(RowType.of(new DataField(10, "value", child))));
+    }
+
+    @Test
     void rejectsCompositeMembershipChildrenAtConstruction() {
         for (DataType child :
                 new DataType[] {

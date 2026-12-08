@@ -20,6 +20,7 @@ package org.apache.paimon.predicate;
 
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalSerializers;
@@ -54,6 +55,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
+import static org.apache.paimon.types.DataTypeFamily.NUMERIC;
 import static org.apache.paimon.utils.InternalRowUtils.get;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -160,12 +162,22 @@ public class LeafPredicate implements Predicate {
                 newLiterals = new ArrayList<>(literals.size());
                 for (Object literal : literals) {
                     Object converted = literal == null ? null : cast.cast(literal);
+                    Object restored = converted == null ? null : reverse.cast(converted);
+                    boolean exactNumeric = true;
+                    if (from.is(NUMERIC) && to.is(NUMERIC) && converted != null) {
+                        BigDecimal originalValue = exactNumericValue(literal);
+                        BigDecimal convertedValue = exactNumericValue(converted);
+                        exactNumeric =
+                                originalValue == null
+                                        || (convertedValue != null
+                                                && originalValue.compareTo(convertedValue) == 0);
+                    }
                     checkArgument(
                             literal == null
-                                    || (converted != null
-                                            && CompareUtils.compareLiteral(
-                                                            from, literal, reverse.cast(converted))
-                                                    == 0),
+                                    || (restored != null
+                                            && CompareUtils.compareLiteral(from, literal, restored)
+                                                    == 0
+                                            && exactNumeric),
                             "Cannot safely remap array field literal from %s to %s",
                             from,
                             to);
@@ -174,6 +186,20 @@ public class LeafPredicate implements Predicate {
             }
         }
         return new LeafPredicate(newTransform, function, newLiterals);
+    }
+
+    private static BigDecimal exactNumericValue(Object value) {
+        if (value instanceof Decimal) {
+            return ((Decimal) value).toBigDecimal();
+        }
+        Number number = (Number) value;
+        if (value instanceof Float || value instanceof Double) {
+            // Preserve the binary value; valueOf uses a rounded decimal representation.
+            return Double.isFinite(number.doubleValue())
+                    ? new BigDecimal(number.doubleValue())
+                    : null;
+        }
+        return BigDecimal.valueOf(number.longValue());
     }
 
     @JsonGetter(FIELD_TRANSFORM)
