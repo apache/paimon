@@ -210,6 +210,38 @@ class WriteOperatorCoordinatorTest extends TableTestBase {
         }
     }
 
+    @Test
+    void testScanMetricsAreRecreatedAfterCoordinatorInitializationFailure() throws Exception {
+        FileStoreTable table = createTable(1024 * 1024);
+        commit(table, 1, GenericRow.of(1L, 3));
+        FileStoreTable coordinatorTable = spy(table);
+        RuntimeException failure = new RuntimeException("Expected initial refresh failure");
+        doThrow(failure).doReturn(table.latestSnapshot()).when(coordinatorTable).latestSnapshot();
+
+        MetricListener metrics = new MetricListener();
+        FlinkMetricRegistry registry = new FlinkMetricRegistry(metrics.getMetricGroup());
+        AbstractMetricGroup<?> failedScanGroup =
+                (AbstractMetricGroup<?>)
+                        metrics.getMetricGroup()
+                                .addGroup("paimon")
+                                .addGroup("database", table.identifier().getDatabaseName())
+                                .addGroup("table", table.name())
+                                .addGroup("scan");
+        try (WriteOperatorCoordinator coordinator =
+                new WriteOperatorCoordinator(coordinatorTable, registry)) {
+            assertThatThrownBy(coordinator::start).isSameAs(failure);
+            assertThat(failedScanGroup.isClosed()).isTrue();
+        }
+
+        try (WriteOperatorCoordinator coordinator =
+                new WriteOperatorCoordinator(coordinatorTable, registry)) {
+            coordinator.start();
+            assertThat(scan(coordinator).snapshot().id()).isEqualTo(1L);
+            assertThat(scanGauge(metrics, table, "lastScannedSnapshotId")).isEqualTo(1L);
+            assertThat(scanDuration(metrics, table).getCount()).isEqualTo(1L);
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testRecoveryRefreshesFilesAndLatestIdentifier(boolean globalRecovery) throws Exception {

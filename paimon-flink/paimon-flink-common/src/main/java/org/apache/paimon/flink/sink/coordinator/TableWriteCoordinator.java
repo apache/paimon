@@ -79,30 +79,41 @@ public class TableWriteCoordinator implements AutoCloseable {
         this.latestCommittedIdentifiers = new ConcurrentHashMap<>();
         this.scanMetrics =
                 metricRegistry == null ? null : new ScanMetrics(metricRegistry, table.identifier());
-        this.scan = table.store().newScan();
-        if (scanMetrics != null) {
-            scan.withMetrics(scanMetrics);
+        try {
+            this.scan = table.store().newScan();
+            if (scanMetrics != null) {
+                scan.withMetrics(scanMetrics);
+            }
+            if (table.coreOptions().manifestDeleteFileDropStats()) {
+                scan.dropStats();
+            }
+            this.indexFileHandler = table.store().newIndexFileHandler();
+            this.pageSize =
+                    (int)
+                            table.coreOptions()
+                                    .toConfiguration()
+                                    .get(FlinkConnectorOptions.SINK_WRITER_COORDINATOR_PAGE_SIZE)
+                                    .getBytes();
+            this.prefetchManifests =
+                    table.coreOptions()
+                            .toConfiguration()
+                            .get(FlinkConnectorOptions.SINK_WRITER_COORDINATOR_PREFETCH_MANIFESTS);
+            this.pagedCoordination =
+                    Caffeine.newBuilder()
+                            .executor(Runnable::run)
+                            .expireAfterAccess(Duration.ofMinutes(30))
+                            .build();
+            refresh();
+        } catch (Throwable t) {
+            if (scanMetrics != null) {
+                try {
+                    scanMetrics.close();
+                } catch (Throwable suppressed) {
+                    t.addSuppressed(suppressed);
+                }
+            }
+            throw t;
         }
-        if (table.coreOptions().manifestDeleteFileDropStats()) {
-            scan.dropStats();
-        }
-        this.indexFileHandler = table.store().newIndexFileHandler();
-        this.pageSize =
-                (int)
-                        table.coreOptions()
-                                .toConfiguration()
-                                .get(FlinkConnectorOptions.SINK_WRITER_COORDINATOR_PAGE_SIZE)
-                                .getBytes();
-        this.prefetchManifests =
-                table.coreOptions()
-                        .toConfiguration()
-                        .get(FlinkConnectorOptions.SINK_WRITER_COORDINATOR_PREFETCH_MANIFESTS);
-        this.pagedCoordination =
-                Caffeine.newBuilder()
-                        .executor(Runnable::run)
-                        .expireAfterAccess(Duration.ofMinutes(30))
-                        .build();
-        refresh();
     }
 
     private synchronized void refresh() {
