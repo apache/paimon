@@ -2922,6 +2922,8 @@ class CliTableTest(unittest.TestCase):
             ' .t',
             'db. ',
             'db.t.extra',
+            'test_db. $snapshots',
+            'test_db.$snapshots',
             'test_db.` `',
             'test_db.``',
             '` `.t',
@@ -2965,9 +2967,10 @@ class CliTableTest(unittest.TestCase):
         from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
 
         with patch.object(FileSystemCatalog, 'get_table', side_effect=AssertionError('catalog lookup')):
-            for ident in ('test_db.` `', 'test_db.``'):
-                with self.subTest(ident=ident):
-                    out, err, code = self._run_table_command('get', ident, '-f', 'json')
+            for command, ident in (('get', 'test_db.` `'), ('get', 'test_db.``'),
+                                   ('read', 'test_db. $snapshots')):
+                with self.subTest(command=command, ident=ident):
+                    out, err, code = self._run_table_command(command, ident, '-f', 'json')
                     self.assertEqual(('', 1), (out, code))
                     self.assertIn(f"Invalid table identifier '{ident}'", err)
                     self.assertIn("Expected format: 'database.table'", err)

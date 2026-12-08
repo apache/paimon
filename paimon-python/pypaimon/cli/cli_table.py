@@ -31,14 +31,15 @@ from pypaimon.common.json_util import JSON
 
 
 def _parse_table_identifier(table_identifier: str, label: str = 'table identifier') -> str:
-    """Validate a ``database.table`` identifier, including decoded quoted parts."""
-    if '`' not in table_identifier:
-        parts = table_identifier.split('.')
-        if len(parts) == 2 and all(part.strip() for part in parts):
-            return table_identifier
-    elif not table_identifier.endswith('.'):
-        from pypaimon.common.identifier import Identifier
+    """Validate a ``database.table`` identifier, including decoded components."""
+    from pypaimon.common.identifier import Identifier
 
+    if '`' in table_identifier:
+        is_well_formed = not table_identifier.endswith('.')
+    else:
+        is_well_formed = len(table_identifier.split('.')) == 2
+
+    if is_well_formed:
         try:
             identifier = Identifier.from_string(table_identifier)
             table_name = identifier.get_table_name()
