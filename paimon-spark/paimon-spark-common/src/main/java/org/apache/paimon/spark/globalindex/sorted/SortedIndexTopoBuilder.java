@@ -18,13 +18,17 @@
 
 package org.apache.paimon.spark.globalindex.sorted;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.BinaryRowSerializer;
+import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.ScanResult;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
+import org.apache.paimon.globalindex.sorted.RTreeIndexBuildTask;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
@@ -34,6 +38,7 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.spark.SparkRow;
+import org.apache.paimon.spark.SparkUtils;
 import org.apache.paimon.spark.globalindex.GlobalIndexTopologyBuilder;
 import org.apache.paimon.spark.util.ScanPlanHelper$;
 import org.apache.paimon.table.FileStoreTable;
@@ -42,6 +47,7 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
@@ -51,6 +57,7 @@ import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.Range;
 
 import org.apache.spark.api.java.JavaRDD;
+import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.api.java.function.FlatMapFunction;
 import org.apache.spark.sql.Column;
 import org.apache.spark.sql.Dataset;
@@ -79,6 +86,7 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.groupSplitsByRange;
+import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardPartitionSplitsByRowRange;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardSplitsByRowRange;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.splitByContiguousRowRange;
 
@@ -89,7 +97,9 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
     private static final int BUILD_TASK_ID_FIELD_ID = -1;
 
     private static final HashSet<String> SUPPORTED_INDEX_TYPES =
-            new HashSet<>(Arrays.asList("btree", "bitmap", "multivalue"));
+            new HashSet<>(
+                    Arrays.asList(
+                            "btree", "bitmap", "multivalue", RTreeGlobalIndexerFactory.IDENTIFIER));
 
     public static boolean supports(String indexType) {
         return SUPPORTED_INDEX_TYPES.contains(indexType);
@@ -164,23 +174,61 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 new SortedGlobalIndexWriter(table, indexType, options).withIndexFields(indexNames);
         Options indexOptions = indexWriter.indexOptions();
         // Calculate maximum parallelism bound
-        long recordsPerRange = indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE);
+        long rowsPerFile = indexWriter.targetRecordsPerFile();
         int maxParallelism =
                 indexOptions.get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
+
+        final int partitionKeyNum = table.partitionKeys().size();
+        final byte[] serializedWriter = InstantiationUtil.serializeObject(indexWriter);
+        if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)) {
+            List<RTreeIndexBuildTask> shards =
+                    RTreeIndexBuildTask.fromShards(
+                            shardPartitionSplitsByRowRange(partitionRangeSplits, rowsPerFile),
+                            partitionKeyNum);
+            List<CommitMessage> messages = new ArrayList<>();
+            if (!shards.isEmpty()) {
+                ReadBuilder readBuilder = table.newReadBuilder().withReadType(readType);
+                CoreOptions coreOptions = table.coreOptions();
+                List<byte[]> serializedShards = new ArrayList<>();
+                for (RTreeIndexBuildTask shard : shards) {
+                    serializedShards.add(InstantiationUtil.serializeObject(shard));
+                }
+                List<byte[]> written =
+                        new JavaSparkContext(spark.sparkContext())
+                                .parallelize(
+                                        serializedShards, Math.min(shards.size(), maxParallelism))
+                                .mapPartitions(
+                                        tasks ->
+                                                buildRTreeShards(
+                                                        tasks,
+                                                        readBuilder,
+                                                        serializedWriter,
+                                                        coreOptions,
+                                                        partitionKeyNum,
+                                                        scanSnapshotId))
+                                .collect();
+                messages.addAll(CommitMessageSerializer.deserializeAll(written));
+            }
+            addDeletedIndexMessages(messages, scanResult.deletedIndexEntries());
+            return messages;
+        }
 
         List<CommitMessage> allMessages = new ArrayList<>();
         GlobalIndexKeyExtractor keyExtractor = indexWriter.keyExtractor();
         String taskIdField = buildTaskIdFieldName(readType);
         RowType normalizedReadType =
                 normalizedReadType(readType, taskIdField, indexField, keyExtractor.keyType());
-        final int partitionKeyNum = table.partitionKeys().size();
         BinaryRowSerializer binaryRowSerializer = new BinaryRowSerializer(partitionKeyNum);
-        final byte[] serializedWriter = InstantiationUtil.serializeObject(indexWriter);
         if (keyExtractor.isIdentity()) {
+            boolean localSort = keyExtractor.localSort();
+            Map<BinaryRow, Map<Range, List<Split>>> buildRanges =
+                    localSort
+                            ? shardPartitionSplitsByRowRange(partitionRangeSplits, rowsPerFile)
+                            : partitionRangeSplits;
             List<SortedBuildTask> buildTasks = new ArrayList<>();
             List<List<Split>> taskSplits = new ArrayList<>();
             for (Map.Entry<BinaryRow, Map<Range, List<Split>>> partitionEntry :
-                    partitionRangeSplits.entrySet()) {
+                    buildRanges.entrySet()) {
                 byte[] partitionBytes =
                         binaryRowSerializer.serializeToBytes(partitionEntry.getKey());
                 for (Map.Entry<Range, List<Split>> entry : partitionEntry.getValue().entrySet()) {
@@ -197,10 +245,10 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
             }
 
             if (!buildTasks.isEmpty()) {
-                int partitionNum =
-                        calculateParallelism(buildTasks, recordsPerRange, maxParallelism);
+                int partitionNum = calculateParallelism(buildTasks, rowsPerFile, maxParallelism);
                 boolean compressNulls =
-                        extraFields.isEmpty()
+                        !localSort
+                                && extraFields.isEmpty()
                                 && indexOptions.get(
                                         SortedIndexOptions
                                                 .SORTED_INDEX_NULL_BITMAP_SHUFFLE_ENABLED);
@@ -214,8 +262,15 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                 buildTasks,
                                 taskSplits);
                 Dataset<Row> partitioned =
-                        sortBuildTaskInput(
-                                input, partitionNum, taskIdField, indexField.name(), compressNulls);
+                        localSort
+                                ? sortWithinBuildTasks(
+                                        input, partitionNum, taskIdField, indexField.name())
+                                : sortBuildTaskInput(
+                                        input,
+                                        partitionNum,
+                                        taskIdField,
+                                        indexField.name(),
+                                        compressNulls);
                 Map<Long, SortedBuildTask> buildTasksById = new HashMap<>();
                 for (SortedBuildTask task : buildTasks) {
                     buildTasksById.put(task.taskId, task);
@@ -254,9 +309,10 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 final byte[] partitionBytes =
                         binaryRowSerializer.serializeToBytes(partitionEntry.getKey());
 
+                // Multivalue writes one index file per shard, so rowsPerFile sets the shard size.
                 Map<Range, List<Split>> shardedSplits =
                         shardSplitsByRowRange(
-                                Collections.singletonMap(range, rangeSplits), recordsPerRange);
+                                Collections.singletonMap(range, rangeSplits), rowsPerFile);
                 if (shardedSplits.isEmpty()) {
                     continue;
                 }
@@ -265,7 +321,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 Map<Long, Range> taskRanges = new HashMap<>();
                 for (Map.Entry<Range, List<Split>> shard : shardedSplits.entrySet()) {
                     splitsToRead.addAll(shard.getValue());
-                    taskRanges.put(shard.getKey().from / recordsPerRange, shard.getKey());
+                    taskRanges.put(shard.getKey().from / rowsPerFile, shard.getKey());
                 }
 
                 Dataset<Row> source =
@@ -285,7 +341,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                                         "`"
                                                                 + SpecialFields.ROW_ID.name()
                                                                 + "` DIV "
-                                                                + recordsPerRange)
+                                                                + rowsPerFile)
                                                 .cast("long"));
                 Dataset<Row> normalized =
                         selected.select(
@@ -295,17 +351,9 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                         .alias(indexField.name()),
                                 functions.col(SpecialFields.ROW_ID.name()));
 
-                Column[] sortFields =
-                        new Column[] {
-                            functions.col(taskIdField),
-                            functions.col(indexField.name()),
-                            functions.col(SpecialFields.ROW_ID.name())
-                        };
-
                 Dataset<Row> partitioned =
-                        normalized
-                                .repartition(partitionNum, functions.col(taskIdField))
-                                .sortWithinPartitions(sortFields);
+                        sortWithinBuildTasks(
+                                normalized, partitionNum, taskIdField, indexField.name());
 
                 JavaRDD<byte[]> written =
                         partitioned
@@ -327,6 +375,38 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         }
         addDeletedIndexMessages(allMessages, scanResult.deletedIndexEntries());
         return allMessages;
+    }
+
+    private static Iterator<byte[]> buildRTreeShards(
+            Iterator<byte[]> tasks,
+            ReadBuilder readBuilder,
+            byte[] serializedWriter,
+            CoreOptions coreOptions,
+            int partitionKeyNum,
+            long scanSnapshotId)
+            throws Exception {
+        ClassLoader loader = SortedIndexTopoBuilder.class.getClassLoader();
+        SortedGlobalIndexWriter writer =
+                InstantiationUtil.deserializeObject(serializedWriter, loader);
+        CommitMessageSerializer serializer = new CommitMessageSerializer();
+        List<byte[]> written = new ArrayList<>();
+        try (IOManager ioManager = SparkUtils.createIOManager()) {
+            while (tasks.hasNext()) {
+                RTreeIndexBuildTask shard =
+                        InstantiationUtil.deserializeObject(tasks.next(), loader);
+                for (CommitMessage message :
+                        shard.build(
+                                readBuilder,
+                                writer,
+                                coreOptions,
+                                ioManager,
+                                partitionKeyNum,
+                                scanSnapshotId)) {
+                    written.add(serializer.serialize(message));
+                }
+            }
+        }
+        return written.iterator();
     }
 
     private static Dataset<Row> createBuildInput(
@@ -408,6 +488,15 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         return input.repartitionByRange(partitionNum, sortFields).sortWithinPartitions(sortFields);
     }
 
+    private static Dataset<Row> sortWithinBuildTasks(
+            Dataset<Row> input, int partitionNum, String taskIdField, String indexField) {
+        return input.repartition(partitionNum, functions.col(taskIdField))
+                .sortWithinPartitions(
+                        functions.col(taskIdField),
+                        functions.col(indexField),
+                        functions.col(SpecialFields.ROW_ID.name()));
+    }
+
     private static void addDeletedIndexMessages(
             List<CommitMessage> messages, List<IndexManifestEntry> deletedIndexEntries) {
         for (IndexManifestEntry entry : deletedIndexEntries) {
@@ -486,7 +575,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
     }
 
     static int calculateParallelism(
-            List<SortedBuildTask> buildTasks, long recordsPerRange, int maxParallelism) {
+            List<SortedBuildTask> buildTasks, long rowsPerFile, int maxParallelism) {
         long totalRecords = 0;
         for (SortedBuildTask task : buildTasks) {
             long count = task.rowRange.count();
@@ -497,7 +586,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
             }
         }
 
-        long parallelism = Math.max(totalRecords / recordsPerRange, 1);
+        long parallelism = Math.max(totalRecords / rowsPerFile, 1);
         return (int) Math.min(parallelism, maxParallelism);
     }
 

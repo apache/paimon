@@ -235,7 +235,7 @@ public class RemoteLookupJoinITCase extends CatalogITCaseBase {
         PartialLookupMetrics metrics =
                 new PartialLookupMetrics(
                         (groupName, variables) -> new MetricGroupImpl(groupName, variables),
-                        table.name());
+                        table.identifier());
         LocalTableQuery query =
                 table.newLocalTableQuery()
                         .withIOManager(IOManager.create(path))

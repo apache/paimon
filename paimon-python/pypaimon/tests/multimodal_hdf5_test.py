@@ -40,6 +40,7 @@ from pypaimon.multimodal.hdf5 import (
     _strict_arrow_table,
     load_from_hdf5,
 )
+from pypaimon.table.row.blob import Blob, BlobDescriptor, VideoFrameDescriptor
 
 try:
     import h5py
@@ -96,6 +97,10 @@ class _WriterProxy:
         if self.write_error is not None:
             raise self.write_error
         return self.delegate.write_arrow(table)
+
+    def with_blob_uri_reader_factory(self, factory):
+        self.delegate.with_blob_uri_reader_factory(factory)
+        return self
 
     def prepare_commit(self):
         return self.delegate.prepare_commit()
@@ -528,6 +533,93 @@ class MultimodalHdf5Test(unittest.TestCase):
             result.snapshot_id,
             table.raw_table.snapshot_manager().get_latest_snapshot().id,
         )
+
+    def _load_remote_reference(self, payload, video=False):
+        source_uri = "s3://source-bucket/episode.h5"
+        asset_uri = "s3://source-bucket/video.mp4"
+        source_io = _RemoteSourceFileIO(objects={
+            source_uri: self._write_source("remote.h5").read_bytes(),
+            asset_uri: payload,
+        }, native_stream=True)
+        schema = pa.schema([pa.field("id", pa.int64()),
+                            pa.field("asset", pa.large_binary()),
+                            pa.field("inline", pa.large_binary())])
+        options = dict(_OPTIONS, **{"blob-as-descriptor": "true"})
+        if video:
+            options["video-frame-field"] = "asset"
+        table = self.conn.create_table("remote_assets", schema=schema, options=options)
+        reference = (VideoFrameDescriptor(asset_uri, 0, len(payload), 0) if video else
+                     BlobDescriptor(asset_uri, 0, len(payload))).serialize()
+        source_options = {"fs.s3.access-key": "source-key", "fs.s3.secret-key": "source-secret"}
+
+        def transform(h5, source):
+            return pa.table({"id": [int(h5["values"][0, 0])],
+                             "asset": [reference], "inline": [b"inline bytes"]}, schema=schema)
+
+        with patch("pypaimon.multimodal.source_utils.ResolvingFileIO", return_value=source_io) as resolver, \
+                patch.object(table.raw_table.file_io.uri_reader_factory, "create",
+                             side_effect=PermissionError("target credentials cannot read source")) as target_reads:
+            result = self._load(table, source_uri, transform=transform, source_options=source_options)
+            target_reads.assert_not_called()
+        self.assertEqual(source_options, resolver.call_args.args[0].to_map())
+        self.assertEqual(1, source_io.close_count)
+        self.assertIn("source-bucket/video.mp4", source_io.opened_paths)
+        self.assertTrue(all(stream.closed for stream in source_io.streams))
+        source_io.objects.clear()
+        builder = table.raw_table.new_read_builder()
+        actual = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+        self.assertEqual([0], actual["id"].to_pylist())
+        self.assertEqual(1, result.row_count)
+        self.assertEqual(1, result.snapshot_id)
+        file_io = table.raw_table.file_io
+        self.assertEqual(b"inline bytes", Blob.from_descriptor_bytes(actual["inline"][0].as_py(), file_io).to_data())
+        descriptor = BlobDescriptor.deserialize(actual["asset"][0].as_py())
+        self.assertNotEqual(asset_uri, descriptor.uri)
+        return Blob.from_descriptor_bytes(actual["asset"][0].as_py(), file_io).to_data()
+
+    def test_remote_blob_references_use_source_credentials(self):
+        payload = b"external source payload"
+        self.assertEqual(payload, self._load_remote_reference(payload))
+
+    def test_remote_blob_read_failure_aborts_without_target_fallback(self):
+        opened = []
+        original = _RemoteSourceFileIO.new_input_stream
+
+        def denied(source_io, path):
+            opened.append(source_io)
+            if path.endswith("video.mp4"):
+                raise PermissionError("source access denied")
+            return original(source_io, path)
+
+        with patch.object(_RemoteSourceFileIO, "new_input_stream", denied):
+            with self.assertRaisesRegex(Exception, "source access denied"):
+                self._load_remote_reference(b"unreadable")
+        self.assertEqual(1, opened[0].close_count)
+        self.assertIsNone(self.conn.get_table("remote_assets").raw_table.snapshot_manager().get_latest_snapshot())
+
+    def test_remote_video_frames_use_source_credentials(self):
+        try:
+            import av
+        except ImportError:
+            self.skipTest("PyAV is required for video verification")
+        path = self.source_dir / "video.mp4"
+        with av.open(str(path), "w") as container:
+            stream = container.add_stream("mpeg4", rate=10)
+            stream.width = stream.height = 16
+            stream.pix_fmt = "yuv420p"
+            for value in (20, 160):
+                frame = av.VideoFrame.from_ndarray(np.full((16, 16, 3), value, dtype=np.uint8), format="rgb24")
+                for packet in stream.encode(frame):
+                    container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+        payload = path.read_bytes()
+        copied = self._load_remote_reference(payload, video=True)
+        with av.open(io.BytesIO(payload)) as original, av.open(io.BytesIO(copied)) as imported:
+            expected = [frame.to_ndarray(format="rgb24") for frame in original.decode(video=0)]
+            actual = [frame.to_ndarray(format="rgb24") for frame in imported.decode(video=0)]
+        self.assertEqual(2, len(actual))
+        np.testing.assert_array_equal(actual, expected)
 
     def test_non_seekable_remote_stream_aborts_and_closes_resources(self):
         source = "s3://source-bucket/episode.h5"

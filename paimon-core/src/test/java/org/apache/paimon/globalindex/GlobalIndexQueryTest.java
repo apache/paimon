@@ -131,7 +131,7 @@ class GlobalIndexQueryTest {
         RowType rowType = RowType.of(DataTypes.ARRAY(DataTypes.FLOAT()));
         ResultEntry router = CentroidIndexMeta.router(new ResultEntry("router", 0, null), 2);
         ResultEntry shard =
-                CentroidIndexMeta.shard(new ResultEntry("shard", 3, new byte[] {42}), 1);
+                CentroidIndexMeta.shard(new ResultEntry("shard", 3, new byte[] {42}), 1, 0, 3);
         List<IndexFileMeta> files = new ArrayList<>();
         for (ResultEntry file : Arrays.asList(router, shard)) {
             files.add(

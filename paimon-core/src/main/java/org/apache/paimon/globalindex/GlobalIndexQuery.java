@@ -343,7 +343,8 @@ class GlobalIndexQuery {
             // Scalar lookups use independent single-field index definitions.
             if (group.extraFields.isEmpty()
                     && (!RTreeGlobalIndexerFactory.IDENTIFIER.equals(group.type)
-                            || RTreeGlobalIndexerFactory.canEvaluate(predicate))) {
+                            || RTreeGlobalIndexerFactory.canEvaluate(
+                                    group.indexFields(), predicate))) {
                 selectedGroups.add(group.selectFiles(predicate));
             }
         }
@@ -885,7 +886,7 @@ class GlobalIndexQuery {
             List<GlobalIndexIOMeta> decoded = new ArrayList<>(files.size());
             for (GlobalIndexIOMeta file : files) {
                 decoded.add(
-                        CentroidIndexMeta.file(
+                        CentroidIndexMeta.decode(
                                 file.filePath(),
                                 file.fileSize(),
                                 file.rowCount(),

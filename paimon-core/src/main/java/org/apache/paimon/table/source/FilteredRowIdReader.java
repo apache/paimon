@@ -137,8 +137,14 @@ class FilteredRowIdReader {
             // A bbox on this field may have supplied candidates for a sibling geometry comparison.
             return leaf.transform() instanceof GeometryIntersectsTransform
                     || (!rtreeFields.isEmpty()
-                            && !RTreeGlobalIndexerFactory.canEvaluate(leaf)
-                            && !Collections.disjoint(rtreeFields, collectFieldIds(rowType, leaf)))
+                            && collectFieldIds(rowType, leaf).stream()
+                                    .filter(rtreeFields::contains)
+                                    .map(rowType::getField)
+                                    .anyMatch(
+                                            field ->
+                                                    !RTreeGlobalIndexerFactory.canEvaluate(
+                                                            Collections.singletonList(field),
+                                                            leaf)))
                     || function instanceof Contains
                     || function instanceof EndsWith
                     || function instanceof Like;
@@ -161,18 +167,33 @@ class FilteredRowIdReader {
 
     /** The subset of {@code rows} whose data satisfies the filter. */
     RoaringNavigableMap64 matchingRowIds(RoaringNavigableMap64 rows) {
+        return matchingRowIds(rows, null);
+    }
+
+    RoaringNavigableMap64 matchingRowIds(
+            RoaringNavigableMap64 rows, @Nullable List<Split> candidateSplits) {
         RoaringNavigableMap64 matching = new RoaringNavigableMap64();
         if (rows.isEmpty()) {
             return matching;
         }
-        List<Range> rowRanges = Range.sortAndMergeOverlap(rows.toRangeList(), true);
         RowType readType = readType();
         int rowIdIndex = readType.getFieldIndex(SpecialFields.ROW_ID.name());
+        FileStoreTable readTable = candidateSplits == null ? readTable() : table;
 
-        TableScan.Plan plan =
-                readBuilder(readType, false).withRowRanges(rowRanges).newScan().plan();
+        if (candidateSplits == null) {
+            List<Range> rowRanges = Range.sortAndMergeOverlap(rows.toRangeList(), true);
+            candidateSplits =
+                    readBuilder(readTable, readType, false)
+                            .withRowRanges(rowRanges)
+                            .newScan()
+                            .plan()
+                            .splits();
+        }
         try (RecordReader<InternalRow> reader =
-                readBuilder(readType, true).newRead().executeFilter().createReader(plan)) {
+                readBuilder(readTable, readType, true)
+                        .newRead()
+                        .executeFilter()
+                        .createReader(candidateSplits)) {
             reader.forEachRemaining(
                     row -> {
                         long rowId = row.getLong(rowIdIndex);
@@ -198,8 +219,9 @@ class FilteredRowIdReader {
         return SpecialFields.rowTypeWithRowId(tableRowType.project(readFields));
     }
 
-    private ReadBuilder readBuilder(RowType readType, boolean withFilter) {
-        ReadBuilder readBuilder = readTable().newReadBuilder().withReadType(readType);
+    private ReadBuilder readBuilder(
+            FileStoreTable readTable, RowType readType, boolean withFilter) {
+        ReadBuilder readBuilder = readTable.newReadBuilder().withReadType(readType);
         if (partitionFilter != null) {
             readBuilder.withPartitionFilter(partitionFilter);
         }

@@ -118,6 +118,25 @@ public interface StoreSinkWrite {
         };
     }
 
+    static Provider withSparseUpdateColumns(Provider provider, @Nullable int[] columns) {
+        if (columns == null) {
+            return provider;
+        }
+        return (table, commitUser, state, ioManager, memoryPoolFactory, metricGroup) -> {
+            StoreSinkWriteImpl write =
+                    (StoreSinkWriteImpl)
+                            provider.provide(
+                                    table,
+                                    commitUser,
+                                    state,
+                                    ioManager,
+                                    memoryPoolFactory,
+                                    metricGroup);
+            write.setSparseUpdateColumns(table.rowType(), columns);
+            return write;
+        };
+    }
+
     static StoreSinkWrite.Provider createWriteProvider(
             FileStoreTable fileStoreTable,
             CheckpointConfig checkpointConfig,

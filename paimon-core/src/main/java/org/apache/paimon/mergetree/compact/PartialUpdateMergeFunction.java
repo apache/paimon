@@ -258,8 +258,13 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
         latestSequenceNumber = kv.sequenceNumber();
         if (fieldSeqComparators.isEmpty()) {
+            if (meetDelete) {
+                // The record was removed by the previous DELETE, so later records start a new
+                // row instead of keeping the deleted record's values in their null fields.
+                row = new GenericRow(getters.length);
+                meetDelete = false;
+            }
             currentDeleteRow = false;
-            meetDelete = false;
             updateNonNullFields(kv);
         } else {
             updateWithSequenceGroup(kv);

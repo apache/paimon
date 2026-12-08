@@ -25,8 +25,10 @@ import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.CentroidShardFilterReader;
+import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
@@ -52,6 +54,7 @@ import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
@@ -61,6 +64,7 @@ import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+import org.apache.paimon.utils.RowRangeIndex;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -117,7 +121,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
      */
     @Nullable private transient RoaringNavigableMap64 scalarPreFilter;
 
-    private transient Map<List<IndexFileMeta>, IOFunction<Integer, RoaringNavigableMap64>>
+    private transient Map<List<IndexFileMeta>, IOFunction<CentroidIndexFile, RoaringNavigableMap64>>
             shardFilters;
     private transient Map<Long, RowType> shardBuildSchemas;
 
@@ -239,7 +243,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         }
         List<IndexVectorSearchSplit> otherSplits = new ArrayList<>();
         for (IndexVectorSearchSplit split : indexSplits) {
-            IOFunction<Integer, RoaringNavigableMap64> shardFilter =
+            IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter =
                     CentroidBitmapFilter.create(
                             table, filter, split.vectorIndexFiles(), shardBuildSchemas);
             shardFilters.put(split.vectorIndexFiles(), shardFilter);
@@ -259,7 +263,8 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
     }
 
     @Nullable
-    private IOFunction<Integer, RoaringNavigableMap64> shardFilter(List<IndexFileMeta> files) {
+    private IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter(
+            List<IndexFileMeta> files) {
         if (shardFilters != null && shardFilters.containsKey(files)) {
             return shardFilters.get(files);
         }
@@ -445,7 +450,8 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             return CompletableFuture.completedFuture(Optional.empty());
         }
 
-        IOFunction<Integer, RoaringNavigableMap64> shardFilter = shardFilter(vectorIndexFiles);
+        IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter =
+                shardFilter(vectorIndexFiles);
         GlobalIndexReader reader =
                 createVectorReader(
                         globalIndexer,
@@ -495,7 +501,8 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             return CompletableFuture.completedFuture(emptyOptionalResults(vectors.length));
         }
 
-        IOFunction<Integer, RoaringNavigableMap64> shardFilter = shardFilter(vectorIndexFiles);
+        IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter =
+                shardFilter(vectorIndexFiles);
         GlobalIndexReader reader =
                 createVectorReader(
                         globalIndexer,
@@ -516,13 +523,13 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 .whenComplete((r, t) -> IOUtils.closeQuietly(reader));
     }
 
-    private GlobalIndexReader createVectorReader(
+    protected GlobalIndexReader createVectorReader(
             GlobalIndexer globalIndexer,
             IndexPathFactory indexPathFactory,
             long rowRangeStart,
             long rowRangeEnd,
             List<IndexFileMeta> vectorIndexFiles,
-            @Nullable IOFunction<Integer, RoaringNavigableMap64> shardFilter,
+            @Nullable IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter,
             ExecutorService executor) {
         List<GlobalIndexIOMeta> indexIOMetaList =
                 buildIOMetaList(indexPathFactory, vectorIndexFiles);
@@ -537,7 +544,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                         null,
                         executor);
         if (shardFilter != null) {
-            ((CentroidShardFilterReader) reader).withShardFilter(shardFilter);
+            ((CentroidShardFilterReader) reader).withShardFileFilter(shardFilter);
         }
         return new OffsetGlobalIndexReader(reader, rowRangeStart, rowRangeEnd);
     }
@@ -803,13 +810,38 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             @Nullable RoaringNavigableMap64 candidates,
             boolean includeFilter,
             RawVectorConsumer consumer) {
+        readRawVectorRows(rawRowRanges, candidates, includeFilter, null, consumer);
+    }
+
+    void readRawVectorRows(
+            List<Range> rawRowRanges,
+            @Nullable RoaringNavigableMap64 candidates,
+            boolean includeFilter,
+            @Nullable SnapshotReader snapshotReader,
+            RawVectorConsumer consumer) {
         if (rawRowRanges.isEmpty()) {
             return;
         }
+        FileStoreTable readTable = snapshotReader == null ? rawReadTable() : table;
         RowType readType = rawSearchReadType(includeFilter);
-        TableScan.Plan plan =
-                newRawReadBuilder(readType, false).withRowRanges(rawRowRanges).newScan().plan();
-        ReadBuilder readBuilder = newRawReadBuilder(readType, includeFilter);
+        TableScan.Plan plan;
+        if (snapshotReader == null) {
+            plan =
+                    newRawReadBuilder(readTable, readType, false)
+                            .withRowRanges(rawRowRanges)
+                            .newScan()
+                            .plan();
+        } else {
+            RowRangeIndex rowRangeIndex = RowRangeIndex.create(rawRowRanges);
+            List<Split> fileSplits =
+                    snapshotReader
+                            .withReadType(readType)
+                            .withRowRangeIndex(rowRangeIndex)
+                            .read()
+                            .splits();
+            plan = DataEvolutionBatchScan.wrapToIndexSplits(fileSplits, rowRangeIndex, null);
+        }
+        ReadBuilder readBuilder = newRawReadBuilder(readTable, readType, includeFilter);
         int vectorIndex = readType.getFieldIndex(vectorColumn.name());
         int rowIdIndex = readType.getFieldIndex(SpecialFields.ROW_ID.name());
 
@@ -891,7 +923,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         return ScoredGlobalIndexResult.create(resultBitmap, scoreMap::get);
     }
 
-    private static void checkVectorDimension(float[] queryVector, float[] stored) {
+    protected static void checkVectorDimension(float[] queryVector, float[] stored) {
         if (stored.length != queryVector.length) {
             throw new IllegalArgumentException(
                     String.format(
@@ -917,8 +949,9 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         return SpecialFields.rowTypeWithRowId(tableRowType.project(readFields));
     }
 
-    private ReadBuilder newRawReadBuilder(RowType readType, boolean includeFilter) {
-        ReadBuilder readBuilder = rawReadTable().newReadBuilder().withReadType(readType);
+    private ReadBuilder newRawReadBuilder(
+            FileStoreTable readTable, RowType readType, boolean includeFilter) {
+        ReadBuilder readBuilder = readTable.newReadBuilder().withReadType(readType);
         if (partitionFilter != null) {
             readBuilder.withPartitionFilter(partitionFilter);
         }
@@ -981,7 +1014,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         return null;
     }
 
-    private float[] getVector(InternalRow row, int vectorIndex) {
+    protected float[] getVector(InternalRow row, int vectorIndex) {
         if (vectorColumn.type().getTypeRoot() == DataTypeRoot.VECTOR) {
             InternalVector vector = row.getVector(vectorIndex);
             return vector.toFloatArray();
