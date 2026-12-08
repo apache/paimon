@@ -32,8 +32,8 @@ under the License.
     <name>Paimon : Spark : 4.3 : 2.13</name>
 
     <!--
-      Compiles `paimon-spark-4.2`'s main and test sources against Spark 4.3, so both connectors share
-      one copy. This module owns only its NOTICE and the tests that need Spark 4.3 APIs.
+      Compiles the Spark 4.2 connector and shared MV sources against Spark 4.3.
+      This module owns only its NOTICE and the tests that need Spark 4.3 APIs.
     -->
     <properties>
         <spark.version>4.3.0</spark.version>
@@ -169,7 +169,7 @@ under the License.
                 <artifactId>build-helper-maven-plugin</artifactId>
                 <executions>
                     <execution>
-                        <id>add-spark42-sources</id>
+                        <id>add-shared-sources</id>
                         <phase>generate-sources</phase>
                         <goals>
                             <goal>add-source</goal>
@@ -177,11 +177,12 @@ under the License.
                         <configuration>
                             <sources>
                                 <source>${spark42.module.dir}/src/main/scala</source>
+                                <source>${project.basedir}/../paimon-spark4-common/src/main/spark-mv</source>
                             </sources>
                         </configuration>
                     </execution>
                     <execution>
-                        <id>add-spark42-test-sources</id>
+                        <id>add-shared-test-sources</id>
                         <phase>generate-test-sources</phase>
                         <goals>
                             <goal>add-test-source</goal>
@@ -189,6 +190,7 @@ under the License.
                         <configuration>
                             <sources>
                                 <source>${spark42.module.dir}/src/test/scala</source>
+                                <source>${project.basedir}/../paimon-spark4-common/src/test/spark-mv</source>
                             </sources>
                         </configuration>
                     </execution>

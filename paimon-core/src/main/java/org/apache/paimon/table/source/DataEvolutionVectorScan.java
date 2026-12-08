@@ -58,6 +58,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** Data-evolution implementation for {@link VectorScan}. */
@@ -99,6 +100,9 @@ public class DataEvolutionVectorScan implements VectorScan {
 
     @Override
     public Plan scan() {
+        checkArgument(
+                table.coreOptions().startupMode() != CoreOptions.StartupMode.LATEST_DELTA,
+                "Data Evolution vector search does not support scan.mode 'latest-delta'.");
         Objects.requireNonNull(vectorColumn, "Vector column must be set");
 
         Set<Integer> filterFieldIds = collectFieldIds(table.rowType(), filter);

@@ -18,11 +18,35 @@
 import os
 import threading
 from collections import OrderedDict
-from typing import Any, Dict, Optional, Tuple
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, Optional, Tuple
 from urllib.parse import urlparse
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options.config import OssOptions
+
+
+_HDFS_SCHEMES = {'hdfs', 'viewfs'}
+
+
+def _hdfs_location(file_io: FileIO, file_path: str) -> Optional[Tuple[str, str, str]]:
+    """Identify HDFS paths and keep their footer cache separate from local files."""
+    parsed = urlparse(file_path)
+    if parsed.scheme:
+        if parsed.scheme in _HDFS_SCHEMES:
+            return parsed.scheme, parsed.netloc, parsed.path
+        return None
+
+    from pypaimon.filesystem.caching_file_io import CachingFileIO
+    from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+
+    if hasattr(file_io, 'file_io'):
+        file_io = file_io.file_io()
+    while isinstance(file_io, CachingFileIO):
+        file_io = file_io._delegate
+    if isinstance(file_io, HdfsNativeFileIO):
+        return file_io._scheme, file_io._netloc or '', file_path
+    return None
 
 
 def to_vortex_specified(file_io: FileIO, file_path: str) -> Tuple[str, Optional[Dict[str, str]]]:
@@ -74,7 +98,7 @@ def to_vortex_specified(file_io: FileIO, file_path: str) -> Tuple[str, Optional[
 # Paimon never rewrites a data file in place, and every data file has a unique name. So a footer,
 # read once, stays valid for the path, and a later open of the same file needs no footer IO.
 _FOOTER_CACHE_SIZE = 1024
-_footer_cache: "OrderedDict[str, Any]" = OrderedDict()
+_footer_cache: "OrderedDict[Any, Any]" = OrderedDict()
 _store_cache: Dict[Tuple[str, Tuple[Tuple[str, str], ...]], Any] = {}
 _cache_lock = threading.Lock()
 
@@ -105,7 +129,7 @@ def _store_for(url: str, store_kwargs: Dict[str, str]) -> Tuple[Any, str]:
     return vortex_store, key
 
 
-def _cached_footer(cache_key: str) -> Any:
+def _cached_footer(cache_key: Any) -> Any:
     with _cache_lock:
         footer = _footer_cache.get(cache_key)
         if footer is not None:
@@ -113,7 +137,7 @@ def _cached_footer(cache_key: str) -> Any:
         return footer
 
 
-def _cache_footer(cache_key: str, footer: Any) -> None:
+def _cache_footer(cache_key: Any, footer: Any) -> None:
     with _cache_lock:
         _footer_cache[cache_key] = footer
         _footer_cache.move_to_end(cache_key)
@@ -147,14 +171,24 @@ if hasattr(os, 'register_at_fork'):
                         after_in_child=_after_fork_in_child)
 
 
-def open_vortex_file(file_io: FileIO, file_path: str) -> Any:
+@contextmanager
+def open_vortex_file(file_io: FileIO, file_path: str) -> Iterator[Any]:
     """Open a Vortex data file of a Paimon table for reading.
 
-    A local file is memory-mapped: the page cache serves its segments, with no read threads and
-    no copies. A remote file is read through a shared store client. Either way, the footer of
-    a file that was opened before comes from a cache.
+    Local files are memory-mapped, HDFS files use FileIO, and object store files use a Vortex
+    store. Keep the context open for the lifetime of any scans created from the file.
     """
     import vortex
+
+    hdfs_location = _hdfs_location(file_io, file_path)
+    if hdfs_location is not None:
+        footer = _cached_footer(hdfs_location)
+        with file_io.new_input_stream(file_path) as stream:
+            vortex_file = vortex.open_readable(stream, footer=footer)
+            if footer is None:
+                _cache_footer(hdfs_location, vortex_file.footer)
+            yield vortex_file
+        return
 
     file_path_for_vortex, store_kwargs = to_vortex_specified(file_io, file_path)
     footer = _cached_footer(file_path_for_vortex)
@@ -169,12 +203,12 @@ def open_vortex_file(file_io: FileIO, file_path: str) -> Any:
 
     if footer is None:
         _cache_footer(file_path_for_vortex, vortex_file.footer)
-    return vortex_file
+    yield vortex_file
 
 
 def write_vortex_file(file_io: FileIO, path: str, data: Any, compact: bool = False,
                       edition: Optional[str] = None) -> None:
-    """Write a pyarrow table as a Vortex file, through a shared store client when remote.
+    """Write a pyarrow table as a Vortex file, using FileIO for HDFS paths.
 
     ``compact`` selects the compact encodings, which make files smaller and reads slower.
     ``edition`` selects the Vortex edition, which sets the oldest Vortex version that can read
@@ -187,11 +221,24 @@ def write_vortex_file(file_io: FileIO, path: str, data: Any, compact: bool = Fal
     if edition:
         options = options.with_edition(edition)
 
+    array = vortex.array(data)
+    if _hdfs_location(file_io, path) is not None:
+        stream = file_io.new_output_stream(path)
+        try:
+            with stream as output:
+                options.write_to(array, output)
+        except BaseException as error:
+            # The caller rolls back ordinary write failures after the stream is closed.
+            if not isinstance(error, Exception):
+                file_io.delete_quietly(path)
+            raise
+        return
+
     file_path_for_vortex, store_kwargs = to_vortex_specified(file_io, path)
     if store_kwargs:
         vortex_store, key = _store_for(file_path_for_vortex, store_kwargs)
-        options.write(vortex.array(data), key, store=vortex_store)
+        options.write(array, key, store=vortex_store)
     else:
         if not urlparse(file_path_for_vortex).scheme:
             os.makedirs(os.path.dirname(file_path_for_vortex), exist_ok=True)
-        options.write(vortex.array(data), file_path_for_vortex)
+        options.write(array, file_path_for_vortex)

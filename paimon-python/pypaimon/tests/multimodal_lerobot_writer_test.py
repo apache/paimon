@@ -23,18 +23,18 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pyarrow as pa
 
 import pypaimon.multimodal as pmm
 from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
-from pypaimon.multimodal.lerobot.metadata import (
-    _append_arrow,
-)
-from pypaimon.multimodal.lerobot.writer import _read_arrow
+from pypaimon.multimodal.lerobot.metadata import _append_arrow, _overwrite_arrow
+from pypaimon.multimodal.lerobot.writer import _aggregate_stats, _read_arrow
 from pypaimon.multimodal.table import _target_schema
+from pypaimon.read.table_scan import TableScan
+from pypaimon.write import table_commit as table_commit_module
 
 try:
     from PIL import Image
@@ -59,6 +59,19 @@ def _dataset_row(connection, name):
     return _catalog_rows(connection, name + "_datasets")[0]
 
 
+class _OSSCompanionTable:
+
+    def __init__(self, table):
+        self._table = table
+        self.table_path = "oss://mock-bucket/" + str(table.identifier)
+
+    def copy(self, options):
+        return self._table.copy(options)
+
+    def __getattr__(self, name):
+        return getattr(self._table, name)
+
+
 class PaimonLeRobotWriterTest(unittest.TestCase):
 
     def setUp(self):
@@ -73,6 +86,62 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_selects_companion_writers_on_create_and_reopen(self):
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        get_table = self.connection.catalog.get_table
+        native_companion_calls = []
+        companion_commits = []
+        prepare_native_commit = table_commit_module.prepare_native_commit
+
+        def mock_oss_companions(identifier):
+            table = get_table(identifier)
+            name = (identifier.get_object_name()
+                    if hasattr(identifier, "get_object_name") else str(identifier))
+            if name.endswith(("_episodes", "_datasets")):
+                return _OSSCompanionTable(table)
+            return table
+
+        def fail_native_companion_write(table, *args, **kwargs):
+            if table.identifier.get_object_name().endswith(
+                    ("_episodes", "_datasets")):
+                native_companion_calls.append(table.identifier)
+                native = Mock(table=table, stream=False)
+                native._prepare_native_arrow_data.side_effect = lambda data: data
+                native.write_arrow_batch.side_effect = ValueError(
+                    "Jindo create dir is not supported")
+                return native
+            return None
+
+        def fail_native_companion_commit(owner, messages, *, batch=False):
+            if (owner.table.identifier.get_object_name().endswith(
+                    ("_episodes", "_datasets"))
+                    and any(not message.is_empty() for message in messages)):
+                companion_commits.append(owner.table.identifier)
+                if owner.table.options.native_commit_enabled():
+                    raise ValueError("Jindo write is not supported")
+            return prepare_native_commit(owner, messages, batch=batch)
+
+        with patch.object(self.connection.catalog, "get_table",
+                          side_effect=mock_oss_companions), patch(
+                "pypaimon.execution.native.write.native_write.create_native_write",
+                side_effect=fail_native_companion_write), patch(
+                "pypaimon.write.table_commit.prepare_native_commit",
+                side_effect=fail_native_companion_commit):
+            for value in (1.0, 2.0):
+                writer = PaimonLeRobotWriter(
+                    self.connection, "reopened_writers", fps=10, features=features)
+                writer.add_frame({
+                    "action": np.array([value], dtype=np.float32),
+                    "task": "pick",
+                })
+                writer.save_episode()
+                writer.finalize()
+
+        self.assertEqual([], native_companion_calls)
+        self.assertEqual(4, len(companion_commits))
+        self.assertEqual(2, len(_catalog_rows(
+            self.connection, "reopened_writers_episodes")))
 
     def test_creates_lerobot_table_group_on_finalize(self):
         writer = PaimonLeRobotWriter(
@@ -610,6 +679,26 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         self.assertEqual(2, info["total_tasks"])
         self.assertEqual({"train": "0:2"}, info["splits"])
 
+    def test_lost_episode_commit_response_preserves_episode_files(self):
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        writer = PaimonLeRobotWriter(self.connection, "lost_episode", fps=10, features=features)
+        writer.add_frame({"action": np.array([1], np.float32), "task": "pick"})
+        writer.save_episode()
+        commit = table_commit_module.BatchTableCommit.commit
+
+        def lose_response(owner, *args, **kwargs):
+            result = commit(owner, *args, **kwargs)
+            if owner.table.identifier.get_object_name() == "lost_episode_episodes":
+                raise OSError("injected lost Episode response")
+            return result
+
+        with patch.object(table_commit_module.BatchTableCommit, "commit", lose_response):
+            with self.assertRaisesRegex(OSError, "injected lost Episode response"):
+                writer.finalize()
+        episodes = _catalog_rows(self.connection, "lost_episode_episodes")
+        self.assertEqual(1, len(episodes))
+        self.assertEqual([1], episodes[0]["stats/action/mean"])
+
     def test_persists_native_episode_and_global_stats(self):
         from lerobot.datasets.compute_stats import (
             aggregate_stats,
@@ -706,6 +795,117 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         self.assertEqual(2, resumed.num_episodes)
         resumed.finalize()
 
+    def test_resume_rejects_invalid_episode_statistics(self):
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        writer = PaimonLeRobotWriter(self.connection, "invalid_episode_stats", fps=10, features=features)
+        for value in (1, 3):
+            writer.add_frame({"action": np.array([value], np.float32), "task": "pick"})
+        writer.save_episode()
+        writer.finalize()
+        episodes = self.connection.get_table("invalid_episode_stats_episodes").raw_table
+        rows = _catalog_rows(self.connection, "invalid_episode_stats_episodes")
+        rows[0]["stats/action/std"] = [None]
+        _overwrite_arrow(episodes, pa.Table.from_pylist(rows, schema=_target_schema(episodes)))
+        datasets = self.connection.get_table("invalid_episode_stats_datasets").raw_table
+        _overwrite_arrow(datasets, _read_arrow(datasets).cast(_target_schema(datasets)))
+        with self.assertRaisesRegex(ValueError, "episode statistics are invalid") as error:
+            PaimonLeRobotWriter(self.connection, "invalid_episode_stats", fps=10, features=features)
+        self.assertIsInstance(error.exception.__cause__, (TypeError, ValueError))
+
+    def test_resume_rejects_inconsistent_episode_feature_counts(self):
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        for feature in ("action", "task_index"):
+            with self.subTest(feature=feature):
+                name = "invalid_count_" + feature
+                writer = PaimonLeRobotWriter(self.connection, name, fps=10, features=features)
+                for value in (0, 10):
+                    for _ in range(2):
+                        writer.add_frame({"action": np.array([value], np.float32), "task": "pick"})
+                    writer.save_episode()
+                writer.finalize()
+                episodes = self.connection.get_table(name + "_episodes").raw_table
+                rows = _catalog_rows(self.connection, name + "_episodes")
+                rows[1]["stats/%s/count" % feature] = [1]
+                _overwrite_arrow(episodes, pa.Table.from_pylist(rows, schema=_target_schema(episodes)))
+                # Simulate historical tables without an aggregation convention.
+                datasets = self.connection.get_table(name + "_datasets").raw_table
+                _overwrite_arrow(datasets, _read_arrow(datasets).cast(_target_schema(datasets)))
+                with self.assertRaisesRegex(ValueError, "episode statistics are invalid") as error:
+                    PaimonLeRobotWriter(self.connection, name, fps=10, features=features)
+                self.assertIn(feature, str(error.exception.__cause__))
+
+    def test_resume_reuses_matching_dataset_statistics(self):
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        writer = PaimonLeRobotWriter(self.connection, "same_convention", fps=10, features=features)
+        writer.add_frame({"action": np.array([2], np.float32), "task": "pick"})
+        writer.save_episode()
+        writer.finalize()
+        with patch.object(PaimonLeRobotWriter, "_restore_episode_stats",
+                          side_effect=AssertionError("Matching statistics must not be rebuilt")):
+            resumed = PaimonLeRobotWriter(self.connection, "same_convention", fps=10, features=features)
+        resumed.add_frame({"action": np.array([4], np.float32), "task": "pick"})
+        resumed.save_episode()
+        resumed.finalize()
+        stats = json.loads(_dataset_row(self.connection, "same_convention")["stats"])
+        self.assertEqual([2], stats["action"]["count"])
+        np.testing.assert_allclose(stats["action"]["mean"], [3])
+
+    def test_resume_statistics_ignore_split_order_across_commits(self):
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        episodes = [(2, 0), (3, 10), (5, 20)]
+        writer = PaimonLeRobotWriter(
+            self.connection, "split_order", fps=10, features=features, episodes_per_commit=1)
+        for length, value in episodes:
+            for _ in range(length):
+                writer.add_frame({"action": np.array([value], np.float32), "task": "pick"})
+            writer.save_episode()
+        writer.finalize()
+
+        episodes_path = self.connection.get_table("split_order_episodes").raw_table.table_path
+        datasets = self.connection.get_table("split_order_datasets").raw_table
+        _overwrite_arrow(datasets, _read_arrow(datasets).cast(_target_schema(datasets)))
+        get_table = self.connection.catalog.get_table
+        plan_scan = TableScan.plan
+        observed = []
+
+        def small_splits(identifier):
+            table = get_table(identifier)
+            return table.copy({"source.split.target-size": "1 b"}) if table.table_path == episodes_path else table
+
+        def reverse_splits(scan):
+            plan = plan_scan(scan)
+            if scan.table.table_path == episodes_path:
+                self.assertEqual(3, len(plan.splits()))
+                return plan._with_splits(reversed(plan.splits()))
+            return plan
+
+        def record_aggregation(parts, mapping):
+            if len(parts) == 2:
+                observed.append(float(parts[-1]["action"]["mean"][0]))
+            return _aggregate_stats(parts, mapping)
+
+        with patch.object(self.connection.catalog, "get_table", side_effect=small_splits), \
+                patch.object(TableScan, "plan", reverse_splits), \
+                patch("pypaimon.multimodal.lerobot.writer._aggregate_stats", side_effect=record_aggregation):
+            resumed = PaimonLeRobotWriter(self.connection, "split_order", fps=10, features=features)
+        self.assertEqual([10, 0], observed)
+        for _ in range(4):
+            resumed.add_frame({"action": np.array([30], np.float32), "task": "pick"})
+        resumed.save_episode()
+        resumed.finalize()
+
+        reference = PaimonLeRobotWriter(self.connection, "split_reference", fps=10, features=features)
+        for length, value in episodes + [(4, 30)]:
+            for _ in range(length):
+                reference.add_frame({"action": np.array([value], np.float32), "task": "pick"})
+            reference.save_episode()
+        reference.finalize()
+        actual = json.loads(_dataset_row(self.connection, "split_order")["stats"])
+        expected = json.loads(_dataset_row(self.connection, "split_reference")["stats"])
+        for feature, stats in expected.items():
+            for name, value in stats.items():
+                np.testing.assert_allclose(actual[feature][name], value, atol=1e-9)
+
     def test_metadata_read_projects_only_resume_columns(self):
         writer = PaimonLeRobotWriter(
             self.connection,
@@ -734,6 +934,39 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
             ["episode_index", "stats/index/count"],
             projected.column_names,
         )
+
+    @unittest.skipUnless(Image is not None, "Pillow is required for image tests")
+    def test_sampled_image_statistics_match_native_episode_weights(self):
+        from lerobot.datasets.compute_stats import aggregate_stats, compute_episode_stats
+
+        features = {
+            "observation.image": {
+                "dtype": "image", "shape": (4, 5, 3),
+                "names": ["height", "width", "channels"],
+            },
+        }
+        writer = PaimonLeRobotWriter(
+            self.connection, "sampled_images", fps=30, features=features)
+        expected = []
+        for length, value in ((128, 32), (256, 192)):
+            pixels = np.full((4, 5, 3), value, dtype=np.uint8)
+            image_path = self.temp_dir / ("image_%d.png" % value)
+            Image.fromarray(pixels).save(image_path)
+            expected.append(compute_episode_stats(
+                {"observation.image": [str(image_path)] * length}, features))
+            for _ in range(length):
+                writer.add_frame({"observation.image": pixels, "task": "inspect"})
+            writer.save_episode()
+        writer.finalize()
+
+        episodes = sorted(_catalog_rows(self.connection, "sampled_images_episodes"),
+                          key=lambda row: row["episode_index"])
+        for episode, stats in zip(episodes, expected):
+            for name, value in stats["observation.image"].items():
+                np.testing.assert_allclose(episode["stats/observation.image/" + name], value)
+        actual = json.loads(_dataset_row(self.connection, "sampled_images")["stats"])
+        for name, value in aggregate_stats(expected)["observation.image"].items():
+            np.testing.assert_allclose(actual["observation.image"][name], value)
 
     @unittest.skipUnless(Image is not None, "Pillow is required for image tests")
     def test_writes_raw_image_frame_as_png_blob(self):

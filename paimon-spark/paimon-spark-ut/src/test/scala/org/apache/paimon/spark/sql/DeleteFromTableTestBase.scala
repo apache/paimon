@@ -261,6 +261,69 @@ abstract class DeleteFromTableTestBase extends PaimonSparkTestBase {
       }
   }
 
+  test("Paimon Delete: enable partial-update remove-record-on-delete on a table with data") {
+    withTable("t") {
+      sql("""CREATE TABLE t (id INT, name STRING, age INT)
+            |TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '1', 'merge-engine' = 'partial-update')
+            |""".stripMargin)
+      sql("INSERT INTO t VALUES (1, 'a', NULL), (2, 'b', NULL)")
+      sql("INSERT INTO t VALUES (1, NULL, 16)")
+
+      // Without the option, deleting from uncompacted data is not possible.
+      assertThatThrownBy(() => sql("DELETE FROM t WHERE id = 1"))
+        .hasMessageContaining("please use 'COMPACT' procedure first")
+      // The option has to be the same for all jobs, so a dynamic option cannot enable it.
+      withSparkSQLConf("spark.paimon.partial-update.remove-record-on-delete" -> "true") {
+        assertThatThrownBy(() => sql("DELETE FROM t WHERE id = 1"))
+          .hasMessageContaining("cannot be changed by dynamic options")
+      }
+      // A dynamic option that keeps the value is fine.
+      withSparkSQLConf("spark.paimon.partial-update.remove-record-on-delete" -> "false") {
+        checkAnswer(sql("SELECT count(*) FROM t"), Seq(Row(2)))
+      }
+
+      sql("ALTER TABLE t SET TBLPROPERTIES ('partial-update.remove-record-on-delete' = 'true')")
+      sql("DELETE FROM t WHERE age = 16")
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(2, "b", null)))
+      withSparkSQLConf("spark.paimon.partial-update.remove-record-on-delete" -> "TRUE") {
+        checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(2, "b", null)))
+      }
+
+      // The table now holds -D records, which a disabled option would fail to merge.
+      assertThatThrownBy(
+        () =>
+          sql(
+            "ALTER TABLE t SET TBLPROPERTIES ('partial-update.remove-record-on-delete' = 'false')"))
+        .hasMessageContaining("from true to false")
+      assertThatThrownBy(
+        () => sql("ALTER TABLE t UNSET TBLPROPERTIES ('partial-update.remove-record-on-delete')"))
+        .hasMessageContaining("from true to false")
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(2, "b", null)))
+    }
+  }
+
+  test("Paimon Delete: cannot enable remove-record-on-delete with conflicting options") {
+    Seq(
+      "'ignore-delete' = 'true'",
+      "'fields.g.sequence-group' = 'name,age'",
+      "'fields.g.sequence-group' = 'name,age', 'partial-update.remove-record-on-sequence-group' = 'g'"
+    ).foreach {
+      options =>
+        withTable("t") {
+          sql(s"""CREATE TABLE t (id INT, name STRING, age INT, g INT)
+                 |TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '1',
+                 |'merge-engine' = 'partial-update', $options)
+                 |""".stripMargin)
+          sql("INSERT INTO t VALUES (1, 'a', 1, 1)")
+          assertThatThrownBy(
+            () =>
+              sql(
+                "ALTER TABLE t SET TBLPROPERTIES ('partial-update.remove-record-on-delete' = 'true')"))
+            .hasMessageContaining("have conflicting behavior")
+        }
+    }
+  }
+
   test("Paimon Delete: first-row table") {
     withTable("t") {
       sql("""CREATE TABLE t (id INT, name STRING)

@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.compact.CompactDeletionFile;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BlobConsumer;
@@ -112,6 +113,7 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     protected final SnapshotManager snapshotManager;
     protected CompactionMetrics compactionMetrics = null;
     protected final String tableName;
+    protected final Identifier tableIdentifier;
     private final boolean legacyPartitionName;
     private final CoreOptions options;
 
@@ -121,7 +123,7 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
             @Nullable DynamicBucketIndexMaintainer.Factory dbMaintainerFactory,
             @Nullable BucketedDvMaintainer.Factory dvMaintainerFactory,
             @Nullable BucketedPrimaryKeyIndexMaintainer.Factory primaryKeyIndexMaintainerFactory,
-            String tableName,
+            Identifier tableIdentifier,
             CoreOptions options,
             RowType partitionType) {
         IndexFileHandler indexFileHandler = null;
@@ -140,7 +142,8 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
         this.numBuckets = options.bucket();
         this.partitionType = partitionType;
         this.writers = new HashMap<>();
-        this.tableName = tableName;
+        this.tableName = tableIdentifier.getObjectName();
+        this.tableIdentifier = tableIdentifier;
         this.writerNumberMax = options.writeMaxWritersToSpill();
         this.legacyPartitionName = options.legacyPartitionName();
         this.options = options;
@@ -664,7 +667,7 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
 
     @Override
     public FileStoreWrite<T> withMetricRegistry(MetricRegistry metricRegistry) {
-        this.compactionMetrics = new CompactionMetrics(metricRegistry, tableName);
+        this.compactionMetrics = new CompactionMetrics(metricRegistry, tableIdentifier);
         return this;
     }
 

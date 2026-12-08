@@ -82,6 +82,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
 
     private @Nullable Long rowIdCheckFromSnapshot;
     private @Nullable RowIdConflictCheckStrategy rowIdConflictCheckStrategy;
+    private boolean materializedTableRefresh;
 
     public DataEvolutionConflictDetection(
             String tableName,
@@ -120,6 +121,18 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
     public void setRowIdCheckFromSnapshotForMaterializeDvCompaction(
             @Nullable Long rowIdCheckFromSnapshot) {
         setRowIdCheckFromSnapshot(rowIdCheckFromSnapshot, MaterializeDvRowIdConflictCheck.INSTANCE);
+    }
+
+    @Override
+    public void setMaterializedTableRefresh(boolean enabled) {
+        this.materializedTableRefresh = enabled;
+    }
+
+    @Override
+    public boolean shouldCheckAppendFiles(List<SimpleFileEntry> appendFiles) {
+        return materializedTableRefresh
+                && appendFiles.stream()
+                        .anyMatch(file -> file.kind() == FileKind.ADD && file.firstRowId() != null);
     }
 
     private void setRowIdCheckFromSnapshot(
@@ -311,7 +324,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             if (partitionUpdates == null
                     || meta == null
                     || !CentroidIndexMeta.hasBitmapFields(meta)
-                    || !CentroidIndexMeta.isRoutingModel(meta.indexMeta())
+                    || !CentroidIndexMeta.isRoutingModel(file)
                     || deletedIndexes.contains(file.fileName())) {
                 continue;
             }
@@ -406,9 +419,13 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             @Nullable RowIdConflictChecker rowIdConflictChecker,
             CommitKind commitKind,
             String baseCommitUser) {
+        // A refresh can import source row IDs that are absent from the current target.
+        boolean checkAddedRowIds = !materializedTableRefresh || commitKind == CommitKind.COMPACT;
         Optional<RuntimeException> exception =
-                checkRowIdExistence(
-                        baseEntries, deltaEntries, latestSnapshot.nextRowId(), commitKind);
+                checkAddedRowIds
+                        ? checkRowIdExistence(
+                                baseEntries, deltaEntries, latestSnapshot.nextRowId(), commitKind)
+                        : checkDeletedFileRowIdExistence(baseEntries, deltaEntries);
         if (exception.isPresent()) {
             return exception;
         }
@@ -434,7 +451,9 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
 
     private Optional<RuntimeException> checkRowIdRangeConflicts(
             CommitKind commitKind, Collection<SimpleFileEntry> mergedEntries) {
-        if (rowIdCheckFromSnapshot == null && commitKind != CommitKind.COMPACT) {
+        if (rowIdCheckFromSnapshot == null
+                && commitKind != CommitKind.COMPACT
+                && !materializedTableRefresh) {
             return Optional.empty();
         }
 
@@ -698,16 +717,33 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
 
     private Optional<RuntimeException> checkCentroidSourceChanges(
             Snapshot latestSnapshot, List<IndexManifestEntry> indexEntries) {
+        Map<Pair<IndexCompactionKey, Long>, Long> removedRouterEnds = new HashMap<>();
+        if (rowIdCheckFromSnapshot != null) {
+            for (IndexManifestEntry index : indexEntries) {
+                if (index.kind() == FileKind.DELETE
+                        && CentroidIndexMeta.isRoutingModel(index.indexFile())) {
+                    GlobalIndexMeta meta = index.indexFile().globalIndexMeta();
+                    removedRouterEnds.put(
+                            Pair.of(new IndexCompactionKey(index), meta.rowRangeStart()),
+                            meta.rowRangeEnd());
+                }
+            }
+        }
         Map<Long, List<IndexManifestEntry>> byBaseline = new HashMap<>();
         long firstBaseline = latestSnapshot.id();
         for (IndexManifestEntry index : indexEntries) {
             IndexFileMeta file = index.indexFile();
-            if (index.kind() == FileKind.ADD
-                    && file.globalIndexMeta() != null
-                    && CentroidIndexMeta.isRoutingModel(file.globalIndexMeta().indexMeta())) {
+            if (index.kind() == FileKind.ADD && CentroidIndexMeta.isRoutingModel(file)) {
+                GlobalIndexMeta meta = file.globalIndexMeta();
+                Long previousEnd =
+                        removedRouterEnds.get(
+                                Pair.of(new IndexCompactionKey(index), meta.rowRangeStart()));
+                // An extension checks concurrent changes from its planned snapshot. The source
+                // snapshot on the retained router still describes its original coverage.
                 long baseline =
-                        DataEvolutionIndexSourceMeta.fromIndexFile(index.indexFile())
-                                .scanSnapshotId();
+                        previousEnd != null && previousEnd < meta.rowRangeEnd()
+                                ? rowIdCheckFromSnapshot
+                                : DataEvolutionIndexSourceMeta.fromIndexFile(file).scanSnapshotId();
                 byBaseline.computeIfAbsent(baseline, ignored -> new ArrayList<>()).add(index);
                 firstBaseline = Math.min(firstBaseline, baseline);
             }

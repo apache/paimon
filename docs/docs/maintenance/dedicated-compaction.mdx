@@ -104,14 +104,23 @@ To run a dedicated job for compaction, follow these instructions.
 
 <TabItem value="flink-sql" label="Flink SQL">
 
-Run the following sql:
+Use either `partitions` or `where` to select partitions. Specifying both is rejected.
 
 ```sql
 CALL sys.compact(
-  `table` => 'default.T', 
-  partitions => 'p=0', 
-  options => 'sink.parallelism=4',
-  `where` => 'dt>10 and h<20'
+  `table` => 'default.T',
+  partitions => 'p=0',
+  options => 'sink.parallelism=4'
+);
+```
+
+Alternatively, use a partition filter expression:
+
+```sql
+CALL sys.compact(
+  `table` => 'default.T',
+  `where` => 'p=0 OR p=1',
+  options => 'sink.parallelism=4'
 );
 ```
 
@@ -121,6 +130,8 @@ CALL sys.compact(
 
 Run the following command to submit a compaction job for the table.
 
+Use either `--partition` or `--where` to select partitions. Specifying both is rejected.
+
 ```bash
 <FLINK_HOME>/bin/flink run \
     /path/to/paimon-flink-action-@@VERSION@@.jar \
@@ -129,6 +140,7 @@ Run the following command to submit a compaction job for the table.
     --database <database-name> \
     --table <table-name> \
     [--partition <partition-name>] \
+    [--where <where-sql>] \
     [--buckets <bucket-ids-or-ranges>] \
     [--compact_strategy <minor / full>] \
     [--table_conf <table_conf>] \

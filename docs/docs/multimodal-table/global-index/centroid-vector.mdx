@@ -31,7 +31,8 @@ row-ID range. Spark and PyPaimon support this layout for `ivf-flat`, `ivf-pq`,
 
 Use Spark to build centroid indexes on [Data Evolution append tables](../data-evolution)
 without a primary key. Enable row tracking and Data Evolution and set `bucket=-1`.
-Each source row-ID range in a partition gets a router and one shard per populated centroid.
+An initial build gives each source row-ID range in a partition a router and one shard per populated
+centroid.
 
 The examples use a 768-dimensional `embedding` column and two optional scalar
 filter columns.
@@ -78,6 +79,18 @@ training order. Spark broadcasts that router and shuffles the range's vectors by
 Independent ranges can build concurrently within the global build parallelism budget.
 One call atomically replaces the selected partitions' prior routers, vector shards,
 and Bitmap files for the vector column and index type.
+
+Use Spark's [`sys.add_global_index_shards`](../../spark/procedures/indexes#add_global_index_shards)
+after inserting rows into a partition with a centroid index. For adjacent rows, the procedure
+reuses the router and existing index files, writes the new vector and Bitmap files, and commits
+the expanded manifest range together. A source range separated by a row-ID gap is indexed as its
+own group. An all-null batch still contributes coverage. The first populated batch trains a router
+when the existing range has only null vectors. For an array column, pass the dimension in `options`
+if the table has no dimension configured and the reused router is empty.
+Reused files retain their source snapshots. With the `IGNORE` update policy, a range index refresh
+checks each populated batch against its original scan and replaces the whole centroid group when
+any batch is stale.
+The router's source snapshot provides a conservative baseline for all-null spans.
 
 ## Search and Tune
 
@@ -148,8 +161,8 @@ reads, and achieved recall when comparing configurations.
 
 ### Index Manifest Metadata
 
-Each centroid file has a descriptor in `GlobalIndexMeta.indexMeta` (`_INDEX_META` in the
-index manifest). The descriptor starts with a 14-byte header.
+Each centroid file has a descriptor with a 30-byte header in `GlobalIndexMeta.indexMeta`
+(`_INDEX_META` in the index manifest).
 
 | Byte offset | Size in bytes | Field |
 | --- | --- | --- |
@@ -157,8 +170,10 @@ index manifest). The descriptor starts with a 14-byte header.
 | 8 | 1 | Numeric format version `1` |
 | 9 | 1 | ASCII role `R`, `S`, or `B` |
 | 10 | 4 | Outer `nlist` for `R`, zero-based centroid ID for `S`, or scalar field ID for `B`, stored as a big-endian `int32` |
+| 14 | 8 | Row ID offset from `_ROW_RANGE_START` to the batch's first row ID as a big-endian `int64`. Routers use zero. |
+| 22 | 8 | Source row-ID count of the batch, including null vectors, as a big-endian `int64`. Routers use zero. |
 
-The value ranges from `0` to `2,147,483,647`. The role also determines the payload starting at byte 14.
+The role determines the payload starting at byte 30.
 
 | Role | Payload |
 | --- | --- |
@@ -166,16 +181,18 @@ The value ranges from `0` to `2,147,483,647`. The role also determines the paylo
 | `S` (vector shard) | The actual local IVF list count as a 32-bit big-endian integer for populated L2 IVF-FLAT and IVF-PQ shards. Other shards end at the header. |
 | `B` (Bitmap) | Standard Bitmap key-bound and null metadata. |
 
-The router and its shards share the manifest row-ID range `[_ROW_RANGE_START, _ROW_RANGE_END]`.
-Each shard stores row IDs relative to `_ROW_RANGE_START`. During a query, Paimon translates
-row-ID filters to this local range and adds the range start back to matching IDs.
+The router, vector shards, and Bitmaps all share the complete manifest range
+`[_ROW_RANGE_START, _ROW_RANGE_END]`. Each shard and Bitmap uses the row IDs in its own batch,
+starting at `_ROW_RANGE_START + rowIdOffset`. The initial batch starts at offset zero. Queries
+translate row-ID filters into each file's local IDs and restore global row IDs before returning
+results.
 
 ### Router and Vector Shard Files
 
 An all-null vector range has one router entry with outer `nlist=0` and a zero-byte
 router file. In other ranges, the router defines centroid IDs from `0` through
-`nlist - 1`. Each populated centroid has one vector shard file and a manifest
-entry with a positive row count. A centroid ID absent from the manifest represents
+`nlist - 1`. Each populated centroid has one vector shard file per batch that assigns it rows.
+Each of these files has a manifest entry with a positive row count. A centroid ID absent from the manifest represents
 an empty shard. Empty centroids still count toward the requested probe width.
 
 A populated router file contains the native `PVROUT01` model bytes.
@@ -194,16 +211,14 @@ loaded model's centroid count matches the manifest.
 
 ### Bitmap Files
 
-Each row-ID range with indexed vectors has one standalone [Bitmap file](./bitmap#file-format)
-per field in `_EXTRA_FIELD_IDS`. Each Bitmap covers all indexed rows in the range.
+Each batch with indexed vectors has one standalone [Bitmap file](./bitmap#file-format)
+per field in `_EXTRA_FIELD_IDS`. Each Bitmap covers all indexed rows in that batch.
 Its field ID is in the `B` descriptor, and the build schema ID in `_SOURCE_META`
 identifies the key type. A range with no vectors has no Bitmap files.
 
 For a vector assigned to centroid `c`, a Bitmap stores the position
-`c * range_size + (row_id - row_range_start)`, where `range_size` is
-`row_range_end - row_range_start + 1`. After evaluating a scalar predicate once
-for the range, Paimon uses the quotient to select the shard and the remainder as
-the row ID relative to the start of the range.
+`c * batch_size + (row_id - batch_start)`. Paimon evaluates a scalar predicate per batch
+and uses the quotient to select the shard and the remainder as its local row ID.
 
 ## Scalar Bitmap Filters in Centroid Shards
 
@@ -230,7 +245,10 @@ scalar-filter path.
 
 Use Spark's [`sys.add_global_index_fields`](../../spark/procedures/indexes#add_global_index_fields)
 to add scalar columns to existing centroid ranges with Bitmap fields. The procedure writes the
-new fields' Bitmap files and reuses the existing Bitmap, router, and vector shard files. To set
+new fields' Bitmap files and reuses the existing Bitmap, router, and vector shard files. Use
+[`sys.drop_global_index_fields`](../../spark/procedures/indexes#drop_global_index_fields)
+to remove selected Bitmap fields while keeping at least one per affected range. Predicates that
+depend on a removed field use the existing scalar-filter path. To set
 the full list of scalar columns, including the first Bitmap on a vector-only index, run the
 centroid build with `extra_fields`. For the selected partitions, the build replaces the indexes
 of the same type on the vector column. Pass the vector column as `index_column` to
@@ -247,5 +265,6 @@ offset, the router and shards can be reused with the updated manifest range.
 Spark builds and Java searches require the vector plugin and a matching native
 library with centroid model APIs. PyPaimon delegates builds and searches to
 `pypaimon-rust`. See the [PyPaimon guide](../../pypaimon/multimodal-search#centroid-shards-and-bitmap-filters).
+Centroid readers and writers use the 30-byte descriptor header described above.
 Tables that used an earlier centroid development format need a drop and rebuild.
 Measure model-loading cost and total index size alongside recall, latency, and file reads.

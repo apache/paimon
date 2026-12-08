@@ -314,6 +314,7 @@ const sidebars = {
         "label": "Tables and Schemas",
         "items": [
           "spark/sql-ddl",
+          "spark/materialized-views",
           "spark/sql-alter",
           "spark/format-table",
           "spark/data-types",

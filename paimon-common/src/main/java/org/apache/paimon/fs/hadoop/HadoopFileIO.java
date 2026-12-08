@@ -41,11 +41,9 @@ import org.apache.hadoop.fs.Options;
 import org.apache.hadoop.io.IOUtils;
 
 import java.io.IOException;
-import java.io.OutputStreamWriter;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URI;
-import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -439,11 +437,7 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider {
         Path tempPath = dst.createTempPath();
         org.apache.hadoop.fs.Path hadoopTemp = path(tempPath);
         try {
-            try (PositionOutputStream out = newOutputStream(tempPath, false)) {
-                OutputStreamWriter writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);
-                writer.write(content);
-                writer.flush();
-            }
+            FileIOUtils.writeUtf8AndClose(newOutputStream(tempPath, false), content);
 
             Options.Rename[] renameOptions = new Options.Rename[] {Options.Rename.OVERWRITE};
             if (fs instanceof HadoopSecuredFileSystem) {

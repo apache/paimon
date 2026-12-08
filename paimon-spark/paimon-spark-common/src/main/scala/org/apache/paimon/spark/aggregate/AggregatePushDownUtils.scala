@@ -76,13 +76,19 @@ object AggregatePushDownUtils {
     }
     val dataSplits = splits.map(_.asInstanceOf[DataSplit])
 
-    if (!dataSplits.forall(_.mergedRowCount().isPresent)) {
-      return None
-    }
-
     val aggregator = new LocalAggregator(table)
     aggregator.initialize(aggregation)
-    dataSplits.foreach(aggregator.update)
+    dataSplits.foreach {
+      split =>
+        val liveRows = split.mergedRowCount()
+        if (!liveRows.isPresent) {
+          return None
+        }
+        // A fully deleted split contributes no grouping key or aggregate input.
+        if (liveRows.getAsLong != 0L) {
+          aggregator.update(split)
+        }
+    }
     Option(aggregator)
   }
 

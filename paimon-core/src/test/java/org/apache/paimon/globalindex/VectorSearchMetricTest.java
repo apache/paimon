@@ -19,13 +19,17 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.FloatType;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link VectorSearchMetric}. */
 class VectorSearchMetricTest {
@@ -133,5 +137,48 @@ class VectorSearchMetricTest {
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> VectorSearchMetric.scoreToDistance(1F, "manhattan"))
                 .withMessageContaining("Unknown vector search metric");
+    }
+
+    @Test
+    void testEvaluateRangeScoreAndOverflowPolicy() throws IOException {
+        float[] query = {2, 0};
+        float[] stored = {1, 0};
+        assertThat(
+                        VectorSearchMetric.evaluateRangeScore(
+                                query, stored, "l2", VectorDistanceRange.atMost(1.0), 7L))
+                .isEqualTo(0.5F);
+        assertThat(
+                        VectorSearchMetric.evaluateRangeScore(
+                                query, stored, "l2", VectorDistanceRange.atMost(0.5), 7L))
+                .isNaN();
+
+        float[] extreme = {1e20F, 0};
+        float[] opposite = {-1e20F, 0};
+        assertThat(
+                        VectorSearchMetric.evaluateRangeScore(
+                                extreme, opposite, "l2", VectorDistanceRange.atMost(10.0), 9L))
+                .isNaN();
+        assertThatThrownBy(
+                        () ->
+                                VectorSearchMetric.evaluateRangeScore(
+                                        extreme,
+                                        opposite,
+                                        "l2",
+                                        VectorDistanceRange.atLeast(0.0),
+                                        9L))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Non-finite vector distance")
+                .hasMessageContaining("row 9");
+        assertThatThrownBy(
+                        () ->
+                                VectorSearchMetric.evaluateRangeScore(
+                                        extreme,
+                                        extreme,
+                                        "inner_product",
+                                        VectorDistanceRange.atMost(10.0),
+                                        11L))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Non-finite vector distance")
+                .hasMessageContaining("row 11");
     }
 }

@@ -975,11 +975,11 @@ public class CoreOptions implements Serializable {
                                             "Whether to consider blob file size as a factor when performing scan splitting.")
                                     .build());
 
-    // Keep this default in sync with BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE (= 4 * 1024).
+    // Keep this default in sync with BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE.
     public static final ConfigOption<MemorySize> BLOB_COPY_BUFFER_SIZE =
             key("blob.copy-buffer-size")
                     .memoryType()
-                    .defaultValue(MemorySize.parse("4 kb"))
+                    .defaultValue(MemorySize.parse("256 kb"))
                     .withDescription(
                             "Buffer size used when copying BLOB payloads into BLOB files.");
 
@@ -1282,13 +1282,14 @@ public class CoreOptions implements Serializable {
                                     + "merged without them first, for example when written in the same commit, "
                                     + "the older aggregate is kept.");
 
-    @Immutable
     public static final ConfigOption<Boolean> PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE =
             key("partial-update.remove-record-on-delete")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Whether to remove the whole row in partial-update engine when -D records are received.");
+                            "Whether to remove the whole row in partial-update engine when -D records are received. "
+                                    + "It can be changed from false to true on an existing table through ALTER TABLE, "
+                                    + "but not back to false, and not through dynamic options.");
 
     @Immutable
     public static final ConfigOption<String> PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP =
@@ -1730,6 +1731,16 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Level threshold of lookup to generate remote lookup files. "
                                     + "Level files below this threshold will not generate remote lookup files.");
+
+    public static final ConfigOption<Boolean> LOOKUP_REMOTE_POSITION_AND_SEQUENCE_ENABLED =
+            key("lookup.remote-file.position-and-sequence.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Store only sequence-field values alongside row positions in compaction remote lookup files. "
+                                    + "Applies to deduplicate tables with deletion vectors, configured sequence fields, "
+                                    + "no lookup changelog and no record-level expiration. "
+                                    + "This option is to avoid invalidating old remote lookup files for existing tables.");
 
     public static final ConfigOption<Integer> READ_BATCH_SIZE =
             key("read.batch-size")
@@ -2489,60 +2500,6 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "The definition query text of materialized table, text is expanded in contrast to the original SQL.");
 
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_INTERVAL_FRESHNESS =
-            key("materialized-table.interval-freshness")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription(
-                            "the freshness interval of materialized table which is used to determine the physical refresh mode.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableIntervalFreshnessTimeUnit>
-            MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT =
-                    key("materialized-table.interval-freshness.time-unit")
-                            .enumType(MaterializedTableIntervalFreshnessTimeUnit.class)
-                            .noDefaultValue()
-                            .withDescription("The time unit of freshness interval.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableRefreshMode>
-            MATERIALIZED_TABLE_LOGICAL_REFRESH_MODE =
-                    key("materialized-table.logical-refresh-mode")
-                            .enumType(MaterializedTableRefreshMode.class)
-                            .noDefaultValue()
-                            .withDescription("the logical refresh mode of materialized table.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableRefreshMode> MATERIALIZED_TABLE_REFRESH_MODE =
-            key("materialized-table.refresh-mode")
-                    .enumType(MaterializedTableRefreshMode.class)
-                    .noDefaultValue()
-                    .withDescription("the physical refresh mode of materialized table.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableRefreshStatus>
-            MATERIALIZED_TABLE_REFRESH_STATUS =
-                    key("materialized-table.refresh-status")
-                            .enumType(MaterializedTableRefreshStatus.class)
-                            .noDefaultValue()
-                            .withDescription("the refresh status of materialized table.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_REFRESH_HANDLER_DESCRIPTION =
-            key("materialized-table.refresh-handler-description")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription(
-                            "The summary description of materialized table's refresh handler");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_REFRESH_HANDLER_BYTES =
-            key("materialized-table.refresh-handler-bytes")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription("The serialized refresh handler of materialized table.");
-
     public static final ConfigOption<Boolean> DISABLE_ALTER_COLUMN_NULL_TO_NOT_NULL =
             ConfigOptions.key("alter-column-null-to-not-null.disabled")
                     .booleanType()
@@ -2825,6 +2782,17 @@ public class CoreOptions implements Serializable {
                                     + "target scans for shuffle and executor-local disk storage. "
                                     + "Requires Spark adaptive query execution and adaptive partition "
                                     + "coalescing; otherwise the original join path is used.");
+
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_MERGE_INTO_NARROW_SOURCE =
+            key("data-evolution.merge-into.join-reuse.narrow-source.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether Spark MERGE join reuse excludes INSERT-only source columns from "
+                                    + "the shared result and reads them again from a pinned source snapshot. "
+                                    + "Requires join reuse, a simple Paimon append source and an INT or BIGINT "
+                                    + "equality key. It reduces shared shuffle and cache size at the cost of "
+                                    + "another source scan. Unsupported sources use the original shared result.");
 
     public static final ConfigOption<Boolean> DATA_EVOLUTION_COMPACTION_SPLIT_LARGE_FILES =
             key("data-evolution.compaction.split-large-files")
@@ -3977,6 +3945,10 @@ public class CoreOptions implements Serializable {
         return options.get(LOOKUP_REMOTE_LEVEL_THRESHOLD);
     }
 
+    public boolean lookupRemotePositionAndSequenceEnabled() {
+        return options.get(LOOKUP_REMOTE_POSITION_AND_SEQUENCE_ENABLED);
+    }
+
     public double lookupCacheHighPrioPoolRatio() {
         return options.get(LOOKUP_CACHE_HIGH_PRIO_POOL_RATIO);
     }
@@ -4795,6 +4767,10 @@ public class CoreOptions implements Serializable {
         return options.get(DELETION_VECTORS_MERGE_ON_READ);
     }
 
+    public boolean pkClusteringMergeOnRead() {
+        return pkClusteringOverride() && deletionVectorsEnabled() && deletionVectorsMergeOnRead();
+    }
+
     public boolean batchScanSkipLevel0() {
         if (deletionVectorsEnabled()) {
             return !deletionVectorsMergeOnRead();
@@ -4949,6 +4925,10 @@ public class CoreOptions implements Serializable {
 
     public boolean dataEvolutionMergeIntoJoinReuse() {
         return options.get(DATA_EVOLUTION_MERGE_INTO_JOIN_REUSE);
+    }
+
+    public boolean dataEvolutionMergeIntoNarrowSource() {
+        return options.get(DATA_EVOLUTION_MERGE_INTO_NARROW_SOURCE);
     }
 
     public boolean blobCompactionEnabled() {
@@ -5438,7 +5418,8 @@ public class CoreOptions implements Serializable {
      * Resolves implementation defaults and field overrides for either table mode.
      *
      * <p>The shared field JSON object takes precedence over the legacy JSON object. Short keys are
-     * qualified with the implementation's existing option prefix.
+     * qualified with the implementation's existing option prefix. Fully qualified sorted index
+     * options in the shared field JSON keep their {@code sorted-index.} prefix.
      */
     public Options globalIndexOptions(@Nullable String type, String column) {
         Options resolved = new Options(options.toMap(), options);
@@ -5467,7 +5448,11 @@ public class CoreOptions implements Serializable {
                 checkArgument(
                         value != null, "%s value for key %s must not be null.", optionKey, key);
                 String qualified =
-                        key.startsWith(prefix) || key.startsWith("fields.") ? key : prefix + key;
+                        key.startsWith(prefix)
+                                        || key.startsWith("fields.")
+                                        || (shared && key.startsWith("sorted-index."))
+                                ? key
+                                : prefix + key;
                 String previous = resolved.get(qualified);
                 checkArgument(
                         shared || previous == null || previous.equals(value),
@@ -5565,6 +5550,8 @@ public class CoreOptions implements Serializable {
         DEDUPLICATE("deduplicate", "De-duplicate and keep the last row."),
 
         PARTIAL_UPDATE("partial-update", "Partial update non-null fields."),
+
+        SPARSE_UPDATE("sparse-update", "Update supplied fields, including explicit nulls."),
 
         AGGREGATE("aggregation", "Aggregate fields with same primary key."),
 
@@ -6124,7 +6111,9 @@ public class CoreOptions implements Serializable {
 
         ENTROPY_INJECT(
                 "entropy-inject",
-                "When writing a new file, a path is chosen based on the hash value of the file's content."),
+                "When writing a new file, a path is chosen from data-file.external-paths in turn, "
+                        + "and hash directories computed from the file name are added under the bucket directory "
+                        + "to spread object storage prefixes."),
 
         ENTROPY_INJECT_TEMPLATE(
                 "entropy-inject-template",
@@ -6155,36 +6144,6 @@ public class CoreOptions implements Serializable {
         public InlineElement getDescription() {
             return text(description);
         }
-    }
-
-    /** The time unit of materialized table freshness. */
-    public enum MaterializedTableIntervalFreshnessTimeUnit {
-        SECOND,
-        MINUTE,
-        HOUR,
-        DAY
-    }
-
-    /** The refresh mode of materialized table. */
-    public enum MaterializedTableRefreshMode {
-        /** The refresh pipeline will be executed in continuous mode. */
-        CONTINUOUS,
-
-        /** The refresh pipeline will be executed in full mode. */
-        FULL,
-
-        /**
-         * The refresh pipeline mode is determined by freshness of materialized table, either {@link
-         * #FULL} or {@link #CONTINUOUS}.
-         */
-        AUTOMATIC
-    }
-
-    /** The refresh status of materialized table. */
-    public enum MaterializedTableRefreshStatus {
-        INITIALIZING,
-        ACTIVATED,
-        SUSPENDED
     }
 
     /** Partition mark done actions. */

@@ -23,7 +23,10 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.flink.FlinkConnectorOptions;
+import org.apache.paimon.memory.HeapMemorySegmentPool;
+import org.apache.paimon.memory.MemoryPoolFactory;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -31,11 +34,14 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 
+import org.apache.flink.runtime.io.disk.iomanager.IOManager;
+import org.apache.flink.runtime.io.disk.iomanager.IOManagerAsync;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -89,6 +95,60 @@ public class ConfigRefresherTest {
         configRefresher.tryRefresh();
         assertThat(refreshedOptions).isEqualTo(configGroups(groups, table2.coreOptions()));
         configRefresher.tryRefresh();
+    }
+
+    @Test
+    public void testSparseWriterKeepsProjectionOnRefresh() throws Exception {
+        Identifier identifier = Identifier.create("default", "T");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT().notNull())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT(), null, "7")
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "sparse-update")
+                        .option(
+                                FlinkConnectorOptions.SINK_WRITER_REFRESH_DETECTORS.key(),
+                                "external-paths")
+                        .build(),
+                false);
+        FileStoreTable table = getTable();
+        CoreOptions options = table.coreOptions();
+        MemoryPoolFactory memory =
+                new MemoryPoolFactory(
+                        new HeapMemorySegmentPool(options.writeBufferSize(), options.pageSize()));
+        try (IOManager ioManager = new IOManagerAsync()) {
+            StoreSinkWriteImpl write =
+                    new StoreSinkWriteImpl(
+                            table,
+                            "test",
+                            new NoopStoreSinkWriteState(0),
+                            ioManager,
+                            false,
+                            false,
+                            true,
+                            memory,
+                            null);
+            try {
+                write.setSparseUpdateColumns(table.rowType(), new int[] {0, 1});
+                assertThat(write.write(GenericRow.of(1, 10, null))).isNotNull();
+
+                catalog.alterTable(
+                        identifier,
+                        Collections.singletonList(
+                                SchemaChange.setOption(
+                                        CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(),
+                                        tempDir.resolve("external").toUri().toString())),
+                        false);
+                ConfigRefresher.create(true, table, write::replace).tryRefresh();
+
+                assertThat(write.write(GenericRow.of(1, 11, null))).isNotNull();
+            } finally {
+                write.close();
+            }
+        }
     }
 
     @Test

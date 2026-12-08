@@ -17,8 +17,10 @@
 
 """Exact string filtering on in-memory system-table metadata."""
 
+from datetime import datetime, timezone, tzinfo
 from unittest.mock import patch
 
+import pandas as pd
 import pyarrow as pa
 import pytest
 
@@ -41,6 +43,15 @@ class _StringSystemTable(_DataSystemTable):
         })
 
 
+class _TimestampExtensionType(pa.ExtensionType):
+    def __arrow_ext_serialize__(self):
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage_type, serialized):
+        return cls(storage_type, "test.timestamp")
+
+
 @pytest.fixture
 def table():
     return _StringSystemTable(_fake_base())
@@ -48,6 +59,14 @@ def table():
 
 def _read(builder):
     return builder.new_read().to_arrow(builder.new_scan().plan().splits())
+
+
+def test_not_like_and_is_nan_on_system_table(table):
+    builder = table.new_read_builder()
+    pb = builder.new_predicate_builder()
+    predicate = pb.or_predicates([pb.not_like('name', '%.parquet'), pb.is_nan('id')])
+    result = _read(builder.with_filter(predicate).with_projection(['id']))
+    assert result.column('id').to_pylist() == [1, 3, 6, 8, 10]
 
 
 @pytest.mark.parametrize("method,pattern,expected", [
@@ -69,6 +88,224 @@ def test_string_predicates_and_combinations(table, method, pattern, expected, co
         expected = [1] + expected
     result = _read(builder.with_filter(predicate).with_projection(["id"]))
     assert result.column("id").to_pylist() == expected
+
+
+@pytest.mark.parametrize("method,field,args,expected", [
+    ("equal", "id", [pa.scalar(2)], [2]),
+    ("equal", "name", [pa.scalar("data-1.parquet")], [2]),
+    ("less_than", "id", [pa.scalar(3)], [1, 2]),
+    ("between", "id", [2, pa.scalar(3)], [2, 3]),
+    ("is_in", "id", [[pa.scalar(2), 3]], [2, 3]),
+    ("is_not_in", "id", [[pa.scalar(2)]], [1, 3, 4, 5, 6, 7, 8, 9, 10]),
+    ("is_not_in", "id", [[pa.scalar(None, type=pa.int32()), 2]], []),
+])
+def test_mixed_filter_with_arrow_scalar_literals(table, method, field, args, expected):
+    builder = table.new_read_builder()
+    pb = builder.new_predicate_builder()
+    leaf = getattr(pb, method)(field, *args)
+    original_literals = leaf.literals
+    original_values = tuple(leaf.literals)
+    predicate = pb.or_predicates([pb.contains("name", "missing"), leaf])
+    result = _read(builder.with_filter(predicate).with_projection(["id"]))
+    assert result.column("id").to_pylist() == expected
+    assert leaf.literals is original_literals
+    assert all(value is original for value, original in zip(leaf.literals, original_values))
+
+
+@pytest.mark.parametrize("method,expected", [
+    ("equal", [2]), ("not_equal", [1, 3]), ("less_than", [1]),
+    ("less_or_equal", [1, 2]), ("greater_than", [3]), ("greater_or_equal", [2, 3]),
+])
+def test_timestamp_scalar_comparisons(table, method, expected):
+    fields = table.row_type().fields + [DataField(2, "event_time", AtomicType("TIMESTAMP(3)"))]
+    rows = table._build_arrow_table().slice(0, 4).append_column(
+        "event_time", pa.array([1767225600000, 1767312000000, 1767398400000, None],
+                               type=pa.timestamp("ms")))
+    with patch.object(table, "row_type", return_value=RowType(False, fields)):
+        for literal in [rows.column("event_time")[1], datetime(2026, 1, 2)]:
+            builder = table.new_read_builder()
+            pb = builder.new_predicate_builder()
+            builder.with_filter(pb.and_predicates([
+                pb.contains("name", "."), getattr(pb, method)("event_time", literal),
+            ])).with_projection(["id"])
+            result = builder.new_read().to_arrow([SystemSplit(rows)])
+            assert result.column("id").to_pylist() == expected
+
+
+@pytest.mark.parametrize("value", [-2 ** 63, -2 ** 63 + 1])
+@pytest.mark.parametrize("method", ["greater_than", "not_equal"])
+@pytest.mark.parametrize("encodings", [
+    (), ("dictionary",), ("dictionary", "dictionary"), ("union",), ("run_end",),
+    ("union", "dictionary"), ("extension",),
+], ids=lambda encodings: "-".join(encodings) or "plain")
+def test_timestamp_scalar_lower_bound(table, value, method, encodings):
+    fields = table.row_type().fields + [DataField(2, "event_time", AtomicType("TIMESTAMP(3)"))]
+    # Year 9999 still fits the column; scaling it to int64 ns would overflow.
+    rows = table._build_arrow_table().slice(0, 4).append_column(
+        "event_time", pa.array([0, 1, 253402300799999, None], type=pa.timestamp("ms")))
+    values = pa.array([value], type=pa.timestamp("ns"))
+    for encoding in encodings:
+        if encoding == "dictionary":
+            values = pa.DictionaryArray.from_arrays([0], values)
+        elif encoding == "union":
+            values = pa.UnionArray.from_dense(pa.array([0], pa.int8()), pa.array([0], pa.int32()), [values])
+        elif encoding == "extension":
+            extension = _TimestampExtensionType(values.type, "test.timestamp")
+            values = pa.ExtensionArray.from_storage(extension, values)
+        else:
+            if not hasattr(pa, "RunEndEncodedArray"):
+                pytest.skip("PyArrow does not support run-end encoding")
+            values = pa.RunEndEncodedArray.from_arrays(pa.array([1], pa.int16()), values)
+    literal = values[0]
+    with patch.object(table, "row_type", return_value=RowType(False, fields)):
+        builder = table.new_read_builder()
+        pb = builder.new_predicate_builder()
+        leaf = getattr(pb, method)("event_time", literal)
+        original_literals = leaf.literals
+        predicate = pb.and_predicates([pb.contains("name", "."), leaf])
+        builder.with_filter(predicate).with_projection(["id", "event_time"])
+        result = builder.new_read().to_arrow([SystemSplit(rows)])
+    assert result.column("id").to_pylist() == [1, 2, 3]
+    assert result.column("event_time").equals(rows.column("event_time").slice(0, 3))
+    assert leaf.literals is original_literals
+    assert leaf.literals[0] is literal
+
+
+@pytest.mark.parametrize("method,expected", [
+    ("equal", [2]), ("not_equal", [1, 3, 4]), ("greater_than", [3, 4]),
+    ("is_in", [1, 2, 3]), ("is_not_in", [4]),
+    ("between", [1, 2, 3]), ("not_between", [4]),
+])
+@pytest.mark.parametrize("epoch", [datetime(1970, 1, 1), pd.Timestamp(0, unit="ns")])
+def test_timestamp_filter_preserves_precision_and_mixed_literals(table, method, expected, epoch):
+    fields = table.row_type().fields + [DataField(2, "event_time", AtomicType("TIMESTAMP(9)"))]
+    rows = table._build_arrow_table().slice(0, 5).append_column(
+        "event_time", pa.array([-1, 0, 1, 2, None], type=pa.timestamp("ns")))
+    if method in ("is_in", "is_not_in"):
+        arguments = [[epoch, pa.scalar(-1, pa.timestamp("ns")), pd.Timestamp(1, unit="ns").to_datetime64(),
+                      datetime(1970, 1, 1, tzinfo=timezone.utc)]]
+    elif method in ("between", "not_between"):
+        arguments = [pa.scalar(-1, pa.timestamp("ns")), pa.scalar(1, pa.timestamp("ns"))]
+    else:
+        arguments = [epoch]
+    with patch.object(table, "row_type", return_value=RowType(False, fields)):
+        builder = table.new_read_builder()
+        pb = builder.new_predicate_builder()
+        builder.with_filter(pb.and_predicates([
+            pb.contains("name", "."), getattr(pb, method)("event_time", *arguments),
+        ])).with_projection(["id"])
+        result = builder.new_read().to_arrow([SystemSplit(rows)])
+    assert result.column("id").to_pylist() == expected
+
+
+@pytest.mark.parametrize("unit,one_second", [("s", 1), ("ms", 1000), ("us", 1000000), ("ns", 1000000000)])
+@pytest.mark.parametrize("method,expected", [("is_in", [1, 2]), ("is_not_in", [])])
+def test_timestamp_filter_units_and_null_literals(table, unit, one_second, method, expected):
+    fields = table.row_type().fields + [DataField(2, "event_time", AtomicType("TIMESTAMP(3)"))]
+    rows = table._build_arrow_table().slice(0, 4).append_column(
+        "event_time", pa.array([0, 1000, 1001, None], type=pa.timestamp("ms")))
+    literals = [datetime(1970, 1, 1), pa.scalar(one_second, pa.timestamp(unit)),
+                pa.scalar(None, pa.timestamp(unit))]
+    with patch.object(table, "row_type", return_value=RowType(False, fields)):
+        builder = table.new_read_builder()
+        pb = builder.new_predicate_builder()
+        builder.with_filter(pb.and_predicates([
+            pb.contains("name", "."), getattr(pb, method)("event_time", literals),
+        ])).with_projection(["id"])
+        result = builder.new_read().to_arrow([SystemSplit(rows)])
+    assert result.column("id").to_pylist() == expected
+
+
+@pytest.mark.parametrize("literal", [
+    0, datetime(1970, 1, 1, tzinfo=timezone.utc),
+    pa.scalar(0, pa.timestamp("ms", tz="UTC")), pd.NaT,
+])
+def test_timestamp_filter_keeps_incompatible_literals_separate(table, literal):
+    fields = table.row_type().fields + [DataField(2, "event_time", AtomicType("TIMESTAMP(3)"))]
+    rows = table._build_arrow_table().slice(0, 1).append_column(
+        "event_time", pa.array([0], type=pa.timestamp("ms")))
+    with patch.object(table, "row_type", return_value=RowType(False, fields)):
+        builder = table.new_read_builder()
+        pb = builder.new_predicate_builder()
+        builder.with_filter(pb.and_predicates([
+            pb.contains("name", "."), pb.equal("event_time", literal),
+            pb.equal("event_time", datetime(1970, 1, 1)),
+        ])).with_projection(["id"])
+        result = builder.new_read().to_arrow([SystemSplit(rows)])
+    assert result.num_rows == 0
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_timestamp_filter_short_circuits_incompatible_literals(table, mixed):
+    fields = table.row_type().fields + [DataField(2, "event_time", AtomicType("TIMESTAMP(3)"))]
+    # Year 10000 cannot be converted to datetime, even on a skipped branch.
+    rows = table._build_arrow_table().slice(0, 2).append_column(
+        "event_time", pa.array([0, 253402300800000], type=pa.timestamp("ms")))
+    literal = pa.scalar(-2 ** 63 + 1, pa.timestamp("ns", tz=None if mixed else "UTC"))
+    with patch.object(table, "row_type", return_value=RowType(False, fields)):
+        builder = table.new_read_builder()
+        pb = builder.new_predicate_builder()
+        leaves = [pb.contains("name", "."), pb.equal("event_time", literal)]
+        if mixed:
+            leaves.append(pb.equal("event_time", datetime(1970, 1, 1, tzinfo=timezone.utc)))
+        builder.with_filter(pb.or_predicates(leaves)).with_projection(["id"])
+        result = builder.new_read().to_arrow([SystemSplit(rows)])
+    assert result.column("id").to_pylist() == [1, 2]
+
+
+@pytest.mark.parametrize("error", [OverflowError, ValueError, RuntimeError])
+@pytest.mark.parametrize("combination,pattern,expected", [
+    ("or", ".", [1, 2]), ("and", "missing", []),
+])
+def test_timestamp_filter_offset_failure_keeps_short_circuit(table, error, combination, pattern, expected):
+    class UnrepresentableOffset(tzinfo):
+        def utcoffset(self, value):
+            # Real local time zones can overflow while evaluating datetime.min.
+            raise error("date value out of range")
+
+    fields = table.row_type().fields + [DataField(2, "event_time", AtomicType("TIMESTAMP(3)"))]
+    rows = table._build_arrow_table().slice(0, 2).append_column(
+        "event_time", pa.array([0, 0], type=pa.timestamp("ms")))
+    literal = datetime.min.replace(tzinfo=UnrepresentableOffset())
+    with patch.object(table, "row_type", return_value=RowType(False, fields)):
+        builder = table.new_read_builder()
+        pb = builder.new_predicate_builder()
+        leaf = pb.equal("event_time", literal)
+        builder.with_filter(getattr(pb, combination + "_predicates")([
+            pb.contains("name", pattern), leaf,
+        ])).with_projection(["id"])
+        result = builder.new_read().to_arrow([SystemSplit(rows)])
+        assert result.column("id").to_pylist() == expected
+        # When the branch is reached, preserve the original comparison error.
+        builder.with_filter(pb.or_predicates([pb.contains("name", "missing"), leaf]))
+        with pytest.raises(error, match="date value out of range"):
+            builder.new_read().to_arrow([SystemSplit(rows)])
+
+
+@pytest.mark.parametrize("value", [-2 ** 63, -2 ** 63 + 1])
+@pytest.mark.parametrize("tz", [None, "UTC"])
+@pytest.mark.parametrize("use_union", [False, True])
+def test_timestamp_filter_uses_fallback_only_for_incompatible_comparisons(table, value, tz, use_union):
+    fields = table.row_type().fields + [DataField(2, "event_time", AtomicType("TIMESTAMP(3)"))]
+    rows = table._build_arrow_table().slice(0, 1).append_column(
+        "event_time", pa.array([0], type=pa.timestamp("ms")))
+    with patch.object(table, "row_type", return_value=RowType(False, fields)):
+        builder = table.new_read_builder()
+        pb = builder.new_predicate_builder()
+        values = pa.array([value], type=pa.timestamp("ns", tz=tz))
+        if use_union:
+            values = pa.UnionArray.from_sparse(pa.array([0], pa.int8()), [values])
+        literal = values[0]
+        builder.with_filter(pb.or_predicates([
+            pb.equal("event_time", 0), pb.greater_than("event_time", literal),
+            pb.contains("name", "missing"),
+        ]))
+        if tz is None:
+            result = builder.new_read().to_arrow([SystemSplit(rows)])
+            assert result.column("id").to_pylist() == [1]
+        else:
+            with pytest.raises(TypeError):
+                builder.new_read().to_arrow([SystemSplit(rows)])
 
 
 @pytest.mark.parametrize("method", [
@@ -207,37 +444,50 @@ def test_string_filter_on_empty_input_keeps_projected_schema(table, empty_splits
     assert result.schema == pa.schema([pa.field("id", pa.int32(), nullable=False)])
 
 
-@pytest.mark.parametrize("method", ["startswith", "endswith", "contains", "like"])
+@pytest.mark.parametrize("method,pattern", [
+    ("startswith", "a"), ("endswith", "a"), ("contains", "a"), ("like", "a"),
+    ("not_like", "a"), ("not_like", None),
+])
 @pytest.mark.parametrize("field", ["id", "tags"])
-def test_string_predicates_require_string_columns(method, field):
+@pytest.mark.parametrize("empty_splits", [False, True])
+def test_string_predicates_require_string_columns(method, pattern, field, empty_splits):
     builder = _ArraySystemTable(_fake_base()).new_read_builder()
-    predicate = getattr(builder.new_predicate_builder(), method)(field, "a")
+    predicate = getattr(builder.new_predicate_builder(), method)(field, pattern)
+    splits = [] if empty_splits else builder.new_scan().plan().splits()
     with pytest.raises(NotImplementedError, match="column"):
-        _read(builder.with_filter(predicate))
+        builder.with_filter(predicate).new_read().to_arrow(splits)
 
 
-@pytest.mark.parametrize("method", ["startswith", "endswith", "contains", "like"])
+@pytest.mark.parametrize("method", ["startswith", "endswith", "contains", "like", "not_like"])
 @pytest.mark.parametrize("pattern", [None, 1, b"data"])
-def test_string_patterns_must_be_strings_even_without_splits(table, method, pattern):
+@pytest.mark.parametrize("empty_splits", [False, True])
+def test_string_pattern_validation(table, method, pattern, empty_splits):
     builder = table.new_read_builder()
     predicate = getattr(builder.new_predicate_builder(), method)("name", pattern)
-    with pytest.raises(ValueError, match="string literal"):
-        builder.with_filter(predicate).new_read().to_arrow([])
+    splits = [] if empty_splits else builder.new_scan().plan().splits()
+    reader = builder.with_filter(predicate).new_read()
+    if method == "not_like" and pattern is None:
+        assert reader.to_arrow(splits).num_rows == 0
+    else:
+        with pytest.raises(ValueError, match="string literal"):
+            reader.to_arrow(splits)
 
 
+@pytest.mark.parametrize("method", ["like", "not_like"])
 @pytest.mark.parametrize("pattern", ["bad\\", r"bad\q"])
-def test_invalid_like_escape_is_rejected_even_in_unused_branch(table, pattern):
+def test_invalid_like_escape_is_rejected_even_in_unused_branch(table, method, pattern):
     builder = table.new_read_builder()
     pb = builder.new_predicate_builder()
-    predicate = pb.or_predicates([pb.is_not_null("id"), pb.like("name", pattern)])
+    predicate = pb.or_predicates([pb.is_not_null("id"), getattr(pb, method)("name", pattern)])
     with pytest.raises(ValueError, match="Invalid escape sequence"):
         _read(builder.with_filter(predicate))
 
 
-@pytest.mark.parametrize("literals", [None, [], ["a", "b"]])
-def test_string_pattern_requires_exactly_one_literal(table, literals):
+@pytest.mark.parametrize("method", ["contains", "not_like"])
+@pytest.mark.parametrize("literals", [None, [], ["a", "b"], [None, "b"]])
+def test_string_pattern_requires_exactly_one_literal(table, method, literals):
     builder = table.new_read_builder()
-    predicate = builder.new_predicate_builder().contains("name", "a").new_literals(literals)
+    predicate = getattr(builder.new_predicate_builder(), method)("name", "a").new_literals(literals)
     with pytest.raises(ValueError, match="single string literal"):
         _read(builder.with_filter(predicate))
 

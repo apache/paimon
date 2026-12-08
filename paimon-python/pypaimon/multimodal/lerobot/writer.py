@@ -21,10 +21,12 @@ import copy
 import io
 import json
 import uuid
+from contextlib import ExitStack
 from typing import Mapping, Optional, Sequence
 
 import numpy as np
 import pyarrow as pa
+from packaging.version import Version
 
 from pypaimon.catalog.catalog_exception import (
     DatabaseNotExistException,
@@ -40,11 +42,12 @@ from pypaimon.multimodal.lerobot.aggregate import (
 from pypaimon.multimodal.lerobot.metadata import (
     _COMPANION_OPTION_KEYS,
     _EMPTY_EPISODES_SCHEMA,
-    _append_arrow,
     _companion_table_identifiers,
     _managed_table_options,
+    _metadata_write_tables,
     _json_value,
     _overwrite_arrow,
+    _plan_metadata_tables,
     _prepare_metadata_tables,
 )
 from pypaimon.multimodal.lerobot.loader import (
@@ -75,6 +78,12 @@ _STATE_VERSION = _STATE_PREFIX + "state-version"
 _STATE_VERSION_VALUE = "1"
 _NEXT_INDEX = _STATE_PREFIX + "next-index"
 _NEXT_EPISODE_INDEX = _STATE_PREFIX + "next-episode-index"
+_STATS_CONVENTION = _STATE_PREFIX + "stats-convention"
+_WRITER_FORMAT_COLUMN = "writer_format_version"
+_WRITER_FORMAT_DESCRIPTION = "pypaimon.lerobot.writer-format-version"
+_WRITER_DATASETS_SCHEMA = _DATASETS_SCHEMA.append(pa.field(
+    _WRITER_FORMAT_COLUMN, pa.int32(),
+    metadata={b"description": _WRITER_FORMAT_DESCRIPTION.encode("utf-8")}))
 _STAT_NAMES = (
     "min", "max", "mean", "std", "count",
     "q01", "q10", "q50", "q90", "q99",
@@ -109,6 +118,12 @@ def _lerobot_stats_functions():
             "'pypaimon[lerobot]'.") from error
     return (aggregate_stats, auto_downsample_height_width,
             compute_episode_stats, get_feature_stats, sample_indices)
+
+
+def _stats_convention():
+    from lerobot import __version__
+    # 0.4/0.6 share sampled-image counts and weighted quantiles.
+    return "0.7" if Version(__version__) >= Version("0.7") else "0.4"
 
 
 def _nested_list_type(value_type, depth):
@@ -163,6 +178,9 @@ def _image_stats(values):
         images.append(downsample(np.transpose(array, (2, 0, 1))))
     stats = get_feature_stats(
         np.stack(images), axis=(0, 2, 3), keepdims=True)
+    # LeRobot 0.7 weights sampled image estimates by the full episode length.
+    if _stats_convention() == "0.7":
+        stats["count"] = np.array([len(values)], dtype=np.int64)
     return {
         name: value if name == "count" else np.squeeze(
             value / 255.0, axis=0)
@@ -326,9 +344,9 @@ class PaimonLeRobotWriter:
             0,
             "LeRobot",
         )
-        self._metadata_tables = (
+        self._metadata_tables = _metadata_write_tables(
             _prepare_metadata_tables(
-                connection, self._table.raw_table, metadata)
+                connection, _plan_metadata_tables(metadata, self._table.raw_table.table_schema))
             if created else self._open_metadata_tables(
                 connection, self._table.raw_table, metadata)
         )
@@ -366,7 +384,8 @@ class PaimonLeRobotWriter:
         return {
             "episodes_schema": _episode_schema(features).append(
                 pa.field("dataset_id", pa.string(), nullable=False)),
-            "datasets_table": pa.Table.from_pylist([], schema=_DATASETS_SCHEMA),
+            "datasets_table": pa.Table.from_pylist([], schema=(
+                _WRITER_DATASETS_SCHEMA if _stats_convention() == "0.7" else _DATASETS_SCHEMA)),
         }
 
     @staticmethod
@@ -383,10 +402,16 @@ class PaimonLeRobotWriter:
             for name, identifier in identifiers.items()
         }
         for name, table in tables.items():
-            if not arrow_schemas_compatible(_target_schema(table), expected[name]):
+            actual = _target_schema(table)
+            supported = (_DATASETS_SCHEMA, _WRITER_DATASETS_SCHEMA) if name == "datasets" else (expected[name],)
+            if not any(arrow_schemas_compatible(actual, schema) for schema in supported):
                 raise ValueError(
                     "LeRobot %s companion schema does not match "
                     "PaimonLeRobotWriter." % name)
+            if name == "datasets" and _WRITER_FORMAT_COLUMN in actual.names and (
+                    actual.field(_WRITER_FORMAT_COLUMN).metadata or {}).get(b"description") != \
+                    _WRITER_FORMAT_DESCRIPTION.encode("utf-8"):
+                raise ValueError("LeRobot writer format column is not managed by PyPaimon.")
         return tables
 
     def _load_existing_state(self):
@@ -411,10 +436,18 @@ class PaimonLeRobotWriter:
         return self._state_from_companion_tables()
 
     def _state_from_companion_tables(self):
-        sources = _read_arrow(self._metadata_tables["datasets"]).to_pylist()
+        datasets = self._metadata_tables["datasets"]
+        snapshot = datasets.snapshot_manager().get_latest_snapshot()
+        if snapshot is None:
+            raise ValueError("Existing LeRobot Dataset metadata is invalid.")
+        # Read the aggregate and its convention from the same committed snapshot.
+        sources = _read_arrow(datasets.copy({"scan.snapshot-id": str(snapshot.id)})).to_pylist()
         if len(sources) != 1:
             raise ValueError("Existing LeRobot Dataset metadata is invalid.")
         source_row = sources[0]
+        if source_row.get(_WRITER_FORMAT_COLUMN) not in (None, 2):
+            raise ValueError("Unsupported LeRobot writer format version %r."
+                             % source_row[_WRITER_FORMAT_COLUMN])
         try:
             source_id = source_row["id"]
             if str(uuid.UUID(source_id)) != source_id \
@@ -503,16 +536,59 @@ class PaimonLeRobotWriter:
         except (TypeError, ValueError) as error:
             raise ValueError(
                 "Existing LeRobot stats metadata is invalid.") from error
-        if set(numpy_stats["index"]) != set(_STAT_NAMES) \
-                or numpy_stats["index"]["count"].tolist() != [next_index]:
+        if any(numpy_stats[name]["count"].tolist() != [next_index]
+               for name in expected_stats if self.features[name].get("dtype") != "image"):
             raise ValueError(
                 "Existing LeRobot stats metadata is inconsistent.")
+        if (snapshot.properties or {}).get(_STATS_CONVENTION) != _stats_convention():
+            # Unknown or different image weights and quantiles require rebuilding.
+            try:
+                numpy_stats = self._restore_episode_stats()
+                _aggregate_stats([numpy_stats], self.features)
+            except (TypeError, ValueError) as error:
+                raise ValueError("Existing LeRobot episode statistics are invalid.") from error
+            if numpy_stats["index"]["count"].tolist() != [next_index]:
+                raise ValueError("Existing LeRobot episode statistics are inconsistent.")
         return (next_index, len(episode_rows), task_indices, numpy_stats,
                 subtasks, source_id)
 
+    def _restore_episode_stats(self):
+        features = {name: feature for name, feature in self.features.items()
+                    if feature.get("dtype") != "string"}
+        columns = ["length"] + [
+            "stats/%s/%s" % (name, stat)
+            for name in features for stat in _STAT_NAMES
+        ]
+        builder = self._metadata_tables["episodes"].new_read_builder().with_projection(columns)
+        sample_indices = _lerobot_stats_functions()[4]
+        use_episode_length = _stats_convention() == "0.7"
+        stats = None
+        with builder.new_read()._to_managed_arrow_batch_reader(
+                builder.new_scan().plan().splits(), parallelism=1) as reader:
+            for batch in reader:
+                for offset in range(0, len(batch), 64):
+                    for row in batch.slice(offset, 64).to_pylist():
+                        episode_stats = {
+                            name: {stat: np.asarray(row["stats/%s/%s" % (name, stat)])
+                                   for stat in _STAT_NAMES}
+                            for name in features
+                        }
+                        for name, feature in features.items():
+                            if feature.get("dtype") == "image":
+                                count = (row["length"] if use_episode_length
+                                         else len(sample_indices(row["length"])))
+                                episode_stats[name]["count"] = np.array([count], dtype=np.int64)
+                            elif episode_stats[name]["count"].tolist() != [row["length"]]:
+                                raise ValueError("Existing LeRobot episode %s count is inconsistent." % name)
+                        stats = (_aggregate_stats([stats, episode_stats], self.features)
+                                 if stats is not None else episode_stats)
+        if stats is None:
+            raise ValueError("Existing LeRobot episode statistics are empty.")
+        return stats
+
     @staticmethod
     def _state_from_snapshot_properties(properties):
-        if properties[_STATE_VERSION] != _STATE_VERSION_VALUE:
+        if properties[_STATE_VERSION] not in (_STATE_VERSION_VALUE, "2"):
             raise ValueError(
                 "Unsupported LeRobot snapshot state version %r."
                 % properties[_STATE_VERSION])
@@ -680,15 +756,22 @@ class PaimonLeRobotWriter:
         if self.pending_episodes == 0:
             return None
         commit_started = False
+        resources = ExitStack()
+        episode_write = None
+        episode_messages = None
+        episode_commit_started = False
         try:
             messages = self._table_write.prepare_commit()
-            _append_arrow(
-                self._metadata_tables["episodes"],
-                pa.Table.from_pylist(
-                    self._pending_episode_rows,
-                    schema=self._episodes_schema,
-                ),
-            )
+            episode_builder = self._metadata_tables["episodes"].new_batch_write_builder()
+            episode_commit = episode_builder.new_commit()
+            resources.callback(episode_commit.close)
+            episode_recorder = _SnapshotRecorder()
+            episode_commit.add_commit_callback(episode_recorder)
+            episode_write = episode_builder.new_write()
+            resources.callback(episode_write.close)
+            episode_write.write_arrow(pa.Table.from_pylist(
+                self._pending_episode_rows, schema=self._episodes_schema))
+            episode_messages = episode_write.prepare_commit()
             info = {
                 "codebase_version": "v3.0",
                 "fps": self.fps,
@@ -715,9 +798,30 @@ class PaimonLeRobotWriter:
                 "subtasks": subtask_rows,
                 "stats": json.dumps(_json_value(self._stats), ensure_ascii=False),
             }
+            datasets = self._metadata_tables["datasets"]
+            if _stats_convention() == "0.7" and _WRITER_FORMAT_COLUMN not in _target_schema(datasets).names:
+                from pypaimon.schema.data_types import AtomicType
+                from pypaimon.schema.schema_change import SchemaChange
+
+                # Prepare both components before upgrading; a rejected ALTER must
+                # leave the published group unchanged and resumable.
+                self._table.catalog.alter_table(datasets.identifier, [SchemaChange.add_column(
+                    _WRITER_FORMAT_COLUMN, AtomicType("INT"), comment=_WRITER_FORMAT_DESCRIPTION)])
+                datasets = _metadata_write_tables({
+                    "datasets": self._table.catalog.get_table(datasets.identifier)})["datasets"]
+                self._metadata_tables["datasets"] = datasets
+            dataset_schema = _target_schema(datasets)
+            if _WRITER_FORMAT_COLUMN in dataset_schema.names:
+                dataset_row[_WRITER_FORMAT_COLUMN] = 2
+            episode_commit_started = True
+            episode_commit.commit(episode_messages)
+            if episode_recorder.snapshot_id is None:
+                raise RuntimeError("LeRobot metadata commit has no snapshot id.")
+            resources.close()
             _overwrite_arrow(
-                self._metadata_tables["datasets"],
-                pa.Table.from_pylist([dataset_row], schema=_DATASETS_SCHEMA))
+                datasets,
+                pa.Table.from_pylist([dataset_row], schema=dataset_schema),
+                snapshot_properties={_STATS_CONVENTION: _stats_convention()})
             commit_started = True
             self._table_commit.commit(
                 messages,
@@ -727,13 +831,21 @@ class PaimonLeRobotWriter:
                 raise RuntimeError(
                     "LeRobot batch committed without reporting a snapshot id.")
             self._close_batch()
-            if self._table.raw_table.create_global_index(
-                    "index", index_type="btree") <= 0:
+            if self._table.raw_table.create_global_index("index", index_type="btree") <= 0:
                 raise RuntimeError(
                     "LeRobot frames committed without a readable index.")
         except BaseException:
             self._fail_batch(abort=not commit_started)
             raise
+        finally:
+            try:
+                if episode_write is not None and not episode_commit_started:
+                    if episode_messages is None:
+                        episode_write.abort()
+                    else:
+                        episode_commit.abort(episode_messages)
+            finally:
+                resources.close()
         self.pending_episodes = 0
         self._pending_episode_rows = []
         return None

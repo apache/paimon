@@ -22,18 +22,33 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FormatWriter;
 import org.apache.paimon.format.FormatWriterFactory;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.MultiPartUploadStore;
+import org.apache.paimon.fs.MultiPartUploadTwoPhaseOutputStream;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.PositionOutputStream;
+import org.apache.paimon.fs.PositionOutputStreamWrapper;
+import org.apache.paimon.fs.TwoPhaseOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /** Test for {@link FormatTableSingleFileWriter}. */
 public class FormatTableSingleFileWriterTest {
@@ -128,6 +143,95 @@ public class FormatTableSingleFileWriterTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("cannot close")
                 .hasSuppressedException(new RuntimeException("cannot delete"));
+    }
+
+    @Test
+    public void testFinalMultipartUploadFailureAbortsStaging() throws IOException {
+        @SuppressWarnings("unchecked")
+        MultiPartUploadStore<String, String> store = mock(MultiPartUploadStore.class);
+        when(store.pathToObject(any())).thenReturn("data-0.orc");
+        when(store.startMultiPartUpload(anyString())).thenReturn("upload-1");
+        when(store.uploadPart(anyString(), anyString(), anyInt(), any(File.class), anyInt()))
+                .thenReturn("part-1")
+                .thenThrow(new IOException("last part failed"));
+        MultiPartUploadTwoPhaseOutputStream<String, String> stream =
+                new MultiPartUploadTwoPhaseOutputStream<String, String>(
+                        store, new org.apache.hadoop.fs.Path(path.toUri()), path) {
+                    @Override
+                    public int partSizeThreshold() {
+                        return 5;
+                    }
+
+                    @Override
+                    public Committer committer() {
+                        throw new AssertionError("Failed upload must not produce a committer");
+                    }
+                };
+        FileIO multipartIO =
+                new LocalFileIO() {
+                    @Override
+                    public TwoPhaseOutputStream newTwoPhaseOutputStream(
+                            Path path, boolean overwrite) {
+                        return stream;
+                    }
+                };
+        FormatTableSingleFileWriter writer =
+                new FormatTableSingleFileWriter(
+                        multipartIO,
+                        (out, compression) -> {
+                            out.write(new byte[6]);
+                            return new NoOpFormatWriter();
+                        },
+                        path,
+                        "zstd");
+        assertThatThrownBy(writer::close)
+                .isInstanceOf(IOException.class)
+                .hasRootCauseMessage("last part failed");
+        verify(store).abortMultipartUpload(eq("data-0.orc"), eq("upload-1"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testUnderlyingCloseFailureCleansStaging(boolean unchecked) throws IOException {
+        Path otherStagedFile = new Path(path.getParent(), "_temporary/another-writer");
+        fileIO.writeFile(otherStagedFile, "keep me", false);
+        Throwable failure =
+                unchecked
+                        ? new IllegalStateException("close failed")
+                        : new IOException("close failed");
+        FileIO failingFileIO =
+                new LocalFileIO() {
+                    @Override
+                    public PositionOutputStream newOutputStream(Path f, boolean overwrite)
+                            throws IOException {
+                        return new PositionOutputStreamWrapper(
+                                super.newOutputStream(f, overwrite)) {
+                            @Override
+                            public void close() throws IOException {
+                                super.close();
+                                if (failure instanceof IOException) {
+                                    throw (IOException) failure;
+                                }
+                                throw (RuntimeException) failure;
+                            }
+                        };
+                    }
+                };
+        FormatTableSingleFileWriter writer =
+                new FormatTableSingleFileWriter(
+                        failingFileIO,
+                        (out, compression) -> {
+                            out.write(new byte[] {1, 2, 3});
+                            return new NoOpFormatWriter();
+                        },
+                        path,
+                        "zstd");
+        assertThatThrownBy(writer::close).isSameAs(failure);
+        assertThat(fileIO.exists(path)).isFalse();
+        assertThat(fileIO.readFileUtf8(otherStagedFile)).isEqualTo("keep me");
+        assertThat(fileIO.listFiles(path.getParent(), true))
+                .extracting(status -> status.getPath().getName())
+                .containsExactly(otherStagedFile.getName());
     }
 
     private FormatTableSingleFileWriter newWriter(FormatWriterFactory factory) {
