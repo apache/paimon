@@ -735,6 +735,12 @@ under the License.
             <td>If true, it disables explicit type casting. For ex: it disables converting LONG type to INT type. Users can enable this option to disable explicit type casting</td>
         </tr>
         <tr>
+            <td><h5>drop-column-stats.readers-upgraded</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Confirms that all DIFF readers of the table have been upgraded to support statistics-only manifest rewrites. Set this for the drop_column_stats call only after upgrading the readers; their versions are not checked automatically.</td>
+        </tr>
+        <tr>
             <td><h5>dynamic-bucket.assigner-parallelism</h5></td>
             <td style="word-wrap: break-word;">(none)</td>
             <td>Integer</td>

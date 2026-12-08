@@ -75,6 +75,14 @@ public interface BatchTableCommit extends TableCommit {
     /** Compact the manifest entries. Generates a snapshot with {@link CommitKind#COMPACT}. */
     void compactManifests();
 
+    /**
+     * Remove value statistics for the specified top-level columns from the latest snapshot.
+     * Historical snapshots and data files are unchanged.
+     */
+    default void dropColumnStats(List<String> columns) {
+        throw new UnsupportedOperationException("Dropping column statistics is unsupported.");
+    }
+
     /** Set the logical operation type (e.g. WRITE, DELETE, MERGE) recorded in the snapshot. */
     default BatchTableCommit withOperation(Snapshot.Operation operation) {
         return this;

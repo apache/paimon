@@ -584,6 +584,15 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "The size threshold for triggering full compaction of manifest.");
 
+    public static final ConfigOption<Boolean> DROP_COLUMN_STATS_READERS_UPGRADED =
+            key("drop-column-stats.readers-upgraded")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Confirms that all DIFF readers of the table have been upgraded to support "
+                                    + "statistics-only manifest rewrites. Set this for the drop_column_stats "
+                                    + "call only after upgrading the readers; their versions are not checked automatically.");
+
     public static final ConfigOption<Boolean> MANIFEST_MERGE_SKIP_ON_WRITE_ONLY =
             key("manifest.merge.skip-on-write-only")
                     .booleanType()

@@ -17,6 +17,7 @@
 
 import math
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from io import BytesIO
 from typing import Callable, List, Optional
 
@@ -42,18 +43,45 @@ from pypaimon.manifest.schema.manifest_entry import (MANIFEST_ENTRY_SCHEMA,
                                                      ManifestEntry)
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.schema.data_types import AtomicType
+from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import (GenericRow,
                                             GenericRowDeserializer,
                                             GenericRowSerializer)
 from pypaimon.table.row.binary_row import BinaryRow
+from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.numeric_utils import java_float_compare
 
 
 _MANIFEST_FIELD_NAMES = (
     '_VERSION', '_KIND', '_PARTITION', '_BUCKET', '_TOTAL_BUCKETS', '_FILE')
 _MANIFEST_PREFIX_TYPES = ('int', 'int', 'bytes', 'int', 'int')
+
+
+def _project_file_fields(fields_by_name, write_cols: List[str]) -> List[DataField]:
+    # Group nested paths by their first component, retaining the physical column order.
+    # An exact name (including a literal dot) or a whole-field selection takes precedence.
+    children_by_name = {}
+    for path in write_cols:
+        if path in fields_by_name:
+            children_by_name[path] = None
+        else:
+            name, _, child = path.partition('.')
+            if (child and name in fields_by_name
+                    and isinstance(fields_by_name[name].type, RowType)):
+                children = children_by_name.setdefault(name, [])
+                if children is not None:
+                    children.append(child)
+
+    fields = []
+    for name, children in children_by_name.items():
+        field = fields_by_name[name]
+        if children is not None:
+            child_fields = _project_file_fields(
+                {child.name: child for child in field.type.fields}, children)
+            field = replace(field, type=RowType(field.type.nullable, child_fields))
+        fields.append(field)
+    return fields
 
 
 def _floating_partition_bounds(values):
@@ -358,30 +386,26 @@ class ManifestFileManager:
             if hasattr(file_schema, 'fields')
             else file_schema
         )
-        if file_dict['_VALUE_STATS_COLS'] is None:
-            if '_WRITE_COLS' in file_dict:
-                if file_dict['_WRITE_COLS'] is None:
-                    fields = (
-                        file_schema.data_file_fields(None)
-                        if hasattr(file_schema, 'data_file_fields')
-                        else schema_fields
-                    )
-                else:
-                    read_fields = file_dict['_WRITE_COLS']
-                    # writeCols may contain metadata fields (e.g. _ROW_ID, _SEQUENCE_NUMBER)
-                    data_field_dict = {f.name: f for f in schema_fields}
-                    fields = [data_field_dict[col] for col in read_fields
-                              if col in data_field_dict]
-            else:
-                fields = schema_fields
-        elif not file_dict['_VALUE_STATS_COLS']:
-            fields = []
+        stats_cols = file_dict['_VALUE_STATS_COLS']
+        write_cols = file_dict.get('_WRITE_COLS')
+        if write_cols is not None:
+            fields_by_name = {field.name: field for field in schema_fields}
+            # Compacted append files can store row-tracking fields outside the table schema.
+            for field in (SpecialFields.ROW_ID, SpecialFields.SEQUENCE_NUMBER):
+                fields_by_name.setdefault(field.name, field)
+            fields = _project_file_fields(fields_by_name, write_cols)
+        elif stats_cols is None and '_WRITE_COLS' in file_dict and hasattr(file_schema, 'data_file_fields'):
+            fields = file_schema.data_file_fields(None)
         else:
-            if isinstance(file_schema, TableSchema) and file_schema.primary_keys:
-                schema_fields = file_schema.data_file_fields(None)
-            data_field_dict = {f.name: f for f in schema_fields}
-            fields = [data_field_dict[col] for col in file_dict['_VALUE_STATS_COLS']]
-        return fields
+            fields = schema_fields
+            if stats_cols and isinstance(file_schema, TableSchema) and file_schema.primary_keys:
+                fields = file_schema.data_file_fields(None)
+
+        if stats_cols is None:
+            return fields
+
+        fields_by_name = {field.name: field for field in fields}
+        return [fields_by_name[col] for col in stats_cols]
 
     def write(self, file_name, entries: List[ManifestEntry]):
         buf = BytesIO()

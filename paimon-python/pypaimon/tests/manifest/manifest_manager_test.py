@@ -45,6 +45,7 @@ from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema import Schema
 from pypaimon.table.row.generic_row import GenericRow
+from pypaimon.table.special_fields import SpecialFields
 from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
 
 _EMPTY_ROW = GenericRow([], [])
@@ -458,46 +459,59 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
         manager = self._make_manager()
 
         id_field = DataField(0, 'id', AtomicType('INT', nullable=True))
-        min_row = GenericRow([1], [id_field])
-        max_row = GenericRow([10], [id_field])
-        value_stats = SimpleStats(
-            min_values=min_row, max_values=max_row, null_counts=[2])
+        # A null stats-column list includes every physical write column, including system fields.
+        # User-only stats must explicitly name the retained column.
+        cases = [
+            (None, [id_field, SpecialFields.ROW_ID, SpecialFields.SEQUENCE_NUMBER],
+             [1, 0, 1], [10, 49, 50], [2, 0, 0]),
+            (["id"], [id_field], [1], [10], [2]),
+        ]
+        for index, (stats_cols, fields, min_values, max_values, null_counts) in enumerate(cases):
+            with self.subTest(value_stats_cols=stats_cols):
+                value_stats = SimpleStats(
+                    min_values=GenericRow(min_values, fields),
+                    max_values=GenericRow(max_values, fields),
+                    null_counts=null_counts)
+                entry = ManifestEntry(
+                    kind=0,
+                    partition=_EMPTY_ROW,
+                    bucket=0,
+                    total_buckets=1,
+                    file=DataFileMeta(
+                        file_name="data-row-tracking.parquet", file_size=1024, row_count=50,
+                        min_key=_EMPTY_ROW, max_key=_EMPTY_ROW,
+                        key_stats=_EMPTY_STATS, value_stats=value_stats,
+                        min_sequence_number=1, max_sequence_number=50,
+                        schema_id=0, level=0, extra_files=[],
+                        creation_time=Timestamp.from_epoch_millis(0),
+                        delete_row_count=0, embedded_index=None, file_source=None,
+                        value_stats_cols=stats_cols, external_path=None,
+                        first_row_id=0,
+                        write_cols=["id", "_ROW_ID", "_SEQUENCE_NUMBER"],
+                        write_cols_sequences=[12, 50, 50],
+                    ),
+                )
+                manifest_name = f"row-tracking-manifest-{index}.avro"
+                manager.write(manifest_name, [entry])
 
-        entry = ManifestEntry(
-            kind=0,
-            partition=_EMPTY_ROW,
-            bucket=0,
-            total_buckets=1,
-            file=DataFileMeta(
-                file_name="data-dirty.parquet", file_size=1024, row_count=50,
-                min_key=_EMPTY_ROW, max_key=_EMPTY_ROW,
-                key_stats=_EMPTY_STATS, value_stats=value_stats,
-                min_sequence_number=1, max_sequence_number=50,
-                schema_id=0, level=0, extra_files=[],
-                creation_time=Timestamp.from_epoch_millis(0),
-                delete_row_count=0, embedded_index=None, file_source=None,
-                value_stats_cols=None, external_path=None,
-                first_row_id=0,
-                write_cols=["id", "_ROW_ID", "_SEQUENCE_NUMBER"],
-                write_cols_sequences=[12, 50, 50],
-            ),
-        )
-        manager.write("dirty-manifest.avro", [entry])
+                entries = manager.read(manifest_name, drop_stats=False)
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(
+                    entries[0].file.write_cols, ["id", "_ROW_ID", "_SEQUENCE_NUMBER"])
+                self.assertEqual(entries[0].file.write_cols_sequences, [12, 50, 50])
+                self.assertEqual(entries[0].file.value_stats_cols, stats_cols)
 
-        entries = manager.read("dirty-manifest.avro", drop_stats=False)
-        self.assertEqual(len(entries), 1)
-        self.assertEqual(
-            entries[0].file.write_cols, ["id", "_ROW_ID", "_SEQUENCE_NUMBER"])
-        self.assertEqual(
-            entries[0].file.write_cols_sequences, [12, 50, 50])
-
-        read_stats = entries[0].file.value_stats
-        stats_field_names = [f.name for f in read_stats.min_values.fields]
-        self.assertEqual(stats_field_names, ["id"])
-
-        self.assertEqual(read_stats.min_values.get_field(0), 1)
-        self.assertEqual(read_stats.max_values.get_field(0), 10)
-        self.assertEqual(read_stats.null_counts, [2])
+                read_stats = entries[0].file.value_stats
+                expected_names = [field.name for field in fields]
+                self.assertEqual([f.name for f in read_stats.min_values.fields], expected_names)
+                self.assertEqual([f.name for f in read_stats.max_values.fields], expected_names)
+                self.assertEqual(read_stats.min_values.arity, len(fields))
+                self.assertEqual(read_stats.max_values.arity, len(fields))
+                self.assertEqual(
+                    [read_stats.min_values.get_field(i) for i in range(len(fields))], min_values)
+                self.assertEqual(
+                    [read_stats.max_values.get_field(i) for i in range(len(fields))], max_values)
+                self.assertEqual(read_stats.null_counts, null_counts)
 
     def test_commit_manifest_waits_for_java_rolling_cadence(self):
         target_size = 16 * 1024

@@ -2213,6 +2213,110 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         return commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
     }
 
+    @Override
+    public void dropColumnStats(List<String> columns) {
+        checkArgument(columns != null && !columns.isEmpty(), "Stats columns must not be empty.");
+        // Older DIFF readers can mistake statistics-only rewrites for newly added data files.
+        checkArgument(
+                options.toConfiguration().get(CoreOptions.DROP_COLUMN_STATS_READERS_UPGRADED),
+                "Upgrade all DIFF readers of this table before dropping column statistics, then set '%s=true' for this call.",
+                CoreOptions.DROP_COLUMN_STATS_READERS_UPGRADED.key());
+        ManifestStatsRewriter rewriter =
+                new ManifestStatsRewriter(
+                        schemaManager.latestOrThrow("Cannot get latest table schema."),
+                        columns,
+                        schemaManager::schema);
+        long startMillis = System.currentTimeMillis();
+        int retryCount = 0;
+        while (true) {
+            AcquireMode mode =
+                    retryCount == 0 ? AcquireMode.OPTIMISTIC_ALLOWED : AcquireMode.REQUIRED;
+            if (runWithLock(() -> dropColumnStatsOnce(rewriter), mode)) {
+                return;
+            }
+            if (System.currentTimeMillis() - startMillis > options.commitTimeout()
+                    || retryCount >= options.commitMaxRetries()) {
+                throw new RuntimeException(
+                        String.format(
+                                "Dropping column statistics failed for table %s after %s millis with %s retries due to commit conflicts.",
+                                tableName, System.currentTimeMillis() - startMillis, retryCount));
+            }
+            retryWaiter.retryWait(retryCount++);
+        }
+    }
+
+    private boolean dropColumnStatsOnce(ManifestStatsRewriter rewriter) {
+        Snapshot latest = snapshotManager.latestSnapshot();
+        if (latest == null) {
+            return true;
+        }
+        List<ManifestFileMeta> original = manifestList.readDataManifests(latest);
+        List<ManifestFileMeta> created = new ArrayList<>();
+        Pair<String, Long> baseList = null;
+        Pair<String, Long> deltaList = null;
+        Snapshot snapshot;
+        try {
+            // Preserve manifest order and entries; dropping stats does not merge or sort files.
+            List<ManifestFileMeta> rewritten = rewriter.rewrite(original, manifestFile, created);
+            if (created.isEmpty()) {
+                return true;
+            }
+            baseList = manifestList.write(rewritten);
+            deltaList = manifestList.write(emptyList());
+            snapshot =
+                    new Snapshot(
+                            latest.id() + 1,
+                            latest.schemaId(),
+                            baseList.getLeft(),
+                            baseList.getRight(),
+                            deltaList.getLeft(),
+                            deltaList.getRight(),
+                            null,
+                            null,
+                            latest.indexManifest(),
+                            commitUser,
+                            CoreFullVersion.get(),
+                            Long.MAX_VALUE,
+                            CommitKind.COMPACT,
+                            System.currentTimeMillis(),
+                            latest.totalRecordCount(),
+                            0L,
+                            null,
+                            latest.watermark(),
+                            latest.statistics(),
+                            latest.properties(),
+                            latest.nextRowId(),
+                            null,
+                            latest.refreshState());
+        } catch (Throwable failure) {
+            try {
+                cleanUpColumnStatsRewrite(baseList, deltaList, original, created);
+            } catch (Throwable cleanupFailure) {
+                ExceptionUtils.firstOrSuppressed(cleanupFailure, failure);
+            }
+            throw new RuntimeException("Failed to rewrite manifest column statistics.", failure);
+        }
+
+        // Lease validation and publication share this boundary. An exception cannot reliably
+        // identify an unpublished snapshot, so retain files when the publication is uncertain.
+        boolean success = commitSnapshotImpl(latest, snapshot, emptyList());
+        if (!success) {
+            cleanUpColumnStatsRewrite(baseList, deltaList, original, created);
+        }
+        return success;
+    }
+
+    private void cleanUpColumnStatsRewrite(
+            @Nullable Pair<String, Long> baseList,
+            @Nullable Pair<String, Long> deltaList,
+            List<ManifestFileMeta> original,
+            List<ManifestFileMeta> created) {
+        if (deltaList != null) {
+            manifestList.delete(deltaList.getLeft());
+        }
+        commitCleaner.cleanUpNoReuseTmpManifests(baseList, original, created);
+    }
+
     static CoreOptions manifestCompactionOptions(CoreOptions options) {
         // Use copied options so explicit manifest compaction always takes the full-compaction path
         // without changing the table options used by regular commits.

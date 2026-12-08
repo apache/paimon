@@ -20,6 +20,7 @@ package org.apache.paimon.operation;
 
 import org.apache.paimon.AppendOnlyFileStore;
 import org.apache.paimon.fileindex.FileIndexPredicate;
+import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
@@ -29,6 +30,7 @@ import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStatsEvolution;
 import org.apache.paimon.stats.SimpleStatsEvolutions;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.SnapshotManager;
 
 import javax.annotation.Nullable;
@@ -38,7 +40,10 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 /** {@link FileStoreScan} for {@link AppendOnlyFileStore}. */
 public class AppendOnlyFileStoreScan extends AbstractFileStoreScan {
@@ -52,6 +57,8 @@ public class AppendOnlyFileStoreScan extends AbstractFileStoreScan {
     private final boolean dataEvolutionEnabled;
 
     protected Predicate inputFilter;
+    private boolean planningIncrementalDiff;
+    private boolean dropStatsAfterDiff;
 
     // cache not evolved filter by schema id
     private final Map<Long, Predicate> notEvolvedFilterMapping = new ConcurrentHashMap<>();
@@ -101,6 +108,70 @@ public class AppendOnlyFileStoreScan extends AbstractFileStoreScan {
     }
 
     @Override
+    public FileStoreScan dropStats() {
+        dropStatsAfterDiff = true;
+        return super.dropStats();
+    }
+
+    @Override
+    public FileStoreScan keepStats() {
+        dropStatsAfterDiff = false;
+        return super.keepStats();
+    }
+
+    /** Prune after-side candidates normally, but defer LIMIT until unchanged files are removed. */
+    public Plan planForIncrementalDiff(boolean reportMetrics) {
+        Long savedLimit = limit;
+        try {
+            limit = null;
+            return plan(reportMetrics);
+        } finally {
+            limit = savedLimit;
+        }
+    }
+
+    /** Match candidates against live before-side identities without retaining the full file set. */
+    public List<ManifestEntry> removeExistingDiffFiles(
+            List<ManifestEntry> candidates, Consumer<ManifestEntry> beforeEntryConsumer) {
+        if (candidates.isEmpty()) {
+            return candidates;
+        }
+        Set<FileEntry.Identifier> remaining =
+                candidates.stream().map(ManifestEntry::identifier).collect(Collectors.toSet());
+        boolean savedPlanning = planningIncrementalDiff;
+        Long savedLimit = limit;
+        Filter<ManifestEntry> savedEntryFilter = manifestEntryFilter;
+        Filter<String> savedNameFilter = fileNameFilter;
+        try {
+            // Before-side stats and selectors must not hide a candidate whose stats changed.
+            planningIncrementalDiff = true;
+            limit = null;
+            manifestEntryFilter = null;
+            fileNameFilter = null;
+            super.dropStats();
+            Iterator<ManifestEntry> beforeEntries = readFileIterator();
+            while (beforeEntries.hasNext()) {
+                ManifestEntry entry = beforeEntries.next();
+                beforeEntryConsumer.accept(entry);
+                remaining.remove(entry.identifier());
+            }
+        } finally {
+            planningIncrementalDiff = savedPlanning;
+            limit = savedLimit;
+            manifestEntryFilter = savedEntryFilter;
+            fileNameFilter = savedNameFilter;
+            if (dropStatsAfterDiff) {
+                super.dropStats();
+            } else {
+                super.keepStats();
+            }
+        }
+        return candidates.stream()
+                .filter(entry -> remaining.contains(entry.identifier()))
+                .collect(Collectors.toList());
+    }
+
+    @Override
     public Iterator<ManifestEntry> readManifestEntries(
             List<ManifestFileMeta> manifestFiles, boolean useSequential) {
         if (limit == null
@@ -131,6 +202,9 @@ public class AppendOnlyFileStoreScan extends AbstractFileStoreScan {
     /** Note: Keep this thread-safe. */
     @Override
     protected boolean filterByStats(ManifestEntry entry) {
+        if (planningIncrementalDiff) {
+            return true;
+        }
         Predicate notEvolvedFilter =
                 notEvolvedFilterMapping.computeIfAbsent(
                         entry.file().schemaId(),

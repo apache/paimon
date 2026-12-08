@@ -22,13 +22,60 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.options.ExpireConfig;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TimeZone;
 
+import static org.apache.paimon.utils.Preconditions.checkArgument;
+
 /** Utils for procedure. */
 public class ProcedureUtils {
+
+    /**
+     * Parse comma-separated names; backticks preserve whitespace and doubled backticks escape it.
+     */
+    public static List<String> parseColumnNames(String columns) {
+        checkArgument(columns != null, "Stats columns must not be null.");
+        List<String> names = new ArrayList<>();
+        StringBuilder name = new StringBuilder();
+        boolean quoted = false;
+        boolean inQuote = false;
+        for (int i = 0; i < columns.length(); i++) {
+            char c = columns.charAt(i);
+            if (inQuote) {
+                if (c == '`') {
+                    if (i + 1 < columns.length() && columns.charAt(i + 1) == '`') {
+                        name.append(c);
+                        i++;
+                    } else {
+                        inQuote = false;
+                    }
+                } else {
+                    name.append(c);
+                }
+            } else if (c == ',') {
+                names.add(quoted ? name.toString() : name.toString().trim());
+                name.setLength(0);
+                quoted = false;
+            } else if (c == '`') {
+                checkArgument(
+                        !quoted && name.toString().trim().isEmpty(), "Invalid quoted column list.");
+                name.setLength(0);
+                quoted = true;
+                inQuote = true;
+            } else if (quoted) {
+                checkArgument(Character.isWhitespace(c), "Invalid quoted column list.");
+            } else {
+                name.append(c);
+            }
+        }
+        checkArgument(!inQuote, "Unclosed quoted column name.");
+        names.add(quoted ? name.toString() : name.toString().trim());
+        return names;
+    }
 
     public static Map<String, String> fillInPartitionOptions(
             String expireStrategy,

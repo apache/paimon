@@ -292,6 +292,39 @@ CALL sys.compact_manifest(
 );
 ```
 
+## drop_column_stats
+
+Remove selected columns' value statistics from the latest snapshot of an ordinary append table
+or a Data Evolution append table. Primary-key tables are not supported because their TTL compaction
+can depend on column statistics.
+
+Arguments:
+
+- table (String): table identifier.
+- columns (String): comma-separated top-level column names.
+  Whitespace around unquoted names is ignored. Use backticks to preserve names containing spaces
+  or commas, and double a backtick to escape it within a quoted name.
+- options (String, optional): options for this call, for example `branch=dev`.
+
+Before using this procedure, upgrade and restart all DIFF readers of the table to a Paimon version
+that compares file identities independently of column statistics. Older readers can return existing
+data as newly added rows after statistics are removed. Then set
+`drop-column-stats.readers-upgraded=true` in the call's `options`. The default is `false`, which rejects
+the operation before writing metadata. This option records the operator's confirmation; it does not
+detect other jobs' versions. It must only be enabled after the reader rollout is complete.
+
+Only affected manifests are rewritten. Manifest entries keep their order; manifests are not merged
+or sorted. Data files, historical snapshots, keys, row-tracking metadata, and partition statistics
+are unchanged. Future writes continue collecting statistics according to the table options.
+Repeating the same removal does not create another snapshot when no matching statistics remain.
+
+```sql
+CALL sys.drop_column_stats(`table` => 'default.T', `columns` => 'payload,raw_text',
+  `options` => 'drop-column-stats.readers-upgraded=true');
+CALL sys.drop_column_stats(
+  `table` => 'default.T', `columns` => 'payload', `options` => 'branch=dev,drop-column-stats.readers-upgraded=true');
+```
+
 ## rescale
 
 Rescale one partition of a table. Arguments:

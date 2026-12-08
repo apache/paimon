@@ -38,6 +38,7 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.metrics.MetricRegistry;
+import org.apache.paimon.operation.AppendOnlyFileStoreScan;
 import org.apache.paimon.operation.DataEvolutionFileStoreScan;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.operation.ManifestsReader;
@@ -552,6 +553,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
             @Nullable Snapshot afterSnapshot,
             @Nullable Long afterWatermark,
             Map<BinaryRow, Map<Integer, List<ManifestEntry>>> afterFiles) {
+        boolean appendTable = tableSchema.primaryKeys().isEmpty();
         List<Split> splits = new ArrayList<>();
         Map<BinaryRow, Set<Integer>> buckets = new HashMap<>();
         beforeFiles.forEach(
@@ -611,7 +613,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
                         beforeEntries,
                         dataEntries,
                         file ->
-                                tableSchema.primaryKeys().isEmpty()
+                                appendTable
                                         || sameDeletionVector(
                                                 part,
                                                 bucket,
@@ -665,6 +667,37 @@ public class SnapshotReaderImpl implements SnapshotReader {
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> afterFiles =
                 groupByPartFiles(plan.files(FileKind.ADD));
         scan.withSnapshot(before);
+        if (!options.dataEvolutionEnabled() && tableSchema.primaryKeys().isEmpty()) {
+            // Keep only the candidates and one stats-free entry per partition/bucket count.
+            Map<Pair<BinaryRow, Integer>, ManifestEntry> beforeBucketCounts = new HashMap<>();
+            List<ManifestEntry> added =
+                    ((AppendOnlyFileStoreScan) scan)
+                            .removeExistingDiffFiles(
+                                    plan.files(FileKind.ADD),
+                                    entry -> {
+                                        if (tableSchema.numBuckets() != -1
+                                                && afterFiles.containsKey(entry.partition())) {
+                                            beforeBucketCounts.putIfAbsent(
+                                                    Pair.of(
+                                                            entry.partition(),
+                                                            entry.totalBuckets()),
+                                                    entry);
+                                        }
+                                    });
+            TimeTravelUtil.checkRescaleBucketForIncrementalDiffQuery(
+                    tableSchema,
+                    before,
+                    groupByPartFiles(new ArrayList<>(beforeBucketCounts.values())),
+                    plan.snapshot(),
+                    afterFiles);
+            return toIncrementalPlan(
+                    false,
+                    new LazyField<>(() -> before),
+                    Collections.emptyMap(),
+                    plan.snapshot(),
+                    plan.watermark(),
+                    groupByPartFiles(added));
+        }
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> beforeFiles =
                 groupByPartFiles(planForIncrementalDiff(false).files(FileKind.ADD));
         TimeTravelUtil.checkRescaleBucketForIncrementalDiffQuery(
@@ -682,8 +715,11 @@ public class SnapshotReaderImpl implements SnapshotReader {
     }
 
     private FileStoreScan.Plan planForIncrementalDiff(boolean reportMetrics) {
-        return options.dataEvolutionEnabled()
-                ? ((DataEvolutionFileStoreScan) scan).planForIncrementalDiff(reportMetrics)
+        if (options.dataEvolutionEnabled()) {
+            return ((DataEvolutionFileStoreScan) scan).planForIncrementalDiff(reportMetrics);
+        }
+        return tableSchema.primaryKeys().isEmpty()
+                ? ((AppendOnlyFileStoreScan) scan).planForIncrementalDiff(reportMetrics)
                 : scan.plan();
     }
 
@@ -700,17 +736,17 @@ public class SnapshotReaderImpl implements SnapshotReader {
         for (Map.Entry<BinaryRow, Map<Integer, List<ManifestEntry>>> part : afterFiles.entrySet()) {
             for (Map.Entry<Integer, List<ManifestEntry>> bucket : part.getValue().entrySet()) {
                 Set<ManifestEntry> oldFiles =
-                        new HashSet<>(
-                                beforeFiles
-                                        .getOrDefault(part.getKey(), Collections.emptyMap())
-                                        .getOrDefault(bucket.getKey(), Collections.emptyList()));
+                        beforeFiles.getOrDefault(part.getKey(), Collections.emptyMap())
+                                .getOrDefault(bucket.getKey(), Collections.emptyList()).stream()
+                                .map(ManifestEntry::copyWithoutStats)
+                                .collect(Collectors.toSet());
                 List<Range> addedRanges = new ArrayList<>();
                 List<ManifestEntry> dependencies = new ArrayList<>();
                 for (List<ManifestEntry> group : ranges.mergeOverlappingRanges(bucket.getValue())) {
                     int firstAddedRange = addedRanges.size();
                     boolean changed = false;
                     for (ManifestEntry entry : group) {
-                        if (!oldFiles.contains(entry)
+                        if (!oldFiles.contains(entry.copyWithoutStats())
                                 && evolutionScan.matchesIncrementalDiffFile(entry)) {
                             changed = true;
                             Range range = entry.file().nonNullRowIdRange();
