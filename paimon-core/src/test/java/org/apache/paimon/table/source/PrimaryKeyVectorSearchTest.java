@@ -658,6 +658,19 @@ class PrimaryKeyVectorSearchTest extends TableTestBase {
 
         // 1) Primary-key stats pruning keeps only the last file in the level (default FAST mode).
         PredicateBuilder predicateBuilder = new PredicateBuilder(table.rowType());
+        PrimaryKeyVectorScan.Plan pkFilteredPlan =
+                (PrimaryKeyVectorScan.Plan)
+                        table.newVectorSearchBuilder()
+                                .withVectorColumn("embedding")
+                                .withVector(new float[] {0, 0})
+                                .withFilter(predicateBuilder.equal(0, rowCount))
+                                .withLimit(1)
+                                .newVectorScan()
+                                .scan();
+        BucketVectorSearchSplit pkFilteredBucket =
+                (BucketVectorSearchSplit) pkFilteredPlan.splits().get(0);
+        assertThat(pkFilteredBucket.dataSplit().dataFiles().size())
+                .isLessThan(fullBucket.dataSplit().dataFiles().size());
         GlobalIndexResult pkFiltered =
                 table.newVectorSearchBuilder()
                         .withVectorColumn("embedding")

@@ -560,6 +560,33 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         self.assertEqual(tuple(), ambiguous[0].payloads)
         self.assertEqual(("b.parquet",), ambiguous[0].uncovered_data_files)
 
+        reordered_equal = payload("ann-ba", [
+            PrimaryKeyIndexSourceFile("b.parquet", 3),
+            PrimaryKeyIndexSourceFile("a.parquet", 2),
+        ])
+        reordered_superset = payload("ann-cb", [
+            PrimaryKeyIndexSourceFile("c.parquet", 2),
+            PrimaryKeyIndexSourceFile("b.parquet", 3),
+        ])
+        first_l5 = DataFileMeta(
+            file_name="a.parquet", file_size=10, row_count=2,
+            min_key=None, max_key=None, key_stats=None, value_stats=None,
+            min_sequence_number=0, max_sequence_number=0,
+            schema_id=0, level=5, extra_files=[], file_source=1)
+        rejected_equal = _bucket_splits(
+            [(DataSplit([first_l5, kept], partition, 0), {})],
+            [SimpleNamespace(partition=partition, bucket=0, index_file=reordered_equal)],
+            allow_pruned_sources=True)
+        self.assertEqual(tuple(), rejected_equal[0].payloads)
+        self.assertEqual(("a.parquet", "b.parquet"), rejected_equal[0].uncovered_data_files)
+
+        rejected_superset = _bucket_splits(
+            [(pruned_split, {})],
+            [SimpleNamespace(partition=partition, bucket=0, index_file=reordered_superset)],
+            allow_pruned_sources=True)
+        self.assertEqual(tuple(), rejected_superset[0].payloads)
+        self.assertEqual(("b.parquet",), rejected_superset[0].uncovered_data_files)
+
     def test_pk_vector_pruned_sources_are_excluded_from_include_and_candidates(self):
         partition = GenericRow([], [])
         kept = DataFileMeta(
@@ -654,28 +681,24 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         self.assertEqual(tuple(), pruned_overlap[0].payloads)
         self.assertEqual(("a.parquet", "c.parquet"), pruned_overlap[0].uncovered_data_files)
 
-    def test_split_search_read_routes_pruned_pk_vector_plan_by_native_capability(self):
-        from pypaimon.table.source.search_dispatch import (
-            _SplitSearchRead,
-            _has_pruned_pk_vector_sources,
+    def test_native_pk_vector_sources_downgrade_pruned_payloads_by_capability(self):
+        from pypaimon.execution.native.read.native_search_plan import (
+            _pk_vector_sources_for_native,
         )
-        from pypaimon.table.source.search_types import (
-            PrimaryKeyVectorScanPlan,
-            PrimaryKeyVectorSearchSplit,
-        )
+        from pypaimon.table.source.search_types import PrimaryKeyVectorSearchSplit
 
         partition = GenericRow([], [])
-        kept = DataFileMeta(
-            file_name="b.parquet", file_size=10, row_count=3,
-            min_key=None, max_key=None, key_stats=None, value_stats=None,
-            min_sequence_number=0, max_sequence_number=0,
-            schema_id=0, level=5, extra_files=[], file_source=1)
-        data_split = DataSplit([kept], partition, 0)
-        data_split.snapshot_id = 7
 
-        def make_payload(name, sources):
+        def make_file(name, row_count, level):
+            return DataFileMeta(
+                file_name=name, file_size=10, row_count=row_count,
+                min_key=None, max_key=None, key_stats=None, value_stats=None,
+                min_sequence_number=0, max_sequence_number=0,
+                schema_id=0, level=level, extra_files=[], file_source=1)
+
+        def make_payload(name, level, sources):
             row_count = sum(source.row_count for source in sources)
-            source_meta = PrimaryKeyIndexSourceMeta(5, sources).serialize()
+            source_meta = PrimaryKeyIndexSourceMeta(level, sources).serialize()
             return SimpleNamespace(
                 file_name=name,
                 row_count=row_count,
@@ -684,77 +707,63 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
                     row_range_end=row_count - 1,
                     source_meta=source_meta))
 
+        kept_l5 = make_file("b.parquet", 3, 5)
+        other_l5 = make_file("a.parquet", 2, 5)
+        kept_l1 = make_file("c.parquet", 4, 1)
+        uncovered_l2 = make_file("d.parquet", 1, 2)
+
+        ann_exact_l5 = make_payload("ann-b", 5, [PrimaryKeyIndexSourceFile("b.parquet", 3)])
+        ann_pruned_l5 = make_payload("ann-ab", 5, [
+            PrimaryKeyIndexSourceFile("a.parquet", 2),
+            PrimaryKeyIndexSourceFile("b.parquet", 3),
+        ])
+        ann_reordered_l5 = make_payload("ann-ba", 5, [
+            PrimaryKeyIndexSourceFile("b.parquet", 3),
+            PrimaryKeyIndexSourceFile("a.parquet", 2),
+        ])
+        ann_exact_l1 = make_payload("ann-c", 1, [PrimaryKeyIndexSourceFile("c.parquet", 4)])
+        ann_stale_l2 = make_payload("ann-stale-l2", 2, [PrimaryKeyIndexSourceFile("b.parquet", 3)])
+
         exact_split = PrimaryKeyVectorSearchSplit(
-            data_split,
-            (make_payload("ann-b", [PrimaryKeyIndexSourceFile("b.parquet", 3)]),),
-            (),
-            {},
-        )
-        pruned_split = PrimaryKeyVectorSearchSplit(
-            data_split,
-            (make_payload("ann-ab", [
-                PrimaryKeyIndexSourceFile("a.parquet", 2),
-                PrimaryKeyIndexSourceFile("b.parquet", 3),
-            ]),),
-            (),
-            {},
-        )
-        exact_plan = PrimaryKeyVectorScanPlan(7, [exact_split])
-        pruned_plan = PrimaryKeyVectorScanPlan(7, [pruned_split])
-        other = DataFileMeta(
-            file_name="a.parquet", file_size=10, row_count=2,
-            min_key=None, max_key=None, key_stats=None, value_stats=None,
-            min_sequence_number=0, max_sequence_number=0,
-            schema_id=0, level=5, extra_files=[], file_source=1)
+            DataSplit([kept_l5], partition, 0), (ann_exact_l5,), (), {})
         reordered_split = PrimaryKeyVectorSearchSplit(
-            DataSplit([other, kept], partition, 0),
-            (make_payload("ann-ba", [
-                PrimaryKeyIndexSourceFile("b.parquet", 3),
-                PrimaryKeyIndexSourceFile("a.parquet", 2),
-            ]),),
-            (),
+            DataSplit([other_l5, kept_l5], partition, 0), (ann_reordered_l5,), (), {})
+        pruned_split = PrimaryKeyVectorSearchSplit(
+            DataSplit([kept_l5], partition, 0), (ann_pruned_l5,), (), {})
+        mixed_split = PrimaryKeyVectorSearchSplit(
+            DataSplit([kept_l1, kept_l5, uncovered_l2], partition, 0),
+            (ann_exact_l1, ann_pruned_l5),
+            ("d.parquet",),
             {},
         )
-
-        self.assertFalse(_has_pruned_pk_vector_sources([exact_split]))
-        self.assertFalse(_has_pruned_pk_vector_sources([reordered_split]))
-        self.assertTrue(_has_pruned_pk_vector_sources([pruned_split]))
-
-        native_reader = mock.Mock()
-        python_reader = mock.Mock()
-        reader = _SplitSearchRead(native_reader, lambda: python_reader)
+        stale_and_pruned_split = PrimaryKeyVectorSearchSplit(
+            DataSplit([kept_l5], partition, 0), (ann_stale_l2, ann_pruned_l5), (), {})
 
         with mock.patch(
             "pypaimon.execution.native.runtime.native_pk_vector_pruned_sources_supported",
             return_value=False,
         ):
-            reader.read_plan(exact_plan)
-            native_reader.read_plan.assert_called_once_with(exact_plan)
-            python_reader.read_plan.assert_not_called()
+            self.assertEqual(((ann_exact_l5,), []), _pk_vector_sources_for_native(exact_split))
+            self.assertEqual(
+                ((ann_reordered_l5,), []), _pk_vector_sources_for_native(reordered_split))
+            self.assertEqual(
+                ((), ["b.parquet"]), _pk_vector_sources_for_native(pruned_split))
+            self.assertEqual(
+                ((ann_exact_l1,), ["d.parquet", "b.parquet"]),
+                _pk_vector_sources_for_native(mixed_split))
+            self.assertEqual(
+                ((ann_stale_l2,), ["b.parquet"]),
+                _pk_vector_sources_for_native(stale_and_pruned_split))
 
-            reader.read_plan(pruned_plan)
-            python_reader.read_plan.assert_called_once_with(pruned_plan)
-
-            python_reader.read_plan.reset_mock()
-            reader.read([pruned_split])
-            python_reader.read_plan.assert_called_once()
-            constructed = python_reader.read_plan.call_args[0][0]
-            self.assertEqual(7, constructed.snapshot_id)
-            self.assertEqual([pruned_split], constructed.splits())
-
-        native_reader.reset_mock()
-        python_reader.reset_mock()
         with mock.patch(
             "pypaimon.execution.native.runtime.native_pk_vector_pruned_sources_supported",
             return_value=True,
         ):
-            reader.read_plan(pruned_plan)
-            native_reader.read_plan.assert_called_once_with(pruned_plan)
-            python_reader.read_plan.assert_not_called()
-
-            reader.read([pruned_split])
-            native_reader.read.assert_called_once_with([pruned_split])
-            python_reader.read_plan.assert_not_called()
+            self.assertEqual(
+                ((ann_pruned_l5,), []), _pk_vector_sources_for_native(pruned_split))
+            self.assertEqual(
+                ((ann_exact_l1, ann_pruned_l5), ["d.parquet"]),
+                _pk_vector_sources_for_native(mixed_split))
 
 
 if __name__ == "__main__":

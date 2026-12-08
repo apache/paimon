@@ -150,6 +150,47 @@ class PkVectorBucketIndexStateTest {
         assertThat(wrongRowCount.staleSegments())
                 .extracting(IndexFileMeta::fileName)
                 .containsExactly("ann-l5");
+
+        IndexFileMeta outOfOrderEqual =
+                segment(
+                        "ann-l5-ba",
+                        5,
+                        Arrays.asList(
+                                new PrimaryKeyIndexSourceFile("data-2", 20),
+                                new PrimaryKeyIndexSourceFile("data-1", 10)),
+                        "test-vector-ann");
+        PkVectorBucketIndexState reorderedEqual =
+                PkVectorBucketIndexState.fromActiveDataFiles(
+                        7,
+                        "test-vector-ann",
+                        Arrays.asList(
+                                compactedFile("data-1", 10, 5), compactedFile("data-2", 20, 5)),
+                        Collections.singletonList(outOfOrderEqual),
+                        true);
+        assertThat(reorderedEqual.annSegments()).isEmpty();
+        assertThat(reorderedEqual.staleSegments())
+                .extracting(IndexFileMeta::fileName)
+                .containsExactly("ann-l5-ba");
+
+        IndexFileMeta outOfOrderSuperset =
+                segment(
+                        "ann-l5-cb",
+                        5,
+                        Arrays.asList(
+                                new PrimaryKeyIndexSourceFile("data-3", 5),
+                                new PrimaryKeyIndexSourceFile("data-2", 20)),
+                        "test-vector-ann");
+        PkVectorBucketIndexState reorderedSuperset =
+                PkVectorBucketIndexState.fromActiveDataFiles(
+                        7,
+                        "test-vector-ann",
+                        Collections.singletonList(compactedFile("data-2", 20, 5)),
+                        Collections.singletonList(outOfOrderSuperset),
+                        true);
+        assertThat(reorderedSuperset.annSegments()).isEmpty();
+        assertThat(reorderedSuperset.staleSegments())
+                .extracting(IndexFileMeta::fileName)
+                .containsExactly("ann-l5-cb");
     }
 
     @Test
@@ -272,6 +313,23 @@ class PkVectorBucketIndexStateTest {
         assertThat(prunedOverlap.staleSegments())
                 .extracting(IndexFileMeta::fileName)
                 .containsExactlyInAnyOrder("ann-l1-old", "ann-l2-bc");
+
+        DataFileMeta level0File = mock(DataFileMeta.class);
+        when(level0File.fileName()).thenReturn("data-b");
+        when(level0File.rowCount()).thenReturn(20L);
+        when(level0File.level()).thenReturn(0);
+        when(level0File.fileSource()).thenReturn(Optional.of(FileSource.APPEND));
+        PkVectorBucketIndexState activeAtLevel0 =
+                PkVectorBucketIndexState.fromActiveDataFiles(
+                        7,
+                        "test-vector-ann",
+                        Arrays.asList(compactedFile("data-a", 10, 1), level0File),
+                        Collections.singletonList(oldLevel1),
+                        true);
+        assertThat(activeAtLevel0.annSegments()).isEmpty();
+        assertThat(activeAtLevel0.staleSegments())
+                .extracting(IndexFileMeta::fileName)
+                .containsExactly("ann-l1-old");
     }
 
     private static DataFileMeta compactedFile(String fileName, long rowCount, int level) {

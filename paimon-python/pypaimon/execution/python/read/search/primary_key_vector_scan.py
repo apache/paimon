@@ -189,8 +189,12 @@ def _select_bucket_payloads(split, active, payloads, allow_pruned_sources):
                     name in active_level_by_file
                     and active_level_by_file[name] != source_meta.data_level
                     for name, _ in sources)
+                is_ordered = all(
+                    sources[i - 1][0] < sources[i][0]
+                    for i in range(1, len(sources)))
                 subset_match = (not has_cross_level_active
-                                and len(sources) >= len(desired)
+                                and is_ordered
+                                and len(sources) > len(desired)
                                 and set(desired).issubset(sources))
             if (payload.row_count == source_row_count
                     and global_meta.row_range_start == 0

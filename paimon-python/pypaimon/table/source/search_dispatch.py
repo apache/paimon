@@ -107,68 +107,9 @@ class _SearchRead:
         return reader.read_batch_plan(plan) if executor is None else reader.read_batch_plan(plan, executor=executor)
 
 
-def _has_pruned_pk_vector_sources(splits):
-    from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
-    from pypaimon.table.source.search_types import PrimaryKeyVectorSearchSplit
-
-    for split in splits:
-        if not isinstance(split, PrimaryKeyVectorSearchSplit) or not split.payloads:
-            continue
-        sources_by_level = {}
-        for data_file in split.data_split.files:
-            # FileSource.COMPACT = 1; keep dispatch free of Python execution imports.
-            if data_file.file_source == 1 and data_file.level > 0:
-                sources_by_level.setdefault(data_file.level, []).append(
-                    (data_file.file_name, data_file.row_count))
-        for sources in sources_by_level.values():
-            sources.sort(key=lambda source: source[0])
-        for payload in split.payloads:
-            try:
-                source_meta = PrimaryKeyIndexSourceMeta.from_index_file(payload)
-            except (ValueError, OverflowError, TypeError, AttributeError):
-                continue
-            desired = sources_by_level.get(source_meta.data_level)
-            if not desired:
-                continue
-            sources = [(source.file_name, source.row_count) for source in source_meta.source_files]
-            if len(sources) > len(desired) and len(set(sources)) == len(sources) and set(desired).issubset(sources):
-                return True
-    return False
-
-
-def _requires_python_pk_vector_reader(splits):
-    if not _has_pruned_pk_vector_sources(splits):
-        return False
-    from pypaimon.execution.native.runtime import native_pk_vector_pruned_sources_supported
-    return not native_pk_vector_pruned_sources_supported()
-
-
 class _SplitSearchRead(_SearchRead):
-    def _reader_for(self, plan=None, splits=()):
-        if plan is not None:
-            from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
-            if not isinstance(plan, PrimaryKeyVectorScanPlan):
-                return self._native_reader
-            splits = plan.splits()
-        if _requires_python_pk_vector_reader(splits):
-            return self._python_reader()
-        return self._native_reader
-
     def read(self, splits):
-        if not isinstance(splits, (list, tuple)):
-            splits = list(splits)
-        reader = self._reader_for(splits=splits)
-        if reader is not self._native_reader:
-            from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
-            snapshot_id = next(
-                (split.data_split.snapshot_id for split in splits
-                 if getattr(split.data_split, 'snapshot_id', None) is not None),
-                None,
-            )
-            plan = (self._native_reader._split_plan(splits) if snapshot_id is None
-                    else PrimaryKeyVectorScanPlan(snapshot_id, splits))
-            return reader.read_plan(plan)
-        return reader.read(splits)
+        return self._native_reader.read(splits)
 
 
 class _BatchSearchRead(_SearchRead):

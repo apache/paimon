@@ -193,7 +193,7 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
                                 payloadType,
                                 split.dataSplit().dataFiles(),
                                 split.payloadFiles(),
-                                filter != null);
+                                filter != null || !split.rowRangesByFile().isEmpty());
                 if (state.annSegments().isEmpty()) {
                     continue;
                 }
@@ -328,9 +328,9 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
                 PkVectorBucketIndexState.fromActiveDataFiles(
                         vectorField.id(),
                         parameters.vectorOptions.type(),
-                        activeFiles,
+                        dataSplit.dataFiles(),
                         split.payloadFiles(),
-                        filter != null);
+                        filter != null || !split.rowRangesByFile().isEmpty());
         Map<String, DeletionVector> deletionVectors = deletionVectors(dataSplit, context.fileIO);
         PkVectorDataFileReader.Factory readerFactory =
                 new PkVectorDataFileReader.Factory(
