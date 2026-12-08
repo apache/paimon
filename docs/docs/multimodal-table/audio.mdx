@@ -23,8 +23,8 @@ under the License.
 
 # Audio Sample Storage
 
-Store one row per sample frame or window while keeping encoded audio once per
-pack and source reader context. A sample frame contains one value per channel;
+Store one row per sample frame or window, sharing its encoded payload in `.audio`
+files. A sample frame contains one value per channel;
 48 kHz stereo has 48,000 frames per second. Keep timestamps in ordinary columns.
 
 ```sql

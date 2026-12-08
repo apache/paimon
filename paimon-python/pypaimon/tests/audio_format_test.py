@@ -17,6 +17,7 @@
 
 import io
 import struct
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ import numpy as np
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
 from pypaimon.common.options import Options
 from pypaimon.common.uri_reader import UriReader
 from pypaimon.filesystem.local_file_io import LocalFileIO
@@ -121,6 +123,20 @@ def test_corrupt_footer_rejected(tmp_path, footer_offset, value):
     struct.pack_into('<i', raw, footer_offset, value)
     with pytest.raises(IOError):
         AudioFileMeta(io.BytesIO(raw), len(raw))
+
+
+@pytest.mark.parametrize('index', [b'\x80', b'\x02\x80', b'\x80' * 10, b'\xff' * 9 + b'\x02'])
+def test_malformed_indexes_are_rejected_even_with_valid_checksum(tmp_path, index):
+    indexes = [DeltaVarintCompressor.compress([1])] + [index] * 5
+    lengths = struct.pack('<6i', *map(len, indexes))
+    metadata = b''.join(indexes)
+    raw = b'x' + metadata + lengths + struct.pack(
+        '<IIB', zlib.crc32(lengths, zlib.crc32(metadata)), 0x4F494455, 1)
+    target = tmp_path / 'invalid.audio'
+    target.write_bytes(raw)
+    file_io = LocalFileIO(str(tmp_path), Options({}))
+    with pytest.raises(IOError, match='invalid index encoding'):
+        FormatBlobReader(file_io, target.as_uri(), ['audio'], [FIELD], None, False)
 
 
 def test_truncated_source_cannot_commit_a_valid_pack(tmp_path):

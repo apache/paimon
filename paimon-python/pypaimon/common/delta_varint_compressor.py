@@ -48,7 +48,8 @@ class DeltaVarintCompressor:
         return result[:position]
 
     @staticmethod
-    def decompress(compressed: bytes) -> List[int]:
+    def decompress(compressed: bytes, *, strict: bool = False) -> List[int]:
+        """Decode deltas, optionally rejecting malformed or overflowing 64-bit indexes."""
         if not compressed:
             return []
 
@@ -57,24 +58,17 @@ class DeltaVarintCompressor:
         result = []
 
         try:
-            # Decode first value
-            first_value = DeltaVarintCompressor._decode_varint(in_stream)
-            result.append(first_value)
-
-            # Decode and reconstruct remaining values in one pass
-            current_value = first_value
-            while True:
-                try:
-                    delta = DeltaVarintCompressor._decode_varint(in_stream)
-                    current_value += delta
-                    result.append(current_value)
-                except RuntimeError:
-                    # End of stream reached
-                    break
-
+            current_value = 0
+            while in_stream.tell() < len(compressed):
+                delta = DeltaVarintCompressor._decode_varint(in_stream)
+                current_value += delta
+                if strict and (not -(1 << 63) <= delta < (1 << 63)
+                               or not -(1 << 63) <= current_value < (1 << 63)):
+                    raise RuntimeError("Varint overflow")
+                result.append(current_value)
         except RuntimeError:
-            # Handle empty stream case
-            pass
+            if strict:
+                raise
         finally:
             in_stream.close()
 

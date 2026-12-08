@@ -87,7 +87,7 @@ public class AudioFileMeta {
         long[][] indexes = new long[6][];
         try {
             for (int i = 0; i < indexes.length; i++) {
-                indexes[i] = DeltaVarintCompressor.decompress(raw[i]);
+                indexes[i] = DeltaVarintCompressor.decompress(raw[i], true);
             }
         } catch (RuntimeException e) {
             throw new IOException("Corrupt audio file: invalid index encoding", e);

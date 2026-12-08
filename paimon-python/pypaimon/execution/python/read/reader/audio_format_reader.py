@@ -58,7 +58,10 @@ class AudioFileMeta:
             checksum = zlib.crc32(index, checksum)
         if zlib.crc32(footer[:24], checksum) != crc:
             raise IOError("Corrupt audio file: index checksum mismatch.")
-        indexes = [DeltaVarintCompressor.decompress(index) for index in raw]
+        try:
+            indexes = [DeltaVarintCompressor.decompress(index, strict=True) for index in raw]
+        except RuntimeError as error:
+            raise IOError("Corrupt audio file: invalid index encoding.") from error
         self.lengths, runs, self.references, self.streams, self.starts, self.counts = indexes
         self.offsets = []
         offset = 0

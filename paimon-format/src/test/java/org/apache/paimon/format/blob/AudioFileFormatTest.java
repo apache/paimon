@@ -44,6 +44,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.zip.CRC32;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -181,6 +182,48 @@ class AudioFileFormatTest {
             assertThat(new AudioFileMeta(in, bytes.length, null).physicalAudioNumber())
                     .isEqualTo(2);
         }
+    }
+
+    @Test
+    void rejectsOverflowingSampleIndexWithValidChecksum() throws Exception {
+        Path pack = new Path(temp.resolve("invalid.audio").toUri());
+        // A 65-bit varint must not wrap to sample zero.
+        byte[] invalid = new byte[10];
+        java.util.Arrays.fill(invalid, (byte) 0x80);
+        invalid[9] = 2;
+        byte[][] indexes = {{2}, {2}, {0}, {0}, invalid, {2}};
+        CRC32 checksum = new CRC32();
+        try (PositionOutputStream out = io.newOutputStream(pack, false)) {
+            out.write('x');
+            for (byte[] index : indexes) {
+                out.write(index);
+                checksum.update(index);
+            }
+            for (byte[] index : indexes) {
+                byte[] length = org.apache.paimon.utils.StreamUtils.intToLittleEndian(index.length);
+                out.write(length);
+                checksum.update(length);
+            }
+            out.write(
+                    org.apache.paimon.utils.StreamUtils.intToLittleEndian(
+                            (int) checksum.getValue()));
+            out.write(
+                    org.apache.paimon.utils.StreamUtils.intToLittleEndian(
+                            AudioFormatWriter.MAGIC_NUMBER));
+            out.write(AudioFormatWriter.VERSION);
+        }
+        assertThatThrownBy(
+                        () ->
+                                format.createReaderFactory(type, type, null)
+                                        .createReader(
+                                                new FormatReaderContext(
+                                                        io,
+                                                        pack,
+                                                        io.getFileSize(pack),
+                                                        null,
+                                                        null)))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("invalid index encoding");
     }
 
     private Blob frame(String name, String payload, long start, long count, int stream)
