@@ -290,9 +290,9 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
      * <p>When every file in the group lacks a requested column (e.g. an ADD COLUMN projection over
      * a row-disjoint pre-ALTER group), one file is kept as a row-count representative so the reader
      * can emit the right number of NULL-filled rows. A group without a normal file, which delta
-     * scans and scans by file creation time can see, is kept whole unless the files holding read or
-     * filter columns cover all of its row ids. This holds only for a group of vector-store files,
-     * whose reader plans by row id range.
+     * scans can see, is kept whole unless the files holding read or filter columns cover all of its
+     * row ids. This holds only for a group of vector-store files, whose reader plans by row id
+     * range.
      *
      * <p>If Deletion-Vector is enabled, we always keep the oldest normal file for each group as the
      * anchor file to lookup corresponding Deletion Files. A group without a normal file is then
