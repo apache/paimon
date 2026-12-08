@@ -1223,11 +1223,11 @@ public class FallbackReadFileStoreTableTest {
 
     private ChainTableFileStoreTable createChainTable(
             Map<String, String> extraOptions, InternalRow... snapshotRows) throws Exception {
-        AppendOnlyFileStoreTable main = createTableWithOptions(extraOptions);
+        FileStoreTable main = createPrimaryKeyTableWithOptions(extraOptions);
         main.createBranch("snapshot");
         main.createBranch("delta");
-        FileStoreTable snapshot = createTableFromBranch(main, "snapshot");
-        FileStoreTable delta = createTableFromBranch(main, "delta");
+        FileStoreTable snapshot = createBranchTableFrom(main, "snapshot");
+        FileStoreTable delta = createBranchTableFrom(main, "delta");
         if (snapshotRows.length > 0) {
             writeDataIntoTable(snapshot, 0, snapshotRows);
         }
@@ -1236,6 +1236,35 @@ public class FallbackReadFileStoreTableTest {
         options.set(CoreOptions.CHAIN_TABLE_FALLBACK_LAST_ENABLED, true);
         return new ChainTableFileStoreTable(
                 main.copy(options.toMap()), new ChainGroupReadTable(snapshot, delta));
+    }
+
+    private FileStoreTable createPrimaryKeyTableWithOptions(Map<String, String> extraOptions)
+            throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.DATA_EVOLUTION_ENABLED, false);
+        options.set(CoreOptions.ROW_TRACKING_ENABLED, false);
+        options.set(CoreOptions.BUCKET, 1);
+        extraOptions.forEach(options::set);
+        TableSchema tableSchema =
+                SchemaUtils.forceCommit(
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
+                        new Schema(
+                                ROW_TYPE.getFields(),
+                                Collections.singletonList("pt"),
+                                Collections.singletonList("pt"),
+                                options.toMap(),
+                                ""));
+        return new PrimaryKeyFileStoreTable(fileIO, tablePath, tableSchema);
+    }
+
+    private FileStoreTable createBranchTableFrom(FileStoreTable baseTable, String branchName) {
+        Options options = new Options(baseTable.options());
+        options.set(CoreOptions.BRANCH, branchName);
+        return new PrimaryKeyFileStoreTable(
+                        fileIO,
+                        tablePath,
+                        new FileSystemSchemaManager(fileIO, tablePath, branchName).latest().get())
+                .copy(options.toMap());
     }
 
     private AppendOnlyFileStoreTable createTableWithOptions(Map<String, String> extraOptions)
