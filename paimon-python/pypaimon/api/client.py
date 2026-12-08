@@ -171,14 +171,8 @@ class ExponentialRetry:
             'status_forcelist': [429, 503],
             'raise_on_status': False,
             'raise_on_redirect': False,
+            'allowed_methods': ["HEAD", "PUT", "DELETE", "TRACE", "OPTIONS"],
         }
-        # GET retries are handled above the adapter to regenerate signed headers.
-        retry_methods = ["HEAD", "PUT", "DELETE", "TRACE", "OPTIONS"]
-        retry_instance = Retry()
-        if hasattr(retry_instance, 'allowed_methods'):
-            retry_kwargs['allowed_methods'] = retry_methods
-        else:
-            retry_kwargs['method_whitelist'] = retry_methods
         return Retry(**retry_kwargs)
 
 
@@ -406,7 +400,7 @@ class HttpClient(RESTClient):
             try:
                 # Zero or expired Retry-After still uses backoff to avoid busy retries.
                 delay = Retry().parse_retry_after(retry_after) or delay
-            except InvalidHeader:
+            except (InvalidHeader, ValueError, OverflowError):
                 pass
         if delay > remaining_wait:
             return None
@@ -440,6 +434,7 @@ class HttpClient(RESTClient):
                 response = None
                 response_body_complete = False
                 last_error = None
+                retry_count, retry_limit = attempt + 1, retries
                 try:
                     if encoded_dot_segments:
                         prepared = self.session.prepare_request(
@@ -472,17 +467,19 @@ class HttpClient(RESTClient):
                         response.close()
                         if not response.ok and response.status_code not in self._RETRYABLE_GET_STATUSES:
                             break
-                    if attempt == retries or isinstance(error, (requests.ConnectTimeout, requests.exceptions.SSLError)):
+                    if attempt == retries or isinstance(error, (requests.ConnectTimeout, requests.exceptions.SSLError,
+                                                                requests.exceptions.ProxyError)):
                         if response is not None and not response.ok:
                             break
                         raise
-                    connect_error = isinstance(error, requests.ConnectionError) and not (
+                    connect_error = response is None and isinstance(error, requests.ConnectionError) and not (
                         error.args and isinstance(error.args[0], (ProtocolError, ReadTimeoutError)))
                     if connect_error:
                         if connect_retries == 2:
                             raise
                         delay = random.uniform(0.1, 0.2) * (2 ** connect_retries)
                         connect_retries += 1
+                        retry_count, retry_limit = connect_retries, 2
                     else:
                         retry_after = response.headers.get('Retry-After') if response is not None else None
                         delay = self._retry_delay(attempt, retry_after, remaining_wait)
@@ -500,7 +497,7 @@ class HttpClient(RESTClient):
                 remaining_wait -= delay
                 reason = type(last_error).__name__ if last_error is not None else 'HTTP {}'.format(response.status_code)
                 self.logger.warning("Retrying REST GET %s (%d/%d): %s; waiting %.3fs",
-                                    urllib.parse.urlsplit(url).path, attempt + 1, retries, reason, delay)
+                                    urllib.parse.urlsplit(url).path, retry_count, retry_limit, reason, delay)
                 time.sleep(delay)
             duration_ms = (int(time.time() * 1_000_000_000) - start_time) // 1_000_000
             response_request_id = response.headers.get(self.REQUEST_ID_KEY, self.DEFAULT_REQUEST_ID)

@@ -72,7 +72,8 @@ def flaky_server(actions, headers=None):
     thread.daemon = True
     thread.start()
     try:
-        with mock.patch.dict('os.environ', {'NO_PROXY': '127.0.0.1,localhost'}):
+        bypass = '127.0.0.1,localhost'
+        with mock.patch.dict('os.environ', {'NO_PROXY': bypass, 'no_proxy': bypass}):
             yield 'http://127.0.0.1:{}'.format(server.server_port), received
     finally:
         server.shutdown()
@@ -127,14 +128,25 @@ class HttpClientGetRetryTest(unittest.TestCase):
 
     def test_retry_preserves_encoded_dot_segments(self):
         path = '/v1/databases/%2E/tables/%2E%2E'
-        with flaky_server(['disconnect', 200]) as (uri, received), \
-                mock.patch('pypaimon.api.client.time.sleep'):
+        for action in ('disconnect', 'truncated'):
+            with self.subTest(action=action), flaky_server([action, 200]) as (uri, received), \
+                    mock.patch('pypaimon.api.client.time.sleep'):
+                client = HttpClient(uri)
+                try:
+                    client.get_with_params(path, {}, None, lambda _: {}, preserve_encoded_dots=True)
+                finally:
+                    client.session.close()
+                self.assertEqual([url for url, _ in received], [path, path])
+
+    def test_local_server_bypasses_environment_proxy(self):
+        with mock.patch.dict('os.environ', {'HTTP_PROXY': 'http://127.0.0.1:1', 'no_proxy': 'not-local'}), \
+                flaky_server([200]) as (uri, received):
             client = HttpClient(uri)
             try:
-                client.get_with_params(path, {}, None, lambda _: {}, preserve_encoded_dots=True)
+                client.get('/v1/config', None, lambda _: {})
             finally:
                 client.session.close()
-            self.assertEqual([url for url, _ in received], [path, path])
+            self.assertEqual(len(received), 1)
 
     def test_retry_after_is_honored(self):
         client = HttpClient('http://localhost')
@@ -149,6 +161,53 @@ class HttpClientGetRetryTest(unittest.TestCase):
                 response.close.assert_called_once_with()
         finally:
             client.session.close()
+
+    def test_invalid_retry_after_date_uses_backoff(self):
+        for body in ('complete', 'truncated'):
+            with self.subTest(body=body), \
+                    flaky_server([(503, body, 'Mon, 01 Jan 10000 00:00:00 GMT'), 200]) as (uri, received), \
+                    mock.patch('pypaimon.api.client.random.uniform', return_value=0), \
+                    mock.patch('pypaimon.api.client.time.sleep') as sleep:
+                client = HttpClient(uri)
+                try:
+                    client.get('/v1/config', None, lambda _: {})
+                finally:
+                    client.session.close()
+                self.assertEqual(len(received), 2)
+                sleep.assert_called_once_with(1)
+
+    def test_retry_after_conversion_errors_use_backoff(self):
+        for error in (ValueError('invalid date'), OverflowError('date overflow')):
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch('pypaimon.api.client.Retry.parse_retry_after', side_effect=error), \
+                    mock.patch('pypaimon.api.client.random.uniform', return_value=0):
+                self.assertEqual(HttpClient._retry_delay(0, 'invalid', 64), 1)
+
+    def test_response_body_connection_error_preserves_http_error(self):
+        class InterruptedResponse(requests.Response):
+            @property
+            def content(self):
+                raise requests.ConnectionError('body connection reset')
+
+        for retry_after, attempts in (('60', 2), ('1', 6)):
+            with self.subTest(retry_after=retry_after):
+                response = InterruptedResponse()
+                response.status_code = 503
+                response.headers.update({'Retry-After': retry_after, 'x-request-id': 'body-reset-request'})
+                response.raw = mock.Mock()
+                response.url = 'http://localhost/v1/config'
+                response.request = requests.Request('GET', response.url).prepare()
+                client = HttpClient('http://localhost')
+                try:
+                    with mock.patch.object(client.session, 'request', return_value=response) as request, \
+                            mock.patch('pypaimon.api.client.random.uniform', return_value=0), \
+                            mock.patch('pypaimon.api.client.time.sleep') as sleep:
+                        with self.assertRaisesRegex(ServiceUnavailableException, 'requestId:body-reset-request'):
+                            client.get('/v1/config', None, lambda _: {})
+                        self.assertEqual(request.call_count, attempts)
+                        self.assertEqual(sleep.call_args_list, [mock.call(int(retry_after))] * (attempts - 1))
+                finally:
+                    client.session.close()
 
     def test_truncated_throttling_response_preserves_retry_after(self):
         for status in (429, 503):
@@ -358,6 +417,7 @@ class HttpClientGetRetryTest(unittest.TestCase):
 
     def test_connect_and_read_failures_have_bounded_budgets(self):
         for error, expected in ((requests.ConnectTimeout(), 1), (requests.ReadTimeout(), 6),
+                                (requests.exceptions.ProxyError('407 Proxy Authentication Required'), 1),
                                 (requests.ConnectionError(), 3)):
             with self.subTest(error=type(error).__name__):
                 client = HttpClient('http://localhost')
@@ -370,6 +430,20 @@ class HttpClientGetRetryTest(unittest.TestCase):
                         self.assertEqual(sleep.call_count, expected - 1)
                 finally:
                     client.session.close()
+
+    def test_connect_retry_logs_use_connect_budget(self):
+        client = HttpClient('http://localhost')
+        try:
+            with mock.patch.object(client.session, 'request', side_effect=requests.ConnectionError()), \
+                    mock.patch('pypaimon.api.client.time.sleep'), \
+                    self.assertLogs(client.logger, level='WARNING') as logs:
+                with self.assertRaises(RESTException):
+                    client.get('/v1/config', None, lambda _: {})
+            self.assertEqual(len(logs.output), 2)
+            self.assertIn('(1/2)', logs.output[0])
+            self.assertIn('(2/2)', logs.output[1])
+        finally:
+            client.session.close()
 
     def test_status_retries_have_one_budget_and_fresh_signatures(self):
         with flaky_server([503]) as (uri, received), \

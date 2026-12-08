@@ -35,8 +35,7 @@ class TestExponentialRetryStrategy(unittest.TestCase):
         # so a retry with the same signed headers would be rejected with
         # "Specified signature nonce was used already".
         self.assertEqual(retry.read, 0)
-        # Connect failures are intentionally non-retriable — see the
-        # comment on ``ExponentialRetry.__create_retry_strategy``.
+        # The adapter never retries transport failures; GET has its own budget.
         self.assertEqual(retry.connect, 0)
         self.assertEqual(retry.other, 0)
         self.assertEqual(retry.status, 5)
