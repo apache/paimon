@@ -40,7 +40,7 @@ import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.functions.{col, udf}
+import org.apache.spark.sql.functions.{col, lit, struct, udf}
 import org.apache.spark.sql.paimon.Utils
 import org.apache.spark.sql.types.Metadata
 import org.apache.spark.sql.util.QueryExecutionListener
@@ -1482,6 +1482,109 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
           Row(8, 990, "c99", 6, 2))
       )
     }
+  }
+
+  Seq(
+    ("target partition condition", "", true),
+    ("source-dependent condition", " AND source.b > 0", false)
+  ).foreach {
+    case (conditionName, residualCondition, useShortcut) =>
+      test(s"Data Evolution: row-id file pruning with $conditionName") {
+        withTable("source", "target") {
+          sql("CREATE TABLE source (rid BIGINT, b INT)")
+          sql("INSERT INTO source VALUES (0L, 100), (4L, 500)")
+          sql("""
+                |CREATE TABLE target (id INT, b INT, dt STRING) TBLPROPERTIES (
+                |  'row-tracking.enabled' = 'true',
+                |  'data-evolution.enabled' = 'true')
+                |PARTITIONED BY (dt)
+                |""".stripMargin)
+          sql("INSERT INTO target VALUES (1, 10, 'p1'), (2, 20, 'p1')")
+          sql("INSERT INTO target VALUES (3, 30, 'p1'), (4, 40, 'p1')")
+          sql("INSERT INTO target VALUES (5, 50, 'p2'), (6, 60, 'p2')")
+
+          val filePruningJoinSeen = new java.util.concurrent.atomic.AtomicBoolean(false)
+          val listener = new QueryExecutionListener {
+            override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit = {
+              if (isTargetFilePruningJoinPlan(qe.analyzed)) {
+                filePruningJoinSeen.set(true)
+              }
+            }
+
+            override def onFailure(
+                funcName: String,
+                qe: QueryExecution,
+                exception: Exception): Unit = onSuccess(funcName, qe, 0L)
+          }
+          spark.listenerManager.register(listener)
+          val (_, targetFileCounts) =
+            try {
+              executeMergeIntoAndCollectPlans(s"""
+                                                 |MERGE INTO target
+                                                 |USING source
+                                                 |ON target._ROW_ID = source.rid
+                                                 |   AND target.dt = 'p1'$residualCondition
+                                                 |WHEN MATCHED THEN UPDATE SET b = source.b
+                                                 |""".stripMargin)
+            } finally {
+              spark.listenerManager.unregister(listener)
+            }
+
+          assert(filePruningJoinSeen.get() == !useShortcut)
+          if (useShortcut) {
+            assert(targetFileCounts.nonEmpty && targetFileCounts.forall(_ == 1L))
+          }
+          checkAnswer(
+            sql("SELECT id, b, dt FROM target ORDER BY id"),
+            Seq(
+              Row(1, 100, "p1"),
+              Row(2, 20, "p1"),
+              Row(3, 30, "p1"),
+              Row(4, 40, "p1"),
+              Row(5, 50, "p2"),
+              Row(6, 60, "p2")))
+        }
+      }
+  }
+
+  Seq(false, true).foreach {
+    withNestedField =>
+      test(
+        s"Data Evolution: row-id file pruning with dotted source column (nested field: $withNestedField)") {
+        withTempView("source") {
+          withTable("target") {
+            val source = Seq((0L, 100)).toDF("rid.value", "b")
+            val sourceWithNestedField = if (withNestedField) {
+              // The nested value points to a different file from the quoted top-level column.
+              source.withColumn("rid", struct(lit(2L).as("value")))
+            } else {
+              source
+            }
+            sourceWithNestedField.createOrReplaceTempView("source")
+            sql("""
+                  |CREATE TABLE target (id INT, b INT, dt STRING) TBLPROPERTIES (
+                  |  'row-tracking.enabled' = 'true',
+                  |  'data-evolution.enabled' = 'true')
+                  |PARTITIONED BY (dt)
+                  |""".stripMargin)
+            sql("INSERT INTO target VALUES (1, 10, 'p1'), (2, 20, 'p1')")
+            sql("INSERT INTO target VALUES (3, 30, 'p1'), (4, 40, 'p1')")
+
+            val (_, targetFileCounts) =
+              executeMergeIntoAndCollectPlans("""
+                                                |MERGE INTO target
+                                                |USING source
+                                                |ON target._ROW_ID = source.`rid.value`
+                                                |   AND target.dt = 'p1'
+                                                |WHEN MATCHED THEN UPDATE SET b = source.b
+                                                |""".stripMargin)
+            assert(targetFileCounts.nonEmpty && targetFileCounts.forall(_ == 1L))
+            checkAnswer(
+              sql("SELECT id, b FROM target ORDER BY id"),
+              Seq(Row(1, 100), Row(2, 20), Row(3, 30), Row(4, 40)))
+          }
+        }
+      }
   }
 
   test("Data Evolution: merge into with _ROW_ID shortcut ignores source row ids outside the table") {

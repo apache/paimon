@@ -47,7 +47,7 @@ import org.apache.paimon.types.VectorType.isVectorStoreFile
 import org.apache.paimon.utils.BranchManager
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.{Dataset, Row, SparkSession}
+import org.apache.spark.sql.{Column, Dataset, Row, SparkSession}
 import org.apache.spark.sql.PaimonUtils._
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.analysis.SimpleAnalyzer.resolver
@@ -697,7 +697,7 @@ case class MergeIntoPaimonDataEvolutionTable(
           firstRowIds,
           rowIdRangeEnds,
           firstRowIdToBlobFirstRowIds,
-          sourceRowIdAttr.name).toSet
+          toColumn(sourceRowIdAttr)).toSet
 
       case None =>
         // Perform the full join to find related _FIRST_ROW_IDs.
@@ -708,7 +708,7 @@ case class MergeIntoPaimonDataEvolutionTable(
           firstRowIds,
           rowIdRangeEnds,
           firstRowIdToBlobFirstRowIds,
-          "_left." + ROW_ID_NAME
+          col("_left." + ROW_ID_NAME)
         ).toSet
     }
 
@@ -1379,7 +1379,8 @@ case class MergeIntoPaimonDataEvolutionTable(
    * `_ROW_ID`.
    *
    * This is a shortcut optimization for `MERGE INTO` to avoid a full, expensive join when the merge
-   * condition is a simple equality on the target's `_ROW_ID`.
+   * condition is an equality on the target's `_ROW_ID`, optionally combined with target partition
+   * predicates.
    *
    * @return
    *   An `Option` containing the sourceTable's attribute if a pattern like
@@ -1398,16 +1399,34 @@ case class MergeIntoPaimonDataEvolutionTable(
       (sourceTable.output ++ sourceTable.metadataOutput).exists(_.exprId.equals(attr.exprId))
     }
 
-    matchedCondition match {
-      // Case 1: target._ROW_ID = source.col
-      case EqualTo(left: AttributeReference, right: AttributeReference)
+    val conjuncts = splitConjunctivePredicates(matchedCondition)
+    val rowIdMappings = conjuncts.flatMap {
+      case equality @ EqualTo(left: AttributeReference, right: AttributeReference)
           if isTargetRowId(left) && isSourceAttribute(right) =>
-        Some(right)
-      // Case 2: source.col = target._ROW_ID
-      case EqualTo(left: AttributeReference, right: AttributeReference)
+        Some((equality, right))
+      case equality @ EqualTo(left: AttributeReference, right: AttributeReference)
           if isSourceAttribute(left) && isTargetRowId(right) =>
-        Some(left)
+        Some((equality, left))
       case _ => None
+    }
+    if (rowIdMappings.size != 1) {
+      return None
+    }
+
+    val (rowIdEquality, sourceRowId) = rowIdMappings.head
+    val residualConditions = conjuncts.filterNot(_ == rowIdEquality)
+    val targetOnlyConditions = residualConditions.filter {
+      condition => canEvaluate(condition, targetTable) && canEvaluateWithinJoin(condition)
+    }
+    // Only admit partition filters that snapshot planning already applies to the target splits.
+    val partitionRowType = table.schema().logicalPartitionType()
+    if (
+      extractMergePartitionFilters(targetOnlyConditions, partitionRowType).size ==
+        residualConditions.size && residualConditions.forall(canConvertToPaimonPredicate)
+    ) {
+      Some(sourceRowId)
+    } else {
+      None
     }
   }
 
@@ -1482,7 +1501,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       firstRowIds: immutable.IndexedSeq[Long],
       rowIdRangeEnds: immutable.IndexedSeq[Long],
       firstRowIdToBlobFirstRowIds: Map[Long, List[Long]],
-      identifier: String): Array[Long] = {
+      rowIdColumn: Column): Array[Long] = {
     import sparkSession.implicits._
     // The column may come straight from the source table, so it can hold row ids that no longer
     // exist (rows overwritten or dropped since the source was built) or arbitrary values. Those
@@ -1490,7 +1509,7 @@ case class MergeIntoPaimonDataEvolutionTable(
     val firstRowIdUdf =
       udf((rowId: Long) => rowIdRangeStart(firstRowIds, rowIdRangeEnds, rowId))
     dataset
-      .select(firstRowIdUdf(col(identifier)).as(FIRST_ROW_ID_NAME))
+      .select(firstRowIdUdf(rowIdColumn).as(FIRST_ROW_ID_NAME))
       .filter(col(FIRST_ROW_ID_NAME).isNotNull)
       .distinct()
       .as[Long]
