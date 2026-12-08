@@ -419,8 +419,11 @@ public class OperatorSourceTest {
         MonitorSource source = new MonitorSource(table.newReadBuilder(), 10, false, false);
         SourceReader<Split, SimpleSourceSplit> reader = source.createReader(null);
         try {
-            assertThat(reader.pollNext(new TestingReaderOutput<>()))
-                    .isEqualTo(InputStatus.NOTHING_AVAILABLE);
+            TestingReaderOutput<Split> output = new TestingReaderOutput<>();
+            assertThat(reader.pollNext(output)).isEqualTo(InputStatus.NOTHING_AVAILABLE);
+            assertThat(reader.isAvailable()).succeedsWithin(Duration.ofSeconds(10));
+
+            assertThat(reader.pollNext(output)).isEqualTo(InputStatus.NOTHING_AVAILABLE);
             assertThat(reader.isAvailable()).succeedsWithin(Duration.ofSeconds(10));
         } finally {
             reader.close();

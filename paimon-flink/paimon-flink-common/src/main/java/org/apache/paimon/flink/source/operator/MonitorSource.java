@@ -288,9 +288,15 @@ public class MonitorSource extends AbstractNonCoordinatedSource<Split> {
 
         @Override
         public void close() throws Exception {
-            availability.close();
-            availableFuture.complete(null);
-            super.close();
+            try {
+                super.close();
+            } finally {
+                try {
+                    availability.close();
+                } finally {
+                    availableFuture.complete(null);
+                }
+            }
         }
 
         private boolean snapshotLimitReached() {
