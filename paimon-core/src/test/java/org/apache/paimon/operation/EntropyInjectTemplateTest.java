@@ -46,6 +46,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -162,7 +163,7 @@ public class EntropyInjectTemplateTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    public void testCannotSwitchTemplateStrategy(boolean withData) throws Exception {
+    public void testSwitchTemplateStrategyDependsOnSnapshots(boolean withData) throws Exception {
         String strategy = CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
         String paths = CoreOptions.DATA_FILE_EXTERNAL_PATHS.key();
         String template = ExternalPathStrategy.ENTROPY_INJECT_TEMPLATE.toString();
@@ -182,35 +183,6 @@ public class EntropyInjectTemplateTest {
             write(normalTable, 2, "normal");
         }
 
-        assertThatThrownBy(
-                        () ->
-                                catalog.alterTable(
-                                        normalId,
-                                        Arrays.asList(
-                                                SchemaChange.setOption(paths, templatePath),
-                                                SchemaChange.setOption(strategy, template)),
-                                        false))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining(template);
-        assertThatThrownBy(
-                        () ->
-                                catalog.alterTable(
-                                        templateId,
-                                        Arrays.asList(
-                                                SchemaChange.setOption(paths, normalPath),
-                                                SchemaChange.setOption(strategy, roundRobin)),
-                                        false))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining(template);
-        assertThatThrownBy(
-                        () ->
-                                catalog.alterTable(
-                                        templateId,
-                                        Collections.singletonList(
-                                                SchemaChange.removeOption(strategy)),
-                                        false))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining(template);
         assertThatThrownBy(() -> normalTable.copy(Collections.singletonMap(strategy, template)))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining(template);
@@ -224,7 +196,25 @@ public class EntropyInjectTemplateTest {
         assertThatThrownBy(() -> catalog.replaceTable(normalId, sharedSchema("normal"), false))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining(template);
+        List<SchemaChange> toTemplate =
+                Arrays.asList(
+                        SchemaChange.setOption(paths, templatePath),
+                        SchemaChange.setOption(strategy, template));
+        List<SchemaChange> toRoundRobin =
+                Arrays.asList(
+                        SchemaChange.setOption(paths, normalPath),
+                        SchemaChange.setOption(strategy, roundRobin));
+        List<SchemaChange> reset = Collections.singletonList(SchemaChange.removeOption(strategy));
         if (withData) {
+            assertThatThrownBy(() -> catalog.alterTable(normalId, toTemplate, false))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining(template);
+            assertThatThrownBy(() -> catalog.alterTable(templateId, toRoundRobin, false))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining(template);
+            assertThatThrownBy(() -> catalog.alterTable(templateId, reset, false))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining(template);
             assertThat(
                             ((FileStoreTable) catalog.getTable(templateId))
                                     .snapshotManager()
@@ -235,7 +225,45 @@ public class EntropyInjectTemplateTest {
                                     .snapshotManager()
                                     .latestSnapshotId())
                     .isEqualTo(1L);
+        } else {
+            catalog.alterTable(normalId, toTemplate, false);
+            assertThat(catalog.getTable(normalId).options()).containsEntry(strategy, template);
+            catalog.alterTable(normalId, toRoundRobin, false);
+            assertThat(catalog.getTable(normalId).options()).containsEntry(strategy, roundRobin);
+            catalog.alterTable(templateId, reset, false);
+            assertThat(catalog.getTable(templateId).options()).doesNotContainKey(strategy);
         }
+    }
+
+    @Test
+    public void testSwitchToTemplateOnEmptyBranch() throws Exception {
+        Identifier mainId = Identifier.create(DATABASE, "normal");
+        catalog.createTable(mainId, schemaBuilder().build(), false);
+        FileStoreTable main = (FileStoreTable) catalog.getTable(mainId);
+        write(main, 1, "main");
+        main.createBranch("empty");
+        main.createBranch("populated");
+        Identifier populated = new Identifier(DATABASE, "normal", "populated");
+        write((FileStoreTable) catalog.getTable(populated), 2, "populated");
+
+        String strategy = CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
+        String template = ExternalPathStrategy.ENTROPY_INJECT_TEMPLATE.toString();
+        List<SchemaChange> changes =
+                Arrays.asList(
+                        SchemaChange.setOption(
+                                CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(),
+                                "file://" + sharedRoot + "/{hash}/" + DATABASE + ".db/normal"),
+                        SchemaChange.setOption(strategy, template));
+        assertThatThrownBy(() -> catalog.alterTable(populated, changes, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining(template);
+
+        Identifier empty = new Identifier(DATABASE, "normal", "empty");
+        catalog.alterTable(empty, changes, false);
+        FileStoreTable branch = (FileStoreTable) catalog.getTable(empty);
+        assertThat(branch.schema().options()).containsEntry(strategy, template);
+        write(branch, 3, "empty");
+        assertThat(sharedTableFiles("normal")).hasSize(1);
     }
 
     @Test

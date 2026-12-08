@@ -473,9 +473,11 @@ final class SchemaManagerUtils {
                         newSchema.primaryKeys(),
                         applyRenameColumnToSequenceGroupDeleteOption(newSchema, changes),
                         newSchema.comment());
-        String strategy = DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
-        SchemaValidation.validateExternalPathStrategyChange(
-                oldOptions.get(strategy), newTableSchema.options().get(strategy));
+        if (hasSnapshots.get()) {
+            String strategy = DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
+            SchemaValidation.validateExternalPathStrategyChange(
+                    oldOptions.get(strategy), newTableSchema.options().get(strategy));
+        }
         SchemaValidation.validateGeneratedColumnEvolution(oldTableSchema, newTableSchema);
         SchemaValidation.validateTableSchema(newTableSchema);
         return newTableSchema;
