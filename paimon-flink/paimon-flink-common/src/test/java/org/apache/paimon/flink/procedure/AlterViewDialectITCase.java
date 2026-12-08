@@ -125,13 +125,24 @@ public class AlterViewDialectITCase extends RESTCatalogITCaseBase {
         assertThat(catalog.getView(identifier).options())
                 .containsEntry("spark.view.referred-catalogs", "[]");
 
-        // A new Spark query drops it, as this procedure cannot parse Spark SQL.
+        // A new Spark query drops it, as this procedure cannot parse Spark SQL, and keeps that
+        // of the default query apart.
         sql(
                 String.format(
                         "CALL sys.alter_view_dialect('%s.spark_view', 'update', 'spark', '%s')",
-                        DATABASE_NAME, query));
+                        DATABASE_NAME, query + " WHERE a IS NOT NULL"));
         assertThat(catalog.getView(identifier).options())
                 .doesNotContainKey("spark.view.referred-catalogs")
+                .containsEntry("spark.view.default-referred-catalogs", "[]")
                 .containsEntry("spark.view.resolve-in-view-namespace", "true");
+
+        // Dropping the Spark query brings back the record of the default query.
+        sql(
+                String.format(
+                        "CALL sys.alter_view_dialect('%s.spark_view', 'drop', 'spark')",
+                        DATABASE_NAME));
+        assertThat(catalog.getView(identifier).options())
+                .containsEntry("spark.view.referred-catalogs", "[]")
+                .doesNotContainKey("spark.view.default-referred-catalogs");
     }
 }

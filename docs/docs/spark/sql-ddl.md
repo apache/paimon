@@ -372,10 +372,14 @@ VIEW` records `'false'` instead, and fails if `TBLPROPERTIES` sets `'true'`. Oth
 with `'true'` does not read temporary views, as Spark's own persistent views do not, and `CREATE
 VIEW` fails if its query reads one. Such a view also records the catalogs its query names, as
 the view property `'spark.view.referred-catalogs'`, so that a catalog registered later under the
-name of a database does not change what the view reads. Spark's `sys.alter_view_dialect` records
-them again for a new `spark` query; Flink's removes the record, after which reads take the
-catalogs registered in the reading session. Reading such a view fails if the reading session
-lacks a recorded catalog, or resolves some names of its query later in analysis, for example
+name of a database does not change what the view reads; `CREATE VIEW` ignores this property in
+`TBLPROPERTIES`. Spark's `sys.alter_view_dialect` records them again for a new `spark` query;
+Flink's removes the record, after which reads take the catalogs registered in the reading
+session. While a `spark` query other than the default query applies, both keep the record of the
+default query as `'spark.view.default-referred-catalogs'`, and dropping the `spark` dialect brings
+it back. Without that record, dropping a `spark` query other than the default query removes the
+record of the view. Reading such a view fails if the reading session lacks a recorded catalog, or
+resolves some names of its query later in analysis, for example
 under `spark.sql.legacy.ctePrecedencePolicy = LEGACY`.
 
 A view without this property, or with it set to `'false'`, resolves its table names in the

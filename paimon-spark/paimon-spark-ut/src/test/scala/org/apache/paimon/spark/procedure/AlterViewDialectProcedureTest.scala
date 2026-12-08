@@ -18,8 +18,10 @@
 
 package org.apache.paimon.spark.procedure
 
-import org.apache.paimon.spark.PaimonSparkTestWithRestCatalogBase
+import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.spark.{PaimonSparkTestWithRestCatalogBase, SparkCatalog}
 import org.apache.paimon.spark.catalog.SupportView
+import org.apache.paimon.view.ViewChange
 
 import org.apache.spark.sql.Row
 import org.assertj.core.api.Assertions
@@ -121,6 +123,86 @@ class AlterViewDialectProcedureTest extends PaimonSparkTestWithRestCatalogBase {
           }
           assert(error.getMessage.contains("cannot read the temporary view tmp"), error.getMessage)
         }
+      }
+    }
+  }
+
+  test("dropping the Spark query restores the catalogs of the default query") {
+    withView("v") {
+      withTempDir {
+        dir =>
+          // The catalog extra exists only in the session that creates the view.
+          val creator = spark.newSession()
+          creator.conf.set("spark.sql.catalog.extra", classOf[SparkCatalog].getName)
+          creator.conf.set("spark.sql.catalog.extra.warehouse", dir.getCanonicalPath)
+          creator.sql("CREATE TABLE extra.default.orders (id INT)")
+          creator.sql("INSERT INTO extra.default.orders VALUES (7)")
+          creator.sql("USE paimon.test")
+          creator.sql("CREATE VIEW v AS SELECT * FROM extra.default.orders")
+          checkAnswer(creator.sql("SELECT * FROM v"), Row(7))
+
+          // A session without extra replaces the Spark query, and then drops it.
+          checkAnswer(
+            spark.sql("CALL sys.alter_view_dialect('v', 'update', 'spark', 'SELECT 42 AS id')"),
+            Row(true))
+          checkAnswer(spark.sql("SELECT * FROM v"), Row(42))
+          checkAnswer(creator.sql("SELECT * FROM v"), Row(42))
+          checkAnswer(spark.sql("CALL sys.alter_view_dialect('v', 'drop', 'spark')"), Row(true))
+
+          // The default query reads extra again, which only the creator has.
+          checkAnswer(creator.sql("SELECT * FROM v"), Row(7))
+          val error =
+            intercept[UnsupportedOperationException](spark.sql("SELECT * FROM v").collect())
+          assert(error.getMessage.contains("reads catalog extra"), error.getMessage)
+      }
+    }
+  }
+
+  test("dropping the Spark query without a record of the default query removes the record") {
+    withTable("T") {
+      withView("v") {
+        spark.sql("CREATE TABLE T (id INT)")
+        spark.sql("INSERT INTO T VALUES (1)")
+        spark.sql("CREATE VIEW v AS SELECT * FROM T")
+        val ident = Identifier.create(dbName0, "v")
+        // As after Flink changed the Spark query, which removes the record.
+        paimonCatalog.alterView(
+          ident,
+          java.util.Arrays.asList(
+            ViewChange.updateDialect(SupportView.DIALECT, "SELECT 2 AS id"),
+            ViewChange.removeOption("spark.view.referred-catalogs")),
+          false
+        )
+        spark.sql(
+          "CALL sys.alter_view_dialect('v', 'update', 'spark', 'SELECT * FROM paimon.test.T')")
+        assert(
+          paimonCatalog
+            .getView(ident)
+            .options()
+            .get("spark.view.referred-catalogs") == """["paimon"]""")
+        // The default query has no record, so the drop does not make one up from this session.
+        spark.sql("CALL sys.alter_view_dialect('v', 'drop', 'spark')")
+        val options = paimonCatalog.getView(ident).options()
+        assert(!options.containsKey("spark.view.referred-catalogs"), options)
+        assert(!options.containsKey("spark.view.default-referred-catalogs"), options)
+        checkAnswer(spark.sql("SELECT * FROM v"), Row(1))
+      }
+    }
+  }
+
+  test("CREATE VIEW does not take the catalog records from TBLPROPERTIES") {
+    withTable("T") {
+      withView("v") {
+        spark.sql("CREATE TABLE T (id INT)")
+        // As when replaying the output of SHOW CREATE VIEW for another view.
+        spark.sql("""
+                    |CREATE VIEW v TBLPROPERTIES (
+                    |  'spark.view.referred-catalogs' = '["x"]',
+                    |  'spark.view.default-referred-catalogs' = '["y"]')
+                    |AS SELECT * FROM T""".stripMargin)
+        val options = paimonCatalog.getView(Identifier.create(dbName0, "v")).options()
+        assert(options.get("spark.view.referred-catalogs") == "[]", options)
+        assert(!options.containsKey("spark.view.default-referred-catalogs"), options)
       }
     }
   }

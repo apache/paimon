@@ -89,7 +89,8 @@ case class PaimonViewResolver(spark: SparkSession)
       earlyRules.foldLeft(parsedPlan)((plan, rule) => rule.apply(plan)),
       catalog,
       ident,
-      PaimonViewRelations.viewOptions(view))
+      PaimonViewRelations.viewOptions(view),
+      readFiles = true)
 
     // Spark internally replaces CharType/VarcharType with StringType during V2 table resolution,
     // so the view's schema must also use StringType to avoid UpCast failures

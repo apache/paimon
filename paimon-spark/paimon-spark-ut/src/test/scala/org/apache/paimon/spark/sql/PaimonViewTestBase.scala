@@ -426,6 +426,35 @@ abstract class PaimonViewTestBase extends PaimonHiveTestBase {
     }
   }
 
+  test("Paimon View: a file read by a view stays a file for readers with a table of that name") {
+    // A relative path, so that the catalog paimon can hold a table named like it.
+    val name = s"view_payload_${System.nanoTime()}"
+    val view = s"$paimonHiveCatalogName.view_db1.v_file"
+    sql(s"USE $paimonHiveCatalogName")
+    try {
+      sql("SELECT 17 AS id").write.parquet(name)
+      withDatabase(s"$paimonHiveCatalogName.view_db1", "paimon.parquet") {
+        sql("CREATE DATABASE view_db1")
+        sql("CREATE DATABASE paimon.parquet")
+        withTable(s"paimon.parquet.$name") {
+          withView(view) {
+            sql(s"CREATE VIEW $view AS SELECT id FROM parquet.`$name`")
+            checkAnswer(sql(s"SELECT * FROM $view"), Row(17))
+            // The reader's current catalog has a table named like the file.
+            sql(s"CREATE TABLE paimon.parquet.$name (id INT) USING paimon")
+            sql(s"INSERT INTO paimon.parquet.$name VALUES (99)")
+            sql("USE paimon")
+            checkAnswer(sql(s"SELECT * FROM $view"), Row(17))
+            sql(s"USE $paimonHiveCatalogName")
+          }
+        }
+      }
+    } finally {
+      sql(s"USE $paimonHiveCatalogName")
+      new scala.reflect.io.Directory(new java.io.File(name)).deleteRecursively()
+    }
+  }
+
   test("Paimon View: reject recursive replacement") {
     sql(s"USE $paimonHiveCatalogName")
     withDatabase("test_db") {

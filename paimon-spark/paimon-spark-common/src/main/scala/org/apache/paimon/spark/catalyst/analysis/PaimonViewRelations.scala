@@ -18,23 +18,20 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
-import org.apache.paimon.catalog.Catalog.ViewNotExistException
 import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.catalyst.plans.logical.PaimonTableValuedFunctions
 import org.apache.paimon.utils.JsonSerdeUtil
 import org.apache.paimon.view.View
 
-import org.apache.spark.sql.{PaimonUtils, SparkSession}
+import org.apache.spark.sql.{AnalysisException, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, NoSuchDatabaseException, NoSuchNamespaceException, NoSuchTableException, UnresolvedRelation, UnresolvedTableValuedFunction}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnresolvedWith}
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedRelation, UnresolvedTableValuedFunction}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, UnresolvedWith}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
-import org.apache.spark.sql.execution.datasources.{DataSource, FileFormat}
+import org.apache.spark.sql.execution.datasources.{DataSource, FileFormat, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-
-import java.lang.reflect.{InvocationTargetException, Method}
 
 import scala.collection.JavaConverters._
 import scala.util.Try
@@ -55,6 +52,13 @@ object PaimonViewRelations {
    * listed, so a catalog registered later does not change what the view reads.
    */
   val REFERRED_CATALOGS = "spark.view.referred-catalogs"
+
+  /**
+   * View option with the [[REFERRED_CATALOGS]] of the default query of a view, while a `spark`
+   * dialect with another query applies. `sys.alter_view_dialect` sets it with that dialect and
+   * restores it when the dialect is dropped, as the session that drops it may lack the catalogs.
+   */
+  val DEFAULT_REFERRED_CATALOGS = "spark.view.default-referred-catalogs"
 
   // Without the option, reads take any catalog registered in the reading session, as Spark's own
   // persistent views do.
@@ -103,73 +107,39 @@ object PaimonViewRelations {
       }
     }
 
-  private def isNotFound(e: Throwable): Boolean = e match {
-    case _: NoSuchTableException | _: NoSuchNamespaceException | _: NoSuchDatabaseException |
-        _: ViewNotExistException =>
-      true
-    case _ => false
-  }
+  // Any failed lookup in the view's catalog means that it has no such relation, as in
+  // SparkCatalog.loadSparkTable for a file source namespace.
+  private def hasRelation(catalog: SupportView, relation: Identifier): Boolean =
+    (catalog match {
+      case tables: TableCatalog => Try(tables.loadTable(relation)).isSuccess
+      case _ => false
+    }) || Try(catalog.loadView(relation)).isSuccess
 
-  // `absent` says which lookup errors mean that there is no such relation.
-  private def found(lookup: => Any, absent: Throwable => Boolean): Boolean = {
+  // Reads the file as ResolveSQLOnFile does. None if there is no such path, so that the name stays
+  // a relation of the view's catalog that is not found.
+  private def readFile(spark: SparkSession, u: UnresolvedRelation): Option[LogicalPlan] = {
+    val nameParts = u.multipartIdentifier
     try {
-      lookup
-      true
+      val source = DataSource(
+        spark,
+        className = nameParts.head,
+        paths = Seq(nameParts.last),
+        options = u.options.asScala.toMap)
+      Some(LogicalRelation(source.resolveRelation()))
     } catch {
-      case NonFatal(e) => !absent(e)
+      case e: AnalysisException if e.getMessage.contains("Path does not exist") => None
+      case _: ClassNotFoundException => None
     }
   }
-
-  private def hasTable(
-      plugin: AnyRef,
-      relation: Identifier,
-      absent: Throwable => Boolean): Boolean =
-    plugin match {
-      case tables: TableCatalog => found(tables.loadTable(relation), absent)
-      case _ => false
-    }
-
-  private def hasView(plugin: AnyRef, relation: Identifier, absent: Throwable => Boolean): Boolean =
-    plugin match {
-      case views: SupportView => found(views.loadView(relation), absent)
-      case _ => false
-    }
-
-  // Spark's ViewCatalog exists since Spark 3.4, so it is loaded by name.
-  private lazy val viewCatalogClass: Option[Class[_]] =
-    Try(Class.forName("org.apache.spark.sql.connector.catalog.ViewCatalog")).toOption
-
-  private lazy val loadViewMethod: Option[Method] =
-    viewCatalogClass.map(_.getMethod("loadView", classOf[Identifier]))
-
-  private lazy val noSuchViewClass: Option[Class[_]] =
-    Try(Class.forName("org.apache.spark.sql.catalyst.analysis.NoSuchViewException")).toOption
-
-  private def hasSparkView(plugin: AnyRef, relation: Identifier): Boolean =
-    viewCatalogClass.filter(_.isInstance(plugin)).flatMap(_ => loadViewMethod).exists {
-      loadView =>
-        found(
-          try {
-            loadView.invoke(plugin, relation)
-          } catch {
-            case e: InvocationTargetException => throw Option(e.getCause).getOrElse(e)
-          },
-          e => isNotFound(e) || noSuchViewClass.exists(_.isInstance(e))
-        )
-    }
-
-  private def hasRelation(
-      plugin: AnyRef,
-      relation: Identifier,
-      absent: Throwable => Boolean): Boolean =
-    hasTable(plugin, relation, absent) || hasView(plugin, relation, absent)
 
   /**
    * When `options` sets [[RESOLVE_IN_VIEW_NAMESPACE]], qualifies the unresolved relations of a view
    * body after CTE substitution: a single name gets the view's catalog and namespace, and a
    * multi-part name that does not start with a catalog gets the view's catalog. As for Spark's
-   * persistent views, temporary views are not read. `format.`path`` keeps its name where Spark
-   * reads a file.
+   * persistent views, temporary views are not read. `format.`path`` is a file where the view's
+   * catalog has no relation of that name, whatever the catalog of the reader has: with `readFiles`
+   * it is read here, and otherwise, for callers that only collect the relations of catalogs a body
+   * names, it becomes an empty relation.
    *
    * A body with names that become relations later in analysis, a CTE left by the LEGACY CTE policy,
    * an unfolded `IDENTIFIER(...)` or the string table names of Paimon's table-valued functions,
@@ -180,7 +150,8 @@ object PaimonViewRelations {
       plan: LogicalPlan,
       catalog: SupportView,
       ident: Identifier,
-      options: Map[String, String]): LogicalPlan = {
+      options: Map[String, String],
+      readFiles: Boolean = false): LogicalPlan = {
     if (!resolvesInViewNamespace(options)) {
       return plan
     }
@@ -212,34 +183,26 @@ object PaimonViewRelations {
       case None => catalogManager.isCatalogRegistered(name)
     }
 
-    // A name left as it is can bind a Paimon view of the current catalog, through
-    // PaimonViewResolver, or a table or Spark view (since Spark 4.2, or through extensions) of
-    // the catalog Spark looks it up in: that of the Spark view being resolved, if any, and the
-    // current catalog otherwise. Otherwise Spark reads a file. So the name is left only if none
-    // of these, nor the view's catalog, has a relation so named. In the view's catalog any failed
-    // lookup means none, as in SparkCatalog.loadSparkTable for a file source namespace; elsewhere
-    // only not found does.
-    def isFileTable(nameParts: Seq[String]): Boolean =
-      nameParts.length == 2 && conf.runSQLonFile && isFileSource(nameParts.head, conf) && {
-        val relation = Identifier.of(Array(nameParts.head), nameParts.last)
-        val current = catalogManager.currentCatalog
-        val lookupCatalog =
-          AnalysisContext.get.catalogAndNamespace.headOption.getOrElse(current.name())
-        !hasRelation(catalog, relation, _ => true) &&
-        (lookupCatalog == catalogName || !catalogManager.isCatalogRegistered(lookupCatalog) || {
-          val lookup = catalogManager.catalog(lookupCatalog)
-          !hasTable(lookup, relation, isNotFound) && !hasSparkView(lookup, relation)
-        }) &&
-        (current.name() == catalogName || !hasView(current, relation, isNotFound))
-      }
+    // A name is a file if it starts with a file source, and the view's catalog has no relation
+    // so named. Otherwise a name left as it is could bind a relation of the reader's catalog.
+    def isFile(nameParts: Seq[String]): Boolean =
+      nameParts.length == 2 && conf.runSQLonFile && isFileSource(nameParts.head, conf) &&
+        !hasRelation(catalog, Identifier.of(Array(nameParts.head), nameParts.last))
 
     plan.transformUpWithSubqueries {
       case u: UnresolvedRelation =>
         val nameParts = u.multipartIdentifier
         if (nameParts.length == 1) {
           u.copy(multipartIdentifier = catalogAndNamespace ++ nameParts)
-        } else if (isCatalog(nameParts.head) || isFileTable(nameParts)) {
+        } else if (isCatalog(nameParts.head)) {
           u
+        } else if (isFile(nameParts)) {
+          if (readFiles) {
+            readFile(spark, u).getOrElse(u.copy(multipartIdentifier = catalogName +: nameParts))
+          } else {
+            // A file is no relation of a catalog: no reader's catalog may look it up.
+            LocalRelation()
+          }
         } else {
           u.copy(multipartIdentifier = catalogName +: nameParts)
         }
@@ -272,17 +235,20 @@ object PaimonViewRelations {
       case Some(value) => "true".equalsIgnoreCase(value)
       case None => !deferred && !(allowTempViews && tempViewOf(spark, query).isDefined)
     }
+    // The catalog records come from this statement only, not from the properties of another
+    // view, as in the output of SHOW CREATE VIEW.
+    val userProperties = properties - REFERRED_CATALOGS - DEFAULT_REFERRED_CATALOGS
     val withOption = if (properties.contains(RESOLVE_IN_VIEW_NAMESPACE)) {
-      properties
+      userProperties
     } else {
-      properties + (RESOLVE_IN_VIEW_NAMESPACE -> resolveInViewNamespace.toString)
+      userProperties + (RESOLVE_IN_VIEW_NAMESPACE -> resolveInViewNamespace.toString)
     }
     val viewProperties = if (resolveInViewNamespace) {
       withOption + (REFERRED_CATALOGS -> collectReferredCatalogs(spark, query, viewName))
     } else {
       withOption
     }
-    (qualify(spark, query, catalog, ident, viewProperties), viewProperties)
+    (qualify(spark, query, catalog, ident, viewProperties, readFiles = true), viewProperties)
   }
 
   /**

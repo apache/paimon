@@ -21,6 +21,7 @@ package org.apache.paimon.flink.procedure;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.utils.StringUtils;
+import org.apache.paimon.view.View;
 import org.apache.paimon.view.ViewChange;
 
 import org.apache.flink.table.annotation.ArgumentHint;
@@ -29,6 +30,7 @@ import org.apache.flink.table.annotation.ProcedureHint;
 import org.apache.flink.table.procedure.ProcedureContext;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -59,6 +61,9 @@ public class AlterViewDialectProcedure extends ProcedureBase {
     private static final String SPARK_DIALECT = "spark";
 
     private static final String SPARK_REFERRED_CATALOGS = "spark.view.referred-catalogs";
+
+    private static final String SPARK_DEFAULT_REFERRED_CATALOGS =
+            "spark.view.default-referred-catalogs";
 
     @ProcedureHint(
             argument = {
@@ -108,15 +113,41 @@ public class AlterViewDialectProcedure extends ProcedureBase {
         List<ViewChange> changes = new ArrayList<>();
         changes.add(viewChange);
         if (SPARK_DIALECT.equals(dialect)) {
-            // Spark records the catalogs its query names, which this procedure cannot parse.
-            // Without the record, Spark takes the catalogs registered when the view is read.
-            Map<String, String> options = catalog.getView(identifier).options();
-            if (options != null && options.containsKey(SPARK_REFERRED_CATALOGS)) {
-                changes.add(ViewChange.removeOption(SPARK_REFERRED_CATALOGS));
-            }
+            changes.addAll(sparkReferredCatalogsChanges(catalog.getView(identifier), action));
         }
         catalog.alterView(identifier, changes, false);
         return new String[] {"Success"};
+    }
+
+    /**
+     * Spark records the catalogs its query names, which this procedure cannot parse. A new Spark
+     * query removes the record, so that Spark takes the catalogs registered when the view is read,
+     * and keeps that of the default query apart, as Spark's procedure does. Dropping the Spark
+     * query brings back the record of the default query, or removes the record without one.
+     */
+    private static List<ViewChange> sparkReferredCatalogsChanges(View view, String action) {
+        Map<String, String> options =
+                view.options() == null ? Collections.emptyMap() : view.options();
+        String recorded = options.get(SPARK_REFERRED_CATALOGS);
+        String saved = options.get(SPARK_DEFAULT_REFERRED_CATALOGS);
+        boolean defaultApplies = view.query(SPARK_DIALECT).equals(view.query());
+        List<ViewChange> changes = new ArrayList<>();
+        if ("drop".equals(action)) {
+            if (saved != null) {
+                changes.add(ViewChange.setOption(SPARK_REFERRED_CATALOGS, saved));
+                changes.add(ViewChange.removeOption(SPARK_DEFAULT_REFERRED_CATALOGS));
+            } else if (!defaultApplies && recorded != null) {
+                changes.add(ViewChange.removeOption(SPARK_REFERRED_CATALOGS));
+            }
+            return changes;
+        }
+        if (recorded != null) {
+            if (saved == null && defaultApplies) {
+                changes.add(ViewChange.setOption(SPARK_DEFAULT_REFERRED_CATALOGS, recorded));
+            }
+            changes.add(ViewChange.removeOption(SPARK_REFERRED_CATALOGS));
+        }
+        return changes;
     }
 
     @Override

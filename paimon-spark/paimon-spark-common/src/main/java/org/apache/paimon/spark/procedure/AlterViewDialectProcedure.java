@@ -36,8 +36,9 @@ import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
-import java.util.Optional;
+import java.util.Map;
 
 import static org.apache.spark.sql.types.DataTypes.StringType;
 
@@ -135,8 +136,9 @@ public class AlterViewDialectProcedure extends BaseProcedure {
         List<ViewChange> changes = new ArrayList<>();
         changes.add(viewChange);
         if (SupportView.DIALECT.equals(dialect)) {
-            referredCatalogsChange(paimonCatalog, paimonCatalogName, view, args.getString(1), query)
-                    .ifPresent(changes::add);
+            changes.addAll(
+                    referredCatalogsChanges(
+                            paimonCatalog, paimonCatalogName, view, args.getString(1), query));
         }
         try {
             paimonCatalog.alterView(view, changes, false);
@@ -148,10 +150,12 @@ public class AlterViewDialectProcedure extends BaseProcedure {
 
     /**
      * A view resolving in its namespace records the catalogs its Spark query names, so a new Spark
-     * query records them again, from the catalogs of this session as in {@code CREATE VIEW}.
-     * Dropping the Spark dialect makes the default query apply.
+     * query records them again, from the catalogs of this session as in {@code CREATE VIEW}. The
+     * record of the default query is kept apart while another Spark query applies, because dropping
+     * the Spark dialect makes the default query apply again, and this session may lack its
+     * catalogs. Without such a record, dropping the Spark query removes the record of the view.
      */
-    private Optional<ViewChange> referredCatalogsChange(
+    private List<ViewChange> referredCatalogsChanges(
             Catalog paimonCatalog,
             String paimonCatalogName,
             Identifier view,
@@ -161,18 +165,39 @@ public class AlterViewDialectProcedure extends BaseProcedure {
         try {
             current = paimonCatalog.getView(view);
         } catch (Catalog.ViewNotExistException e) {
-            return Optional.empty();
+            return Collections.emptyList();
         }
         PaimonViewRelations$ relations = PaimonViewRelations$.MODULE$;
         if (!relations.resolvesInViewNamespace(current)) {
-            return Optional.empty();
+            return Collections.emptyList();
         }
-        String queryText = "drop".equals(action) ? current.query() : query;
+        Map<String, String> options =
+                current.options() == null ? Collections.emptyMap() : current.options();
+        String saved = options.get(relations.DEFAULT_REFERRED_CATALOGS());
+        // The record of the view is that of its default query if the Spark query is the same.
+        boolean defaultApplies = current.query(SupportView.DIALECT).equals(current.query());
         String viewName = paimonCatalogName + "." + view.getFullName();
-        return Optional.of(
+        List<ViewChange> changes = new ArrayList<>();
+        if ("drop".equals(action)) {
+            if (saved != null) {
+                changes.add(ViewChange.setOption(relations.REFERRED_CATALOGS(), saved));
+                changes.add(ViewChange.removeOption(relations.DEFAULT_REFERRED_CATALOGS()));
+            } else if (!defaultApplies && options.containsKey(relations.REFERRED_CATALOGS())) {
+                // No record of the default query: reads take the registered catalogs, rather
+                // than the catalogs of this session, which may lack those the query names.
+                changes.add(ViewChange.removeOption(relations.REFERRED_CATALOGS()));
+            }
+            return changes;
+        }
+        String recorded = options.get(relations.REFERRED_CATALOGS());
+        if (saved == null && defaultApplies && recorded != null) {
+            changes.add(ViewChange.setOption(relations.DEFAULT_REFERRED_CATALOGS(), recorded));
+        }
+        changes.add(
                 ViewChange.setOption(
                         relations.REFERRED_CATALOGS(),
-                        relations.referredCatalogsOf(spark(), viewName, queryText)));
+                        relations.referredCatalogsOf(spark(), viewName, query)));
+        return changes;
     }
 
     public static ProcedureBuilder builder() {
