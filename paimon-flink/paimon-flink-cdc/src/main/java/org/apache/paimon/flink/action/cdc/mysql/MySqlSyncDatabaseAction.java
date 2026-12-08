@@ -24,6 +24,7 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.flink.action.Action;
 import org.apache.paimon.flink.action.cdc.CdcActionCommonUtils;
 import org.apache.paimon.flink.action.cdc.CdcSourceRecord;
+import org.apache.paimon.flink.action.cdc.ComputedColumnUtils;
 import org.apache.paimon.flink.action.cdc.SyncDatabaseActionBase;
 import org.apache.paimon.flink.action.cdc.SyncJobHandler;
 import org.apache.paimon.flink.action.cdc.TableNameConverter;
@@ -43,7 +44,6 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -137,25 +137,28 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
         TableNameConverter tableNameConverter =
                 new TableNameConverter(
                         caseSensitive, mergeShards, tablePrefix, tableSuffix, tableMapping);
+
+        // DML records of MySQL carry no schema, so computed columns must be part of the tables
+        // created below. Resolve them first and reject unsupported ones before any table is
+        // created.
+        resolveComputedColumns();
+        for (JdbcTableInfo tableInfo : jdbcTableInfos) {
+            Schema fromMySql = buildPaimonSchema(tableInfo, tableNameConverter);
+            ComputedColumnUtils.validateMetadataComputedColumns(
+                    computedColumns,
+                    fromMySql.primaryKeys(),
+                    tableInfo.schema().fields(),
+                    metadataConverters,
+                    caseSensitive);
+        }
+
         for (JdbcTableInfo tableInfo : jdbcTableInfos) {
             Identifier identifier =
                     Identifier.create(
                             database,
                             tableNameConverter.convert("", tableInfo.toPaimonTableName()));
             FileStoreTable table;
-            Schema fromMySql =
-                    CdcActionCommonUtils.buildPaimonSchema(
-                            identifier.getFullName(),
-                            partitionKeys,
-                            primaryKeys,
-                            Collections.emptyList(),
-                            tableConfig(tableInfo.identifiers().get(0).getObjectName()),
-                            tableInfo.schema(),
-                            metadataConverters,
-                            caseSensitive,
-                            false,
-                            true,
-                            this.syncPKeysFromSourceSchema);
+            Schema fromMySql = buildPaimonSchema(tableInfo, tableNameConverter);
             try {
                 table = (FileStoreTable) catalog.getTable(identifier);
                 Supplier<String> errMsg =
@@ -268,5 +271,24 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
     @Override
     protected boolean requirePrimaryKeys() {
         return true;
+    }
+
+    private Schema buildPaimonSchema(
+            JdbcTableInfo tableInfo, TableNameConverter tableNameConverter) {
+        Identifier identifier =
+                Identifier.create(
+                        database, tableNameConverter.convert("", tableInfo.toPaimonTableName()));
+        return CdcActionCommonUtils.buildPaimonSchema(
+                identifier.getFullName(),
+                partitionKeys,
+                primaryKeys,
+                computedColumns,
+                tableConfig(tableInfo.identifiers().get(0).getObjectName()),
+                tableInfo.schema(),
+                metadataConverters,
+                caseSensitive,
+                false,
+                true,
+                this.syncPKeysFromSourceSchema);
     }
 }

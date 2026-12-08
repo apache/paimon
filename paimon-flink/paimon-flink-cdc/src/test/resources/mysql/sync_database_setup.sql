@@ -496,6 +496,19 @@ CREATE TABLE t2 (
 );
 
 -- ################################################################################
+--  testMetadataColumnNamedLikePhysicalColumnRejectedBeforeCreatingTables
+-- ################################################################################
+
+CREATE DATABASE metadata_column_collision;
+USE metadata_column_collision;
+
+CREATE TABLE t1 (
+    k INT,
+    database_name VARCHAR(10),
+    PRIMARY KEY (k)
+);
+
+-- ################################################################################
 --  testSpecifyKeys
 -- ################################################################################
 

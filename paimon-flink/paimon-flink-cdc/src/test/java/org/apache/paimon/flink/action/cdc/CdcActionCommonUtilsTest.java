@@ -91,10 +91,42 @@ class CdcActionCommonUtilsTest {
                         false,
                         false,
                         false,
-                        false);
+                        false,
+                        true);
 
         assertThat(schema.fields())
                 .extracting(DataField::name)
                 .containsOnlyOnce("__kafka_timestamp");
+    }
+
+    @Test
+    void testRawSourceSchemaRejectsFieldNamedLikeMetadataColumn() {
+        // Raw JDBC schemas keep collision detection: the parser would overwrite the physical
+        // column with the metadata value.
+        Schema sourceSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("database_name", DataTypes.VARCHAR(10))
+                        .build();
+
+        assertThatThrownBy(
+                        () ->
+                                CdcActionCommonUtils.buildPaimonSchema(
+                                        "orders",
+                                        Collections.emptyList(),
+                                        Collections.emptyList(),
+                                        Collections.emptyList(),
+                                        Collections.emptyMap(),
+                                        sourceSchema,
+                                        new CdcMetadataConverter[] {
+                                            new CdcMetadataConverter.DatabaseNameConverter()
+                                        },
+                                        false,
+                                        false,
+                                        false,
+                                        false))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("duplicate columns")
+                .hasMessageContaining("database_name");
     }
 }

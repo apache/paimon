@@ -182,24 +182,29 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
 
     public SyncDatabaseActionBase withComputedColumnArgs(List<String> computedColumnArgs) {
         // Defer building the computed columns: when synchronizing a whole database the physical
-        // fields are unknown at configuration time. They are built in recordParse(), where the
-        // metadata converters are available, so expressions can reference metadata columns.
+        // fields are unknown at configuration time. They are built by resolveComputedColumns(),
+        // where the metadata converters are available.
         this.computedColumnArgs = new ArrayList<>(computedColumnArgs);
         return this;
     }
 
-    @Override
-    protected FlatMapFunction<CdcSourceRecord, RichCdcMultiplexRecord> recordParse() {
-        // Physical fields are unknown when synchronizing a whole database, but metadata columns
-        // are available here, so computed columns referencing them can be resolved. The empty
-        // physical field list is intentional: referenced fields are validated against metadata
-        // columns and previously defined computed columns only.
+    /**
+     * Builds the computed columns from metadata columns and computed columns defined earlier. No
+     * source table is known yet, so physical fields cannot be referenced.
+     */
+    protected void resolveComputedColumns() {
         this.computedColumns =
                 buildComputedColumns(
                         computedColumnArgs,
                         Collections.emptyList(),
                         metadataConverters,
                         caseSensitive);
+    }
+
+    @Override
+    protected FlatMapFunction<CdcSourceRecord, RichCdcMultiplexRecord> recordParse() {
+        // Resolve here again: callers may configure the action and ask for the parser directly.
+        resolveComputedColumns();
         return syncJobHandler.provideRecordParser(
                 this.computedColumns, typeMapping, metadataConverters);
     }
@@ -214,6 +219,8 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
 
     @Override
     protected EventParser.Factory<RichCdcMultiplexRecord> buildEventParserFactory() {
+        // The schema builder validates the computed columns of each discovered table.
+        resolveComputedColumns();
         NewTableSchemaBuilder schemaBuilder =
                 new NewTableSchemaBuilder(
                         tableConfig,
@@ -221,6 +228,7 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
                         caseSensitive,
                         partitionKeys,
                         primaryKeys,
+                        computedColumns,
                         requirePrimaryKeys(),
                         syncPKeysFromSourceSchema,
                         partitionKeyMultiple,

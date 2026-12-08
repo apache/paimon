@@ -160,6 +160,10 @@ public class CdcActionCommonUtils {
                 : origin.stream().map(s -> s.toLowerCase(Locale.ROOT)).collect(Collectors.toList());
     }
 
+    /**
+     * Builds a Paimon schema from a raw source schema. Metadata columns are appended and must not
+     * collide with source fields, computed columns or other metadata columns.
+     */
     public static Schema buildPaimonSchema(
             String tableName,
             List<String> specifiedPartitionKeys,
@@ -172,6 +176,43 @@ public class CdcActionCommonUtils {
             boolean strictlyCheckSpecified,
             boolean requirePrimaryKeys,
             boolean syncPKeysFromSourceSchema) {
+        return buildPaimonSchema(
+                tableName,
+                specifiedPartitionKeys,
+                specifiedPrimaryKeys,
+                computedColumns,
+                tableConfig,
+                sourceSchema,
+                metadataConverters,
+                caseSensitive,
+                strictlyCheckSpecified,
+                requirePrimaryKeys,
+                syncPKeysFromSourceSchema,
+                false);
+    }
+
+    /**
+     * Builds a Paimon schema from a source schema.
+     *
+     * @param sourceSchemaContainsMetadata whether {@code sourceSchema} was produced by a record
+     *     parser that already appended the configured metadata columns. They are not appended a
+     *     second time. Pass {@code false} for raw JDBC schemas: a physical column named like a
+     *     metadata column must be rejected, because the parsers overwrite such a column with the
+     *     metadata value.
+     */
+    public static Schema buildPaimonSchema(
+            String tableName,
+            List<String> specifiedPartitionKeys,
+            List<String> specifiedPrimaryKeys,
+            List<ComputedColumn> computedColumns,
+            Map<String, String> tableConfig,
+            Schema sourceSchema,
+            CdcMetadataConverter[] metadataConverters,
+            boolean caseSensitive,
+            boolean strictlyCheckSpecified,
+            boolean requirePrimaryKeys,
+            boolean syncPKeysFromSourceSchema,
+            boolean sourceSchemaContainsMetadata) {
         Schema.Builder builder = Schema.newBuilder();
 
         // options
@@ -197,9 +238,7 @@ public class CdcActionCommonUtils {
         for (CdcMetadataConverter metadataConverter : metadataConverters) {
             String metadataColumnName =
                     toLowerCaseIfNeed(metadataConverter.columnName(), caseSensitive);
-            // The source schema produced by the record parsers already contains metadata
-            // columns. Skip them here to avoid duplicate fields.
-            if (allFieldNames.contains(metadataColumnName)) {
+            if (sourceSchemaContainsMetadata && allFieldNames.contains(metadataColumnName)) {
                 continue;
             }
             allFieldNames.add(metadataColumnName);

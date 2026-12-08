@@ -1368,6 +1368,77 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
 
     @Test
     @Timeout(60)
+    public void testMetadataColumnNamedLikePhysicalColumnRejectedBeforeCreatingTables()
+            throws Exception {
+        // The metadata_column_collision database is created by mysql/sync_database_setup.sql.
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "metadata_column_collision");
+
+        // The parser would overwrite the physical column with the metadata value, so the
+        // collision must be rejected before any table is created.
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMetadataColumn(Collections.singletonList("database_name"))
+                        .build();
+
+        assertThatThrownBy(() -> action.withStreamExecutionEnvironment(env).build())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("duplicate columns")
+                .hasMessageContaining("database_name");
+        assertTableNotExists("t1");
+    }
+
+    @Test
+    @Timeout(60)
+    public void testMetadataComputedColumnRejectedBeforeCreatingTables() throws Exception {
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "metadata");
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMetadataColumn(Collections.singletonList("op_ts"))
+                        .withComputedColumnArgs(
+                                Collections.singletonList("dt=date_format(op_ts,yyyy-MM-dd)"))
+                        .withPartitionKeys("dt")
+                        .build();
+
+        // MySQL tables have primary keys, and op_ts differs between the insert and the delete
+        // of a row, so dt must not become a key or a partition.
+        assertThatThrownBy(() -> action.withStreamExecutionEnvironment(env).build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Computed column 'dt'")
+                .hasMessageContaining("only supported for append-only tables");
+        assertTableNotExists("t1", "t2");
+    }
+
+    @Test
+    @Timeout(60)
+    public void testMetadataComputedColumnInCreatedTableSchema() throws Exception {
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "metadata");
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withTableConfig(getBasicTableConfig())
+                        .withMetadataColumn(Collections.singletonList("op_ts"))
+                        .withComputedColumnArgs(
+                                Collections.singletonList("dt=date_format(op_ts,yyyy-MM-dd)"))
+                        .withPartitionKeys("dt")
+                        .build();
+        action.syncPKeysFromSourceSchema(false);
+
+        action.withStreamExecutionEnvironment(env).build();
+
+        for (String tableName : Arrays.asList("t1", "t2")) {
+            FileStoreTable table =
+                    (FileStoreTable) catalog.getTable(new Identifier(database, tableName));
+            // DML records of MySQL carry no schema, so dt must exist right after creation.
+            assertThat(table.schema().fieldNames()).containsExactly("k", "v1", "dt", "op_ts");
+            assertThat(table.partitionKeys()).containsExactly("dt");
+            assertThat(table.primaryKeys()).isEmpty();
+        }
+    }
+
+    @Test
+    @Timeout(60)
     public void testMetadataColumns() throws Exception {
         Map<String, String> mySqlConfig = getBasicMySqlConfig();
         mySqlConfig.put("database-name", "metadata");

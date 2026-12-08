@@ -169,8 +169,10 @@ partition from the Kafka record timestamp:
 The metadata timestamp is a `TIMESTAMP_LTZ(3)`, so this expression does not use an epoch precision
 argument. A missing metadata value produces a null computed value.
 
-Source fields and earlier computed columns take precedence over equally named metadata when
-resolving expression inputs. Use a metadata prefix such as `__kafka_` to avoid ambiguous names.
+Metadata columns share the namespace of source fields. When the event contains a field with the
+same name as a metadata column, the metadata value replaces that field's value in the parsed
+record, so a computed column reading it is metadata-based and is rejected for tables with primary
+keys. Use a metadata prefix such as `__kafka_` to avoid ambiguous names.
 
 Computed columns based on metadata are rejected when the target has primary keys, including keys
 inferred from the source. Values such as the Kafka record timestamp can change between inserts,
@@ -271,7 +273,9 @@ and use the prefixed name in `--computed_column`:
 ```
 
 Physical fields are not known until a source table is discovered, so computed columns can only
-reference metadata columns and computed columns defined earlier in the same action.
+reference metadata columns and computed columns defined earlier in the same action. A discovered
+table with primary keys rejects such a computed column, because a metadata value can differ
+between the insert and the delete of the same row.
 
 See [Compute columns from Kafka metadata](#table-compute-columns-from-kafka-metadata) under
 Synchronizing Tables for expression rules and metadata value semantics.
