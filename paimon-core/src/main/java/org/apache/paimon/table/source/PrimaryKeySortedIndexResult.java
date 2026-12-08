@@ -58,7 +58,7 @@ public class PrimaryKeySortedIndexResult implements GlobalIndexSplitResult {
 
             Optional<GlobalIndexResult> result = evaluatedFile.result();
             if (!result.isPresent()) {
-                converted.add(toSingleFileSplit(file));
+                converted.add(toSingleFileSplit(file, true));
                 continue;
             }
 
@@ -72,9 +72,9 @@ public class PrimaryKeySortedIndexResult implements GlobalIndexSplitResult {
                         "Primary-key sorted index returned an invalid row position for data file "
                                 + "{}; falling back to a raw scan for this file.",
                         file.dataFile().fileName());
-                converted.add(toSingleFileSplit(file));
+                converted.add(toSingleFileSplit(file, true));
             } else {
-                converted.add(new IndexedSplit(toSingleFileSplit(file), ranges, null));
+                converted.add(new IndexedSplit(toSingleFileSplit(file, false), ranges, null));
             }
         }
         this.splits = Collections.unmodifiableList(converted);
@@ -96,7 +96,8 @@ public class PrimaryKeySortedIndexResult implements GlobalIndexSplitResult {
                 "Primary-key sorted-index results use physical file positions, not global row ids.");
     }
 
-    private static DataSplit toSingleFileSplit(PrimaryKeySortedIndexScan.FilePlan file) {
+    private static DataSplit toSingleFileSplit(
+            PrimaryKeySortedIndexScan.FilePlan file, boolean rawConvertible) {
         DataSplit source = file.sourceSplit();
         DataSplit.Builder builder =
                 DataSplit.builder()
@@ -107,7 +108,7 @@ public class PrimaryKeySortedIndexResult implements GlobalIndexSplitResult {
                         .withTotalBuckets(source.totalBuckets())
                         .withDataFiles(Collections.singletonList(file.dataFile()))
                         .isStreaming(false)
-                        .rawConvertible(false);
+                        .rawConvertible(rawConvertible);
         if (source.deletionFiles().isPresent()) {
             builder.withDataDeletionFiles(
                     Collections.singletonList(source.deletionFiles().get().get(file.fileIndex())));

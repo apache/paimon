@@ -93,6 +93,7 @@ public class FileStoreSourceMetricsTest {
         scanMetricGroup =
                 context.metricGroup()
                         .addGroup("paimon")
+                        .addGroup("database", table.identifier().getDatabaseName())
                         .addGroup("table", table.name())
                         .addGroup("scan");
         enumeratorMetricGroup = context.metricGroup();

@@ -104,6 +104,7 @@ abstract class AbstractFileStore<T> implements FileStore<T> {
     protected final SchemaManager schemaManager;
     protected final TableSchema schema;
     protected final String tableName;
+    protected final Identifier tableIdentifier;
     protected final CoreOptions options;
     protected final RowType partitionType;
     protected final CatalogEnvironment catalogEnvironment;
@@ -116,14 +117,15 @@ abstract class AbstractFileStore<T> implements FileStore<T> {
             FileIO fileIO,
             SchemaManager schemaManager,
             TableSchema schema,
-            String tableName,
+            Identifier tableIdentifier,
             CoreOptions options,
             RowType partitionType,
             CatalogEnvironment catalogEnvironment) {
         this.fileIO = fileIO;
         this.schemaManager = schemaManager;
         this.schema = schema;
-        this.tableName = tableName;
+        this.tableName = tableIdentifier.getObjectName();
+        this.tableIdentifier = tableIdentifier;
         this.options = options;
         this.partitionType = partitionType;
         this.catalogEnvironment = catalogEnvironment;

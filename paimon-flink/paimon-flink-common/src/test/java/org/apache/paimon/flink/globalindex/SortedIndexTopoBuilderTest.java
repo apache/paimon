@@ -27,7 +27,6 @@ import org.apache.paimon.data.serializer.BinaryRowSerializer;
 import org.apache.paimon.flink.globalindex.SortedIndexTopoBuilder.SortedBuildTask;
 import org.apache.paimon.flink.utils.InternalTypeInfo;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
-import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.sorted.NullBitmapBuffer;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
@@ -43,6 +42,8 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
@@ -64,7 +65,6 @@ import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.junit.jupiter.api.Test;
 
-import java.io.Closeable;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -73,7 +73,10 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
+import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_BUILD_MAX_PARALLELISM;
+import static org.apache.paimon.globalindex.sorted.SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM;
 import static org.apache.paimon.globalindex.sorted.SortedIndexOptions.SORTED_INDEX_NULL_BITMAP_SHUFFLE_ENABLED;
+import static org.apache.paimon.globalindex.sorted.SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -89,15 +92,14 @@ public class SortedIndexTopoBuilderTest {
         String column = "_SORTED_INDEX_NULL_BITMAP";
         RowType source =
                 SpecialFields.rowTypeWithRowId(
-                        RowType.of(
-                                new org.apache.paimon.types.DataField(0, column, DataTypes.INT())));
+                        RowType.of(new DataField(0, column, DataTypes.INT())));
         Method normalize =
                 SortedIndexTopoBuilder.class.getDeclaredMethod(
                         "normalizedReadType",
                         RowType.class,
                         String.class,
                         String.class,
-                        org.apache.paimon.types.DataType.class);
+                        DataType.class);
         normalize.setAccessible(true);
         RowType type = (RowType) normalize.invoke(null, source, "task", column, DataTypes.INT());
         assertThat(type.getFieldNames())
@@ -222,13 +224,35 @@ public class SortedIndexTopoBuilderTest {
         assertThat(sortRow.getFixedLengthPartSize()).isEqualTo(56);
     }
 
+    @Test
+    public void testRTreeUsesTheSameParallelismLimitAsBTree() throws Exception {
+        Options options = new Options();
+        options.set(GLOBAL_INDEX_BUILD_MAX_PARALLELISM, 1);
+        options.set(SORTED_INDEX_BUILD_MAX_PARALLELISM, 3);
+        options.set(SORTED_INDEX_RECORDS_PER_FILE, 2L);
+
+        Transformation<?> btree = buildScalarTopology(options);
+        Transformation<?> rtree = buildSortedTopology(options, "rtree", DataTypes.GEOMETRY());
+        assertThat(findTransformation(btree, "write-sorted-index").getParallelism()).isEqualTo(3);
+        Transformation<?> rtreeShardBuild = findTransformation(rtree, "Build R-tree Shard");
+        assertThat(rtreeShardBuild).isNotNull();
+        assertThat(rtreeShardBuild.getParallelism()).isEqualTo(3);
+        assertThat(findTransformation(rtree, "ASSIGN RANGE INDEX")).isNull();
+    }
+
     private Transformation<?> buildScalarTopology(Options options) throws Exception {
-        RowType rowType =
-                RowType.of(new org.apache.paimon.types.DataField(0, "id", DataTypes.INT()));
+        return buildSortedTopology(options, "btree", DataTypes.INT());
+    }
+
+    private Transformation<?> buildSortedTopology(Options options, String indexType, DataType type)
+            throws Exception {
+        RowType rowType = RowType.of(new DataField(0, "id", type));
         FileStoreTable table = mock(FileStoreTable.class, withSettings().serializable());
         ReadBuilder readBuilder = mock(ReadBuilder.class, withSettings().serializable());
         when(table.rowType()).thenReturn(rowType);
-        when(table.coreOptions()).thenReturn(new CoreOptions(new Options()));
+        Options tableOptions = new Options();
+        tableOptions.set(CoreOptions.DATA_EVOLUTION_ENABLED, true);
+        when(table.coreOptions()).thenReturn(new CoreOptions(tableOptions));
         when(table.partitionKeys()).thenReturn(Collections.emptyList());
         when(table.newReadBuilder()).thenReturn(readBuilder);
         when(readBuilder.withReadType(SpecialFields.rowTypeWithRowId(rowType)))
@@ -274,7 +298,7 @@ public class SortedIndexTopoBuilderTest {
                         () -> scanner,
                         table,
                         Collections.singletonList(Collections.singletonList("id")),
-                        "btree",
+                        indexType,
                         null,
                         options)
                 .get()
@@ -300,9 +324,7 @@ public class SortedIndexTopoBuilderTest {
         long start = 1L << 33;
         Range range = new Range(start, start + 100);
         SortedGlobalIndexWriter writer = mock(SortedGlobalIndexWriter.class);
-        GlobalIndexSingleColumnWriter underlying = mock(GlobalIndexSingleColumnWriter.class);
-        SortedSingleColumnIndexWriter taskWriter =
-                SortedSingleColumnIndexWriter.forSourceRowCount(101, underlying);
+        SortedSingleColumnIndexWriter taskWriter = mock(SortedSingleColumnIndexWriter.class);
         when(writer.createTaskWriter(range)).thenReturn(taskWriter);
         OneInputStreamOperator<InternalRow, org.apache.paimon.flink.sink.Committable> operator =
                 (OneInputStreamOperator<InternalRow, org.apache.paimon.flink.sink.Committable>)
@@ -336,9 +358,9 @@ public class SortedIndexTopoBuilderTest {
             harness.processElement(new StreamRecord<>(GenericRow.of(0, 7, start + 4, null)));
             verify(writer).createTaskWriter(range);
             for (long i = 0; i < 4; i++) {
-                verify(underlying).write(null, i);
+                verify(taskWriter).write(null, i);
             }
-            verify(underlying).write(7, 4L);
+            verify(taskWriter).write(7, 4L);
         }
     }
 
@@ -358,6 +380,7 @@ public class SortedIndexTopoBuilderTest {
         assertThat(SortedIndexTopoBuilder.supports("bitmap")).isTrue();
         assertThat(SortedIndexTopoBuilder.supports("btree")).isTrue();
         assertThat(SortedIndexTopoBuilder.supports("multivalue")).isTrue();
+        assertThat(SortedIndexTopoBuilder.supports("rtree")).isTrue();
         assertThat(SortedIndexTopoBuilder.supports("fm")).isFalse();
         assertThat(SortedIndexTopoBuilder.supports("inverted")).isFalse();
     }
@@ -393,12 +416,7 @@ public class SortedIndexTopoBuilderTest {
                         0,
                         0,
                         DataTypes.INT());
-        GlobalIndexSingleColumnWriter activeWriter =
-                mock(
-                        GlobalIndexSingleColumnWriter.class,
-                        org.mockito.Mockito.withSettings().extraInterfaces(Closeable.class));
-        SortedSingleColumnIndexWriter taskWriter =
-                SortedSingleColumnIndexWriter.forSourceRowCount(1, activeWriter);
+        SortedSingleColumnIndexWriter taskWriter = mock(SortedSingleColumnIndexWriter.class);
         Field currentWriter = operatorClass.getDeclaredField("currentWriter");
         currentWriter.setAccessible(true);
         currentWriter.set(operator, taskWriter);
@@ -406,7 +424,7 @@ public class SortedIndexTopoBuilderTest {
         Method close = operatorClass.getMethod("close");
         close.invoke(operator);
 
-        verify((Closeable) activeWriter).close();
+        verify(taskWriter).close();
     }
 
     @Test

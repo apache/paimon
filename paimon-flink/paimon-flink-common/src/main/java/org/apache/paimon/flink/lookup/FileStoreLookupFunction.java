@@ -78,6 +78,7 @@ import java.util.stream.IntStream;
 import static org.apache.paimon.CoreOptions.CONTINUOUS_DISCOVERY_INTERVAL;
 import static org.apache.paimon.CoreOptions.LOOKUP_CACHE_ROWS;
 import static org.apache.paimon.CoreOptions.LOOKUP_CONTINUOUS_DISCOVERY_INTERVAL;
+import static org.apache.paimon.CoreOptions.MergeEngine.SPARSE_UPDATE;
 import static org.apache.paimon.flink.FlinkConnectorOptions.LOOKUP_CACHE_MODE;
 import static org.apache.paimon.flink.FlinkConnectorOptions.LOOKUP_DYNAMIC_PARTITION_REFRESH_ASYNC;
 import static org.apache.paimon.flink.FlinkConnectorOptions.LOOKUP_REFRESH_FULL_LOAD_THRESHOLD;
@@ -229,6 +230,7 @@ public class FileStoreLookupFunction implements Serializable, Closeable {
                         && ((FallbackReadFileStoreTable) table).other()
                                 instanceof ChainGroupReadTable;
         if (!isChainTable
+                && table.coreOptions().mergeEngine() != SPARSE_UPDATE
                 && options.get(LOOKUP_CACHE_MODE) == LookupCacheMode.AUTO
                 && new HashSet<>(table.primaryKeys()).equals(new HashSet<>(joinKeys))) {
             if (isRemoteServiceAvailable(table)) {
@@ -311,7 +313,7 @@ public class FileStoreLookupFunction implements Serializable, Closeable {
             return null;
         }
         if (partialLookupMetrics == null) {
-            partialLookupMetrics = new PartialLookupMetrics(metricRegistry, table.name());
+            partialLookupMetrics = new PartialLookupMetrics(metricRegistry, table.identifier());
         }
         return partialLookupMetrics;
     }

@@ -17,13 +17,16 @@
 
 import calendar
 import re
+import struct
 from abc import ABC, ABCMeta, abstractmethod
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, time
+from functools import partial
 from decimal import Decimal
 from numbers import Real
 from typing import Any, ClassVar, Dict, List, Optional, Sequence, cast
 
+import pandas
 import pyarrow
 from pyarrow import compute as pyarrow_compute
 from pyarrow import dataset as pyarrow_dataset
@@ -33,10 +36,18 @@ from pypaimon.common.decimal_arrow_predicate import (
     decimal_arrow_expression,
 )
 from pypaimon.manifest.schema.simple_stats import SimpleStats
+from pypaimon.schema.data_types import ArrayType, AtomicType, PyarrowFieldParser
 from pypaimon.table.row.internal_row import InternalRow
 
 
+_TIMESTAMP_UNIT_SCALE = {'s': 9, 'ms': 6, 'us': 3, 'ns': 0}
+
+
 def _combine_arrow_expressions(expressions, combine):
+    # Callers may use the result for exact row filtering. Even for AND,
+    # a partial expression would require separately evaluating the residual.
+    if any(expression is None for expression in expressions):
+        return None
     while len(expressions) > 1:
         next_level = []
         for index in range(0, len(expressions), 2):
@@ -51,15 +62,26 @@ def _combine_arrow_expressions(expressions, combine):
 
 
 def _timestamp_literal_in_field_units(value, unit):
-    """Express a datetime exactly in column units without a bounded ns cast."""
+    """Express a timestamp literal exactly in column units without a bounded ns cast."""
     if value is None:
         return None
-    micros = calendar.timegm(value.timetuple()) * 1000000 + value.microsecond
-    offset = value.utcoffset()
-    if offset is not None:
-        micros -= (offset.days * 86400 + offset.seconds) * 1000000 + offset.microseconds
-    nanos = micros * 1000 + getattr(value, 'nanosecond', 0)
-    scale = {'s': 9, 'ms': 6, 'us': 3, 'ns': 0}[unit]
+    if isinstance(value, pyarrow.TimestampScalar):
+        if not value.is_valid:
+            return None
+        nanos = value.value * 10 ** _TIMESTAMP_UNIT_SCALE[value.type.unit]
+    else:
+        # timetuple() also calls dst(), which a fixed-offset tzinfo need not supply.
+        seconds = calendar.timegm((value.year, value.month, value.day, value.hour, value.minute, value.second))
+        micros = seconds * 1000000 + value.microsecond
+        offset = value.utcoffset()
+        if offset is not None:
+            micros -= (offset.days * 86400 + offset.seconds) * 1000000 + offset.microseconds
+        # Some datetime subclasses include the microseconds in their nanosecond attribute.
+        nanos = micros * 1000 + (getattr(value, 'nanosecond', 0) % 1000)
+    scale = _TIMESTAMP_UNIT_SCALE[unit]
+    ticks, remainder = divmod(nanos, 10 ** scale)
+    if not remainder:
+        return ticks
     return Decimal((int(nanos < 0), tuple(int(digit) for digit in str(abs(nanos))), -scale))
 
 
@@ -83,6 +105,8 @@ class Predicate:
             field_path=self.field_path)
 
     def new_literals(self, literals: List[Any]):
+        if isinstance(self.literals, ArrayLiterals):
+            literals = ArrayLiterals(self.field, self.literals.column_type, literals)
         return Predicate(
             method=self.method,
             index=self.index,
@@ -108,6 +132,9 @@ class Predicate:
             return all(p.test_by_simple_stats(stat, row_count) for p in self.literals)
         if self.method == 'or':
             return any(p.test_by_simple_stats(stat, row_count) for p in self.literals)
+        if self.method in ARRAY_METHODS:
+            # Column bounds do not describe individual array elements.
+            return True
         if self.field_path and len(self.field_path) > 1:
             # Parent ROW stats do not describe a nested field transform.
             return True
@@ -592,6 +619,20 @@ class IsNotNull(Tester):
         return val.is_valid()
 
 
+class IsNaN(Tester):
+    name = "isNaN"
+
+    def test_by_value(self, val, literals) -> bool:
+        return _is_nan(val)
+
+    def test_by_stats(self, min_v, max_v, literals) -> bool:
+        # Finite bounds can omit NaN values.
+        return True
+
+    def test_by_arrow(self, val, literals):
+        return None
+
+
 class NotBetween(Tester):
     name = "notBetween"
     literal_arity = 2
@@ -615,6 +656,7 @@ class NotBetween(Tester):
 class Like(Tester):
     name = "like"
     literal_arity = 1
+    negated = False
 
     @staticmethod
     def _sql_like_to_regex(pattern: str, escape_char: str = '\\') -> str:
@@ -652,10 +694,117 @@ class Like(Tester):
         if not isinstance(val, str):
             return False
         pattern = self._sql_like_to_regex(str(literals[0]))
-        return bool(re.fullmatch(pattern, val))
+        matches = re.fullmatch(pattern, val) is not None
+        return not matches if self.negated else matches
 
     def test_by_stats(self, min_v, max_v, literals) -> bool:
         return not _null_literal(literals)
 
     def test_by_arrow(self, val, literals) -> bool:
         return True
+
+
+class NotLike(Like):
+    name = "notLike"
+    negated = True
+
+
+ARRAY_METHODS = frozenset(('arrayContains', 'arraysOverlap', 'arrayContainsAll'))
+
+
+def _array_element_key(value, float_format=None):
+    if value is None:
+        return None
+    if float_format or isinstance(value, float):
+        # Java Float/Double.compare canonicalizes NaNs and distinguishes signed zeros.
+        try:
+            return struct.pack(float_format or '>d', float('nan') if value != value else value)
+        except (OverflowError, struct.error):
+            return struct.pack(float_format or '>d', float('-inf') if value < 0 else float('inf'))
+    if isinstance(value, pyarrow.TimestampScalar):
+        return value.type.tz is not None, _timestamp_literal_in_field_units(value, 'ns')
+    if isinstance(value, datetime):
+        # Compare instants across time zones, including repeated local times.
+        aware = value.utcoffset() is not None
+        if isinstance(value, pandas.Timestamp):
+            value = pyarrow.scalar(value.asm8)
+        return aware, _timestamp_literal_in_field_units(value, 'ns')
+    return bytes(value) if isinstance(value, bytearray) else value
+
+
+class ArrayLiterals(list):
+    """Typed literals and their lookup keys, prepared once by the builder."""
+
+    def __init__(self, field, column_type, literals):
+        if not isinstance(column_type, ArrayType):
+            raise ValueError("Expected an ARRAY field for {!r}, got {}".format(field, column_type))
+        element = column_type.element
+        if not isinstance(element, AtomicType) or element.type.upper() in ('BLOB', 'VARIANT'):
+            raise ValueError("Unsupported ARRAY element type {} for {!r}".format(element, field))
+        self.column_type = column_type
+        element_type = PyarrowFieldParser.from_paimon_type(element)
+        self.key = _array_element_key
+        if pyarrow.types.is_floating(element_type):
+            float_format = '>f' if pyarrow.types.is_float32(element_type) else '>d'
+            self.key = partial(_array_element_key, float_format=float_format)
+        if isinstance(literals, (str, bytes, bytearray)):
+            raise TypeError("Expected a sequence of element literals for {!r}".format(field))
+        super().__init__(bytes(v) if isinstance(v, bytearray) else v for v in literals)
+        for i, value in enumerate(self):
+            if value is not None and not self._valid_literal(element_type, value):
+                raise ValueError("Invalid literal at position {} for {!r} ({}): {!r}".format(
+                    i, field, column_type, value))
+        self.keys = frozenset(self.key(v) for v in self)
+
+    @staticmethod
+    def _valid_literal(t, value):
+        if pyarrow.types.is_timestamp(t):
+            if isinstance(value, pyarrow.TimestampScalar):
+                return value.is_valid and (value.type.tz is None) == (t.tz is None)
+            return isinstance(value, datetime) and (value.utcoffset() is None) == (t.tz is None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return pyarrow.types.is_integer(t) or pyarrow.types.is_floating(t) or pyarrow.types.is_decimal(t)
+        if isinstance(value, float):
+            return pyarrow.types.is_floating(t)
+        if isinstance(value, Decimal):
+            return pyarrow.types.is_decimal(t) and value.is_finite()
+        if isinstance(value, time):
+            return pyarrow.types.is_time(t) and value.utcoffset() is None
+        return isinstance(value, (bool, str, bytes, date)) and pyarrow.scalar(value).type == t
+
+
+class ArrayContains(Tester):
+    name = 'arrayContains'
+
+    def test_by_value(self, val, literals) -> bool:
+        if val is None:
+            return False
+        if isinstance(val, (str, bytes, bytearray, dict)) or not hasattr(val, '__iter__'):
+            raise ValueError("Expected an ARRAY value for membership filtering")
+        if isinstance(literals, ArrayLiterals):
+            key, keys = literals.key, literals.keys
+        else:
+            key = _array_element_key
+            keys = frozenset(map(key, literals))
+        values = (key(v) for v in val if v is not None)
+        return self.matches(values, keys)
+
+    def matches(self, values, keys):
+        return any(value in keys for value in values)
+
+    def test_by_stats(self, min_v, max_v, literals) -> bool:
+        return True
+
+    def test_by_arrow(self, val, literals):
+        return None
+
+
+class ArraysOverlap(ArrayContains):
+    name = 'arraysOverlap'
+
+
+class ArrayContainsAll(ArrayContains):
+    name = 'arrayContainsAll'
+
+    def matches(self, values, keys):
+        return not keys or (None not in keys and not keys.difference(values))

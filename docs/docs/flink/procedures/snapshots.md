@@ -99,7 +99,8 @@ To expire changelogs. Argument:
 
 - `max_deletes`: the maximum number of changelogs that can be deleted at once.
 
-- `delete_all`: whether to delete all separated changelogs.
+- `delete_all`: whether to delete all separated changelogs. When true, cannot be combined with
+  `retain_max`, `retain_min`, `older_than` or `max_deletes`.
 
 For Flink 1.19 and later, explicit arguments override table retention options for this invocation
 without changing the stored table options. Omitted arguments use the table options:
@@ -108,12 +109,12 @@ without changing the stored table options. Omitted arguments use the table optio
 Unset changelog retention options follow the corresponding snapshot retention options.
 This also applies to the `expire_changelogs` Flink action. Calling with only a table identifier
 therefore expires changelogs according to the table's retention policy. An explicitly supplied
-`older_than` must not be empty or whitespace-only, including when `delete_all` is true.
+`older_than` must not be empty or whitespace-only.
 
 Previously, omitted arguments used internal defaults instead of table options. Existing calls
 may now expire changelogs that were previously retained, or fail if an explicit maximum conflicts
 with the table's minimum retention. Specify both bounds when overriding them together.
-The `delete_all` path is unchanged and does not use these retention arguments.
+Table retention settings do not prevent using `delete_all` on its own.
 
 **Syntax**
 
@@ -124,8 +125,10 @@ CALL [catalog.]sys.expire_changelogs(
     retain_max => 'retain_max',
     retain_min => 'retain_min',
     older_than => 'older_than',
-    max_deletes => 'max_deletes',
-    delete_all => 'delete_all');
+    max_deletes => 'max_deletes');
+
+-- Or delete all separated changelogs
+CALL [catalog.]sys.expire_changelogs(`table` => 'identifier', delete_all => true);
 
 -- Use indexed argument
 -- for Flink 1.18

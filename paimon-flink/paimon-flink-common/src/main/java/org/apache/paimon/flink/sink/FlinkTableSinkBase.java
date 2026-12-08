@@ -49,6 +49,8 @@ import org.apache.flink.types.RowKind;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -177,6 +179,10 @@ public abstract class FlinkTableSinkBase
                     table);
         }
 
+        int[] sparseUpdateColumns =
+                conf.get(MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE
+                        ? sparseUpdateColumns(context)
+                        : null;
         // Do not sink to log store when overwrite mode
         return new PaimonDataStreamSinkProvider(
                 (dataStream) -> {
@@ -206,7 +212,8 @@ public abstract class FlinkTableSinkBase
                         }
                         input = generated;
                     }
-                    FlinkSinkBuilder builder = createSinkBuilder();
+                    FlinkSinkBuilder builder =
+                            createSinkBuilder().withSparseUpdateColumns(sparseUpdateColumns);
                     builder.forRowData(
                             new DataStream<>(
                                     input.getExecutionEnvironment(), input.getTransformation()));
@@ -226,6 +233,28 @@ public abstract class FlinkTableSinkBase
                 },
                 name,
                 table);
+    }
+
+    @Nullable
+    private int[] sparseUpdateColumns(Context context) {
+        int[][] targets = context.getTargetColumns().orElse(null);
+        if (targets == null) {
+            return null;
+        }
+        List<String> catalogColumns =
+                this.context.getCatalogTable().getResolvedSchema().getColumnNames();
+        Set<String> supplied = new HashSet<>(staticPartitions.keySet());
+        for (int[] target : targets) {
+            supplied.add(catalogColumns.get(target[0]));
+        }
+        // Flink pads and reorders the runtime row to the physical table schema. Keep that
+        // layout for routing and project the supplied columns when the writer consumes it.
+        List<String> physicalColumns = table.rowType().getFieldNames();
+        int[] projection =
+                IntStream.range(0, physicalColumns.size())
+                        .filter(i -> supplied.contains(physicalColumns.get(i)))
+                        .toArray();
+        return projection.length == physicalColumns.size() ? null : projection;
     }
 
     private int[] columnsToGenerate(Context context, Options conf) {

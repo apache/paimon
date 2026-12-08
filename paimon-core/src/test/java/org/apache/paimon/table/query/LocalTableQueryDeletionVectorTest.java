@@ -29,11 +29,15 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.DeletionVectorsIndexFile;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
@@ -48,9 +52,16 @@ import org.apache.paimon.types.RowKind;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -255,6 +266,92 @@ public class LocalTableQueryDeletionVectorTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSequenceLookupCompaction(boolean oldFileUsesSequence) throws Exception {
+        Map<String, String> enableSequenceLookup =
+                Collections.singletonMap(
+                        CoreOptions.LOOKUP_REMOTE_POSITION_AND_SEQUENCE_ENABLED.key(), "true");
+        FileStoreTable table =
+                createTable(
+                        Schema.newBuilder()
+                                .column("k", DataTypes.INT())
+                                .column("v", DataTypes.INT())
+                                .column("tie", DataTypes.INT())
+                                .column("seq", DataTypes.INT())
+                                .primaryKey("k")
+                                .option(CoreOptions.BUCKET.key(), "1")
+                                .option(CoreOptions.WRITE_ONLY.key(), "true")
+                                .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true")
+                                .option(CoreOptions.LOOKUP_REMOTE_FILE_ENABLED.key(), "true")
+                                .option(CoreOptions.SEQUENCE_FIELD.key(), "seq,tie")
+                                .options(
+                                        oldFileUsesSequence
+                                                ? enableSequenceLookup
+                                                : Collections.emptyMap())
+                                .build());
+        BatchWriteBuilder updates = table.newBatchWriteBuilder();
+        try (IOManager io = IOManager.create(tempDir.toString());
+                BatchTableWrite updateWriter = updates.newWrite();
+                BatchTableCommit updateCommit = updates.newCommit()) {
+            // Start both writers at the same snapshot so key 0 also ties on internal sequence.
+            updateWriter.write(GenericRow.of(0, 99, 0, 10));
+            updateWriter.write(GenericRow.of(2, 22, 1, 10));
+            updateWriter.write(GenericRow.ofKind(RowKind.DELETE, 1, 1, 0, 10));
+
+            // Keep the base file large enough to stay outside the next compaction.
+            GenericRow[] rows = new GenericRow[1024];
+            for (int i = 0; i < rows.length; i++) {
+                rows[i] = GenericRow.of(i, i, 0, 10);
+            }
+            write(table, rows);
+            compact(table, io, true);
+            DataFileMeta old =
+                    table.newSnapshotReader().read().dataSplits().get(0).dataFiles().get(0);
+            updateCommit.commit(updateWriter.prepareCommit());
+            compact(table, io, false);
+
+            catalog.alterTable(
+                    identifier, SchemaChange.addColumn("note", DataTypes.STRING()), false);
+            Set<String> opened = ConcurrentHashMap.newKeySet();
+            FileStoreTable evolved = trackOpenedFiles(table, opened).copy(enableSequenceLookup);
+            // The lower sequence can reinsert deleted key 1 but cannot replace live key 3.
+            write(evolved, GenericRow.of(1, 77, 0, 9, null), GenericRow.of(3, 99, 1, 9, null));
+            compact(evolved, io, false);
+            String lookupFile = old.extraFiles().get(0);
+            if (oldFileUsesSequence) {
+                assertThat(lookupFile).contains(".position-and-sequence-");
+                assertThat(opened).contains(lookupFile).doesNotContain(old.fileName());
+            } else {
+                assertThat(lookupFile).contains(".position-and-value.");
+                assertThat(opened).contains(old.fileName()).doesNotContain(lookupFile);
+            }
+
+            List<GenericRow> result = new ArrayList<>();
+            evolved.newRead()
+                    .createReader(evolved.newScan().plan())
+                    .filter(row -> row.getInt(0) < 4)
+                    .forEachRemaining(
+                            row -> result.add(GenericRow.of(row.getInt(0), row.getInt(1))));
+            assertThat(result)
+                    .containsExactlyInAnyOrder(
+                            GenericRow.of(0, 0), GenericRow.of(1, 77),
+                            GenericRow.of(2, 22), GenericRow.of(3, 3));
+        }
+    }
+
+    private FileStoreTable trackOpenedFiles(FileStoreTable table, Set<String> opened) {
+        LocalFileIO fileIO =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        opened.add(path.getName());
+                        return super.newInputStream(path);
+                    }
+                };
+        return FileStoreTableFactory.create(fileIO, table.location());
+    }
+
     private FileStoreTable createTable() throws Exception {
         return createTable(
                 Schema.newBuilder()
@@ -294,11 +391,13 @@ public class LocalTableQueryDeletionVectorTest {
         return query.lookup(BinaryRow.EMPTY_ROW, 0, GenericRow.of(key));
     }
 
-    private void write(FileStoreTable table, GenericRow row) throws Exception {
+    private void write(FileStoreTable table, GenericRow... rows) throws Exception {
         BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
         BatchTableWrite write = writeBuilder.newWrite();
         try {
-            write.write(row);
+            for (GenericRow row : rows) {
+                write.write(row);
+            }
             writeBuilder.newCommit().commit(write.prepareCommit());
         } finally {
             write.close();
