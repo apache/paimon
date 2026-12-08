@@ -23,6 +23,8 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner.IndexMetaFileGroup;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexOptions;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.btree.CompositeBTreePredicate;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
@@ -46,6 +48,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
@@ -148,7 +151,7 @@ class GlobalIndexQuery {
             }
             CompositeCandidate composite = selectComposite(leaf, groups, options);
             return composite == null
-                    ? createForIndexedField(leaf, field.get(), rowType, groups)
+                    ? createForIndexedField(leaf, field.get(), rowType, groups, options)
                     : composite.query();
         }
         CompoundPredicate compound = (CompoundPredicate) predicate;
@@ -206,7 +209,11 @@ class GlobalIndexQuery {
                             new CompoundPredicate(And.INSTANCE, Arrays.asList(lower, upper));
                     query =
                             createForIndexedField(
-                                    rangeQuery, lower.fieldRefOptional().get(), rowType, groups);
+                                    rangeQuery,
+                                    lower.fieldRefOptional().get(),
+                                    rowType,
+                                    groups,
+                                    options);
                     if (query != null) {
                         predicates.remove(j);
                         break;
@@ -333,7 +340,8 @@ class GlobalIndexQuery {
             Predicate predicate,
             FieldRef field,
             RowType rowType,
-            Map<Integer, List<IndexGroup>> groups) {
+            Map<Integer, List<IndexGroup>> groups,
+            Options options) {
         List<IndexGroup> fieldGroups = groups.get(rowType.getField(field.name()).id());
         if (fieldGroups == null) {
             return null;
@@ -346,6 +354,25 @@ class GlobalIndexQuery {
                             || RTreeGlobalIndexerFactory.canEvaluate(
                                     group.indexFields(), predicate))) {
                 selectedGroups.add(group.selectFiles(predicate));
+            }
+        }
+        List<GlobalIndexIOMeta> bitmapFiles =
+                selectedGroups.stream()
+                        .filter(group -> BitmapGlobalIndexerFactory.IDENTIFIER.equals(group.type))
+                        .flatMap(group -> group.files.stream())
+                        .collect(Collectors.toList());
+        if (!bitmapFiles.isEmpty()) {
+            long bitmapBudget =
+                    new CoreOptions(options)
+                            .globalIndexOptions(BitmapGlobalIndexerFactory.IDENTIFIER, field.name())
+                            .get(BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE)
+                            .getBytes();
+            // Apply the budget before assigning groups to data splits so narrower split-local
+            // readers cannot each independently spend the full budget.
+            if (SortedFileMetaSelector.exceedsFallbackBudget(
+                    predicate, bitmapFiles, KeySerializer.create(field.type()), bitmapBudget)) {
+                selectedGroups.removeIf(
+                        group -> BitmapGlobalIndexerFactory.IDENTIFIER.equals(group.type));
             }
         }
         if (selectedGroups.isEmpty()) {
@@ -607,7 +634,7 @@ class GlobalIndexQuery {
                     ? Optional.empty()
                     : Optional.of(new Evaluation(result, fields, coverage));
         }
-        GlobalIndexResult result = GlobalIndexResult.createEmpty();
+        RoaringNavigableMap64 result = new RoaringNavigableMap64();
         Set<Integer> fields = new HashSet<>();
         List<Range> coverage = new ArrayList<>();
         boolean supported = groups.isEmpty();
@@ -644,8 +671,8 @@ class GlobalIndexQuery {
                 supported = true;
                 fields.addAll(collectFieldIds(new RowType(group.indexFields()), predicate));
                 coverage.add(group.range);
-                // Clip in index-local coordinates before offset() iterates the retained rows.
-                result = result.or(splitRows.and(matches.get()).offset(group.range.from));
+                // Clip in index-local coordinates and add the shifted rows to the shared bitmap.
+                result.orWithOffset(splitRows.and(matches.get()).results(), group.range.from);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while evaluating index query split", e);
@@ -655,7 +682,10 @@ class GlobalIndexQuery {
         }
         return supported
                 ? Optional.of(
-                        new Evaluation(result, fields, Range.sortAndMergeOverlap(coverage, true)))
+                        new Evaluation(
+                                GlobalIndexResult.create(result),
+                                fields,
+                                Range.sortAndMergeOverlap(coverage, true)))
                 : Optional.empty();
     }
 

@@ -18,7 +18,9 @@
 
 package org.apache.paimon.spark.procedure
 
+import org.apache.paimon.data.{BinaryRow, BinaryString, GenericRow, InternalRow}
 import org.apache.paimon.globalindex.{KeySerializer, SortedIndexFileMeta}
+import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta
 import org.apache.paimon.manifest.IndexManifestEntry
 import org.apache.paimon.memory.MemorySlice
@@ -214,7 +216,6 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
                   |CREATE TABLE T (id INT, name STRING)
                   |TBLPROPERTIES (
                   |  'bucket' = '-1',
-                  |  'global-index.row-count-per-shard' = '10000',
                   |  'row-tracking.enabled' = 'true',
                   |  'data-evolution.enabled' = 'true')
                   |""".stripMargin)
@@ -227,7 +228,7 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
         spark
           .sql(
             "CALL sys.create_global_index(table => 'test.T', index_column => 'name', index_type => 'bitmap'," +
-              " options => 'sorted-index.records-per-range=1000')")
+              " options => 'sorted-index.records-per-file=1000')")
           .collect()
           .head
 
@@ -240,9 +241,10 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
         .asScala
         .filter(_.indexFile().indexType() == "bitmap")
         .map(_.indexFile())
-      assert(bitmapEntries.nonEmpty)
-      assert(bitmapEntries.map(_.rowCount()).sum == 10000L)
-      bitmapEntries.foreach(e => assert(e.globalIndexMeta() != null))
+      assert(bitmapEntries.size == 1)
+      val shard = bitmapEntries.head
+      assert(shard.rowCount() == 10000L)
+      assert(shard.globalIndexMeta().rowRange() == new Range(0, 9999))
     }
   }
 
@@ -255,16 +257,15 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
                   |  'global-index.enabled' = 'true',
                   |  'row-tracking.enabled' = 'true',
                   |  'data-evolution.enabled' = 'true',
-                  |  'bitmap-index.row-id-sharding.enabled' = 'true',
                   |  'global-index.row-count-per-shard' = '4',
                   |  'sorted-index.records-per-file' = '1',
                   |  'sorted-index.build.max-parallelism' = '4')
                   |""".stripMargin)
 
-      def build(extraOptions: String = ""): Unit = {
+      def build(): Unit = {
         spark
           .sql("CALL sys.create_global_index(table => 'test.T', index_column => 'name', " +
-            s"index_type => 'bitmap'$extraOptions)")
+            "index_type => 'bitmap')")
           .collect()
       }
 
@@ -283,9 +284,20 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
           .sorted
 
       spark.sql("INSERT INTO T VALUES (0, 'B'), (1, 'A')")
-      build(
-        ", options => 'bitmap-index.row-id-sharding.enabled=false," +
-          "sorted-index.build.max-parallelism=1'")
+      // Seed the sorted layout produced by older Spark versions and by Flink.
+      val table = loadTable("T")
+      val sortedRows = Seq[InternalRow](
+        GenericRow.of(BinaryString.fromString("A"), Long.box(1)),
+        GenericRow.of(BinaryString.fromString("B"), Long.box(0)))
+      val writer = new SortedGlobalIndexWriter(table, "bitmap").withIndexFields(Seq("name").asJava)
+      val messages = writer.buildForSinglePartition(
+        new Range(0, 1),
+        BinaryRow.EMPTY_ROW,
+        sortedRows.iterator.asJava,
+        table.snapshotManager().latestSnapshot().id())
+      val commit = table.newCommit("legacy-bitmap-index")
+      try commit.commit(messages)
+      finally commit.close()
       assert(fileRanges == Seq((0L, 1L), (0L, 1L)))
 
       spark.sql("INSERT INTO T VALUES (2, 'B'), (3, NULL), (4, 'A'), (5, 'B')")
@@ -314,7 +326,6 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
                     |  'global-index.enabled' = 'true',
                     |  'row-tracking.enabled' = 'true',
                     |  'data-evolution.enabled' = 'true',
-                    |  'bitmap-index.row-id-sharding.enabled' = 'true',
                     |  'global-index.row-count-per-shard' = '3',
                     |  'sorted-index.null-bitmap-shuffle.enabled' = 'true')
                     |""".stripMargin)

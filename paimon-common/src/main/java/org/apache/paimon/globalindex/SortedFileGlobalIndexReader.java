@@ -298,26 +298,31 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         return CompletableFuture.completedFuture(Optional.empty());
     }
 
+    /** Returns a fresh bitmap covering the row IDs represented by this reader. */
+    protected RoaringNavigableMap64 coveredRows() {
+        RoaringNavigableMap64 rows = new RoaringNavigableMap64();
+        if (totalRowCount > 0) {
+            rows.addRange(new Range(0, totalRowCount - 1));
+        }
+        return rows;
+    }
+
     @SafeVarargs
     private final CompletableFuture<Optional<GlobalIndexResult>> complement(
             CompletableFuture<Optional<GlobalIndexResult>>... excludeFutures) {
         return CompletableFuture.allOf(excludeFutures)
                 .thenApply(
                         ignored -> {
-                            GlobalIndexResult result =
-                                    totalRowCount == 0
-                                            ? GlobalIndexResult.createEmpty()
-                                            : GlobalIndexResult.fromRange(
-                                                    new Range(0, totalRowCount - 1));
+                            RoaringNavigableMap64 result = coveredRows();
                             for (CompletableFuture<Optional<GlobalIndexResult>> future :
                                     excludeFutures) {
                                 Optional<GlobalIndexResult> excluded = future.join();
                                 if (!excluded.isPresent()) {
                                     return Optional.empty();
                                 }
-                                result = result.andNot(excluded.get());
+                                result.andNot(excluded.get().results());
                             }
-                            return Optional.of(result);
+                            return Optional.of(GlobalIndexResult.create(result));
                         });
     }
 
@@ -346,7 +351,7 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
                             () -> visitor.apply(getOrCreateReader(meta)), executor));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
-                .thenApply(v -> unionResults(futures));
+                .thenApply(v -> unionResults(selected, futures));
     }
 
     protected CompletableFuture<Optional<GlobalIndexResult>> visitAllFiles(
@@ -358,7 +363,8 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         return readerCache.computeIfAbsent(meta.filePath(), ignored -> openReader(meta));
     }
 
-    private Optional<GlobalIndexResult> unionResults(
+    protected Optional<GlobalIndexResult> unionResults(
+            List<GlobalIndexIOMeta> selected,
             List<CompletableFuture<Optional<GlobalIndexResult>>> futures) {
         Optional<GlobalIndexResult> result = Optional.empty();
         for (CompletableFuture<Optional<GlobalIndexResult>> future : futures) {

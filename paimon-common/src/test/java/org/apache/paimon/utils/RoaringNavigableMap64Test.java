@@ -42,6 +42,26 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class RoaringNavigableMap64Test {
 
     @Test
+    void testOrWithOffsetPreservesRunsAndGapsAcrossContainers() {
+        long offset = (1L << 32) - 50_000;
+        RoaringNavigableMap64 local = new RoaringNavigableMap64();
+        local.addRange(new Range(0, 49_999));
+        local.addRange(new Range(50_001, 99_999));
+        RoaringNavigableMap64 merged = RoaringNavigableMap64.bitmapOf(7, offset - 1);
+        merged.orWithOffset(local, offset);
+        assertThat(merged.toRangeList())
+                .containsExactly(
+                        new Range(7, 7),
+                        new Range(offset - 1, offset + 49_999),
+                        new Range(offset + 50_001, offset + 99_999));
+        assertThat(local.getLongCardinality()).isEqualTo(99_999);
+
+        RoaringNavigableMap64 boundary = new RoaringNavigableMap64();
+        boundary.orWithOffset(RoaringNavigableMap64.bitmapOf(0, 1), Long.MAX_VALUE - 1);
+        assertThat(boundary).containsExactly(Long.MAX_VALUE - 1, Long.MAX_VALUE);
+    }
+
+    @Test
     public void testIntersectsHalfOpenRange() {
         RoaringNavigableMap64 bitmap = new RoaringNavigableMap64();
         bitmap.add(2);

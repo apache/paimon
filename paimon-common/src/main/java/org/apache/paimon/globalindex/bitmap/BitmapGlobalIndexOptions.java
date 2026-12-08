@@ -25,15 +25,6 @@ import org.apache.paimon.options.MemorySize;
 /** Options for bitmap global index. */
 public class BitmapGlobalIndexOptions {
 
-    public static final ConfigOption<Boolean> BITMAP_INDEX_ROW_ID_SHARDING_ENABLED =
-            ConfigOptions.key("bitmap-index.row-id-sharding.enabled")
-                    .booleanType()
-                    .defaultValue(false)
-                    .withDescription(
-                            "Build Spark bitmap indexes in globally aligned row ID shards using "
-                                    + "global-index.row-count-per-shard. When disabled, use "
-                                    + "sorted-index.records-per-file to partition and rotate sorted files.");
-
     public static final ConfigOption<MemorySize> BITMAP_INDEX_DICTIONARY_BLOCK_SIZE =
             ConfigOptions.key("bitmap-index.dictionary-block-size")
                     .memoryType()

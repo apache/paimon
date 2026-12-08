@@ -94,7 +94,6 @@ import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.groupSplitsB
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardPartitionSplitsByRowRange;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardSplitsByRowRange;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.splitByContiguousRowRange;
-import static org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexOptions.BITMAP_INDEX_ROW_ID_SHARDING_ENABLED;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** The {@link GlobalIndexTopologyBuilder} for sorted indexes. */
@@ -155,9 +154,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 indexFields.stream().map(DataField::name).collect(Collectors.toList());
         Options indexOptions =
                 new CoreOptions(options).globalIndexOptions(indexType, indexField.name());
-        boolean shardBitmap =
-                BitmapGlobalIndexerFactory.IDENTIFIER.equals(indexType)
-                        && indexOptions.get(BITMAP_INDEX_ROW_ID_SHARDING_ENABLED);
+        boolean shardBitmap = BitmapGlobalIndexerFactory.IDENTIFIER.equals(indexType);
         long rowsPerShard = shardBitmap ? indexOptions.get(GLOBAL_INDEX_ROW_COUNT_PER_SHARD) : 0;
         if (shardBitmap) {
             checkArgument(rowsPerShard > 0, "global-index.row-count-per-shard must be positive.");

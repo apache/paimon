@@ -21,6 +21,7 @@ package org.apache.paimon.globalindex;
 import org.apache.paimon.CoreOptions.GlobalIndexSearchMode;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexer;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -525,6 +526,22 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             GlobalIndexer globalIndexer =
                     GlobalIndexer.createForRead(indexType, indexFields, options);
 
+            if (globalIndexer instanceof BitmapGlobalIndexer) {
+                Map<Range, List<GlobalIndexIOMeta>> shards = new LinkedHashMap<>();
+                metas.forEach(
+                        (range, files) ->
+                                shards.put(
+                                        range,
+                                        files.stream()
+                                                .map(meta -> toGlobalMeta(meta, indexPathFactory))
+                                                .collect(Collectors.toList())));
+                GlobalIndexReader reader =
+                        ((BitmapGlobalIndexer) globalIndexer)
+                                .createShardedReader(indexFileReadWrite, shards, executor);
+                readers.add(logLookup(Collections.singletonList(reader), indexType, group));
+                continue;
+            }
+
             List<CompletableFuture<GlobalIndexReader>> futures = new ArrayList<>(metas.size());
             for (Map.Entry<Range, List<IndexFileMeta>> rangeMetas : metas.entrySet()) {
                 Range range = rangeMetas.getKey();
@@ -553,22 +570,26 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             for (CompletableFuture<GlobalIndexReader> future : futures) {
                 unionReader.add(future.join());
             }
-            readers.add(
-                    new UnionGlobalIndexReader(
-                            unionReader,
-                            duration ->
-                                    LOG.info(
-                                            "Global index lookup table='{}', type='{}', fields='{}', lookup={} ms.",
-                                            table.name(),
-                                            indexType,
-                                            group.fieldIds.stream()
-                                                    .map(rowType::getField)
-                                                    .map(DataField::name)
-                                                    .collect(Collectors.toList()),
-                                            duration / 1_000_000)));
+            readers.add(logLookup(unionReader, indexType, group));
         }
 
         return readers;
+    }
+
+    private GlobalIndexReader logLookup(
+            List<GlobalIndexReader> readers, String indexType, IndexMetaFileGroup group) {
+        return new UnionGlobalIndexReader(
+                readers,
+                duration ->
+                        LOG.info(
+                                "Global index lookup table='{}', type='{}', fields='{}', lookup={} ms.",
+                                table.name(),
+                                indexType,
+                                group.fieldIds.stream()
+                                        .map(rowType::getField)
+                                        .map(DataField::name)
+                                        .collect(Collectors.toList()),
+                                duration / 1_000_000));
     }
 
     static GlobalIndexIOMeta toGlobalMeta(IndexFileMeta meta, IndexPathFactory indexPathFactory) {

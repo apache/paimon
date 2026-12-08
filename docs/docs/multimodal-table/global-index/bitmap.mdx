@@ -122,32 +122,30 @@ print(added_files)
 
 </Tabs>
 
-Bitmap indexes share the sorted index build path with BTree indexes. Use
-`sorted-index.records-per-file` to control the expected records per generated index
-file, and `sorted-index.build.max-parallelism` to cap Flink or Spark build
-parallelism. The legacy `btree-index.records-per-range` and
-`btree-index.build.max-parallelism` keys are still recognized as fallback keys.
-
-Spark can also build bitmap files by row ID shard:
+Spark builds bitmap files in globally aligned Row ID shards. The shard width
+defaults to `100000`. To choose a different width, set `global-index.row-count-per-shard`:
 
 ```sql
 CALL sys.create_global_index(
     table => 'db.my_table',
     index_column => 'tag',
     index_type => 'bitmap',
-    options => 'bitmap-index.row-id-sharding.enabled=true,global-index.row-count-per-shard=100000'
+    options => 'global-index.row-count-per-shard=50000'
 );
 ```
 
-In this mode Spark groups rows by `_ROW_ID DIV global-index.row-count-per-shard`
+Spark groups rows by `_ROW_ID DIV global-index.row-count-per-shard`
 and sorts the values within each shard. Each file covers one contiguous part of a
 shard. An incremental build that starts halfway through a shard can add another
-file for that shard. Queries by value consider all relevant shards and can read
-files from either layout in the same snapshot. Changing the build option affects
-subsequent builds of new or refreshed ranges.
+file for that shard. Changing the shard width affects subsequent builds of new
+or refreshed ranges. Queries can read sharded files and existing sorted files
+in the same snapshot.
 
-Row ID sharding for bitmap builds is available in Spark. Flink uses the default
-sorted layout even when the sharding option is set as a table property.
+Flink and PyPaimon build bitmap files with the sorted layout, whose target file
+size in records is controlled by `sorted-index.records-per-file`. To cap Flink
+or Spark build parallelism, use `sorted-index.build.max-parallelism`. The legacy
+`btree-index.records-per-range` and `btree-index.build.max-parallelism` keys are
+still recognized as fallback keys.
 
 PyPaimon bitmap index build currently supports `bitmap-index.compression` set to
 `none`, which is also the default. Use SQL if you need to build bitmap index files
@@ -200,14 +198,13 @@ query unions multiple bitmap index files.
 
 | Option | Default | Description |
 |---|---|---|
-| `bitmap-index.row-id-sharding.enabled` | `false` | Enable row ID sharding for Spark bitmap builds. When disabled, Spark uses the sorted layout controlled by `sorted-index.records-per-file`. |
-| `global-index.row-count-per-shard` | `100000` | Width of a globally aligned row ID shard when Spark bitmap sharding is enabled. Must be positive. |
-| `sorted-index.records-per-file` | `25000000` | Expected number of records per sorted global index file for BTree, Bitmap, and Multivalue builds. |
+| `global-index.row-count-per-shard` | `100000` | Width of a globally aligned Row ID shard for Spark bitmap builds. Must be positive. |
+| `sorted-index.records-per-file` | `25000000` | Expected number of records per bitmap global index file built by Flink or PyPaimon. |
 | `sorted-index.build.max-parallelism` | `4096` | Maximum Flink or Spark parallelism for building sorted global indexes. |
 | `bitmap-index.dictionary-block-size` | `16 kb` | Target size of dictionary blocks in bitmap global index files. Smaller blocks reduce dictionary read amplification for high-cardinality columns; larger blocks reduce dictionary block index size. |
 | `bitmap-index.compression` | `none` | Compression algorithm for bitmap dictionary blocks and the dictionary block index. Supported values are the same block codecs as BTree index, such as `none`, `lz4`, `lzo`, and `zstd`. |
 | `bitmap-index.compression-level` | `1` | Compression level used by codecs that support levels, such as `zstd`. |
-| `bitmap-index.fallback-scan-max-size` | `256 mb` | Maximum total size of bitmap global index files in one reader to allow fallback dictionary scans for predicates that cannot use direct bitmap lookup. Set to `0 b` to disable fallback scans. |
+| `bitmap-index.fallback-scan-max-size` | `256 mb` | Maximum total size of candidate bitmap global index files for a fallback dictionary scan. JVM readers apply this limit across Row ID shards per indexed column and predicate. Set to `0 b` to disable fallback dictionary scans. |
 
 ## Drop Bitmap Index
 
@@ -330,7 +327,7 @@ BTree global index file pruning.
 
 For predicates that cannot be resolved by point or prefix lookup, the reader may scan all
 dictionary blocks and read matching bitmap blocks. This fallback is guarded by
-`bitmap-index.fallback-scan-max-size`, which compares against the total size of candidate
-bitmap index files handled by the reader. This keeps point lookup read amplification
-bounded for high-cardinality tag or dimension columns while allowing small bitmap indexes
-to answer broader predicates directly.
+`bitmap-index.fallback-scan-max-size`. After metadata pruning, JVM readers add up the
+sizes of the candidate bitmap files across all relevant Row ID shards before opening
+any dictionary. If the total exceeds the budget, Paimon falls back to another available
+index or a table scan. Point and prefix lookups use their direct dictionary paths.

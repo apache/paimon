@@ -492,7 +492,7 @@ These table options affect global index build and read behavior:
 | `sorted-index.records-per-file` | `25000000` | Expected number of records per sorted global index file for BTree, Bitmap, Multivalue, and R-tree builds. Falls back to `sorted-index.records-per-range`, then `btree-index.records-per-range`. R-tree builds can override this target with `rtree-index.records-per-file`. |
 | `sorted-index.build.max-parallelism` | `4096` | Maximum Flink or Spark parallelism for building sorted global indexes. |
 | `sorted-index.null-bitmap-shuffle.enabled` | `false` | Enable adaptive null bitmap compression during Spark/Flink single-column BTree and Bitmap index shuffle. Disabled builds retain their original shuffle paths. |
-| `global-index.row-count-per-shard` | `100000` | Target row count per shard for vector and full-text index builds, and the Row ID shard width for Spark bitmap builds with `bitmap-index.row-id-sharding.enabled=true`. |
+| `global-index.row-count-per-shard` | `100000` | Target row count per shard for vector and full-text index builds, and the Row ID shard width for Spark bitmap builds. |
 | `global-index.build.parallelism` | `1` | Number of shards built concurrently by the local PyPaimon builder. Each shard may use native worker threads, so increase this value conservatively. |
 | `global-index.build.max-shard` | `32` | Preferred maximum shard count for global index builds. |
 | `global-index.build.max-parallelism` | `4096` | Maximum Flink or Spark parallelism for building non-sorted global indexes. |
