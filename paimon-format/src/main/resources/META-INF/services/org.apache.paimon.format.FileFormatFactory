@@ -21,4 +21,5 @@ org.apache.paimon.format.text.TextFileFormatFactory
 org.apache.paimon.format.json.JsonFileFormatFactory
 org.apache.paimon.format.blob.BlobFileFormatFactory
 org.apache.paimon.format.blob.VideoFileFormatFactory
+org.apache.paimon.format.blob.AudioFileFormatFactory
 org.apache.paimon.format.row.RowFileFormatFactory

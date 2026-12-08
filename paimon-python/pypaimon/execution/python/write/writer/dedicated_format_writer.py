@@ -31,7 +31,7 @@ from pypaimon.schema.data_types import (
 )
 from pypaimon.table.row.blob import (
     BlobConsumer,
-    video_payload_descriptor,
+    media_payload_descriptor,
 )
 from pypaimon.write.row_utils import (
     inline_blob_value,
@@ -71,6 +71,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
         self.blob_descriptor_fields = CoreOptions.blob_descriptor_fields(self.options)
         self.blob_view_fields = CoreOptions.blob_view_fields(self.options)
         configured_video_fields = CoreOptions.video_frame_fields(self.options)
+        configured_audio_fields = CoreOptions.audio_frame_fields(self.options)
         self.blob_inline_fields = self.blob_descriptor_fields.union(self.blob_view_fields)
 
         unknown_descriptor_fields = self.blob_descriptor_fields.difference(
@@ -125,9 +126,9 @@ class DedicatedFormatWriter(CompositeDataWriter):
             self.normal_column_names = [
                 col for col in all_column_names if col not in dedicated_set
             ]
-        self.video_frame_columns = [
+        self.media_frame_columns = [
             column for column in self.blob_file_column_names
-            if column in configured_video_fields
+            if column in configured_video_fields | configured_audio_fields
         ]
         all_normal_column_names = [
             col for col in all_column_names if col not in dedicated_set
@@ -140,9 +141,9 @@ class DedicatedFormatWriter(CompositeDataWriter):
             else self.normal_column_names
         )
 
-        self._video_group_policy = (
+        self._media_group_policy = (
             VideoGroupRollingPolicy()
-            if self.video_frame_columns
+            if self.media_frame_columns
             else None
         )
 
@@ -159,6 +160,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
                 options=options,
                 blob_consumer=blob_consumer,
                 video=blob_column in configured_video_fields,
+                audio=blob_column in configured_audio_fields,
                 uri_reader_factory=blob_uri_reader_factory,
             )
 
@@ -174,7 +176,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
                 vector_columns=self.vector_write_columns,
                 vector_file_format=options.vector_file_format(),
                 options=options,
-                rolling_managed_by_parent=bool(self.video_frame_columns),
+                rolling_managed_by_parent=bool(self.media_frame_columns),
             )
 
         logger.info(
@@ -215,8 +217,8 @@ class DedicatedFormatWriter(CompositeDataWriter):
         # writer, or the unfinished flush would lose its chance to be retried.
         self._require_finished_flush()
         try:
-            if self.video_frame_columns:
-                self._write_video_batches(data)
+            if self.media_frame_columns:
+                self._write_media_batches(data)
                 return
 
             self._write_bounded_batches(data)
@@ -252,7 +254,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
 
         # Defer any active video-group roll to its Episode boundary.
         if self._should_roll_active_group():
-            self._roll_or_defer_for_video_group()
+            self._roll_or_defer_for_media_group()
 
     def write_row(self, row):
         self._require_finished_flush()
@@ -266,13 +268,13 @@ class DedicatedFormatWriter(CompositeDataWriter):
             )
             require_columns(values_by_name, required_columns, "write_row")
 
-            if self.video_frame_columns:
-                next_group = self._video_group(
+            if self.media_frame_columns:
+                next_group = self._media_group(
                     values_by_name[column]
-                    for column in self.video_frame_columns
+                    for column in self.media_frame_columns
                 )
-                self._roll_before_video_group(next_group)
-                self._video_group_policy.record(next_group)
+                self._roll_before_media_group(next_group)
+                self._media_group_policy.record(next_group)
 
             if self.normal_column_names:
                 normal_values = dict(values_by_name)
@@ -306,7 +308,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
 
             self.record_count += 1
             if self._should_roll_active_group():
-                self._roll_or_defer_for_video_group()
+                self._roll_or_defer_for_media_group()
 
         except Exception as e:
             logger.error("Exception occurs when writing row. Cleaning up.", exc_info=e)
@@ -360,12 +362,12 @@ class DedicatedFormatWriter(CompositeDataWriter):
     def roll_before_group_if_needed(self, row_count: int):
         """Roll current files before the next logical write group if needed."""
         self._require_finished_flush()
-        if self._video_group_policy is None:
+        if self._media_group_policy is None:
             return
 
         pending_rows = self.pending_row_count
         should_roll = pending_rows > 0 and (
-            self._video_group_policy.pending_roll
+            self._media_group_policy.pending_roll
             or pending_rows + row_count > self.target_file_row_num
             or (
                 not self._normal_buffer.is_empty
@@ -374,7 +376,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
         )
         should_roll = should_roll or any(
             self.blob_writers[column].should_roll_before_group(row_count)
-            for column in self.video_frame_columns
+            for column in self.media_frame_columns
         )
         should_roll = should_roll or (
             self.vector_writer is not None
@@ -385,27 +387,27 @@ class DedicatedFormatWriter(CompositeDataWriter):
 
     def _should_roll_active_group(self) -> bool:
         return self._should_roll_normal() or (
-            self._video_group_policy is not None
+            self._media_group_policy is not None
             and self.vector_writer is not None
             and self.vector_writer.rolling_file()
         )
 
-    def _roll_or_defer_for_video_group(self):
-        if self._video_group_policy is not None and self._video_group_policy.defer_roll():
+    def _roll_or_defer_for_media_group(self):
+        if self._media_group_policy is not None and self._media_group_policy.defer_roll():
             return
         self._close_current_writers()
 
-    def _roll_before_video_group(self, next_group):
+    def _roll_before_media_group(self, next_group):
         if (
-            self._video_group_policy is not None
-            and self._video_group_policy.should_roll_before(next_group)
+            self._media_group_policy is not None
+            and self._media_group_policy.should_roll_before(next_group)
         ):
             self._close_current_writers()
 
-    def _write_video_batches(self, data: pa.RecordBatch):
-        for batch, group in self._video_group_runs(data):
-            self._roll_before_video_group(group)
-            self._video_group_policy.record(group)
+    def _write_media_batches(self, data: pa.RecordBatch):
+        for batch, group in self._media_group_runs(data):
+            self._roll_before_media_group(group)
+            self._media_group_policy.record(group)
             if group is None:
                 self._write_bounded_batches(batch)
             else:
@@ -424,14 +426,14 @@ class DedicatedFormatWriter(CompositeDataWriter):
             self._write_batch(data.slice(offset, length))
             offset += length
 
-    def _video_group_runs(self, data: pa.RecordBatch):
+    def _media_group_runs(self, data: pa.RecordBatch):
         column_indices = [
             data.schema.get_field_index(column)
-            for column in self.video_frame_columns
+            for column in self.media_frame_columns
         ]
         missing = [
             column for column, index
-            in zip(self.video_frame_columns, column_indices)
+            in zip(self.media_frame_columns, column_indices)
             if index < 0
         ]
         if missing:
@@ -441,9 +443,9 @@ class DedicatedFormatWriter(CompositeDataWriter):
 
         columns = [data.column(index) for index in column_indices]
         start = 0
-        current_group = self._video_group(column[0] for column in columns)
+        current_group = self._media_group(column[0] for column in columns)
         for index in range(1, data.num_rows):
-            next_group = self._video_group(column[index] for column in columns)
+            next_group = self._media_group(column[index] for column in columns)
             if next_group != current_group:
                 yield data.slice(start, index - start), current_group
                 start = index
@@ -451,8 +453,8 @@ class DedicatedFormatWriter(CompositeDataWriter):
         yield data.slice(start, data.num_rows - start), current_group
 
     @staticmethod
-    def _video_group(values):
-        group = tuple(video_payload_descriptor(value) for value in values)
+    def _media_group(values):
+        group = tuple(media_payload_descriptor(value) for value in values)
         return group if any(value is not None for value in group) else None
 
     @property
@@ -473,8 +475,8 @@ class DedicatedFormatWriter(CompositeDataWriter):
 
     def _close_current_writers(self):
         super()._close_current_writers()
-        if self._video_group_policy is not None:
-            self._video_group_policy.reset()
+        if self._media_group_policy is not None:
+            self._media_group_policy.reset()
 
     def _prepare_sidecar_commits(self, normal_meta):
         prepared = []

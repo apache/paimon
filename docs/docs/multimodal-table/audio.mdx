@@ -1,5 +1,5 @@
 ---
-title: "Audio Sample Ranges"
+title: "Audio Sample Storage"
 ---
 
 <!--
@@ -21,25 +21,45 @@ specific language governing permissions and limitations
 under the License.
 -->
 
-# Audio Sample Ranges
+# Audio Sample Storage
 
-`AudioFrameDescriptor` identifies decoded samples within a complete encoded audio
-payload. A sample frame contains one value per channel; 48 kHz stereo has 48,000
-sample frames per second.
+Store one row per sample frame or window while keeping encoded audio once per
+pack and source reader context. A sample frame contains one value per channel;
+48 kHz stereo has 48,000 frames per second. Keep timestamps in ordinary columns.
 
-```java
-String uri = "file:///data/take.wav";
-long length = fileIO.getFileSize(new Path(uri));
-AudioFrameDescriptor range =
-        new AudioFrameDescriptor(uri, 0, length, 96000, 48000, 0);
+```sql
+CREATE TABLE audio_samples (
+    clip_id STRING,
+    sample_index BIGINT,
+    audio BYTES
+) WITH (
+    'bucket' = '-1',
+    'row-tracking.enabled' = 'true',
+    'data-evolution.enabled' = 'true',
+    'audio-frame-field' = 'audio'
+);
 ```
 
-This describes the second-to-third second of a 48 kHz recording:
+Write `BlobRef` values with `AudioFrameDescriptor(uri, offset, length,
+startSample, sampleCount, streamIndex)`. The URI range is the complete encoded
+payload; sample positions count decoded frames per channel. `sampleCount=1`
+gives one row per sample frame; 20 ms at 48 kHz uses `960`. `streamIndex` is the
+zero-based ordinal among audio streams. Sources must remain immutable during writes.
 
-- `uri`, `offset`, `length`: the complete encoded payload.
-- `startSample`, `sampleCount`: decoded sample frames per channel.
-- `streamIndex`: zero-based ordinal among audio streams.
+## Python
 
-Use `sampleCount=1` for one sample frame, or `960` for 20 ms at 48 kHz.
-Keep timestamps in ordinary table columns. The descriptor records a logical
-range; it does not split or decode the encoded bytes.
+Install `pypaimon[audio]` and use explicit BLOB fields in Python schemas.
+Read batches retain sample-range descriptors:
+
+```python
+from pypaimon.read.audio import decode_audio_frames
+
+read = table.new_read_builder()
+batch = read.new_read().to_arrow(read.new_scan().plan().splits())
+waveforms = decode_audio_frames(batch.column("audio"), file_io=table.file_io)
+# Each non-NULL item is (float32[sample_frames, channels], sample_rate).
+```
+
+Adjacent or overlapping ranges share a decode. The libsndfile adapter supports
+WAV/FLAC and audio stream zero, with no resampling. Audio tables use Python
+planning, reading, and writing until native readers support `.audio`.

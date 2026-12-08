@@ -57,6 +57,53 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class SchemaValidationTest {
 
     @Test
+    void testAudioFrameStorageConfiguration() {
+        Map<String, String> options = new HashMap<>();
+        options.put("bucket", "-1");
+        options.put("row-tracking.enabled", "true");
+        options.put("data-evolution.enabled", "true");
+        options.put("audio-frame-field", "audio");
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "audio", DataTypes.BLOB()));
+        assertThatNoException()
+                .isThrownBy(
+                        () ->
+                                validateTableSchema(
+                                        new TableSchema(
+                                                0,
+                                                fields,
+                                                2,
+                                                emptyList(),
+                                                emptyList(),
+                                                options,
+                                                "")));
+        Map<String, String> invalidConfigurations = new HashMap<>();
+        invalidConfigurations.put("data-evolution.enabled", "false");
+        invalidConfigurations.put("audio-frame-field", "id");
+        invalidConfigurations.put("video-frame-field", "audio");
+        invalidConfigurations.put("blob-descriptor-field", "audio");
+        invalidConfigurations.put("blob-view-field", "audio");
+        for (Map.Entry<String, String> invalid : invalidConfigurations.entrySet()) {
+            Map<String, String> invalidOptions = new HashMap<>(options);
+            invalidOptions.put(invalid.getKey(), invalid.getValue());
+            assertThatThrownBy(
+                            () ->
+                                    validateTableSchema(
+                                            new TableSchema(
+                                                    0,
+                                                    fields,
+                                                    2,
+                                                    emptyList(),
+                                                    emptyList(),
+                                                    invalidOptions,
+                                                    "")))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void testNullablePrimaryKeyRequiresPrimaryKeyTable() {
         Map<String, String> options = new HashMap<>();
         options.put(PRIMARY_KEY_NULLABLE.key(), "true");

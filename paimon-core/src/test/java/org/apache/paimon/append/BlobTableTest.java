@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactCoordinator;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactTask;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.AudioFrameDescriptor;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
@@ -40,6 +41,7 @@ import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.VideoFrameDescriptor;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.format.blob.AudioFileMeta;
 import org.apache.paimon.format.blob.VideoFileMeta;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
@@ -1682,6 +1684,150 @@ public class BlobTableTest extends TableTestBase {
                                                 Collections.singletonMap(
                                                         "video-frame-field", "video,image")))
                 .isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    public void testAudioRollingAndCompaction() throws Exception {
+        Schema.Builder schemaBuilder = Schema.newBuilder();
+        schemaBuilder.column("id", DataTypes.INT());
+        schemaBuilder.column("audio", DataTypes.BLOB());
+        schemaBuilder.option(CoreOptions.TARGET_FILE_SIZE.key(), "1 GB");
+        schemaBuilder.option(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "1 GB");
+        schemaBuilder.option(CoreOptions.TARGET_FILE_ROW_NUM.key(), "1");
+        schemaBuilder.option(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "2");
+        schemaBuilder.option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
+        schemaBuilder.option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
+        schemaBuilder.option(CoreOptions.AUDIO_FRAME_FIELD.key(), "audio");
+        catalog.createTable(identifier(), schemaBuilder.build(), true);
+
+        byte[] firstBytes = "first-audio".getBytes();
+        byte[] secondBytes = "second-audio".getBytes();
+        java.nio.file.Path firstSource = tempPath.resolve("first-source.mp4");
+        java.nio.file.Path secondSource = tempPath.resolve("second-source.mp4");
+        java.nio.file.Files.write(firstSource, firstBytes);
+        java.nio.file.Files.write(secondSource, secondBytes);
+        UriReader sourceReader = UriReader.fromFile(LocalFileIO.create());
+        String firstUri = new Path(firstSource.toUri()).toString();
+        String secondUri = new Path(secondSource.toUri()).toString();
+
+        writeRows(
+                getTableDefault(),
+                Arrays.asList(
+                        GenericRow.of(
+                                0,
+                                Blob.fromDescriptor(
+                                        sourceReader,
+                                        new AudioFrameDescriptor(
+                                                firstUri, 0, firstBytes.length, 0))),
+                        GenericRow.of(
+                                1,
+                                Blob.fromDescriptor(
+                                        sourceReader,
+                                        new AudioFrameDescriptor(
+                                                firstUri, 0, firstBytes.length, 1))),
+                        GenericRow.of(
+                                2,
+                                Blob.fromDescriptor(
+                                        sourceReader,
+                                        new AudioFrameDescriptor(
+                                                firstUri, 0, firstBytes.length, 2))),
+                        GenericRow.of(
+                                3,
+                                Blob.fromDescriptor(
+                                        sourceReader,
+                                        new AudioFrameDescriptor(
+                                                secondUri, 0, secondBytes.length, 0))),
+                        GenericRow.of(
+                                4,
+                                Blob.fromDescriptor(
+                                        sourceReader,
+                                        new AudioFrameDescriptor(
+                                                secondUri, 0, secondBytes.length, 1)))));
+
+        FileStoreTable table = getTableDefault();
+        List<DataFileMeta> audioFiles = liveAudioFiles(table);
+        assertThat(audioFiles.size()).isEqualTo(2);
+        assertThat(
+                        audioFiles.stream()
+                                .map(DataFileMeta::rowCount)
+                                .sorted()
+                                .collect(Collectors.toList()))
+                .isEqualTo(Arrays.asList(2L, 3L));
+        for (DataFileMeta audioFile : audioFiles) {
+            Path path =
+                    table.store()
+                            .pathFactory()
+                            .createDataFilePathFactory(BinaryRow.EMPTY_ROW, 0)
+                            .toPath(audioFile);
+            try (SeekableInputStream in = table.fileIO().newInputStream(path)) {
+                AudioFileMeta meta = new AudioFileMeta(in, table.fileIO().getFileSize(path), null);
+                assertThat(meta.physicalAudioNumber()).isOne();
+                assertThat(meta.runNumber()).isOne();
+                assertThat(meta.rowCount()).isEqualTo(audioFile.rowCount());
+            }
+        }
+        assertAudioSampleRows(table, firstBytes, secondBytes);
+
+        DataEvolutionCompactCoordinator coordinator =
+                new DataEvolutionCompactCoordinator(
+                        table, true, false, table.latestSnapshot().get());
+        List<DataEvolutionCompactTask> tasks = coordinator.plan();
+        List<CommitMessage> compactMessages = new ArrayList<>();
+        int blobTaskCount = 0;
+        for (DataEvolutionCompactTask task : tasks) {
+            if (task.type() == BLOB) {
+                blobTaskCount++;
+            }
+            compactMessages.add(task.doCompact(table, commitUser));
+        }
+        assertThat(blobTaskCount).isEqualTo(1);
+        commitDefault(compactMessages);
+
+        table = getTableDefault();
+        audioFiles = liveAudioFiles(table);
+        assertThat(audioFiles.size()).isEqualTo(1);
+        DataFileMeta compacted = audioFiles.get(0);
+        Path compactedPath =
+                table.store()
+                        .pathFactory()
+                        .createDataFilePathFactory(BinaryRow.EMPTY_ROW, 0)
+                        .toPath(compacted);
+        try (SeekableInputStream in = table.fileIO().newInputStream(compactedPath)) {
+            AudioFileMeta meta =
+                    new AudioFileMeta(in, table.fileIO().getFileSize(compactedPath), null);
+            assertThat(meta.rowCount()).isEqualTo(5);
+            assertThat(meta.physicalAudioNumber()).isEqualTo(2);
+            assertThat(meta.runNumber()).isEqualTo(2);
+        }
+        assertAudioSampleRows(table, firstBytes, secondBytes);
+    }
+
+    private void assertAudioSampleRows(FileStoreTable table, byte[] first, byte[] second)
+            throws Exception {
+        ReadBuilder builder =
+                table.copy(Collections.singletonMap("blob-as-descriptor", "true")).newReadBuilder();
+        try (RecordReader<InternalRow> reader =
+                builder.newRead().createReader(builder.newScan().plan())) {
+            AtomicInteger count = new AtomicInteger();
+            reader.forEachRemaining(
+                    row -> {
+                        int id = row.getInt(0);
+                        AudioFrameDescriptor descriptor =
+                                (AudioFrameDescriptor) row.getBlob(1).toDescriptor();
+                        assertThat(descriptor.startSample()).isEqualTo(id < 3 ? id : id - 3);
+                        assertThat(descriptor.sampleCount()).isOne();
+                        assertThat(row.getBlob(1).toData()).isEqualTo(id < 3 ? first : second);
+                        count.incrementAndGet();
+                    });
+            assertThat(count.get()).isEqualTo(5);
+        }
+    }
+
+    private List<DataFileMeta> liveAudioFiles(FileStoreTable table) {
+        return table.store().newScan().plan().files().stream()
+                .map(org.apache.paimon.manifest.ManifestEntry::file)
+                .filter(file -> file.fileName().endsWith(".audio"))
+                .collect(Collectors.toList());
     }
 
     @Test

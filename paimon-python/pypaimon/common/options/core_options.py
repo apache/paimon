@@ -141,6 +141,7 @@ class CoreOptions:
         "index-file-in-data-file-dir",
         "blob-field",
         "video-frame-field",
+        "audio-frame-field",
         "blob-descriptor-field",
         "blob-view-field",
         "pk-clustering-override",
@@ -152,6 +153,7 @@ class CoreOptions:
     FILE_FORMAT_PARQUET: str = "parquet"
     FILE_FORMAT_BLOB: str = "blob"
     FILE_FORMAT_VIDEO: str = "video"
+    FILE_FORMAT_AUDIO: str = "audio"
     FILE_FORMAT_VORTEX: str = "vortex"
     FILE_FORMAT_ROW: str = "row"
     FILE_FORMAT_MOSAIC: str = "mosaic"
@@ -462,6 +464,11 @@ class CoreOptions:
         .string_type()
         .no_default_value()
         .with_description("Comma-separated column names that should be stored as blob type.")
+    )
+
+    AUDIO_FRAME_FIELD: ConfigOption[str] = (
+        ConfigOptions.key("audio-frame-field").string_type().no_default_value()
+        .with_description("Scalar BLOB columns stored as encoded audio with sample-range indexes.")
     )
 
     VIDEO_FRAME_FIELD: ConfigOption[str] = (
@@ -1528,6 +1535,9 @@ class CoreOptions:
                 f"{sorted(fields)}; use video_frame_fields()."
             )
         return next(iter(fields)) if fields else None
+
+    def audio_frame_fields(self, default=None):
+        return CoreOptions._parse_field_set(self.options.get(CoreOptions.AUDIO_FRAME_FIELD, default))
 
     def video_frame_fields(self, default=None):
         value = self.options.get(CoreOptions.VIDEO_FRAME_FIELD, default)

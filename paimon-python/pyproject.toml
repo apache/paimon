@@ -89,6 +89,7 @@ Documentation = "https://paimon.apache.org/docs/master/pypaimon/python-api/"
 paimon = "pypaimon.cli:main"
 
 [project.optional-dependencies]
+audio = ["soundfile>=0.12,<1"]
 video = [
     "av>=14.2,<19; python_version >= '3.10'",
     "Pillow; python_version >= '3.10'",
@@ -189,7 +190,7 @@ python-tests = [
     {include-group = "test"},
     {include-group = "lint"},
     {include-group = "build"},
-    "pypaimon[oss,lance,ray,daft,hdf5,rosbag,video,vortex,mosaic,lumina,vindex,full-text,theta-sketch,hll-sketch]",
+    "pypaimon[oss,lance,ray,daft,hdf5,rosbag,video,audio,vortex,mosaic,lumina,vindex,full-text,theta-sketch,hll-sketch]",
     "duckdb>=1.3,<1.4; python_version >= '3.9'",
     # merge_into / row-id operations require Dataset.join; basic Ray I/O does not.
     "ray>=2.50,<2.60; python_version >= '3.9'",

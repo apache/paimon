@@ -301,13 +301,13 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
             schema=self.blob_schema,
         )
         writer = object.__new__(DedicatedFormatWriter)
-        writer.video_frame_columns = ['payload']
-        writer._video_group_policy = VideoGroupRollingPolicy()
-        writer._roll_before_video_group = Mock()
+        writer.media_frame_columns = ['payload']
+        writer._media_group_policy = VideoGroupRollingPolicy()
+        writer._roll_before_media_group = Mock()
         writer._write_batch = Mock()
         writer._write_bounded_batches = Mock()
 
-        writer._write_video_batches(data.to_batches()[0])
+        writer._write_media_batches(data.to_batches()[0])
 
         self.assertEqual(2, writer._write_batch.call_count)
         self.assertEqual(

@@ -108,6 +108,8 @@ class NativeTableRead:
             ordered: bool = False):
         """Return Rust-read batches, or ``None`` when this read must fall back."""
         read = self._read
+        if read.table.options.audio_frame_fields():
+            return self._fallback("audio pack files require the Python reader")
         if not read.table.options.native_read_enabled():
             return self._fallback("read.native.enabled is false")
         if read.table.options.file_format() not in _NATIVE_READ_FILE_FORMATS:

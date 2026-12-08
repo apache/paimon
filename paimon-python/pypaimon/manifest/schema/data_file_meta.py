@@ -208,7 +208,7 @@ class DataFileMeta:
 
     @staticmethod
     def is_blob_file(file_name: str) -> bool:
-        return file_name.endswith(".blob") or file_name.endswith(".video")
+        return file_name.endswith((".blob", ".video", ".audio"))
 
     @staticmethod
     def is_vector_file(file_name: str) -> bool:

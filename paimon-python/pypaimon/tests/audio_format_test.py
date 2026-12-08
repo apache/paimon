@@ -1,0 +1,257 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+import io
+import struct
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from pypaimon import CatalogFactory, Schema
+from pypaimon.common.options import Options
+from pypaimon.common.uri_reader import UriReader
+from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.read.reader.audio_format_reader import AudioFileMeta
+from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
+from pypaimon.execution.python.write.audio_format_writer import AudioFormatWriter
+from pypaimon.read.audio import decode_audio_frames
+from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.table.row.blob import AudioFrameDescriptor, Blob, BlobDescriptor
+from pypaimon.table.row.generic_row import GenericRow
+from pypaimon.table.row.row_kind import RowKind
+
+ROOT = Path(__file__).resolve().parents[3]
+FIELD = DataField(0, 'audio', AtomicType('BLOB'))
+
+
+def fixture_bytes(path):
+    return bytes.fromhex(''.join(line for line in path.read_text().splitlines() if not line.startswith('#')))
+
+
+def frame(file_io, path, start, count=1, stream=0, offset=0, length=None):
+    uri = path.as_uri()
+    descriptor = AudioFrameDescriptor(uri, offset, path.stat().st_size if length is None else length,
+                                      start, count, stream)
+    return Blob.from_descriptor(UriReader.from_file(file_io), descriptor)
+
+
+def write_pack(file_io, target, values):
+    writer = AudioFormatWriter(file_io.new_output_stream(target.as_uri()), file_path=target.as_uri())
+    for value in values:
+        writer.add_element(GenericRow([value], [FIELD], RowKind.INSERT))
+    writer.close()
+    writer.close()
+
+
+def test_descriptor_matches_java_fixture():
+    expected = AudioFrameDescriptor('s3://bucket/声音.flac', 7, 99, 96000, 48000, 1)
+    fixture = ROOT / 'paimon-common/src/test/resources/org/apache/paimon/data/audio-frame-descriptor-v1.hex'
+    raw = fixture_bytes(fixture)
+    assert expected.serialize() == raw
+    assert BlobDescriptor.deserialize(raw) == expected
+    assert BlobDescriptor.parse_if_serialized(raw) == expected
+    for malformed in (raw[:-1], raw + b'x', b''):
+        with pytest.raises(ValueError):
+            AudioFrameDescriptor.deserialize(malformed)
+
+
+@pytest.mark.parametrize('offset,length,start,count,stream', [
+    (-1, 1, 0, 1, 0), (0, 0, 0, 1, 0), (0, 1, -1, 1, 0),
+    (0, 1, 0, 0, 0), (0, 1, 0, 1, -1), (0, 1, (1 << 63) - 1, 1, 0),
+    ((1 << 63) - 1, 1, 0, 1, 0),
+])
+def test_descriptor_rejects_invalid_ranges(offset, length, start, count, stream):
+    with pytest.raises(ValueError):
+        AudioFrameDescriptor('x', offset, length, start, count, stream)
+
+
+def test_pack_matches_java_fixture_and_selection(tmp_path):
+    file_io = LocalFileIO(str(tmp_path), Options({}))
+    a, b, target = tmp_path / 'a.wav', tmp_path / 'b.flac', tmp_path / 'data.audio'
+    a.write_bytes(b'abc')
+    b.write_bytes(b'WXYZ')
+    values = [frame(file_io, a, 2), frame(file_io, a, 3), None, Blob.PLACE_HOLDER,
+              frame(file_io, b, 480, 960, 1), frame(file_io, b, 1440, 960, 1), frame(file_io, a, 100, 4)]
+    write_pack(file_io, target, values)
+    fixture = ROOT / 'paimon-format/src/test/resources/org/apache/paimon/format/blob/audio-v1.hex'
+    assert target.read_bytes() == fixture_bytes(fixture)
+    with target.open('rb') as stream:
+        meta = AudioFileMeta(stream, target.stat().st_size)
+        assert meta.row_count == 7 and len(meta.lengths) == 2 and len(meta.ends) == 5
+        assert meta.frame(2, target.as_uri()) is None
+        assert meta.frame(3, target.as_uri()) is Blob.PLACE_HOLDER
+    reader = FormatBlobReader(file_io, target.as_uri(), ['audio'], [FIELD], None, False,
+                              row_indices=[1, 5, 6])
+    try:
+        rows = reader.read_arrow_batch().to_pylist()
+        restored = [AudioFrameDescriptor.deserialize(row['audio']) for row in rows]
+        assert [d.start_sample for d in restored] == [3, 1440, 100]
+        assert [d.sample_count for d in restored] == [1, 960, 4]
+        assert [d.stream_index for d in restored] == [0, 1, 0]
+    finally:
+        reader.close()
+    raw = bytearray(target.read_bytes())
+    raw[7] ^= 1
+    with pytest.raises(IOError, match='checksum'):
+        AudioFileMeta(io.BytesIO(raw), len(raw))
+
+
+@pytest.mark.parametrize('footer_offset,value', [(0, -1), (0, 65 * 1024 * 1024), (28, 0)])
+def test_corrupt_footer_rejected(tmp_path, footer_offset, value):
+    file_io = LocalFileIO(str(tmp_path), Options({}))
+    target = tmp_path / 'empty.audio'
+    write_pack(file_io, target, [])
+    raw = bytearray(target.read_bytes())
+    struct.pack_into('<i', raw, footer_offset, value)
+    with pytest.raises(IOError):
+        AudioFileMeta(io.BytesIO(raw), len(raw))
+
+
+def test_truncated_source_cannot_commit_a_valid_pack(tmp_path):
+    file_io = LocalFileIO(str(tmp_path), Options({}))
+    source = tmp_path / 'short.wav'
+    source.write_bytes(b'x')
+    with pytest.raises((IOError, EOFError)):
+        write_pack(file_io, tmp_path / 'short.audio', [frame(file_io, source, 0, length=10)])
+
+
+@pytest.mark.parametrize('encoding,subtype', [('WAV', 'FLOAT'), ('FLAC', 'PCM_16')])
+def test_real_audio_ranges_and_one_decode_for_adjacent_samples(tmp_path, encoding, subtype):
+    sf = pytest.importorskip('soundfile')
+    samples = np.column_stack((np.linspace(-0.5, 0.5, 4800), np.linspace(0.5, -0.5, 4800))).astype('float32')
+    encoded = io.BytesIO()
+    sf.write(encoded, samples, 48000, format=encoding, subtype=subtype)
+    payload = encoded.getvalue()
+    source = tmp_path / 'shared.blob'
+    source.write_bytes(b'head' + payload + b'tail')
+    file_io = LocalFileIO(str(tmp_path), Options({}))
+    values = [frame(file_io, source, start, offset=4, length=len(payload)) for start in range(100, 120)]
+    baseline, rate = sf.read(io.BytesIO(payload), dtype='float32', always_2d=True)
+    calls = []
+    original = sf.SoundFile
+
+    class TrackedDecoder(original):
+        def read(self, frames=-1, **kwargs):
+            calls.append(frames)
+            return super().read(frames, **kwargs)
+
+    with patch.object(sf, 'SoundFile', TrackedDecoder):
+        decoded = decode_audio_frames(values + [None])
+    assert calls == [20]
+    assert decoded[-1] is None
+    for i, (waveform, sample_rate) in enumerate(decoded[:-1]):
+        np.testing.assert_array_equal(waveform, baseline[100 + i:101 + i])
+        assert waveform.shape == (1, 2) and sample_rate == rate
+    value = frame(file_io, source, 960, 960, offset=4, length=len(payload)).to_descriptor().serialize()
+    out = decode_audio_frames([value], file_io=file_io)
+    np.testing.assert_array_equal(out[0][0], baseline[960:1920])
+    with pytest.raises(ValueError, match='exceeds'):
+        decode_audio_frames([frame(file_io, source, 4799, 2, offset=4, length=len(payload))])
+    with pytest.raises(NotImplementedError, match='stream zero'):
+        decode_audio_frames([frame(file_io, source, 0, stream=1, offset=4, length=len(payload))])
+
+
+def test_source_identity_is_preserved_in_pack_and_decode(tmp_path):
+    sf = pytest.importorskip('soundfile')
+    payloads = []
+    for value in (0.25, -0.5):
+        out = io.BytesIO()
+        sf.write(out, np.full((32, 1), value, dtype='float32'), 48000, format='WAV', subtype='FLOAT')
+        payloads.append(out.getvalue())
+
+    class Reader(UriReader):
+        def __init__(self, payload):
+            self.payload = payload
+
+        def new_input_stream(self, uri):
+            return io.BytesIO(self.payload)
+
+    values = [Blob.from_descriptor(Reader(payload), AudioFrameDescriptor('same', 0, len(payload), 0))
+              for payload in payloads]
+    assert [wave[0, 0] for wave, rate in decode_audio_frames(values)] == [0.25, -0.5]
+    file_io = LocalFileIO(str(tmp_path), Options({}))
+    target = tmp_path / 'identity.audio'
+    write_pack(file_io, target, values)
+    with target.open('rb') as stream:
+        assert len(AudioFileMeta(stream, target.stat().st_size).lengths) == 2
+
+
+def test_audio_table_round_trip_projection_filter_and_native_fallback(tmp_path):
+    sf = pytest.importorskip('soundfile')
+    source = tmp_path / 'source.wav'
+    samples = np.arange(64, dtype='float32').reshape(32, 2) / 64
+    sf.write(str(source), samples, 48000, subtype='FLOAT')
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog.create_database('db', False)
+    fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'audio', AtomicType('BLOB'))]
+    options = {'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+               'audio-frame-field': 'audio', 'target-file-row-num': '1', 'blob.target-file-size': '1 b',
+               'write.native.enabled': 'true', 'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'}
+    catalog.create_table('db.t', Schema(fields=fields, options=options), False)
+    table = catalog.get_table('db.t')
+    builder = table.new_batch_write_builder()
+    write, commit = builder.new_write(), builder.new_commit()
+    try:
+        for i in range(16):
+            write.write_row(GenericRow([i, frame(table.file_io, source, i)], table.fields))
+        commit.commit(write.prepare_commit())
+    finally:
+        write.close()
+        commit.close()
+    scan = table.new_read_builder()
+    scan.with_projection(['id', 'audio'])
+    scan.with_filter(scan.new_predicate_builder().greater_than('id', 10))
+    rows = sorted(scan.new_read().to_arrow(scan.new_scan().plan().splits()).to_pylist(), key=lambda row: row['id'])
+    assert [row['id'] for row in rows] == list(range(11, 16))
+    decoded = decode_audio_frames([row['audio'] for row in rows], file_io=table.file_io)
+    for row, (waveform, rate) in zip(rows, decoded):
+        np.testing.assert_array_equal(waveform, samples[row['id']:row['id'] + 1])
+        assert rate == 48000
+    packs = list((tmp_path / 'warehouse').rglob('*.audio'))
+    assert len(packs) == 1
+    with packs[0].open('rb') as stream:
+        meta = AudioFileMeta(stream, packs[0].stat().st_size)
+        assert meta.row_count == 16 and len(meta.lengths) == 1
+
+
+@pytest.mark.parametrize('overrides', [
+    {'data-evolution.enabled': 'false'}, {'audio-frame-field': 'id'},
+    {'video-frame-field': 'audio'}, {'blob-descriptor-field': 'audio'},
+    {'blob-view-field': 'audio'},
+])
+def test_audio_schema_rejects_unsupported_storage(tmp_path, overrides):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog.create_database('db', False)
+    fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'audio', AtomicType('BLOB'))]
+    options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true', 'audio-frame-field': 'audio'}
+    options.update(overrides)
+    with pytest.raises(ValueError):
+        catalog.create_table('db.t', Schema(fields=fields, options=options), False)
+
+
+def test_audio_storage_option_is_immutable(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog.create_database('db', False)
+    fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'audio', AtomicType('BLOB'))]
+    options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true', 'audio-frame-field': 'audio'}
+    catalog.create_table('db.t', Schema(fields=fields, options=options), False)
+    table = catalog.get_table('db.t')
+    for value in ('', None, 'id'):
+        with pytest.raises(ValueError, match='immutable'):
+            table.copy({'audio-frame-field': value})
