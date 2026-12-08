@@ -29,7 +29,13 @@ import java.util.Objects;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
-/** A decoded sample range in one audio stream of a complete encoded payload. */
+/**
+ * A decoded sample range in one audio stream of a complete encoded payload.
+ *
+ * <p>Version 1 uses little-endian integers: version byte, 64-bit magic, 32-bit UTF-8 URI length,
+ * URI bytes, then five 64-bit values: payload offset, payload length, start sample, sample count,
+ * and audio stream ordinal.
+ */
 @Public
 public class AudioFrameDescriptor extends BlobDescriptor {
 

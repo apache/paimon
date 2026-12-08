@@ -18,9 +18,9 @@
 
 package org.apache.paimon.append;
 
-import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.VideoFrameDescriptor;
 import org.apache.paimon.io.BundleRecords;
 import org.apache.paimon.io.RollingFileWriterImpl;
 import org.apache.paimon.io.SingleFileWriter;
@@ -29,43 +29,39 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.Objects;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
- * Rolls media pack files only between complete physical-payload groups.
+ * Rolls video pack files only between complete physical-video groups.
  *
  * <p>The target size is soft: after it is reached, immediately following frames backed by the same
- * encoded payload remain in the current file. A different payload, NULL, or placeholder starts a
- * new file.
+ * encoded video remain in the current file. A different payload, NULL, or placeholder starts a new
+ * file.
  */
-class MediaRollingFileWriter<R> extends RollingFileWriterImpl<InternalRow, R> {
+class VideoRollingFileWriter<R> extends RollingFileWriterImpl<InternalRow, R> {
 
-    private @Nullable BlobDescriptor currentPayload;
-    private @Nullable BlobDescriptor nextPayload;
+    private @Nullable BlobDescriptor currentVideo;
+    private @Nullable BlobDescriptor nextVideo;
     private boolean pendingRoll;
-    private final Function<Blob, BlobDescriptor> payloadDescriptor;
 
-    MediaRollingFileWriter(
+    VideoRollingFileWriter(
             Supplier<? extends SingleFileWriter<InternalRow, R>> writerFactory,
-            long targetFileSize,
-            Function<Blob, BlobDescriptor> payloadDescriptor) {
+            long targetFileSize) {
         super(writerFactory, targetFileSize, Long.MAX_VALUE);
-        this.payloadDescriptor = payloadDescriptor;
     }
 
     @Override
     protected void beforeWrite(InternalRow row) throws IOException {
-        nextPayload = row.isNullAt(0) ? null : payloadDescriptor.apply(row.getBlob(0));
-        if (hasCurrentWriter() && pendingRoll && !Objects.equals(currentPayload, nextPayload)) {
+        nextVideo = row.isNullAt(0) ? null : VideoFrameDescriptor.payloadDescriptor(row.getBlob(0));
+        if (hasCurrentWriter() && pendingRoll && !Objects.equals(currentVideo, nextVideo)) {
             closeCurrentWriter();
         }
     }
 
     @Override
     protected void afterWrite(InternalRow row) {
-        currentPayload = nextPayload;
-        nextPayload = null;
+        currentVideo = nextVideo;
+        nextVideo = null;
     }
 
     @Override
@@ -75,7 +71,7 @@ class MediaRollingFileWriter<R> extends RollingFileWriterImpl<InternalRow, R> {
 
     @Override
     protected void onCurrentWriterClosed() {
-        currentPayload = null;
+        currentVideo = null;
         pendingRoll = false;
     }
 

@@ -77,7 +77,6 @@ final class DataEvolutionRowIdAssignmentPlanner {
     private static final BinaryString ROW_ID_FIELD =
             BinaryString.fromString(SpecialFields.ROW_ID.name());
     private static final BinaryString BLOB_FILE_SUFFIX = BinaryString.fromString(".blob");
-    private static final BinaryString AUDIO_FILE_SUFFIX = BinaryString.fromString(".audio");
     private static final BinaryString VIDEO_FILE_SUFFIX = BinaryString.fromString(".video");
     private static final BinaryString VECTOR_FILE_MARKER = BinaryString.fromString(".vector.");
     private static final Projection ADD_IDENTIFIER_PROJECTION =
@@ -457,9 +456,7 @@ final class DataEvolutionRowIdAssignmentPlanner {
     }
 
     private static int fileOrder(BinaryString fileName) {
-        if (fileName.endsWith(BLOB_FILE_SUFFIX)
-                || fileName.endsWith(VIDEO_FILE_SUFFIX)
-                || fileName.endsWith(AUDIO_FILE_SUFFIX)) {
+        if (fileName.endsWith(BLOB_FILE_SUFFIX) || fileName.endsWith(VIDEO_FILE_SUFFIX)) {
             return 1;
         }
         if (fileName.contains(VECTOR_FILE_MARKER)) {

@@ -337,7 +337,6 @@ class SplitRead(ABC):
         if effective_row_ranges is not None:
             row_index_formats = (CoreOptions.FILE_FORMAT_BLOB,
                                  CoreOptions.FILE_FORMAT_VIDEO,
-                                 CoreOptions.FILE_FORMAT_AUDIO,
                                  CoreOptions.FILE_FORMAT_VORTEX,
                                  CoreOptions.FILE_FORMAT_ROW)
             if file_format in row_index_formats:
@@ -404,7 +403,7 @@ class SplitRead(ABC):
                 nested_name_paths=avro_nested_paths)
         elif file_format in (
                 CoreOptions.FILE_FORMAT_BLOB,
-                CoreOptions.FILE_FORMAT_VIDEO, CoreOptions.FILE_FORMAT_AUDIO):
+                CoreOptions.FILE_FORMAT_VIDEO):
             if has_nested:
                 raise NotImplementedError(
                     "Nested-field projection is not supported on BLOB files")
