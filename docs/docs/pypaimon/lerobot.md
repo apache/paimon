@@ -373,15 +373,28 @@ numeric widening. Reopen existing table handles before scanning newly written
 files with widened columns. A handle opened before widening can still read
 the original snapshot or a Tag created before the append.
 
-Recover interrupted appends, including imports into empty groups, with
-`conn.recover_lerobot_append("robot_merged")` before retrying. This rolls
-unfinished Frame and Episode commits back to the Dataset metadata boundary.
-Pause group writes before recovery. For an empty group, only the recorded
-initial import can be rolled back.
+Recovery rolls unfinished Frame and Episode commits back to the Dataset metadata
+boundary. For an empty group, only the recorded initial import can be rolled back.
+A Dataset commit can succeed even if its response is lost; recovery returning
+`[]` does not mean the import failed. Record Dataset IDs before appending and
+compare them after recovery, with group writes paused:
+
+```python
+# Before the append.
+before = conn.get_table("robot_merged_datasets").scan().select(["id"]).to_arrow()
+
+# After an append error, reopen the Dataset table after recovery.
+conn.recover_lerobot_append("robot_merged")
+after = conn.get_table("robot_merged_datasets").scan().select(["id"]).to_arrow()
+published_ids = set(after["id"].to_pylist()) - set(before["id"].to_pylist())
+```
+
+Retry only if `published_ids` is empty. New IDs mean the sources were published;
+retrying would duplicate them. For a first import into an empty group, any Dataset
+row means publication succeeded. Keep writes paused until this check finishes.
 Nullable columns and widened physical types published before a failed append
 remain in the live schema and are reused on retry. Widening preserves existing
 feature comments, and a pre-append Tag still uses its historical schema.
-Use recovery with a sole writer.
 
 For FileIO URIs, pass credentials through `source_options`:
 
