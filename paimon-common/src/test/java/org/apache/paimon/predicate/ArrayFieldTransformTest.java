@@ -214,50 +214,128 @@ class ArrayFieldTransformTest {
     }
 
     @Test
-    void preservesExactRemappingAndSpecialFloatingValues() throws Exception {
+    void rejectsConversionsThatMergeDistinctSourceValues() throws Exception {
         DataType[] from = {
             DataTypes.BIGINT(),
-            DataTypes.BIGINT(),
-            DataTypes.INT(),
-            DataTypes.FLOAT(),
-            DataTypes.FLOAT(),
-            DataTypes.FLOAT(),
-            DataTypes.FLOAT(),
+            DataTypes.DECIMAL(5, 2),
+            DataTypes.TIMESTAMP(9),
+            DataTypes.VARCHAR(8),
+            DataTypes.CHAR(4),
+            DataTypes.VARBINARY(4),
             DataTypes.DOUBLE(),
             DataTypes.TIMESTAMP(3)
         };
         DataType[] to = {
             DataTypes.DOUBLE(),
-            DataTypes.DOUBLE(),
+            DataTypes.DECIMAL(5, 1),
+            DataTypes.TIMESTAMP(3),
+            DataTypes.VARCHAR(4),
+            DataTypes.CHAR(8),
+            DataTypes.BINARY(8),
+            DataTypes.DECIMAL(5, 2),
+            DataTypes.DATE()
+        };
+        Object[] values = {
+            1L << 53,
+            Decimal.fromBigDecimal(new BigDecimal("1.20"), 5, 2),
+            Timestamp.fromEpochMillis(10),
+            BinaryString.fromString("a"),
+            BinaryString.fromString("a   "),
+            new byte[] {1, 0, 0, 0},
+            0.5D,
+            Timestamp.fromEpochMillis(0)
+        };
+        for (int i = 0; i < from.length; i++) {
+            PredicateBuilder b = new PredicateBuilder(arrayFieldType(from[i]));
+            RowType target = arrayFieldType(to[i]);
+            for (Predicate predicate :
+                    Arrays.asList(
+                            b.arrayContains("f0.value", values[i]),
+                            b.arraysOverlap("f0.value", Arrays.asList(values[i])),
+                            b.arrayContainsAll("f0.value", Arrays.asList(values[i])))) {
+                Predicate restored =
+                        JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
+                assertThatThrownBy(() -> PredicateRemapper.remap(restored, target))
+                        .as("%s -> %s", from[i], to[i])
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("Cannot safely remap");
+            }
+        }
+    }
+
+    @Test
+    void preservesExactRemappingAndSpecialFloatingValues() throws Exception {
+        DataType[] from = {
+            DataTypes.TINYINT(),
+            DataTypes.SMALLINT(),
+            DataTypes.INT(),
+            DataTypes.SMALLINT(),
+            DataTypes.INT(),
+            DataTypes.FLOAT(),
+            DataTypes.FLOAT(),
+            DataTypes.FLOAT(),
+            DataTypes.FLOAT(),
+            DataTypes.DECIMAL(8, 2),
+            DataTypes.TIMESTAMP(3),
+            DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3),
+            DataTypes.VARCHAR(4),
+            DataTypes.CHAR(4),
+            DataTypes.VARBINARY(2),
+            DataTypes.BINARY(2)
+        };
+        DataType[] to = {
+            DataTypes.SMALLINT(),
+            DataTypes.INT(),
+            DataTypes.BIGINT(),
             DataTypes.FLOAT(),
             DataTypes.DOUBLE(),
             DataTypes.DOUBLE(),
             DataTypes.DOUBLE(),
             DataTypes.DOUBLE(),
-            DataTypes.DECIMAL(5, 2),
-            DataTypes.DATE()
+            DataTypes.DOUBLE(),
+            DataTypes.DECIMAL(10, 3),
+            DataTypes.TIMESTAMP(9),
+            DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(9),
+            DataTypes.VARCHAR(8),
+            DataTypes.VARCHAR(8),
+            DataTypes.VARBINARY(4),
+            DataTypes.VARBINARY(4)
         };
         Object[] before = {
-            Long.MIN_VALUE,
-            1L << 53,
-            1 << 24,
+            Byte.MIN_VALUE,
+            Short.MIN_VALUE,
+            Integer.MAX_VALUE,
+            Short.MAX_VALUE,
+            Integer.MAX_VALUE,
             0.1F,
             Float.NaN,
             Float.NEGATIVE_INFINITY,
             -0.0F,
-            0.5D,
-            Timestamp.fromEpochMillis(0)
+            Decimal.fromBigDecimal(new BigDecimal("1.23"), 8, 2),
+            Timestamp.fromEpochMillis(10),
+            Timestamp.fromEpochMillis(10),
+            BinaryString.fromString("a"),
+            BinaryString.fromString("a   "),
+            new byte[] {1},
+            new byte[] {1, 0}
         };
         Object[] after = {
-            (double) Long.MIN_VALUE,
-            (double) (1L << 53),
-            (float) (1 << 24),
+            (short) Byte.MIN_VALUE,
+            (int) Short.MIN_VALUE,
+            (long) Integer.MAX_VALUE,
+            (float) Short.MAX_VALUE,
+            (double) Integer.MAX_VALUE,
             (double) 0.1F,
             Double.NaN,
             Double.NEGATIVE_INFINITY,
             -0.0D,
-            Decimal.fromBigDecimal(new BigDecimal("0.50"), 5, 2),
-            0
+            Decimal.fromBigDecimal(new BigDecimal("1.230"), 10, 3),
+            Timestamp.fromEpochMillis(10),
+            Timestamp.fromEpochMillis(10),
+            BinaryString.fromString("a"),
+            BinaryString.fromString("a   "),
+            new byte[] {1},
+            new byte[] {1, 0}
         };
         for (int i = 0; i < from.length; i++) {
             Predicate predicate =
@@ -268,12 +346,43 @@ class ArrayFieldTransformTest {
             Predicate remapped = PredicateRemapper.remap(restored, arrayFieldType(to[i]));
             GenericRow row =
                     GenericRow.of(new GenericArray(new Object[] {GenericRow.of(after[i])}));
-            assertThat(remapped.test(row)).isTrue();
+            assertThat(remapped.test(row)).as("%s -> %s", from[i], to[i]).isTrue();
             assertThat(InstantiationUtil.clone(remapped).test(row)).isTrue();
             assertThat(
                             JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(remapped), Predicate.class)
                                     .test(row))
                     .isTrue();
+        }
+    }
+
+    @Test
+    void compatibleRemappingDoesNotTruncateLiterals() throws Exception {
+        DataType[] from = {DataTypes.CHAR(4), DataTypes.BINARY(2)};
+        DataType[] to = {DataTypes.VARCHAR(4), DataTypes.VARBINARY(2)};
+        Object[] literals = {BinaryString.fromString("a-long"), new byte[] {1, 2, 3}};
+        Object[] values = {BinaryString.fromString("a-lo"), new byte[] {1, 2}};
+        for (int i = 0; i < from.length; i++) {
+            PredicateBuilder b = new PredicateBuilder(arrayFieldType(from[i]));
+            RowType target = arrayFieldType(to[i]);
+            GenericRow row =
+                    GenericRow.of(new GenericArray(new Object[] {GenericRow.of(values[i])}));
+            for (Predicate predicate :
+                    Arrays.asList(
+                            b.arrayContains("f0.value", literals[i]),
+                            b.arraysOverlap("f0.value", Arrays.asList(literals[i])),
+                            b.arrayContainsAll("f0.value", Arrays.asList(literals[i])))) {
+                assertThat(predicate.test(row)).isFalse();
+                Predicate restored =
+                        JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
+                Predicate remapped = PredicateRemapper.remap(restored, target);
+                assertThat(remapped.test(row)).isFalse();
+                assertThat(InstantiationUtil.clone(remapped).test(row)).isFalse();
+                assertThat(
+                                JsonSerdeUtil.fromJson(
+                                                JsonSerdeUtil.toJson(remapped), Predicate.class)
+                                        .test(row))
+                        .isFalse();
+            }
         }
     }
 

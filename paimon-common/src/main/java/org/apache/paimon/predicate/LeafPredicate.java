@@ -20,7 +20,6 @@ package org.apache.paimon.predicate;
 
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
-import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalSerializers;
@@ -30,6 +29,9 @@ import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeCasts;
+import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeFamily;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.utils.StringUtils;
 import org.apache.paimon.utils.TypeCheckUtils;
@@ -55,7 +57,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
-import static org.apache.paimon.types.DataTypeFamily.NUMERIC;
 import static org.apache.paimon.utils.InternalRowUtils.get;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -149,57 +150,60 @@ public class LeafPredicate implements Predicate {
             DataType to = function.literalType(newTransform.outputType());
             if (!from.equalsIgnoreNullable(to)) {
                 CastExecutor<Object, Object> cast =
-                        (CastExecutor<Object, Object>) CastExecutors.resolve(from, to);
-                CastExecutor<Object, Object> reverse =
-                        (CastExecutor<Object, Object>) CastExecutors.resolve(to, from);
+                        (CastExecutor<Object, Object>)
+                                (DataTypeCasts.supportsCompatibleCast(from, to)
+                                        ? CastExecutors.identityCastExecutor()
+                                        : CastExecutors.resolve(from, to));
                 checkArgument(
-                        DataTypeCasts.supportsCast(from.nullable(), to.nullable(), false)
-                                && cast != null
-                                && reverse != null,
+                        preservesArrayFieldEquality(from, to) && cast != null,
                         "Cannot safely remap array field literals from %s to %s",
                         from,
                         to);
                 newLiterals = new ArrayList<>(literals.size());
                 for (Object literal : literals) {
-                    Object converted = literal == null ? null : cast.cast(literal);
-                    Object restored = converted == null ? null : reverse.cast(converted);
-                    boolean exactNumeric = true;
-                    if (from.is(NUMERIC) && to.is(NUMERIC) && converted != null) {
-                        BigDecimal originalValue = exactNumericValue(literal);
-                        BigDecimal convertedValue = exactNumericValue(converted);
-                        exactNumeric =
-                                originalValue == null
-                                        || (convertedValue != null
-                                                && originalValue.compareTo(convertedValue) == 0);
-                    }
-                    checkArgument(
-                            literal == null
-                                    || (restored != null
-                                            && CompareUtils.compareLiteral(from, literal, restored)
-                                                    == 0
-                                            && exactNumeric),
-                            "Cannot safely remap array field literal from %s to %s",
-                            from,
-                            to);
-                    newLiterals.add(converted);
+                    newLiterals.add(literal == null ? null : cast.cast(literal));
                 }
             }
         }
         return new LeafPredicate(newTransform, function, newLiterals);
     }
 
-    private static BigDecimal exactNumericValue(Object value) {
-        if (value instanceof Decimal) {
-            return ((Decimal) value).toBigDecimal();
+    /** Casts must preserve equality across the source type's entire value range. */
+    private static boolean preservesArrayFieldEquality(DataType from, DataType to) {
+        if (from.is(DataTypeFamily.INTEGER_NUMERIC) && to.is(DataTypeFamily.INTEGER_NUMERIC)) {
+            return DataTypeCasts.supportsCast(from.nullable(), to.nullable(), false);
         }
-        Number number = (Number) value;
-        if (value instanceof Float || value instanceof Double) {
-            // Preserve the binary value; valueOf uses a rounded decimal representation.
-            return Double.isFinite(number.doubleValue())
-                    ? new BigDecimal(number.doubleValue())
-                    : null;
+        switch (to.getTypeRoot()) {
+            case FLOAT:
+                return from.isAnyOf(DataTypeRoot.TINYINT, DataTypeRoot.SMALLINT);
+            case DOUBLE:
+                return from.isAnyOf(
+                        DataTypeRoot.TINYINT,
+                        DataTypeRoot.SMALLINT,
+                        DataTypeRoot.INTEGER,
+                        DataTypeRoot.FLOAT);
+            case DECIMAL:
+                if (!(from instanceof DecimalType)) {
+                    return false;
+                }
+                DecimalType source = (DecimalType) from;
+                DecimalType target = (DecimalType) to;
+                return target.getScale() >= source.getScale()
+                        && target.getPrecision() - target.getScale()
+                                >= source.getPrecision() - source.getScale();
+            case VARCHAR:
+                return from.is(DataTypeFamily.CHARACTER_STRING)
+                        && DataTypeChecks.getLength(to) >= DataTypeChecks.getLength(from);
+            case VARBINARY:
+                return from.is(DataTypeFamily.BINARY_STRING)
+                        && DataTypeChecks.getLength(to) >= DataTypeChecks.getLength(from);
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                return from.getTypeRoot() == to.getTypeRoot()
+                        && DataTypeChecks.getPrecision(to) >= DataTypeChecks.getPrecision(from);
+            default:
+                return false;
         }
-        return BigDecimal.valueOf(number.longValue());
     }
 
     @JsonGetter(FIELD_TRANSFORM)

@@ -109,7 +109,8 @@ accept the same projection and require scalar children. Separate predicates can 
 Exact column names take precedence; otherwise the first dot separates the column and child.
 For column names containing dots, use `builder.arrayContains(builder.arrayField(columnIndex, "id"), 123L)`.
 For these predicates, JSON decimal, floating-point, and temporal literals use strings.
-Schema remapping rejects lossy literal conversions.
+Schema remapping only permits type changes that preserve all source values, such as `INT` to `BIGINT`.
+For other type changes, rebuild the predicate against the read schema.
 
 Pass predicates to `ReadBuilder.withFilter`. Enable `TableRead.executeFilter()` when the reader
 must also evaluate them per row; pruning alone can return candidate rows that do not match.
