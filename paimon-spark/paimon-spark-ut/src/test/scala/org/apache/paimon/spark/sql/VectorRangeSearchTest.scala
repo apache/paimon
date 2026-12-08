@@ -100,24 +100,26 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
                  |""".stripMargin)
           .head()
           .getLong(0) == 3L)
-      assert(
-        spark
-          .sql("""
-                 |SELECT count(*) FROM vector_range_search(
-                 |  'range_reference', 'v', array(0.0F, 0.0F),
-                 |  map('max_distance', 1.0D), 'vector-index.search-mode=fast;ivf.nprobe=1')
-                 |""".stripMargin)
-          .head()
-          .getLong(0) == 0L)
-      assert(spark
-        .sql(
-          """
-            |SELECT count(*) FROM vector_range_search(
-            |  'range_reference', 'v', array(0.0F, 0.0F),
-            |  map('max_distance', 1.0D), map('vector-index.search-mode', 'fast', 'ivf.nprobe', 1))
-            |""".stripMargin)
-        .head()
-        .getLong(0) == 0L)
+      withSQLConf("spark.sql.ansi.enabled" -> "true") {
+        assert(
+          spark
+            .sql("""
+                   |SELECT count(*) FROM vector_range_search(
+                   |  'range_reference', 'v', array(0.0F, 0.0F),
+                   |  map('max_distance', 1.0D), 'vector-index.search-mode=fast;ivf.nprobe=1')
+                   |""".stripMargin)
+            .head()
+            .getLong(0) == 0L)
+        assert(
+          spark
+            .sql("""
+                   |SELECT count(*) FROM vector_range_search(
+                   |  'range_reference', 'v', array(0.0F, 0.0F),
+                   |  map('max_distance', 1.0D), map('ivf.nprobe', 1))
+                   |""".stripMargin)
+            .head()
+            .getLong(0) == 3L)
+      }
 
       spark
         .sql("""
