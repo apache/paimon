@@ -89,13 +89,14 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /** Tests predicate type preservation and unsupported predicates in index queries. */
 class GlobalIndexQueryTest {
 
     @Test
-    void testBitmapFallbackBudgetBeforeDistributingQueryToSplits() {
+    void testBitmapFallbackBudgetBeforeDistributingQueryToSplits() throws IOException {
         RowType rowType = RowType.of(DataTypes.STRING());
         KeySerializer serializer = KeySerializer.create(DataTypes.STRING());
         IndexPathFactory paths = mock(IndexPathFactory.class);
@@ -125,7 +126,23 @@ class GlobalIndexQueryTest {
         options.set(
                 BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE,
                 MemorySize.ofBytes(256));
-        assertThat(GlobalIndexQuery.create(rowType, contains, files, paths, options)).isNull();
+        GlobalIndexQuery query = GlobalIndexQuery.create(rowType, contains, files, paths, options);
+        assertThat(query).isNotNull();
+        List<Range> indexedRanges = Arrays.asList(new Range(0, 0), new Range(10, 10));
+        assertThat(query.indexedRanges()).containsExactlyElementsOf(indexedRanges);
+        FileIO fileIO = mock(FileIO.class);
+        for (Range range : indexedRanges) {
+            List<Range> splitRanges = Collections.singletonList(range);
+            GlobalIndexQuery splitQuery = query.forRanges(splitRanges);
+            DataOutputSerializer out = new DataOutputSerializer(256);
+            splitQuery.serialize(out);
+            GlobalIndexQuery restored =
+                    GlobalIndexQuery.deserialize(new DataInputDeserializer(out.getCopyOfBuffer()));
+            assertThat(restored).isEqualTo(splitQuery);
+            assertThat(restored.indexedRanges()).containsExactly(range);
+            assertThat(restored.evaluateCandidates(fileIO, options, splitRanges)).isEmpty();
+        }
+        verifyNoInteractions(fileIO);
         assertThat(
                         GlobalIndexQuery.create(
                                 rowType,
