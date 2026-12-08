@@ -272,19 +272,23 @@ source that produces retractions:
 | --- | --- | --- |
 | Default, without sequence groups | Rejected | Rejected |
 | `ignore-delete = true` | Ignored | Ignored |
-| `partial-update.remove-record-on-delete = true` | Remove the whole row | Remove the whole row and keep its fields (ignored when `sequence.field` is set) |
+| `partial-update.remove-record-on-delete = true` | Remove the whole row | Remove the whole row and keep its fields (ignored when `sequence.field` is set or `sequence.snapshot-ordering = true`) |
 | Sequence groups | Retract protected fields according to the group version and aggregate function | Same field-level retraction rules |
 | Sequence groups with `partial-update.remove-record-on-sequence-group` | Remove the whole row when a configured group accepts the delete's version | Apply field-level retractions; do not remove the whole row |
 
-With `partial-update.remove-record-on-delete`, a `DELETE` re-initializes the row from its own
-values and marks it removed. When `sequence.field` is not set, an `UPDATE_BEFORE` updates the
-non-null fields it carries and marks the row removed without re-initializing it. A later `INSERT`
-or `UPDATE_AFTER` brings the row back with the kept fields, so the columns of other writers survive
-an `UPDATE_BEFORE` and `UPDATE_AFTER` pair, even when the pair is flushed in different write
-buffers. The kept fields include the values that an `UPDATE_BEFORE` retracted, so they come back
-when another writer restores the row, as the values of a `DELETE` do. When `sequence.field` is set,
-`UPDATE_BEFORE` is ignored and only `DELETE` removes the whole row, because a buffered
-`UPDATE_BEFORE` cannot preserve per-field sequence ordering across files.
+With `partial-update.remove-record-on-delete`, a `DELETE` removes the row, and a later `INSERT` or
+`UPDATE_AFTER` starts a new row instead of keeping the deleted record's values in its null fields.
+When `sequence.field` is not set and `sequence.snapshot-ordering` is `false`, an `UPDATE_BEFORE`
+updates the non-null fields it carries and marks the row removed without resetting it. A later
+`INSERT` or `UPDATE_AFTER` brings the row back with the kept fields, so the columns of other
+writers survive an `UPDATE_BEFORE` and `UPDATE_AFTER` pair, even when the pair is flushed in
+different write buffers. Because those kept fields include the non-null values carried by the
+`UPDATE_BEFORE`, those values come back if another writer restores the row. When `sequence.field`
+is set or `sequence.snapshot-ordering = true`, `UPDATE_BEFORE` is ignored and only `DELETE`
+removes the whole row: with `sequence.field`, a buffered `UPDATE_BEFORE` cannot preserve
+per-field sequence ordering across files; with `sequence.snapshot-ordering = true`, flushed files
+in the same snapshot share one snapshot ID sequence and do not preserve within-snapshot record
+order.
 
 A compaction that rewrites data drops a removed row when its output level is above 0 and either
 reaches the highest non-empty level or deletion vectors are enabled. Chain-table merge-tree

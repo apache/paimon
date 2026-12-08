@@ -153,11 +153,10 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private boolean meetInsert;
 
     /**
-     * Whether a DELETE record re-initialized the row and no later insert has brought the row back.
-     * A row removed only by UPDATE_BEFORE records keeps its fields, so the result stays
-     * UPDATE_BEFORE and a later merge does not re-initialize the row from it. An insert after the
-     * DELETE clears it, because the INSERT result of a write buffer does not keep the DELETE
-     * either.
+     * Whether a DELETE record removed the row and no later insert has started a new row yet. A row
+     * removed only by UPDATE_BEFORE records keeps its fields, so the result stays UPDATE_BEFORE and
+     * a later merge does not reset the row from it. An insert after a DELETE starts a new row and
+     * clears this flag, matching a write buffer that already flushed that INSERT.
      */
     private boolean meetDelete;
 
@@ -507,10 +506,14 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
             this.ignoreDelete = options.get(CoreOptions.IGNORE_DELETE);
             this.rowType = rowType;
             this.removeRecordOnDelete = options.get(PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE);
-            // Exclude sequence.field tables from whole-row -U retraction until per-field sequence
-            // ordering can be preserved across merge boundaries.
+            // Exclude sequence.field and sequence.snapshot-ordering tables from whole-row -U
+            // retraction: sequence.field cannot preserve per-field sequence ordering across merge
+            // boundaries, and sequence.snapshot-ordering does not preserve within-snapshot record
+            // order across flushed files.
             this.removeRecordOnUpdateBefore =
-                    this.removeRecordOnDelete && coreOptions.sequenceField().isEmpty();
+                    this.removeRecordOnDelete
+                            && coreOptions.sequenceField().isEmpty()
+                            && !coreOptions.snapshotSequenceOrdering();
             String removeRecordOnSequenceGroup =
                     options.get(PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP);
             this.sequenceGroupPartialDelete = new HashSet<>();

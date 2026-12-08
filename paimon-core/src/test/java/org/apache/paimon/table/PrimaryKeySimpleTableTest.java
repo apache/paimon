@@ -2491,6 +2491,177 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
     }
 
     @Test
+    public void testPartialUpdateRemoveRecordOnDeleteWithSnapshotSequenceOrdering()
+            throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT(), DataTypes.INT()},
+                        new String[] {"pt", "a", "b"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "partial-update");
+                            options.set("partial-update.remove-record-on-delete", "true");
+                            options.set("sequence.snapshot-ordering", "true");
+                            options.set("write-only", "true");
+                        },
+                        rowType);
+        Function<InternalRow, String> rowToString = row -> internalRowToString(row, rowType);
+
+        // 1. Commit into one snapshot:
+        // a = 1: +I(1, 10), -U(1, 10) in one write buffer
+        // a = 2: +I(2, 10), flush, -U(2, 10) across two APPEND files in the same snapshot
+        // a = 3: +I(3, 10) (for cross-snapshot lone -U in snapshot 2)
+        // a = 4: +I(4, 10) (for cross-snapshot -D in snapshot 2)
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                StreamTableCommit commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.of(1, 1, 10));
+            write.write(GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1, 1, 10));
+            write.write(GenericRow.of(1, 2, 10));
+            write.write(GenericRow.of(1, 3, 10));
+            write.write(GenericRow.of(1, 4, 10));
+            write.compact(binaryRow(1), 0, false);
+            write.write(GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1, 2, 10));
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+
+        // Verify two APPEND files were flushed in snapshot 1 and both single-buffer (a = 1) and
+        // cross-flush (a = 2) layouts read the same rows because -U is ignored under
+        // sequence.snapshot-ordering = true (matching master semantics).
+        assertThat(currentDataFiles(table)).hasSize(2);
+        List<String> afterSnapshot1 =
+                getResult(
+                        table.newRead(),
+                        toSplits(table.newSnapshotReader().read().dataSplits()),
+                        rowToString);
+        assertThat(afterSnapshot1)
+                .containsExactlyInAnyOrder(
+                        "+I[1, 1, 10]", "+I[1, 2, 10]", "+I[1, 3, 10]", "+I[1, 4, 10]");
+
+        // 2. In a later snapshot, a lone -U for a = 3 stays ignored while -D for a = 4 still
+        // removes the whole row.
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                StreamTableCommit commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1, 3, 10));
+            write.write(GenericRow.ofKind(RowKind.DELETE, 1, 4, 10));
+            commit.commit(1, write.prepareCommit(true, 1));
+        }
+
+        List<String> beforeCompaction =
+                getResult(
+                        table.newRead(),
+                        toSplits(table.newSnapshotReader().read().dataSplits()),
+                        rowToString);
+        assertThat(beforeCompaction)
+                .containsExactlyInAnyOrder("+I[1, 1, 10]", "+I[1, 2, 10]", "+I[1, 3, 10]");
+
+        // 3. Dedicated full compaction must preserve the exact same result.
+        FileStoreTable compactTable =
+                table.copy(singletonMap(CoreOptions.WRITE_ONLY.key(), "false"));
+        compactPartition(compactTable, 2, true);
+        assertThat(currentDataFiles(table))
+                .singleElement()
+                .satisfies(file -> assertThat(file.level()).isPositive());
+
+        List<String> afterCompaction =
+                getResult(
+                        table.newRead(),
+                        toSplits(table.newSnapshotReader().read().dataSplits()),
+                        rowToString);
+        assertThat(afterCompaction)
+                .containsExactlyInAnyOrder("+I[1, 1, 10]", "+I[1, 2, 10]", "+I[1, 3, 10]");
+    }
+
+    @Test
+    public void testPartialUpdateRemoveRecordOnDeleteResetAfterDeleteVsKeepAfterUpdateBefore()
+            throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT()
+                        },
+                        new String[] {"pt", "a", "b", "c"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "partial-update");
+                            options.set("partial-update.remove-record-on-delete", "true");
+                            options.set("write-only", "true");
+                        },
+                        rowType);
+        Function<InternalRow, String> rowToString = row -> internalRowToString(row, rowType);
+
+        // 1. Seed baseline rows with both b = 10 and c = 100 for all four keys.
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                StreamTableCommit commit = table.newCommit(commitUser)) {
+            for (int a = 1; a <= 4; a++) {
+                write.write(GenericRow.of(1, a, 10, 100));
+            }
+            commit.commit(0, write.prepareCommit(true, 0));
+
+            // 2. Remove all four keys through different paths:
+            // a = 1: real -D
+            // a = 2: real -D followed by -U in the same write buffer
+            // a = 3: real -D followed by -U in a separate commit
+            // a = 4: pure -U retraction
+            write.write(GenericRow.ofKind(RowKind.DELETE, 1, 1, 10, 100));
+            write.write(GenericRow.ofKind(RowKind.DELETE, 1, 2, 10, 100));
+            write.write(GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1, 2, 15, null));
+            write.write(GenericRow.ofKind(RowKind.DELETE, 1, 3, 10, 100));
+            write.write(GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1, 4, 10, null));
+            commit.commit(1, write.prepareCommit(true, 1));
+
+            write.write(GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1, 3, 15, null));
+            commit.commit(2, write.prepareCommit(true, 2));
+        }
+
+        assertThat(
+                        getResult(
+                                table.newRead(),
+                                toSplits(table.newSnapshotReader().read().dataSplits()),
+                                rowToString))
+                .isEmpty();
+
+        // 3. Later inserts after real DELETE (a = 1, 2, 3) start a new row with b = NULL, while a
+        // later partial update after pure -U (a = 4) preserves the other writer's c = 100.
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                StreamTableCommit commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.of(1, 1, null, 200));
+            write.write(GenericRow.of(1, 2, null, 200));
+            write.write(GenericRow.of(1, 3, null, 200));
+            write.write(GenericRow.ofKind(RowKind.UPDATE_AFTER, 1, 4, 11, null));
+            commit.commit(3, write.prepareCommit(true, 3));
+        }
+
+        List<String> beforeCompaction =
+                getResult(
+                        table.newRead(),
+                        toSplits(table.newSnapshotReader().read().dataSplits()),
+                        rowToString);
+        assertThat(beforeCompaction)
+                .containsExactlyInAnyOrder(
+                        "+I[1, 1, NULL, 200]",
+                        "+I[1, 2, NULL, 200]",
+                        "+I[1, 3, NULL, 200]",
+                        "+I[1, 4, 11, 100]");
+
+        FileStoreTable compactTable =
+                table.copy(singletonMap(CoreOptions.WRITE_ONLY.key(), "false"));
+        compactPartition(compactTable, 4, true);
+        List<String> afterCompaction =
+                getResult(
+                        table.newRead(),
+                        toSplits(table.newSnapshotReader().read().dataSplits()),
+                        rowToString);
+        assertThat(afterCompaction)
+                .containsExactlyInAnyOrder(
+                        "+I[1, 1, NULL, 200]",
+                        "+I[1, 2, NULL, 200]",
+                        "+I[1, 3, NULL, 200]",
+                        "+I[1, 4, 11, 100]");
+    }
+
+    @Test
     public void testPartialUpdateRemoveRecordOnSequenceGroup() throws Exception {
         RowType rowType =
                 RowType.of(
