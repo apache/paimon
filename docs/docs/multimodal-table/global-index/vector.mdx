@@ -266,6 +266,28 @@ print(pa_table)
 Vector search selects the top-K row IDs and their scores. To return table
 rows in score order, see [Read Scored Results](./manage-indexes#read-scored-results).
 
+### Distribute Batched Spark Queries by Centroid
+
+Spark can batch queries for the same centroid across input partitions:
+
+```sql
+SET spark.paimon.vector-search.lateral-join.centroid-shuffle.enabled = true;
+```
+
+This opt-in path requires a `LATERAL vector_search` with explicit `centroid.nprobe`,
+only `_ROW_ID` and/or `__paimon_search_score` projected from the search, and
+non-overlapping centroid index ranges of one index type. The centroid ID determines
+the shuffle partition; each search still opens the correct shard for its indexed
+row-ID range. Deleted rows are filtered against the same snapshot as the index plan.
+When enabled, queries with searched-table filters, refinement, raw ranges, or
+missing explicit probe counts fail with an error. Keep the option disabled to use
+the existing search path. Spark's `spark.sql.shuffle.partitions`
+controls the new exchange; the existing lateral join parallelism option continues to
+apply to streamed `LIMIT` input only.
+
+Distance bounds (`min_distance` or `max_distance`) are not supported by centroid shuffle.
+For lateral queries with distance bounds, keep centroid shuffle disabled.
+
 ### Search a List of Vectors
 
 Spark SQL, Flink SQL, Java, and PyPaimon can search columns that store multiple

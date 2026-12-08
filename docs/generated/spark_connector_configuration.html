@@ -141,6 +141,12 @@ under the License.
             <td>Whether to adjust the target split size based on pruned (projected) columns. If enabled, split size estimation uses only the columns actually being read.</td>
         </tr>
         <tr>
+            <td><h5>vector-search.lateral-join.centroid-shuffle.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether to partition lateral vector queries by routed centroid ID before searching index shards. Unsupported queries fail when this option is enabled.</td>
+        </tr>
+        <tr>
             <td><h5>vector-search.lateral-join.parallelism</h5></td>
             <td style="word-wrap: break-word;">16</td>
             <td>Integer</td>
