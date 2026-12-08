@@ -34,6 +34,8 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.PostponeFixedBucketWriteBuilder;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.table.source.IncrementalSplit;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil.InconsistentTagBucketException;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -42,12 +44,15 @@ import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TagManager;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.List;
 
 import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN;
+import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE;
 import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP;
 import static org.apache.paimon.CoreOptions.INCREMENTAL_TO_AUTO_TAG;
 import static org.apache.paimon.data.BinaryString.fromString;
@@ -300,6 +305,74 @@ public class IncrementalTableTest extends TableTestBase {
         assertThatThrownBy(() -> read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG2,TAG1")))
                 .hasMessageContaining(
                         "Tag end TAG1 with snapshot id 1 should be >= tag start TAG2 with snapshot id 2");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"aggregation", "partial-update", "sequence-field"})
+    public void testTagIncrementalMergesUnchangedFiles(String mode) throws Exception {
+        Identifier identifier = identifier("T");
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.INT())
+                        .column("col2", DataTypes.INT())
+                        .primaryKey("pk")
+                        .option("bucket", "1")
+                        .option("write-only", "true");
+        GenericRow current;
+        boolean changed = true;
+        switch (mode) {
+            case "aggregation":
+                schema.option("merge-engine", "aggregation")
+                        .option("fields.col1.aggregate-function", "sum");
+                current = GenericRow.of(1, 105, 1);
+                break;
+            case "partial-update":
+                schema.option("merge-engine", "partial-update");
+                current = GenericRow.of(1, 5, 1);
+                break;
+            default:
+                // the new record has a smaller sequence, so the row does not change
+                schema.option("sequence.field", "col1");
+                current = GenericRow.of(1, 100, 1);
+                changed = false;
+        }
+        catalog.createTable(identifier, schema.build(), true);
+        Table table = catalog.getTable(identifier);
+
+        // snapshot 1 and 2: two files with different key ranges
+        write(table, GenericRow.of(1, 100, 1), GenericRow.of(2, 7, 7));
+        write(table, GenericRow.of(10, 1, 1));
+        // snapshot 3: only overlaps with the file of snapshot 1
+        write(table, GenericRow.of(1, 5, null));
+
+        table.createTag("TAG1", 2);
+        table.createTag("TAG2", 3);
+
+        // the row of key 1 in TAG2, it is in the diff only if it differs from TAG1
+        assertThat(read(table)).contains(current);
+        List<InternalRow> expected =
+                changed ? Collections.singletonList(current) : Collections.emptyList();
+        assertThat(read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2")))
+                .containsExactlyElementsOf(expected);
+        assertThat(
+                        read(
+                                table,
+                                Pair.of(INCREMENTAL_BETWEEN, "2,3"),
+                                Pair.of(INCREMENTAL_BETWEEN_SCAN_MODE, "diff")))
+                .containsExactlyElementsOf(expected);
+
+        // the unchanged file of snapshot 2 does not overlap with the new file and is not read
+        List<Split> splits =
+                table.copy(Collections.singletonMap(INCREMENTAL_BETWEEN.key(), "TAG1,TAG2"))
+                        .newReadBuilder()
+                        .newScan()
+                        .plan()
+                        .splits();
+        assertThat(splits).hasSize(1);
+        IncrementalSplit split = (IncrementalSplit) splits.get(0);
+        assertThat(split.beforeFiles()).hasSize(1);
+        assertThat(split.afterFiles()).hasSize(2);
     }
 
     @Test
