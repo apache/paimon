@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
+import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.{UpdatePaimonDataEvolutionTableCommand, UpdatePaimonTableCommand}
 import org.apache.paimon.table.FileStoreTable
@@ -48,7 +49,11 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
 
           table.getTable match {
             case paimonTable: FileStoreTable =>
-              val relation = PaimonRelation.getPaimonRelation(u.table)
+              // Plan the row-level write on the branch the writer commits to, so a missing
+              // partition is not widened to an older one by the chain-table fallback scan.
+              val writeTable = rowLevelWriteTable(paimonTable)
+              val relation =
+                rowLevelWriteRelation(PaimonRelation.getPaimonRelation(u.table), writeTable)
 
               val primaryKeys = paimonTable.primaryKeys().asScala.toSeq
               if (!validUpdateAssignment(u.table.outputSet, primaryKeys, assignments)) {
@@ -108,11 +113,11 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
                 if (dataEvolutionEnabled) {
                   UpdatePaimonDataEvolutionTableCommand(
                     relation,
-                    table,
+                    SparkTable.of(writeTable),
                     v1Condition,
                     alignedExpressions)
                 } else {
-                  UpdatePaimonTableCommand(relation, paimonTable, v1Condition, alignedExpressions)
+                  UpdatePaimonTableCommand(relation, writeTable, v1Condition, alignedExpressions)
                 }
               }
 
