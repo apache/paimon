@@ -105,7 +105,9 @@ Predicate tagged = builder.arrayContains(tagIds, 123L);
 ```
 
 `arrayContains("tags.id", 123L)` is a shorthand. `arraysOverlap` and `arrayContainsAll`
-accept the same projection. Separate predicates can match different array elements.
+accept the same projection and require scalar children. Separate predicates can match different array elements.
+Exact column names take precedence; otherwise the first dot separates the column and child.
+For column names containing dots, use `builder.arrayContains(builder.arrayField(columnIndex, "id"), 123L)`.
 For these predicates, JSON decimal, floating-point, and temporal literals use strings.
 
 Pass predicates to `ReadBuilder.withFilter`. Enable `TableRead.executeFilter()` when the reader

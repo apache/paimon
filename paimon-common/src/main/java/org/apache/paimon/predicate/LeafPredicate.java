@@ -18,6 +18,8 @@
 
 package org.apache.paimon.predicate;
 
+import org.apache.paimon.casting.CastExecutor;
+import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalSerializers;
@@ -26,8 +28,10 @@ import org.apache.paimon.data.serializer.NullableSerializer;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeCasts;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.utils.StringUtils;
+import org.apache.paimon.utils.TypeCheckUtils;
 
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
@@ -88,6 +92,14 @@ public class LeafPredicate implements Predicate {
         this.function = function;
         if (transform instanceof ArrayFieldTransform && literals != null) {
             DataType literalType = function.literalType(transform.outputType());
+            if (function instanceof ArrayContains
+                    || function instanceof ArraysOverlap
+                    || function instanceof ArrayContainsAll) {
+                checkArgument(
+                        TypeCheckUtils.isComparable(literalType),
+                        "Array field membership requires a scalar child, got %s",
+                        literalType);
+            }
             this.literals = new ArrayList<>(literals.size());
             for (Object literal : literals) {
                 this.literals.add(
@@ -126,8 +138,42 @@ public class LeafPredicate implements Predicate {
         return new LeafPredicate(transform, function, convertedLiterals);
     }
 
+    @SuppressWarnings("unchecked")
     public LeafPredicate copyWithNewInputs(List<Object> newInputs) {
-        return new LeafPredicate(transform.copyWithNewInputs(newInputs), function, literals);
+        Transform newTransform = transform.copyWithNewInputs(newInputs);
+        List<Object> newLiterals = literals;
+        if (transform instanceof ArrayFieldTransform && literals != null && !literals.isEmpty()) {
+            DataType from = function.literalType(transform.outputType());
+            DataType to = function.literalType(newTransform.outputType());
+            if (!from.equalsIgnoreNullable(to)) {
+                CastExecutor<Object, Object> cast =
+                        (CastExecutor<Object, Object>) CastExecutors.resolve(from, to);
+                CastExecutor<Object, Object> reverse =
+                        (CastExecutor<Object, Object>) CastExecutors.resolve(to, from);
+                checkArgument(
+                        DataTypeCasts.supportsCast(from.nullable(), to.nullable(), false)
+                                && cast != null
+                                && reverse != null,
+                        "Cannot safely remap array field literals from %s to %s",
+                        from,
+                        to);
+                newLiterals = new ArrayList<>(literals.size());
+                for (Object literal : literals) {
+                    Object converted = literal == null ? null : cast.cast(literal);
+                    checkArgument(
+                            literal == null
+                                    || (converted != null
+                                            && CompareUtils.compareLiteral(
+                                                            from, literal, reverse.cast(converted))
+                                                    == 0),
+                            "Cannot safely remap array field literal from %s to %s",
+                            from,
+                            to);
+                    newLiterals.add(converted);
+                }
+            }
+        }
+        return new LeafPredicate(newTransform, function, newLiterals);
     }
 
     @JsonGetter(FIELD_TRANSFORM)

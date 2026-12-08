@@ -89,6 +89,105 @@ class ArrayFieldTransformTest {
     }
 
     @Test
+    void remapsMembershipLiteralsWhenChildTypeWidens() throws Exception {
+        RowType widened =
+                RowType.of(
+                        DataTypes.ARRAY(
+                                RowType.of(
+                                        new DataField(10, "id", DataTypes.BIGINT()),
+                                        new DataField(11, "value", DataTypes.STRING()))));
+        GenericRow row = GenericRow.of(new GenericArray(new Object[] {GenericRow.of(7L, null)}));
+        for (Predicate predicate :
+                Arrays.asList(
+                        builder.arrayContains("f0.id", 7),
+                        builder.arraysOverlap("f0.id", Arrays.asList(7, null, 8)),
+                        builder.arrayContainsAll("f0.id", Arrays.asList(7, 7)))) {
+            Predicate restored =
+                    JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
+            Predicate remapped = PredicateRemapper.remap(restored, widened);
+            assertThat(remapped.test(row)).isTrue();
+            assertThat(((LeafPredicate) remapped).literals().get(0)).isEqualTo(7L);
+            assertThat(((LeafPredicate) restored).literals().get(0)).isEqualTo(7);
+            assertThat(InstantiationUtil.clone(remapped).test(row)).isTrue();
+        }
+        Predicate longLiteral = new PredicateBuilder(widened).arrayContains("f0.id", 257L);
+        assertThatThrownBy(() -> PredicateRemapper.remap(longLiteral, builder.rowType()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Cannot safely remap");
+    }
+
+    @Test
+    void remapsFloatingAndDecimalLiteralsWithoutRounding() throws Exception {
+        DataType[] from = {DataTypes.FLOAT(), DataTypes.DECIMAL(8, 2)};
+        DataType[] to = {DataTypes.DOUBLE(), DataTypes.DECIMAL(10, 3)};
+        Object[] before = {0.1F, Decimal.fromBigDecimal(new BigDecimal("1.23"), 8, 2)};
+        Object[] after = {(double) 0.1F, Decimal.fromBigDecimal(new BigDecimal("1.230"), 10, 3)};
+        for (int i = 0; i < from.length; i++) {
+            RowType source =
+                    RowType.of(DataTypes.ARRAY(RowType.of(new DataField(10, "value", from[i]))));
+            RowType target =
+                    RowType.of(DataTypes.ARRAY(RowType.of(new DataField(10, "value", to[i]))));
+            Predicate predicate = new PredicateBuilder(source).arrayContains("f0.value", before[i]);
+            Predicate restored =
+                    JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(predicate), Predicate.class);
+            Predicate remapped = PredicateRemapper.remap(restored, target);
+            assertThat(
+                            remapped.test(
+                                    GenericRow.of(
+                                            new GenericArray(
+                                                    new Object[] {GenericRow.of(after[i])}))))
+                    .isTrue();
+            assertThat(JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(remapped), Predicate.class))
+                    .isEqualTo(remapped);
+        }
+        RowType decimal =
+                RowType.of(
+                        DataTypes.ARRAY(
+                                RowType.of(new DataField(10, "value", DataTypes.DECIMAL(8, 2)))));
+        RowType rounded =
+                RowType.of(
+                        DataTypes.ARRAY(
+                                RowType.of(new DataField(10, "value", DataTypes.DECIMAL(8, 1)))));
+        Predicate predicate = new PredicateBuilder(decimal).arrayContains("f0.value", before[1]);
+        assertThatThrownBy(() -> PredicateRemapper.remap(predicate, rounded))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Cannot safely remap");
+    }
+
+    @Test
+    void rejectsCompositeMembershipChildrenAtConstruction() {
+        for (DataType child :
+                new DataType[] {
+                    RowType.of(DataTypes.INT()),
+                    DataTypes.ARRAY(DataTypes.INT()),
+                    DataTypes.MAP(DataTypes.INT(), DataTypes.STRING())
+                }) {
+            PredicateBuilder b =
+                    new PredicateBuilder(
+                            RowType.of(
+                                    DataTypes.ARRAY(RowType.of(new DataField(10, "meta", child)))));
+            Transform field = b.arrayField(0, "meta");
+            assertThatThrownBy(() -> b.arrayContains("f0.meta", GenericRow.of(7)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("scalar child");
+            assertThatThrownBy(() -> b.arraysOverlap(field, Arrays.asList(GenericRow.of(7))))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> b.arrayContainsAll(field, Arrays.asList()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void dottedColumnNamesUseExplicitProjection() {
+        PredicateBuilder b =
+                new PredicateBuilder(RowType.of(new DataField(0, "a.b", DataTypes.ARRAY(element))));
+        GenericRow row = GenericRow.of(new GenericArray(new Object[] {GenericRow.of(7, null)}));
+        assertThat(b.arrayContains(b.arrayField(0, "id"), 7).test(row)).isTrue();
+        assertThatThrownBy(() -> b.arrayContains("a.b.id", 7))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void genericArrayTransformNormalizesMembershipLiterals() throws Exception {
         DataType type =
                 DataTypes.ARRAY(RowType.of(new DataField(10, "value", DataTypes.DECIMAL(10, 2))));

@@ -26,7 +26,9 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
@@ -44,6 +46,10 @@ class ArrayFieldPredicateTableTest extends TableTestBase {
 
     @Override
     protected Schema schemaDefault() {
+        return schema(DataTypes.BIGINT());
+    }
+
+    private Schema schema(DataType tagIdType) {
         return Schema.newBuilder()
                 .column("clip_id", DataTypes.STRING())
                 .column("data_revision", DataTypes.BIGINT())
@@ -51,7 +57,7 @@ class ArrayFieldPredicateTableTest extends TableTestBase {
                         "collection_tag_details",
                         DataTypes.ARRAY(
                                 DataTypes.ROW(
-                                        DataTypes.FIELD(10, "id", DataTypes.BIGINT()),
+                                        DataTypes.FIELD(10, "id", tagIdType),
                                         DataTypes.FIELD(11, "key", DataTypes.STRING()),
                                         DataTypes.FIELD(12, "value", DataTypes.STRING()))))
                 .option("bucket", "-1")
@@ -94,6 +100,44 @@ class ArrayFieldPredicateTableTest extends TableTestBase {
                                     JsonSerdeUtil.fromJson(
                                             JsonSerdeUtil.toJson(filter), Predicate.class)))
                     .isEqualTo(expected);
+        }
+    }
+
+    @Test
+    void readsSavedPredicatesAfterArrayChildTypeWidens() throws Exception {
+        catalog.createTable(identifier(), schema(DataTypes.INT()), false);
+        FileStoreTable table = getTableDefault();
+        write(
+                table,
+                clip("a", 1, GenericRow.of(7, str("scene"), str("kitchen"))),
+                clip("b", 1, GenericRow.of(8, str("scene"), str("office"))));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        List<String> saved = new ArrayList<>();
+        for (Predicate filter :
+                Arrays.asList(
+                        builder.arrayContains("collection_tag_details.id", 7),
+                        builder.arraysOverlap("collection_tag_details.id", Arrays.asList(7, 9)),
+                        builder.arrayContainsAll("collection_tag_details.id", Arrays.asList(7)))) {
+            saved.add(JsonSerdeUtil.toJson(filter));
+        }
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.updateColumnType(
+                        new String[] {"collection_tag_details", "element", "id"},
+                        DataTypes.BIGINT(),
+                        true),
+                false);
+        table = getTableDefault();
+        write(table, clip("c", 2, tag(7L, "scene", "kitchen")));
+        assertThat(
+                        read(
+                                table,
+                                new PredicateBuilder(table.rowType())
+                                        .arrayContains("collection_tag_details.id", 7L)))
+                .containsExactly("a@1", "c@2");
+        for (String json : saved) {
+            assertThat(read(table, JsonSerdeUtil.fromJson(json, Predicate.class)))
+                    .containsExactly("a@1", "c@2");
         }
     }
 
