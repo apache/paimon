@@ -46,7 +46,10 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -134,6 +137,64 @@ public class PartialUpdateTableTest {
                 read.newRead().createReader(read.newScan().plan()).toCloseableIterator()) {
             assertThat(rows.hasNext()).isFalse();
         }
+    }
+
+    @ParameterizedTest(name = "changelog-producer {0}")
+    @ValueSource(strings = {"none", "lookup"})
+    public void testNullSequenceGroupInSingleRecord(String changelogProducer) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("ts", DataTypes.INT())
+                        .column("d", DataTypes.INT())
+                        .primaryKey("k")
+                        .option("bucket", "1")
+                        .option("merge-engine", "partial-update")
+                        .option("fields.ts.sequence-group", "a")
+                        .option("changelog-producer", changelogProducer)
+                        .build();
+        Identifier id = Identifier.create("my_db", "null_sequence_group_" + changelogProducer);
+        catalog.createTable(id, schema, false);
+        Table table = catalog.getTable(id);
+
+        StreamWriteBuilder writer = table.newStreamWriteBuilder();
+        try (StreamTableWrite write = writer.newWrite();
+                StreamTableCommit commit = writer.newCommit()) {
+            write.withIOManager(new IOManagerImpl(tempDir.toString()));
+            // the only record of key 1 has a null sequence, key 2 gets a second record
+            write.write(GenericRow.of(1, 10, null, 7));
+            write.write(GenericRow.of(2, 10, null, 7));
+            write.write(GenericRow.of(2, null, null, 8));
+            commit.commit(0, write.prepareCommit(true, 0));
+            assertThat(readRows(table))
+                    .containsExactlyInAnyOrder(
+                            GenericRow.of(1, null, null, 7), GenericRow.of(2, null, null, 8));
+
+            // an update of another column must not change the result of the group
+            write.write(GenericRow.of(1, null, null, 8));
+            commit.commit(1, write.prepareCommit(true, 1));
+            assertThat(readRows(table))
+                    .containsExactlyInAnyOrder(
+                            GenericRow.of(1, null, null, 8), GenericRow.of(2, null, null, 8));
+        }
+    }
+
+    private static List<GenericRow> readRows(Table table) throws Exception {
+        ReadBuilder read = table.newReadBuilder();
+        List<GenericRow> result = new ArrayList<>();
+        try (CloseableIterator<InternalRow> rows =
+                read.newRead().createReader(read.newScan().plan()).toCloseableIterator()) {
+            while (rows.hasNext()) {
+                InternalRow row = rows.next();
+                GenericRow copy = new GenericRow(row.getFieldCount());
+                for (int i = 0; i < row.getFieldCount(); i++) {
+                    copy.setField(i, row.isNullAt(i) ? null : row.getInt(i));
+                }
+                result.add(copy);
+            }
+        }
+        return result;
     }
 
     @Test

@@ -140,6 +140,11 @@ public class LookupMergeFunction implements MergeFunction<KeyValue> {
         return true;
     }
 
+    @Override
+    public boolean requireMergeForSingleRecord(KeyValue kv) {
+        return mergeFunction.requireMergeForSingleRecord(kv);
+    }
+
     public static MergeFunctionFactory<KeyValue> wrap(
             MergeFunctionFactory<KeyValue> wrapped,
             CoreOptions options,

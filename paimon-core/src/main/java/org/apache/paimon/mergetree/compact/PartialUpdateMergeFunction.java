@@ -45,6 +45,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -137,6 +138,9 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final Map<Integer, FieldsComparator> deleteGroupComparators;
     private final boolean[] nullables;
     private final boolean[] isSequenceField;
+    // ordering fields and protected fields of each sequence group
+    private final int[][] groupSequenceFields;
+    private final int[][] groupProtectedFields;
 
     private InternalRow currentKey;
     private long latestSequenceNumber;
@@ -181,6 +185,27 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                         }
                     }
                 });
+        Map<List<Integer>, List<Integer>> groups = new LinkedHashMap<>();
+        this.fieldSeqComparators.forEach(
+                w -> {
+                    List<Integer> sequenceFields =
+                            Arrays.stream(w.getValue().compareFields())
+                                    .boxed()
+                                    .collect(Collectors.toList());
+                    List<Integer> protectedFields =
+                            groups.computeIfAbsent(sequenceFields, k -> new ArrayList<>());
+                    if (!isSequenceField[w.fieldIndex]) {
+                        protectedFields.add(w.fieldIndex);
+                    }
+                });
+        this.groupSequenceFields = new int[groups.size()][];
+        this.groupProtectedFields = new int[groups.size()][];
+        int group = 0;
+        for (Map.Entry<List<Integer>, List<Integer>> entry : groups.entrySet()) {
+            groupSequenceFields[group] = entry.getKey().stream().mapToInt(i -> i).toArray();
+            groupProtectedFields[group] = entry.getValue().stream().mapToInt(i -> i).toArray();
+            group++;
+        }
     }
 
     @Override
@@ -454,6 +479,32 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     @Override
     public boolean requireCopy() {
         return false;
+    }
+
+    @Override
+    public boolean requireMergeForSingleRecord(KeyValue kv) {
+        if (!kv.isAdd()) {
+            return false;
+        }
+        // A group whose ordering fields are all null is skipped, so the record must not keep
+        // the values it carries for that group.
+        InternalRow value = kv.value();
+        for (int group = 0; group < groupSequenceFields.length; group++) {
+            if (allNull(value, groupSequenceFields[group])
+                    && !allNull(value, groupProtectedFields[group])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean allNull(InternalRow row, int[] fields) {
+        for (int field : fields) {
+            if (!row.isNullAt(field)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static MergeFunctionFactory<KeyValue> factory(

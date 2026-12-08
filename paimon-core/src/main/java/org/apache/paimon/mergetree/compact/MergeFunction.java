@@ -50,4 +50,14 @@ public interface MergeFunction<T> {
 
     /** Require copy input kv, this may cache kv in memory. */
     boolean requireCopy();
+
+    /**
+     * Whether the only input record of a key still has to go through {@link #add} and {@link
+     * #getResult}, because the merged result is not the record itself. {@link
+     * ReducerMergeFunctionWrapper} asks this for the records of a write buffer, otherwise it
+     * returns a single record as is.
+     */
+    default boolean requireMergeForSingleRecord(KeyValue kv) {
+        return false;
+    }
 }

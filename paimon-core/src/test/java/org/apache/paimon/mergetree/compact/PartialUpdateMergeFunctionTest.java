@@ -103,6 +103,45 @@ public class PartialUpdateMergeFunctionTest {
         validate(func, 1, null, null, 6, null, null, 6);
     }
 
+    @Test
+    public void testSequenceGroupNullInSingleRecord() {
+        Options options = new Options();
+        options.set("fields.f3.sequence-group", "f1,f2");
+        RowType rowType =
+                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT());
+        MergeFunctionFactory<KeyValue> factory =
+                PartialUpdateMergeFunction.factory(options, rowType, ImmutableList.of("f0"));
+        ReducerMergeFunctionWrapper inputWrapper =
+                new ReducerMergeFunctionWrapper(factory.create(), true);
+
+        // a null sequence skips the group, also when the key has no other record
+        KeyValue nullSequence =
+                new KeyValue().replace(GenericRow.of(1), 0, RowKind.INSERT, row(1, 1, 1, null));
+        inputWrapper.reset();
+        inputWrapper.add(nullSequence);
+        assertThat(inputWrapper.getResult().value()).isEqualTo(row(1, null, null, null));
+
+        // other single records are still returned without merging
+        KeyValue withSequence =
+                new KeyValue().replace(GenericRow.of(1), 1, RowKind.INSERT, row(1, 1, 1, 1));
+        inputWrapper.reset();
+        inputWrapper.add(withSequence);
+        assertThat(inputWrapper.getResult()).isSameAs(withSequence);
+
+        KeyValue emptyGroup =
+                new KeyValue()
+                        .replace(GenericRow.of(1), 2, RowKind.INSERT, row(1, null, null, null));
+        inputWrapper.reset();
+        inputWrapper.add(emptyGroup);
+        assertThat(inputWrapper.getResult()).isSameAs(emptyGroup);
+
+        // a record from a data file is a merge result and is not merged again
+        ReducerMergeFunctionWrapper wrapper = new ReducerMergeFunctionWrapper(factory.create());
+        wrapper.reset();
+        wrapper.add(nullSequence);
+        assertThat(wrapper.getResult()).isSameAs(nullSequence);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testSequenceGroupSortOrder(boolean explicitAscendingOrder) {
@@ -1734,6 +1773,10 @@ public class PartialUpdateMergeFunctionTest {
             MergeFunction<KeyValue> function, Integer pk, Integer name, Blob payload, Integer ts) {
         GenericRow expected = GenericRow.of(pk, name, payload, ts);
         assertThat(function.getResult().value()).isEqualTo(expected);
+    }
+
+    private static GenericRow row(Integer... f) {
+        return GenericRow.of(f);
     }
 
     private void validate(MergeFunction<KeyValue> function, Integer... f) {

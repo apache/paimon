@@ -32,12 +32,25 @@ import org.apache.paimon.KeyValue;
 public class ReducerMergeFunctionWrapper implements MergeFunctionWrapper<KeyValue> {
 
     private final MergeFunction<KeyValue> mergeFunction;
+    private final boolean inputRecords;
 
     private KeyValue initialKv;
     private boolean isInitialized;
 
     public ReducerMergeFunctionWrapper(MergeFunction<KeyValue> mergeFunction) {
+        this(mergeFunction, false);
+    }
+
+    /**
+     * @param inputRecords whether the records are input records which have not been merged yet. The
+     *     only record of a key in data files is already a merge result and is always returned as
+     *     is, but the only input record of a key is merged if {@link
+     *     MergeFunction#requireMergeForSingleRecord} says so.
+     */
+    public ReducerMergeFunctionWrapper(
+            MergeFunction<KeyValue> mergeFunction, boolean inputRecords) {
         this.mergeFunction = mergeFunction;
+        this.inputRecords = inputRecords;
     }
 
     /** Resets the {@link MergeFunction} helper to its default state. */
@@ -69,6 +82,15 @@ public class ReducerMergeFunctionWrapper implements MergeFunctionWrapper<KeyValu
     /** Get current value of the {@link MergeFunction} helper. */
     @Override
     public KeyValue getResult() {
-        return isInitialized ? mergeFunction.getResult() : initialKv;
+        if (!isInitialized) {
+            if (initialKv == null
+                    || !inputRecords
+                    || !mergeFunction.requireMergeForSingleRecord(initialKv)) {
+                return initialKv;
+            }
+            merge(initialKv);
+            isInitialized = true;
+        }
+        return mergeFunction.getResult();
     }
 }
