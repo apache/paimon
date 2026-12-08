@@ -401,6 +401,16 @@ class HttpClient(RESTClient):
     def get_uri(self) -> str:
         return self.uri
 
+    @staticmethod
+    def _retry_delay(attempt: int, retry_after: Optional[str] = None) -> float:
+        delay = min(2 ** attempt, 64)
+        if retry_after:
+            try:
+                delay = Retry().parse_retry_after(retry_after) or delay
+            except InvalidHeader:
+                pass
+        return delay + random.uniform(0, delay * 0.1)
+
     def _execute_request(self, method: str, url: str,
                          data: Optional[str] = None,
                          headers: Optional[Dict[str, str]] = None,
@@ -428,7 +438,8 @@ class HttpClient(RESTClient):
                 response = None
                 try:
                     if encoded_dot_segments:
-                        prepared = self.session.prepare_request(requests.Request(method, url, headers=headers, data=payload))
+                        prepared = self.session.prepare_request(
+                            requests.Request(method, url, headers=headers, data=payload))
                         prepared_url = urllib.parse.urlsplit(prepared.url)
                         segments = prepared_url.path.split('/')
                         # Requests unescapes encoded dots. Restore only the signed resource segments,
@@ -436,7 +447,8 @@ class HttpClient(RESTClient):
                         for offset, segment in encoded_dot_segments.items():
                             segments[-offset] = segment
                         prepared.url = prepared_url._replace(path='/'.join(segments)).geturl()
-                        settings = self.session.merge_environment_settings(prepared.url, {}, method == "GET", None, None)
+                        settings = self.session.merge_environment_settings(
+                            prepared.url, {}, method == "GET", None, None)
                         response = self.session.send(prepared, timeout=self._timeout,
                                                      allow_redirects=allow_redirects, **settings)
                     else:
@@ -463,20 +475,14 @@ class HttpClient(RESTClient):
                         delay = random.uniform(0.1, 0.2) * (2 ** connect_retries)
                         connect_retries += 1
                     else:
-                        delay = min(2 ** attempt, 64)
-                        delay += random.uniform(0, delay * 0.1)
+                        retry_after = response.headers.get('Retry-After') if response is not None else None
+                        delay = self._retry_delay(attempt, retry_after)
                 else:
                     if attempt == retries or response.status_code not in (429, 502, 503, 504):
                         break
                     retry_after = response.headers.get('Retry-After')
                     response.close()
-                    delay = min(2 ** attempt, 64)
-                    if retry_after:
-                        try:
-                            delay = Retry().parse_retry_after(retry_after) or delay
-                        except InvalidHeader:
-                            pass
-                    delay += random.uniform(0, delay * 0.1)
+                    delay = self._retry_delay(attempt, retry_after)
                 self.logger.warning("Retrying REST GET (%d/%d)", attempt + 1, retries)
                 time.sleep(delay)
             duration_ms = (int(time.time() * 1_000_000_000) - start_time) // 1_000_000

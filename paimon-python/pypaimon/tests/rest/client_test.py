@@ -35,14 +35,19 @@ def flaky_server(actions):
     class Handler(BaseHTTPRequestHandler):
         def handle_request(self):
             received.append((self.path, self.headers.get('X-Test-Nonce')))
-            action = actions[min(len(received) - 1, len(actions) - 1)]
+            action = actions() if callable(actions) else actions[min(len(received) - 1, len(actions) - 1)]
+            status, retry_after = None, None
+            if isinstance(action, tuple):
+                status, action, retry_after = action
             if action == 'disconnect':
                 self.close_connection = True
                 self.connection.shutdown(socket.SHUT_RDWR)
                 return
-            self.send_response(action if isinstance(action, int) else 200)
+            self.send_response(status or (action if isinstance(action, int) else 200))
             self.send_header('Content-Length', '100' if action == 'truncated' else '2')
             self.send_header('Connection', 'close')
+            if retry_after is not None:
+                self.send_header('Retry-After', retry_after)
             self.end_headers()
             self.wfile.write(b'{' if action == 'truncated' else b'{}')
 
@@ -133,6 +138,30 @@ class HttpClientGetRetryTest(unittest.TestCase):
                 response.close.assert_called_once_with()
         finally:
             client.session.close()
+
+    def test_truncated_throttling_response_preserves_retry_after(self):
+        for status in (429, 503):
+            elapsed = [0]
+
+            def response():
+                return (status, 'truncated', '60') if elapsed[0] < 60 else 200
+
+            def advance(seconds):
+                elapsed[0] += seconds
+
+            with self.subTest(status=status), flaky_server(response) as (uri, received), \
+                    mock.patch('pypaimon.api.client.random.uniform', return_value=0), \
+                    mock.patch('pypaimon.api.client.time.sleep', side_effect=advance) as sleep:
+                client = HttpClient(uri)
+                auth = mock.Mock(side_effect=lambda _: {'X-Test-Nonce': str(len(received))})
+                try:
+                    client.get('/v1/config', None, auth)
+                finally:
+                    client.session.close()
+                sleep.assert_called_once_with(60)
+                self.assertEqual(elapsed[0], 60)
+                self.assertEqual([nonce for _, nonce in received], ['0', '1'])
+                self.assertEqual(auth.call_count, 2)
 
     def test_connect_and_read_failures_have_bounded_budgets(self):
         for error, expected in ((requests.ConnectTimeout(), 3), (requests.ReadTimeout(), 6)):
