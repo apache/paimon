@@ -26,10 +26,12 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.WritableByteChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
@@ -84,6 +86,24 @@ public class FileIOUtils {
 
     public static void writeFileUtf8(File file, String contents) throws IOException {
         writeFile(file, contents, "UTF-8");
+    }
+
+    /** Writes UTF-8 content and closes the stream, preserving the original write failure. */
+    public static void writeUtf8AndClose(OutputStream out, String content) throws IOException {
+        try {
+            OutputStreamWriter writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);
+            writer.write(content);
+            writer.flush();
+        } catch (Throwable writeFailure) {
+            try {
+                out.close();
+            } catch (Throwable closeFailure) {
+                // HDFS can rethrow the same failure from flush and close.
+                ExceptionUtils.firstOrSuppressed(closeFailure, writeFailure);
+            }
+            throw writeFailure;
+        }
+        out.close();
     }
 
     public static void writeByteArrayToFile(File file, byte[] data) throws IOException {

@@ -58,6 +58,37 @@ public class FileIOTest {
     @TempDir java.nio.file.Path tempDir;
 
     @Test
+    public void testAtomicWritePreservesFlushFailure() throws IOException {
+        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        Path target = new Path(tempDir.resolve("target").toUri());
+        PositionOutputStream out = Mockito.mock(PositionOutputStream.class);
+        IOException failure = new IOException("flush failed");
+        Mockito.doReturn(out).when(fileIO).newOutputStream(Mockito.any(), Mockito.eq(false));
+        Mockito.doThrow(failure).when(out).flush();
+        Mockito.doThrow(failure).when(out).close();
+
+        assertThatThrownBy(() -> fileIO.tryToWriteAtomic(target, "content")).isSameAs(failure);
+        Mockito.verify(out).close();
+        assertThat(fileIO.exists(target)).isFalse();
+    }
+
+    @Test
+    public void testWriteFileSuppressesDistinctCloseFailure() throws IOException {
+        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        Path target = new Path(tempDir.resolve("target").toUri());
+        PositionOutputStream out = Mockito.mock(PositionOutputStream.class);
+        IOException failure = new IOException("flush failed");
+        IOException closeFailure = new IOException("close failed");
+        Mockito.doReturn(out).when(fileIO).newOutputStream(target, false);
+        Mockito.doThrow(failure).when(out).flush();
+        Mockito.doThrow(closeFailure).when(out).close();
+
+        assertThatThrownBy(() -> fileIO.writeFile(target, "content", false))
+                .isSameAs(failure)
+                .satisfies(e -> assertThat(e.getSuppressed()).containsExactly(closeFailure));
+    }
+
+    @Test
     public void testReadFileUtf8PropagatesInterruptedRead() throws IOException {
         FileIO fileIO = Mockito.spy(LocalFileIO.create());
         Path file = new Path(tempDir.resolve("file").toUri());
