@@ -1339,6 +1339,41 @@ public class MySqlSyncTableActionITCase extends MySqlActionITCaseBase {
     }
 
     @Test
+    public void testEnableRemoveRecordOnDeleteInExistingTable() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("bucket", "1");
+        options.put("merge-engine", "partial-update");
+
+        createFileStoreTable(
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT().notNull(), DataTypes.DATE(), DataTypes.TIMESTAMP(0)
+                        },
+                        new String[] {"pk", "_date", "_timestamp"}),
+                Collections.emptyList(),
+                Collections.singletonList("pk"),
+                Collections.emptyList(),
+                options);
+
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", DATABASE_NAME);
+        mySqlConfig.put("table-name", "test_exist_options_change");
+        // can only be changed by ALTER TABLE, not by dynamic options
+        Map<String, String> tableConfig =
+                Collections.singletonMap("partial-update.remove-record-on-delete", "true");
+
+        MySqlSyncTableAction action =
+                syncTableActionBuilder(mySqlConfig)
+                        .withPrimaryKeys("pk")
+                        .withTableConfig(tableConfig)
+                        .build();
+        runActionWithDefaultEnv(action);
+
+        assertThat(getFileStoreTable().options())
+                .containsEntry("partial-update.remove-record-on-delete", "true");
+    }
+
+    @Test
     @Timeout(60)
     public void testMetadataColumns() throws Exception {
         try (Statement statement = getStatement()) {

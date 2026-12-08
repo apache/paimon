@@ -32,7 +32,7 @@ import org.apache.paimon.spark.catalyst.optimizer.RepartitionLateralVectorSearch
 import org.apache.paimon.spark.catalyst.plans.logical.{CopyIntoLocationCommand, CopyIntoLocationSource, CopyIntoTableCommand, CreateOrReplaceTagCommand, CreatePaimonView, DeleteTagCommand, DropPaimonView, LateralVectorSearch, PaimonCallCommand, PaimonDropPartitions, PaimonTableValuedFunctions, RenameTagCommand, ResolvedIdentifier, ShowPaimonViews, ShowTagsCommand, TruncatePaimonTableWithFilter}
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.spark.format.PaimonFormatTable
-import org.apache.paimon.spark.read.{BatchReadTagCleanupListener, VectorRangeSearchStream, VectorSearchResultUtils}
+import org.apache.paimon.spark.read.{VectorRangeSearchStream, VectorSearchResultUtils}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.table.{InnerTable, SpecialFields, Table}
 import org.apache.paimon.table.source.{BatchVectorSearchBuilder, DataSplit, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchPosition, PrimaryKeyVectorResult, ReadBuilder, VectorRangeRead, VectorScan}
@@ -51,7 +51,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AddPartitions, CreateTableAs
 import org.apache.spark.sql.catalyst.plans.physical.{Distribution, UnspecifiedDistribution}
 import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.connector.catalog.{Identifier, PaimonLookupCatalog, TableCatalog}
-import org.apache.spark.sql.execution.{FilterExec, GlobalLimitExec, LeafExecNode, PaimonDescribeTableExec, ProjectExec, SparkPlan, SparkStrategy, SQLExecution, UnaryExecNode}
+import org.apache.spark.sql.execution.{FilterExec, GlobalLimitExec, LeafExecNode, PaimonDescribeTableExec, ProjectExec, SparkPlan, SparkStrategy, UnaryExecNode}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Implicits, DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
@@ -130,6 +130,8 @@ case class PaimonStrategy(spark: SparkSession)
       PaimonCallExec(c.output, procedure, input) :: Nil
 
     case lvs: LateralVectorSearch =>
+      PaimonBaseScan.requireSingleSnapshotForIndexSearch(
+        CoreOptions.fromMap(lvs.innerTable.options()))
       LateralVectorSearchExec(
         lvs.innerTable,
         lvs.columnName,
@@ -144,7 +146,7 @@ case class PaimonStrategy(spark: SparkSession)
         lvs.distanceRange,
         rangePredicates = lvs.rangePredicates,
         distributeConstantQuery =
-          lvs.standalone && lvs.queryVectorExpr.foldable && lvs.left.isInstanceOf[OneRowRelation]
+          lvs.queryVectorExpr.foldable && lvs.left.isInstanceOf[OneRowRelation]
       ) :: Nil
 
     case t @ ShowTagsCommand(PaimonCatalogAndIdentifier(catalog, ident)) =>
@@ -462,50 +464,45 @@ case class LateralVectorSearchExec(
       .newVectorSearchBuilder()
       .withVectorColumn(columnName)
       .withOptions(options.asJava)
-    if (rangePredicates.nonEmpty) {
-      builder.withFilter(PredicateBuilder.and(rangePredicates.asJava))
-    }
-    val rangeRead = builder.newBatchVectorRangeRead(range)
+    applyPredicates(
+      rangePredicates,
+      builder.withPartitionFilter,
+      builder.withFilter
+    )
+    val rangeRead = builder.newVectorRangeRead(range)
     val tasks = rangeRead.plan().asScala.toVector
     val spark = SparkSession.active
-    Option(rangeRead.createReadProtectionTag(tasks.asJava)).foreach {
-      name =>
-        val executionId =
-          Option(spark.sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)).map(_.toLong)
-        BatchReadTagCleanupListener
-          .getOrCreate(spark)
-          .registerCleanup(executionId, name, innerTable)
-    }
     val batchSize =
       Math.max(1, new CoreOptions(innerTable.options()).vectorSearchLateralJoinBatchSize())
+    val dataOutput = vectorSearchOutput.filterNot(
+      attr => PaimonMetadataColumn.VECTOR_SEARCH_META_COLUMN_NAMES.contains(attr.name))
     val metadataColumns = PaimonMetadataColumn.VECTOR_SEARCH_META_COLUMNS
       .filter(column => vectorSearchOutput.exists(_.name == column.name))
-    val dataNames = vectorSearchOutput
-      .map(_.name)
-      .filterNot(PaimonMetadataColumn.VECTOR_SEARCH_META_COLUMN_NAMES.contains)
-    val readType = innerTable.rowType().project(dataNames.asJava)
+    val metaOutput =
+      metadataColumns.map(column => vectorSearchOutput.find(_.name == column.name).get)
+    val resultOutput = dataOutput ++ metaOutput
+    val readType = innerTable.rowType().project(dataOutput.map(_.name).asJava)
     val resultType = new RowType(
       (readType.getFields.asScala ++ metadataColumns.map(_.toPaimonDataField)).asJava)
-    val ordinals = vectorSearchOutput.map(attribute => resultType.getFieldIndex(attribute.name))
 
     def searchPartition(
         outerRows: Iterator[InternalRow],
         partitionTasks: Seq[VectorRangeRead.Task]): Iterator[InternalRow] = {
-      if (partitionTasks.isEmpty) {
+      if (partitionTasks.isEmpty || !outerRows.hasNext) {
         Iterator.empty
       } else {
         val stream = new VectorRangeSearchStream(rangeRead)
         val tracker = new LateralVectorSearchReaderTracker
-        TaskContext.get().addTaskCompletionListener[Unit] {
+        Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit] {
           _ =>
             try stream.close()
             finally tracker.closeCurrent()
-        }
+        })
         val queryProjection = UnsafeProjection.create(Seq(queryVectorExpr), child.output)
-        val rightProjection =
-          UnsafeProjection.create(projectList, child.output ++ vectorSearchOutput)
-        val outputProjection = UnsafeProjection.create(output, output)
+        val outputProjection =
+          UnsafeProjection.create(child.output ++ projectList, child.output ++ resultOutput)
         val sparkRow = SparkInternalRow.create(resultType)
+        val metaRow = new GenericInternalRow(metadataColumns.size)
         val joined = new JoinedRow
 
         outerRows.map(_.copy()).grouped(batchSize).flatMap {
@@ -521,24 +518,19 @@ case class LateralVectorSearchExec(
               stream.search(partitionTasks, queries.map(_.queryVector).toArray).flatMap {
                 chunk =>
                   val outerRow = queries(chunk.query).outerRow
-                  def outputRow(right: InternalRow): InternalRow = {
-                    val projected = rightProjection(joined(outerRow, right))
-                    outputProjection(joined(outerRow, projected)).copy()
-                  }
-                  if (dataNames.isEmpty) {
+                  if (dataOutput.isEmpty) {
                     chunk.rowIds.indices.iterator.map {
                       index =>
-                        val values = vectorSearchOutput
-                          .map {
-                            attribute =>
-                              if (attribute.name == PaimonMetadataColumn.ROW_ID_COLUMN) {
-                                Long.box(chunk.rowIds(index))
-                              } else {
-                                Float.box(chunk.scores(index))
-                              }
+                        var i = 0
+                        while (i < metadataColumns.size) {
+                          if (metadataColumns(i).name == PaimonMetadataColumn.ROW_ID_COLUMN) {
+                            metaRow.setLong(i, chunk.rowIds(index))
+                          } else {
+                            metaRow.setFloat(i, chunk.scores(index))
                           }
-                          .toArray[Any]
-                        outputRow(new GenericInternalRow(values))
+                          i += 1
+                        }
+                        outputProjection(joined(outerRow, metaRow)).copy()
                     }
                   } else {
                     val records =
@@ -572,12 +564,7 @@ case class LateralVectorSearchExec(
                         if (!hasNext) {
                           throw new NoSuchElementException("Vector range rows are exhausted.")
                         }
-                        val row = sparkRow.replace(reader.next())
-                        val values = vectorSearchOutput
-                          .zip(ordinals)
-                          .map { case (attribute, ordinal) => row.get(ordinal, attribute.dataType) }
-                          .toArray[Any]
-                        outputRow(new GenericInternalRow(values))
+                        outputProjection(joined(outerRow, sparkRow.replace(reader.next()))).copy()
                       }
                     }
                   }
@@ -611,6 +598,8 @@ case class LateralVectorSearchExec(
   private def createSearchContext(
       rightProjection: UnsafeProjection,
       readerTracker: LateralVectorSearchReaderTracker): LateralVectorSearchContext = {
+    val metaColumnsOnly =
+      VectorSearchResultUtils.isVectorSearchMetaOnly(vectorSearchOutput.map(_.name))
     val rowType = innerTable.rowType()
     val readFieldNames = vectorSearchOutput
       .filterNot(
@@ -651,8 +640,8 @@ case class LateralVectorSearchExec(
     pushSearchFilters(Seq(readBuilder, physicalReadBuilder), vectorSearchBuilder)
 
     val vectorPlan = vectorSearchBuilder.newVectorScan().scan()
-    val batchSize =
-      Math.max(1, new CoreOptions(innerTable.options()).vectorSearchLateralJoinBatchSize())
+    val coreOptions = CoreOptions.fromMap(innerTable.options())
+    val batchSize = Math.max(1, coreOptions.vectorSearchLateralJoinBatchSize())
 
     LateralVectorSearchContext(
       readBuilder,
@@ -662,8 +651,7 @@ case class LateralVectorSearchExec(
       scoreMetadataColumns,
       sparkRow,
       rowIdOrdinal = resultRowType.getFieldIndex(SpecialFields.ROW_ID.name()),
-      metaColumnsOnly =
-        VectorSearchResultUtils.isVectorSearchMetaOnly(vectorSearchOutput.map(_.name)),
+      metaColumnsOnly = metaColumnsOnly,
       projectionInputOrdinals = vectorSearchOutput.map {
         attr =>
           if (attr.name == PaimonMetadataColumn.SEARCH_SCORE_COLUMN) {
@@ -681,21 +669,33 @@ case class LateralVectorSearchExec(
   private def pushSearchFilters(
       readBuilders: Seq[ReadBuilder],
       vectorSearchBuilder: BatchVectorSearchBuilder): Unit = {
-    val predicates = convertSearchFilters()
+    applyPredicates(
+      convertSearchFilters(),
+      partitionFilter => {
+        readBuilders.foreach(_.withPartitionFilter(partitionFilter))
+        vectorSearchBuilder.withPartitionFilter(partitionFilter)
+      },
+      dataFilter => {
+        readBuilders.foreach(_.withFilter(dataFilter))
+        vectorSearchBuilder.withFilter(dataFilter)
+      }
+    )
+  }
+
+  private def applyPredicates(
+      predicates: Seq[Predicate],
+      onPartitionFilter: PartitionPredicate => Unit,
+      onDataFilter: Predicate => Unit): Unit = {
     if (predicates.nonEmpty) {
       val split = splitPartitionPredicatesAndDataPredicates(
         predicates.asJava,
         innerTable.rowType(),
         innerTable.partitionKeys())
       if (split.getLeft.isPresent) {
-        val partitionFilter = split.getLeft.get()
-        readBuilders.foreach(_.withPartitionFilter(partitionFilter))
-        vectorSearchBuilder.withPartitionFilter(partitionFilter)
+        onPartitionFilter(split.getLeft.get())
       }
       if (!split.getRight.isEmpty) {
-        val dataFilter = PredicateBuilder.and(split.getRight)
-        readBuilders.foreach(_.withFilter(dataFilter))
-        vectorSearchBuilder.withFilter(dataFilter)
+        onDataFilter(PredicateBuilder.and(split.getRight))
       }
     }
   }

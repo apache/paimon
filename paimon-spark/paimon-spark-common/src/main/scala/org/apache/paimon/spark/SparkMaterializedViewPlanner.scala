@@ -35,6 +35,8 @@ trait SparkMaterializedViewPlanner {
 
   def preferIncrementalQuery(plan: LogicalPlan): Boolean = false
 
+  def withAggregateState(plan: LogicalPlan): LogicalPlan = plan
+
   def bind(
       spark: SparkSession,
       plan: LogicalPlan,

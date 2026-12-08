@@ -145,7 +145,8 @@ class MultimodalConnection:
             dataset_name=None,
             extra_dataset_fields=None,
             schema_evolution=True,
-            max_parallelism=None) -> None:
+            max_parallelism=None,
+            dry_run: bool = False) -> Optional[dict]:
         """Import LeRobot v3 sources using table_name as the group prefix.
 
         Creates <table_name>_frames, <table_name>_episodes, and
@@ -153,9 +154,10 @@ class MultimodalConnection:
 
         parallelism="auto" sizes Ray tasks from the source data.
         max_parallelism limits the number of outstanding tasks in auto mode.
+        With dry_run=True, return the import plan without writing to the catalog.
         """
         from pypaimon.multimodal.lerobot import load_from_lerobot
-        load_from_lerobot(
+        return load_from_lerobot(
             self,
             table_name,
             source,
@@ -168,6 +170,7 @@ class MultimodalConnection:
             extra_dataset_fields=extra_dataset_fields,
             schema_evolution=schema_evolution,
             max_parallelism=max_parallelism,
+            dry_run=dry_run,
         )
 
     def append_to_lerobot(
@@ -181,22 +184,56 @@ class MultimodalConnection:
             parallelism=1,
             dataset_name=None,
             extra_dataset_fields=None,
-            schema_evolution=True) -> None:
+            schema_evolution=True,
+            dry_run: bool = False) -> Optional[dict]:
         """Append LeRobot v3 datasets to a source-local three-table group.
 
         Pass multiple sources in one call for Ray-parallel preparation. Only
         one append call may commit to a given group at a time; its three tables
         do not share a transaction.
+        With dry_run=True, return the proposed schema changes without applying them.
         """
         from pypaimon.multimodal.lerobot import load_from_lerobot
-        load_from_lerobot(
+        return load_from_lerobot(
             self, table_name, source, batch_size=batch_size,
             source_options=source_options, tag_name=tag_name,
             parallelism=parallelism, dataset_name=dataset_name,
             extra_dataset_fields=extra_dataset_fields,
             schema_evolution=schema_evolution,
             append=True,
+            dry_run=dry_run,
         )
+
+    def export_to_lerobot(
+            self,
+            table_name: str,
+            *,
+            output_table: str,
+            version: str = "v3.0",
+            dataset_id: Optional[str] = None,
+            tag_name: Optional[str] = None,
+            batch_size: int = 1024):
+        """Export one source Dataset under its id in an Object Table.
+
+        ``version`` is ``v3.0``, ``v2.1``, or ``v2.0``. Multi-source groups require a
+        ``dataset_id`` from ``<table_name>_datasets.id``.
+        """
+        from pypaimon.multimodal.lerobot.export import export_to_lerobot
+        return export_to_lerobot(
+            self, table_name, version=version,
+            dataset_id=dataset_id, tag_name=tag_name, batch_size=batch_size,
+            output_table=output_table)
+
+    def merge_lerobot_datasets(
+            self, table_name: str, source_table: str, *, dataset_ids=None,
+            dataset_name=None, batch_size=1024, options=None,
+            source_tag=None, tag_name=None):
+        """Merge stored Datasets into a new group; return its Dataset UUID."""
+        from pypaimon.multimodal.lerobot import merge_lerobot_datasets
+        return merge_lerobot_datasets(
+            self, table_name, source_table, dataset_ids=dataset_ids,
+            dataset_name=dataset_name, batch_size=batch_size, options=options,
+            source_tag=source_tag, tag_name=tag_name)
 
     def recover_lerobot_append(self, table_name: str):
         """Recover a three-table group after an interrupted append."""

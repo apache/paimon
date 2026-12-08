@@ -18,13 +18,13 @@
 
 package org.apache.paimon.spark.write
 
-import org.apache.paimon.data.BinaryRow
+import org.apache.paimon.data.{BinaryRow, InternalRow}
 import org.apache.paimon.disk.IOManager
 import org.apache.paimon.spark.SparkUtils
 import org.apache.paimon.spark.util.SparkRowUtils
 import org.apache.paimon.table.sink._
 import org.apache.paimon.types.RowType
-import org.apache.paimon.utils.UriReaderFactory
+import org.apache.paimon.utils.{ProjectedRow, UriReaderFactory}
 
 import org.apache.spark.sql.Row
 
@@ -38,7 +38,8 @@ case class PaimonDataWrite(
     fullCompactionDeltaCommits: Option[Int],
     batchId: Option[Long],
     uriReaderFactory: UriReaderFactory,
-    postponePartitionBucketComputer: Option[BinaryRow => Integer])
+    postponePartitionBucketComputer: Option[BinaryRow => Integer],
+    sparseWriteType: Option[RowType] = None)
   extends abstractInnerTableDataWrite[Row]
   with InnerTableV1DataWrite {
 
@@ -50,6 +51,7 @@ case class PaimonDataWrite(
     if (writeRowTracking) {
       _write.withWriteType(writeType)
     }
+    sparseWriteType.foreach(_write.withWriteType)
     _write
   }
 
@@ -57,12 +59,19 @@ case class PaimonDataWrite(
     SparkRowUtils.toPaimonRow(writeType, rowKindColIdx, uriReaderFactory)
   }
 
+  private val projection = sparseWriteType.map(ProjectedRow.from(_, writeType))
+
+  private def toWriteRow(row: Row): InternalRow = {
+    val paimonRow = toPaimonRow(row)
+    projection.map(_.replaceRow(paimonRow)).getOrElse(paimonRow)
+  }
+
   def write(row: Row): Unit = {
-    postWrite(write.writeAndReturn(toPaimonRow(row)))
+    postWrite(write.writeAndReturn(toWriteRow(row)))
   }
 
   def write(row: Row, bucket: Int): Unit = {
-    val paimonRow = toPaimonRow(row)
+    val paimonRow = toWriteRow(row)
     val sinkRecord = postponePartitionBucketComputer match {
       case Some(numBuckets) =>
         write.writeAndReturn(paimonRow, bucket, numBuckets(write.getPartition(paimonRow)))

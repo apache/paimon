@@ -18,7 +18,6 @@
 
 package org.apache.paimon.vector.index;
 
-import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -26,12 +25,9 @@ import org.apache.paimon.globalindex.GlobalIndexWriter;
 import org.apache.paimon.globalindex.VectorGlobalIndexer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.index.vector.VectorIndexReader;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.utils.Range;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -112,30 +108,11 @@ public class NativeVectorGlobalIndexer implements VectorGlobalIndexer {
     @Override
     public NativeVectorGlobalIndexer forRead(
             GlobalIndexFileReader reader, List<GlobalIndexIOMeta> files) {
-        if (files.isEmpty()) {
+        if (files.isEmpty() || !(files.get(0) instanceof CentroidIndexFile)) {
             return this;
         }
-        String metric;
-        GlobalIndexIOMeta first = files.get(0);
-        if (first instanceof CentroidIndexFile) {
-            metric = NativeCentroidVectorGlobalIndexer.storedMetric(files);
-        } else {
-            metric = VectorIndexMeta.read(first.metadata()).metric();
-            if (metric == null) {
-                try (SeekableInputStream in = reader.getInputStream(first);
-                        VectorIndexReader nativeReader =
-                                new VectorIndexReader(
-                                        new NativeVectorGlobalIndexReader
-                                                .SeekableStreamVectorIndexInput(in))) {
-                    metric = nativeReader.metadata().metric();
-                } catch (IOException e) {
-                    throw new UncheckedIOException(
-                            "Failed to read metric from " + first.filePath(), e);
-                }
-            }
-        }
         Map<String, String> bound = new LinkedHashMap<>(options);
-        bound.put("metric", metric);
+        bound.put("metric", NativeCentroidVectorGlobalIndexer.storedMetric(files));
         return new NativeVectorGlobalIndexer(fieldType, bound, identifier, trainSampleRatio);
     }
 

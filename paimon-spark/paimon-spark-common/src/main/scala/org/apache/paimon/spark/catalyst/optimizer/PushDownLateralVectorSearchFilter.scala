@@ -21,7 +21,7 @@ package org.apache.paimon.spark.catalyst.optimizer
 import org.apache.paimon.spark.catalyst.plans.logical.{LateralVectorSearch, PaimonTableValuedFunctions}
 
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeSet, PredicateHelper}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, LocalLimit, LogicalPlan, Project, Sort}
 import org.apache.spark.sql.catalyst.rules.Rule
 
 /** Pushes filters on the query side below lateral vector search. */
@@ -92,16 +92,26 @@ object PruneVectorRangeSearchColumns extends Rule[LogicalPlan] {
   private def prune(plan: LogicalPlan, required: AttributeSet): LogicalPlan = plan match {
     case filter: Filter =>
       filter.copy(child = prune(filter.child, required ++ filter.condition.references))
+    case sort: Sort =>
+      sort.copy(child = prune(sort.child, required ++ sort.references))
+    case limit: LocalLimit =>
+      limit.copy(child = prune(limit.child, required))
+    case limit: GlobalLimit =>
+      limit.copy(child = prune(limit.child, required))
     case search: LateralVectorSearch if search.distanceRange.isDefined =>
       val (projects, outputs) = search.projectList
         .zip(search.projectOutput)
         .filter { case (_, output) => required.contains(output) }
         .unzip
-      val inputs = AttributeSet.fromAttributeSets(projects.map(_.references))
-      search.copy(
-        projectList = projects,
-        projectOutput = outputs,
-        vectorSearchOutput = search.vectorSearchOutput.filter(inputs.contains))
+      if (outputs.size == search.projectOutput.size) {
+        search
+      } else {
+        val inputs = AttributeSet.fromAttributeSets(projects.map(_.references))
+        search.copy(
+          projectList = projects,
+          projectOutput = outputs,
+          vectorSearchOutput = search.vectorSearchOutput.filter(inputs.contains))
+      }
     case other => other
   }
 }

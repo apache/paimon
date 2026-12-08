@@ -89,6 +89,7 @@ public abstract class FlinkSink<T> implements Serializable {
     private final boolean ignorePreviousFiles;
 
     @Nullable private UriReaderFactory blobDescriptorReaderFactory;
+    @Nullable private int[] sparseUpdateColumns;
 
     public FlinkSink(FileStoreTable table, boolean ignorePreviousFiles) {
         this.table = table;
@@ -97,6 +98,10 @@ public abstract class FlinkSink<T> implements Serializable {
 
     void setBlobDescriptorReaderFactory(UriReaderFactory uriReaderFactory) {
         this.blobDescriptorReaderFactory = uriReaderFactory;
+    }
+
+    void setSparseUpdateColumns(@Nullable int[] columns) {
+        sparseUpdateColumns = columns;
     }
 
     public DataStreamSink<?> sinkFrom(DataStream<T> input) {
@@ -148,6 +153,7 @@ public abstract class FlinkSink<T> implements Serializable {
         writeProvider =
                 StoreSinkWrite.withBlobDescriptorReaderFactory(
                         writeProvider, blobDescriptorReaderFactory);
+        writeProvider = StoreSinkWrite.withSparseUpdateColumns(writeProvider, sparseUpdateColumns);
 
         SingleOutputStreamOperator<Committable> written =
                 input.transform(

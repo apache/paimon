@@ -555,11 +555,13 @@ class StoreMultiCommitterTest {
         MetricGroup commitMetricGroup1 =
                 operatorMetricGroup
                         .addGroup("paimon")
+                        .addGroup("database", table1.identifier().getDatabaseName())
                         .addGroup("table", table1.name())
                         .addGroup("commit");
         MetricGroup commitMetricGroup2 =
                 operatorMetricGroup
                         .addGroup("paimon")
+                        .addGroup("database", table2.identifier().getDatabaseName())
                         .addGroup("table", table2.name())
                         .addGroup("commit");
 

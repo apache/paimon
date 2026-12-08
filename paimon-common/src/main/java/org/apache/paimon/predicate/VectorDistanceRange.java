@@ -21,6 +21,7 @@ package org.apache.paimon.predicate;
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
+import java.util.Objects;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -42,8 +43,8 @@ public final class VectorDistanceRange implements Serializable {
         checkArgument(
                 minDistance == null || maxDistance == null || minDistance <= maxDistance,
                 "Minimum vector distance must not exceed maximum vector distance.");
-        this.minDistance = minDistance;
-        this.maxDistance = maxDistance;
+        this.minDistance = canonicalBound(minDistance);
+        this.maxDistance = canonicalBound(maxDistance);
     }
 
     /** Matches distances less than or equal to the given finite bound. */
@@ -78,5 +79,38 @@ public final class VectorDistanceRange implements Serializable {
         return Float.isFinite(distance)
                 && (minDistance == null || distance >= minDistance)
                 && (maxDistance == null || distance <= maxDistance);
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        if (this == other) {
+            return true;
+        }
+        if (!(other instanceof VectorDistanceRange)) {
+            return false;
+        }
+        VectorDistanceRange range = (VectorDistanceRange) other;
+        return Objects.equals(minDistance, range.minDistance)
+                && Objects.equals(maxDistance, range.maxDistance);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(minDistance, maxDistance);
+    }
+
+    @Override
+    public String toString() {
+        return (minDistance == null ? "(-∞" : "[" + minDistance)
+                + ", "
+                + (maxDistance == null ? "∞)" : maxDistance + "]");
+    }
+
+    @Nullable
+    private static Double canonicalBound(@Nullable Double bound) {
+        if (bound != null && bound == 0) {
+            return 0.0;
+        }
+        return bound;
     }
 }

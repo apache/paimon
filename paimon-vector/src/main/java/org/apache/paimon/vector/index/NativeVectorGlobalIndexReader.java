@@ -190,8 +190,15 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
                             long id = labels[i];
                             checkArgument(id >= 0, "Negative vector range result row ID: %s.", id);
                             float rawDistance = distances[i];
-                            if (Float.isFinite(rawDistance)
-                                    && distanceRange.contains(rangeDistance(metric, rawDistance))) {
+                            if (!Float.isFinite(rawDistance)) {
+                                throw new UncheckedIOException(
+                                        new IOException(
+                                                "Non-finite vector distance "
+                                                        + rawDistance
+                                                        + " computed for row "
+                                                        + id));
+                            }
+                            if (distanceRange.contains(rangeDistance(metric, rawDistance))) {
                                 float score = convertDistanceToScore(rawDistance, metric);
                                 labels[size] = id;
                                 distances[size++] = score;
@@ -214,6 +221,13 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
                     });
         } catch (UncheckedIOException e) {
             throw e.getCause();
+        } catch (RuntimeException e) {
+            if (e.getClass() == RuntimeException.class
+                    && e.getMessage() != null
+                    && e.getMessage().startsWith("range search: ")) {
+                throw new IOException(e.getMessage(), e);
+            }
+            throw e;
         }
         return true;
     }
@@ -547,13 +561,14 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
             return vectors;
         }
 
-        private synchronized float[] pack(NativeVectorGlobalIndexReader reader) {
+        private float[] pack(NativeVectorGlobalIndexReader reader) {
             int shardDimension = reader.nativeMeta.dimension();
             if (packed == null) {
                 float[] buffer = new float[Math.multiplyExact(vectors.length, shardDimension)];
                 for (int i = 0; i < vectors.length; i++) {
-                    reader.validateSearchVector(vectors[i]);
-                    System.arraycopy(vectors[i], 0, buffer, i * shardDimension, shardDimension);
+                    float[] vector = vectors[i];
+                    reader.validateSearchVector(vector);
+                    System.arraycopy(vector, 0, buffer, i * shardDimension, shardDimension);
                 }
                 dimension = shardDimension;
                 packed = buffer;

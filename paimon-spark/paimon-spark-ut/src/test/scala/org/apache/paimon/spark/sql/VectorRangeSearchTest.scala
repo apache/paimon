@@ -105,10 +105,19 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
           .sql("""
                  |SELECT count(*) FROM vector_range_search(
                  |  'range_reference', 'v', array(0.0F, 0.0F),
-                 |  map('max_distance', 1.0D), map('vector-index.search-mode', 'fast'))
+                 |  map('max_distance', 1.0D), 'vector-index.search-mode=fast;ivf.nprobe=1')
                  |""".stripMargin)
           .head()
           .getLong(0) == 0L)
+      assert(spark
+        .sql(
+          """
+            |SELECT count(*) FROM vector_range_search(
+            |  'range_reference', 'v', array(0.0F, 0.0F),
+            |  map('max_distance', 1.0D), map('vector-index.search-mode', 'fast', 'ivf.nprobe', 1))
+            |""".stripMargin)
+        .head()
+        .getLong(0) == 0L)
 
       spark
         .sql("""
@@ -133,6 +142,26 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
       assert(
         indexed.map(row => (row.getInt(0), row.getInt(1), row.getFloat(2))).toSet ==
           Set((10, 2, 0.8f), (20, 1, 0.5f), (20, 2, 0.8f), (40, 2, 0.8f)))
+
+      spark.sql("INSERT INTO range_reference VALUES (5, array(0.0F, 1.0F))")
+      spark
+        .sql("""
+               |CALL sys.create_global_index(
+               |  table => 'range_reference', index_column => 'v', index_type => 'ivf-flat',
+               |  options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=1')
+               |""".stripMargin)
+        .collect()
+      assert(
+        spark
+          .sql("""
+                 |SELECT id FROM vector_range_search(
+                 |  'range_reference', 'v', array(0.0F, 0.0F),
+                 |  map('min_distance', 1.0D, 'max_distance', 1.0D),
+                 |  map('vector-index.search-mode', 'fast'))
+                 |""".stripMargin)
+          .collect()
+          .map(_.getInt(0))
+          .toSet == Set(3, 5))
     }
   }
   test("range search collects full rows and scores across partitions") {
@@ -197,10 +226,16 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
           .toSet == Set((1, 1f), (2, 0.5f)))
 
       val scoresOnly = spark.sql(s"SELECT _ROW_ID, __paimon_search_score FROM $constant")
+      val orderedIds =
+        spark.sql(s"SELECT id FROM $constant ORDER BY __paimon_search_score DESC LIMIT 1")
       val countOnly = spark.sql(s"SELECT count(*) FROM $constant")
       assert(scoresOnly.queryExecution.optimizedPlan.collect {
         case search: LateralVectorSearch => search.vectorSearchOutput.map(_.name).toSet
       } == Seq(Set("_ROW_ID", "__paimon_search_score")))
+      assert(orderedIds.queryExecution.optimizedPlan.collect {
+        case search: LateralVectorSearch => search.vectorSearchOutput.map(_.name).toSet
+      } == Seq(Set("id", "__paimon_search_score")))
+      assert(orderedIds.collect().map(_.getInt(0)).toList == List(1))
       assert(countOnly.queryExecution.optimizedPlan.collect {
         case search: LateralVectorSearch => search.vectorSearchOutput
       } == Seq(Seq.empty))
@@ -262,13 +297,14 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
 
   Seq("populated", "all-null").foreach {
     indexState =>
-      test(s"range search uses the persisted index metric after $indexState index build") {
+      test(s"range search reads cosine indexed and raw partitions after $indexState index build") {
         withTable("range_cosine") {
           spark.sql("""
                       |CREATE TABLE range_cosine (id INT, v ARRAY<FLOAT>, part INT)
                       |PARTITIONED BY (part)
                       |TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true',
-                      |               'data-evolution.enabled' = 'true')
+                      |               'data-evolution.enabled' = 'true',
+                      |               'ivf-flat.metric' = 'cosine')
                       |""".stripMargin)
           val indexedValue = if (indexState == "populated") "array(0.1F, 0.0F)" else "NULL"
           spark.sql(s"INSERT INTO range_cosine VALUES (1, $indexedValue, 1)")
@@ -286,8 +322,11 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
           val hits = spark.sql(search).collect().map(row => (row.getInt(0), row.getFloat(1))).toSet
           val expected = if (indexState == "populated") Set((1, 1f), (2, 1f)) else Set((2, 1f))
           assert(hits == expected)
-          val filtered = spark.sql(s"$search WHERE part = 2").collect()
-          assert(filtered.map(row => (row.getInt(0), row.getFloat(1))).toList == List((2, 1f)))
+          val filteredDf = spark.sql(s"$search WHERE part = 2")
+          assert(filteredDf.rdd.getNumPartitions == 1)
+          assert(
+            filteredDf.collect().map(row => (row.getInt(0), row.getFloat(1))).toList == List(
+              (2, 1f)))
         }
       }
   }
@@ -311,8 +350,8 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
         "map('max_distance', CAST(NULL AS DOUBLE))" -> "max_distance must be a finite number",
         "CAST(NULL AS MAP<STRING, DOUBLE>)" -> "distance bounds map cannot be null",
         "map('min_distance', 2.0D, 'max_distance', 1.0D)" -> "must not exceed",
-        "map('max_distance', 1.0D), map('ivf.nprobe', 1)" -> "string keys and string values",
-        "map('max_distance', 1.0D), map('min_distance', '0.5')" -> "in the fourth argument"
+        "map('max_distance', 1.0D), map('min_distance', '0.5')" -> "in the fourth argument",
+        "map('max_distance', 1.0D), 'max_distance=0.5'" -> "in the fourth argument"
       )
         .foreach {
           case (arguments, expectedError) =>

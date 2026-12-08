@@ -410,8 +410,10 @@ single-vector column. The bounds are finite and inclusive.
 | `VectorDistanceRange.atLeast(min)` | `distance >= min` |
 | `VectorDistanceRange.closed(min, max)` | `min <= distance <= max` |
 
-Results are uncapped and their order is unspecified. Calling `withLimit(k)` before either
-range read method is an error.
+Pass query vectors at execution time. Use `searchBatch` to stream uncapped matches or set a positive
+`withLimit(k)` and use `searchTopK` to select up to `k` matches per query. Range search reads a
+single snapshot (or time-travel target) on a single branch. It rejects branch fallback reads and
+incremental or file-subset scan modes.
 
 Use the distance units of the index metric.
 
@@ -421,44 +423,49 @@ Use the distance units of the index metric.
 | Cosine | `1 - cosine similarity`. Finite distance estimates are clamped to `[0, 2]`. |
 | Inner product | Negative dot product |
 
-The following example uses the cosine index on `embedding` built above.
+The following example uses the cosine index on `embedding` built above. Each task reads from the
+snapshot selected during planning, so engines can distribute tasks to workers. `searchBatch` calls
+back with the zero-based index of the input query and a chunk of up to 4,096 row IDs and scores.
+Use `createBatchReader` when the query also needs table columns.
+
+Range search uses compatible centroid bitmaps for scalar predicates where available.
+Other scalar predicates are evaluated from table data at the task's snapshot, including
+predicates on columns that have standalone scalar global indexes.
 
 ```java
 Table table = catalog.getTable(identifier);
+RowType projection = table.rowType().project(Collections.singletonList("id"));
+float[][] queries = {{1.0f, 2.0f, 3.0f}, {3.0f, 2.0f, 1.0f}};
 VectorRangeRead rangeRead = table.newVectorSearchBuilder()
         .withVectorColumn("embedding")
-        .withVector(new float[] {1.0f, 2.0f, 3.0f})
         .newVectorRangeRead(VectorDistanceRange.closed(0.05, 0.2));
 
-RowType projection = table.rowType().project(Collections.singletonList("id"));
 for (VectorRangeRead.Task task : rangeRead.plan()) {
-    try (RecordReader<InternalRow> reader = rangeRead.createReader(task, projection)) {
-        reader.forEachRemaining(row -> System.out.println(row.getInt(0)));
-    }
-}
-```
-
-Each task reads from the snapshot selected during planning. Engines can distribute these tasks
-to workers. For batch queries, `searchBatch` calls back with the zero-based index of the input
-query and a chunk of row IDs and scores. Use `createBatchReader` when the query also needs
-table columns.
-
-```java
-float[][] queries = {{1.0f, 2.0f, 3.0f}, {3.0f, 2.0f, 1.0f}};
-VectorRangeRead batchRead = table.newVectorSearchBuilder()
-        .withVectorColumn("embedding")
-        .newBatchVectorRangeRead(VectorDistanceRange.atMost(0.2));
-
-for (VectorRangeRead.Task task : batchRead.plan()) {
-    batchRead.searchBatch(task, queries, (queryIndex, rowIds, scores) -> {
+    rangeRead.searchBatch(task, queries, (queryIndex, rowIds, scores) -> {
         try (RecordReader<InternalRow> rows =
-                batchRead.createBatchReader(task, rowIds, scores, projection)) {
+                rangeRead.createBatchReader(task, rowIds, scores, projection)) {
             rows.forEachRemaining(row -> System.out.println(queryIndex + ": " + row.getInt(0)));
         }
     });
 }
 ```
 
+To select the nearest matches in the range, set the limit on the builder and call `searchTopK`.
+It searches every planned task locally and ranks the matches by score, breaking ties by smaller
+row ID. It returns one scored row-ID set per query. Use `createTopKReader` to fetch the selected
+rows at the search snapshot. The reader can return rows in any order.
+
+```java
+VectorRangeRead topKRead = table.newVectorSearchBuilder()
+        .withVectorColumn("embedding")
+        .withLimit(10)
+        .newVectorRangeRead(VectorDistanceRange.closed(0.05, 0.2));
+VectorRangeRead.TopKResult result = topKRead.searchTopK(queries);
+
+try (RecordReader<InternalRow> rows = topKRead.createTopKReader(result, 0, projection)) {
+    rows.forEachRemaining(row -> System.out.println(row.getInt(0)));
+}
+```
 Without a table or query search-mode setting, `detail` also searches uncovered rows using their
 original vectors. Set `vector-index.search-mode` to `fast` to restrict the search to index coverage.
 Range search probes all centroid shards and IVF lists and uses exhaustive DiskANN search by default.
@@ -472,8 +479,8 @@ The SQL signature is
 `vector_range_search(table, column, query_vector, distance_bounds[, search_options])`.
 Pass a constant map with numeric `min_distance`, `max_distance`, or both as the fourth
 argument. Both endpoints are inclusive and use the distance units listed above. Use the optional
-fifth argument for a constant map of string-valued execution options. The returned rows expose
-`__paimon_search_score` for ranking.
+fifth argument for execution options as a constant map or semicolon-separated `key=value` string.
+The returned rows expose `__paimon_search_score` for ranking.
 
 ```sql
 SELECT id, __paimon_search_score
@@ -501,7 +508,6 @@ LATERAL (
     )
 ) r;
 ```
-
 ## Choose an Index Type
 
 | Index type | Layout | When to use it |
@@ -693,7 +699,7 @@ The following options and defaults apply to Top-K vector search. See
 | Option | Default | Description |
 |---|---|---|
 | `ivf.nprobe` | Automatic | Explicit number of IVF clusters to probe. When omitted, paimon-vindex derives the width from the index, `top_k`, and filter selectivity. |
-| `centroid.nprobe` | Automatic | Number of centroid shards to search per row-ID range. Paimon chooses this width when omitted. Within each selected shard, `ivf.nprobe` controls the IVF lists to search and `diskann.l_search` controls the DiskANN graph search width. |
+| `centroid.nprobe` | Automatic | Number of outer centroids to search per row-ID range. Paimon searches the shard files for each selected centroid and chooses the probe width when omitted. Within each shard, `ivf.nprobe` controls the IVF lists to search and `diskann.l_search` controls the DiskANN graph search width. |
 | `ivf.max_initial_filter_expansion_factor` | Disabled | Positive integer limiting filter-driven expansion of the initial automatic IVF probe width. A factor of `1` disables initial filter expansion. Progressive retries may still probe more clusters when fewer than `top_k` filtered results are found. |
 | `refine_factor` | List columns use `4` for a matrix query and `1` for a single query vector. Disabled for single-vector columns. | Retrieves `top_k * refine_factor` candidates per query vector and reranks them with the original vectors stored in the Paimon table. For single-vector columns it is most useful with compressed indexes such as `ivf-pq`, `ivf-sq`, and `ivf-rq`. |
 | `ivf_pq.batch_table_reuse` | `auto` | Distance-table reuse for native batched IVF-PQ searches on single-vector columns. Accepts `auto`, `on`, or `off`. |

@@ -52,6 +52,8 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -211,6 +213,55 @@ public class NativeVectorGlobalIndexTest {
                                 "inner_product",
                                 closed(Math.nextDown(-0.25), Math.nextDown(-0.25))))
                 .isNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -10, 10})
+    public void testCosineRangeIncludesZeroDistanceForIdenticalDirection(int exponent)
+            throws IOException {
+        Assumptions.assumeTrue(isNativeAvailable());
+        float[] indexed = {1, 0, 4, 6};
+        List<ResultEntry> files = writeCosineIvfFlatIndex(new float[][] {indexed});
+        float[] query = new float[indexed.length];
+        for (int i = 0; i < indexed.length; i++) {
+            query[i] = Math.scalb(indexed[i], exponent);
+        }
+        List<Long> hits = new ArrayList<>();
+        try (GlobalIndexReader reader =
+                new NativeVectorGlobalIndexReader(
+                        createFileReader(), toIOMetas(files), vectorType, executor)) {
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            new float[][] {query},
+                                            closed(0, 0),
+                                            Collections.emptyMap(),
+                                            null),
+                                    (ordinal, rowIds, scores) -> {
+                                        assertThat(ordinal).isZero();
+                                        assertThat(rowIds).containsExactly(0L);
+                                        assertThat(scores).containsExactly(1.0F);
+                                        hits.add(rowIds[0]);
+                                    }))
+                    .isTrue();
+        }
+        assertThat(hits).containsExactly(0L);
+    }
+
+    private List<ResultEntry> writeCosineIvfFlatIndex(float[][] vectors) throws IOException {
+        Options options = new Options();
+        options.setInteger("ivf-flat.dimension", vectors[0].length);
+        options.setInteger("ivf-flat.nlist", 1);
+        options.setString("ivf-flat.metric", "cosine");
+        Map<String, String> nativeOptions =
+                NativeVectorGlobalIndexerFactory.nativeOptions(
+                        vectorType, options, "ivf-flat", fieldName);
+        try (NativeVectorGlobalIndexWriter writer =
+                new NativeVectorGlobalIndexWriter(
+                        createFileWriter(indexPath), vectorType, nativeOptions, "ivf-flat")) {
+            writeVectors(writer, vectors);
+            return writer.finish();
+        }
     }
 
     @BeforeEach
@@ -990,12 +1041,6 @@ public class NativeVectorGlobalIndexTest {
         List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
         GlobalIndexFileReader fileReader = createFileReader();
-        NativeVectorGlobalIndexer changedMetric =
-                new NativeVectorGlobalIndexer(
-                        vectorType,
-                        Collections.singletonMap("metric", "cosine"),
-                        IVF_PQ_IDENTIFIER);
-        assertThat(changedMetric.forRead(fileReader, metas).metric()).isEqualTo("l2");
         try (NativeVectorGlobalIndexReader reader =
                 (NativeVectorGlobalIndexReader)
                         indexer.createReader(fileReader, metas, vectors.length, null, executor)) {

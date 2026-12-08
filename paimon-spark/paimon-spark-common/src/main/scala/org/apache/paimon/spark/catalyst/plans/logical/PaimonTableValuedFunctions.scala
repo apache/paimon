@@ -164,12 +164,7 @@ object PaimonTableValuedFunctions {
             if (parser.hasOuterReference(args.tail)) {
               relation
             } else {
-              resolveLateralVectorSearch(
-                OneRowRelation(),
-                relation,
-                Inner,
-                None,
-                standalone = true).get
+              resolveLateralVectorSearch(OneRowRelation(), relation, Inner, None).get
             }
           case _ =>
             throw new IllegalArgumentException("vector_range_search requires a Paimon table.")
@@ -244,8 +239,7 @@ object PaimonTableValuedFunctions {
       left: LogicalPlan,
       right: LogicalPlan,
       joinType: JoinType,
-      condition: Option[Expression],
-      standalone: Boolean = false): Option[LogicalPlan] = {
+      condition: Option[Expression]): Option[LogicalPlan] = {
     extractDynamicVectorSearch(right) match {
       case None if containsDynamicVectorSearch(right) =>
         throw new UnsupportedOperationException(
@@ -289,7 +283,6 @@ object PaimonTableValuedFunctions {
             projectOutput,
             if (relation.distanceRange.isDefined) Nil else searchFilters,
             relation.distanceRange,
-            standalone,
             rangePredicates
           )
         Some(condition.map(Filter(_, lateralVectorSearch)).getOrElse(lateralVectorSearch))
@@ -671,17 +664,12 @@ case class VectorSearchQuery(override val args: Seq[Expression])
     expr.isInstanceOf[OuterReference] || expr.children.exists(containsOuterReference)
   }
 
-  private def constantRangeMap(expr: Expression, argument: String): MapData = {
+  private def extractDistanceRange(expr: Expression): VectorDistanceRange = {
     require(
       expr.foldable && expr.dataType.isInstanceOf[MapType],
-      s"$VECTOR_RANGE_SEARCH requires a constant $argument map.")
+      s"$VECTOR_RANGE_SEARCH requires a constant distance bounds map.")
     val data = expr.eval().asInstanceOf[MapData]
-    require(data != null, s"$VECTOR_RANGE_SEARCH $argument map cannot be null.")
-    data
-  }
-
-  private def extractDistanceRange(expr: Expression): VectorDistanceRange = {
-    val data = constantRangeMap(expr, "distance bounds")
+    require(data != null, s"$VECTOR_RANGE_SEARCH distance bounds map cannot be null.")
     require(
       data.numElements() > 0,
       "The distance bounds map must contain min_distance or max_distance.")
@@ -721,32 +709,6 @@ case class VectorSearchQuery(override val args: Seq[Expression])
     }
   }
 
-  private def extractRangeOptions(expr: Expression): Map[String, String] = {
-    val data = constantRangeMap(expr, "search options")
-    if (data.numElements() == 0) {
-      Map.empty
-    } else {
-      require(
-        expr.dataType match {
-          case MapType(StringType, StringType, _) => true
-          case _ => false
-        },
-        "The search options map must have string keys and string values.")
-      val keys = data.keyArray()
-      val values = data.valueArray()
-      val options = (0 until data.numElements()).map {
-        i =>
-          require(!values.isNullAt(i), "Search option values cannot be null.")
-          keys.getUTF8String(i).toString -> values.getUTF8String(i).toString
-      }.toMap
-      require(
-        !options.keysIterator.exists(Set("min_distance", "max_distance", "min_score")),
-        "The search options map accepts execution options. Pass distance bounds in the fourth argument."
-      )
-      options
-    }
-  }
-
   def createDynamicVectorSearch(
       innerTable: InnerTable,
       argsWithoutTable: Seq[Expression],
@@ -775,8 +737,18 @@ case class VectorSearchQuery(override val args: Seq[Expression])
     val distanceRange = if (range) Some(extractDistanceRange(searchArgument)) else None
     val options: Map[String, String] =
       if (argsWithoutTable.size == 4) {
-        if (range) extractRangeOptions(argsWithoutTable(3))
-        else extractOptions(argsWithoutTable(3))
+        val optionsExpr = argsWithoutTable(3)
+        if (range) {
+          require(optionsExpr.foldable, s"$VECTOR_RANGE_SEARCH requires constant search options.")
+        }
+        val extracted = extractOptions(optionsExpr)
+        if (range) {
+          require(
+            !extracted.keysIterator.exists(Set("min_distance", "max_distance")),
+            "Search options accept execution options only. Pass distance bounds in the fourth argument."
+          )
+        }
+        extracted
       } else {
         Map.empty[String, String]
       }
@@ -1035,7 +1007,6 @@ case class LateralVectorSearch(
     projectOutput: Seq[Attribute],
     searchFilters: Seq[Expression] = Nil,
     distanceRange: Option[VectorDistanceRange] = None,
-    standalone: Boolean = false,
     rangePredicates: Seq[Predicate] = Nil)
   extends UnaryNode {
 
