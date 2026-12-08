@@ -166,7 +166,7 @@ def test_sparse_update_materializes_typed_defaults(tmp_path, file_format):
     defaults = [
         ('str', 'CHAR(4)', "'ab'"), ('bytes', 'BINARY(3)', "'x'"), ('bool', 'BOOLEAN', 'yes'),
         ('dec', 'DECIMAL(4, 2)', '1.235'), ('day', 'DATE', '2024-02-29'),
-        ('time', 'TIME(3)', '12:00:00.1237'), ('timestamp', 'TIMESTAMP(9)', '2024-01-01 00:00:00.123456789'),
+        ('time', 'TIME(3)', '12:00:00.1237'), ('timestamp', 'TIMESTAMP(6)', '2024-01-01 00:00:00.123456'),
     ]
     fields = [DataField(0, 'id', AtomicType('INT'))] + [
         DataField(i, name, AtomicType(type_name), default_value=value)
@@ -182,7 +182,7 @@ def test_sparse_update_materializes_typed_defaults(tmp_path, file_format):
         'id': [1], 'str': ['ab  '], 'bytes': [b'x\0\0'], 'bool': [True],
         'dec': [Decimal('1.24')], 'day': [date(2024, 2, 29)], 'time': [time(12, 0, 0, 124000)],
     }
-    assert result['timestamp'].cast(pa.int64()).to_pylist() == [1704067200123456789]
+    assert result['timestamp'].cast(pa.int64()).to_pylist() == [1704067200123456]
 
 
 def test_sparse_update_replaces_entire_row_column(tmp_path):

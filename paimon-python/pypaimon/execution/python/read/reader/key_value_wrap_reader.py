@@ -29,22 +29,14 @@ class KeyValueWrapReader(RecordReader[KeyValue]):
     Corresponds to the KeyValueDataFileRecordReader in Java version.
     """
 
-    def __init__(self, data_reader: RecordBatchReader, key_arity, value_arity, *, preserve_arrow_values=False):
+    def __init__(self, data_reader: RecordBatchReader, key_arity, value_arity):
         self.data_reader = data_reader
         self.key_arity = key_arity
         self.value_arity = value_arity
         self.reused_kv = KeyValue(self.key_arity, self.value_arity)
-        self.preserve_arrow_values = preserve_arrow_values
 
     def read_batch(self) -> Optional[RecordIterator[KeyValue]]:
-        if self.preserve_arrow_values:
-            # Polars row iteration truncates nanosecond timestamps to microseconds.
-            batch = self.data_reader.read_arrow_batch()
-            if batch is None:
-                return None
-            iterator = zip(*(column.to_pylist() for column in batch.columns))
-        else:
-            iterator = self.data_reader.tuple_iterator()
+        iterator = self.data_reader.tuple_iterator()
         if iterator is None:
             return None
         return KeyValueWrapIterator(iterator, self.reused_kv)

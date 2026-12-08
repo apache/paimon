@@ -1196,9 +1196,7 @@ class MergeFileSplitRead(SplitRead):
         dv = dv_factory() if dv_factory else None
         key_arity = len(self.trimmed_primary_key)
         file_value_arity = len(self.read_fields) - key_arity - 2
-        kv_reader = KeyValueWrapReader(
-            file_batch_reader, key_arity, file_value_arity,
-            preserve_arrow_values=self.table.options.merge_engine() == MergeEngine.SPARSE_UPDATE)
+        kv_reader = KeyValueWrapReader(file_batch_reader, key_arity, file_value_arity)
         if dv:
             if selected_positions is not None:
                 dv = PositionMappedDeletionVector(

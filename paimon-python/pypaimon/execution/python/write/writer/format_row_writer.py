@@ -27,7 +27,6 @@ from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
 from pypaimon.schema.data_types import (
     ArrayType, AtomicType, DataField, MapType, MultisetType, RowType, VectorType
 )
-from pypaimon.table.row.generic_row import _datetime_to_millis_and_nanos
 
 FOOTER_SIZE = 32
 MAGIC = 0x524F5753  # "ROWS"
@@ -38,12 +37,11 @@ DEFAULT_BLOCK_SIZE = 65536
 class FormatRowWriter:
 
     def __init__(self, output_stream, fields: List[DataField],
-                 block_size: int = DEFAULT_BLOCK_SIZE, zstd_level: int = 1, *, preserve_timestamp_nanos=False):
+                 block_size: int = DEFAULT_BLOCK_SIZE, zstd_level: int = 1):
         self._out = output_stream
         self._fields = fields
         self._block_size = block_size
         self._zstd_level = zstd_level
-        self._preserve_timestamp_nanos = preserve_timestamp_nanos
 
         self._block_buf = _BlockBuffer()
         self._row_offsets: List[int] = []
@@ -90,7 +88,7 @@ class FormatRowWriter:
                 byte_idx = header_start + i // 8
                 self._block_buf.buffer[byte_idx] |= (1 << (i % 8))
             else:
-                _write_field(self._block_buf, values[i], field.type, self._preserve_timestamp_nanos)
+                _write_field(self._block_buf, values[i], field.type)
 
     def _flush_block(self):
         if not self._row_offsets:
@@ -232,7 +230,7 @@ def _encode_var_int(value: int) -> bytes:
     return bytes(result)
 
 
-def _write_field(buf: _BlockBuffer, value: Any, data_type, preserve_timestamp_nanos=False) -> None:
+def _write_field(buf: _BlockBuffer, value: Any, data_type) -> None:
     if isinstance(data_type, AtomicType):
         type_name = data_type.type.upper()
         if type_name == 'BOOLEAN':
@@ -290,11 +288,15 @@ def _write_field(buf: _BlockBuffer, value: Any, data_type, preserve_timestamp_na
                 if is_ltz and value.utcoffset() is not None:
                     value = value.astimezone(datetime.timezone.utc)
                 # TIMESTAMP stores wall-clock fields; naive LTZ values use UTC.
-                millis, nano_of_milli = _datetime_to_millis_and_nanos(value.replace(tzinfo=None))
-                buf.write_long_le(millis)
-                if precision > 3:
-                    if not preserve_timestamp_nanos:
-                        nano_of_milli -= nano_of_milli % 1000
+                delta = value.replace(tzinfo=None) - datetime.datetime(1970, 1, 1)
+                total_micros = ((delta.days * 86400 + delta.seconds) * 1_000_000
+                                + delta.microseconds)
+                if precision <= 3:
+                    buf.write_long_le(total_micros // 1000)
+                else:
+                    millis = total_micros // 1000
+                    nano_of_milli = (total_micros % 1000) * 1000
+                    buf.write_long_le(millis)
                     buf.write_var_int(nano_of_milli)
             elif precision <= 3:
                 buf.write_long_le(value)
@@ -318,10 +320,10 @@ def _write_field(buf: _BlockBuffer, value: Any, data_type, preserve_timestamp_na
             raise ValueError(f"Unsupported atomic type for writing: {type_name}")
 
     elif isinstance(data_type, ArrayType):
-        _write_array_elements(buf, value, data_type.element, preserve_timestamp_nanos)
+        _write_array_elements(buf, value, data_type.element)
 
     elif isinstance(data_type, VectorType):
-        _write_vector(buf, value, data_type.element, preserve_timestamp_nanos)
+        _write_vector(buf, value, data_type.element)
 
     elif isinstance(data_type, MapType):
         if isinstance(value, dict):
@@ -330,8 +332,8 @@ def _write_field(buf: _BlockBuffer, value: Any, data_type, preserve_timestamp_na
         else:
             keys = [pair[0] for pair in value]
             values = [pair[1] for pair in value]
-        _write_array_elements(buf, keys, data_type.key, preserve_timestamp_nanos)
-        _write_array_elements(buf, values, data_type.value, preserve_timestamp_nanos)
+        _write_array_elements(buf, keys, data_type.key)
+        _write_array_elements(buf, values, data_type.value)
 
     elif isinstance(data_type, MultisetType):
         if isinstance(value, dict):
@@ -340,17 +342,17 @@ def _write_field(buf: _BlockBuffer, value: Any, data_type, preserve_timestamp_na
         else:
             keys = [pair[0] for pair in value]
             counts = [pair[1] for pair in value]
-        _write_array_elements(buf, keys, data_type.element, preserve_timestamp_nanos)
-        _write_array_elements(buf, counts, AtomicType("INT"), preserve_timestamp_nanos)
+        _write_array_elements(buf, keys, data_type.element)
+        _write_array_elements(buf, counts, AtomicType("INT"))
 
     elif isinstance(data_type, RowType):
-        _write_nested_row(buf, value, data_type, preserve_timestamp_nanos)
+        _write_nested_row(buf, value, data_type)
 
     else:
         raise ValueError(f"Unsupported data type for writing: {data_type}")
 
 
-def _write_array_elements(buf: _BlockBuffer, elements: list, element_type, preserve_timestamp_nanos) -> None:
+def _write_array_elements(buf: _BlockBuffer, elements: list, element_type) -> None:
     size = len(elements)
     buf.write_var_int(size)
     null_bitmap_bytes = (size + 7) // 8
@@ -362,17 +364,17 @@ def _write_array_elements(buf: _BlockBuffer, elements: list, element_type, prese
         if elem is None:
             buf.buffer[null_start + i // 8] |= (1 << (i % 8))
         else:
-            _write_field(buf, elem, element_type, preserve_timestamp_nanos)
+            _write_field(buf, elem, element_type)
 
 
-def _write_vector(buf: _BlockBuffer, elements: list, element_type, preserve_timestamp_nanos) -> None:
+def _write_vector(buf: _BlockBuffer, elements: list, element_type) -> None:
     size = len(elements)
     buf.write_var_int(size)
     for elem in elements:
-        _write_field(buf, elem, element_type, preserve_timestamp_nanos)
+        _write_field(buf, elem, element_type)
 
 
-def _write_nested_row(buf: _BlockBuffer, value, row_type: RowType, preserve_timestamp_nanos) -> None:
+def _write_nested_row(buf: _BlockBuffer, value, row_type: RowType) -> None:
     fields = row_type.fields
     arity = len(fields)
     header_size = (arity + 7) // 8
@@ -389,7 +391,7 @@ def _write_nested_row(buf: _BlockBuffer, value, row_type: RowType, preserve_time
         if field_value is None:
             buf.buffer[header_start + i // 8] |= (1 << (i % 8))
         else:
-            _write_field(buf, field_value, field.type, preserve_timestamp_nanos)
+            _write_field(buf, field_value, field.type)
 
 
 def _parse_decimal_params(type_name: str) -> tuple:
