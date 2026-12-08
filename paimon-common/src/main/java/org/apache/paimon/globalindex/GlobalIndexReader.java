@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FullTextSearch;
@@ -28,6 +29,7 @@ import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.predicate.VectorSearch;
 
 import java.io.Closeable;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -90,25 +92,12 @@ public interface GlobalIndexReader
     }
 
     /**
-     * Evaluate a bounded range. Flags specify whether each endpoint is included. Readers without a
-     * combined scan retain the supported bounds as candidate filters.
+     * Evaluate both bounds of a range. Readers without a combined scan decline; the evaluator
+     * retains supported individual bounds and tracks any unevaluated condition.
      */
     default CompletableFuture<Optional<GlobalIndexResult>> visitRange(
             FieldRef fieldRef, Object from, Object to, boolean fromInclusive, boolean toInclusive) {
-        CompletableFuture<Optional<GlobalIndexResult>> lower =
-                fromInclusive
-                        ? visitGreaterOrEqual(fieldRef, from)
-                        : visitGreaterThan(fieldRef, from);
-        CompletableFuture<Optional<GlobalIndexResult>> upper =
-                toInclusive ? visitLessOrEqual(fieldRef, to) : visitLessThan(fieldRef, to);
-        return lower.thenCombine(
-                upper,
-                (left, right) -> {
-                    if (!left.isPresent()) {
-                        return right;
-                    }
-                    return right.isPresent() ? Optional.of(left.get().and(right.get())) : left;
-                });
+        return CompletableFuture.completedFuture(Optional.empty());
     }
 
     @Override
@@ -150,6 +139,16 @@ public interface GlobalIndexReader
     default CompletableFuture<Optional<ScoredGlobalIndexResult>> visitVectorSearch(
             VectorSearch vectorSearch) {
         throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Streams range hits for all query vectors. A reader that returns false must have emitted no
+     * hits, so callers can fall back to scanning the source.
+     */
+    default boolean visitBatchVectorRangeSearch(
+            BatchVectorRangeSearch search, BatchVectorRangeSearch.Consumer consumer)
+            throws IOException {
+        return false;
     }
 
     default CompletableFuture<Optional<ScoredGlobalIndexResult>> visitFullTextSearch(

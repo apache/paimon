@@ -229,10 +229,11 @@ booleans, dates, and integral types. The planner preserves whole partition-key t
 MERGE with `WHEN NOT MATCHED BY SOURCE`, an existing static target partition
 predicate, or an unsupported source plan uses the existing target planner. A
 partition set larger than 1,024 entries or a tuple with more than 512 total string
-characters also uses the existing planner.
+characters also uses the existing planner. If the narrow shared MERGE join is
+selected, the command uses its pinned source and skips this optimization.
 
-Runtime pruning creates a local Spark checkpoint of the source for the duration
-of the command so the keys and rows used by MERGE stay consistent. A lost
+Runtime pruning creates a local Spark checkpoint of the source columns used by
+MERGE so the keys and rows stay consistent for the duration of the command. A lost
 checkpoint can fail the MERGE. Compare complete SQL time and executor storage
 usage before enabling it for a workload that touches most target partitions or
 has a large source batch.
@@ -259,6 +260,34 @@ increase shuffle and local disk I/O compared with the separate joins, including
 joins that can broadcast a small input. Compare complete SQL execution time and
 executor disk usage with representative data before enabling it. The shared
 result is released after the command, including when execution fails.
+
+For a Paimon append source with large columns used only by INSERT, Spark can
+keep those columns out of the shared result:
+
+```sql
+ALTER TABLE target_table SET TBLPROPERTIES (
+    'data-evolution.merge-into.join-reuse' = 'true',
+    'data-evolution.merge-into.join-reuse.narrow-source.enabled' = 'true'
+);
+```
+
+The narrow-source option is disabled by default. It requires a single INT or
+BIGINT equality key and a direct source table or a projection of its columns.
+Spark pins the source snapshot before reading it and retrieves INSERT columns
+with another source scan. Source duplicates and NULL keys retain the original
+MERGE semantics. Unsupported statements, sources without a snapshot, and
+statements using `data-evolution.merge-into.source-persist` keep the original
+execution path. Schema-only changes newer than the data snapshot and retained
+tags without a numbered snapshot file also use the original path.
+Composite fallback/primary-branch sources also keep the original execution path.
+If Spark can serve the source query or part of it from its cache, MERGE keeps the
+original shared result to preserve the rows visible through that cache.
+Sources with Spark reader options also keep the original shared path so those
+options apply to the original source scan.
+Narrowing can reduce shuffle and disk cache size for wide sources,
+but the extra scan and membership join can increase elapsed time. Compare
+complete SQL execution time for the expected UPDATE/INSERT mix before enabling
+it. This option does not perform positional source reads.
 
 ### Flink SQL
 
@@ -512,6 +541,28 @@ This boundary recovery is not attempted when deletion vectors are enabled or
 when the commit contains existing-row BLOB or VECTOR staged files. It does
 not suppress logical concurrent-update conflicts. If recovery is unavailable,
 re-plan the operation against the latest snapshot.
+
+## Batch Incremental DIFF Reads
+
+With `incremental-between-scan-mode=diff`, Data Evolution compares the live file
+identities in the two snapshots, including their RowID metadata. It returns the
+visible end-snapshot rows in the RowID ranges of file entries absent from the
+starting snapshot. Files shared with the starting snapshot
+still supply unchanged columns and the end-snapshot deletion-vector anchor.
+Projecting only unchanged columns does not remove the corresponding updates.
+
+This is a file incremental read, not a row-level changelog. A range can contain
+rows whose values did not change, and compaction can cause rows to be returned
+again. A deletion without newly added data files produces no rows; deleted rows
+are excluded when a new column file covers their range. Tag-to-tag DIFF reads
+use the same semantics. DIFF planning still materializes snapshot metadata.
+Requested RowID ranges further restrict the selected ranges. Automatic global-index
+pruning is disabled for incremental scans until the index and data plan can be bound
+to the same historical endpoint. DIFF rejects unbound external global-index
+results. Use `withRowRanges` to select explicit RowIDs in DIFF. DELTA, including
+AUTO when it selects DELTA, accepts caller-supplied RowIDs and scores from
+an external global-index result. Ordinary snapshot reads retain their index
+optimizations.
 
 ## Compaction and Row-ID Lifetime
 

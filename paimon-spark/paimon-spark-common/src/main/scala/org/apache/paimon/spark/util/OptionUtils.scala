@@ -79,6 +79,12 @@ object OptionUtils extends SQLConfHelper with Logging {
       .toBoolean
   }
 
+  def writeParallelism(options: CoreOptions): Option[Int] = {
+    Option(options.toConfiguration.get(SparkConnectorOptions.SINK_PARALLELISM))
+      .map(_.intValue())
+      .filter(_ > 0)
+  }
+
   def writeMergeSchemaEnabled(): Boolean = {
     getOptionString(SparkConnectorOptions.MERGE_SCHEMA).toBoolean
   }
@@ -146,11 +152,12 @@ object OptionUtils extends SQLConfHelper with Logging {
       catalogName: String,
       ident: Identifier): JMap[String, String] = {
     val tableOptionsTemplate = String.format(
-      "(%s)(%s|\\*)\\.(%s|\\*)\\.(%s|\\*)\\.(.+)",
-      PAIMON_OPTION_PREFIX,
-      catalogName,
-      ident.getDatabaseName,
-      ident.getObjectName)
+      "^(%s)(%s|\\*)\\.(%s|\\*)\\.(%s|\\*)\\.(.+)",
+      Pattern.quote(PAIMON_OPTION_PREFIX),
+      Pattern.quote(catalogName),
+      Pattern.quote(ident.getDatabaseName),
+      Pattern.quote(ident.getObjectName)
+    )
     val tableOptionsPattern = Pattern.compile(tableOptionsTemplate)
     val mergedOptions = org.apache.paimon.options.OptionsUtils
       .convertToDynamicTableProperties(
@@ -158,6 +165,25 @@ object OptionUtils extends SQLConfHelper with Logging {
         PAIMON_OPTION_PREFIX,
         tableOptionsPattern,
         5)
+    if (
+      extraOptions.containsKey(CoreOptions.SCAN_VERSION.key()) ||
+      extraOptions.containsKey(CoreOptions.SCAN_TIMESTAMP_MILLIS.key())
+    ) {
+      // VERSION AS OF and TIMESTAMP AS OF replace the session's time travel selection.
+      Seq(
+        CoreOptions.SCAN_MODE,
+        CoreOptions.SCAN_VERSION,
+        CoreOptions.SCAN_SNAPSHOT_ID,
+        CoreOptions.SCAN_TAG_NAME,
+        CoreOptions.SCAN_WATERMARK,
+        CoreOptions.SCAN_TIMESTAMP,
+        CoreOptions.SCAN_TIMESTAMP_MILLIS
+      ).foreach {
+        option =>
+          mergedOptions.remove(option.key())
+          option.fallbackKeys().asScala.foreach(key => mergedOptions.remove(key.getKey))
+      }
+    }
     mergedOptions.putAll(extraOptions)
     mergedOptions
   }
@@ -175,7 +201,7 @@ object OptionUtils extends SQLConfHelper with Logging {
     }
   }
 
-  private def getMergedOptions(
+  def getMergedOptions(
       catalogName: String = null,
       ident: Identifier = null,
       extraOptions: JMap[String, String] = new JHashMap[String, String]()): JMap[String, String] = {
@@ -203,17 +229,31 @@ object OptionUtils extends SQLConfHelper with Logging {
       identifier: Identifier = null,
       extraOptions: JMap[String, String] = new JHashMap[String, String]()
   ): Identifier = {
-    if (identifier != null && !identifier.isSystemTable) {
+    if (identifier != null) {
       val branch =
         getMergedOptions(catalogName, identifier, extraOptions).get(CoreOptions.BRANCH.key)
-      if (branch != null && identifier.getBranchName == null) {
-        logWarning(
-          s"Using deprecated 'spark.paimon.branch=$branch' to access table '${identifier.getTableName}'. " +
-            s"Please migrate to '${identifier.getTableName}$$branch_$branch' syntax, as 'spark.paimon.branch' " +
-            s"will be removed in a future version.")
-        return new Identifier(identifier.getDatabaseName, identifier.getTableName, branch)
-      }
+      withBranch(identifier, branch)
+    } else {
+      identifier
     }
-    identifier
+  }
+
+  def withBranch(identifier: Identifier, branch: String): Identifier = {
+    if (
+      branch != null && branch != Identifier.DEFAULT_MAIN_BRANCH && identifier.getBranchName == null
+    ) {
+      val resolved = new Identifier(
+        identifier.getDatabaseName,
+        identifier.getTableName,
+        branch,
+        identifier.getSystemTableName)
+      logWarning(
+        s"Using deprecated 'spark.paimon.branch=$branch' to access table '${identifier.getObjectName}'. " +
+          s"Please migrate to '${resolved.getObjectName}' syntax, as 'spark.paimon.branch' " +
+          s"will be removed in a future version.")
+      resolved
+    } else {
+      identifier
+    }
   }
 }

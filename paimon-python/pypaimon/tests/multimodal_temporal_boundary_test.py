@@ -48,6 +48,7 @@ batch = pa.record_batch([pa.array([7], type=pa.int32())], schema=schema)
 request = _ParquetRowGroupCacheRequest(1024)
 read = SimpleNamespace(
     include_row_kind=False,
+    _read_parallelism=None,
     _parquet_row_group_cache=request,
     _output_arrow_schema=lambda splits: schema,
     _resolve_parallelism=lambda value, count: 1,

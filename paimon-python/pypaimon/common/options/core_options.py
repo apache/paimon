@@ -57,6 +57,7 @@ class MergeEngine(str, Enum):
     """
     DEDUPLICATE = "deduplicate"
     PARTIAL_UPDATE = "partial-update"
+    SPARSE_UPDATE = "sparse-update"
     AGGREGATE = "aggregation"
     FIRST_ROW = "first-row"
 
@@ -128,7 +129,6 @@ class CoreOptions:
         "merge-engine",
         "sequence.snapshot-ordering",
         "aggregation.remove-record-on-delete",
-        "partial-update.remove-record-on-delete",
         "partial-update.remove-record-on-sequence-group",
         "rowkind.field",
         "primary-key",
@@ -799,7 +799,7 @@ class CoreOptions:
         .enum_type(MergeEngine)
         .default_value(MergeEngine.DEDUPLICATE)
         .with_description("Specify the merge engine for table with primary key. "
-                          "Options: deduplicate, partial-update, aggregation, first-row.")
+                          "Options: deduplicate, partial-update, sparse-update, aggregation, first-row.")
     )
 
     IGNORE_DELETE: ConfigOption[bool] = (
@@ -1214,8 +1214,8 @@ class CoreOptions:
         .boolean_type()
         .default_value(False)
         .with_description(
-            "Copy each LeRobot Episode's video packets into a separate MP4 "
-            "payload without re-encoding. Requires PyAV.")
+            "Remux each LeRobot Episode without re-encoding. When false, "
+            "Ray copies task-exclusive MP4s and remuxes shared files by task.")
     )
 
     READ_VIDEO_MAX_OPEN_DECODERS: ConfigOption[int] = (

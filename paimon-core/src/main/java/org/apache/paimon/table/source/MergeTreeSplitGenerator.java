@@ -38,6 +38,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.MergeEngine.FIRST_ROW;
+import static org.apache.paimon.CoreOptions.MergeEngine.SPARSE_UPDATE;
 import static org.apache.paimon.types.DataTypeRoot.DOUBLE;
 import static org.apache.paimon.types.DataTypeRoot.FLOAT;
 
@@ -77,7 +78,9 @@ public class MergeTreeSplitGenerator implements SplitGenerator {
 
     @Override
     public boolean alwaysRawConvertible() {
-        return !pkClusteringMergeOnRead && (deletionVectorsEnabled || mergeEngine == FIRST_ROW);
+        return !pkClusteringMergeOnRead
+                && mergeEngine != SPARSE_UPDATE
+                && (deletionVectorsEnabled || mergeEngine == FIRST_ROW);
     }
 
     @Override

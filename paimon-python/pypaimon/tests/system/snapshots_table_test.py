@@ -130,6 +130,50 @@ class SnapshotsTableTest(unittest.TestCase):
         arrow_table = _read(self.catalog.get_table("db.t$snapshots"))
         self.assertEqual(0, arrow_table.num_rows)
 
+    def test_commit_time_scalar_with_different_timezone_in_another_branch(self):
+        _seed_two_snapshots(self.table)
+        snapshots = self.catalog.get_table("db.t$snapshots")
+        commit_time = _read(snapshots).column("commit_time")[0]
+        aware_cutoff = commit_time.as_py().replace(tzinfo=datetime.timezone.utc)
+
+        for method in ("equal", "greater_or_equal"):
+            with self.subTest(method=method):
+                builder = snapshots.new_read_builder()
+                pb = builder.new_predicate_builder()
+                builder.with_filter(pb.or_predicates([
+                    pb.and_predicates([pb.contains("commit_kind", "APPEND"),
+                                       getattr(pb, method)("commit_time", commit_time)]),
+                    pb.and_predicates([pb.contains("commit_kind", "OVERWRITE"),
+                                       pb.equal("commit_time", aware_cutoff)]),
+                ])).with_projection(["snapshot_id"])
+                result = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+                self.assertEqual([1], result.column("snapshot_id").to_pylist())
+
+    def test_commit_time_membership_with_mixed_timezones(self):
+        _seed_two_snapshots(self.table)
+        snapshots = self.catalog.get_table("db.t$snapshots")
+        first, second = _read(snapshots).column("commit_time")
+        other_tz = datetime.timezone.utc if first.type.tz is None else None
+        other = first.as_py().replace(tzinfo=other_tz)
+
+        for literals, in_ids, not_in_ids in [
+            ([first, other], [1], []),
+            ([other, first], [1], []),
+            ([other, second], [], [1]),
+            ([other, second, None], [], []),
+            ([other, None, first], [1], []),
+        ]:
+            for method, expected in [("is_in", in_ids), ("is_not_in", not_in_ids)]:
+                with self.subTest(literals=literals, method=method):
+                    builder = snapshots.new_read_builder()
+                    pb = builder.new_predicate_builder()
+                    builder.with_filter(pb.and_predicates([
+                        pb.contains("commit_kind", "APPEND"),
+                        getattr(pb, method)("commit_time", literals),
+                    ])).with_projection(["snapshot_id"])
+                    result = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+                    self.assertEqual(expected, result.column("snapshot_id").to_pylist())
+
     def test_lists_committed_snapshots_in_id_order(self):
         _seed_two_snapshots(self.table)
 

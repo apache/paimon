@@ -257,9 +257,10 @@ class ProjectionPredicateIndexTest(unittest.TestCase):
                 else:
                     builder.with_projection(projection)
                 pb = builder.new_predicate_builder()
-                for pred in (pb.startswith('name', 'pro-'), pb.equal('name', 'pro-1')):
-                    with self.subTest(tag_type=tag_type, projection=projection, predicate=pred.method):
-                        builder.with_filter(pred)
+                for method, literal in ((pb.startswith, 'pro-'), (pb.equal, 'pro-1'),
+                                        (pb.like, 'pro-%'), (pb.like, 'pro-1')):
+                    with self.subTest(tag=tag, projection=projection, method=method.__name__, literal=literal):
+                        builder.with_filter(method('name', literal))
                         splits = builder.new_scan().plan().splits()
                         self.assertEqual(sum(len(split.files) for split in splits), 1)
                         self.assertEqual(builder.new_read().to_arrow(splits).to_pydict(), {output: ['pro-1']})

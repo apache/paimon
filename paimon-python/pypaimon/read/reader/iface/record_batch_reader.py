@@ -16,10 +16,12 @@
 # under the License.
 
 from abc import abstractmethod
-from typing import Iterator, Optional, TypeVar
+from itertools import repeat
+from typing import Iterator, Optional, Tuple, TypeVar
 
 import polars
 import pyarrow as pa
+from packaging.version import parse
 from pyarrow import RecordBatch, Table
 
 from pypaimon.read.reader.iface.record_iterator import RecordIterator
@@ -28,6 +30,8 @@ from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.offset_row import OffsetRow
 
 T = TypeVar('T')
+
+_LEGACY_POLARS = parse(polars.__version__) < parse('1.0')
 
 
 def _polars_arrow_array(array):
@@ -115,19 +119,43 @@ class RecordBatchReader(RecordReader):
         return polars.from_arrow(_polars_arrow_table(arrow_batch))
 
     def tuple_iterator(self) -> Optional[Iterator[tuple]]:
-        df = self.read_next_df()
-        if df is None:
+        batch = self.read_arrow_batch()
+        if batch is None:
             return None
-        return self._iter_df_rows(df)
+        return self._batch_rows(batch)[0]
 
     def read_batch(self) -> Optional[RecordIterator[InternalRow]]:
-        df = self.read_next_df()
-        if df is None:
+        batch = self.read_arrow_batch()
+        if batch is None:
             return None
+        rows, width = self._batch_rows(batch)
         return InternalRowWrapperIterator(
-            self._iter_df_rows(df), df.width, self.file_io,
+            rows, width, self.file_io,
             self.blob_field_indices, self.vector_field_indices,
             self.descriptor_field_indices, self.blob_view_lookup)
+
+    @classmethod
+    def _batch_rows(cls, batch: RecordBatch) -> Tuple[Iterator[tuple], int]:
+        # Older Polars drops the row count when converting a zero-column table.
+        if batch.num_columns == 0:
+            return repeat((), batch.num_rows), 0
+        table = _polars_arrow_table(batch)
+        # Older Polars cannot materialize nested ROW, DECIMAL or binary arrays.
+        # Polars 0.18 has iter_rows, but still loses null ROW values.
+        if _LEGACY_POLARS and any(pa.types.is_nested(f.type) for f in table.schema):
+            if table.num_rows == 0:
+                return iter(()), table.num_columns
+            columns = []
+            for i, field in enumerate(table.schema):
+                if pa.types.is_nested(field.type):
+                    columns.append(table.column(i).to_pylist())
+                else:
+                    # Preserve scalar row types and timezone behavior next to nested columns.
+                    df = polars.from_arrow(table.select([i]))
+                    columns.append([row[0] for row in cls._iter_df_rows(df)])
+            return zip(*columns), table.num_columns
+        df = polars.from_arrow(table)
+        return cls._iter_df_rows(df), df.width
 
     @staticmethod
     def _iter_df_rows(df) -> Iterator[tuple]:

@@ -21,12 +21,11 @@ package org.apache.paimon.spark.commands
 import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.data.serializer.InternalRowSerializer
 import org.apache.paimon.spark.{SparkInternalRowWrapper, SparkTable}
-import org.apache.paimon.spark.catalyst.analysis.PaimonUpdateTable.toColumn
 import org.apache.paimon.table.FileStoreTable
 
 import org.apache.spark.sql.{Dataset, Row, SparkSession}
 import org.apache.spark.sql.PaimonUtils.createDataset
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, Coalesce, EqualNullSafe, EqualTo, Expression, GreaterThan, If, IsNotNull, Length, Literal, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeSet, Coalesce, EqualNullSafe, EqualTo, Expression, GreaterThan, If, IsNotNull, Length, Literal, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project, SubqueryAlias}
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -47,7 +46,8 @@ private[commands] object MergeRuntimePartitions extends PredicateHelper {
       table: FileStoreTable,
       target: DataSourceV2Relation,
       source: LogicalPlan,
-      condition: Expression)(
+      condition: Expression,
+      requiredAttributes: AttributeSet)(
       merge: (Option[Seq[BinaryRow]], Option[Dataset[Row]]) => Unit): Unit = {
     val keys =
       if (isIndependentSource(table, source)) partitionKeys(table, target, source, condition)
@@ -55,8 +55,13 @@ private[commands] object MergeRuntimePartitions extends PredicateHelper {
 
     keys match {
       case Some(partitionKeys) =>
+        val metadata = source.metadataOutput.filter {
+          attr => requiredAttributes.contains(attr) && !source.outputSet.contains(attr)
+        }
+        val needed = source.output.filter(requiredAttributes.contains) ++ metadata
+        // Only checkpoint attributes used by MERGE, so unused projections are not evaluated.
         // If a checkpoint block is lost, fail rather than re-reading a potentially changed source.
-        val rows = createDataset(spark, source).localCheckpoint(eager = false)
+        val rows = createDataset(spark, Project(needed, source)).localCheckpoint(eager = false)
         val checkpoint = rows.queryExecution.analyzed.asInstanceOf[LogicalRDD].rdd
         try {
           // Finish checkpointing before using any values to constrain the target scan.
@@ -116,15 +121,11 @@ private[commands] object MergeRuntimePartitions extends PredicateHelper {
       source: Dataset[Row],
       keys: Seq[(Attribute, Boolean)]): Option[Seq[BinaryRow]] = {
     val keyPlan = Project(keys.map(_._1), source.queryExecution.analyzed)
-    val keyRows = createDataset(spark, keyPlan)
     val requiredNonNull = keys.collect {
       case (attribute, false) => IsNotNull(attribute): Expression
     }
-    val matchingKeys = requiredNonNull.reduceOption(And) match {
-      case Some(predicate) => keyRows.where(toColumn(predicate))
-      case None => keyRows
-    }
-    val keyAttributes = matchingKeys.queryExecution.analyzed.output
+    val matchingKeys = requiredNonNull.reduceOption(And).map(Filter(_, keyPlan)).getOrElse(keyPlan)
+    val keyAttributes = keyPlan.output
     val characterCounts = keyAttributes.collect {
       case attr if attr.dataType == StringType =>
         Coalesce(Seq(Length(attr), Literal(0))): Expression
@@ -140,9 +141,7 @@ private[commands] object MergeRuntimePartitions extends PredicateHelper {
     val overflowIndex = keyAttributes.size
     val boundedRows = createDataset(
       spark,
-      Project(
-        boundedKeys :+ Alias(oversized, "oversized_merge_partition_key")(),
-        matchingKeys.queryExecution.analyzed))
+      Project(boundedKeys :+ Alias(oversized, "oversized_merge_partition_key")(), matchingKeys))
     val rows = boundedRows
       .distinct()
       .limit(MaxPartitions + 1)

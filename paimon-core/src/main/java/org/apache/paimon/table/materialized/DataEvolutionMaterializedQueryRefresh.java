@@ -28,6 +28,7 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySegmentUtils;
 import org.apache.paimon.mergetree.compact.ConcatRecordReader;
+import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.TargetDeletes;
@@ -57,6 +58,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.stream.Collectors;
@@ -68,9 +70,10 @@ import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTabl
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.findProjectedDeletes;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.newCommit;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.prepareDeletions;
+import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateAppendSource;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateReadScope;
-import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateSource;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateTarget;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Pins and plans the inputs of a materialized query and publishes its changes in one snapshot. */
 @Experimental
@@ -78,15 +81,21 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
     private final FileStoreTable target;
     private final List<Source> sources;
+    private final Set<String> sourceNames;
 
     public DataEvolutionMaterializedQueryRefresh(FileStoreTable target, List<Source> sources) {
         validateTarget(target);
         validateReadScope(target, "target");
         for (Source source : sources) {
-            validateSource(source.table, target);
+            validateAppendSource(source.table, target);
         }
         this.target = target;
         this.sources = new ArrayList<>(sources);
+        this.sourceNames =
+                validateSourceNames(
+                        this.sources.stream()
+                                .map(source -> source.table.name())
+                                .collect(Collectors.toList()));
     }
 
     public void refresh(QueryWriter writer) throws Exception {
@@ -94,34 +103,22 @@ public final class DataEvolutionMaterializedQueryRefresh {
     }
 
     public void refresh(boolean incremental, QueryWriter writer) throws Exception {
+        refresh(incremental, null, writer);
+    }
+
+    public void refresh(
+            boolean incremental, @Nullable FullRefreshDiff fullRefreshDiff, QueryWriter writer)
+            throws Exception {
         checkCurrentSchema(target, "target");
         Snapshot base = target.snapshotManager().latestSnapshot();
         RefreshState previous = base == null ? null : base.refreshState();
-        List<String> identities =
-                sources.stream()
-                        .map(source -> MaterializedSource.sourceIdentity(source.table))
-                        .collect(Collectors.toList());
-        Map<String, Long> identityCounts =
-                identities.stream().collect(Collectors.groupingBy(id -> id, Collectors.counting()));
-        for (int i = 0; i < sources.size(); i++) {
-            String identity = identities.get(i);
-            if (identityCounts.get(identity) > 1) {
-                identities.set(
-                        i, MaterializedSource.qualifyIdentity(identity, sources.get(i).table));
-            }
-        }
-        if (previous != null
-                && !previous.sourceSnapshots().keySet().equals(new HashSet<>(identities))) {
+        if (previous != null && !previous.sourceSnapshots().keySet().equals(sourceNames)) {
             previous = null;
         }
 
         List<Input> inputs = new ArrayList<>();
-        for (int i = 0; i < sources.size(); i++) {
-            Source source = sources.get(i);
-            inputs.add(
-                    new Input(
-                            new MaterializedSource(
-                                    source.table, source.columns, identities.get(i), previous)));
+        for (Source source : sources) {
+            inputs.add(new Input(new MaterializedSource(source.table, source.columns, previous)));
         }
         MaterializedSource[] versions =
                 inputs.stream().map(input -> input.version).toArray(MaterializedSource[]::new);
@@ -130,24 +127,55 @@ public final class DataEvolutionMaterializedQueryRefresh {
             return;
         }
 
-        boolean overwrite = !incremental || previous == null;
-        if (!overwrite) {
+        boolean fullRefresh = !incremental || previous == null;
+        if (!fullRefresh) {
             for (Input input : inputs) {
                 if (!input.plan()) {
-                    overwrite = true;
+                    fullRefresh = true;
                     break;
                 }
             }
         }
 
+        FullRefreshDiff diff = previous == null ? null : fullRefreshDiff;
         try {
-            commit(base, progress, inputs, overwrite, writer);
+            if (fullRefresh) {
+                rebuild(base, progress, inputs, diff, writer);
+            } else {
+                commit(base, progress, inputs, false, writer);
+            }
+        } catch (ClearTargetException clear) {
+            commit(base, progress, inputs, true, (ignored, full, sink) -> {});
         } catch (RebuildRequiredException rebuild) {
-            if (overwrite) {
+            if (fullRefresh) {
                 throw rebuild;
             }
+            // Incremental execution may already have exceeded the row-change budget.
             commit(base, progress, inputs, true, writer);
         }
+    }
+
+    private void rebuild(
+            @Nullable Snapshot base,
+            RefreshState progress,
+            List<Input> inputs,
+            @Nullable FullRefreshDiff diff,
+            QueryWriter writer)
+            throws Exception {
+        if (diff != null) {
+            try {
+                commit(
+                        base,
+                        progress,
+                        inputs,
+                        false,
+                        (pinned, ignored, sink) -> diff.write(pinned, sink));
+                return;
+            } catch (RebuildRequiredException ignored) {
+                // The old result may be unavailable or its deletions may exceed the budget.
+            }
+        }
+        commit(base, progress, inputs, true, writer);
     }
 
     private void commit(
@@ -180,6 +208,16 @@ public final class DataEvolutionMaterializedQueryRefresh {
         return DataEvolutionMaterializedJoinRefresh.sameSource(left, right);
     }
 
+    /** Ensures every distinct input has its own key in the refresh progress. */
+    public static Set<String> validateSourceNames(List<String> sourceNames) {
+        Set<String> seen = new HashSet<>();
+        for (String name : sourceNames) {
+            checkArgument(
+                    seen.add(name), "Duplicate materialized view input table name '%s'.", name);
+        }
+        return seen;
+    }
+
     /** Reads changed inputs before staging output. An expired file requires a full refresh. */
     public static <T> T readChangedInputs(Callable<T> read) throws Exception {
         try {
@@ -204,16 +242,27 @@ public final class DataEvolutionMaterializedQueryRefresh {
         }
     }
 
-    /** The pinned versions and affected row ID ranges of one input. */
+    /** The pinned versions and affected rows of one input. */
     public static final class Input {
         private final MaterializedSource version;
         private List<Range> ranges = Collections.emptyList();
+        private AppendMaterializedChangePlanner.Changes appendChanges =
+                AppendMaterializedChangePlanner.NO_CHANGES;
 
         private Input(MaterializedSource version) {
             this.version = version;
         }
 
         private boolean plan() throws IOException {
+            if (isOrdinaryAppend()) {
+                Optional<AppendMaterializedChangePlanner.Changes> changes =
+                        AppendMaterializedChangePlanner.plan(version);
+                if (!changes.isPresent()) {
+                    return false;
+                }
+                appendChanges = changes.get();
+                return true;
+            }
             Optional<List<Range>> changes = version.changesWithEmptyStart();
             if (!changes.isPresent()) {
                 return false;
@@ -234,6 +283,75 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
         public List<Range> ranges() {
             return ranges;
+        }
+
+        public boolean isOrdinaryAppend() {
+            return !version.table.coreOptions().dataEvolutionEnabled();
+        }
+
+        public List<Split> appendSplits() {
+            return appendChanges.appendedSplits;
+        }
+
+        @Nullable
+        public PartitionPredicate appendPartitionFilter(boolean affected) {
+            return affected ? appendChanges.affected : appendChanges.remaining;
+        }
+
+        public boolean hasChanges() {
+            return isOrdinaryAppend()
+                    ? appendChanges.affected != null || !appendSplits().isEmpty()
+                    : !ranges.isEmpty();
+        }
+
+        /** Bounds the number of live rows in either snapshot. */
+        public long allocatedRows() {
+            if (isOrdinaryAppend()) {
+                long before = version.start == null ? 0 : version.start.totalRecordCount();
+                long after = version.head == null ? 0 : version.head.totalRecordCount();
+                return Math.max(before, after);
+            }
+            return Math.max(allocatedRows(version.start), allocatedRows(version.head));
+        }
+
+        /** Tests whether all affected rows were added after the previous position. */
+        public boolean onlyNewRows() {
+            if (isOrdinaryAppend()) {
+                return appendChanges.affected == null;
+            }
+            long previousRows = allocatedRows(version.start);
+            return ranges.stream().allMatch(range -> range.from >= previousRows);
+        }
+
+        public boolean hasAtMostAffectedRows(long limit) {
+            if (isOrdinaryAppend()) {
+                if (appendChanges.affected != null) {
+                    return false;
+                }
+                for (Split split : appendSplits()) {
+                    long rows = split.rowCount();
+                    if (rows < 0 || rows > limit) {
+                        return false;
+                    }
+                    limit -= rows;
+                }
+                return true;
+            }
+            for (Range range : ranges) {
+                if (range.to - range.from >= limit) {
+                    return false;
+                }
+                limit -= range.count();
+            }
+            return true;
+        }
+
+        private static long allocatedRows(@Nullable Snapshot snapshot) {
+            if (snapshot == null) {
+                return 0L;
+            }
+            Long nextRowId = snapshot.nextRowId();
+            return nextRowId == null ? Long.MAX_VALUE : nextRowId;
         }
 
         /** Row IDs outside the change ranges that could be present in either snapshot. */
@@ -273,6 +391,11 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
         public void rebuild(String reason) {
             throw new RebuildRequiredException(reason, null);
+        }
+
+        /** Publishes an empty result and the pinned source positions with a static overwrite. */
+        public void clear() {
+            throw new ClearTargetException();
         }
 
         /** Plans the pinned target rows and their physical locations for distributed deletion. */
@@ -401,6 +524,15 @@ public final class DataEvolutionMaterializedQueryRefresh {
 
         void write(List<Input> inputs, boolean fullRefresh, Target target) throws Exception;
     }
+
+    /** Stages row changes between a recomputed result and the committed target snapshot. */
+    @FunctionalInterface
+    public interface FullRefreshDiff {
+
+        void write(List<Input> inputs, Target target) throws Exception;
+    }
+
+    private static final class ClearTargetException extends RuntimeException {}
 
     private static final class RebuildRequiredException extends RuntimeException {
 

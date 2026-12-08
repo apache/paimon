@@ -20,26 +20,30 @@ package org.apache.paimon.spark.globalindex.sorted;
 
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
-import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexer;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
-import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
+import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
+import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
 import org.apache.paimon.globalindex.sorted.SortedSingleColumnIndexWriter;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.Range;
 
 import org.apache.spark.Partitioner;
 import org.apache.spark.sql.Dataset;
@@ -67,7 +71,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 class NullBitmapIndexComparisonTest {
 
     private static final int ROW_COUNT = 200000;
-    private static final int RECORDS_PER_FILE = 10000;
+    private static final long TARGET_RECORDS_PER_FILE = 10000;
+    private static final int RECORDS_PER_FILE = 12000;
     private static final DataField FIELD = new DataField(0, "index_key", DataTypes.INT());
     private static final FieldRef REF = new FieldRef(0, "index_key", DataTypes.INT());
     private static final Comparator<Row> ORDER =
@@ -245,28 +250,22 @@ class NullBitmapIndexComparisonTest {
         java.nio.file.Path local = Files.createDirectories(tempDir.resolve(directory));
         Path base = new Path(local.toUri());
         FileIO io = LocalFileIO.create();
-        GlobalIndexer indexer = indexer(type);
-        GlobalIndexFileWriter files =
-                new GlobalIndexFileWriter() {
-                    private int sequence;
-
-                    @Override
-                    public String newFilePath(String prefix) {
-                        return new Path(base, prefix + "-" + sequence++ + ".index").toString();
-                    }
-
-                    @Override
-                    public PositionOutputStream newOutputStream(String filePath)
-                            throws IOException {
-                        return io.newOutputStream(new Path(filePath), false);
-                    }
-                };
+        FileStoreTable table =
+                FileStoreTableFactory.create(
+                        io,
+                        base,
+                        TableSchema.create(
+                                0, Schema.newBuilder().column(FIELD.name(), FIELD.type()).build()));
+        Options options = new Options();
+        options.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, TARGET_RECORDS_PER_FILE);
+        SortedGlobalIndexWriter sortedWriter =
+                new SortedGlobalIndexWriter(table, type, options)
+                        .withIndexFields(Collections.singletonList(FIELD.name()));
+        assertThat(sortedWriter.recordsPerRange()).isEqualTo((long) RECORDS_PER_FILE);
         List<GlobalIndexIOMeta> result = new ArrayList<>();
         for (List<Row> partition : partitions) {
             try (SortedSingleColumnIndexWriter writer =
-                    new SortedSingleColumnIndexWriter(
-                            RECORDS_PER_FILE,
-                            () -> (GlobalIndexSingleColumnWriter) indexer.createWriter(files))) {
+                    sortedWriter.createTaskWriter(new Range(0, ROW_COUNT - 1L))) {
                 for (Row row : partition) {
                     writer.write(row.isNullAt(1) ? null : row.getInt(1), row.getLong(2));
                 }

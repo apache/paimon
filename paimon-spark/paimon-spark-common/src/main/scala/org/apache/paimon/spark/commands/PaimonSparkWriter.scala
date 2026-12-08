@@ -31,13 +31,14 @@ import org.apache.paimon.index.{BucketAssigner, SimpleHashBucketAssigner}
 import org.apache.paimon.io.{CompactIncrement, DataIncrement}
 import org.apache.paimon.manifest.FileKind
 import org.apache.paimon.spark.{SparkPostponeStagedCommitter, SparkRow}
+import org.apache.paimon.spark.SparkConnectorOptions.SINK_PARALLELISM
 import org.apache.paimon.spark.catalog.functions.BucketFunction
 import org.apache.paimon.spark.metric.SparkMetricRegistry
 import org.apache.paimon.spark.schema.SparkSystemColumns.{BUCKET_COL, ROW_KIND_COL}
 import org.apache.paimon.spark.sort.TableSorter
 import org.apache.paimon.spark.util.OptionUtils.paimonExtensionEnabled
 import org.apache.paimon.spark.util.SparkRowUtils
-import org.apache.paimon.spark.write.{PaimonDataWrite, WriteHelper, WriteTaskResult}
+import org.apache.paimon.spark.write.{PaimonDataWrite, SparseUpdateSparkWrite, WriteHelper, WriteTaskResult}
 import org.apache.paimon.table.{FileStoreTable, SpecialFields}
 import org.apache.paimon.table.BucketMode._
 import org.apache.paimon.table.sink._
@@ -126,10 +127,12 @@ case class PaimonSparkWriter(
     }
   }
 
-  def write(data: DataFrame): Seq[CommitMessage] = {
-    val sparkSession = data.sparkSession
+  def write(inputData: DataFrame): Seq[CommitMessage] = {
+    val sparkSession = inputData.sparkSession
     val uriReaderFactory = uriReaderFactoryForBlobDescriptor
     import sparkSession.implicits._
+
+    val (data, sparseWriteType) = SparseUpdateSparkWrite.prepareV1Input(table, inputData)
 
     val directPostponeBucketNum =
       if (
@@ -178,7 +181,8 @@ case class PaimonSparkWriter(
         fullCompactionDeltaCommits,
         batchId,
         uriReaderFactory,
-        postponePartitionBucketComputer
+        postponePartitionBucketComputer,
+        sparseWriteType
       )
 
     def sparkParallelism = {
@@ -217,11 +221,15 @@ case class PaimonSparkWriter(
       }
     }
 
-    def writeWithBucketProcessor(dataFrame: DataFrame, processor: BucketProcessor[Row]) = {
+    def writeWithBucketProcessor(
+        dataFrame: DataFrame,
+        processor: BucketProcessor[Row],
+        parallelism: Option[Integer] = None) = {
       val repartitioned = repartitionByPartitionsAndBucket(
         dataFrame
           .mapPartitions(processor.processPartition)(encoderGroupWithBucketCol.encoder)
-          .toDF())
+          .toDF(),
+        parallelism)
       writeWithBucket(repartitioned)
     }
 
@@ -356,6 +364,7 @@ case class PaimonSparkWriter(
         writeWithoutBucket(input)
 
       case HASH_FIXED =>
+        val writeParallelism = Option(coreOptions.toConfiguration.get(SINK_PARALLELISM))
         if (
           paimonExtensionEnabled(sparkSession) &&
           !coreOptions.bucketFunctionProvider().isPresent && BucketFunction.supportsTable(table)
@@ -366,20 +375,22 @@ case class PaimonSparkWriter(
             .bucketKeys()
             .asScala
             .map(tableSchema.fieldNames().indexOf(_))
-            .map(x => col(data.schema.fieldNames(x)))
+            .map(x => col(BucketExpression.quote(data.schema.fieldNames(x))))
             .toSeq
           val args = Seq(
             lit(new CoreOptions(tableSchema.options()).bucketFunctionType().toString),
             lit(bucketNumber)) ++ bucketKeyCol
           val repartitioned =
             repartitionByPartitionsAndBucket(
-              data.withColumn(BUCKET_COL, call_udf(BucketExpression.FIXED_BUCKET, args: _*)))
+              data.withColumn(BUCKET_COL, call_udf(BucketExpression.FIXED_BUCKET, args: _*)),
+              writeParallelism)
           writeWithBucket(repartitioned)
         } else {
           // Topology: input -> bucket-assigner -> shuffle by partition & bucket
           writeWithBucketProcessor(
             withInitBucketCol,
-            CommonBucketProcessor(table, bucketColIdx, encoderGroupWithBucketCol))
+            CommonBucketProcessor(table, bucketColIdx, encoderGroupWithBucketCol),
+            writeParallelism)
         }
 
       case _ =>
@@ -578,8 +589,14 @@ case class PaimonSparkWriter(
     )
   }
 
-  private def repartitionByPartitionsAndBucket(df: DataFrame): DataFrame = {
-    df.repartition(partitionCols(df) ++ Seq(col(BUCKET_COL)): _*)
+  private def repartitionByPartitionsAndBucket(
+      df: DataFrame,
+      parallelism: Option[Integer] = None): DataFrame = {
+    val columns = partitionCols(df) :+ col(BUCKET_COL)
+    parallelism match {
+      case Some(n) if n > 0 => df.repartition(n, columns: _*)
+      case _ => df.repartition(columns: _*)
+    }
   }
 
   def partitionCols(df: DataFrame): Seq[Column] = {
@@ -588,7 +605,7 @@ case class PaimonSparkWriter(
       .partitionKeys()
       .asScala
       .map(tableSchema.fieldNames().indexOf(_))
-      .map(x => col(inputSchema.fieldNames(x)))
+      .map(x => col(BucketExpression.quote(inputSchema.fieldNames(x))))
       .toSeq
   }
 

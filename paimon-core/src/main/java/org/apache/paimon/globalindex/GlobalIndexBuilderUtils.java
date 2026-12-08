@@ -316,6 +316,17 @@ public class GlobalIndexBuilderUtils {
         return result;
     }
 
+    /** Splits each partition's build ranges into row-ID shards. */
+    public static Map<BinaryRow, Map<Range, List<Split>>> shardPartitionSplitsByRowRange(
+            Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits, long rowsPerShard) {
+        Map<BinaryRow, Map<Range, List<Split>>> partitionShards = new LinkedHashMap<>();
+        partitionRangeSplits.forEach(
+                (partition, ranges) ->
+                        partitionShards.put(
+                                partition, shardSplitsByRowRange(ranges, rowsPerShard)));
+        return partitionShards;
+    }
+
     /** Splits contiguous build ranges into globally aligned, source-row bounded shards. */
     public static Map<Range, List<Split>> shardSplitsByRowRange(
             Map<Range, List<Split>> rangeSplits, long rowsPerShard) {
