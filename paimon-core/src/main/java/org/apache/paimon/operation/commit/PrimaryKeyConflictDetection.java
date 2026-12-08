@@ -28,10 +28,6 @@ import org.apache.paimon.manifest.SimpleFileEntry;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FileStorePathFactory;
-import org.apache.paimon.utils.Pair;
-
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
@@ -46,8 +42,6 @@ import java.util.Optional;
 
 /** Conflict detection for primary-key tables. */
 public class PrimaryKeyConflictDetection extends ConflictDetection {
-
-    private static final Logger LOG = LoggerFactory.getLogger(PrimaryKeyConflictDetection.class);
 
     private final FileStorePathFactory pathFactory;
     private final Comparator<InternalRow> keyComparator;
@@ -114,18 +108,17 @@ public class PrimaryKeyConflictDetection extends ConflictDetection {
                 SimpleFileEntry a = entries.get(i);
                 SimpleFileEntry b = entries.get(i + 1);
                 if (keyComparator.compare(a.maxKey(), b.minKey()) >= 0) {
-                    Pair<RuntimeException, RuntimeException> conflictException =
-                            createConflictException(
+                    return Optional.of(
+                            conflict(
                                     "LSM conflicts detected! Give up committing. Conflict files are:\n"
                                             + a.identifier().toString(pathFactory)
                                             + "\n"
                                             + b.identifier().toString(pathFactory),
-                                    baseCommitUser,
+                                    latestSnapshot,
+                                    commitKind,
                                     baseEntries,
                                     deltaEntries,
-                                    null);
-                    LOG.warn("", conflictException.getLeft());
-                    return Optional.of(conflictException.getRight());
+                                    null));
                 }
             }
         }

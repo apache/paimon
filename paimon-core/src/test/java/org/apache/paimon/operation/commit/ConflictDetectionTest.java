@@ -261,6 +261,36 @@ class ConflictDetectionTest {
     }
 
     @Test
+    void testConflictMessageLeadsWithSummary() {
+        // The first lines must say what conflicted and where, before the long entry lists.
+        ConflictDetection detection = createConflictDetection(null, false, false);
+        List<SimpleFileEntry> baseEntries =
+                new ArrayList<>(Collections.nCopies(60, createFileEntry("base", ADD)));
+        List<SimpleFileEntry> changes =
+                Arrays.asList(createFileEntry("gone-1", DELETE), createFileEntry("gone-2", DELETE));
+        RuntimeException cause = new RuntimeException("Trying to delete file gone-1");
+
+        RuntimeException exception =
+                detection.conflict(
+                        "File deletion conflicts detected! Give up committing.",
+                        snapshot(7),
+                        Snapshot.CommitKind.COMPACT,
+                        baseEntries,
+                        changes,
+                        cause);
+
+        assertThat(exception.getMessage())
+                .startsWith(
+                        "File deletion conflicts detected! Give up committing.\n"
+                                + "Conflict summary: commit kind COMPACT, latest snapshot 7, "
+                                + "base commit user commit-user, current commit user test-user, "
+                                + "60 base entries, 2 changes.\n"
+                                + "Cause: Trying to delete file gone-1\n\n")
+                .contains("not fully displayed");
+        assertThat(exception).hasCause(cause);
+    }
+
+    @Test
     void testCreateConflictDetectionByTableType() {
         ConflictDetection append = createConflictDetection(null, false, false);
         assertThat(append).isInstanceOf(AppendConflictDetection.class);

@@ -245,7 +245,8 @@ public abstract class ConflictDetection {
                         buildDeltaEntriesWithDV(baseEntries, deltaEntries, deltaIndexEntries);
             } catch (Throwable e) {
                 return Optional.of(
-                        conflictException(commitUser, baseEntries, deltaEntries).apply(e));
+                        conflictException(latestSnapshot, commitKind, baseEntries, deltaEntries)
+                                .apply(e));
             }
         }
 
@@ -254,13 +255,13 @@ public abstract class ConflictDetection {
 
         Optional<RuntimeException> exception =
                 checkBucketKeepSame(
-                        baseEntries, deltaEntries, commitKind, allEntries, baseCommitUser);
+                        latestSnapshot, baseEntries, deltaEntries, commitKind, allEntries);
         if (exception.isPresent()) {
             return exception;
         }
 
         Function<Throwable, RuntimeException> conflictException =
-                conflictException(baseCommitUser, baseEntries, deltaEntries);
+                conflictException(latestSnapshot, commitKind, baseEntries, deltaEntries);
 
         try {
             // check the delta, it is important not to delete and add the same file. Since scan
@@ -393,11 +394,11 @@ public abstract class ConflictDetection {
     }
 
     private Optional<RuntimeException> checkBucketKeepSame(
+            Snapshot latestSnapshot,
             List<SimpleFileEntry> baseEntries,
             List<SimpleFileEntry> deltaEntries,
             CommitKind commitKind,
-            List<SimpleFileEntry> allEntries,
-            String baseCommitUser) {
+            List<SimpleFileEntry> allEntries) {
         if (commitKind == CommitKind.OVERWRITE) {
             return Optional.empty();
         }
@@ -418,8 +419,8 @@ public abstract class ConflictDetection {
                 continue;
             }
 
-            Pair<RuntimeException, RuntimeException> conflictException =
-                    createConflictException(
+            return Optional.of(
+                    conflict(
                             "Total buckets of partition "
                                     + partToSimpleString(partitionType, entry.partition(), "-", 200)
                                     + " changed from "
@@ -427,12 +428,11 @@ public abstract class ConflictDetection {
                                     + " to "
                                     + entry.totalBuckets()
                                     + " without overwrite. Give up committing.",
-                            baseCommitUser,
+                            latestSnapshot,
+                            commitKind,
                             baseEntries,
                             deltaEntries,
-                            null);
-            LOG.warn("", conflictException.getLeft());
-            return Optional.of(conflictException.getRight());
+                            null));
         }
         return Optional.empty();
     }
@@ -456,20 +456,48 @@ public abstract class ConflictDetection {
     }
 
     private Function<Throwable, RuntimeException> conflictException(
-            String baseCommitUser,
+            Snapshot latestSnapshot,
+            CommitKind commitKind,
             List<SimpleFileEntry> baseEntries,
             List<SimpleFileEntry> deltaEntries) {
-        return e -> {
-            Pair<RuntimeException, RuntimeException> conflictException =
-                    createConflictException(
-                            "File deletion conflicts detected! Give up committing.",
-                            baseCommitUser,
-                            baseEntries,
-                            deltaEntries,
-                            e);
-            LOG.warn("", conflictException.getLeft());
-            return conflictException.getRight();
-        };
+        return e ->
+                conflict(
+                        "File deletion conflicts detected! Give up committing.",
+                        latestSnapshot,
+                        commitKind,
+                        baseEntries,
+                        deltaEntries,
+                        e);
+    }
+
+    /**
+     * Builds the conflict exception, logs its full form at WARN under a short summary, and returns
+     * the form to throw. The summary leads with what conflicted and where, so the cause stays
+     * readable even when the entry lists are long.
+     */
+    protected final RuntimeException conflict(
+            String message,
+            Snapshot latestSnapshot,
+            CommitKind commitKind,
+            List<SimpleFileEntry> baseEntries,
+            List<SimpleFileEntry> changes,
+            @Nullable Throwable cause) {
+        String summary =
+                summary(
+                        message,
+                        "commit kind "
+                                + commitKind
+                                + ", latest snapshot "
+                                + latestSnapshot.id()
+                                + ", ",
+                        latestSnapshot.commitUser(),
+                        baseEntries,
+                        changes,
+                        cause);
+        Pair<RuntimeException, RuntimeException> exceptions =
+                createConflictException(summary, baseEntries, changes, cause);
+        LOG.warn(summary, exceptions.getLeft());
+        return exceptions.getRight();
     }
 
     private Optional<RuntimeException> checkDeleteInEntries(
@@ -644,6 +672,44 @@ public abstract class ConflictDetection {
             List<SimpleFileEntry> baseEntries,
             List<SimpleFileEntry> changes,
             Throwable cause) {
+        return createConflictException(
+                summary(message, "", baseCommitUser, baseEntries, changes, cause),
+                baseEntries,
+                changes,
+                cause);
+    }
+
+    private String summary(
+            String message,
+            String context,
+            String baseCommitUser,
+            List<SimpleFileEntry> baseEntries,
+            List<SimpleFileEntry> changes,
+            @Nullable Throwable cause) {
+        String summary =
+                message
+                        + "\nConflict summary: "
+                        + context
+                        + "base commit user "
+                        + baseCommitUser
+                        + ", current commit user "
+                        + commitUser
+                        + ", "
+                        + baseEntries.size()
+                        + " base entries, "
+                        + changes.size()
+                        + " changes.";
+        if (cause != null && cause.getMessage() != null) {
+            summary += "\nCause: " + cause.getMessage();
+        }
+        return summary;
+    }
+
+    private Pair<RuntimeException, RuntimeException> createConflictException(
+            String summary,
+            List<SimpleFileEntry> baseEntries,
+            List<SimpleFileEntry> changes,
+            @Nullable Throwable cause) {
         String possibleCauses =
                 String.join(
                         "\n",
@@ -660,11 +726,6 @@ public abstract class ConflictDetection {
                         "   The job will fail continuously in this scenario to protect metadata from corruption.",
                         "   You can either recover from the latest savepoint, "
                                 + "or you can revert the table to the snapshot corresponding to the old savepoint.");
-        String commitUserString =
-                "Base commit user is: "
-                        + baseCommitUser
-                        + "; Current commit user is: "
-                        + commitUser;
         String baseEntriesString =
                 "Base entries are:\n"
                         + baseEntries.stream()
@@ -678,11 +739,9 @@ public abstract class ConflictDetection {
 
         RuntimeException fullException =
                 new RuntimeException(
-                        message
+                        summary
                                 + "\n\n"
                                 + possibleCauses
-                                + "\n\n"
-                                + commitUserString
                                 + "\n\n"
                                 + baseEntriesString
                                 + "\n\n"
@@ -705,11 +764,9 @@ public abstract class ConflictDetection {
                                     .collect(Collectors.joining("\n"));
             simplifiedException =
                     new RuntimeException(
-                            message
+                            summary
                                     + "\n\n"
                                     + possibleCauses
-                                    + "\n\n"
-                                    + commitUserString
                                     + "\n\n"
                                     + baseEntriesString
                                     + "\n\n"
