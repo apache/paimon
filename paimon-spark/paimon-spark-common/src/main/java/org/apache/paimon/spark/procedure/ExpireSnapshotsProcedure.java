@@ -82,9 +82,15 @@ public class ExpireSnapshotsProcedure extends BaseProcedure {
         return modifyPaimonTable(
                 tableIdent,
                 table -> {
-                    CoreOptions persistedOptions = ((FileStoreTable) table).coreOptions();
                     HashMap<String, String> dynamicOptions = new HashMap<>();
                     ProcedureUtils.putAllOptions(dynamicOptions, options);
+                    String branch = dynamicOptions.get(CoreOptions.BRANCH.key());
+                    if (branch != null) {
+                        // read the stored lifecycle of the branch being expired, not the one of
+                        // the table
+                        table = ((FileStoreTable) table).switchToBranch(branch);
+                    }
+                    CoreOptions persistedOptions = ((FileStoreTable) table).coreOptions();
                     table = table.copy(dynamicOptions);
                     ExpireSnapshots expireSnapshots = table.newExpireSnapshots();
 
