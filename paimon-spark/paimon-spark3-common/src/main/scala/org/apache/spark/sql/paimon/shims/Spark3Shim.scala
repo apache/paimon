@@ -19,7 +19,7 @@
 package org.apache.spark.sql.paimon.shims
 
 import org.apache.paimon.Snapshot
-import org.apache.paimon.data.variant.Variant
+import org.apache.paimon.data.variant.{GenericVariant, Variant}
 import org.apache.paimon.spark.catalyst.analysis.Spark3ResolutionRules
 import org.apache.paimon.spark.catalyst.parser.extensions.PaimonSpark3SqlExtensionsParser
 import org.apache.paimon.spark.data.{Spark3ArrayData, Spark3InternalRow, Spark3InternalRowWithBlob, SparkArrayData, SparkInternalRow}
@@ -56,7 +56,7 @@ import org.apache.spark.sql.execution.datasources.v2.{AtomicReplaceTableAsSelect
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.streaming.{FileStreamSink, MetadataLogFileIndex}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{DataTypes, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import java.util.{Map => JMap}
@@ -366,15 +366,21 @@ class Spark3Shim extends SparkShim {
       partitionSchema)
   }
 
-  override def toPaimonVariant(o: Object): Variant = throw new UnsupportedOperationException()
+  override def toPaimonVariant(o: Object): Variant = GenericVariant.fromJson(o.toString)
+
+  override def toPaimonVariant(row: InternalRow, pos: Int): Variant =
+    GenericVariant.fromJson(row.getUTF8String(pos).toString)
+
+  override def toPaimonVariant(array: ArrayData, pos: Int): Variant =
+    GenericVariant.fromJson(array.getUTF8String(pos).toString)
 
   override def toSparkVariant(variant: Variant): Object =
     throw new UnsupportedOperationException("Variant requires Spark 4.0 or later")
 
   override def isSparkVariantType(dataType: org.apache.spark.sql.types.DataType): Boolean = false
 
-  override def SparkVariantType(): org.apache.spark.sql.types.DataType =
-    throw new UnsupportedOperationException()
+  // Spark 3 has no Variant type. VARIANT is exposed to Spark as its JSON string.
+  override def SparkVariantType(): org.apache.spark.sql.types.DataType = DataTypes.StringType
 
   override def toPaimonGeometry(o: Object): Array[Byte] = unsupportedGeospatial()
 
@@ -415,12 +421,6 @@ class Spark3Shim extends SparkShim {
 
   private def unsupportedGeospatial[T](): T =
     throw new UnsupportedOperationException("Geometry and geography require Spark 4.1 or later")
-
-  override def toPaimonVariant(row: InternalRow, pos: Int): Variant =
-    throw new UnsupportedOperationException()
-
-  override def toPaimonVariant(array: ArrayData, pos: Int): Variant =
-    throw new UnsupportedOperationException()
 
   // SQL UDFs (CREATE FUNCTION ... RETURN ...) are a Spark 4.0+ feature; no-op rule on Spark 3.
   override def rewritePaimonSQLFunctionCommands(spark: SparkSession): Rule[LogicalPlan] =
