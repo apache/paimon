@@ -35,6 +35,7 @@ import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.VectorDistanceRange;
+import org.apache.paimon.reader.EmptyRecordReader;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.ScoreRecordIterator;
 import org.apache.paimon.table.FileStoreTable;
@@ -60,12 +61,16 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_THREAD_NUM;
+import static org.apache.paimon.table.source.AbstractDataEvolutionVectorRead.WEAKEST_SCORE_FIRST;
+import static org.apache.paimon.table.source.AbstractDataEvolutionVectorRead.offerScore;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
+import static org.apache.paimon.utils.Preconditions.checkState;
 
 /**
  * Plans snapshot-scoped range searches into independent tasks for batch search and chunked row
@@ -84,6 +89,7 @@ public final class VectorRangeRead implements Serializable {
     private final FileStoreTable table;
     private final DataField vectorColumn;
     private final VectorDistanceRange distanceRange;
+    private final int limit;
     private final Map<String, String> options;
     @Nullable private final PartitionPredicate partitionFilter;
     @Nullable private final Predicate filter;
@@ -93,6 +99,7 @@ public final class VectorRangeRead implements Serializable {
             FileStoreTable table,
             DataField vectorColumn,
             VectorDistanceRange distanceRange,
+            int limit,
             Map<String, String> options,
             @Nullable PartitionPredicate partitionFilter,
             @Nullable Predicate filter,
@@ -102,6 +109,7 @@ public final class VectorRangeRead implements Serializable {
         this.table = table;
         this.vectorColumn = vectorColumn;
         this.distanceRange = distanceRange;
+        this.limit = limit;
         this.options = new HashMap<>(options);
         if (!effective.contains(CoreOptions.VECTOR_INDEX_SEARCH_MODE)
                 && !effective.contains(CoreOptions.GLOBAL_INDEX_SEARCH_MODE)) {
@@ -290,20 +298,75 @@ public final class VectorRangeRead implements Serializable {
     }
 
     /**
-     * Searches one task for the query batch. The query index identifies the input vector, and each
-     * callback contains at most one chunk of that query's scored row IDs.
+     * Searches one task for the uncapped query batch. The query index identifies the input vector,
+     * and each callback contains at most one chunk of that query's scored row IDs. Use {@link
+     * #searchTopK} when the builder sets a limit.
      */
     public void searchBatch(Task task, float[][] queries, BatchVectorRangeSearch.Consumer consumer)
             throws IOException {
         checkNotNull(task, "Vector range task must not be null.");
-        checkArgument(
-                queries != null && queries.length > 0, "Vector query batch must not be empty.");
+        checkState(limit == 0, "Use searchTopK() when withLimit() is set.");
         checkNotNull(consumer, "Vector range consumer must not be null.");
-        for (float[] query : queries) {
-            validateQuery(query);
-            checkArgument(query.length == queries[0].length, "Query vector dimensions must match.");
-        }
+        validateQueries(queries);
         new EvolutionRead(task).searchBatch(queries, consumer);
+    }
+
+    /**
+     * Searches all tasks from one snapshot locally, retaining up to the configured number of
+     * matches per query. Higher scores rank first, with smaller row IDs winning ties.
+     */
+    public TopKResult searchTopK(float[][] queries) throws IOException {
+        checkState(limit > 0, "Set withLimit() before calling searchTopK().");
+        validateQueries(queries);
+        List<Task> tasks = plan();
+        List<PriorityQueue<long[]>> heaps = new ArrayList<>(queries.length);
+        for (int i = 0; i < queries.length; i++) {
+            heaps.add(new PriorityQueue<>(WEAKEST_SCORE_FIRST));
+        }
+        // The plan assigns each row ID to one task. Only range matches reach the heaps.
+        BatchVectorRangeSearch.Consumer collect =
+                (query, ids, scores) -> {
+                    PriorityQueue<long[]> heap = heaps.get(query);
+                    for (int i = 0; i < ids.length; i++) {
+                        offerScore(heap, limit, ids[i], scores[i]);
+                    }
+                };
+        for (Task task : tasks) {
+            new EvolutionRead(task).searchBatch(queries, collect);
+        }
+        List<ScoredGlobalIndexResult> results =
+                heaps.stream()
+                        .map(AbstractDataEvolutionVectorRead::scoredResult)
+                        .collect(Collectors.toList());
+        return new TopKResult(tasks.isEmpty() ? null : tasks.get(0).snapshot, results);
+    }
+
+    /**
+     * Reads one query's selected rows at the snapshot captured by {@link #searchTopK}. Batches
+     * expose scores through {@link ScoreRecordIterator}. Row order is unspecified.
+     */
+    public RecordReader<InternalRow> createTopKReader(
+            TopKResult result, int queryIndex, RowType readType) throws IOException {
+        checkNotNull(result, "Vector range result must not be null.");
+        checkNotNull(readType, "Read type must not be null.");
+        ScoredGlobalIndexResult matches = result.results.get(queryIndex);
+        if (matches.results().isEmpty()) {
+            return new EmptyRecordReader<>();
+        }
+        Snapshot resultSnapshot =
+                checkNotNull(result.snapshot, "Vector range result has no snapshot.");
+        RowRangeIndex selection = RowRangeIndex.fromBitmap(matches.results());
+        List<Split> splits =
+                snapshotReader(table, resultSnapshot, partitionFilter)
+                        .withRowRangeIndex(selection)
+                        .read()
+                        .splits();
+        return table.newReadBuilder()
+                .withReadType(readType)
+                .newRead()
+                .createReader(
+                        DataEvolutionBatchScan.wrapToIndexSplits(
+                                splits, selection, matches.scoreGetter()));
     }
 
     /**
@@ -323,6 +386,15 @@ public final class VectorRangeRead implements Serializable {
                 .withReadType(readType)
                 .newRead()
                 .createReader(task.selectRows(table, partitionFilter, result));
+    }
+
+    private void validateQueries(float[][] queries) {
+        checkArgument(
+                queries != null && queries.length > 0, "Vector query batch must not be empty.");
+        for (float[] query : queries) {
+            validateQuery(query);
+            checkArgument(query.length == queries[0].length, "Query vector dimensions must match.");
+        }
     }
 
     private void validateQuery(float[] query) {
@@ -346,6 +418,23 @@ public final class VectorRangeRead implements Serializable {
             scoresById.put(ids[i], scores[i]);
         }
         return ScoredGlobalIndexResult.create(bitmap, scoresById::get);
+    }
+
+    /** The scored top-K selections and their source snapshot. */
+    public static final class TopKResult {
+
+        @Nullable private final Snapshot snapshot;
+        private final List<ScoredGlobalIndexResult> results;
+
+        private TopKResult(@Nullable Snapshot snapshot, List<ScoredGlobalIndexResult> results) {
+            this.snapshot = snapshot;
+            this.results = Collections.unmodifiableList(results);
+        }
+
+        /** Scored row IDs in input query order. Within each result, row order is unspecified. */
+        public List<ScoredGlobalIndexResult> results() {
+            return results;
+        }
     }
 
     /** A work item with its original snapshot and metadata, ready for executor serialization. */
