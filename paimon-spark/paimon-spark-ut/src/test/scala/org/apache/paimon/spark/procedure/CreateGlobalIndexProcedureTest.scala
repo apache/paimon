@@ -257,8 +257,8 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
                   |  'data-evolution.enabled' = 'true',
                   |  'bitmap-index.row-id-sharding.enabled' = 'true',
                   |  'global-index.row-count-per-shard' = '4',
-                  |  'sorted-index.records-per-range' = '1',
-                  |  'sorted-index.build.max-parallelism' = '1')
+                  |  'sorted-index.records-per-file' = '1',
+                  |  'sorted-index.build.max-parallelism' = '4')
                   |""".stripMargin)
 
       def build(extraOptions: String = ""): Unit = {
@@ -283,7 +283,9 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
           .sorted
 
       spark.sql("INSERT INTO T VALUES (0, 'B'), (1, 'A')")
-      build(", options => 'bitmap-index.row-id-sharding.enabled=false'")
+      build(
+        ", options => 'bitmap-index.row-id-sharding.enabled=false," +
+          "sorted-index.build.max-parallelism=1'")
       assert(fileRanges == Seq((0L, 1L), (0L, 1L)))
 
       spark.sql("INSERT INTO T VALUES (2, 'B'), (3, NULL), (4, 'A'), (5, 'B')")
@@ -294,6 +296,66 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
       assert(fileRanges == Seq((0L, 1L), (0L, 1L), (2L, 3L), (4L, 5L), (6L, 7L), (8L, 8L)))
       checkAnswer(spark.sql("SELECT id FROM T WHERE name = 'B'"), Seq(0, 2, 5, 7, 8).map(Row(_)))
       checkAnswer(spark.sql("SELECT id FROM T WHERE name IS NULL"), Seq(Row(3), Row(6)))
+      checkAnswer(spark.sql("SELECT id FROM T WHERE name != 'B'"), Seq(Row(1), Row(4)))
+      checkAnswer(
+        spark.sql("SELECT id FROM T WHERE name IS NOT NULL"),
+        Seq(0, 1, 2, 4, 5, 7, 8).map(Row(_)))
+    }
+  }
+
+  test("build bitmap shards across table partitions with a case-insensitive task column name") {
+    withSQLConf("spark.sql.caseSensitive" -> "false") {
+      withTable("T") {
+        spark.sql("""
+                    |CREATE TABLE T (id INT, _sorted_index_build_task_id STRING, pt INT)
+                    |PARTITIONED BY (pt)
+                    |TBLPROPERTIES (
+                    |  'bucket' = '-1',
+                    |  'global-index.enabled' = 'true',
+                    |  'row-tracking.enabled' = 'true',
+                    |  'data-evolution.enabled' = 'true',
+                    |  'bitmap-index.row-id-sharding.enabled' = 'true',
+                    |  'global-index.row-count-per-shard' = '3',
+                    |  'sorted-index.null-bitmap-shuffle.enabled' = 'true')
+                    |""".stripMargin)
+
+        val values = (0 until 12).map {
+          id =>
+            val value = if (id == 0 || id == 7) "'match'" else "NULL"
+            s"($id, $value, ${id % 2})"
+        }
+        spark.sql(s"INSERT INTO T VALUES ${values.mkString(",")}")
+
+        def build(option: String): Unit = {
+          spark
+            .sql(
+              "CALL sys.create_global_index(table => 'test.T', " +
+                "index_column => '_sorted_index_build_task_id', index_type => 'bitmap', " +
+                s"options => '$option')")
+            .collect()
+        }
+
+        Seq("global-index.row-count-per-shard", "sorted-index.build.max-parallelism").foreach {
+          key =>
+            val error = intercept[RuntimeException](build(s"$key=0"))
+            assert(Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).exists {
+              cause => Option(cause.getMessage).exists(_.contains(s"$key must be positive"))
+            })
+        }
+
+        build("sorted-index.build.max-parallelism=4")
+        val entries = loadTable("T").store().newIndexFileHandler().scan("bitmap").asScala
+        assert(entries.map(_.partition()).distinct.size == 2)
+        assert(entries.map(_.indexFile().rowCount()).sum == 12)
+        assert(entries.forall {
+          entry =>
+            val meta = entry.indexFile().globalIndexMeta()
+            meta.rowRangeStart() / 3 == meta.rowRangeEnd() / 3
+        })
+        checkAnswer(
+          spark.sql("SELECT id FROM T WHERE _sorted_index_build_task_id = 'match'"),
+          Seq(Row(0), Row(7)))
+      }
     }
   }
 

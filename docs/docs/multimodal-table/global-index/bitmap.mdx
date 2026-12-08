@@ -146,6 +146,9 @@ file for that shard. Queries by value consider all relevant shards and can read
 files from either layout in the same snapshot. Changing the build option affects
 subsequent builds of new or refreshed ranges.
 
+Row ID sharding for bitmap builds is available in Spark. Flink uses the default
+sorted layout even when the sharding option is set as a table property.
+
 PyPaimon bitmap index build currently supports `bitmap-index.compression` set to
 `none`, which is also the default. Use SQL if you need to build bitmap index files
 with compressed dictionary blocks.

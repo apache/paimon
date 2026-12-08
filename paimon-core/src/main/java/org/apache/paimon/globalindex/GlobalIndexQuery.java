@@ -343,7 +343,8 @@ class GlobalIndexQuery {
             // Scalar lookups use independent single-field index definitions.
             if (group.extraFields.isEmpty()
                     && (!RTreeGlobalIndexerFactory.IDENTIFIER.equals(group.type)
-                            || RTreeGlobalIndexerFactory.canEvaluate(predicate))) {
+                            || RTreeGlobalIndexerFactory.canEvaluate(
+                                    group.indexFields(), predicate))) {
                 selectedGroups.add(group.selectFiles(predicate));
             }
         }

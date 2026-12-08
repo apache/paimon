@@ -489,16 +489,20 @@ These table options affect global index build and read behavior:
 | `full-text-index.search-mode` | `fast` | Search mode for full-text queries. |
 | `global-index.external-paths` | Not set | Comma-separated root directories for index files, for example `s3://bucket-a/index,s3://bucket-b/index`. New index files use round-robin selection independently of data-file external path settings. An empty value uses the table index directory. Existing files remain at the paths recorded in their metadata. |
 | `global-index.column-update-action` | `THROW_ERROR` | Update policy: `THROW_ERROR`, `DROP_PARTITION_INDEX`, or `IGNORE`. See [Update Indexed Columns](#update-indexed-columns) for refresh requirements and engine differences. |
-| `sorted-index.records-per-file` | `25000000` | Expected number of records per sorted global index file for BTree, Bitmap, and Multivalue builds. Falls back to `sorted-index.records-per-range`, then `btree-index.records-per-range`. |
+| `sorted-index.records-per-file` | `25000000` | Expected number of records per sorted global index file for BTree, Bitmap, Multivalue, and R-tree builds. Falls back to `sorted-index.records-per-range`, then `btree-index.records-per-range`. R-tree builds can override this target with `rtree-index.records-per-file`. |
 | `sorted-index.build.max-parallelism` | `4096` | Maximum Flink or Spark parallelism for building sorted global indexes. |
 | `sorted-index.null-bitmap-shuffle.enabled` | `false` | Enable adaptive null bitmap compression during Spark/Flink single-column BTree and Bitmap index shuffle. Disabled builds retain their original shuffle paths. |
-| `global-index.row-count-per-shard` | `100000` | Target row count per shard for non-sorted global index builds such as vector and full-text indexes. |
+| `global-index.row-count-per-shard` | `100000` | Target row count per shard for vector and full-text index builds, and the Row ID shard width for Spark bitmap builds with `bitmap-index.row-id-sharding.enabled=true`. |
 | `global-index.build.parallelism` | `1` | Number of shards built concurrently by the local PyPaimon builder. Each shard may use native worker threads, so increase this value conservatively. |
 | `global-index.build.max-shard` | `32` | Preferred maximum shard count for global index builds. |
 | `global-index.build.max-parallelism` | `4096` | Maximum Flink or Spark parallelism for building non-sorted global indexes. |
 | `global-index.thread-num` | `32` | Maximum number of concurrent threads for global index I/O. |
 | `visibility-callback.enabled` | `false` | Whether JVM batch or bounded-stream writers wait after commit for existing partition indexes to cover newly appended ranges. Does not hide the committed snapshot. |
 | `visibility-callback.timeout` | `30 min` | Maximum wait time for visibility callback. |
+
+Use the full `sorted-index.` keys in `fields.<column>.index-options` to override
+sorted index build options for one column. For example, set `fields.geom.index-options`
+to `{"sorted-index.records-per-file":1000,"sorted-index.build.max-parallelism":2}`.
 
 The reader-side query option applies to supported scalar indexes on data evolution tables. It is
 evaluated by the core scan, including scans used by Flink and Spark.
