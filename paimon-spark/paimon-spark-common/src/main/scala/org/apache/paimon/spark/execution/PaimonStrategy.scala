@@ -29,7 +29,7 @@ import org.apache.paimon.spark.catalog.{SparkBaseCatalog, SupportView}
 import org.apache.paimon.spark.catalyst.analysis.ResolvedPaimonView
 import org.apache.paimon.spark.catalyst.optimizer.PushDownMapSelectedKeys
 import org.apache.paimon.spark.catalyst.optimizer.RepartitionLateralVectorSearchInput
-import org.apache.paimon.spark.catalyst.plans.logical.{CopyIntoLocationCommand, CopyIntoLocationSource, CopyIntoTableCommand, CreateOrReplaceTagCommand, CreatePaimonView, DeleteTagCommand, DropPaimonView, LateralVectorSearch, PaimonCallCommand, PaimonDropPartitions, PaimonTableValuedFunctions, RenameTagCommand, ResolvedIdentifier, ShowPaimonViews, ShowTagsCommand, TruncatePaimonTableWithFilter}
+import org.apache.paimon.spark.catalyst.plans.logical.{CopyIntoLocationCommand, CopyIntoLocationSource, CopyIntoTableCommand, CreateOrReplaceTagCommand, CreatePaimonView, DeleteTagCommand, DropPaimonView, LateralVectorSearch, PaimonCallCommand, PaimonDropPartitions, PaimonTableValuedFunctions, RenameTagCommand, ResolvedIdentifier, ShowPaimonViews, ShowTagsCommand, TruncatePaimonTableWithFilter, VectorRangeSearch}
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.spark.format.PaimonFormatTable
 import org.apache.paimon.spark.read.{VectorRangeSearchStream, VectorSearchResultUtils}
@@ -129,6 +129,39 @@ case class PaimonStrategy(spark: SparkSession)
       val input = buildInternalRow(args)
       PaimonCallExec(c.output, procedure, input) :: Nil
 
+    case PhysicalOperation(projects, filters, search: VectorRangeSearch) =>
+      PaimonBaseScan.requireSingleSnapshotForIndexSearch(
+        CoreOptions.fromMap(search.innerTable.options()))
+      val (pushedPredicates, postFilters) =
+        PaimonTableValuedFunctions.partitionRangeFilters(search.innerTable, search.output, filters)
+      val required = AttributeSet.fromAttributeSets((projects ++ postFilters).map(_.references))
+      val readOutput = search.output.filter(required.contains)
+      val exec = LateralVectorSearchExec(
+        search.innerTable,
+        search.columnName,
+        search.queryVectorExpr,
+        limit = 0,
+        search.options,
+        vectorSearchOutput = readOutput,
+        projectList = if (postFilters.isEmpty) projects else readOutput,
+        projectOutput = if (postFilters.isEmpty) projects.map(_.toAttribute) else readOutput,
+        searchFilters = Nil,
+        child = planLater(OneRowRelation()),
+        distanceRange = Some(search.distanceRange),
+        rangePredicates = pushedPredicates,
+        distributeConstantQuery = search.queryVectorExpr.foldable
+      )
+      if (postFilters.isEmpty) {
+        exec :: Nil
+      } else {
+        val filtered = FilterExec(postFilters.reduceLeft(And), exec)
+        if (projects == readOutput) {
+          filtered :: Nil
+        } else {
+          ProjectExec(projects, filtered) :: Nil
+        }
+      }
+
     case lvs: LateralVectorSearch =>
       PaimonBaseScan.requireSingleSnapshotForIndexSearch(
         CoreOptions.fromMap(lvs.innerTable.options()))
@@ -144,9 +177,7 @@ case class PaimonStrategy(spark: SparkSession)
         lvs.searchFilters,
         planLater(lvs.left),
         lvs.distanceRange,
-        rangePredicates = lvs.rangePredicates,
-        distributeConstantQuery =
-          lvs.queryVectorExpr.foldable && lvs.left.isInstanceOf[OneRowRelation]
+        rangePredicates = lvs.rangePredicates
       ) :: Nil
 
     case t @ ShowTagsCommand(PaimonCatalogAndIdentifier(catalog, ident)) =>

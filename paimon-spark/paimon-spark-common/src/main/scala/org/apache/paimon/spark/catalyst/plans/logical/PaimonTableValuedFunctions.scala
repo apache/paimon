@@ -31,11 +31,11 @@ import org.apache.paimon.table.source.snapshot.TimeTravelUtil.InconsistentTagBuc
 import org.apache.spark.sql.PaimonUtils.{createDataset, normalizeExprs, toAttributes, translateFilterV2}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.analysis.FunctionRegistryBase
+import org.apache.spark.sql.catalyst.analysis.{FunctionRegistryBase, MultiInstanceRelation}
 import org.apache.spark.sql.catalyst.analysis.TableFunctionRegistry.TableFunctionBuilder
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, CreateArray, CreateMap, CreateNamedStruct, Expression, ExpressionInfo, ExprId, Literal, OuterReference, Unevaluable}
 import org.apache.spark.sql.catalyst.plans.{Inner, JoinType}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, OneRowRelation, Project, SubqueryAlias, UnaryNode}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project, Statistics, SubqueryAlias, UnaryNode}
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
@@ -164,7 +164,13 @@ object PaimonTableValuedFunctions {
             if (parser.hasOuterReference(args.tail)) {
               relation
             } else {
-              resolveLateralVectorSearch(OneRowRelation(), relation, Inner, None).get
+              VectorRangeSearch(
+                innerTable,
+                relation.columnName,
+                relation.queryVectorExpr,
+                relation.distanceRange.get,
+                relation.options,
+                relation.output)
             }
           case _ =>
             throw new IllegalArgumentException("vector_range_search requires a Paimon table.")
@@ -252,41 +258,127 @@ object PaimonTableValuedFunctions {
           s"LATERAL vector_search only supports INNER join, but got: $joinType.")
       case Some(
             DynamicVectorSearchExtraction(relation, projectList, projectOutput, searchFilters)) =>
-        val vectorSearchOutput = vectorSearchOutputForProject(relation, projectList, searchFilters)
-        val rangePredicates = if (searchFilters.isEmpty) {
-          Nil
-        } else {
-          val converted = convertLateralVectorSearchFilters(
-            relation.innerTable,
-            vectorSearchOutput,
-            projectList,
-            projectOutput,
-            searchFilters).getOrElse {
+        val stripOuterRef: Expression => Expression =
+          _.transform { case OuterReference(a) => a.toAttribute }
+        if (relation.distanceRange.isEmpty) {
+          val vectorSearchOutput =
+            vectorSearchOutputForProject(relation, projectList, searchFilters)
+          if (
+            searchFilters.nonEmpty && convertLateralVectorSearchFilters(
+              relation.innerTable,
+              vectorSearchOutput,
+              projectList,
+              projectOutput,
+              searchFilters).isEmpty
+          ) {
             throw new UnsupportedOperationException(
               "LATERAL vector_search only supports deterministic subquery predicates " +
                 "convertible to Paimon predicates on searched-table columns.")
           }
-          if (relation.distanceRange.isDefined) converted else Nil
+          val lateralVectorSearch =
+            LateralVectorSearch(
+              left,
+              relation.innerTable,
+              relation.columnName,
+              stripOuterRef(relation.queryVectorExpr),
+              relation.limit,
+              relation.options,
+              vectorSearchOutput,
+              projectList.map(stripOuterRef),
+              projectOutput,
+              searchFilters
+            )
+          Some(condition.map(Filter(_, lateralVectorSearch)).getOrElse(lateralVectorSearch))
+        } else {
+          val (rangePredicates, residualRaw) =
+            partitionRangeFilters(relation.innerTable, relation.output, searchFilters)
+          val strippedProjectList = projectList.map(stripOuterRef)
+          val existingOutputByInputId: Map[ExprId, Attribute] =
+            strippedProjectList
+              .zip(projectOutput)
+              .collect {
+                case (attr: Attribute, out) => attr.exprId -> out
+                case (Alias(attr: Attribute, _), out) => attr.exprId -> out
+              }
+              .toMap
+          val strippedResiduals = residualRaw.map(stripOuterRef)
+          val residualRefs = AttributeSet.fromAttributeSets(strippedResiduals.map(_.references))
+          val extraAttrs = relation.output.filter(
+            attr => residualRefs.contains(attr) && !existingOutputByInputId.contains(attr.exprId))
+          val rewrittenResiduals = strippedResiduals.map(_.transform {
+            case attr: Attribute => existingOutputByInputId.getOrElse(attr.exprId, attr)
+          })
+          val fullProjectList = strippedProjectList ++ extraAttrs
+          val fullProjectOutput = projectOutput ++ extraAttrs
+          val vectorSearchOutput = vectorSearchOutputForProject(relation, fullProjectList, Nil)
+          val lateralVectorSearch =
+            LateralVectorSearch(
+              left,
+              relation.innerTable,
+              relation.columnName,
+              stripOuterRef(relation.queryVectorExpr),
+              relation.limit,
+              relation.options,
+              vectorSearchOutput,
+              fullProjectList,
+              fullProjectOutput,
+              Nil,
+              relation.distanceRange,
+              rangePredicates
+            )
+          val withResidualFilter =
+            rewrittenResiduals
+              .reduceLeftOption(And)
+              .map(Filter(_, lateralVectorSearch))
+              .getOrElse(lateralVectorSearch)
+          val withSubqueryProjection =
+            if (extraAttrs.isEmpty) {
+              withResidualFilter
+            } else {
+              Project(left.output ++ projectOutput, withResidualFilter)
+            }
+          Some(condition.map(Filter(_, withSubqueryProjection)).getOrElse(withSubqueryProjection))
         }
-        val stripOuterRef: Expression => Expression =
-          _.transform { case OuterReference(a) => a.toAttribute }
-        val lateralVectorSearch =
-          LateralVectorSearch(
-            left,
-            relation.innerTable,
-            relation.columnName,
-            stripOuterRef(relation.queryVectorExpr),
-            relation.limit,
-            relation.options,
-            vectorSearchOutput,
-            projectList.map(stripOuterRef),
-            projectOutput,
-            if (relation.distanceRange.isDefined) Nil else searchFilters,
-            relation.distanceRange,
-            rangePredicates
-          )
-        Some(condition.map(Filter(_, lateralVectorSearch)).getOrElse(lateralVectorSearch))
     }
+  }
+
+  private[spark] def containsOuterReference(expr: Expression): Boolean = {
+    expr.isInstanceOf[OuterReference] || expr.children.exists(containsOuterReference)
+  }
+
+  private[spark] def partitionRangeFilters(
+      innerTable: InnerTable,
+      relationOutput: Seq[Attribute],
+      filters: Seq[Expression]): (Seq[Predicate], Seq[Expression]) = {
+    val pushed = ArrayBuffer[Predicate]()
+    val residual = ArrayBuffer[Expression]()
+    val tableOutputSet = AttributeSet(
+      relationOutput.filterNot(
+        attr => PaimonMetadataColumn.VECTOR_SEARCH_META_COLUMN_NAMES.contains(attr.name)))
+    filters.flatMap(splitConjunctivePredicatesForFilter).foreach {
+      conjunct =>
+        val converted =
+          if (
+            conjunct.deterministic &&
+            conjunct.references.nonEmpty &&
+            !containsOuterReference(conjunct) &&
+            conjunct.references.subsetOf(tableOutputSet)
+          ) {
+            convertLateralVectorSearchFilters(
+              innerTable,
+              relationOutput,
+              relationOutput,
+              relationOutput,
+              Seq(conjunct))
+          } else {
+            None
+          }
+        converted match {
+          case Some(predicates) => pushed ++= predicates
+          case None => residual += conjunct
+        }
+    }
+    (pushed.toSeq, residual.toSeq)
   }
 
   def convertLateralVectorSearchFilters(
@@ -660,10 +752,6 @@ case class VectorSearchQuery(override val args: Seq[Expression])
     }
   }
 
-  private def containsOuterReference(expr: Expression): Boolean = {
-    expr.isInstanceOf[OuterReference] || expr.children.exists(containsOuterReference)
-  }
-
   private def extractDistanceRange(expr: Expression): VectorDistanceRange = {
     require(
       expr.foldable && expr.dataType.isInstanceOf[MapType],
@@ -976,6 +1064,22 @@ case class HybridSearchQuery(override val args: Seq[Expression])
     parsed
   }
 
+}
+
+case class VectorRangeSearch(
+    innerTable: InnerTable,
+    columnName: String,
+    queryVectorExpr: Expression,
+    distanceRange: VectorDistanceRange,
+    options: Map[String, String],
+    output: Seq[Attribute])
+  extends LeafNode
+  with MultiInstanceRelation {
+
+  override def computeStats(): Statistics =
+    Statistics(sizeInBytes = BigInt(conf.defaultSizeInBytes))
+
+  override def newInstance(): LogicalPlan = copy(output = output.map(_.newInstance()))
 }
 
 case class DynamicVectorSearchRelation(

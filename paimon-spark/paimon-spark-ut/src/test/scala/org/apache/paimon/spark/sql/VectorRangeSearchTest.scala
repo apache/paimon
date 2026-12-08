@@ -20,8 +20,10 @@ package org.apache.paimon.spark.sql
 
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.catalyst.plans.logical.LateralVectorSearch
+import org.apache.paimon.spark.execution.LateralVectorSearchExec
 
 import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.sql.functions.col
 
 class VectorRangeSearchTest extends PaimonSparkTestBase {
 
@@ -231,15 +233,15 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
       val orderedIds =
         spark.sql(s"SELECT id FROM $constant ORDER BY __paimon_search_score DESC LIMIT 1")
       val countOnly = spark.sql(s"SELECT count(*) FROM $constant")
-      assert(scoresOnly.queryExecution.optimizedPlan.collect {
-        case search: LateralVectorSearch => search.vectorSearchOutput.map(_.name).toSet
+      assert(scoresOnly.queryExecution.sparkPlan.collect {
+        case search: LateralVectorSearchExec => search.vectorSearchOutput.map(_.name).toSet
       } == Seq(Set("_ROW_ID", "__paimon_search_score")))
-      assert(orderedIds.queryExecution.optimizedPlan.collect {
-        case search: LateralVectorSearch => search.vectorSearchOutput.map(_.name).toSet
+      assert(orderedIds.queryExecution.sparkPlan.collect {
+        case search: LateralVectorSearchExec => search.vectorSearchOutput.map(_.name).toSet
       } == Seq(Set("id", "__paimon_search_score")))
       assert(orderedIds.collect().map(_.getInt(0)).toList == List(1))
-      assert(countOnly.queryExecution.optimizedPlan.collect {
-        case search: LateralVectorSearch => search.vectorSearchOutput
+      assert(countOnly.queryExecution.sparkPlan.collect {
+        case search: LateralVectorSearchExec => search.vectorSearchOutput
       } == Seq(Seq.empty))
       assert(countOnly.head().getLong(0) == 2L)
       assert(spark.sql(s"SELECT count(*) FROM $constant WHERE id = 2").head().getLong(0) == 1L)
@@ -398,6 +400,102 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
                  |""".stripMargin)
           .collect()
           .length == 1)
+    }
+  }
+
+  test("standalone range search supports DataFrame and temporary-view self-joins") {
+    withTable("range_self_join") {
+      withTempView("range_hits_view") {
+        spark.sql("""
+                    |CREATE TABLE range_self_join (id INT, v ARRAY<FLOAT>)
+                    |TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true',
+                    |               'data-evolution.enabled' = 'true')
+                    |""".stripMargin)
+        spark.sql("""
+                    |INSERT INTO range_self_join VALUES
+                    |  (1, array(0.0F, 0.0F)),
+                    |  (2, array(1.0F, 0.0F)),
+                    |  (3, array(3.0F, 0.0F))
+                    |""".stripMargin)
+
+        val df =
+          spark.sql("""
+                      |SELECT id, __paimon_search_score AS score
+                      |FROM vector_range_search(
+                      |  'range_self_join', 'v', array(0.0F, 0.0F), map('max_distance', 1.0D))
+                      |""".stripMargin)
+        val dfJoined = df
+          .as("a")
+          .join(df.as("b"), col("a.id") === col("b.id"))
+          .select(col("a.id"), col("a.score"), col("b.score"))
+          .collect()
+        assert(
+          dfJoined.map(row => (row.getInt(0), row.getFloat(1), row.getFloat(2))).toSet ==
+            Set((1, 1f, 1f), (2, 0.5f, 0.5f)))
+
+        spark.sql("""
+                    |CREATE TEMP VIEW range_hits_view AS
+                    |SELECT id, __paimon_search_score AS score
+                    |FROM vector_range_search(
+                    |  'range_self_join', 'v', array(0.0F, 0.0F), map('max_distance', 1.0D))
+                    |""".stripMargin)
+        val viewJoined = spark
+          .sql("""
+                 |SELECT a.id, b.id, a.score, b.score
+                 |FROM range_hits_view a
+                 |JOIN range_hits_view b ON a.id < b.id
+                 |""".stripMargin)
+          .collect()
+        assert(
+          viewJoined
+            .map(row => (row.getInt(0), row.getInt(1), row.getFloat(2), row.getFloat(3)))
+            .toList ==
+            List((1, 2, 1f, 0.5f)))
+      }
+    }
+  }
+
+  test("lateral range search evaluates residual score predicates and prunes unused columns") {
+    withTable("range_score_filter") {
+      spark.sql("""
+                  |CREATE TABLE range_score_filter (id INT, payload STRING, v ARRAY<FLOAT>)
+                  |TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true',
+                  |               'data-evolution.enabled' = 'true')
+                  |""".stripMargin)
+      spark.sql("""
+                  |INSERT INTO range_score_filter VALUES
+                  |  (1, 'a', array(0.0F, 0.0F)),
+                  |  (2, 'b', array(0.5F, 0.0F)),
+                  |  (3, 'c', array(1.0F, 0.0F))
+                  |""".stripMargin)
+
+      val querySql =
+        """
+          |FROM VALUES (10, array(0.0F, 0.0F)), (20, array(1.0F, 0.0F)) AS q(query_id, qv),
+          |LATERAL (
+          |  SELECT id
+          |  FROM vector_range_search('range_score_filter', 'v', q.qv, map('max_distance', 1.0D))
+          |  WHERE payload <> 'a' AND __paimon_search_score >= 0.75F
+          |) r
+          |""".stripMargin
+
+      val df = spark.sql(s"SELECT q.query_id, r.id $querySql")
+      assert(df.queryExecution.optimizedPlan.collect {
+        case search: LateralVectorSearch => search.vectorSearchOutput.map(_.name).toSet
+      } == Seq(Set("id", "__paimon_search_score")))
+      assert(
+        df.collect().map(row => (row.getInt(0), row.getInt(1))).toSet ==
+          Set((10, 2), (20, 2), (20, 3)))
+
+      val starDf = spark.sql(s"SELECT * $querySql")
+      assert(starDf.schema.fieldNames.toSeq == Seq("query_id", "qv", "id"))
+      assert(starDf.collect().length == 3)
+
+      val countDf = spark.sql(s"SELECT count(*) $querySql")
+      assert(countDf.queryExecution.optimizedPlan.collect {
+        case search: LateralVectorSearch => search.vectorSearchOutput.map(_.name).toSet
+      } == Seq(Set("__paimon_search_score")))
+      assert(countDf.head().getLong(0) == 3L)
     }
   }
 }
