@@ -18,9 +18,12 @@
 
 package org.apache.paimon.append;
 
+import org.apache.paimon.data.AudioFrameDescriptor;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.VideoFrameDescriptor;
 import org.apache.paimon.fileindex.FileIndexOptions;
 import org.apache.paimon.format.FileFormat;
+import org.apache.paimon.format.blob.AudioFileFormat;
 import org.apache.paimon.format.blob.BlobFileFormat;
 import org.apache.paimon.format.blob.VideoFileFormat;
 import org.apache.paimon.fs.FileIO;
@@ -67,6 +70,11 @@ public class MultipleBlobFileWriter implements Closeable {
         this.blobWriters = new ArrayList<>();
         for (String blobFieldName : blobRowType.getFieldNames()) {
             boolean video = context.videoFrameFields().contains(blobFieldName);
+            boolean audio = context.audioFrameFields().contains(blobFieldName);
+            if (audio && context.blobConsumer() != null) {
+                throw new IllegalArgumentException(
+                        "BlobConsumer is not supported for audio fields.");
+            }
             FileFormat blobFileFormat;
             if (video) {
                 if (context.blobConsumer() != null) {
@@ -76,6 +84,12 @@ public class MultipleBlobFileWriter implements Closeable {
                                     + "'.");
                 }
                 VideoFileFormat format = new VideoFileFormat(context.copyBufferSize());
+                format.setWriteNullOnMissingFile(context.writeNullOnMissingFile());
+                format.setWriteNullOnFetchFailure(context.writeNullOnFetchFailure());
+                format.setBlobFetchMetricReporter(context.blobFetchMetricReporter());
+                blobFileFormat = format;
+            } else if (audio) {
+                AudioFileFormat format = new AudioFileFormat(context.copyBufferSize());
                 format.setWriteNullOnMissingFile(context.writeNullOnMissingFile());
                 format.setWriteNullOnFetchFailure(context.writeNullOnFetchFailure());
                 format.setBlobFetchMetricReporter(context.blobFetchMetricReporter());
@@ -100,7 +114,11 @@ public class MultipleBlobFileWriter implements Closeable {
                                                 NoneSimpleColStatsCollector::new
                                             },
                                             "none"),
-                                    video ? pathFactory.newVideoPath() : pathFactory.newBlobPath(),
+                                    audio
+                                            ? pathFactory.newAudioPath()
+                                            : video
+                                                    ? pathFactory.newVideoPath()
+                                                    : pathFactory.newBlobPath(),
                                     fieldType,
                                     schemaId,
                                     seqNumCounterSupplier,
@@ -114,9 +132,17 @@ public class MultipleBlobFileWriter implements Closeable {
                                     null);
             RollingFileWriterImpl<InternalRow, DataFileMeta> rollingWriter =
                     video
-                            ? new VideoRollingFileWriter<>(writerFactory, targetFileSize)
-                            : new RollingFileWriterImpl<>(
-                                    writerFactory, targetFileSize, Long.MAX_VALUE);
+                            ? new MediaRollingFileWriter<>(
+                                    writerFactory,
+                                    targetFileSize,
+                                    VideoFrameDescriptor::payloadDescriptor)
+                            : audio
+                                    ? new MediaRollingFileWriter<>(
+                                            writerFactory,
+                                            targetFileSize,
+                                            AudioFrameDescriptor::payloadDescriptor)
+                                    : new RollingFileWriterImpl<>(
+                                            writerFactory, targetFileSize, Long.MAX_VALUE);
             blobWriters.add(
                     new BlobProjectedFileWriter(
                             rollingWriter,

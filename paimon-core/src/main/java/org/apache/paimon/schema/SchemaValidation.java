@@ -274,6 +274,8 @@ public class SchemaValidation {
                 validateBlobViewFields(tableRowType, options, blobDescriptorFields);
         validateVideoFrameFields(
                 schema, tableRowType, options, blobDescriptorFields, blobViewFields);
+        validateAudioFrameFields(
+                schema, tableRowType, options, blobDescriptorFields, blobViewFields);
         validatePrimaryKeyBlobKeyConfiguration(schema, options);
         validatePrimaryKeyBlobConfiguration(schema, options);
         Set<String> blobInlineFields = new HashSet<>(blobDescriptorFields);
@@ -1760,6 +1762,33 @@ public class SchemaValidation {
                 configured.isEmpty() || schema.primaryKeys().isEmpty(),
                 "'%s' only supports append-only tables.",
                 CoreOptions.VIDEO_FRAME_FIELD.key());
+    }
+
+    private static void validateAudioFrameFields(
+            TableSchema schema,
+            RowType rowType,
+            CoreOptions options,
+            Set<String> descriptorFields,
+            Set<String> viewFields) {
+        Set<String> fields = options.audioFrameFields();
+        checkArgument(
+                fields.isEmpty()
+                        || (schema.primaryKeys().isEmpty() && options.dataEvolutionEnabled()),
+                "'audio-frame-field' requires an append-only data-evolution table.");
+        for (String field : fields) {
+            checkArgument(
+                    rowType.containsField(field)
+                            && rowType.getTypeAt(rowType.getFieldIndex(field)).getTypeRoot()
+                                    == DataTypeRoot.BLOB,
+                    "Field '%s' in 'audio-frame-field' must be a scalar BLOB field.",
+                    field);
+            checkArgument(
+                    !descriptorFields.contains(field)
+                            && !viewFields.contains(field)
+                            && !options.videoFrameFields().contains(field),
+                    "Audio field '%s' cannot also be a descriptor, view, or video field.",
+                    field);
+        }
     }
 
     private static void validatePrimaryKeyBlobConfiguration(

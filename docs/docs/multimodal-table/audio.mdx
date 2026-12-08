@@ -1,0 +1,105 @@
+---
+title: "Audio Sample Storage"
+---
+
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+
+# Audio Sample Storage
+
+Use `audio-frame-field` on a Data Evolution append table to store one logical row per
+sample frame or sample window. A sample frame contains one value per channel:
+48 kHz stereo has 48,000 sample frames per second, each with two values.
+
+```sql
+CREATE TABLE audio_samples (
+    clip_id STRING,
+    sample_index BIGINT,
+    timestamp_ns BIGINT,
+    audio BYTES
+) WITH (
+    'bucket' = '-1',
+    'row-tracking.enabled' = 'true',
+    'data-evolution.enabled' = 'true',
+    'audio-frame-field' = 'audio'
+);
+```
+
+Write exact `BlobRef` values containing `AudioFrameDescriptor(uri, offset, length,
+startSample, sampleCount, streamIndex)`. The URI range identifies a complete encoded
+payload. Sample positions count decoded sample frames per channel; `streamIndex`
+is the zero-based ordinal among audio streams. `sampleCount=1` gives one row per
+sample frame. For 20 ms at 48 kHz, use `sampleCount=960`.
+
+The writer copies each source payload once per pack and source reader context.
+Contiguous sample ranges share a run index. File-size targets are soft at payload
+boundaries. Timestamps remain ordinary table columns. Sources must stay immutable
+throughout the write. No PCM expansion or per-row audio file is required.
+
+## Python
+
+Install `pypaimon[audio]` and use explicit BLOB fields in Python schemas.
+
+```python
+from pypaimon.table.row.blob import AudioFrameDescriptor, Blob
+from pypaimon.table.row.generic_row import GenericRow
+from pypaimon.read.audio import decode_audio_frames
+
+# table is a configured audio_samples table; the source is a complete WAV/FLAC.
+uri = "file:///data/take.wav"
+length = table.file_io.get_file_size(uri)
+reader = table.file_io.uri_reader_factory.create(uri)
+frame = AudioFrameDescriptor(uri, 0, length, start_sample=96000, sample_count=1)
+row = GenericRow(["take", 96000, 2_000_000_000, Blob.from_descriptor(reader, frame)], table.fields)
+
+builder = table.new_batch_write_builder()
+writer, commit = builder.new_write(), builder.new_commit()
+try:
+    writer.write_row(row)
+    commit.commit(writer.prepare_commit())
+finally:
+    writer.close()
+    commit.close()
+
+read = table.new_read_builder()
+batch = read.new_read().to_arrow(read.new_scan().plan().splits())
+waveforms = decode_audio_frames(batch.column("audio"), file_io=table.file_io)
+# Each non-NULL item is (float32[sample_frames, channels], sample_rate).
+```
+
+The Python decoder uses libsndfile for WAV/FLAC and its other supported formats,
+with no resampling. Adjacent or overlapping ranges share a decode. This adapter
+supports audio stream zero; other streams require a decoder adapter. Python falls
+back from native planning/reading/writing for audio tables. Rust/Go readers need
+separate `.audio` support.
+
+## Version 1 Layout
+
+All integers are little endian. A pack contains concatenated encoded payloads,
+then six delta-varint indexes: payload lengths, run row counts, payload references,
+audio stream ordinals, first sample positions, and sample counts per row.
+References `-1` and `-2` represent NULL and placeholder rows.
+
+The 33-byte footer contains six 32-bit index lengths, CRC32 of the concatenated
+indexes and length words, magic `0x4F494455`, and version byte `1`. Total encoded
+index size is limited to 64 MiB; a pack has at most `2^31-1` logical rows.
+
+The descriptor contains version byte `1`, 64-bit magic `0x415544494F46524D`, a
+32-bit UTF-8 URI byte length and URI, then five 64-bit values: payload offset,
+payload length, start sample, sample count, and audio stream ordinal.

@@ -42,7 +42,7 @@ def deferred_blob_field_names(table, read_fields: List[DataField],
     non_payload_fields = (
         CoreOptions.blob_descriptor_fields(table.options)
         | CoreOptions.blob_view_fields(table.options)
-        | CoreOptions.video_frame_fields(table.options)
+        | (CoreOptions.video_frame_fields(table.options) | CoreOptions.audio_frame_fields(table.options))
     )
     predicate_fields = (
         predicate_field_names(predicate) if predicate is not None else set()

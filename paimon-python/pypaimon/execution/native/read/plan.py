@@ -225,6 +225,8 @@ class NativeTableScan:
         cannot reconstruct. Keep this capability gate in sync when adding scan
         features."""
         scan = self._scan
+        if scan.table.options.audio_frame_fields():
+            return False
         from pypaimon.execution.native.table import _resolved_schema_file_io_options
         if not runtime.native_runtime_available():
             return False

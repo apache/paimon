@@ -52,6 +52,10 @@ public interface UriReader {
             return fileIO.newInputStream(new Path(uri));
         }
 
+        public FileIO fileIO() {
+            return fileIO;
+        }
+
         public boolean exists(String uri) throws IOException {
             return fileIO.exists(new Path(uri));
         }

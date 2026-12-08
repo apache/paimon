@@ -27,7 +27,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.data.timestamp import Timestamp
 from pypaimon.table.row.blob import (
     BlobConsumer,
-    video_payload_descriptor,
+    media_payload_descriptor,
 )
 from pypaimon.execution.python.write.writer.append_only_data_writer import AppendOnlyDataWriter
 from pypaimon.execution.python.write.writer.blob_file_writer import BlobFileWriter
@@ -40,17 +40,18 @@ class BlobWriter(AppendOnlyDataWriter):
 
     def __init__(self, table, partition: Tuple, bucket: int, max_seq_number: int, blob_column: str,
                  options: Dict[str, str] = None, blob_consumer: Optional[BlobConsumer] = None,
-                 video: bool = False, uri_reader_factory=None):
+                 video: bool = False, uri_reader_factory=None, audio: bool = False):
         super().__init__(table, partition, bucket, max_seq_number,
                          options, write_cols=[blob_column])
 
         self.video = video
-        if video and blob_consumer is not None:
+        self.audio = audio
+        if (video or audio) and blob_consumer is not None:
             raise ValueError(
-                f"BlobConsumer is not supported for video frame field '{blob_column}'."
+                f"BlobConsumer is not supported for encoded media field '{blob_column}'."
             )
         self.file_format = (
-            CoreOptions.FILE_FORMAT_VIDEO
+            CoreOptions.FILE_FORMAT_AUDIO if audio else CoreOptions.FILE_FORMAT_VIDEO
             if video
             else CoreOptions.FILE_FORMAT_BLOB
         )
@@ -71,7 +72,7 @@ class BlobWriter(AppendOnlyDataWriter):
 
         self.file_uuid = str(uuid.uuid4())
         self.file_count = 0
-        self._video_group_policy = VideoGroupRollingPolicy() if video else None
+        self._video_group_policy = VideoGroupRollingPolicy() if video or audio else None
 
         logger.info(f"Initialized BlobWriter with blob file format, blob_target_file_size={self.blob_target_file_size}")
 
@@ -87,7 +88,7 @@ class BlobWriter(AppendOnlyDataWriter):
         # in-memory serialized descriptor size.
         for i in range(pending.num_rows):
             row_data = pending.slice(i, 1)
-            next_group = video_payload_descriptor(row_data.column(0)[0])
+            next_group = media_payload_descriptor(row_data.column(0)[0])
             self._roll_before_video_group(next_group)
             self._write_row_to_file(row_data)
             self.record_count += 1
@@ -114,7 +115,7 @@ class BlobWriter(AppendOnlyDataWriter):
         self.sequence_generator.next()
 
     def write_blob(self, value, arrow_type=pa.large_binary()):
-        next_group = video_payload_descriptor(value)
+        next_group = media_payload_descriptor(value)
         self._roll_before_video_group(next_group)
         if self.current_writer is None:
             self.open_current_writer()
@@ -144,6 +145,7 @@ class BlobWriter(AppendOnlyDataWriter):
             blob_consumer=self._blob_consumer,
             copy_buffer_size=self.blob_copy_buffer_size,
             video=self.video,
+            audio=self.audio,
             uri_reader_factory=self._uri_reader_factory,
         )
 

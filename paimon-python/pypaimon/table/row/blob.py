@@ -351,18 +351,84 @@ class VideoFrameDescriptor(BlobDescriptor):
         )
 
 
+class AudioFrameDescriptor(BlobDescriptor):
+    """Decoded sample range within a complete encoded audio payload.
+
+    A sample frame contains one value per channel. ``stream_index`` is the
+    zero-based ordinal among audio streams; it is not a container stream ID.
+    """
+
+    CURRENT_VERSION = 1
+    MAGIC = 0x415544494F46524D
+
+    def __init__(self, uri, offset, length, start_sample, sample_count=1, stream_index=0):
+        if not isinstance(uri, str):
+            raise TypeError("Audio descriptor URI must be a string.")
+        values = (offset, length, start_sample, sample_count, stream_index)
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in values):
+            raise TypeError("Audio descriptor offsets and sample ranges must be integers.")
+        if (offset < 0 or length <= 0 or offset > (1 << 63) - 1 - length
+                or start_sample < 0 or sample_count <= 0
+                or start_sample > (1 << 63) - 1 - sample_count
+                or not 0 <= stream_index <= 0x7fffffff):
+            raise ValueError("Invalid audio payload or sample range.")
+        super().__init__(uri, offset, length)
+        self.start_sample = start_sample
+        self.sample_count = sample_count
+        self.stream_index = stream_index
+
+    @property
+    def payload_descriptor(self):
+        return BlobDescriptor(self.uri, self.offset, self.length)
+
+    def serialize(self):
+        uri = self.uri.encode('utf-8')
+        return (struct.pack('<BQi', self.CURRENT_VERSION, self.MAGIC, len(uri)) + uri
+                + struct.pack('<5q', self.offset, self.length, self.start_sample,
+                              self.sample_count, self.stream_index))
+
+    @classmethod
+    def deserialize(cls, data):
+        if not isinstance(data, (bytes, bytearray)) or len(data) < 53:
+            raise ValueError("Invalid audio descriptor: too short.")
+        version, magic, size = struct.unpack('<BQi', data[:13])
+        if version != cls.CURRENT_VERSION or magic != cls.MAGIC or size < 0 or len(data) != 53 + size:
+            raise ValueError("Invalid audio descriptor header or length.")
+        return cls(data[13:13 + size].decode('utf-8'), *struct.unpack('<5q', data[13 + size:]))
+
+    @classmethod
+    def is_audio_frame_descriptor(cls, data):
+        return (isinstance(data, (bytes, bytearray)) and len(data) >= 9
+                and data[0] == cls.CURRENT_VERSION and struct.unpack('<Q', data[1:9])[0] == cls.MAGIC)
+
+    def __eq__(self, other):
+        return (isinstance(other, AudioFrameDescriptor) and self.payload_descriptor == other.payload_descriptor
+                and self.start_sample == other.start_sample and self.sample_count == other.sample_count
+                and self.stream_index == other.stream_index)
+
+    def __hash__(self):
+        return hash((self.payload_descriptor, self.start_sample, self.sample_count, self.stream_index))
+
+    def __str__(self):
+        return (f"AudioFrameDescriptor(payload={self.payload_descriptor}, start_sample={self.start_sample}, "
+                f"sample_count={self.sample_count}, stream_index={self.stream_index})")
+
+
 class BlobDescriptorSerde:
     """Single dispatch point for persisted BlobDescriptor wire types."""
 
     @staticmethod
     def is_descriptor(data: bytes) -> bool:
         return (
-            VideoFrameDescriptor.is_video_frame_descriptor(data)
+            AudioFrameDescriptor.is_audio_frame_descriptor(data)
+            or VideoFrameDescriptor.is_video_frame_descriptor(data)
             or BlobDescriptor.is_blob_descriptor(data)
         )
 
     @staticmethod
     def deserialize(data: bytes) -> BlobDescriptor:
+        if AudioFrameDescriptor.is_audio_frame_descriptor(data):
+            return AudioFrameDescriptor.deserialize(data)
         if VideoFrameDescriptor.is_video_frame_descriptor(data):
             return VideoFrameDescriptor.deserialize(data)
         return BlobDescriptor._deserialize(data)
@@ -373,6 +439,11 @@ class BlobDescriptorSerde:
         if not isinstance(data, (bytes, bytearray)):
             return None
         raw = bytes(data)
+        if AudioFrameDescriptor.is_audio_frame_descriptor(raw):
+            try:
+                return AudioFrameDescriptor.deserialize(raw)
+            except (ValueError, struct.error, UnicodeDecodeError):
+                return None
         if VideoFrameDescriptor.is_video_frame_descriptor(raw):
             try:
                 return VideoFrameDescriptor.deserialize(raw)
@@ -901,6 +972,21 @@ def video_payload_descriptor(value) -> Optional[BlobDescriptor]:
         raw = bytes(value)
         if VideoFrameDescriptor.is_video_frame_descriptor(raw):
             return VideoFrameDescriptor.deserialize(raw).payload_descriptor
+    return None
+
+
+def media_payload_descriptor(value):
+    """Physical payload identity for group-aware audio/video file rolling."""
+    if hasattr(value, 'as_py'):
+        value = value.as_py()
+    if type(value) is BlobRef:
+        descriptor = value.to_descriptor()
+    elif isinstance(value, (bytes, bytearray)) and AudioFrameDescriptor.is_audio_frame_descriptor(value):
+        descriptor = AudioFrameDescriptor.deserialize(value)
+    else:
+        return video_payload_descriptor(value)
+    if isinstance(descriptor, (AudioFrameDescriptor, VideoFrameDescriptor)):
+        return descriptor.payload_descriptor
     return None
 
 
