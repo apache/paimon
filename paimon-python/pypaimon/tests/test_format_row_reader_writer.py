@@ -272,10 +272,7 @@ class TestFormatRowReaderWriter:
         ]
 
     def test_timestamp_nanos_decoded_from_wire(self):
-        # A Java-written TIMESTAMP(9) carries nano_of_milli in 0..999999 (genuine
-        # sub-millisecond nanoseconds). The Python writer only emits multiples of
-        # 1000, so decode a hand-built wire buffer to exercise the ns formula with a
-        # non-multiple-of-1000 nano_of_milli directly.
+        # Decode the Java wire format with a sub-microsecond timestamp tail.
         from pypaimon.execution.python.read.reader.format_row_reader import (_read_field, _RowDecoder)
 
         def _varint(n):

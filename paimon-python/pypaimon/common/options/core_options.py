@@ -57,6 +57,7 @@ class MergeEngine(str, Enum):
     """
     DEDUPLICATE = "deduplicate"
     PARTIAL_UPDATE = "partial-update"
+    SPARSE_UPDATE = "sparse-update"
     AGGREGATE = "aggregation"
     FIRST_ROW = "first-row"
 
@@ -798,7 +799,7 @@ class CoreOptions:
         .enum_type(MergeEngine)
         .default_value(MergeEngine.DEDUPLICATE)
         .with_description("Specify the merge engine for table with primary key. "
-                          "Options: deduplicate, partial-update, aggregation, first-row.")
+                          "Options: deduplicate, partial-update, sparse-update, aggregation, first-row.")
     )
 
     IGNORE_DELETE: ConfigOption[bool] = (
@@ -1739,16 +1740,21 @@ class CoreOptions:
         return self.options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR, default)
 
     def native_plan_enabled(self, default=None):
-        return self.options.get(CoreOptions.SCAN_NATIVE_PLAN_ENABLED, default)
+        # The native runtime does not yet implement sparse-update's storage schema.
+        return (self.options.get(CoreOptions.SCAN_NATIVE_PLAN_ENABLED, default)
+                and self.merge_engine() != MergeEngine.SPARSE_UPDATE)
 
     def native_read_enabled(self, default=None):
-        return self.options.get(CoreOptions.READ_NATIVE_ENABLED, default)
+        return (self.options.get(CoreOptions.READ_NATIVE_ENABLED, default)
+                and self.merge_engine() != MergeEngine.SPARSE_UPDATE)
 
     def native_commit_enabled(self, default=None):
-        return self.options.get(CoreOptions.COMMIT_NATIVE_ENABLED, default)
+        return (self.options.get(CoreOptions.COMMIT_NATIVE_ENABLED, default)
+                and self.merge_engine() != MergeEngine.SPARSE_UPDATE)
 
     def native_write_enabled(self, default=None):
-        return self.options.get(CoreOptions.WRITE_NATIVE_ENABLED, default)
+        return (self.options.get(CoreOptions.WRITE_NATIVE_ENABLED, default)
+                and self.merge_engine() != MergeEngine.SPARSE_UPDATE)
 
     def changelog_producer(self, default=None):
         return self.options.get(CoreOptions.CHANGELOG_PRODUCER, default)

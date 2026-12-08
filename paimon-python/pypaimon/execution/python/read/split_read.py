@@ -22,6 +22,7 @@ from functools import partial
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, TypeVar
 
 from pypaimon.execution.python.merge_engine_dispatch import build_merge_function
+from pypaimon.execution.python.read.reader.sparse_update_merge_function import SparseUpdateMergeFunction
 from pypaimon.common.options.core_options import CoreOptions, MergeEngine
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.common.predicate import Predicate
@@ -156,7 +157,10 @@ class SplitRead(ABC):
         self.trimmed_primary_key = self.table.trimmed_primary_keys
         self.read_fields = read_type
         if isinstance(self, MergeFileSplitRead):
-            self.read_fields = self._create_key_value_fields(read_type)
+            # Streaming splits carry materialized change events and do not merge them.
+            self.read_fields = (self._create_key_value_fields(read_type)
+                                if getattr(split, 'is_streaming', False)
+                                else self._key_value_storage_fields(read_type))
         self._cached_nested_path_by_name = self._compute_nested_path_by_name()
         self.schema_id_2_fields = {}
         self.deletion_file_readers = {}
@@ -475,7 +479,7 @@ class SplitRead(ABC):
                 row_full_fields = [field_map[n] for n in file.write_cols
                                    if n in field_map]
             elif self.table.is_primary_key_table:
-                row_full_fields = self._create_key_value_fields(
+                row_full_fields = self._key_value_storage_fields(
                     file_schema.fields)
             else:
                 row_full_fields = file_schema.data_file_fields(None)
@@ -633,6 +637,8 @@ class SplitRead(ABC):
             if self.table.is_primary_key_table:
                 schema_field_names.add('_SEQUENCE_NUMBER')
                 schema_field_names.add('_VALUE_KIND')
+                if self.table.options.merge_engine() == MergeEngine.SPARSE_UPDATE:
+                    schema_field_names.add(SpecialFields.SPARSE_UPDATE.name)
 
             def _is_reachable(name: str) -> bool:
                 if name in schema_field_names:
@@ -746,6 +752,12 @@ class SplitRead(ABC):
             all_data_fields.append(field)
 
         return all_data_fields
+
+    def _key_value_storage_fields(self, value_fields: List[DataField]):
+        fields = self._create_key_value_fields(value_fields)
+        if self.table.options.merge_engine() == MergeEngine.SPARSE_UPDATE:
+            fields.append(SpecialFields.SPARSE_UPDATE)
+        return fields
 
     def create_index_mapping(self):
         if self._nested_path_by_name() is not None:
@@ -1182,15 +1194,17 @@ class MergeFileSplitRead(SplitRead):
             file_batch_reader = RowIdFilterRecordBatchReader(
                 file_batch_reader, 0, self.row_ranges)
         dv = dv_factory() if dv_factory else None
+        key_arity = len(self.trimmed_primary_key)
+        file_value_arity = len(self.read_fields) - key_arity - 2
+        kv_reader = KeyValueWrapReader(
+            file_batch_reader, key_arity, file_value_arity,
+            preserve_arrow_values=self.table.options.merge_engine() == MergeEngine.SPARSE_UPDATE)
         if dv:
             if selected_positions is not None:
                 dv = PositionMappedDeletionVector(
                     dv, row_positions=selected_positions)
-            return ApplyDeletionVectorReader(
-                KeyValueWrapReader(file_batch_reader,
-                                   len(self.trimmed_primary_key), self.value_arity), dv)
-        else:
-            return KeyValueWrapReader(file_batch_reader, len(self.trimmed_primary_key), self.value_arity)
+            return ApplyDeletionVectorReader(kv_reader, dv)
+        return kv_reader
 
     def section_reader_supplier(self, section: List[SortedRun]) -> RecordReader:
         readers = []
@@ -1216,8 +1230,13 @@ class MergeFileSplitRead(SplitRead):
         full primary-key list and the parsed ``CoreOptions`` -- which
         sit outside the dispatch's raw-options contract. FileStoreWrite uses
         the same aggregator builder for writer-side folding and validation.
+        Sparse updates use stable field IDs to interpret the on-disk versions.
         """
         engine = self.table.options.merge_engine()
+        if engine == MergeEngine.SPARSE_UPDATE:
+            return SparseUpdateMergeFunction(
+                len(self.trimmed_primary_key), [f.id for f in self.value_fields],
+                keep_metadata=False)
         if engine == MergeEngine.AGGREGATE:
             # Use the full primary-key list, not ``trimmed_primary_key``:
             # ``value_fields`` still carries partition columns, so any PK
@@ -1259,15 +1278,14 @@ class MergeFileSplitRead(SplitRead):
         projection; prescan must do the same or ``builtin_seq_comparator``
         raises ``sequence.field 'ts' not found in value fields ['pic']``.
         """
-        value_fields = self.read_fields[-self.value_arity:]
-        prescan_fields = [f for f in value_fields if f.name in field_names]
+        prescan_fields = [f for f in self.value_fields if f.name in field_names]
         if not prescan_fields:
             return []
         seq_names = self.table.options.sequence_field()
         if not seq_names:
             return prescan_fields
         present = {f.name for f in prescan_fields}
-        for field in value_fields:
+        for field in self.value_fields:
             if field.name in seq_names and field.name not in present:
                 prescan_fields.append(field)
                 present.add(field.name)
@@ -1321,7 +1339,7 @@ class MergeFileSplitRead(SplitRead):
             reader = FilterRecordReader(kv_unwrap_reader, self.predicate_for_reader)
         else:
             reader = kv_unwrap_reader
-        value_fields = self.read_fields[-self.value_arity:]
+        value_fields = self.value_fields
         # Apply LIMIT before inline convert so BlobView prescan and the main
         # adapter consume the same N rows. Nested-leaf predicates are re-applied
         # after outer projection and can drop rows, so keep LIMIT outermost then.
@@ -1337,17 +1355,16 @@ class MergeFileSplitRead(SplitRead):
         if self.outer_extract_name_paths:
             from pypaimon.execution.python.read.reader.outer_projection_record_reader import \
                 OuterProjectionRecordReader
-            inner_value_fields = self.read_fields[-self.value_arity:]
             inner_descriptor_indices = getattr(reader, 'descriptor_field_indices', None)
             if inner_descriptor_indices is None:
                 inner_descriptor_indices = descriptor_field_indices_for_table(
-                    self.table, inner_value_fields)
+                    self.table, value_fields)
             reader = OuterProjectionRecordReader(
-                reader, [f.name for f in inner_value_fields],
+                reader, [f.name for f in value_fields],
                 self.outer_extract_name_paths,
                 file_io=self.table.file_io,
-                blob_field_indices=blob_field_indices(inner_value_fields),
-                vector_field_indices=vector_field_indices(inner_value_fields),
+                blob_field_indices=blob_field_indices(value_fields),
+                vector_field_indices=vector_field_indices(value_fields),
                 descriptor_field_indices=inner_descriptor_indices)
             # A predicate on a projected nested leaf is not pushed down (its leaf
             # path is absent from the widened-to-full-ROW read fields, so it was
@@ -1369,7 +1386,7 @@ class MergeFileSplitRead(SplitRead):
         return reader
 
     def _all_data_fields_from(self, fields):
-        return self._create_key_value_fields(fields)
+        return self._key_value_storage_fields(fields)
 
 
 class DataEvolutionSplitRead(SplitRead):

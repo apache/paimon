@@ -58,7 +58,8 @@ class PostponeDataWriter(KeyValueDataWriter):
             if kind not in (1, 3):
                 continue
             row = tuple(column[index].as_py() for column in data.columns)
-            kv = KeyValue(len(self.trimmed_primary_keys), len(self.table.fields)).replace(row)
+            key_arity = len(self.trimmed_primary_keys)
+            kv = KeyValue(key_arity, len(row) - key_arity - 2).replace(row)
             self._merge_function.reset()
             self._merge_function.add(kv)
             self._merge_function.get_result()

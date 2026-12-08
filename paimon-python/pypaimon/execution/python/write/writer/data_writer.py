@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Tuple
 from pypaimon.execution.python.write.format_file_writer import (
     write_blob_file, write_row_file, write_vortex_file
 )
-from pypaimon.common.options.core_options import CoreOptions, ChangelogProducer
+from pypaimon.common.options.core_options import CoreOptions, ChangelogProducer, MergeEngine
 from pypaimon.common.external_path_provider import ExternalPathProvider
 from pypaimon.data.timestamp import Timestamp
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
@@ -347,7 +347,8 @@ class DataWriter(ABC):
         elif file_format == CoreOptions.FILE_FORMAT_MOSAIC:
             self.file_io.write_mosaic(file_path, data, options=self.mosaic_writer_options)
         elif file_format == CoreOptions.FILE_FORMAT_ROW:
-            write_row_file(self.file_io, file_path, data, zstd_level=self.zstd_level)
+            write_row_file(self.file_io, file_path, data, zstd_level=self.zstd_level,
+                           preserve_timestamp_nanos=self.options.merge_engine() == MergeEngine.SPARSE_UPDATE)
         else:
             raise ValueError(f"Unsupported file format: {file_format}")
         return {}, None
@@ -463,7 +464,7 @@ class DataWriter(ABC):
                     value_stats_cols=collector.columns)
 
     def _file_value_stats_collector(self, data, is_changelog=False):
-        fields = (self.table.fields if self.table.is_primary_key_table else
+        fields = (self.table.table_schema.data_file_fields(None) if self.table.is_primary_key_table else
                   PyarrowFieldParser.to_paimon_schema(data.schema))
         return self._value_stats_collector(fields, is_changelog)
 

@@ -19,7 +19,7 @@ from typing import List, Optional
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import ChangelogProducer
+from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
 from pypaimon.schema.arrow_schema import (
     arrow_schemas_compatible, normalize_arrow_strings, normalize_arrow_write_nullability, project_arrow_batch)
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -161,7 +161,10 @@ class PythonTableWrite:
         self._write_partition_bucket_batch(partition, bucket, data)
 
     def write_row(self, row):
-        values_by_name = row_to_named_values(row, self.table.table_schema.fields)
+        values_by_name = self._row_input_values(row)
+        selected = self.file_store_write.write_cols
+        if self._sparse_update():
+            require_columns(values_by_name, selected if selected is not None else self.table.field_names, "write_row")
         require_columns(values_by_name, self.table.partition_keys, "write_row")
         from pypaimon.write.row_kind import skip_write_row
         write_cols = (self.file_store_write.write_cols
@@ -175,6 +178,13 @@ class PythonTableWrite:
             partition, bucket, row, values_by_name
         )
 
+    def _row_input_values(self, row):
+        fields = self.table.table_schema.fields
+        selected = self.file_store_write.write_cols
+        if self._sparse_update() and selected is not None:
+            fields = [self.table.field_dict[name] for name in selected]
+        return row_to_named_values(row, fields)
+
     def _write_partition_bucket_row(
         self, partition, bucket, row, values_by_name
     ):
@@ -185,7 +195,7 @@ class PythonTableWrite:
     def write_pandas(self, dataframe):
         write_cols = self.file_store_write.write_cols
         if write_cols is not None:
-            # Column-subset write (append-only ``with_write_type``): build the
+            # Column-subset write: build the
             # RecordBatch against the subset schema so the input only needs the
             # written columns, mirroring the ``write_arrow`` path.
             pa_schema = self._write_cols_pyarrow_schema(write_cols)
@@ -201,18 +211,28 @@ class PythonTableWrite:
             if col not in self.table_pyarrow_schema.names:
                 raise ValueError(f"Column {col} is not in table schema.")
         full_names = self.table_pyarrow_schema.names
-        # Java preserves the declared append column order in writeCols. PK
-        # writes still require the complete table layout in the Python buffer.
-        full_pk_type = (self.table.is_primary_key_table and len(write_cols) == len(full_names)
+        sparse = self._sparse_update()
+        if sparse:
+            required = set(self.table.primary_keys) | self._write_routing_columns()
+            required.update(field.name for field in self.table.fields
+                            if not field.type.nullable and field.default_value is None)
+            missing = sorted(required.difference(write_cols))
+            if missing:
+                raise ValueError('Sparse-update write type must include required columns: {}'.format(missing))
+        # Preserve the declared order for sparse input rows, even when all fields are supplied.
+        full_pk_type = (not sparse and self.table.is_primary_key_table and len(write_cols) == len(full_names)
                         and set(write_cols) == set(full_names))
         if write_cols == full_names or full_pk_type:
             write_cols = None
-        if self.file_store_write._ever_written:
+        if self.file_store_write._ever_written and not sparse:
             if write_cols == self.file_store_write.write_cols:
                 return self
             raise RuntimeError('with_write_type must be called before any write operation')
         self.file_store_write.write_cols = write_cols
         return self
+
+    def _sparse_update(self):
+        return self.table.is_primary_key_table and self.table.options.merge_engine() == MergeEngine.SPARSE_UPDATE
 
     def with_blob_consumer(self, blob_consumer: BlobConsumer):
         if blob_consumer is not None and not callable(blob_consumer):
@@ -285,7 +305,8 @@ class PythonTableWrite:
             return data
         data = self._normalize_arrow_write_schema(data)
         from pypaimon.write.row_kind import filter_write_batch
-        selected = (self.file_store_write.write_cols if not table.is_primary_key_table else None)
+        selected = (self.file_store_write.write_cols
+                    if not table.is_primary_key_table or self._sparse_update() else None)
         write_cols = selected
         if selected is None:
             write_cols = (self.file_store_write.write_cols

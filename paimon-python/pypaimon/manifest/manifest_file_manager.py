@@ -47,6 +47,7 @@ from pypaimon.table.row.generic_row import (GenericRow,
                                             GenericRowDeserializer,
                                             GenericRowSerializer)
 from pypaimon.table.row.binary_row import BinaryRow
+from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.numeric_utils import java_float_compare
 
 
@@ -377,6 +378,7 @@ class ManifestFileManager:
             fields = []
         else:
             data_field_dict = {f.name: f for f in schema_fields}
+            data_field_dict.setdefault(SpecialFields.SPARSE_UPDATE.name, SpecialFields.SPARSE_UPDATE)
             fields = [data_field_dict[col] for col in file_dict['_VALUE_STATS_COLS']]
         return fields
 

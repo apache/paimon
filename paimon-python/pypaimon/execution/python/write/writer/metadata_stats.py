@@ -206,7 +206,7 @@ class ValueStatsCollector:
                     and isinstance(field.type, AtomicType)
                     and field.type.type.upper().startswith('TIMESTAMP')
                     and PyarrowFieldParser.from_paimon_type(field.type).unit == 'ns'):
-                # The Python ROW encoder stores timestamp values at microsecond precision.
+                # The default Python ROW encoder stores timestamp values at microsecond precision.
                 field_mode = ('counts', None)
             self.modes[field.name] = field_mode
             if field_mode[0] != 'none':

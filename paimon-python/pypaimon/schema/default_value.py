@@ -27,9 +27,11 @@ Python does not parse those forms yet and rejects them explicitly.
 import re
 from calendar import monthrange
 from datetime import time
+from decimal import Context, Decimal, ROUND_HALF_UP
 from typing import Optional
 
 from pypaimon.schema.data_types import AtomicType
+from pypaimon.utils.temporal_utils import _date_to_epoch_day, _local_to_utc_seconds, _signed
 
 _TRUE = {"t", "true", "y", "yes", "1"}
 _FALSE = {"f", "false", "n", "no", "0"}
@@ -80,7 +82,7 @@ _DECIMAL_RE = re.compile(
     r"[+-]?(?:({0}+)(?:\.({0}*))?|\.({0}+))(?:[eE]([+-]?{0}+))?"
     .format(_DECIMAL_DIGIT_CLASS))
 _DECIMAL_SCALE_RE = re.compile(r"\(\s*\d+\s*(?:,\s*(\d+)\s*)?\)")
-_TIMESTAMP_PRECISION_RE = re.compile(r"\(\s*(\d+)\s*\)")
+_SINGLE_TYPE_PARAMETER_RE = re.compile(r"\(\s*(\d+)\s*\)")
 _DEFAULT_TIMESTAMP_PRECISION = 6
 # BinaryStringUtils.fromMillisToTimestamp only handles these precisions.
 _EPOCH_TIMESTAMP_PRECISIONS = {0, 3, 6, 9}
@@ -117,6 +119,36 @@ def validate_default_value(data_type, default_value: Optional[str]) -> None:
 
     ``None`` clears the default and is always accepted.
     """
+    _parse_default_value(data_type, default_value)
+
+
+def convert_default_value(data_type, default_value: Optional[str]):
+    """Return a scalar for an omitted write column using Arrow's physical units."""
+    value = _parse_default_value(data_type, default_value)
+    if default_value is None:
+        return None
+    root = _type_root(data_type.type)
+    if root in ("CHAR", "VARCHAR"):
+        return _resize_string(value, data_type.type, root == "CHAR", " ")
+    if root in _BINARY:
+        value = value.encode("utf-8")
+        return value if root == "BYTES" else _resize_string(value, data_type.type, root == "BINARY", b"\0")
+    if root in ("DECIMAL", "NUMERIC"):
+        return _decimal_value(value, data_type.type)
+    if isinstance(value, tuple):
+        seconds, nanos = value
+        if root == "TIMESTAMP_LTZ":
+            seconds = _local_to_utc_seconds(seconds)
+        precision = _timestamp_precision(data_type.type)
+        # Arrow stores timestamps in seconds, milliseconds, microseconds or nanoseconds.
+        unit_precision = ((precision + 2) // 3) * 3
+        quantum = 10 ** (9 - precision)
+        nanos = nanos // quantum * quantum
+        return seconds * 10 ** unit_precision + nanos // 10 ** (9 - unit_precision)
+    return value
+
+
+def _parse_default_value(data_type, default_value):
     if default_value is None:
         return
     if not isinstance(data_type, AtomicType):
@@ -125,7 +157,7 @@ def validate_default_value(data_type, default_value: Optional[str]) -> None:
             "validates scalar defaults only; ARRAY, MAP and ROW defaults "
             "are not supported.".format(default_value, data_type))
     try:
-        _convert(data_type, _unquote(default_value))
+        return _convert(data_type, _unquote(default_value))
     except Exception as cause:
         raise RuntimeError(
             "Unsupported default value `{}` for type {}".format(
@@ -142,44 +174,66 @@ def _unquote(value: str) -> str:
     return value
 
 
-def _convert(data_type, text: str) -> None:
+def _convert(data_type, text: str):
     root = _type_root(data_type.type)
     if root in _CHARACTER or root in _BINARY:
-        return
+        return text
     if root == "BOOLEAN" or root == "BOOL":
         if text.lower() not in _TRUE and text.lower() not in _FALSE:
             raise ValueError("Cannot parse {!r} as BOOLEAN.".format(text))
-        return
+        return text.lower() in _TRUE
     if root in _INTEGRAL:
-        _parse_integral(text, root)
-        return
+        return _parse_integral(text, root)
     if root in _APPROXIMATE:
-        if _FLOAT_RE.fullmatch(text.strip(_JAVA_TRIM_CHARS)) is None:
+        value = text.strip(_JAVA_TRIM_CHARS)
+        if _FLOAT_RE.fullmatch(value) is None:
             raise ValueError("Invalid floating-point value {}".format(text))
-        return
+        if value[-1] in "fFdD":
+            value = value[:-1]
+        if "0x" in value.lower():
+            try:
+                return float.fromhex(value)
+            except OverflowError:
+                return -float("inf") if value.startswith("-") else float("inf")
+        return float(value)
     if root == "DECIMAL" or root == "NUMERIC":
         _parse_decimal(text, _decimal_scale(data_type.type))
-        return
+        return _decimal_to_ascii(text)
     if root == "DATE":
-        _parse_date(text)
-        return
+        return _parse_date(text)
     if root == "TIME":
-        _parse_time(text)
-        return
+        return _parse_time(text)
     if root == "TIMESTAMP":
         if _JAVA_NUMERIC_RE.fullmatch(text):
-            _parse_integral(text, "BIGINT")
+            epoch = _parse_integral(text, "BIGINT")
             precision = _timestamp_precision(data_type.type)
             if precision not in _EPOCH_TIMESTAMP_PRECISIONS:
                 raise ValueError("Unsupported precision: {}".format(precision))
-            return
-        _parse_timestamp(text)
-        return
+            return epoch
+        return _parse_timestamp(text)
     if root == "TIMESTAMP_LTZ":
-        _parse_timestamp(text)
-        return
+        return _parse_timestamp(text)
     raise RuntimeError(
         "Default value do not support the type of {}".format(data_type))
+
+
+def _resize_string(value, type_name, fixed, pad):
+    match = _SINGLE_TYPE_PARAMETER_RE.search(type_name)
+    length = int(match.group(1)) if match else 1
+    value = value[:length]
+    return value.ljust(length, pad) if fixed else value
+
+
+def _decimal_value(text, type_name):
+    value = Decimal(text)
+    scale = _decimal_scale(type_name)
+    match = re.search(r"\(\s*(\d+)", type_name)
+    precision = int(match.group(1)) if match else 10
+    if value and value.adjusted() >= precision - scale:
+        return None  # Java's Decimal.fromBigDecimal returns null on precision overflow.
+    unit = Decimal((0, (1,), -scale))
+    result = value.quantize(unit, context=Context(prec=precision + 1, rounding=ROUND_HALF_UP))
+    return result if not result or result.adjusted() < precision - scale else None
 
 
 def _type_root(type_name: str) -> str:
@@ -215,7 +269,7 @@ def _decimal_scale(type_name: str) -> int:
 
 
 def _timestamp_precision(type_name: str) -> int:
-    match = _TIMESTAMP_PRECISION_RE.search(type_name)
+    match = _SINGLE_TYPE_PARAMETER_RE.search(type_name)
     if match is None:
         return _DEFAULT_TIMESTAMP_PRECISION
     return int(match.group(1))
@@ -255,10 +309,9 @@ def _parse_decimal(text: str, target_scale: int) -> None:
             "Cannot rescale {} to scale {}".format(text, target_scale))
 
 
-def _parse_date(text: str) -> None:
+def _parse_date(text: str) -> int:
     if _JAVA_NUMERIC_RE.fullmatch(text):
-        _parse_integral(text, "INT")
-        return
+        return _parse_integral(text, "INT")
     # DateTimeUtils.parseDate also accepts year-month and ignores a timestamp's
     # time suffix. Missing month/day components default to January/the first.
     space = text.find(" ")
@@ -274,12 +327,12 @@ def _parse_date(text: str) -> None:
     if not (0 <= year <= 9999 and 1 <= month <= 12
             and 1 <= day <= monthrange(year, month)[1]):
         raise ValueError("Cannot parse {!r} as DATE.".format(text))
+    return _date_to_epoch_day(year, month, day)
 
 
-def _parse_time(text: str) -> None:
+def _parse_time(text: str) -> int:
     if _JAVA_NUMERIC_RE.fullmatch(text):
-        _parse_integral(text, "INT")
-        return
+        return _parse_integral(text, "INT")
     # DateTimeUtils.parseTime splits on ':' and '.' and only requires each
     # component to be a non-negative int. It does not bound hour/minute/second,
     # so '25:00:00' and '12:00:99' are accepted, and an optional '[+-]hh[:mm]'
@@ -288,34 +341,39 @@ def _parse_time(text: str) -> None:
     # '12:30+01:00' the second ':' is the offset's and the minute is '30+01'.
     end = len(text)
     timezone = text.find("-")
+    sign = -1
     if timezone < 0:
         timezone = text.find("+")
+        sign = 1
+    offset = 0
     if timezone >= 0:
         end = timezone
         colon3 = text.find(":", timezone)
         if colon3 < 0:
-            _check_java_int(text[timezone + 1:])
+            offset = _time_component(text[timezone + 1:]) * 60
         else:
-            _check_java_int(text[timezone + 1:colon3])
-            _check_java_int(text[colon3 + 1:])
+            offset = (_time_component(text[timezone + 1:colon3]) * 60
+                      + _time_component(text[colon3 + 1:]))
     colon1 = text.find(":")
     if colon1 < 0:
-        _check_java_int(_java_substring(text, 0, end))
-        return
-    _check_java_int(_java_substring(text, 0, colon1))
+        hour = _time_component(_java_substring(text, 0, end))
+        return _signed((hour * 60 + sign * offset) * 60000, 32)
+    hour = _time_component(text[:colon1])
     colon2 = text.find(":", colon1 + 1)
     if colon2 < 0:
-        _check_java_int(_java_substring(text, colon1 + 1, end))
-        return
-    _check_java_int(_java_substring(text, colon1 + 1, colon2))
+        minute = _time_component(_java_substring(text, colon1 + 1, end))
+        return _signed((hour * 60 + minute + sign * offset) * 60000, 32)
+    minute = _time_component(text[colon1 + 1:colon2])
+    millis = (hour * 60 + minute + sign * offset) * 60000
     dot = text.find(".", colon2)
     if dot < 0:
-        _check_java_int(_java_substring(text, colon2 + 1, end))
-        return
-    _check_java_int(_java_substring(text, colon2 + 1, dot))
-    # parseFraction reads digits and treats anything else as zero, so the
-    # fractional part never fails and may be empty or arbitrarily long.
-    _java_substring(text, dot + 1, end)
+        return _signed(millis + _time_component(_java_substring(text, colon2 + 1, end)) * 1000, 32)
+    millis += _time_component(text[colon2 + 1:dot]) * 1000
+    fraction = _java_substring(text, dot + 1, end).strip(_JAVA_TRIM_CHARS)
+    for digit, multiplier in zip(fraction, (100, 10, 1)):
+        if '0' <= digit <= '9':
+            millis += int(digit) * multiplier
+    return _signed(millis + (len(fraction) > 3 and fraction[3] >= '5'), 32)
 
 
 def _java_substring(text: str, begin: int, end: int) -> str:
@@ -325,31 +383,35 @@ def _java_substring(text: str, begin: int, end: int) -> str:
     return text[begin:end]
 
 
-def _check_java_int(text: str) -> None:
+def _time_component(text: str) -> int:
     """Match ``DateTimeUtils.isInteger``: non-negative and fits in an int."""
     stripped = text.strip(_JAVA_TRIM_CHARS)
     if _UNSIGNED_INTEGER_RE.fullmatch(stripped) is None:
         raise ValueError("Cannot parse {!r} as an integer.".format(text))
-    if int(stripped) > 2147483647:
+    value = int(stripped)
+    if value > _INT_MAX:
         raise ValueError("Value {} is out of range for INT".format(stripped))
+    return value
 
 
-def _parse_timestamp(text: str) -> None:
+def _parse_timestamp(text: str):
     match = _TIMESTAMP_SPACE_RE.match(text) or _TIMESTAMP_T_RE.match(text)
     if match is None:
         raise ValueError("Cannot parse {!r} as TIMESTAMP.".format(text))
     year, month, day, hour, minute, second, fraction = match.groups()
     year, month, day = int(year), int(month), int(day)
     _check_timestamp_date(year, month, day)
+    epoch_day = _date_to_epoch_day(year, month, min(day, monthrange(year, month)[1]))
     if hour is None:
-        return
+        return epoch_day * 86400, 0
     hour, minute, second = int(hour), int(minute), int(second or "0")
     # The SMART resolver reads 24:00 as midnight of the following day.
     if hour == 24 and minute == 0 and second == 0 and not int(fraction or "0"):
         if (year, month, day) == (_MAX_YEAR, 12, 31):
             raise ValueError("Year {} is out of range.".format(year + 1))
-        return
+        return (epoch_day + 1) * 86400, 0
     time(hour, minute, second)
+    return epoch_day * 86400 + hour * 3600 + minute * 60 + second, int((fraction or "").ljust(9, "0"))
 
 
 def _check_timestamp_date(year: int, month: int, day: int) -> None:
