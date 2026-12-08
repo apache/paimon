@@ -272,7 +272,9 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
     @Override
     public CompletableFuture<Optional<ScoredGlobalIndexResult>> visitVectorSearch(
             VectorSearch vectorSearch) {
-        if (ioMeta.rowCount() == 0) {
+        RoaringNavigableMap64 filter = vectorSearch.includeRowIds();
+        // An empty shard-local filter rules out every row before we open the index file.
+        if (ioMeta.rowCount() == 0 || (filter != null && filter.isEmpty())) {
             return CompletableFuture.completedFuture(Optional.empty());
         }
         return CompletableFuture.supplyAsync(() -> searchShard(vectorSearch), executor);
@@ -296,7 +298,9 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
     @Override
     public CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> visitBatchVectorSearch(
             BatchVectorSearch batch) {
-        if (ioMeta.rowCount() == 0) {
+        RoaringNavigableMap64 filter = batch.includeRowIds();
+        // All queries share this shard-local filter, so the whole batch can skip the file.
+        if (ioMeta.rowCount() == 0 || (filter != null && filter.isEmpty())) {
             return CompletableFuture.completedFuture(
                     Collections.nCopies(batch.vectorCount(), Optional.empty()));
         }

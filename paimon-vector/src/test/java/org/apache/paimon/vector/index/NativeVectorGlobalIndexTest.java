@@ -284,6 +284,38 @@ public class NativeVectorGlobalIndexTest {
 
     // =================== Tests that do NOT need native library =====================
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testEmptyRowIdFilterSkipsVectorIndexFile(boolean batch) throws IOException {
+        GlobalIndexIOMeta meta =
+                new GlobalIndexIOMeta(new Path(indexPath, "index"), 100L, 1L, null);
+        GlobalIndexFileReader fileReader =
+                ignored -> {
+                    throw new AssertionError("The index file should not be opened");
+                };
+        RoaringNavigableMap64 filter = new RoaringNavigableMap64();
+        filter.add(0L);
+        try (GlobalIndexReader reader =
+                new OffsetGlobalIndexReader(
+                        new NativeVectorGlobalIndexReader(
+                                fileReader, Collections.singletonList(meta), vectorType, executor),
+                        2L,
+                        2L)) {
+            float[] vector = {1.0f, 0.0f};
+            if (batch) {
+                BatchVectorSearch search =
+                        new BatchVectorSearch(new float[][] {vector, vector}, 1, fieldName)
+                                .withIncludeRowIds(filter);
+                assertThat(reader.visitBatchVectorSearch(search).join())
+                        .containsExactly(Optional.empty(), Optional.empty());
+            } else {
+                VectorSearch search =
+                        new VectorSearch(vector, 1, fieldName).withIncludeRowIds(filter);
+                assertThat(reader.visitVectorSearch(search).join()).isEmpty();
+            }
+        }
+    }
+
     @Test
     public void testMultiVectorArrayRequiresExplicitBuildDimension() {
         DataType type = new ArrayType(new ArrayType(new FloatType()));
