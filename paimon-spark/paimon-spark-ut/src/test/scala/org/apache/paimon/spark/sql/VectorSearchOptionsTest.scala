@@ -63,7 +63,7 @@ class VectorSearchOptionsTest extends PaimonSparkTestBase {
           val searchTable = spy(table)
           when(searchTable.latestSnapshot()).thenReturn(Optional.of(rankedSnapshot))
           val vector = Array(1.0f, 0.0f)
-          val query = """{"match":{"column":"content","terms":"paimon"}}"""
+          val query = """{"match":{"query":"paimon"}}"""
           val scan = PaimonScan(
             searchTable,
             new StructType().add("id", "int"),

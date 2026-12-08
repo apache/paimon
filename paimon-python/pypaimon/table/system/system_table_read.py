@@ -30,6 +30,7 @@ from typing import Any, Iterator, List, Optional, TYPE_CHECKING
 
 import pandas
 import pyarrow
+from pyarrow import dataset as pyarrow_dataset
 
 from pypaimon.common.predicate import Like, Predicate
 from pypaimon.read.split import Split
@@ -43,7 +44,7 @@ if TYPE_CHECKING:  # pragma: no cover - type-only import
 
 
 _PREDICATE_NOT_SUPPORTED = "This predicate is not supported on system tables"
-_STRING_PREDICATES = ("startsWith", "endsWith", "contains", "like")
+_STRING_PREDICATES = ("startsWith", "endsWith", "contains", "like", "notLike")
 
 # Value comparisons (equal / greater-than / is-in / ...) have no PyArrow
 # compute kernel for nested columns such as ``$files.write_cols`` or
@@ -111,8 +112,8 @@ class SystemTableRead:
             # arrow_filter dereferences ``.method`` and would otherwise leak
             # an internal AttributeError.
             raise NotImplementedError(_PREDICATE_NOT_SUPPORTED)
-        has_string_filter = self._validate_filter(predicate) if predicate is not None else False
-        if predicate is not None and not has_string_filter and not predicate_supports_arrow_filter(
+        requires_row_filter = self._validate_filter(predicate) if predicate is not None else False
+        if predicate is not None and not requires_row_filter and not predicate_supports_arrow_filter(
             predicate
         ):
             raise NotImplementedError(_PREDICATE_NOT_SUPPORTED)
@@ -121,13 +122,10 @@ class SystemTableRead:
             return self._empty_table()
 
         row_predicate = None
-        arrow_predicate = None
-        if has_string_filter:
+        if requires_row_filter:
             predicate_fields = predicate_field_names(predicate)
             filter_fields = [f for f in self.system_table.row_type().fields if f.name in predicate_fields]
             row_predicate = rewrite_predicate_indices(predicate, filter_fields)
-        elif predicate is not None:
-            arrow_predicate = predicate.to_arrow()
 
         projected_names = [f.name for f in self.read_type]
         slices: List[pyarrow.Table] = []
@@ -142,8 +140,10 @@ class SystemTableRead:
             # reference columns that are not part of the projection.
             if row_predicate is not None:
                 arrow_table = self._filter_rows(arrow_table, row_predicate, filter_fields)
-            elif arrow_predicate is not None:
-                arrow_table = arrow_table.filter(arrow_predicate)
+            elif predicate is not None:
+                arrow_predicate = predicate.to_arrow(arrow_table.schema)
+                # PyArrow 6 accepts expressions in Dataset scans, not Table.filter.
+                arrow_table = pyarrow_dataset.dataset(arrow_table).to_table(filter=arrow_predicate)
             if projected_names:
                 arrow_table = arrow_table.select(projected_names)
             slices.append(arrow_table)
@@ -190,7 +190,7 @@ class SystemTableRead:
         field_types = {
             f.name: f.type for f in self.system_table.row_type().fields
         }
-        has_string_filter = False
+        requires_row_filter = False
         pending: List[Predicate] = [predicate]
         while pending:
             current = pending.pop()
@@ -199,6 +199,9 @@ class SystemTableRead:
                 continue
             if current.method not in Predicate.testers:
                 raise ValueError("Unsupported predicate method: " + current.method)
+            if current.method == "isNaN":
+                requires_row_filter = True
+                continue
             if current.method in _COMPARISON_NEEDS_SCALAR:
                 continue
             field_type = field_types.get(current.field)
@@ -219,14 +222,15 @@ class SystemTableRead:
                 if not pyarrow.types.is_string(PyarrowFieldParser.from_paimon_type(field_type)):
                     raise NotImplementedError(
                         "String predicates require a string system-table column: " + repr(current.field))
+                pattern_types = (str, type(None)) if current.method == "notLike" else str
                 if (not current.literals or len(current.literals) != 1
-                        or not isinstance(current.literals[0], str)):
+                        or not isinstance(current.literals[0], pattern_types)):
                     raise ValueError("String predicates require a single string literal")
-                if current.method == "like":
+                if current.method in ("like", "notLike") and current.literals[0] is not None:
                     # Validate even when input is empty or another branch matches.
                     Like._sql_like_to_regex(current.literals[0])
-                has_string_filter = True
-        return has_string_filter
+                requires_row_filter = True
+        return requires_row_filter
 
     def _empty_table(self) -> pyarrow.Table:
         target_schema = PyarrowFieldParser.from_paimon_schema(self.read_type)

@@ -51,10 +51,10 @@ docs/
 
 ## Regenerating Config Tables
 
-The 28 HTML config tables in `generated/` are produced by the `paimon-docs` Maven module. To regenerate:
+The `*_configuration.html` tables in `generated/` are produced by the `paimon-docs` Maven module. The generator only runs with the `generate-docs` profile. To regenerate:
 
 ```bash
-cd .. && mvn -pl paimon-docs -am package -DskipTests
+cd .. && mvn package -Pgenerate-docs -pl paimon-docs -nsu -DskipTests -am
 ```
 
 ## Adding a New Page

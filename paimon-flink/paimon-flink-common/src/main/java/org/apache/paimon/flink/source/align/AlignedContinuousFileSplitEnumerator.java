@@ -203,6 +203,7 @@ public class AlignedContinuousFileSplitEnumerator extends ContinuousFileSplitEnu
         currentCheckpointId = Long.MIN_VALUE;
         Long nextSnapshot = lastConsumedSnapshotId == null ? null : lastConsumedSnapshotId + 1;
         scan.notifyCheckpointComplete(nextSnapshot);
+        resetHandledSnapshotCount();
     }
 
     // ------------------------------------------------------------------------

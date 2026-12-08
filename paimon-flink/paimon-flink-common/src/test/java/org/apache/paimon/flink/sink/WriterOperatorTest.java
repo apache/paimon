@@ -144,6 +144,7 @@ public class WriterOperatorTest {
         MetricGroup writerBufferMetricGroup =
                 metricGroup
                         .addGroup("paimon")
+                        .addGroup("database", fileStoreTable.identifier().getDatabaseName())
                         .addGroup("table", tableName)
                         .addGroup("writerBuffer");
 
@@ -471,6 +472,7 @@ public class WriterOperatorTest {
         MetricGroup writerBufferMetricGroup =
                 metricGroup
                         .addGroup("paimon")
+                        .addGroup("database", fileStoreTable.identifier().getDatabaseName())
                         .addGroup("table", tableName)
                         .addGroup("writerBuffer");
 

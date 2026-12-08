@@ -129,6 +129,14 @@ class SystemReadPipelineTest(unittest.TestCase):
         self.assertEqual(3, len(df))
         self.assertEqual(["c1", "c2"], list(df.columns))
 
+    def test_wide_integer_filter_uses_full_schema_before_projection(self):
+        rb = self.table.new_read_builder()
+        pb = rb.new_predicate_builder()
+        predicate = pb.and_predicates([pb.equal('c1', 'a'), pb.less_than('c2', 2 ** 63)])
+        rb.with_filter(predicate).with_projection(['c1'])
+        read, splits = self._splits_and_read(rb)
+        self.assertEqual({'c1': ['a']}, read.to_arrow(splits).to_pydict())
+
     def test_to_record_batch_iterator_yields_batches(self):
         rb = self.table.new_read_builder()
         read, splits = self._splits_and_read(rb)

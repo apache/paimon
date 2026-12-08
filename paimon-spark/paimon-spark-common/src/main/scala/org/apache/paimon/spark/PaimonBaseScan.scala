@@ -80,6 +80,9 @@ abstract class PaimonBaseScan(table: InnerTable)
       throw new UnsupportedOperationException(
         "Cannot push down vector search, hybrid search and full-text search simultaneously.")
     }
+    if (globalSearchCount > 0) {
+      requireSingleSnapshotForIndexSearch(CoreOptions.fromMap(table.options()))
+    }
     pushedVectorSearch
       .map(
         search =>
@@ -188,9 +191,11 @@ abstract class PaimonBaseScan(table: InnerTable)
     paimonMetricsRegistry.buildSparkScanMetrics()
   }
 
-  final protected def ensureNoFullScan(): Unit = ensureNoFullScan(0L)
+  final protected def ensureNoFullScan(): Unit = ensureNoFullScan(0L, inputSplits.nonEmpty)
 
-  final private[spark] def ensureNoFullScan(externallyReadFiles: Long): Unit = {
+  final private[spark] def ensureNoFullScan(
+      externallyReadFiles: Long,
+      hasDataSplits: => Boolean = true): Unit = {
     if (OptionUtils.readAllowFullScan()) {
       return
     }
@@ -200,7 +205,7 @@ abstract class PaimonBaseScan(table: InnerTable)
         val skippedFiles = paimonMetricsRegistry.buildSparkScanMetrics().collectFirst {
           case m: PaimonSkippedTableFilesTaskMetric => m.value
         }
-        if (skippedFiles.exists(_ <= externallyReadFiles)) {
+        if (skippedFiles.exists(_ <= externallyReadFiles) && hasDataSplits) {
           throw new RuntimeException("Full scan is not supported.")
         }
       case _ =>
@@ -216,9 +221,17 @@ object PaimonBaseScan {
       scan: InnerTableScan,
       result: GlobalIndexResult,
       snapshot: Snapshot): InnerTableScan = scan match {
-    case dataEvolution: DataEvolutionBatchScan if snapshot != null =>
+    case dataEvolution: DataEvolutionBatchScan =>
       dataEvolution.withGlobalIndexResult(result, snapshot)
     case _ => scan.withGlobalIndexResult(result)
+  }
+
+  private[spark] def requireSingleSnapshotForIndexSearch(options: CoreOptions): Unit = {
+    require(
+      !options
+        .dataEvolutionEnabled() || options.startupMode() != CoreOptions.StartupMode.INCREMENTAL,
+      "Spark index search requires a single snapshot for Data Evolution tables."
+    )
   }
 
   private[spark] def evalVectorSearch(
@@ -226,6 +239,7 @@ object PaimonBaseScan {
       vectorSearch: VectorSearch,
       pushedPartitionFilters: Seq[PartitionPredicate],
       pushedDataFilters: Seq[Predicate]): GlobalIndexResult = {
+    requireSingleSnapshotForIndexSearch(CoreOptions.fromMap(table.options()))
     evalVectorSearchWithSnapshot(
       table,
       vectorSearch,

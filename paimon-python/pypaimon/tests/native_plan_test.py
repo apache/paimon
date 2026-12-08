@@ -1258,6 +1258,7 @@ class NativePlanTest(unittest.TestCase):
 
     def test_native_plan_branch_resolution(self):
         table = _scan(True, Mock()).table
+        table.table_path = '/native/branch-table'
         table.table_schema = TableSchema(0, [])
         table.options = CoreOptions(Options({}))
         table.current_branch.return_value = 'b1'
@@ -1281,6 +1282,7 @@ class NativePlanTest(unittest.TestCase):
         for loader_type in (FileSystemCatalogLoader, RESTCatalogLoader):
             with self.subTest(loader=loader_type):
                 table = _scan(True, Mock()).table
+                table.table_path = '/native/resolved-table'
                 table.table_schema = TableSchema(0, [], options={'read.batch-size': 32})
                 table.options = CoreOptions(Options(table.table_schema.options))
                 table.catalog_environment.catalog_loader = loader_type(

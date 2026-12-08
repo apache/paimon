@@ -93,6 +93,7 @@ import java.util.SortedMap;
 import java.util.function.BiConsumer;
 import java.util.function.LongConsumer;
 
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PATH;
 import static org.apache.paimon.CoreOptions.QUERY_AUTH_ENABLED;
 
@@ -222,13 +223,6 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         return identifier().getFullName();
     }
 
-    public Identifier identifier() {
-        Identifier identifier = catalogEnvironment.identifier();
-        return identifier == null
-                ? SchemaManager.identifierFromPath(location().toString(), true, currentBranch())
-                : identifier;
-    }
-
     @Override
     public String uuid() {
         if (catalogEnvironment.uuid() != null) {
@@ -331,7 +325,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                 splitGenerator(),
                 nonPartitionFilterConsumer(),
                 store().pathFactory(),
-                name(),
+                identifier(),
                 store().newIndexFileHandler(),
                 dvmetaCache);
     }
@@ -428,6 +422,18 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                     if (!Objects.equals(oldValue, newValue)
                             && !SchemaManager.isUnchangedNormalizedKey(
                                     k, oldValue, newValue, tableSchema)) {
+                        // Every reader and writer must agree on it, otherwise -D records written
+                        // by one job make the merge of the others fail.
+                        if (PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key().equals(k)) {
+                            if (Boolean.parseBoolean(oldValue) != Boolean.parseBoolean(newValue)) {
+                                throw new UnsupportedOperationException(
+                                        String.format(
+                                                "Option '%s' cannot be changed by dynamic options, "
+                                                        + "please use ALTER TABLE instead.",
+                                                k));
+                            }
+                            return;
+                        }
                         SchemaManager.checkAlterTableOption(oldOptions, k, oldValue, newValue);
                     }
                 });
@@ -635,7 +641,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                 options.writeOnly() ? null : CoreOptions.fromMap(options()).consumerExpireTime(),
                 new ConsumerManager(fileIO, path, snapshotManager().branch()),
                 options.snapshotExpireExecutionMode(),
-                name(),
+                identifier(),
                 options.forceCreatingSnapshot(),
                 options.fileOperationThreadNum());
     }
