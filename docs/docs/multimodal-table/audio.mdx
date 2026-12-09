@@ -62,7 +62,8 @@ Payload reuse is local to each file and requires the same source reader/FileIO i
 
 The run index resolves a row to a descriptor without decoding audio. The decoder opens a
 seekable stream restricted to that payload, seeks to `startSample`, and reads `sampleCount`
-frames. Adjacent or overlapping requests share a decode. Seeking uses the original audio
+frames. Adjacent or overlapping requests share a decode and return independently writable
+waveforms. Seeking uses the original audio
 format and decoder; `.audio` does not persist an additional codec seek-point index.
 
 Install `pypaimon[audio]` and declare Python audio columns as `BLOB`:

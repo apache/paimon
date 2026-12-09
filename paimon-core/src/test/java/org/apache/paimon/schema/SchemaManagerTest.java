@@ -611,12 +611,13 @@ public class SchemaManagerTest {
                         "");
         retryArtificialException(() -> manager.createTable(audioSchema));
         retryArtificialException(() -> manager.commitChanges(SchemaChange.dropColumn("audio")));
-        assertThat(manager.latest().get().options())
+        TableSchema afterFirstDrop = retryArtificialException(() -> manager.latest()).get();
+        assertThat(afterFirstDrop.options())
                 .containsEntry(CoreOptions.AUDIO_FRAME_FIELD.key(), "second");
         retryArtificialException(() -> manager.commitChanges(SchemaChange.dropColumn("second")));
-        assertThat(manager.latest().get().options())
-                .doesNotContainKey(CoreOptions.AUDIO_FRAME_FIELD.key());
-        assertThat(manager.latest().get().fieldNames()).containsExactly("id");
+        TableSchema afterLastDrop = retryArtificialException(() -> manager.latest()).get();
+        assertThat(afterLastDrop.options()).doesNotContainKey(CoreOptions.AUDIO_FRAME_FIELD.key());
+        assertThat(afterLastDrop.fieldNames()).containsExactly("id");
     }
 
     @Test

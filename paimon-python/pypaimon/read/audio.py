@@ -25,7 +25,8 @@ def decode_audio_frames(values, *, file_io=None):
     """Decode sample ranges to ``(float32[samples, channels], sample_rate)``.
 
     Accepts AudioFrameDescriptor bytes or BlobRefs. Adjacent/overlapping ranges
-    share one decode; NULLs remain NULL. Install ``pypaimon[audio]`` for WAV/FLAC
+    share one decode but return independently owned waveforms; NULLs remain NULL.
+    Install ``pypaimon[audio]`` for WAV/FLAC
     and other libsndfile formats. This adapter supports audio stream zero only.
     """
     import soundfile as sf
@@ -72,6 +73,6 @@ def decode_audio_frames(values, *, file_io=None):
                 if len(samples) != end - start:
                     raise IOError("Audio decoder returned an incomplete sample range.")
                 for offset, count, index, _ in requests[cursor:stop]:
-                    result[index] = (samples[offset - start:offset - start + count], decoder.samplerate)
+                    result[index] = (samples[offset - start:offset - start + count].copy(), decoder.samplerate)
                 cursor = stop
     return result

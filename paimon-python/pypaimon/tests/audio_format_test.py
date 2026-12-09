@@ -404,3 +404,37 @@ def test_audio_insert_branches_copy_payload_outside_updated_columns(tmp_path, op
         assert descriptor.uri.endswith('.audio')
         with Blob.from_descriptor(UriReader.from_file(table.file_io), descriptor).new_input_stream() as payload:
             assert payload.read() == b'encoded audio'
+
+
+@pytest.mark.execution_defaults
+def test_decoded_table_rows_own_overlapping_and_duplicate_waveforms(tmp_path):
+    sf = pytest.importorskip('soundfile')
+    source = tmp_path / 'source.wav'
+    samples = np.arange(16, dtype='float32').reshape(8, 2) / 16
+    sf.write(str(source), samples, 48000, subtype='FLOAT')
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    table = audio_table(catalog)
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        for i, start in enumerate([0, 2, 0]):
+            writer.write_row(GenericRow([i, frame(table.file_io, source, start, 4)], table.fields))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    source.unlink()
+    calls = []
+    original = sf.SoundFile
+
+    class TrackedDecoder(original):
+        def read(self, frames=-1, **kwargs):
+            calls.append(frames)
+            return super().read(frames, **kwargs)
+
+    with patch.object(sf, 'SoundFile', TrackedDecoder):
+        decoded = decode_audio_frames(read_samples(table)['audio'], file_io=table.file_io)
+    assert calls == [6]
+    decoded[0][0][2, 0] = -99
+    np.testing.assert_array_equal(decoded[1][0], samples[2:6])
+    np.testing.assert_array_equal(decoded[2][0], samples[:4])
