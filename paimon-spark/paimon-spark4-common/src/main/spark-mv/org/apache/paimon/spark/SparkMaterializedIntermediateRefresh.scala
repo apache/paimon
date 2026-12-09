@@ -194,6 +194,9 @@ private[spark] object SparkMaterializedIntermediateRefresh {
               }
 
               // The intermediate snapshot or schema is published independently of the consumer.
+              // Refresh caches separately on success. Failure cleanup attaches any cache refresh
+              // error as suppressed to the original schema-alter or publish exception, which
+              // try/finally could mask.
               val refreshConsumer = PaimonUtils.withFailureCleanup {
                 currentStage = withOutputSchema(catalog, stage, loaded, schema, creating) {
                   schemaAlterInProgress = true
@@ -297,9 +300,9 @@ private[spark] object SparkMaterializedIntermediateRefresh {
     StageVersion(snapshotId, schemaId)
   }
 
-  private def isNewerVersion(left: StageVersion, right: StageVersion): Boolean =
-    left.schemaId > right.schemaId ||
-      left.snapshotId.getOrElse(-1L) > right.snapshotId.getOrElse(-1L)
+  private def coversVersion(target: StageVersion, existing: StageVersion): Boolean =
+    target.schemaId >= existing.schemaId &&
+      target.snapshotId.getOrElse(-1L) >= existing.snapshotId.getOrElse(-1L)
 
   private def beginStageCacheRefresh(
       spark: SparkSession,
@@ -376,7 +379,7 @@ private[spark] object SparkMaterializedIntermediateRefresh {
         val baseline = observed match {
           case Some(target)
               if before == null || existing.baseline == before.baseline ||
-                !isNewerVersion(existing.baseline, target) =>
+                coversVersion(target, existing.baseline) =>
             target
           case _ => existing.baseline
         }

@@ -34,6 +34,7 @@ import org.apache.spark.sql.connector.catalog.{Identifier => SparkIdentifier, St
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.types.{IntegerType, LongType}
 
+import java.lang.reflect.{InvocationTargetException, Proxy}
 import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
 
 import scala.collection.JavaConverters._
@@ -43,6 +44,13 @@ class DataEvolutionMaterializedGroupedTopKTest extends DataEvolutionMaterialized
   private val stageName = "pose_mv__mv_groups"
   private val definition =
     "SELECT g, COUNT(*) AS n FROM events GROUP BY g ORDER BY n DESC, g ASC NULLS LAST LIMIT 2"
+  private val rankedCandidatesQuery =
+    """WITH ranked AS (
+      |  SELECT id, shard, score,
+      |    ROW_NUMBER() OVER (PARTITION BY shard ORDER BY score DESC NULLS FIRST, id) AS rn
+      |  FROM events
+      |)
+      |SELECT id FROM ranked WHERE rn <= 2 ORDER BY score DESC NULLS FIRST, id LIMIT 2""".stripMargin
 
   test("incrementally refresh through a catalog intermediate") {
     withTable("events", "pose_mv", stageName) {
@@ -213,20 +221,81 @@ class DataEvolutionMaterializedGroupedTopKTest extends DataEvolutionMaterialized
     }
   }
 
+  test("invalidate intermediate caches when catalog alter fails after publishing the schema") {
+    val candidatesStage = "pose_mv__mv_candidates"
+    withTable("events", "pose_mv", candidatesStage) {
+      sql(s"""CREATE TABLE events (id INT, shard INT, score INT NOT NULL)
+             |TBLPROPERTIES ($dataEvolutionOptions)""".stripMargin)
+      insertEvents("(1, 1, 20), (2, 1, 10), (3, 2, 1)")
+      createView(rankedCandidatesQuery)
+      val stage = table(candidatesStage)
+      val initialSnapshotId = snapshot(stage).id()
+      val initialSchemaId = stage.schema().id()
+      val catalog = spark.sessionState.catalogManager.catalog("paimon")
+      val failure = new RuntimeException("Injected post-alter failure")
+      val failingPostAlterCatalog = Proxy
+        .newProxyInstance(
+          classOf[StagingTableCatalog].getClassLoader,
+          Array(classOf[StagingTableCatalog]),
+          (_, method, args) => {
+            val result =
+              try {
+                method.invoke(catalog, Option(args).getOrElse(Array.empty[AnyRef]): _*)
+              } catch {
+                case error: InvocationTargetException => throw error.getCause
+              }
+            if (method.getName == "alterTable") throw failure
+            result
+          }
+        )
+        .asInstanceOf[StagingTableCatalog]
+
+      val cachedDerived = sql(s"SELECT id, score FROM $candidatesStage WHERE id = 1").cache()
+      try {
+        assert(cachedDerived.head().getInt(1) == 20)
+        sql(s"CACHE TABLE $candidatesStage")
+        val cachedTable = sql(s"SELECT * FROM $candidatesStage")
+        sql("ALTER TABLE events ALTER COLUMN score TYPE BIGINT")
+        assert(isCachedColumnBuffersLoaded(cachedDerived))
+        assert(isCachedColumnBuffersLoaded(cachedTable))
+
+        val (plan, _) = new Spark4MaterializedViewPlanner().analyze(
+          spark,
+          "paimon",
+          Seq(dbName0),
+          spark.sessionState.sqlParser.parsePlan(rankedCandidatesQuery))
+        val error = intercept[RuntimeException] {
+          SparkMaterializedIntermediateRefresh.bind(
+            spark,
+            plan,
+            failingPostAlterCatalog,
+            SparkIdentifier.of(Array(dbName0), "pose_mv"),
+            creating = false)(table("pose_mv"))
+        }
+        assert(error eq failure)
+        val refreshedStage = table(candidatesStage)
+        assert(snapshot(refreshedStage).id() == initialSnapshotId)
+        assert(refreshedStage.schema().id() > initialSchemaId)
+        assert(!isCachedColumnBuffersLoaded(cachedDerived))
+        assert(!isCachedColumnBuffersLoaded(cachedTable))
+
+        val refreshed = sql(s"SELECT id, score FROM $candidatesStage WHERE id = 1")
+        assert(refreshed.schema("score").dataType == LongType)
+        checkAnswer(refreshed, Row(1, 20L))
+      } finally {
+        cachedDerived.unpersist()
+        sql(s"UNCACHE TABLE IF EXISTS $candidatesStage")
+      }
+    }
+  }
+
   test("retry intermediate cache invalidation when only intermediate schema advances") {
     val candidatesStage = "pose_mv__mv_candidates"
     withTable("events", "pose_mv", candidatesStage) {
       sql(s"""CREATE TABLE events (id INT, shard INT, score INT NOT NULL)
              |TBLPROPERTIES ($dataEvolutionOptions)""".stripMargin)
       insertEvents("(1, 1, 20), (2, 1, 10), (3, 2, 1)")
-      val ranked =
-        """WITH ranked AS (
-          |  SELECT id, shard, score,
-          |    ROW_NUMBER() OVER (PARTITION BY shard ORDER BY score DESC NULLS FIRST, id) AS rn
-          |  FROM events
-          |)
-          |SELECT id FROM ranked WHERE rn <= 2 ORDER BY score DESC NULLS FIRST, id LIMIT 2""".stripMargin
-      createView(ranked)
+      createView(rankedCandidatesQuery)
       val stage = table(candidatesStage)
       val initialStage = snapshot(stage)
       val initialSchemaId = stage.schema().id()
@@ -242,7 +311,7 @@ class DataEvolutionMaterializedGroupedTopKTest extends DataEvolutionMaterialized
         assert(isCachedColumnBuffersLoaded(cachedTable))
 
         sql("ALTER TABLE events ALTER COLUMN score TYPE BIGINT")
-        assertCacheRefreshFailure(ranked)
+        assertCacheRefreshFailure(rankedCandidatesQuery)
         assert(snapshot(stage).id() == initialStage.id())
         val publishedSchemaId = table(candidatesStage).schema().id()
         assert(publishedSchemaId > initialSchemaId)
