@@ -24,7 +24,13 @@ import org.apache.paimon.spark.catalog.SparkBaseCatalog
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.{ResolvedPartitionSpec, ResolvedTable}
 import org.apache.spark.sql.catalyst.plans.logical.{DescribeTablePartition, LogicalPlan}
+import org.apache.spark.sql.connector.catalog.{Column, MetadataColumn, SupportsMetadataColumns, TableCapability}
+import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.{PaimonDescribeTableExec, SparkPlan, SparkStrategy}
+import org.apache.spark.sql.types.StructType
+
+import java.util.{Collections, Map => JMap, Set => JSet}
 
 /**
  * Plans Spark 4.2's `DescribeTablePartition` on a Paimon table with [[PaimonDescribeTableExec]],
@@ -38,7 +44,34 @@ case class Spark42DescribePartitionStrategy(spark: SparkSession) extends SparkSt
           spec: ResolvedPartitionSpec,
           isExtended,
           output) =>
-      PaimonDescribeTableExec(output, catalog, r.identifier, table, Some(spec), isExtended) :: Nil
+      PaimonDescribeTableExec(
+        output,
+        catalog,
+        r.identifier,
+        table,
+        Some(spec),
+        isExtended,
+        tableForDescription = Some(new PartitionDescriptionTable(table))) :: Nil
     case _ => Nil
   }
+}
+
+/** A view of table metadata that keeps Spark's extended description from planning a table scan. */
+private class PartitionDescriptionTable(table: SparkTable) extends SupportsMetadataColumns {
+
+  override def name(): String = table.name
+
+  override def schema(): StructType = table.schema
+
+  override def columns(): Array[Column] = table.columns()
+
+  override def partitioning(): Array[Transform] = table.partitioning
+
+  override def properties(): JMap[String, String] = table.properties
+
+  override def metadataColumns(): Array[MetadataColumn] = table.metadataColumns
+
+  override def constraints(): Array[Constraint] = table.constraints()
+
+  override def capabilities(): JSet[TableCapability] = Collections.emptySet()
 }

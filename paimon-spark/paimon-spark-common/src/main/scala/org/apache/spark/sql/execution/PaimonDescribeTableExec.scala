@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogStatistics, CatalogStorageF
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Literal}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
-import org.apache.spark.sql.connector.catalog.Identifier
+import org.apache.spark.sql.connector.catalog.{Identifier, Table}
 import org.apache.spark.sql.execution.datasources.v2.DescribeTableExec
 import org.apache.spark.sql.types.{StringType, StructType}
 
@@ -50,15 +50,17 @@ case class PaimonDescribeTableExec(
     identifier: Identifier,
     table: SparkTable,
     partitionSpec: Option[ResolvedPartitionSpec],
-    isExtended: Boolean)
+    isExtended: Boolean,
+    tableForDescription: Option[Table] = None)
   extends PaimonLeafV2CommandExec {
 
   override protected def run(): Seq[InternalRow] = {
+    val describeTable = tableForDescription.getOrElse(table)
     val constructor = classOf[DescribeTableExec].getConstructors.head
     val args: Seq[AnyRef] = if (constructor.getParameterTypes.length == 3) {
-      Seq(output, table, java.lang.Boolean.valueOf(isExtended))
+      Seq(output, describeTable, java.lang.Boolean.valueOf(isExtended))
     } else {
-      Seq(output, catalog.name(), identifier, table, java.lang.Boolean.valueOf(isExtended))
+      Seq(output, catalog.name(), identifier, describeTable, java.lang.Boolean.valueOf(isExtended))
     }
     val description = constructor.newInstance(args: _*).asInstanceOf[DescribeTableExec]
     val rows = ArrayBuffer.empty ++= description.executeCollect()
