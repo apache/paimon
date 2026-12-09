@@ -1,10 +1,11 @@
 /*
- * Licensed to the Apache Software Foundation (ASF) under one or more
- * contributor license agreements.  See the NOTICE file distributed with
- * this work for additional information regarding copyright ownership.
- * The ASF licenses this file to you under the Apache License, Version 2.0
- * (the "License"); you may not use this file except in compliance with
- * the License.  You may obtain a copy of the License at
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
  *
  *     http://www.apache.org/licenses/LICENSE-2.0
  *
@@ -20,12 +21,11 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, TopN}
 import org.apache.paimon.schema.TableSchema
+import org.apache.paimon.spark.{PaimonScanBuilder, PaimonSparkTestBase}
 import org.apache.paimon.table.{DelegatedFileStoreTable, FileStoreTable}
 import org.apache.paimon.table.source.{ReadBuilder, StreamTableScan, TableRead, TableScan}
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.{Filter, Range, RowRangeIndex}
-
-import org.apache.paimon.spark.{PaimonScanBuilder, PaimonSparkTestBase}
 
 import org.apache.spark.sql.connector.expressions.{Expression, Literal}
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
@@ -33,6 +33,8 @@ import org.apache.spark.sql.connector.read.SupportsReportStatistics
 import org.apache.spark.sql.types.{DataType, IntegerType}
 
 import java.util.concurrent.atomic.AtomicInteger
+
+import scala.collection.JavaConverters._
 
 /** Wraps a table so that every split planning (scan.plan()) is counted. */
 class ScanPlanCountingTable(wrappedTable: FileStoreTable, val planCount: AtomicInteger)
@@ -56,9 +58,10 @@ class ScanPlanCountingTable(wrappedTable: FileStoreTable, val planCount: AtomicI
   override def switchToBranch(branch: String): FileStoreTable = wrapped.switchToBranch(branch)
 }
 
-/** Delegates everything but counts newScan(), which BaseScan#getInputSplits calls per planning.
-  * Fluent with* methods return this so the chain stays on the wrapper.
-  */
+/**
+ * Delegates everything but counts newScan(), which BaseScan#getInputSplits calls per planning.
+ * Fluent with* methods return this so the chain stays on the wrapper.
+ */
 class ScanPlanCountingReadBuilder(delegate: ReadBuilder, planCount: AtomicInteger)
   extends ReadBuilder {
 
@@ -154,20 +157,27 @@ class ScanPlanCountingReadBuilder(delegate: ReadBuilder, planCount: AtomicIntege
 /** Statistics reporting must not trigger split planning when statistics alone can answer. */
 class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
 
-  private def createTable(commits: Int, analyze: Boolean): FileStoreTable = {
-    sql("""
-          |CREATE TABLE T (a INT, b INT, p STRING) USING PAIMON PARTITIONED BY (p)
-          |""".stripMargin)
+  private def createTable(
+      commits: Int,
+      analyze: Boolean,
+      analyzeColumns: Boolean = true,
+      properties: String = ""): FileStoreTable = {
+    sql(s"""
+           |CREATE TABLE T (a INT, b INT, p STRING) USING PAIMON PARTITIONED BY (p) $properties
+           |""".stripMargin)
     (1 to commits).foreach(i => sql(s"INSERT INTO T VALUES ($i, ${i}0, 'p${i % 2}')"))
     if (analyze) {
-      sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+      if (analyzeColumns) {
+        sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+      } else {
+        sql("ANALYZE TABLE T COMPUTE STATISTICS")
+      }
     }
     loadTable("T")
   }
 
-  private def buildScan(
-      table: FileStoreTable,
-      predicates: Array[SparkPredicate] = Array.empty): (SupportsReportStatistics, AtomicInteger) = {
+  private def buildScan(table: FileStoreTable, predicates: Array[SparkPredicate] = Array.empty)
+      : (SupportsReportStatistics, AtomicInteger) = {
     val planCount = new AtomicInteger()
     val builder = new PaimonScanBuilder(new ScanPlanCountingTable(table, planCount))
     if (predicates.nonEmpty) {
@@ -224,7 +234,9 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
     val table = createTable(commits = 8, analyze = true)
     // A partition filter narrows the scan, so split row counts must be planned again.
     val (scan, planCount) =
-      buildScan(table, Array(new SparkPredicate("=", Array(stringColumn("p"), stringLiteral("p0")))))
+      buildScan(
+        table,
+        Array(new SparkPredicate("=", Array(stringColumn("p"), stringLiteral("p0")))))
 
     val statistics = scan.estimateStatistics()
     assert(planCount.get == 0)
@@ -238,9 +250,8 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
   test("estimateStatistics with a null-check data filter still reports the table row count") {
     val table = createTable(commits = 8, analyze = true)
     // Join planning pushes IsNotNull on join keys; it cannot skip a file unless it is all null.
-    val (scan, planCount) = buildScan(
-      table,
-      Array(new SparkPredicate("IS_NOT_NULL", Array(intColumn("a")))))
+    val (scan, planCount) =
+      buildScan(table, Array(new SparkPredicate("IS_NOT_NULL", Array(intColumn("a")))))
 
     val statistics = scan.estimateStatistics()
     assert(planCount.get == 0)
@@ -266,7 +277,7 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
   }
 
   test("statistics inherited by later writes fall back to split row counts") {
-    val table = createTable(commits = 8, analyze = true)
+    createTable(commits = 8, analyze = true)
     // Writes after ANALYZE inherit the statistics file, so its row count is stale.
     (9 to 16).foreach(i => sql(s"INSERT INTO T VALUES ($i, ${i}0, 'p${i % 2}')"))
     val (scan, planCount) = buildScan(loadTable("T"))
@@ -276,6 +287,75 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
 
     assert(statistics.numRows().isPresent)
     assert(statistics.numRows().getAsLong == 16L)
+    assert(planCount.get == 1)
+  }
+
+  test("estimateStatistics with a partition null check uses the statistics row count") {
+    // Join planning pushes IsNotNull on partition join keys into the partition filters.
+    val table = createTable(commits = 8, analyze = true)
+    val (scan, planCount) =
+      buildScan(table, Array(new SparkPredicate("IS_NOT_NULL", Array(stringColumn("p")))))
+
+    val statistics = scan.estimateStatistics()
+    assert(planCount.get == 0, "estimateStatistics planned splits for a partition null check")
+
+    assert(statistics.numRows().isPresent)
+    // The column null count of the partition field is subtracted from the table row count.
+    assert(statistics.numRows().getAsLong == 8L)
+    assert(statistics.sizeInBytes().isPresent)
+    assert(planCount.get == 0)
+  }
+
+  test("estimateStatistics with a partition null check without column statistics falls back") {
+    val table = createTable(commits = 8, analyze = true, analyzeColumns = false)
+    val (scan, planCount) =
+      buildScan(table, Array(new SparkPredicate("IS_NOT_NULL", Array(stringColumn("p")))))
+
+    val statistics = scan.estimateStatistics()
+    assert(planCount.get == 0)
+
+    assert(statistics.numRows().isPresent)
+    // Without the partition column null count the estimate cannot be corrected.
+    assert(statistics.numRows().getAsLong == 8L)
+    assert(planCount.get == 1)
+  }
+
+  test("estimateStatistics with a creation-time scan falls back to split planning") {
+    val table = createTable(
+      commits = 8,
+      analyze = true,
+      properties = "TBLPROPERTIES ('scan.file-creation-time-millis' = '1')")
+    val (scan, planCount) = buildScan(table)
+
+    val statistics = scan.estimateStatistics()
+    assert(planCount.get == 0)
+
+    assert(statistics.numRows().isPresent)
+    assert(statistics.numRows().getAsLong == 8L)
+    assert(planCount.get == 1)
+  }
+
+  test("estimateStatistics with query authorization falls back to split planning") {
+    val table = createTable(commits = 8, analyze = true)
+    val withAuth = table.copy(Map("query-auth.enabled" -> "true").asJava)
+    val (scan, _) = buildScan(withAuth)
+
+    val statistics = scan.estimateStatistics()
+    // This catalog has no query authorization implementation, so planning splits for the row
+    // count throws; the fallback itself proves the table row count was not used.
+    assertThrows[RuntimeException](statistics.numRows())
+  }
+
+  test("estimateStatistics with a static scan bucket falls back to split planning") {
+    val table =
+      createTable(commits = 8, analyze = true, properties = "TBLPROPERTIES ('scan.bucket' = '0')")
+    val (scan, planCount) = buildScan(table)
+
+    val statistics = scan.estimateStatistics()
+    assert(planCount.get == 0)
+
+    assert(statistics.numRows().isPresent)
+    assert(statistics.numRows().getAsLong == 8L)
     assert(planCount.get == 1)
   }
 

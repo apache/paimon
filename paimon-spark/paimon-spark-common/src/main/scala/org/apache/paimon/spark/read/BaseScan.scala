@@ -21,13 +21,14 @@ package org.apache.paimon.spark.read
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.Snapshot
 import org.apache.paimon.partition.PartitionPredicate
-import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, IsNotNull, LeafPredicate, Predicate, TopN, VectorSearch}
+import org.apache.paimon.partition.PartitionPredicate.{AndPartitionPredicate, DefaultPartitionPredicate}
+import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, IsNotNull, LeafPredicate, Predicate, PredicateBuilder, TopN, VectorSearch}
 import org.apache.paimon.spark.{PaimonBatch, PaimonInputPartition, PaimonNumSplitMetric, PaimonPartitionSizeMetric, PaimonReadBatchTimeMetric, PaimonResultedTableFilesMetric, PaimonResultedTableFilesTaskMetric, PhysicalBucketFilter, SparkTypeUtils}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.spark.schema.PaimonMetadataColumn._
 import org.apache.paimon.spark.util.{OptionUtils, SplitUtils}
 import org.apache.paimon.stats.{Statistics => TableStats}
-import org.apache.paimon.table.{FileStoreTable, SpecialFields, Table}
+import org.apache.paimon.table.{FallbackReadFileStoreTable, FileStoreTable, SpecialFields, Table}
 import org.apache.paimon.table.BlobDescriptorReadUtils
 import org.apache.paimon.table.source.{ReadBuilder, Split}
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil
@@ -39,7 +40,7 @@ import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Batch, Scan, Statistics, SupportsReportStatistics}
 import org.apache.spark.sql.types.StructType
 
-import java.util.OptionalLong
+import java.util.{Optional, OptionalLong}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ListBuffer
@@ -196,15 +197,7 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   }
 
   def estimateStatistics: Statistics = {
-    val paimonStats = table.statistics()
-    // Planning splits resolves the latest snapshot and scans manifests, and the optimizer asks
-    // for statistics of every scan copy, so a whole-table scan answers from table statistics.
-    val tableRowCount: OptionalLong =
-      if (canUseTableRowCount && paimonStats.isPresent) {
-        freshTableRowCount(paimonStats.get)
-      } else {
-        OptionalLong.empty()
-      }
+    val (paimonStats, tableRowCount) = resolveScanStatistics()
     PaimonStatistics(
       () => inputSplits,
       SparkTypeUtils.toPaimonRowType(readSchema()),
@@ -213,17 +206,52 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
       tableRowCount = tableRowCount)
   }
 
-  // Commits after ANALYZE inherit the statistics file, but their writes make the row count stale;
-  // only the ANALYZE commit itself still describes the scan output exactly.
-  private def freshTableRowCount(stats: TableStats): OptionalLong = table match {
-    case fileStoreTable: FileStoreTable =>
+  // Resolve the scanned snapshot once and read the statistics from it; table.statistics() would
+  // resolve the snapshot again, doubling snapshot RPCs and racing concurrent commits.
+  private def resolveScanStatistics(): (Optional[TableStats], OptionalLong) = table match {
+    case fileStoreTable: FileStoreTable if canUseTableRowCount =>
       val snapshot = TimeTravelUtil.tryTravelOrLatest(fileStoreTable)
-      if (snapshot != null && snapshot.commitKind() == Snapshot.CommitKind.ANALYZE) {
-        stats.mergedRecordCount()
+      if (snapshot == null) {
+        (Optional.empty[TableStats](), OptionalLong.empty())
       } else {
-        OptionalLong.empty()
+        val paimonStats = fileStoreTable.store().newStatsFileHandler().readStats(snapshot)
+        // Commits after ANALYZE inherit the statistics file, but their writes make the row count
+        // stale; the ANALYZE commit rewrites no data, so its count still describes the scan.
+        val tableRowCount =
+          if (snapshot.commitKind() == Snapshot.CommitKind.ANALYZE && paimonStats.isPresent) {
+            tableRowCountOf(paimonStats.get)
+          } else {
+            OptionalLong.empty()
+          }
+        (paimonStats, tableRowCount)
       }
-    case _ => OptionalLong.empty()
+    case _ =>
+      (table.statistics(), OptionalLong.empty())
+  }
+
+  // A null-checked partition field reduces the row count by its column null count; without that
+  // statistic the count cannot be corrected, so splits must be planned again.
+  private def tableRowCountOf(stats: TableStats): OptionalLong = {
+    val mergedRecordCount = stats.mergedRecordCount()
+    if (!mergedRecordCount.isPresent) {
+      OptionalLong.empty()
+    } else {
+      nullCheckedPartitionFields match {
+        case Some(fields) if fields.size == 1 =>
+          val colStats = stats.colStats().get(fields.head)
+          if (colStats == null) {
+            OptionalLong.empty()
+          } else {
+            val nullCount = colStats.nullCount()
+            if (!nullCount.isPresent || nullCount.getAsLong < 0) {
+              OptionalLong.empty()
+            } else {
+              OptionalLong.of(Math.max(0L, mergedRecordCount.getAsLong - nullCount.getAsLong))
+            }
+          }
+        case _ => mergedRecordCount
+      }
+    }
   }
 
   // Row-count-affecting pushdown (partition/bucket pruning, limit, TopN, runtime filters, data
@@ -231,7 +259,7 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   // planning cannot skip a file unless it is entirely null, so the table row count stays a safe
   // estimate for them.
   private def canUseTableRowCount: Boolean = {
-    pushedPartitionFilters.isEmpty &&
+    isFullSnapshotScan &&
     pushedBucketFilters.isEmpty &&
     pushedLimit.isEmpty &&
     pushedTopN.isEmpty &&
@@ -239,10 +267,58 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     pushedVectorSearch.isEmpty &&
     pushedHybridSearch.isEmpty &&
     pushedFullTextSearch.isEmpty &&
-    pushedDataFilters.forall(isNullCheck)
+    pushedDataFilters.forall(isNullCheck) &&
+    nullCheckedPartitionFields.exists(_.size <= 1)
   }
 
-  private def isNullCheck(predicate: Predicate): Boolean = predicate match {
+  // The row count describes only a full read of one snapshot; these modes and options narrow or
+  // reinterpret the scan, and query authorization also hides rows.
+  private def isFullSnapshotScan: Boolean = {
+    val mode = coreOptions.startupMode()
+    (mode == CoreOptions.StartupMode.LATEST ||
+      mode == CoreOptions.StartupMode.LATEST_FULL ||
+      mode == CoreOptions.StartupMode.FROM_SNAPSHOT ||
+      mode == CoreOptions.StartupMode.FROM_SNAPSHOT_FULL) &&
+    coreOptions.scanBucket() == null &&
+    !coreOptions.queryAuthEnabled() &&
+    !table.isInstanceOf[FallbackReadFileStoreTable] &&
+    !coreOptions.toConfiguration.getOptional(CoreOptions.SCAN_BOUNDED_WATERMARK).isPresent
+  }
+
+  // None when a partition predicate is not a null check, or null checks name more than one
+  // partition field; such predicates prune partitions and need split row counts.
+  private def nullCheckedPartitionFields: Option[Set[String]] = {
+    val fields = pushedPartitionFilters.map(nullCheckedPartitionField)
+    if (fields.exists(_.isEmpty)) {
+      None
+    } else {
+      Some(fields.flatten.toSet)
+    }
+  }
+
+  private def nullCheckedPartitionField(predicate: PartitionPredicate): Option[String] =
+    predicate match {
+      case and: AndPartitionPredicate =>
+        val fields = and.predicates().asScala.flatMap(nullCheckedPartitionField).toSet
+        if (fields.size == 1) fields.headOption else None
+      case default: DefaultPartitionPredicate => nullCheckedField(default.predicate())
+      case _ => None
+    }
+
+  private def nullCheckedField(predicate: Predicate): Option[String] = {
+    val leaves = PredicateBuilder.splitAnd(predicate).asScala
+    if (leaves.forall(isNullCheck)) {
+      val fields = leaves.collect { case leaf: LeafPredicate => leaf.fieldName() }.toSet
+      if (fields.size == 1) fields.headOption else None
+    } else {
+      None
+    }
+  }
+
+  private def isNullCheck(predicate: Predicate): Boolean =
+    PredicateBuilder.splitAnd(predicate).asScala.forall(isNotNullLeaf)
+
+  private def isNotNullLeaf(predicate: Predicate): Boolean = predicate match {
     case leaf: LeafPredicate => leaf.function().isInstanceOf[IsNotNull]
     case _ => false
   }

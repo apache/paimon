@@ -94,6 +94,28 @@ class PaimonStatisticsTest extends AnyFunSuite {
     assert(statistics.numRows.getAsLong == 4L)
   }
 
+  test("a negative table row count is unknown") {
+    val statistics = PaimonStatistics(
+      () => splits(5L),
+      rowType,
+      rowType,
+      Optional.empty(),
+      tableRowCount = OptionalLong.of(-1L))
+
+    assert(statistics.numRows.getAsLong == 5L)
+  }
+
+  private def splits(rowCounts: Long*): Array[Split] = {
+    rowCounts.map {
+      count =>
+        new Split {
+          override def rowCount(): Long = count
+
+          override def mergedRowCount(): OptionalLong = OptionalLong.empty()
+        }
+    }.toArray
+  }
+
   private def statistics(rowCounts: Long*): PaimonStatistics =
     statistics(OptionalLong.empty(), rowCounts: _*)
 
