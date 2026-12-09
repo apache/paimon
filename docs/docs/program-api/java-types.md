@@ -95,23 +95,9 @@ Predicate filter = PredicateBuilder.and(
         builder.greaterOrEqual(1, 12));
 ```
 
-For `tags ARRAY<ROW<id BIGINT, value STRING>>`, project a child and reuse the array predicates:
-
-```java
-import org.apache.paimon.predicate.Transform;
-
-Transform tagIds = builder.arrayField(table.rowType().getFieldIndex("tags"), "id");
-Predicate tagged = builder.arrayContains(tagIds, 123L);
-```
-
-`arrayContains("tags.id", 123L)` is a shorthand. `arraysOverlap` and `arrayContainsAll`
-accept the same projection and require scalar children. Separate predicates can match different array elements.
-Exact column names take precedence; otherwise the first dot separates the column and child.
-For column names containing dots, use `builder.arrayContains(builder.arrayField(columnIndex, "id"), 123L)`.
-For these predicates, JSON decimal, floating-point, and temporal literals use strings.
-Binary literals use Base64 strings.
-Schema remapping only permits type changes that preserve all source values, such as `INT` to `BIGINT`.
-For other type changes, rebuild the predicate against the read schema.
+For `tags ARRAY<ROW<id BIGINT>>`, use `builder.arrayContains("tags.id", 123L)`.
+`arraysOverlap` and `arrayContainsAll` accept the same paths.
+Separate predicates may match different array elements.
 
 Pass predicates to `ReadBuilder.withFilter`. Enable `TableRead.executeFilter()` when the reader
 must also evaluate them per row; pruning alone can return candidate rows that do not match.
