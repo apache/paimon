@@ -163,7 +163,9 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   }
 
   override def toBatch: Batch = {
+    val charKeyBucketColumn = PaimonMetadataColumn.charKeyBucketColumn(table)
     val metadataColumns = metadataFields.map {
+      case field if field.name == charKeyBucketColumn.name => charKeyBucketColumn
       case field if field.name == PARTITION_COLUMN =>
         // Preserve nested column pruning in both the output struct and its read dependencies.
         PaimonMetadataColumn.PARTITION(field.dataType)

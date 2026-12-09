@@ -19,10 +19,16 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.{CoreOptions, Snapshot}
+import org.apache.paimon.data.{BinaryString, GenericRow}
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.catalyst.analysis.Update
+import org.apache.paimon.spark.commands.UpdatePaimonTableCommand
 
+import org.apache.spark.sql.PaimonUtils.createDataset
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.FunctionIdentifier
+import org.apache.spark.sql.catalyst.expressions.Alias
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Project}
 import org.assertj.core.api.Assertions.{assertThat, assertThatThrownBy}
 
 import scala.concurrent.{Await, Future}
@@ -33,6 +39,151 @@ import scala.util.Random
 abstract class UpdateTableTestBase extends PaimonSparkTestBase {
 
   import testImplicits._
+
+  test("Paimon Update: CHAR primary key self-assignment preserves the stored key") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql(s"""
+                   |CREATE TABLE T (k CHAR(3), v INT)
+                   |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='parquet')
+                   |""".stripMargin)
+      writeWithJavaApi("T", GenericRow.of(BinaryString.fromString("a"), Int.box(10)))
+
+      val bucket = spark.sql("SELECT __paimon_bucket FROM T").head().getInt(0)
+      spark.sql("UPDATE T SET k = k, v = 20 WHERE v = 10")
+      checkAnswer(spark.sql("SELECT k, v, __paimon_bucket FROM T"), Row("a  ", 20, bucket))
+      spark.sql("UPDATE T SET v = 30 WHERE length(k) = 3")
+      withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+        checkAnswer(spark.sql("SELECT k, v, __paimon_bucket FROM T"), Row("a", 30, bucket))
+      }
+    }
+  }
+
+  test("Paimon Update: Parquet writes cannot reconstruct CHAR keys from an older ORC split") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (k CHAR(3), v INT)
+                  |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='orc')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES ('a', 10)")
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('file.format' = 'parquet')")
+      val snapshot = loadTable("T").snapshotManager().latestSnapshotId()
+
+      val function = FunctionIdentifier("raise_error")
+      val registry = spark.sessionState.functionRegistry
+      val originalInfo = registry.lookupFunction(function).get
+      val originalBuilder = registry.lookupFunctionBuilder(function).get
+      try {
+        spark.udf.register("raise_error", (_: String) => "z")
+        assertThatThrownBy(() => spark.sql("UPDATE T SET v = 20").collect())
+          .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+      } finally {
+        registry.registerFunction(function, originalInfo, originalBuilder)
+      }
+      assertThat(loadTable("T").snapshotManager().latestSnapshotId()).isEqualTo(snapshot)
+      checkAnswer(spark.sql("SELECT k, v FROM T"), Row("a  ", 10))
+    }
+  }
+
+  test("Paimon Update: partial struct assignment preserves stored CHAR sibling bytes") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (k CHAR(3), s STRUCT<c: CHAR(3), n: INT>, v INT)
+                  |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='parquet')
+                  |""".stripMargin)
+      writeWithJavaApi(
+        "T",
+        GenericRow.of(
+          BinaryString.fromString("a"),
+          GenericRow.of(BinaryString.fromString("b"), Int.box(10)),
+          Int.box(2)))
+      spark.sql("UPDATE T SET s.n = 5 WHERE v = 2")
+      withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+        checkAnswer(spark.sql("SELECT k, s.c, s.n, v FROM T"), Row("a", "b", 5, 2))
+      }
+    }
+  }
+
+  test("Paimon Update: CHAR guard supports an existing bucket metadata projection") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (k CHAR(3), v INT, __paimon_char_key_bucket INT)
+                  |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='parquet')
+                  |""".stripMargin)
+      writeWithJavaApi("T", GenericRow.of(BinaryString.fromString("a"), Int.box(10), Int.box(42)))
+      spark.sql("UPDATE T SET k = k, v = 20 WHERE __paimon_bucket >= 0")
+      withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+        checkAnswer(spark.sql("SELECT k, v, __paimon_char_key_bucket FROM T"), Row("a", 20, 42))
+      }
+    }
+  }
+
+  test("Paimon Update: a stored CHAR key from legacy Avro remains writable") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (k CHAR(3), v INT)
+                  |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='avro')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES ('a', 10)")
+      val bucket = spark.sql("SELECT __paimon_bucket FROM T").head().getInt(0)
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('file.format' = 'parquet')")
+      spark.sql("UPDATE T SET v = 20")
+      withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+        checkAnswer(spark.sql("SELECT k, v, __paimon_bucket FROM T"), Row("a  ", 20, bucket))
+      }
+    }
+  }
+
+  test("Paimon Update: a legacy key compacted to Parquet must still match its bucket") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (k CHAR(3), v INT)
+                  |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='orc',
+                  |               'write-only'='true', 'num-levels'='2')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES ('a', 10)")
+      spark.sql("INSERT INTO T VALUES ('a', 11)")
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('file.format' = 'parquet')")
+      spark.sql("CALL paimon.sys.compact(table => 'T')")
+      val snapshot = loadTable("T").snapshotManager().latestSnapshotId()
+
+      assertThatThrownBy(() => spark.sql("UPDATE T SET v = 20").collect())
+        .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+      assertThat(loadTable("T").snapshotManager().latestSnapshotId()).isEqualTo(snapshot)
+      checkAnswer(spark.sql("SELECT k, v FROM T"), Row("a  ", 11))
+    }
+  }
+
+  test("Paimon Update: CHAR keys with postpone merge-on-read use the existing scan") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (k CHAR(3), v INT)
+                  |TBLPROPERTIES ('primary-key'='k', 'bucket'='-2', 'file.format'='parquet',
+                  |               'postpone.batch-write-fixed-bucket'='true',
+                  |               'postpone.default-bucket-num'='8')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES ('a', 10)")
+      withSparkSQLConf("spark.paimon.postpone.merge-on-read" -> "true") {
+        val sessionState = spark.sessionState
+        val plan = sessionState.sqlParser.parsePlan("UPDATE T SET v = 20")
+        val command =
+          sessionState.executePlan(plan).analyzed.asInstanceOf[UpdatePaimonTableCommand]
+        val output = command.alignedExpressions.map {
+          case (value, attr) =>
+            Alias(value, attr.name)()
+        }
+        val updated =
+          createDataset(spark, Project(output, Filter(command.condition, command.relation)))
+        checkAnswer(updated, Row("a  ", 20))
+      }
+    }
+  }
 
   test(s"Paimon Update: append-only table") {
     spark.sql(s"""

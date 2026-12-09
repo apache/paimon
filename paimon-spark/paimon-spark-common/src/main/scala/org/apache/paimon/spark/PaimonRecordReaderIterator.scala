@@ -20,6 +20,8 @@ package org.apache.paimon.spark
 
 import org.apache.paimon.data.{BinaryString, GenericRow, InternalRow => PaimonInternalRow, JoinedRow}
 import org.apache.paimon.fs.Path
+import org.apache.paimon.io.DataFileMeta
+import org.apache.paimon.io.DataFilePathFactory
 import org.apache.paimon.reader.{FileRecordIterator, RecordReader, ScoreRecordIterator, ScoreRecordReader}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.{PATH_AND_INDEX_META_COLUMNS, VECTOR_SEARCH_META_COLUMN_NAMES}
@@ -31,6 +33,8 @@ import org.apache.spark.sql.PaimonUtils
 
 import java.io.IOException
 import java.util.concurrent.TimeUnit.NANOSECONDS
+
+import scala.collection.JavaConverters._
 
 case class PaimonRecordReaderIterator(
     reader: RecordReader[PaimonInternalRow],
@@ -64,6 +68,20 @@ case class PaimonRecordReaderIterator(
     }
 
   private val needMetadata = metadataColumns.nonEmpty
+  private lazy val charKeyBucket: Integer = {
+    def preservesCharKeys(files: java.util.List[DataFileMeta]): Boolean =
+      files.asScala.forall(
+        file => {
+          val format = DataFilePathFactory.formatIdentifier(file.fileName())
+          format == "parquet" || format == "avro"
+        })
+    Splits.underlying(split) match {
+      case dataSplit: DataSplit if preservesCharKeys(dataSplit.dataFiles()) => dataSplit.bucket()
+      case chainSplit: ChainSplit if preservesCharKeys(chainSplit.dataFiles()) =>
+        chainSplit.bucket()
+      case _ => null
+    }
+  }
   private val needPathAndIndexMetadata =
     metadataColumns.exists(c => PATH_AND_INDEX_META_COLUMNS.contains(c.name))
   private val needVectorSearchMetadata = reader.isInstanceOf[ScoreRecordReader[_]] &&
@@ -196,6 +214,8 @@ case class PaimonRecordReaderIterator(
             metadataRow.setField(index, partitionRow.get.replaceRow(dataRow))
           case PaimonMetadataColumn.BUCKET_COLUMN =>
             metadataRow.setField(index, bucketMetadata.get)
+          case _ if metadataColumn.id == PaimonMetadataColumn.CHAR_KEY_BUCKET.id =>
+            metadataRow.setField(index, charKeyBucket)
         }
     }
   }

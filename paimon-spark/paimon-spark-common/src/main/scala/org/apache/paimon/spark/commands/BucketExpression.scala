@@ -18,8 +18,13 @@
 
 package org.apache.paimon.spark.commands
 
+import org.apache.paimon.CoreOptions
 import org.apache.paimon.CoreOptions.BucketFunctionType
+import org.apache.paimon.bucket.BucketFunction
+import org.apache.paimon.data.serializer.InternalRowSerializer
+import org.apache.paimon.spark.{SparkInternalRowWrapper, SparkTypeUtils}
 import org.apache.paimon.spark.catalog.functions.PaimonFunctions
+import org.apache.paimon.types.RowType
 
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow => SparkInternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FunctionBuilder
@@ -27,7 +32,7 @@ import org.apache.spark.sql.catalyst.analysis.FunctionRegistryBase
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExpressionInfo, Literal, SpecificInternalRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
-import org.apache.spark.sql.types.{DataType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, IntegerType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -80,6 +85,33 @@ case class FixedBucketExpression(_children: Seq[Expression])
   }
 
   override def canEqual(that: Any): Boolean = false
+}
+
+/** Hashes the stored key using the table's declared bucket key types and configuration. */
+private[spark] case class StoredKeyBucket(
+    children: Seq[Expression],
+    keyType: RowType,
+    options: CoreOptions)
+  extends Expression
+  with CodegenFallback {
+
+  @transient private lazy val function = BucketFunction.create(options, keyType)
+  @transient private lazy val serializer = new InternalRowSerializer(keyType)
+  @transient private lazy val sparkRow = new SpecificInternalRow(children.map(_.dataType))
+  @transient private lazy val paimonRow =
+    new SparkInternalRowWrapper(SparkTypeUtils.fromPaimonRowType(keyType), children.size)
+
+  override def nullable: Boolean = false
+
+  override def dataType: DataType = IntegerType
+
+  override def eval(input: SparkInternalRow): Int = {
+    children.zipWithIndex.foreach { case (key, index) => sparkRow.update(index, key.eval(input)) }
+    function.bucket(serializer.toBinaryRow(paimonRow.replace(sparkRow)), options.bucket())
+  }
+
+  override protected def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): Expression =
+    copy(children = newChildren)
 }
 
 object BucketExpression {

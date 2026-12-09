@@ -19,12 +19,20 @@
 package org.apache.paimon.spark.catalyst.analysis
 
 import org.apache.paimon.spark.SparkTable
+import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.catalyst.optimizer.OptimizeMetadataOnlyDeleteFromPaimonTable
-import org.apache.paimon.table.{FileStoreTable, Table}
+import org.apache.paimon.spark.commands.StoredKeyBucket
+import org.apache.paimon.spark.schema.PaimonMetadataColumn.charKeyBucketColumn
+import org.apache.paimon.table.{BucketMode, FileStoreTable, Table}
 
-import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, BinaryExpression, EqualTo, Expression, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{Assignment, MergeIntoTable, UpdateTable}
+import org.apache.spark.sql.catalyst.{FunctionIdentifier, SQLConfHelper}
+import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, BinaryExpression, Cast, EqualTo, Expression, ExprId, If, IsNotNull, Literal, OuterReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{Assignment, LogicalPlan, MergeIntoTable, Project, UpdateTable}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.paimon.shims.SparkShimLoader
+
+import scala.collection.JavaConverters._
 
 trait RowLevelHelper extends SQLConfHelper {
 
@@ -107,5 +115,115 @@ trait RowLevelHelper extends SQLConfHelper {
     shouldFallbackToV1(table) ||
     !m.rewritable ||
     !m.aligned
+  }
+
+  /**
+   * Rewrites references to the attributes of `from` into the positionally matching attributes of
+   * `to`. Both come from the same table, so they line up 1:1; attributes that already share an
+   * exprId (every non-CHAR column) are left alone.
+   */
+  protected def relationAttributeRewriter(
+      from: Seq[Attribute],
+      to: Seq[Attribute]): Expression => Expression = {
+    require(
+      from.size == to.size,
+      s"Table output ${from.mkString(", ")} does not line up with relation output " +
+        s"${to.mkString(", ")}.")
+    val mapping: Map[ExprId, Attribute] = from
+      .zip(to)
+      .collect { case (f, t) if f.exprId != t.exprId => f.exprId -> t }
+      .toMap
+    ExpressionHelper.rewriteAttributes(mapping)
+  }
+
+  /**
+   * The analyzer reads a CHAR column of `target` through a `readSidePadding` Project over
+   * `relation`, but a V1 command plans on `relation` and reads the stored value. Maps both the
+   * Project's attribute and the relation's attribute of each such column to its padded value.
+   * Partition columns are padded too, as the stored partition value may lack the padding; a padded
+   * condition does not convert to a Paimon predicate, so it does not prune partitions.
+   */
+  protected def readSidePaddedColumns(
+      target: LogicalPlan,
+      relation: DataSourceV2Relation): Map[ExprId, Expression] =
+    EliminateSubqueryAliases(target) match {
+      case Project(projectList, child) if child eq relation =>
+        projectList
+          .zip(relation.output)
+          .zip(target.output)
+          .flatMap {
+            case ((alias: Alias, attr), qualified) =>
+              val padded = alias.child.transform {
+                case a: AttributeReference if a.exprId == attr.exprId =>
+                  a.withQualifier(qualified.qualifier)
+              }
+              Seq(alias.exprId -> padded, attr.exprId -> padded)
+            case _ => Nil
+          }
+          .toMap
+      case _ => Map.empty
+    }
+
+  /**
+   * Replaces each reference to a key of `padded` with its padded value, outer references in
+   * subqueries included. Apply it to what a statement reads: not to assignment keys, and before
+   * alignment adds the unassigned columns, which keep their stored values.
+   */
+  protected def padReads(padded: Map[ExprId, Expression])(expression: Expression): Expression = {
+    def padOuterReferences(plan: LogicalPlan): LogicalPlan = plan.transform {
+      case p =>
+        p.transformExpressionsUp {
+          case OuterReference(attr) if padded.contains(attr.exprId) =>
+            padded(attr.exprId).transform { case a: AttributeReference => OuterReference(a) }
+        }
+    }
+
+    def pad(e: Expression): Expression = e match {
+      case attr: AttributeReference => padded.getOrElse(attr.exprId, attr)
+      case subquery: SubqueryExpression => subquery.withNewPlan(padOuterReferences(subquery.plan))
+      case other => other.mapChildren(pad)
+    }
+
+    if (padded.isEmpty) expression else pad(expression)
+  }
+
+  protected def parquetKeyCheck(
+      relation: DataSourceV2Relation,
+      table: FileStoreTable): (DataSourceV2Relation, Expression) = {
+    val name = charKeyBucketColumn(table).name
+    val (scan, bucket) = relation.output.find(_.name == name) match {
+      case Some(existing) => (relation, existing)
+      case None =>
+        val attr = relation.metadataOutput.find(_.name == name).get
+        val withBucket = SparkShimLoader.shim.copyDataSourceV2Relation(
+          relation,
+          relation.table,
+          relation.output :+ attr)
+        (withBucket, attr)
+    }
+    val check = if (table.bucketMode() == BucketMode.HASH_FIXED) {
+      // Compaction can preserve a file's original bucket while rewriting a historical ORC
+      // key with its trailing spaces already removed by the reader.
+      val keys = table
+        .schema()
+        .bucketKeys()
+        .asScala
+        .map(name => relation.output.find(_.name == name).get)
+        .toSeq
+      EqualTo(
+        bucket,
+        StoredKeyBucket(keys, table.schema().logicalBucketKeyType(), table.coreOptions()))
+    } else {
+      IsNotNull(bucket)
+    }
+    (scan, check)
+  }
+
+  protected def requireParquetCharKey(check: Expression, value: Expression): Expression = {
+    val error = FunctionRegistry.builtin.lookupFunction(
+      FunctionIdentifier("raise_error"),
+      Seq(Literal(
+        "Cannot preserve the stored CHAR primary key: unsupported file format or mismatched bucket.")))
+    If(check, value, Cast(error, value.dataType))
   }
 }

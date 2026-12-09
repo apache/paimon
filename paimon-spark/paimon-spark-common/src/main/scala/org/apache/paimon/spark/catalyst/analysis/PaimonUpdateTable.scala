@@ -20,13 +20,15 @@ package org.apache.paimon.spark.catalyst.analysis
 
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.{UpdatePaimonDataEvolutionTableCommand, UpdatePaimonTableCommand}
+import org.apache.paimon.spark.schema.PaimonMetadataColumn.parquetCharPrimaryKeys
 import org.apache.paimon.table.FileStoreTable
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, ExprId, OuterReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, LogicalPlan, UpdateTable}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 
 import scala.collection.JavaConverters._
@@ -112,7 +114,12 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
                     v1Condition,
                     alignedExpressions)
                 } else {
-                  UpdatePaimonTableCommand(relation, paimonTable, v1Condition, alignedExpressions)
+                  val charKeys = parquetCharPrimaryKeys(paimonTable)
+                  if (charKeys.isEmpty) {
+                    UpdatePaimonTableCommand(relation, paimonTable, v1Condition, alignedExpressions)
+                  } else {
+                    preserveParquetKeys(u, relation, paimonTable, charKeys, toRelationAttributes)
+                  }
                 }
               }
 
@@ -123,35 +130,43 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
     }
   }
 
-  /**
-   * Rewrites references to the attributes of `from` into the positionally matching attributes of
-   * `to`. Both come from the same table, so they line up 1:1; attributes that already share an
-   * exprId (every non-CHAR column) are left alone.
-   */
-  private def relationAttributeRewriter(
-      from: Seq[Attribute],
-      to: Seq[Attribute]): Expression => Expression = {
-    require(
-      from.size == to.size,
-      s"UPDATE table output ${from.mkString(", ")} does not line up with relation output " +
-        s"${to.mkString(", ")}.")
-    val mapping: Map[ExprId, Attribute] = from
-      .zip(to)
-      .collect { case (f, t) if f.exprId != t.exprId => f.exprId -> t }
-      .toMap
-    if (mapping.isEmpty) {
-      identity
-    } else {
-      expression =>
-        expression.transform {
-          case attr: AttributeReference if mapping.contains(attr.exprId) => mapping(attr.exprId)
-          case subquery: SubqueryExpression =>
-            // A correlated subquery refers to the outer row through OuterReference.
-            subquery.withNewPlan(subquery.plan.transformAllExpressions {
-              case OuterReference(attr) if mapping.contains(attr.exprId) =>
-                OuterReference(mapping(attr.exprId))
-            })
+  private def preserveParquetKeys(
+      update: UpdateTable,
+      relation: DataSourceV2Relation,
+      table: FileStoreTable,
+      charKeys: Set[String],
+      toRelation: Expression => Expression): UpdatePaimonTableCommand = {
+    val padded = readSidePaddedColumns(update.table, relation)
+    val dataKeys = charKeys -- table.partitionKeys().asScala
+    val (scan, keyCheck) =
+      if (dataKeys.nonEmpty) parquetKeyCheck(relation, table)
+      else (relation, TrueLiteral)
+    val pad = padReads(padded) _
+    val assignments = update.assignments.map(a => a.copy(value = pad(a.value)))
+    val aligned = PaimonAssignmentUtils.alignUpdateAssignments(
+      update.table.output,
+      assignments,
+      fromStar = false,
+      mergeSchemaEnabled = false)
+    val expressions = aligned.zip(relation.output).map {
+      case (assignment, attr) =>
+        val value = if (dataKeys.contains(attr.name)) {
+          // UPDATE validation has already ruled out changing primary keys. Read the key as
+          // stored so both the write key and its bucket match the row read by the scan.
+          requireParquetCharKey(keyCheck, attr)
+        } else if (
+          charKeys.contains(attr.name) || assignment.key.semanticEquals(assignment.value)
+        ) {
+          attr
+        } else {
+          toRelation(assignment.value)
         }
+        (value, attr)
     }
+    UpdatePaimonTableCommand(
+      scan,
+      table,
+      toRelation(pad(update.condition.getOrElse(TrueLiteral))),
+      expressions)
   }
 }

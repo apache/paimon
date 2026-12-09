@@ -479,8 +479,8 @@ object PaimonOutputResolver extends SQLConfHelper {
   }
 
   // Inlined `CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY` — the constant is
-  // `private[sql]` but stable across Spark 3.2–4.1.
-  private val CHAR_VARCHAR_TYPE_STRING_KEY = "__CHAR_VARCHAR_TYPE_STRING"
+  // `private[sql]` but stable across Spark 3.2–4.3.
+  private[analysis] val CHAR_VARCHAR_TYPE_STRING_KEY = "__CHAR_VARCHAR_TYPE_STRING"
 
   // Mirrors `CharVarcharUtils.cleanMetadata` (public only in 4.1). Strips the read-side marker
   // before metadata reaches a Write-side Alias.
