@@ -109,6 +109,7 @@ accept the same projection and require scalar children. Separate predicates can 
 Exact column names take precedence; otherwise the first dot separates the column and child.
 For column names containing dots, use `builder.arrayContains(builder.arrayField(columnIndex, "id"), 123L)`.
 For these predicates, JSON decimal, floating-point, and temporal literals use strings.
+Binary literals use Base64 strings.
 Schema remapping only permits type changes that preserve all source values, such as `INT` to `BIGINT`.
 For other type changes, rebuild the predicate against the read schema.
 

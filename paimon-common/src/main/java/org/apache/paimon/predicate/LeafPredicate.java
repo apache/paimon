@@ -93,20 +93,15 @@ public class LeafPredicate implements Predicate {
     public LeafPredicate(Transform transform, LeafFunction function, List<Object> literals) {
         this.transform = transform;
         this.function = function;
-        if (transform instanceof ArrayFieldTransform && literals != null) {
+        if (transform instanceof ArrayFieldTransform) {
             DataType literalType = function.literalType(transform.outputType());
-            if (function instanceof ArrayContains
-                    || function instanceof ArraysOverlap
-                    || function instanceof ArrayContainsAll) {
-                checkArgument(
-                        TypeCheckUtils.isComparable(literalType),
-                        "Array field membership requires a scalar child, got %s",
-                        literalType);
-            }
-            this.literals = new ArrayList<>(literals.size());
-            for (Object literal : literals) {
-                this.literals.add(
-                        PredicateBuilder.normalizeArrayFieldLiteral(literalType, literal));
+            validateArrayFieldMembership(function, literalType);
+            this.literals = literals == null ? null : new ArrayList<>(literals.size());
+            if (literals != null) {
+                for (Object literal : literals) {
+                    this.literals.add(
+                            PredicateBuilder.normalizeArrayFieldLiteral(literalType, literal));
+                }
             }
         } else {
             this.literals = literals;
@@ -124,6 +119,9 @@ public class LeafPredicate implements Predicate {
             @JsonProperty(FIELD_FUNCTION) LeafFunction function,
             @JsonProperty(FIELD_LITERALS) List<Object> literals) {
         DataType literalType = function.literalType(transform.outputType());
+        if (transform instanceof ArrayFieldTransform) {
+            validateArrayFieldMembership(function, literalType);
+        }
         List<Object> convertedLiterals;
         if (transform instanceof ArrayFieldTransform && literals != null) {
             convertedLiterals = new ArrayList<>(literals.size());
@@ -139,6 +137,17 @@ public class LeafPredicate implements Predicate {
             convertedLiterals = deserializeLiterals(literalType, literals);
         }
         return new LeafPredicate(transform, function, convertedLiterals);
+    }
+
+    private static void validateArrayFieldMembership(LeafFunction function, DataType literalType) {
+        if (function instanceof ArrayContains
+                || function instanceof ArraysOverlap
+                || function instanceof ArrayContainsAll) {
+            checkArgument(
+                    TypeCheckUtils.isComparable(literalType),
+                    "Array field membership requires a scalar child, got %s",
+                    literalType);
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -515,16 +524,18 @@ public class LeafPredicate implements Predicate {
                         literal instanceof String,
                         "ARRAY_FIELD temporal JSON literal must be a string");
                 // Check the epoch range before Timestamp's millisecond conversion can overflow.
-                ((LocalDateTime) parseJsonLiteral(type, literal))
-                        .toInstant(ZoneOffset.UTC)
-                        .toEpochMilli();
-                break;
+                LocalDateTime timestamp = (LocalDateTime) parseJsonLiteral(type, literal);
+                timestamp.toInstant(ZoneOffset.UTC).toEpochMilli();
+                return PredicateBuilder.normalizeArrayFieldLiteral(
+                        type, PredicateBuilder.convertJavaObject(type, timestamp));
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
                 checkArgument(
                         literal instanceof String,
                         "ARRAY_FIELD temporal JSON literal must be a string");
-                ((Instant) parseJsonLiteral(type, literal)).toEpochMilli();
-                break;
+                Instant instant = (Instant) parseJsonLiteral(type, literal);
+                instant.toEpochMilli();
+                return PredicateBuilder.normalizeArrayFieldLiteral(
+                        type, PredicateBuilder.convertJavaObject(type, instant));
             default:
                 break;
         }

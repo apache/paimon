@@ -29,6 +29,8 @@ import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
 
+import java.io.IOException;
+import java.io.ObjectInputStream;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -41,10 +43,14 @@ public class ArrayFieldTransform implements Transform {
     public static final String NAME = "ARRAY_FIELD";
     private final FieldRef fieldRef;
     private final int fieldId;
+    private transient DataType outputType;
+    private transient int elementFieldCount;
+    private transient InternalRow.FieldGetter fieldGetter;
 
     @JsonCreator
     public ArrayFieldTransform(
             @JsonProperty("fieldRef") FieldRef fieldRef, @JsonProperty("fieldId") int fieldId) {
+        checkArgument(fieldRef != null, "fieldRef cannot be null");
         this.fieldRef = fieldRef;
         this.fieldId = fieldId;
         checkArgument(
@@ -52,8 +58,7 @@ public class ArrayFieldTransform implements Transform {
                         && ((ArrayType) fieldRef.type()).getElementType() instanceof RowType,
                 "Expected ARRAY<ROW>, got %s",
                 fieldRef.type());
-        checkArgument(
-                elementType().containsField(fieldId), "Unknown array child field id %s", fieldId);
+        initialize();
     }
 
     @JsonProperty("fieldRef")
@@ -70,6 +75,21 @@ public class ArrayFieldTransform implements Transform {
         return (RowType) ((ArrayType) fieldRef.type()).getElementType();
     }
 
+    private void initialize() {
+        RowType element = elementType();
+        checkArgument(element.containsField(fieldId), "Unknown array child field id %s", fieldId);
+        int position = element.getFieldIndexByFieldId(fieldId);
+        DataType childType = element.getTypeAt(position);
+        outputType = new ArrayType(fieldRef.type().isNullable(), childType.nullable());
+        elementFieldCount = element.getFieldCount();
+        fieldGetter = InternalRowUtils.createNullCheckingFieldGetter(childType, position);
+    }
+
+    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+        initialize();
+    }
+
     @Override
     public String name() {
         return NAME;
@@ -82,8 +102,7 @@ public class ArrayFieldTransform implements Transform {
 
     @Override
     public DataType outputType() {
-        return new ArrayType(
-                fieldRef.type().isNullable(), elementType().getField(fieldId).type().nullable());
+        return outputType;
     }
 
     @Override
@@ -92,14 +111,11 @@ public class ArrayFieldTransform implements Transform {
             return null;
         }
         InternalArray array = row.getArray(fieldRef.index());
-        RowType element = elementType();
-        int position = element.getFieldIndexByFieldId(fieldId);
-        DataType childType = element.getField(fieldId).type();
         Object[] values = new Object[array.size()];
         for (int i = 0; i < values.length; i++) {
             if (!array.isNullAt(i)) {
-                InternalRow child = array.getRow(i, element.getFieldCount());
-                values[i] = InternalRowUtils.get(child, position, childType);
+                InternalRow child = array.getRow(i, elementFieldCount);
+                values[i] = fieldGetter.getFieldOrNull(child);
             }
         }
         return new GenericArray(values);

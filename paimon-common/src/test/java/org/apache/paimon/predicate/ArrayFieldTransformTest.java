@@ -50,6 +50,87 @@ class ArrayFieldTransformTest {
             new PredicateBuilder(RowType.of(DataTypes.ARRAY(element)));
 
     @Test
+    void rejectsMissingArrayFieldReference() {
+        assertThatThrownBy(() -> new ArrayFieldTransform(null, 10))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fieldRef");
+        assertThatThrownBy(
+                        () ->
+                                JsonSerdeUtil.fromJson(
+                                        "{\"name\":\"ARRAY_FIELD\",\"fieldId\":10}",
+                                        Transform.class))
+                .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasStackTraceContaining("fieldRef");
+    }
+
+    @Test
+    void reusesOutputTypeAndRestoresAccessorsAfterSerialization() throws Exception {
+        RowType rows =
+                RowType.of(
+                        new DataField(11, "value", DataTypes.STRING()),
+                        new DataField(10, "id", DataTypes.INT().notNull()));
+        ArrayFieldTransform projection =
+                new ArrayFieldTransform(new FieldRef(0, "tags", DataTypes.ARRAY(rows)), 10);
+        GenericRow row =
+                GenericRow.of(
+                        new GenericArray(
+                                new Object[] {
+                                    GenericRow.of(null, 7), null, GenericRow.of(null, null)
+                                }));
+        Transform coldCopy = InstantiationUtil.clone(projection);
+        for (Transform transform : Arrays.asList(projection, coldCopy)) {
+            DataType outputType = transform.outputType();
+            for (int i = 0; i < 3; i++) {
+                assertThat(transform.outputType()).isSameAs(outputType);
+                assertThat(((GenericArray) transform.transform(row)).toObjectArray())
+                        .containsExactly(7, null, null);
+            }
+            Transform warmCopy = InstantiationUtil.clone(transform);
+            assertThat(warmCopy.outputType()).isEqualTo(outputType);
+            assertThat(((GenericArray) warmCopy.transform(row)).toObjectArray())
+                    .containsExactly(7, null, null);
+            assertThat(warmCopy.transform(GenericRow.of((Object) null))).isNull();
+            assertThat(JsonSerdeUtil.toFlatJson(warmCopy))
+                    .isEqualTo(JsonSerdeUtil.toFlatJson(transform));
+        }
+    }
+
+    @Test
+    void rejectsCompositeMembershipBeforeDecodingJsonLiterals() {
+        for (DataType child :
+                new DataType[] {
+                    RowType.of(DataTypes.INT()),
+                    DataTypes.ARRAY(DataTypes.INT()),
+                    DataTypes.MAP(DataTypes.INT(), DataTypes.STRING())
+                }) {
+            Transform transform =
+                    new PredicateBuilder(arrayFieldType(child)).arrayField(0, "value");
+            for (LeafFunction function :
+                    Arrays.asList(
+                            ArrayContains.INSTANCE,
+                            ArraysOverlap.INSTANCE,
+                            ArrayContainsAll.INSTANCE)) {
+                assertThatThrownBy(() -> new LeafPredicate(transform, function, null))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("scalar child");
+                for (String literals : Arrays.asList("[{}]", "[null]", "null")) {
+                    String json =
+                            "{\"kind\":\"LEAF\",\"transform\":"
+                                    + JsonSerdeUtil.toFlatJson(transform)
+                                    + ",\"function\":\""
+                                    + function.toJson()
+                                    + "\",\"literals\":"
+                                    + literals
+                                    + "}";
+                    assertThatThrownBy(() -> JsonSerdeUtil.fromJson(json, Predicate.class))
+                            .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                            .hasStackTraceContaining("scalar child");
+                }
+            }
+        }
+    }
+
+    @Test
     void fieldPathsResolveArraysAndRejectInvalidChildren() {
         PredicateBuilder b =
                 new PredicateBuilder(
