@@ -21,6 +21,7 @@ package org.apache.paimon.globalindex;
 import org.apache.paimon.CoreOptions.GlobalIndexSearchMode;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -61,6 +62,7 @@ import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_THREAD_NUM;
+import static org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE;
 import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
 import static org.apache.paimon.table.source.snapshot.TimeTravelUtil.tryTravelOrLatest;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
@@ -558,6 +560,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             GlobalIndexer globalIndexer =
                     GlobalIndexer.createForRead(indexType, indexFields, options);
 
+            List<GlobalIndexIOMeta> dictionaryFiles =
+                    BitmapGlobalIndexerFactory.IDENTIFIER.equals(indexType) && metas.size() > 1
+                            ? new ArrayList<>()
+                            : null;
             List<CompletableFuture<GlobalIndexReader>> futures = new ArrayList<>(metas.size());
             for (Map.Entry<Range, List<IndexFileMeta>> rangeMetas : metas) {
                 Range range = rangeMetas.getKey();
@@ -566,6 +572,9 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         indexFileMetas.stream()
                                 .map(meta -> CentroidIndexMeta.file(meta, indexPathFactory))
                                 .collect(Collectors.toList());
+                if (dictionaryFiles != null) {
+                    dictionaryFiles.addAll(globalMetas);
+                }
                 futures.add(
                         CompletableFuture.supplyAsync(
                                 () ->
@@ -586,6 +595,18 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             for (CompletableFuture<GlobalIndexReader> future : futures) {
                 unionReader.add(future.join());
             }
+            SortedFileIndexPlanner dictionaryScanPlanner = null;
+            if (dictionaryFiles != null) {
+                DataField field = indexFields.get(0);
+                long budget =
+                        table.coreOptions()
+                                .globalIndexOptions(indexType, field.name())
+                                .get(BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE)
+                                .getBytes();
+                dictionaryScanPlanner =
+                        new SortedFileIndexPlanner(
+                                dictionaryFiles, KeySerializer.create(field.type()), budget);
+            }
             readers.add(
                     new UnionGlobalIndexReader(
                             unionReader,
@@ -598,7 +619,8 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                                                     .map(rowType::getField)
                                                     .map(DataField::name)
                                                     .collect(Collectors.toList()),
-                                            duration / 1_000_000)));
+                                            duration / 1_000_000),
+                            dictionaryScanPlanner));
         }
 
         return readers;

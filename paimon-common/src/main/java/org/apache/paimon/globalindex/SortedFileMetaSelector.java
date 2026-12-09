@@ -42,6 +42,30 @@ import java.util.stream.Collectors;
  */
 public class SortedFileMetaSelector implements FunctionVisitor<Optional<List<GlobalIndexIOMeta>>> {
 
+    /** Checks a candidate set already pruned by metadata, before it is split among readers. */
+    public static boolean exceedsFallbackBudget(
+            org.apache.paimon.predicate.Predicate predicate,
+            List<GlobalIndexIOMeta> candidates,
+            KeySerializer serializer,
+            long budget) {
+        if (candidates.isEmpty() || SortedFileIndexPlanner.fitsFallbackBudget(candidates, budget)) {
+            return false;
+        }
+        // Probe with no files to distinguish dictionary scans from point lookups and predicates
+        // the planner does not handle.
+        List<GlobalIndexIOMeta> noFiles = Collections.emptyList();
+        try {
+            return predicate
+                            .visit(new SortedFileIndexPlanner(noFiles, serializer, Long.MAX_VALUE))
+                            .isPresent()
+                    && !predicate
+                            .visit(new SortedFileIndexPlanner(noFiles, serializer, 0))
+                            .isPresent();
+        } catch (UnsupportedOperationException e) {
+            return false;
+        }
+    }
+
     /** Select files conservatively before distributing a query to data splits. */
     public static List<GlobalIndexIOMeta> selectFiles(
             org.apache.paimon.predicate.Predicate predicate,
