@@ -53,6 +53,13 @@ import org.apache.paimon.utils.RecordWriter;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TagManager;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Configurator;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -73,6 +80,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -224,7 +232,33 @@ public class FileDeletionTest {
         assertPathExists(fileIO, pathFactory.bucketPath(partition, 1));
 
         // check after expiring
-        store.newExpire(1, 1, Long.MAX_VALUE).expire();
+        List<String> progressMessages = new CopyOnWriteArrayList<>();
+        Logger logger = (Logger) LogManager.getLogger(MaintenanceProgress.class);
+        Level previousLevel = logger.getLevel();
+        boolean previousAdditive = logger.isAdditive();
+        AbstractAppender appender =
+                new AbstractAppender(
+                        "empty-directory-progress-test", null, null, false, Property.EMPTY_ARRAY) {
+                    @Override
+                    public void append(LogEvent event) {
+                        progressMessages.add(event.getMessage().getFormattedMessage());
+                    }
+                };
+        try {
+            Configurator.setLevel(logger.getName(), Level.INFO);
+            logger.setAdditive(false);
+            appender.start();
+            logger.addAppender(appender);
+            store.newExpire(1, 1, Long.MAX_VALUE).expire();
+        } finally {
+            logger.removeAppender(appender);
+            appender.stop();
+            Configurator.setLevel(logger.getName(), previousLevel);
+            logger.setAdditive(previousAdditive);
+        }
+
+        assertThat(progressMessages)
+                .noneMatch(message -> message.contains("phase=[empty-directory-delete]"));
 
         assertPathNotExists(fileIO, pathFactory.bucketPath(partition, 0));
         assertPathExists(fileIO, pathFactory.bucketPath(partition, 1));
