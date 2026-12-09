@@ -204,7 +204,7 @@ query unions multiple bitmap index files.
 | `bitmap-index.dictionary-block-size` | `16 kb` | Target size of dictionary blocks in bitmap global index files. Smaller blocks reduce dictionary read amplification for high-cardinality columns; larger blocks reduce dictionary block index size. |
 | `bitmap-index.compression` | `none` | Compression algorithm for bitmap dictionary blocks and the dictionary block index. Supported values are the same block codecs as BTree index, such as `none`, `lz4`, `lzo`, and `zstd`. |
 | `bitmap-index.compression-level` | `1` | Compression level used by codecs that support levels, such as `zstd`. |
-| `bitmap-index.fallback-scan-max-size` | `256 mb` | Maximum total size of bitmap global index files in one reader to allow fallback dictionary scans for predicates that cannot use direct bitmap lookup. Set to `0 b` to disable fallback scans. |
+| `bitmap-index.fallback-scan-max-size` | `256 mb` | Maximum total size of candidate bitmap global index files for a fallback dictionary scan. JVM readers apply this limit across Row ID shards per indexed column and predicate. Set to `0 b` to disable fallback dictionary scans. |
 
 ## Drop Bitmap Index
 
@@ -327,7 +327,7 @@ BTree global index file pruning.
 
 For predicates that cannot be resolved by point or prefix lookup, the reader may scan all
 dictionary blocks and read matching bitmap blocks. This fallback is guarded by
-`bitmap-index.fallback-scan-max-size`, which compares against the total size of candidate
-bitmap index files handled by the reader. This keeps point lookup read amplification
-bounded for high-cardinality tag or dimension columns while allowing small bitmap indexes
-to answer broader predicates directly.
+`bitmap-index.fallback-scan-max-size`. After metadata pruning, JVM readers add up the
+sizes of the candidate bitmap files across all relevant Row ID shards before opening
+any dictionary. If the total exceeds the budget, Paimon falls back to another available
+index or a table scan. Point and prefix lookups use their direct dictionary paths.

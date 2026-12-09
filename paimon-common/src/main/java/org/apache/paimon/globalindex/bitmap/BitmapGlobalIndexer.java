@@ -36,6 +36,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 
 /** The {@link GlobalIndexer} for bitmap index. */
@@ -85,5 +86,14 @@ public class BitmapGlobalIndexer implements SortedGlobalIndexer {
             ExecutorService executor) {
         return new LazyFilteredBitmapReader(
                 fileReader, files, keySerializer, fallbackScanMaxSize, totalRowCount, executor);
+    }
+
+    /** Builds one lookup across bitmap files whose row IDs are relative to different ranges. */
+    public GlobalIndexReader createShardedReader(
+            GlobalIndexFileReader fileReader,
+            Map<Range, List<GlobalIndexIOMeta>> shards,
+            ExecutorService executor) {
+        return new LazyFilteredBitmapReader(
+                fileReader, shards, keySerializer, fallbackScanMaxSize, executor);
     }
 }
