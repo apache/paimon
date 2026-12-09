@@ -109,7 +109,7 @@ class DataEvolutionMergeGlobalIndexTest extends PaimonSparkTestBase {
   }
 
   test("Data Evolution MERGE INTO handles composite index with dropped extra column") {
-    withTable("T", "S") {
+    withTable("T", "S", "S_TAG") {
       sql("""
             |CREATE TABLE T (id INT, name STRING, tag STRING, pt STRING)
             |TBLPROPERTIES (
@@ -141,6 +141,36 @@ class DataEvolutionMergeGlobalIndexTest extends PaimonSparkTestBase {
         err.getMessage.contains(
           "MergeInto: update columns contain globally indexed columns, not supported now."))
       assert(err.getMessage.contains("Conflicted columns: [name]"))
+
+      // Re-adding a column with the same name allocates a fresh field ID that does not match
+      // the dropped field ID stored in the historical composite index.
+      sql("ALTER TABLE T ADD COLUMN tag STRING")
+      sql("CREATE TABLE S_TAG (id INT, tag STRING)")
+      sql("INSERT INTO S_TAG VALUES (1, 't_new')")
+      sql("""
+            |MERGE INTO T
+            |USING S_TAG
+            |ON T.id = S_TAG.id
+            |WHEN MATCHED THEN UPDATE SET tag = S_TAG.tag
+            |""".stripMargin)
+
+      // DROP_PARTITION_INDEX should also cleanly drop only the affected partition index without
+      // choking on the dropped extra column ID.
+      sql(
+        "ALTER TABLE T SET TBLPROPERTIES ('global-index.column-update-action' = 'DROP_PARTITION_INDEX')")
+      sql("""
+            |MERGE INTO T
+            |USING S
+            |ON T.id = S.id
+            |WHEN MATCHED THEN UPDATE SET name = S.name
+            |""".stripMargin)
+
+      val remaining = loadTable("T").store().newIndexFileHandler().scan("btree")
+      assert(remaining.size() == 1)
+      assert(remaining.get(0).partition().getString(0).toString == "p1")
+      checkAnswer(
+        sql("SELECT id, name, tag, pt FROM T ORDER BY id"),
+        Seq(Row(1, "a_updated", "t_new", "p0"), Row(2, "b", null, "p1")))
     }
   }
 }

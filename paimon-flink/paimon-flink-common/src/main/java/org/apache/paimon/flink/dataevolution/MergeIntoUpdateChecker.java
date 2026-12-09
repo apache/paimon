@@ -133,10 +133,7 @@ public class MergeIntoUpdateChecker extends BoundedOneInputOperator<Committable,
                             affectedEntries.stream()
                                     .map(file -> file.indexFile().globalIndexMeta())
                                     .flatMap(meta -> meta.getIndexedFieldIds().stream())
-                                    .filter(
-                                            id ->
-                                                    updatedFieldIds.contains(id)
-                                                            && rowType.containsField(id))
+                                    .filter(updatedFieldIds::contains)
                                     .map(id -> rowType.getField(id).name())
                                     .collect(Collectors.toSet());
 

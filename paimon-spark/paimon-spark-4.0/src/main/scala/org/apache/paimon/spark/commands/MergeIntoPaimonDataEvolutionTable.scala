@@ -1440,7 +1440,8 @@ case class MergeIntoPaimonDataEvolutionTable(
         val globalIndexMeta = entry.indexFile().globalIndexMeta()
         globalIndexMeta != null &&
         affectedParts.contains(entry.partition()) &&
-        globalIndexMeta.getIndexedFieldIds.asScala.exists(id => updatedFieldIds.contains(id.intValue()))
+        globalIndexMeta.getIndexedFieldIds.asScala.exists(
+          id => updatedFieldIds.contains(id.intValue()))
       }
 
     val affectedIndexEntries = table
@@ -1458,7 +1459,7 @@ case class MergeIntoPaimonDataEvolutionTable(
           val conflicted = affectedIndexEntries
             .flatMap(e => e.indexFile().globalIndexMeta().getIndexedFieldIds.asScala)
             .map(_.intValue())
-            .filter(id => updatedFieldIds.contains(id) && rowType.containsField(id))
+            .filter(updatedFieldIds.contains)
             .map(id => rowType.getField(id).name())
             .toSet
           throw new RuntimeException(
