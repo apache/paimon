@@ -86,6 +86,7 @@ final class DataEvolutionChangePlanner {
             return Optional.empty();
         }
         List<Range> changes = new ArrayList<>();
+        DeletionFilesCache deletionFilesCache = new DeletionFilesCache();
         Snapshot previous = start;
         while (previous.id() < end.id()) {
             try {
@@ -93,7 +94,7 @@ final class DataEvolutionChangePlanner {
                         previous.id() + 1 == end.id()
                                 ? end
                                 : snapshots.tryGetSnapshot(previous.id() + 1);
-                if (!collectChanges(previous, next, dependencies, changes)) {
+                if (!collectChanges(previous, next, dependencies, deletionFilesCache, changes)) {
                     return Optional.empty();
                 }
                 previous = next;
@@ -109,7 +110,11 @@ final class DataEvolutionChangePlanner {
     }
 
     private boolean collectChanges(
-            Snapshot before, Snapshot after, Set<Integer> dependencies, List<Range> changes)
+            Snapshot before,
+            Snapshot after,
+            Set<Integer> dependencies,
+            DeletionFilesCache deletionFilesCache,
+            List<Range> changes)
             throws IOException {
         Long oldNextRowId = before.nextRowId();
         Long newNextRowId = after.nextRowId();
@@ -171,7 +176,7 @@ final class DataEvolutionChangePlanner {
             return false;
         }
 
-        return collectDeletionChanges(before, after, changes);
+        return collectDeletionChanges(before, after, deletionFilesCache, changes);
     }
 
     private List<ManifestEntry> readDelta(Snapshot snapshot) {
@@ -197,13 +202,17 @@ final class DataEvolutionChangePlanner {
                 .equals(new HashSet<>(table.store().newScan().withSnapshot(after).plan().files()));
     }
 
-    private boolean collectDeletionChanges(Snapshot before, Snapshot after, List<Range> ranges)
+    private boolean collectDeletionChanges(
+            Snapshot before,
+            Snapshot after,
+            DeletionFilesCache deletionFilesCache,
+            List<Range> ranges)
             throws IOException {
         if (Objects.equals(before.indexManifest(), after.indexManifest())) {
             return true;
         }
-        Map<String, Pair<BinaryRow, DeletionFile>> previous = deletionFiles(before);
-        Map<String, Pair<BinaryRow, DeletionFile>> current = deletionFiles(after);
+        Map<String, Pair<BinaryRow, DeletionFile>> previous = deletionFilesCache.get(before);
+        Map<String, Pair<BinaryRow, DeletionFile>> current = deletionFilesCache.get(after);
         Set<String> changedFiles = new HashSet<>(previous.keySet());
         changedFiles.addAll(current.keySet());
         changedFiles.removeIf(name -> Objects.equals(previous.get(name), current.get(name)));
@@ -225,6 +234,7 @@ final class DataEvolutionChangePlanner {
         List<BinaryRow> partitionFilter = new ArrayList<>(partitions);
         Map<String, DataFileMeta> previousAnchors = anchors(before, changedFiles, partitionFilter);
         Map<String, DataFileMeta> currentAnchors = anchors(after, changedFiles, partitionFilter);
+        Map<DeletionFile, DeletionVector> nextVectors = new HashMap<>();
         for (String name : changedFiles) {
             DataFileMeta oldAnchor = previousAnchors.get(name);
             DataFileMeta newAnchor = currentAnchors.get(name);
@@ -244,12 +254,13 @@ final class DataEvolutionChangePlanner {
                 continue;
             }
 
-            DeletionVector oldVector = readDeletionVector(previous.get(name));
-            DeletionVector newVector = readDeletionVector(current.get(name));
+            DeletionVector oldVector = deletionFilesCache.readPrevious(previous.get(name));
+            DeletionVector newVector = deletionFilesCache.readNext(current.get(name), nextVectors);
             Range anchorRange = oldAnchor.nonNullRowIdRange();
             collectChangedPositions(anchorRange, oldVector, newVector, ranges);
             collectChangedPositions(anchorRange, newVector, oldVector, ranges);
         }
+        deletionFilesCache.advanceVectors(current, nextVectors);
         return true;
     }
 
@@ -311,6 +322,8 @@ final class DataEvolutionChangePlanner {
             @Nullable DeletionVector other,
             List<Range> changes) {
         if (vector != null) {
+            boolean[] hasRun = new boolean[1];
+            long[] run = new long[2];
             vector.forEachDeletedPosition(
                     position -> {
                         checkState(
@@ -320,9 +333,92 @@ final class DataEvolutionChangePlanner {
                                 range);
                         if (other == null || !other.isDeleted(position)) {
                             long rowId = range.from + position;
-                            changes.add(new Range(rowId, rowId));
+                            if (!hasRun[0]) {
+                                run[0] = rowId;
+                                run[1] = rowId;
+                                hasRun[0] = true;
+                            } else if (rowId == run[1] + 1) {
+                                run[1] = rowId;
+                            } else {
+                                changes.add(new Range(run[0], run[1]));
+                                run[0] = rowId;
+                                run[1] = rowId;
+                            }
                         }
                     });
+            if (hasRun[0]) {
+                changes.add(new Range(run[0], run[1]));
+            }
+        }
+    }
+
+    private final class DeletionFilesCache {
+
+        @Nullable private String cachedIndexManifest;
+        private Map<String, Pair<BinaryRow, DeletionFile>> cachedDeletionFiles =
+                Collections.emptyMap();
+        private Map<DeletionFile, DeletionVector> cachedVectors = Collections.emptyMap();
+
+        private Map<String, Pair<BinaryRow, DeletionFile>> get(Snapshot snapshot) {
+            String indexManifest = snapshot.indexManifest();
+            if (indexManifest == null) {
+                return Collections.emptyMap();
+            }
+            if (indexManifest.equals(cachedIndexManifest)) {
+                return cachedDeletionFiles;
+            }
+            Map<String, Pair<BinaryRow, DeletionFile>> files = deletionFiles(snapshot);
+            cachedIndexManifest = indexManifest;
+            cachedDeletionFiles = files;
+            return files;
+        }
+
+        @Nullable
+        private DeletionVector readPrevious(@Nullable Pair<BinaryRow, DeletionFile> file)
+                throws IOException {
+            if (file == null) {
+                return null;
+            }
+            DeletionVector cached = cachedVectors.get(file.getRight());
+            if (cached != null) {
+                return cached;
+            }
+            return DataEvolutionChangePlanner.this.readDeletionVector(file);
+        }
+
+        @Nullable
+        private DeletionVector readNext(
+                @Nullable Pair<BinaryRow, DeletionFile> file,
+                Map<DeletionFile, DeletionVector> nextVectors)
+                throws IOException {
+            if (file == null) {
+                return null;
+            }
+            DeletionFile key = file.getRight();
+            DeletionVector cached = nextVectors.get(key);
+            if (cached != null) {
+                return cached;
+            }
+            DeletionVector loaded = DataEvolutionChangePlanner.this.readDeletionVector(file);
+            if (loaded != null) {
+                nextVectors.put(key, loaded);
+            }
+            return loaded;
+        }
+
+        private void advanceVectors(
+                Map<String, Pair<BinaryRow, DeletionFile>> current,
+                Map<DeletionFile, DeletionVector> nextVectors) {
+            if (!cachedVectors.isEmpty()) {
+                for (Pair<BinaryRow, DeletionFile> pair : current.values()) {
+                    DeletionFile key = pair.getRight();
+                    DeletionVector retained = cachedVectors.get(key);
+                    if (retained != null) {
+                        nextVectors.putIfAbsent(key, retained);
+                    }
+                }
+            }
+            this.cachedVectors = nextVectors;
         }
     }
 }

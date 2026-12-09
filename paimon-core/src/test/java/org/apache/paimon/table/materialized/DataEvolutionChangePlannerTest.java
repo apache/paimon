@@ -60,9 +60,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -247,6 +249,155 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         assertThat(plan(source, before, latest(source), "value")).isEmpty();
     }
 
+    @Test
+    public void testMultiSnapshotDeletionCachingReusesIndexManifestScans() throws Exception {
+        FileStoreTable source = createUnpartitionedSource();
+        InternalRow[] rows = new InternalRow[20];
+        for (int i = 0; i < rows.length; i++) {
+            rows[i] = GenericRow.of(i, i * 10);
+        }
+        Snapshot start = append(source, rows);
+        DataSplit split = onlySplit(source);
+
+        Snapshot d1 = delete(source, split, 1, 2, 3, 4, 8);
+        Snapshot afterAppend = append(source, GenericRow.of(20, 200));
+        Snapshot d2 = delete(source, split, 10, 11, 12);
+        Snapshot d3 = delete(source, split, 15);
+
+        Map<String, AtomicInteger> opens = new ConcurrentHashMap<>();
+        FileStoreTable observed =
+                FileStoreTableFactory.create(
+                        new TraceableFileIO() {
+                            @Override
+                            public SeekableInputStream newInputStream(Path path)
+                                    throws IOException {
+                                opens.computeIfAbsent(path.getName(), k -> new AtomicInteger())
+                                        .incrementAndGet();
+                                return super.newInputStream(path);
+                            }
+                        },
+                        source.location());
+
+        Optional<List<Range>> planned = plan(observed, start, d3, "value");
+        assertThat(planned)
+                .hasValue(
+                        Arrays.asList(
+                                new Range(1, 4),
+                                new Range(8, 8),
+                                new Range(10, 12),
+                                new Range(15, 15),
+                                new Range(20, 20)));
+        assertThat(d1.indexManifest()).isEqualTo(afterAppend.indexManifest());
+        assertThat(opens.get(d1.indexManifest()).get()).isEqualTo(1);
+        assertThat(opens.get(d2.indexManifest()).get()).isEqualTo(1);
+        assertThat(opens.get(d3.indexManifest()).get()).isEqualTo(1);
+        List<String> dvFiles =
+                opens.keySet().stream()
+                        .filter(
+                                name ->
+                                        name.startsWith("index-")
+                                                && !name.startsWith("index-manifest-"))
+                        .collect(Collectors.toList());
+        assertThat(dvFiles).hasSize(3);
+        dvFiles.forEach(name -> assertThat(opens.get(name).get()).isEqualTo(1));
+    }
+
+    @Test
+    public void testMultiPartitionInterleavedDeletesRetainCachedDeletionVectors() throws Exception {
+        FileStoreTable source = createPartitionedSource();
+        InternalRow[] p1Rows = new InternalRow[10];
+        InternalRow[] p2Rows = new InternalRow[10];
+        for (int i = 0; i < 10; i++) {
+            p1Rows[i] = GenericRow.of(1, i);
+            p2Rows[i] = GenericRow.of(2, 10 + i);
+        }
+        append(source, p1Rows);
+        Snapshot start = append(source, p2Rows);
+
+        List<Split> splits = source.newReadBuilder().newScan().plan().splits();
+        assertThat(splits).hasSize(2);
+        DataSplit splitP1 =
+                splits.stream()
+                        .map(DataSplit.class::cast)
+                        .filter(s -> s.partition().getInt(0) == 1)
+                        .findFirst()
+                        .orElseThrow(AssertionError::new);
+        DataSplit splitP2 =
+                splits.stream()
+                        .map(DataSplit.class::cast)
+                        .filter(s -> s.partition().getInt(0) == 2)
+                        .findFirst()
+                        .orElseThrow(AssertionError::new);
+
+        delete(source, splitP1, 1);
+        delete(source, splitP2, 2);
+        Snapshot end = delete(source, splitP1, 1, 4);
+
+        Map<String, AtomicInteger> opens = new ConcurrentHashMap<>();
+        FileStoreTable observed =
+                FileStoreTableFactory.create(
+                        new TraceableFileIO() {
+                            @Override
+                            public SeekableInputStream newInputStream(Path path)
+                                    throws IOException {
+                                opens.computeIfAbsent(path.getName(), k -> new AtomicInteger())
+                                        .incrementAndGet();
+                                return super.newInputStream(path);
+                            }
+                        },
+                        source.location());
+
+        assertThat(plan(observed, start, end, "value"))
+                .hasValue(Arrays.asList(new Range(1, 1), new Range(4, 4), new Range(12, 12)));
+        List<String> dvFiles =
+                opens.keySet().stream()
+                        .filter(
+                                name ->
+                                        name.startsWith("index-")
+                                                && !name.startsWith("index-manifest-"))
+                        .collect(Collectors.toList());
+        assertThat(dvFiles).hasSize(3);
+        dvFiles.forEach(name -> assertThat(opens.get(name).get()).isEqualTo(1));
+    }
+
+    @Test
+    public void testCoalescesContiguousAndDisjointDeletionPositions() throws Exception {
+        FileStoreTable source = createUnpartitionedSource();
+        InternalRow[] rows = new InternalRow[1500];
+        for (int i = 0; i < rows.length; i++) {
+            rows[i] = GenericRow.of(i, i);
+        }
+        Snapshot start = append(source, rows);
+        DataSplit split = onlySplit(source);
+
+        long[] firstBatch = new long[801];
+        int idx = 0;
+        for (long p = 50; p < 550; p++) {
+            firstBatch[idx++] = p;
+        }
+        firstBatch[idx++] = 700L;
+        for (long p = 900; p < 1200; p++) {
+            firstBatch[idx++] = p;
+        }
+        Snapshot d1 = delete(source, split, firstBatch);
+        assertThat(plan(source, start, d1, "value"))
+                .hasValue(
+                        Arrays.asList(
+                                new Range(50, 549), new Range(700, 700), new Range(900, 1199)));
+
+        long[] secondBatch = new long[50];
+        for (int i = 0; i < 50; i++) {
+            secondBatch[i] = 550L + i;
+        }
+        Snapshot d2 = delete(source, split, secondBatch);
+        assertThat(plan(source, d1, d2, "value"))
+                .hasValue(Collections.singletonList(new Range(550, 599)));
+        assertThat(plan(source, start, d2, "value"))
+                .hasValue(
+                        Arrays.asList(
+                                new Range(50, 599), new Range(700, 700), new Range(900, 1199)));
+    }
+
     private FileStoreTable createUnpartitionedSource() throws Exception {
         return createSource(
                 Schema.newBuilder()
@@ -302,7 +453,7 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         return latest(source);
     }
 
-    private static Snapshot delete(FileStoreTable source, DataSplit split, long position)
+    private static Snapshot delete(FileStoreTable source, DataSplit split, long... positions)
             throws Exception {
         Snapshot before = latest(source);
         assertThat(split.dataFiles()).hasSize(1);
@@ -310,7 +461,9 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
                 BaseAppendDeleteFileMaintainer.forUnawareAppend(
                         source.store().newIndexFileHandler(), before, split.partition());
         BitmapDeletionVector deletion = new BitmapDeletionVector();
-        deletion.delete(position);
+        for (long position : positions) {
+            deletion.delete(position);
+        }
         maintainer.notifyNewDeletionVector(split.dataFiles().get(0).fileName(), deletion);
         List<IndexFileMeta> added = new ArrayList<>();
         List<IndexFileMeta> removed = new ArrayList<>();
