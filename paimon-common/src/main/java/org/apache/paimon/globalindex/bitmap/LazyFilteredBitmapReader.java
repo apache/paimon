@@ -19,25 +19,15 @@
 package org.apache.paimon.globalindex.bitmap;
 
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
-import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
-import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.SortedFileGlobalIndexReader;
-import org.apache.paimon.globalindex.UnionGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
-import org.apache.paimon.predicate.FieldRef;
-import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
-import javax.annotation.Nullable;
-
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
 
@@ -46,8 +36,6 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
 
     private final GlobalIndexFileReader fileReader;
     private final KeySerializer keySerializer;
-    @Nullable private final List<Range> coverage;
-    @Nullable private final GlobalIndexReader overlappingComplements;
 
     LazyFilteredBitmapReader(
             GlobalIndexFileReader fileReader,
@@ -59,133 +47,6 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
         super(files, keySerializer, fallbackScanMaxSize, totalRowCount, executor);
         this.fileReader = fileReader;
         this.keySerializer = keySerializer;
-        this.coverage = null;
-        this.overlappingComplements = null;
-    }
-
-    LazyFilteredBitmapReader(
-            GlobalIndexFileReader fileReader,
-            Map<Range, List<GlobalIndexIOMeta>> shards,
-            KeySerializer keySerializer,
-            long fallbackScanMaxSize,
-            ExecutorService executor) {
-        super(shardedFiles(shards), keySerializer, fallbackScanMaxSize, 0, executor);
-        this.fileReader = fileReader;
-        this.keySerializer = keySerializer;
-        List<Range> ranges = new ArrayList<>(shards.keySet());
-        List<Range> disjointRanges = Range.sortAndMergeOverlap(ranges);
-        this.coverage = Range.mergeSortedAsPossible(disjointRanges);
-
-        // A union of per-shard complements differs from a global complement when ranges overlap.
-        if (disjointRanges.size() < ranges.size()) {
-            List<GlobalIndexReader> readers = new ArrayList<>();
-            shards.forEach(
-                    (range, files) ->
-                            readers.add(
-                                    new OffsetGlobalIndexReader(
-                                            new LazyFilteredBitmapReader(
-                                                    fileReader,
-                                                    files,
-                                                    keySerializer,
-                                                    fallbackScanMaxSize,
-                                                    range.count(),
-                                                    executor),
-                                            range.from,
-                                            range.to)));
-            this.overlappingComplements = new UnionGlobalIndexReader(readers);
-        } else {
-            this.overlappingComplements = null;
-        }
-    }
-
-    @Override
-    public CompletableFuture<Optional<GlobalIndexResult>> visitIsNotNull(FieldRef fieldRef) {
-        return overlappingComplements == null
-                ? super.visitIsNotNull(fieldRef)
-                : overlappingComplements.visitIsNotNull(fieldRef);
-    }
-
-    @Override
-    public CompletableFuture<Optional<GlobalIndexResult>> visitNotEqual(
-            FieldRef fieldRef, Object literal) {
-        return overlappingComplements == null
-                ? super.visitNotEqual(fieldRef, literal)
-                : overlappingComplements.visitNotEqual(fieldRef, literal);
-    }
-
-    @Override
-    public CompletableFuture<Optional<GlobalIndexResult>> visitNotIn(
-            FieldRef fieldRef, List<Object> literals) {
-        return overlappingComplements == null
-                ? super.visitNotIn(fieldRef, literals)
-                : overlappingComplements.visitNotIn(fieldRef, literals);
-    }
-
-    @Override
-    protected RoaringNavigableMap64 coveredRows() {
-        return coverage == null
-                ? super.coveredRows()
-                : GlobalIndexResult.fromRanges(coverage).results();
-    }
-
-    @Override
-    protected Optional<GlobalIndexResult> unionResults(
-            List<GlobalIndexIOMeta> selected,
-            List<CompletableFuture<Optional<GlobalIndexResult>>> futures) {
-        if (coverage == null) {
-            return super.unionResults(selected, futures);
-        }
-        RoaringNavigableMap64 merged = new RoaringNavigableMap64();
-        for (int i = 0; i < futures.size(); i++) {
-            Optional<GlobalIndexResult> current = futures.get(i).join();
-            if (!current.isPresent()) {
-                return Optional.empty();
-            }
-            long offset = ((ShardFile) selected.get(i)).offset;
-            merged.orWithOffset(current.get().results(), offset);
-        }
-        return Optional.of(GlobalIndexResult.create(merged));
-    }
-
-    @Override
-    public void close() throws IOException {
-        try (GlobalIndexReader complements = overlappingComplements) {
-            super.close();
-        }
-    }
-
-    private static List<GlobalIndexIOMeta> shardedFiles(
-            Map<Range, List<GlobalIndexIOMeta>> shards) {
-        List<GlobalIndexIOMeta> files = new ArrayList<>();
-        shards.forEach(
-                (range, shardFiles) ->
-                        shardFiles.forEach(file -> files.add(new ShardFile(file, range.from))));
-        return files;
-    }
-
-    private static final class ShardFile extends GlobalIndexIOMeta {
-        private final GlobalIndexIOMeta original;
-        private final long offset;
-
-        private ShardFile(GlobalIndexIOMeta original, long offset) {
-            super(
-                    original.filePath(),
-                    original.fileSize(),
-                    original.rowCount(),
-                    original.metadata());
-            this.original = original;
-            this.offset = offset;
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            return super.equals(other) && offset == ((ShardFile) other).offset;
-        }
-
-        @Override
-        public int hashCode() {
-            return 31 * super.hashCode() + Long.hashCode(offset);
-        }
     }
 
     @Override
@@ -267,8 +128,7 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
     @Override
     protected BitmapIndexReader openReader(GlobalIndexIOMeta meta) {
         try {
-            GlobalIndexIOMeta file = meta instanceof ShardFile ? ((ShardFile) meta).original : meta;
-            return new BitmapIndexReader(keySerializer, fileReader, file);
+            return new BitmapIndexReader(keySerializer, fileReader, meta);
         } catch (IOException e) {
             throw new RuntimeException(
                     "Can't create bitmap index reader for " + meta.filePath(), e);

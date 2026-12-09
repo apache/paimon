@@ -252,43 +252,6 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
         resetBitmapCaches(roaring64NavigableMap);
     }
 
-    /** Adds the shifted values of a different bitmap directly to this bitmap. */
-    public void orWithOffset(RoaringNavigableMap64 other, long offset) {
-        if (offset == 0) {
-            if (other != this) {
-                or(other);
-            }
-            return;
-        }
-        Preconditions.checkArgument(other != this, "Cannot shift a bitmap into itself.");
-        if (other.isEmpty()) {
-            return;
-        }
-
-        long first = other.roaring64NavigableMap.first();
-        long last = other.last();
-        if (offset < 0 || first < 0 || last < 0 || last > Long.MAX_VALUE - offset) {
-            // Preserve point-wise addition for signed values and overflow.
-            other.roaring64NavigableMap.forEach(rowId -> add(rowId + offset));
-        } else if (last - first == other.getLongCardinality() - 1) {
-            addInclusiveRange(first + offset, last + offset);
-        } else {
-            other.forEachRange(
-                    true, (start, end) -> addInclusiveRange(start + offset, end + offset));
-        }
-    }
-
-    private void addInclusiveRange(long start, long end) {
-        if (start == end) {
-            add(start);
-        } else if (end == Long.MAX_VALUE) {
-            roaring64NavigableMap.addRange(start, end);
-            add(end);
-        } else {
-            roaring64NavigableMap.addRange(start, end + 1);
-        }
-    }
-
     public void and(RoaringNavigableMap64 other) {
         roaring64NavigableMap.and(other.roaring64NavigableMap);
         resetBitmapCaches(roaring64NavigableMap);
