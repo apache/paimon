@@ -38,8 +38,8 @@ class RuntimeFilteringReadBuilderTest extends PaimonSparkTestBase {
 
     val scan = newRuntimeFilteringScan("T")
     val before = scan.toBatch.asInstanceOf[PaimonBatch]
-    val peerReadBuilder = newRuntimeFilteringScan("T").readBuilder
-    assert(before.readBuilder == peerReadBuilder)
+    val peerBatch = newRuntimeFilteringScan("T").toBatch.asInstanceOf[PaimonBatch]
+    assert(before == peerBatch)
     assert(scan.inputSplits.length == 3)
 
     // A DPP runtime partition predicate, e.g. dt IN (202401).
@@ -49,11 +49,13 @@ class RuntimeFilteringReadBuilderTest extends PaimonSparkTestBase {
     scan.filter(Array(predicate))
 
     val after = scan.toBatch.asInstanceOf[PaimonBatch]
-    // The already-published batch keeps its ReadBuilder state: it is the key of the
-    // Spark AQE stage cache, and mutating it breaks cache lookup and exchange reuse.
-    assert(before.readBuilder == peerReadBuilder)
+    // The already-published batch stays whole-batch equal to an unfiltered peer: it is
+    // the key of the Spark AQE stage cache (BatchScanExec equality), and mutating the
+    // shared ReadBuilder breaks cache lookup and exchange reuse.
+    assert(before == peerBatch)
     assert(before.readBuilder ne after.readBuilder)
     // The next toBatch re-plans with the runtime partition filter.
     assert(scan.inputSplits.length == 1)
+    assert(after.inputPartitions.map(_.splits.size).sum == 1)
   }
 }
