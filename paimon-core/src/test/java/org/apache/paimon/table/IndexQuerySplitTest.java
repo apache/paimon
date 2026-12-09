@@ -30,7 +30,6 @@ import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
-import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
@@ -96,7 +95,6 @@ import java.util.stream.Collectors;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
@@ -576,51 +574,6 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
         List<Split> splits = read.newScan().plan().splits();
         assertThat(splits).allMatch(split -> split instanceof DataSplit);
         assertThat(read(read, splits)).containsExactly(1, 99);
-    }
-
-    @Test
-    public void testEagerBitmapBudgetChecksAllShardsBeforeOpeningFiles() throws Exception {
-        write(100);
-        appendRows(100, 200);
-        FileStoreTable original = smallSplits(getTableDefault());
-        List<DataSplit> dataSplits =
-                original.newScan().plan().splits().stream()
-                        .map(split -> (DataSplit) split)
-                        .collect(Collectors.toList());
-        createIndex("bitmap", "f1", dataSplits);
-        List<IndexFileMeta> files = indexFiles(original);
-        assertThat(files).hasSize(2);
-        long budget = files.stream().mapToLong(IndexFileMeta::fileSize).max().getAsLong();
-        Set<Path> indexPaths =
-                files.stream()
-                        .map(
-                                file ->
-                                        original.store()
-                                                .pathFactory()
-                                                .globalIndexFileFactory()
-                                                .toPath(file))
-                        .collect(Collectors.toSet());
-        FileIO fileIO = spy(original.fileIO());
-        FileStoreTable table =
-                new AppendOnlyFileStoreTable(fileIO, original.location(), original.schema())
-                        .copy(
-                                Collections.singletonMap(
-                                        "bitmap-index.fallback-scan-max-size", budget + " b"));
-        PredicateBuilder builder = new PredicateBuilder(table.rowType());
-        try (DataEvolutionGlobalIndexScanner scanner =
-                DataEvolutionGlobalIndexScanner.create(table, files).get()) {
-            assertThat(scanner.scan(builder.contains(1, str("5")))).isEmpty();
-            verify(fileIO, never()).newInputStream(argThat(indexPaths::contains));
-
-            // Metadata leaves only the first shard within the range, so it fits the same budget.
-            assertThat(
-                            scanner.scan(builder.greaterOrEqual(1, str("a99")))
-                                    .get()
-                                    .results()
-                                    .toRangeList())
-                    .containsExactly(new Range(99, 99));
-            verify(fileIO, times(1)).newInputStream(argThat(indexPaths::contains));
-        }
     }
 
     @ParameterizedTest

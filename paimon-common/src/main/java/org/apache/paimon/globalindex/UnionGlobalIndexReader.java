@@ -41,23 +41,14 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
 
     private final List<GlobalIndexReader> readers;
     private final LongConsumer durationConsumer;
-    @Nullable private final SortedFileIndexPlanner dictionaryScanPlanner;
 
     public UnionGlobalIndexReader(List<GlobalIndexReader> readers) {
         this(readers, null);
     }
 
     UnionGlobalIndexReader(List<GlobalIndexReader> readers, LongConsumer durationConsumer) {
-        this(readers, durationConsumer, null);
-    }
-
-    UnionGlobalIndexReader(
-            List<GlobalIndexReader> readers,
-            LongConsumer durationConsumer,
-            @Nullable SortedFileIndexPlanner dictionaryScanPlanner) {
         this.readers = readers;
         this.durationConsumer = durationConsumer;
-        this.dictionaryScanPlanner = dictionaryScanPlanner;
     }
 
     @Override
@@ -85,17 +76,13 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitEndsWith(
             FieldRef fieldRef, Object literal) {
-        return unionDictionaryScan(
-                planner -> planner.visitEndsWith(fieldRef, literal),
-                reader -> reader.visitEndsWith(fieldRef, literal));
+        return unionAsync(reader -> reader.visitEndsWith(fieldRef, literal));
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitContains(
             FieldRef fieldRef, Object literal) {
-        return unionDictionaryScan(
-                planner -> planner.visitContains(fieldRef, literal),
-                reader -> reader.visitContains(fieldRef, literal));
+        return unionAsync(reader -> reader.visitContains(fieldRef, literal));
     }
 
     @Override
@@ -103,9 +90,6 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
             FieldRef fieldRef, List<Object> literals, @Nullable GlobalIndexResult candidates) {
         if (candidates != null && candidates.results().isEmpty()) {
             return CompletableFuture.completedFuture(Optional.of(GlobalIndexResult.createEmpty()));
-        }
-        if (!canScanContains(fieldRef, literals)) {
-            return CompletableFuture.completedFuture(Optional.empty());
         }
         return unionAsync(
                 reader ->
@@ -121,9 +105,6 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
             FieldRef fieldRef, List<Object> literals, @Nullable GlobalIndexResult candidates) {
         if (candidates != null && candidates.results().isEmpty()) {
             return CompletableFuture.completedFuture(Optional.of(GlobalIndexResult.createEmpty()));
-        }
-        if (!canScanContains(fieldRef, literals)) {
-            return CompletableFuture.completedFuture(Optional.empty());
         }
         return unionAsync(
                 reader ->
@@ -155,25 +136,19 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitLike(
             FieldRef fieldRef, Object literal) {
-        return unionDictionaryScan(
-                planner -> planner.visitLike(fieldRef, literal),
-                reader -> reader.visitLike(fieldRef, literal));
+        return unionAsync(reader -> reader.visitLike(fieldRef, literal));
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitLessThan(
             FieldRef fieldRef, Object literal) {
-        return unionDictionaryScan(
-                planner -> planner.visitLessThan(fieldRef, literal),
-                reader -> reader.visitLessThan(fieldRef, literal));
+        return unionAsync(reader -> reader.visitLessThan(fieldRef, literal));
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitGreaterOrEqual(
             FieldRef fieldRef, Object literal) {
-        return unionDictionaryScan(
-                planner -> planner.visitGreaterOrEqual(fieldRef, literal),
-                reader -> reader.visitGreaterOrEqual(fieldRef, literal));
+        return unionAsync(reader -> reader.visitGreaterOrEqual(fieldRef, literal));
     }
 
     @Override
@@ -185,9 +160,7 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitLessOrEqual(
             FieldRef fieldRef, Object literal) {
-        return unionDictionaryScan(
-                planner -> planner.visitLessOrEqual(fieldRef, literal),
-                reader -> reader.visitLessOrEqual(fieldRef, literal));
+        return unionAsync(reader -> reader.visitLessOrEqual(fieldRef, literal));
     }
 
     @Override
@@ -199,9 +172,7 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitGreaterThan(
             FieldRef fieldRef, Object literal) {
-        return unionDictionaryScan(
-                planner -> planner.visitGreaterThan(fieldRef, literal),
-                reader -> reader.visitGreaterThan(fieldRef, literal));
+        return unionAsync(reader -> reader.visitGreaterThan(fieldRef, literal));
     }
 
     @Override
@@ -226,17 +197,13 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitBetween(
             FieldRef fieldRef, Object from, Object to) {
-        return unionDictionaryScan(
-                planner -> planner.visitBetween(fieldRef, from, to),
-                reader -> reader.visitBetween(fieldRef, from, to));
+        return unionAsync(reader -> reader.visitBetween(fieldRef, from, to));
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitNotBetween(
             FieldRef fieldRef, Object from, Object to) {
-        return unionDictionaryScan(
-                planner -> planner.visitNotBetween(fieldRef, from, to),
-                reader -> reader.visitNotBetween(fieldRef, from, to));
+        return unionAsync(reader -> reader.visitNotBetween(fieldRef, from, to));
     }
 
     @Override
@@ -274,26 +241,6 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitTopN(TopN topN) {
         return unionAsync(reader -> reader.visitTopN(topN));
-    }
-
-    private boolean canScanContains(FieldRef fieldRef, List<Object> literals) {
-        return dictionaryScanPlanner == null
-                || literals.stream()
-                        .allMatch(
-                                literal ->
-                                        dictionaryScanPlanner
-                                                .visitContains(fieldRef, literal)
-                                                .isPresent());
-    }
-
-    private CompletableFuture<Optional<GlobalIndexResult>> unionDictionaryScan(
-            Function<SortedFileIndexPlanner, Optional<List<GlobalIndexIOMeta>>> plan,
-            Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>> visitor) {
-        // Check all candidate files before allowing any child to open a dictionary.
-        if (dictionaryScanPlanner != null && !plan.apply(dictionaryScanPlanner).isPresent()) {
-            return CompletableFuture.completedFuture(Optional.empty());
-        }
-        return unionAsync(visitor);
     }
 
     private CompletableFuture<Optional<GlobalIndexResult>> unionAsync(
