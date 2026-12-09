@@ -20,7 +20,7 @@ package org.apache.paimon.spark.read
 
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.spark.{PaimonInputPartition, SparkFilterConverter}
-import org.apache.paimon.table.source.Split
+import org.apache.paimon.table.source.{ReadBuilder, Split}
 
 import org.apache.spark.sql.PaimonUtils.fieldReference
 import org.apache.spark.sql.connector.expressions.NamedReference
@@ -31,17 +31,31 @@ import scala.collection.JavaConverters._
 
 trait PaimonSupportsRuntimeFiltering extends BaseScan with SupportsRuntimeFiltering {
 
+  private var _readBuilder: ReadBuilder = _
   private var _inputSplits: Array[Split] = _
   private var _inputPartitions: Seq[PaimonInputPartition] = _
 
-  final override def inputSplits: Array[Split] = {
+  final override def readBuilder: ReadBuilder = synchronized {
+    if (_readBuilder == null) {
+      _readBuilder = super.readBuilder
+    }
+    _readBuilder
+  }
+
+  // Keep inputPartitions and readBuilder from the same filter generation.
+  final override protected def batchInputPartitionsAndReadBuilder
+      : (Seq[PaimonInputPartition], ReadBuilder) = synchronized {
+    (inputPartitions, readBuilder)
+  }
+
+  final override def inputSplits: Array[Split] = synchronized {
     if (_inputSplits == null) {
       _inputSplits = getInputSplits
     }
     _inputSplits
   }
 
-  final override def inputPartitions: Seq[PaimonInputPartition] = {
+  final override def inputPartitions: Seq[PaimonInputPartition] = synchronized {
     if (_inputPartitions == null) {
       _inputPartitions = getInputPartitions(inputSplits)
     }
@@ -67,13 +81,15 @@ trait PaimonSupportsRuntimeFiltering extends BaseScan with SupportsRuntimeFilter
       .filter(_ != null)
       .map(PartitionPredicate.fromPredicate(partitionType, _))
     if (runtimePartitionFilters.nonEmpty) {
-      pushedRuntimePartitionFilters.appendAll(runtimePartitionFilters)
-      readBuilder.withPartitionFilter(
-        PartitionPredicate.and(
-          (pushedPartitionFilters ++ pushedRuntimePartitionFilters).toList.asJava))
-      // set inputPartitions null to trigger to get the new splits.
-      _inputPartitions = null
-      _inputSplits = null
+      synchronized {
+        pushedRuntimePartitionFilters.appendAll(runtimePartitionFilters)
+        // Build a fresh ReadBuilder instead of mutating the previous instance in place:
+        // batches already handed out (Spark AQE stage-cache keys) alias that instance.
+        _readBuilder = buildReadBuilder(pushedPartitionFilters ++ pushedRuntimePartitionFilters)
+        // set inputPartitions null to trigger to get the new splits.
+        _inputPartitions = null
+        _inputSplits = null
+      }
     }
   }
 }

@@ -131,10 +131,15 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     TypeUtils.withMissingFields(tableRowType, readTableRowType, partitionFields.asJava)
   }
 
-  lazy val readBuilder: ReadBuilder = {
+  private lazy val initialReadBuilder: ReadBuilder = buildReadBuilder(pushedPartitionFilters)
+
+  def readBuilder: ReadBuilder = initialReadBuilder
+
+  /** Builds a ReadBuilder; runtime filtering rebuilds one instead of mutating the previous. */
+  protected def buildReadBuilder(partitionFilters: Seq[PartitionPredicate]): ReadBuilder = {
     val _readBuilder = table.newReadBuilder().withReadType(readRowTypeWithPartitions)
-    if (pushedPartitionFilters.nonEmpty) {
-      _readBuilder.withPartitionFilter(PartitionPredicate.and(pushedPartitionFilters.asJava))
+    if (partitionFilters.nonEmpty) {
+      _readBuilder.withPartitionFilter(PartitionPredicate.and(partitionFilters.asJava))
     }
     if (pushedDataFilters.nonEmpty) {
       _readBuilder.withFilter(pushedDataFilters.asJava)
@@ -146,6 +151,11 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     pushedLimit.foreach(_readBuilder.withLimit)
     pushedTopN.foreach(_readBuilder.withTopN)
     _readBuilder.dropStats()
+  }
+
+  /** Partitions and ReadBuilder of the same filter generation, published together by toBatch. */
+  protected def batchInputPartitionsAndReadBuilder: (Seq[PaimonInputPartition], ReadBuilder) = {
+    (inputPartitions, readBuilder)
   }
 
   override def readSchema(): StructType = {
@@ -181,9 +191,10 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
         blobAsDescriptor)
     val uriReaderFactory =
       BlobDescriptorReadUtils.createUriReaderFactory(table, blobDescriptorFieldIndices)
+    val (batchPartitions, batchReadBuilder) = batchInputPartitionsAndReadBuilder
     PaimonBatch(
-      inputPartitions = inputPartitions,
-      readBuilder = readBuilder,
+      inputPartitions = batchPartitions,
+      readBuilder = batchReadBuilder,
       blobAsDescriptor = blobAsDescriptor,
       metadataColumns = metadataColumns,
       dataProjection = dataProjection
