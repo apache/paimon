@@ -42,7 +42,8 @@ public class CommitStatsTest {
         CountingList appendLog = new CountingList(appendChangelogFiles);
         CountingList compact = new CountingList(compactDataFiles);
         CountingList compactLog = new CountingList(compactChangelogFiles);
-        CommitStats actual = new CommitStats(append, appendLog, compact, compactLog, 10, 2, 3, 4, 5);
+        CommitStats actual =
+                new CommitStats(append, appendLog, compact, compactLog, 10, 2, 3, 4, 5);
         assertThat(actual.getTableFilesAdded()).isEqualTo(4);
         assertThat(actual.getTableFilesDeleted()).isEqualTo(1);
         assertThat(actual.getNumPartitionsWritten()).isEqualTo(3);
