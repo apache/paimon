@@ -26,6 +26,10 @@ under the License.
 Store one row per sample frame or window, sharing encoded audio in `.audio` files.
 A sample frame contains one value per channel. Store timestamps in ordinary columns.
 
+![Logical sample rows share complete encoded audio; the run index maps each row to a payload and sample range.](/img/multimodal-audio-pack.svg)
+
+## Create an Audio Table
+
 ```sql
 CREATE TABLE audio_samples (
     clip_id STRING,
@@ -43,6 +47,33 @@ Write `BlobRef` values using `AudioFrameDescriptor(uri, offset, length,
 startSample, sampleCount, streamIndex)`: `offset/length` locate a complete encoded
 payload; `startSample/sampleCount` select decoded sample frames. Use `sampleCount=1`
 for one frame per row and `streamIndex=0` for the first audio stream. Keep sources immutable during writes.
+
+## Descriptors and Physical Layout
+
+<pre>
+.audio (version 1, in file order)
+├─ Complete encoded audio payloads A, B, ...
+├─ Payload byte lengths
+├─ Run row counts
+├─ Run payload references (-1: NULL, -2: placeholder)
+├─ Run audio stream ordinals
+├─ Run starting sample positions
+├─ Run sample counts per row
+└─ Footer: six 4-byte index sizes, CRC32, magic, and version (33 bytes)
+</pre>
+
+The six arrays use Delta-Varint encoding. Consecutive rows share a run when they reference
+the same payload and stream, have equal sample counts, and select adjacent sample ranges.
+Payload reuse is local to each file and requires the same source reader/FileIO identity and
+`(uri, offset, length)`. Each pack owns its encoded bytes. See the
+[file format specification](../concepts/spec/fileformat#audio) for encodings and row mapping.
+
+## Read Samples
+
+The run index resolves a row to a descriptor without decoding audio. The decoder opens a
+seekable stream restricted to that payload, seeks to `startSample`, and reads `sampleCount`
+frames. Adjacent or overlapping requests share a decode. Seeking uses the original audio
+format and decoder; `.audio` does not persist an additional codec seek-point index.
 
 Install `pypaimon[audio]` and declare Python audio columns as `BLOB`:
 

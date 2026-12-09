@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="580" viewBox="0 0 900 580" role="img" aria-labelledby="title desc">
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements. See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership. The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License. You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied. See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+<title id="title">Logical sample rows, complete audio payloads</title>
+<desc id="desc">Rows 0 to 2 select one sample frame each from audio A. Rows 3 and 4 select adjacent 960-frame windows from audio B. Two run entries reference the complete encoded payloads in one self-contained audio file. File order is payloads, six compressed index arrays, then a 33-byte footer. Decoding seeks within each payload.</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#526277"/></marker></defs>
+<g font-family="Arial, Helvetica, sans-serif" fill="#172b4d">
+<rect x="1" y="1" width="898" height="578" rx="12" fill="#fff" stroke="#d7dfeb"/>
+<text x="28" y="42" font-size="26" font-weight="700">Logical sample rows, complete audio payloads</text>
+<text x="28" y="72" font-size="16" fill="#526277">Example: stream 0; sample positions count frames per channel.</text>
+<text x="28" y="110" font-size="20" font-weight="700" fill="#2463b4">Logical table rows</text>
+<g fill="#eaf2ff" stroke="#d7dfeb">
+<rect x="28" y="124" width="160" height="74" rx="8"/>
+<rect x="199" y="124" width="160" height="74" rx="8"/>
+<rect x="370" y="124" width="160" height="74" rx="8"/>
+<rect x="541" y="124" width="160" height="74" rx="8"/>
+<rect x="712" y="124" width="160" height="74" rx="8"/>
+</g>
+<g font-size="18" font-weight="700" fill="#2463b4">
+<text x="44" y="152">Row 0</text><text x="215" y="152">Row 1</text><text x="386" y="152">Row 2</text><text x="557" y="152">Row 3</text><text x="728" y="152">Row 4</text>
+</g>
+<g font-size="14">
+<text x="44" y="180">A: sample 0</text><text x="215" y="180">A: sample 1</text><text x="386" y="180">A: sample 2</text><text x="557" y="180">B: [0, 960)</text><text x="728" y="180">B: [960, 1920)</text>
+</g>
+<path d="M450 202 L450 232" stroke="#526277" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="28" y="242" width="844" height="225" rx="8" fill="#f8fbfa" stroke="#d7dfeb"/>
+<text x="46" y="274" font-size="21" font-weight="700" fill="#14766b">One self-contained .audio pack</text>
+<rect x="46" y="291" width="415" height="146" rx="8" fill="#e7f5f1" stroke="#d7dfeb"/>
+<text x="62" y="320" font-size="20" font-weight="700" fill="#14766b">Run index</text>
+<g font-size="15" fill="#526277">
+<text x="62" y="350">Rows 0–2 → A, start=0, count=1</text>
+<text x="62" y="379">Rows 3–4 → B, start=0, count=960</text>
+<text x="62" y="413">start(row) = run start + row offset × count</text>
+</g>
+<path d="M466 364 L498 364" stroke="#526277" stroke-width="2" marker-end="url(#arrow)"/>
+<g fill="#e7f5f1" stroke="#d7dfeb">
+<rect x="512" y="291" width="160" height="146" rx="8"/>
+<rect x="686" y="291" width="168" height="146" rx="8"/>
+</g>
+<g font-size="20" font-weight="700" fill="#14766b"><text x="530" y="320">Audio A</text><text x="704" y="320">Audio B</text></g>
+<g font-size="16" fill="#526277"><text x="530" y="355">Complete</text><text x="530" y="381">encoded bytes</text><text x="704" y="355">Complete</text><text x="704" y="381">encoded bytes</text></g>
+<rect x="28" y="484" width="844" height="35" rx="6" fill="#eaf2ff"/>
+<text x="44" y="507" font-size="16">File order: payload A | payload B | six compressed indexes | footer (33 bytes)</text>
+<text x="28" y="550" font-size="16" fill="#526277">Read: row → payload range + sample range → decoder seek → waveform.</text>
+</g>
+</svg>

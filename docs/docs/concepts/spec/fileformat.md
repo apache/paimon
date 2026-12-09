@@ -499,3 +499,60 @@ A `.video` file serves one scalar BLOB field; references are file-local. `.blob`
 This layout replaces the previous v1 layout; existing `.video` files must be reimported.
 
 For usage details, configuration options, and examples, see [Blob Type](../../multimodal-table/blob).
+
+### Audio
+
+`.audio` stores complete encoded audio payloads followed by six Delta-Varint arrays.
+A run maps consecutive table rows to adjacent, equal-sized decoded sample ranges in one audio stream.
+
+```
++------------------------------+
+| Encoded Audio Payload 1..N   | Complete encoded payloads, concatenated
++------------------------------+
+| Payload Length Index         | Payload byte lengths
+| Run Row Count Index          | Logical row counts
+| Run Payload Reference Index  | Payload ordinals; -1 NULL, -2 placeholder
+| Run Stream Index             | Zero-based ordinals among audio streams
+| Run First Sample Index       | Starting decoded sample positions
+| Run Sample Count Index       | Decoded sample frames per row
++------------------------------+
+| Six Index Sizes              | 6 x 4 bytes, little endian, in array order
+| Index CRC32                  | 4 bytes, little endian
+| Magic Number                 | 4 bytes, little endian; 0x4F494455
+| Version                      | 1 byte; 1
++------------------------------+
+```
+
+The 33-byte footer stores encoded array sizes. CRC32 covers the six encoded arrays and
+their 24 size bytes, excluding the audio payloads. Arrays use Delta, ZigZag, and Varint encoding.
+Payload lengths are positive and sum to the payload region size; prefix sums locate each payload.
+The five run arrays have equal entry counts. References are file-local; gaps or changes in
+payload, stream, or sample count start a new run. NULL and placeholder runs have no payload.
+
+Row `r` in a run beginning at row `s` selects
+`[first_sample + (r - s) * sample_count, first_sample + (r - s + 1) * sample_count)`.
+Positions count sample frames, each containing one value per channel.
+For example, `(rows=3, payload=0, stream=0, first_sample=10, sample_count=1)` maps
+three rows to sample frames 10, 11, and 12 of payload 0.
+
+Readers reject unknown versions, invalid references, inconsistent counts or lengths,
+CRC mismatches, and integer overflow. Encoded indexes are limited to 64 MiB and logical
+rows to `Integer.MAX_VALUE` per file.
+
+A little-endian `AudioFrameDescriptor` identifies one decoded sample range:
+
+| Field | Size | Description |
+| --- | ---: | --- |
+| Version | 1 byte | `1` |
+| Magic | 8 bytes | `0x415544494F46524D` (`AUDIOFRM`) |
+| URI length | 4 bytes | UTF-8 URI byte length |
+| URI | variable | Containing file |
+| Offset | 8 bytes | Complete encoded payload offset |
+| Length | 8 bytes | Complete encoded payload byte length |
+| Start sample | 8 bytes | Zero-based decoded sample position |
+| Sample count | 8 bytes | Positive decoded sample frame count |
+| Stream index | 8 bytes | Audio stream ordinal, limited to `Integer.MAX_VALUE` |
+
+A `.audio` file serves one scalar BLOB field. Payloads are copied without decoding or
+re-encoding; the decoder seeks within them without an additional codec seek-point index.
+Ordinary `.blob` storage is unchanged. See [Audio Sample Storage](../../multimodal-table/audio).
