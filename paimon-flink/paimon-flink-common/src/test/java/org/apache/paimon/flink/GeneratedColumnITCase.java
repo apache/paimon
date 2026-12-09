@@ -22,6 +22,7 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.types.DataTypes;
 
+import org.apache.flink.table.api.ExplainDetail;
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.planner.factories.TestValuesTableFactory;
 import org.apache.flink.types.Row;
@@ -240,6 +241,26 @@ class GeneratedColumnITCase extends CatalogITCaseBase {
                 .hasMessage(
                         "sink.changelog-as-append cannot assign a static partition to 'kind_lower' "
                                 + "because it depends on changelog metadata.");
+    }
+
+    @Test
+    void testChangelogMetadataGeneratedColumnsKeepForwardChain() throws Exception {
+        setParallelism(4);
+        createGeneratedChangelogLog();
+        sql("CREATE TABLE input_table (id INT) WITH ('bucket'='-1')");
+        String plan =
+                sEnv.explainSql(
+                        "INSERT INTO event_log (id, original_kind, emitted_ms) "
+                                + "SELECT CAST(COUNT(*) AS INT), CAST(NULL AS STRING), "
+                                + "CAST(NULL AS BIGINT) FROM input_table",
+                        ExplainDetail.JSON_EXECUTION_PLAN);
+
+        // The global aggregate runs at parallelism one; both sink-side maps must stay chained.
+        ChangelogAsAppendITCase.assertForwardChainAtParallelismOne(
+                plan,
+                "Materialize changelog as append",
+                "Paimon generated columns",
+                "Writer : event_log");
     }
 
     private void createGeneratedChangelogLog() throws Exception {

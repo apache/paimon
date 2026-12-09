@@ -220,6 +220,18 @@ class ChangelogAsAppendSinkTest {
                 .hasMessage("sink.changelog-as-append does not support INSERT OVERWRITE.");
     }
 
+    @Test
+    void rejectsRowLevelDeletes() {
+        FlinkTableSink sink = sink(true, Collections.emptyMap(), false);
+        // Delete push-down and Data Evolution deletes do not reach changelog negotiation.
+        assertThatThrownBy(() -> sink.applyDeleteFilters(Collections.emptyList()))
+                .isInstanceOf(ValidationException.class)
+                .hasMessage("sink.changelog-as-append does not support row-level DELETE.");
+        assertThatThrownBy(() -> sink.applyRowLevelDelete(null))
+                .isInstanceOf(ValidationException.class)
+                .hasMessage("sink.changelog-as-append does not support row-level DELETE.");
+    }
+
     private FlinkTableSink sink(boolean enabled, Map<String, String> extra, boolean keyed) {
         return new FlinkTableSink(
                 ObjectIdentifier.of("catalog", "db", "log"), table(enabled, extra, keyed), null);

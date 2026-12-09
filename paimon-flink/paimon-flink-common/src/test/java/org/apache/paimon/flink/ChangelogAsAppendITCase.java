@@ -42,6 +42,7 @@ import org.apache.flink.runtime.minicluster.MiniCluster;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.ExplainDetail;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
@@ -52,6 +53,8 @@ import org.apache.flink.types.Row;
 import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.Arrays;
@@ -67,6 +70,7 @@ import java.util.stream.StreamSupport;
 
 import static org.apache.paimon.flink.LogicalTypeConversion.toLogicalType;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** SQL planner and committed append-table coverage for changelog payload materialization. */
 @Timeout(120)
@@ -212,6 +216,42 @@ public class ChangelogAsAppendITCase extends CatalogITCaseBase {
                         "INSERT INTO event_log SELECT 1, CAST(COUNT(*) AS INT), "
                                 + "CAST(NULL AS STRING), CAST(NULL AS BIGINT) FROM input_table",
                         ExplainDetail.JSON_EXECUTION_PLAN);
+        assertForwardChainAtParallelismOne(
+                plan, "Materialize changelog as append", "Writer : event_log");
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "DELETE FROM event_log WHERE id = 1",
+                "DELETE FROM event_log WHERE dt = 'A'",
+                "DELETE FROM event_log"
+            })
+    public void testRejectsDataEvolutionRowLevelDelete(String statement) {
+        // Data Evolution deletes use deletion vectors or partition truncation, not the event sink.
+        batchSql(
+                "CREATE TABLE event_log (id INT, amount INT, original_kind STRING, emitted_ms BIGINT, "
+                        + "dt STRING) PARTITIONED BY (dt) WITH ("
+                        + "'bucket'='-1', 'row-tracking.enabled'='true', "
+                        + "'data-evolution.enabled'='true', 'deletion-vectors.enabled'='true', "
+                        + "'sink.changelog-as-append'='true', "
+                        + "'sink.changelog-as-append.kind-field'='original_kind', "
+                        + "'sink.changelog-as-append.time-field'='emitted_ms')");
+        batchSql(
+                "INSERT INTO event_log VALUES "
+                        + "(1, 10, CAST(NULL AS STRING), CAST(NULL AS BIGINT), 'A')");
+
+        assertThatThrownBy(() -> batchSql(statement))
+                .hasRootCauseInstanceOf(ValidationException.class)
+                .hasRootCauseMessage("sink.changelog-as-append does not support row-level DELETE.");
+        assertThat(payloads(batchSql("SELECT * FROM event_log")))
+                .containsExactly(Row.of(1, 10, "INSERT"));
+    }
+
+    /** Asserts that each named operator runs at parallelism one behind a FORWARD edge. */
+    static void assertForwardChainAtParallelismOne(String plan, String... operatorTypes)
+            throws Exception {
+        List<String> types = Arrays.asList(operatorTypes);
         String physicalPlanHeader = "== Physical Execution Plan ==";
         JsonNode nodes =
                 new ObjectMapper()
@@ -221,11 +261,8 @@ public class ChangelogAsAppendITCase extends CatalogITCaseBase {
                                                 + physicalPlanHeader.length()))
                         .get("nodes");
         assertThat(nodes)
-                .filteredOn(
-                        node ->
-                                node.get("type").asText().equals("Materialize changelog as append")
-                                        || node.get("type").asText().equals("Writer : event_log"))
-                .hasSize(2)
+                .filteredOn(node -> types.contains(node.get("type").asText()))
+                .hasSize(types.size())
                 .allSatisfy(
                         node -> {
                             assertThat(node.get("parallelism").asInt()).isOne();

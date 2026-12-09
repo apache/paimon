@@ -322,6 +322,18 @@ public abstract class FlinkTableSinkBase
         return Options.fromMap(table.options()).get(SINK_CHANGELOG_AS_APPEND);
     }
 
+    /**
+     * Row-level deletes remove stored events. Data Evolution tables can apply them through deletion
+     * vectors or partition truncation without reaching changelog negotiation, so reject them when
+     * the delete is planned.
+     */
+    protected void rejectRowLevelDeleteForChangelogAsAppend() {
+        if (changelogAsAppend()) {
+            throw new ValidationException(
+                    "sink.changelog-as-append does not support row-level DELETE.");
+        }
+    }
+
     private void validateChangelogAsAppend() {
         Options options = Options.fromMap(table.options());
         if (!(table instanceof FileStoreTable) || !table.primaryKeys().isEmpty()) {

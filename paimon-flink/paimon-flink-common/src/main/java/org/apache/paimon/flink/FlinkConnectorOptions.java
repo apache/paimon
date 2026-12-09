@@ -47,7 +47,7 @@ public class FlinkConnectorOptions {
                                     + "payload as an independent INSERT event in a non-keyed file-store table. "
                                     + "Duplicate payloads are retained. Requires explicit kind and time fields "
                                     + "and payload columns without defaults. Does not support lake-stream writes, "
-                                    + "overwrite, ignore-delete, ignore-update-before, rowkind.field or key-only deletes. "
+                                    + "overwrite, row-level DELETE, ignore-delete, ignore-update-before, rowkind.field or key-only deletes. "
                                     + "Only the Flink SQL table sink fills the metadata fields. "
                                     + "Other writers use the values they receive. Disabled by default.");
 
