@@ -1061,7 +1061,7 @@ class PaimonLeRobotDataset(_LeRobotDataset):
 
 
 class PaimonMultiLeRobotDataset:
-    """Combine stored sources with the official Multi Dataset on LeRobot 0.7.
+    """Combine stored sources with MultiLeRobotDataset on LeRobot 0.7.
 
     Samples retain source-local IDs and include ``dataset_index``. LeRobot
     0.4 retains the legacy combined view.

@@ -479,6 +479,7 @@ def test_timestamp_dtype_in_training_samples(tmp_path, timestamp_dtype, video):
 
 
 def test_public_multi_selects_the_supported_facade(setup):
+    pytest.importorskip("datasets")
     pytest.importorskip("torch")
     conn, sources = setup
     conn.load_from_lerobot("robot", sources)

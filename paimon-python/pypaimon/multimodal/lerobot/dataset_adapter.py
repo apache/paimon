@@ -75,7 +75,7 @@ def _validate_depth_definitions(sources, same_unit=True):
 
 
 class _DatasetInfo(dict):
-    """Keep source extensions while exposing the official attribute API."""
+    """Keep source extensions while exposing the LeRobot attribute API."""
 
     def __getattr__(self, name):
         if name in self:
@@ -180,13 +180,13 @@ class _PaimonDatasetInit:
 
 
 class PaimonLeRobotDataset(_PaimonDatasetInit, LeRobotDataset, _SingleDataset):
-    """Official Dataset API backed by one Paimon source."""
+    """LeRobot Dataset backed by one Paimon source."""
 
     _paimon_init = _SingleDataset.__init__
 
 
 class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
-    """Official Multi Dataset with Paimon-backed children."""
+    """LeRobot Multi Dataset with Paimon-backed children."""
 
     def __init__(
             self, table, *, tag_name=None, episodes=None, image_transforms=None,
@@ -258,7 +258,7 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
 
     @property
     def features(self):
-        # The official HF feature conversion omits videos.
+        # The LeRobot HF feature conversion omits videos.
         features = MultiLeRobotDataset.features.fget(self)
         for child in self._datasets:
             features.update({name: VideoFrame() for name in child.meta.video_keys
