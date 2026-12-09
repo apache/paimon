@@ -652,6 +652,13 @@ class ArrayFieldTransformTest {
                 String json = JsonSerdeUtil.toFlatJson(predicate);
                 assertThat(json).contains("AP9/");
                 Predicate restored = JsonSerdeUtil.fromJson(json, Predicate.class);
+                assertThat(restored).isEqualTo(predicate);
+                assertThat(restored.hashCode()).isEqualTo(predicate.hashCode());
+                assertThat(InstantiationUtil.clone(predicate)).isEqualTo(predicate);
+                assertThat(
+                                JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.convertValue(
+                                        predicate, Predicate.class))
+                        .isEqualTo(predicate);
                 assertThat(restored.test(row)).isTrue();
                 assertThat(
                                 restored.test(
@@ -932,6 +939,23 @@ class ArrayFieldTransformTest {
                                 JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.convertValue(
                                         expected, Predicate.class))
                         .isEqualTo(expected);
+            }
+        }
+    }
+
+    @Test
+    void floatingJsonRejectsJavaSuffixesAndHexForZeroAndNonzeroValues() {
+        for (DataType type : new DataType[] {DataTypes.FLOAT(), DataTypes.DOUBLE()}) {
+            PredicateBuilder builder = new PredicateBuilder(arrayFieldType(type));
+            String json = JsonSerdeUtil.toFlatJson(builder.arrayContains("f0.value", null));
+            for (String literal :
+                    Arrays.asList("1.0f", "0.0f", "1.0d", "0.0d", "0x1.0p0", "0x0.0p0")) {
+                assertThatThrownBy(
+                                () ->
+                                        JsonSerdeUtil.fromJson(
+                                                json.replace("[null]", "[\"" + literal + "\"]"),
+                                                Predicate.class))
+                        .hasRootCauseInstanceOf(IllegalArgumentException.class);
             }
         }
     }

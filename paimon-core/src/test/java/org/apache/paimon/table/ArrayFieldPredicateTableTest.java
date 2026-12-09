@@ -146,6 +146,54 @@ class ArrayFieldPredicateTableTest extends TableTestBase {
         }
     }
 
+    @Test
+    void savedPredicatesFollowRenamedChildrenAndRejectDroppedChildren() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        write(
+                table,
+                clip("a", 1, tag(123L, "scene", "kitchen")),
+                clip("b", 1, tag(456L, "scene", "office")));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        List<String> saved = new ArrayList<>();
+        for (Predicate predicate :
+                Arrays.asList(
+                        builder.arrayContains("collection_tag_details.id", 123L),
+                        builder.arraysOverlap("collection_tag_details.id", Arrays.asList(123L)),
+                        builder.arrayContainsAll(
+                                "collection_tag_details.id", Arrays.asList(123L)))) {
+            saved.add(JsonSerdeUtil.toJson(predicate));
+        }
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.renameColumn(
+                        new String[] {"collection_tag_details", "element", "id"}, "tag_id"),
+                false);
+        FileStoreTable renamed = getTableDefault();
+        write(renamed, clip("c", 2, tag(123L, "scene", "kitchen")));
+        for (String json : saved) {
+            assertThat(read(renamed, JsonSerdeUtil.fromJson(json, Predicate.class)))
+                    .containsExactly("a@1", "c@2");
+        }
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.dropColumn(
+                        new String[] {"collection_tag_details", "element", "tag_id"}),
+                false);
+        FileStoreTable dropped = getTableDefault();
+        assertThat(
+                        read(
+                                dropped,
+                                new PredicateBuilder(dropped.rowType())
+                                        .arrayContains("collection_tag_details.key", str("scene"))))
+                .containsExactly("a@1", "b@1", "c@2");
+        for (String json : saved) {
+            assertThatThrownBy(() -> read(dropped, JsonSerdeUtil.fromJson(json, Predicate.class)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Unknown array child field id");
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(longs = {Long.MAX_VALUE, 1L << 53})
     void rejectsSavedLongPredicateAfterLossySchemaEvolution(long value) throws Exception {

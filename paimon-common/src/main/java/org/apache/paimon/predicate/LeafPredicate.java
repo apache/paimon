@@ -36,6 +36,7 @@ import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.utils.StringUtils;
 import org.apache.paimon.utils.TypeCheckUtils;
 
+import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
@@ -51,8 +52,10 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -158,13 +161,18 @@ public class LeafPredicate implements Predicate {
             DataType from = function.literalType(transform.outputType());
             DataType to = function.literalType(newTransform.outputType());
             if (!from.equalsIgnoreNullable(to)) {
+                checkArgument(
+                        preservesArrayFieldEquality(from, to),
+                        "Cannot safely remap array field literals from %s to %s",
+                        from,
+                        to);
                 CastExecutor<Object, Object> cast =
                         (CastExecutor<Object, Object>)
                                 (DataTypeCasts.supportsCompatibleCast(from, to)
                                         ? CastExecutors.identityCastExecutor()
                                         : CastExecutors.resolve(from, to));
                 checkArgument(
-                        preservesArrayFieldEquality(from, to) && cast != null,
+                        cast != null,
                         "Cannot safely remap array field literals from %s to %s",
                         from,
                         to);
@@ -313,12 +321,44 @@ public class LeafPredicate implements Predicate {
         LeafPredicate that = (LeafPredicate) o;
         return Objects.equals(transform, that.transform)
                 && Objects.equals(function, that.function)
-                && Objects.equals(literals, that.literals);
+                && literalsEqual(that.literals);
+    }
+
+    private boolean literalsEqual(List<Object> other) {
+        if (literals == other) {
+            return true;
+        }
+        if (literals == null || other == null || literals.size() != other.size()) {
+            return false;
+        }
+        Iterator<Object> otherValues = other.iterator();
+        for (Object value : literals) {
+            Object otherValue = otherValues.next();
+            if (value instanceof byte[] && otherValue instanceof byte[]) {
+                if (!Arrays.equals((byte[]) value, (byte[]) otherValue)) {
+                    return false;
+                }
+            } else if (!Objects.equals(value, otherValue)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(transform, function, literals);
+        int literalsHash = 0;
+        if (literals != null) {
+            literalsHash = 1;
+            for (Object value : literals) {
+                literalsHash =
+                        31 * literalsHash
+                                + (value instanceof byte[]
+                                        ? Arrays.hashCode((byte[]) value)
+                                        : Objects.hashCode(value));
+            }
+        }
+        return Objects.hash(transform, function, literalsHash);
     }
 
     @Override
@@ -328,13 +368,22 @@ public class LeafPredicate implements Predicate {
         if (literalsSize == 0) {
             literalsStr = "";
         } else if (literalsSize == 1) {
-            literalsStr = Objects.toString(literals.get(0));
+            literalsStr = Objects.toString(literalForDisplay(literals.get(0)));
         } else {
-            literalsStr = StringUtils.truncatedString(literals, "[", ", ", "]");
+            literalsStr =
+                    StringUtils.truncatedString(
+                            Lists.transform(literals, LeafPredicate::literalForDisplay),
+                            "[",
+                            ", ",
+                            "]");
         }
         return literalsStr.isEmpty()
                 ? function + "(" + transform + ")"
                 : function + "(" + transform + ", " + literalsStr + ")";
+    }
+
+    private static Object literalForDisplay(Object value) {
+        return value instanceof byte[] ? Arrays.toString((byte[]) value) : value;
     }
 
     private ListSerializer<Object> literalsSerializer() {
@@ -498,10 +547,10 @@ public class LeafPredicate implements Predicate {
                 String text = (String) literal;
                 Object floating = parseJsonLiteral(type, text);
                 if (!text.equals("NaN") && !text.equals("Infinity") && !text.equals("-Infinity")) {
+                    BigDecimal decimal = new BigDecimal(text);
                     double value = ((Number) floating).doubleValue();
                     checkArgument(
-                            Double.isFinite(value)
-                                    && (value != 0 || new BigDecimal(text).signum() == 0),
+                            Double.isFinite(value) && (value != 0 || decimal.signum() == 0),
                             "ARRAY_FIELD floating-point JSON literal is out of range");
                 }
                 return floating;
