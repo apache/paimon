@@ -48,7 +48,7 @@ class RenamingSnapshotCommit(SnapshotCommit):
         self.snapshot_manager = snapshot_manager
         self.file_io: FileIO = snapshot_manager.file_io
         self._lock = publication_lock(
-            snapshot_manager.table_path, snapshot_manager.branch)
+            self.file_io, snapshot_manager.table_path, snapshot_manager.branch)
 
     def __enter__(self):
         self._lock.acquire()

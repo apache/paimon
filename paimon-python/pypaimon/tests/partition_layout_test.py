@@ -101,6 +101,23 @@ class PartitionLayoutTest(unittest.TestCase):
             table_commit.close()
         self.assertIsNotNone(table.snapshot_manager().get_latest_snapshot())
 
+    def test_non_local_file_io_rejects_layout_alter_before_snapshot(self):
+        from unittest.mock import MagicMock, patch
+
+        from pypaimon.schema.schema_manager import SchemaManager
+
+        table_path = "oss://bucket/warehouse/test_db.db/non_local_layout"
+        manager = SchemaManager(MagicMock(), table_path)
+        schema = TableSchema(
+            0, 0, [], 0, ["pt"], [], {}, "", 0)
+        with patch(
+                "pypaimon.snapshot.snapshot_manager.SnapshotManager.get_latest_snapshot",
+                return_value=None):
+            with self.assertRaises(NotImplementedError) as rejected:
+                manager._generate_table_schema(
+                    schema, [SchemaChange.set_option("partition.default-name", "EMPTY")])
+        self.assertIn("cross-process publication lock", str(rejected.exception))
+
     def test_publication_lock_serializes_alter_with_first_snapshot(self):
         identifier = "test_db.concurrent_first_snapshot"
         schema = pa.schema([("id", pa.int64()), ("pt", pa.string())])
@@ -347,7 +364,7 @@ def _hold_publication_lock(warehouse, identifier, ready_path, release_path):
 
     catalog = CatalogFactory.create({"warehouse": warehouse})
     table = catalog.get_table(identifier)
-    lock = publication_lock(table.table_path, table.current_branch())
+    lock = publication_lock(table.file_io, table.table_path, table.current_branch())
     lock.acquire()
     try:
         with open(ready_path, "w", encoding="utf-8") as ready:

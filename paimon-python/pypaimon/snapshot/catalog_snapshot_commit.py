@@ -44,11 +44,12 @@ class CatalogSnapshotCommit(SnapshotCommit):
         self.identifier = identifier
         self.uuid = uuid
         table_path = getattr(catalog, "get_table_path", lambda _id: None)(identifier)
-        if table_path is None:
+        file_io = getattr(catalog, "file_io", None)
+        if table_path is None or file_io is None:
             self._lock = None
         else:
             self._lock = publication_lock(
-                table_path, identifier.get_branch_name_or_default())
+                file_io, table_path, identifier.get_branch_name_or_default())
 
     def __enter__(self):
         if self._lock is not None:

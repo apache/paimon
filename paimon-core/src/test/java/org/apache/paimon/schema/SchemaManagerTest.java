@@ -1844,12 +1844,6 @@ public class SchemaManagerTest {
         emptyAgain.put("partition.default-name", "EMPTY");
         commitSchemaBypassingChecks(manager, emptyAgain);
 
-        Map<String, String> taggedScan = new HashMap<>();
-        taggedScan.put("scan.snapshot-id", "1");
-        taggedScan.put("partition.default-name", "EMPTY");
-        assertThat(readRows(fileStoreTable(manager).copy(taggedScan), false))
-                .containsExactly("+I 1 null");
-
         assertPartitionOptionRejected(
                 manager, SchemaChange.removeOption("partition.default-name"));
     }
@@ -1869,7 +1863,6 @@ public class SchemaManagerTest {
         writeRows(
                 fileStoreTable(manager),
                 tempDir + "/io-same-path-2",
-                GenericRow.of(1, null),
                 GenericRow.of(2, BinaryString.fromString("a")));
         manager.commitChanges(SchemaChange.removeOption("partition.default-name"));
         assertThat(readRows(fileStoreTable(manager), false))

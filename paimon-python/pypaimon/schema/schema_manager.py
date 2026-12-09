@@ -357,6 +357,45 @@ def _same_effective_partition_option(key, old_value, new_value) -> bool:
     return False
 
 
+def _partition_layout_would_change(old_options, changes) -> bool:
+    """True when the batch would change effective partition directory layout."""
+    for change in changes:
+        if isinstance(change, SetOption) and change.key in _PARTITION_LAYOUT_KEYS:
+            old_value = old_options.get(change.key)
+            if (_option_text(old_value) == _option_text(change.value)
+                    or _same_effective_partition_option(
+                        change.key, old_value, change.value)):
+                continue
+            return True
+        if isinstance(change, RemoveOption) and change.key in _PARTITION_LAYOUT_KEYS:
+            if change.key not in old_options:
+                continue
+            old_value = old_options.get(change.key)
+            if _same_effective_partition_option(change.key, old_value, None):
+                continue
+            return True
+    return False
+
+
+def _guard_partition_layout_without_cross_process_lock(
+        file_io: FileIO, table_path: str, old_options, changes, has_snapshots) -> None:
+    if not _partition_layout_would_change(old_options, changes):
+        return
+    from pypaimon.snapshot.table_publication_lock import (
+        cross_process_publication_lock_available,
+    )
+
+    if cross_process_publication_lock_available(file_io, table_path):
+        return
+    if has_snapshots():
+        return
+    raise NotImplementedError(
+        "Cannot change partition layout options on a table without a published "
+        "snapshot when the table FileIO does not support a cross-process "
+        "publication lock (for example oss://, s3://, or hdfs://). Publish "
+        "data first, or use a catalog that provides distributed locking.")
+
+
 def _partition_layout(options) -> tuple:
     options = options or {}
     return (
@@ -394,9 +433,23 @@ def _partition_directory_path(path_factory, partition_values) -> str:
     return relative.rstrip("/")
 
 
+def _legacy_affects_partition_paths(table_schema: TableSchema) -> bool:
+    from pypaimon.schema.data_types import AtomicType
+    for key in table_schema.partition_keys:
+        field = next((f for f in table_schema.fields if f.name == key), None)
+        if field is None:
+            continue
+        type_root = field.type.type if isinstance(field.type, AtomicType) else ""
+        if type_root in ("DATE", "TIME", "TIMESTAMP", "TIMESTAMP_LTZ", "TIMESTAMP_NTZ"):
+            return True
+    return False
+
+
 def _entry_matches_proposed_partition_layout(
         scan_table, entry, file_schema, proposed_schema) -> bool:
-    if _partition_layout(file_schema.options) == _partition_layout(proposed_schema.options):
+    written_layout = _partition_layout(file_schema.options)
+    proposed_layout = _partition_layout(proposed_schema.options)
+    if written_layout == proposed_layout:
         return True
     from pypaimon.table.file_store_table import FileStoreTable
     partition = tuple(entry.partition.values)
@@ -406,7 +459,13 @@ def _entry_matches_proposed_partition_layout(
         scan_table.file_io, scan_table.identifier, scan_table.table_path, proposed_schema)
     written_path = _partition_directory_path(written_table.path_factory(), partition)
     proposed_path = _partition_directory_path(proposed_table.path_factory(), partition)
-    return written_path == proposed_path
+    if written_path != proposed_path:
+        return False
+    if written_layout[0] != proposed_layout[0]:
+        return True
+    if written_layout[1] != proposed_layout[1]:
+        return _legacy_affects_partition_paths(file_schema)
+    return False
 
 
 def _is_unchanged_normalized_key(key, old_value, new_value, old_table_schema) -> bool:
@@ -1300,8 +1359,9 @@ class SchemaManager:
 
     def _allow_partition_layout_restore(self, old_options, changes, has_snapshots) -> bool:
         """True when a layout change only restores the name every live file already uses."""
+        if not _partition_layout_would_change(old_options, changes) or not has_snapshots():
+            return False
         proposed = dict(old_options)
-        layout_changed = False
         for change in changes:
             if isinstance(change, SetOption) and change.key in _PARTITION_LAYOUT_KEYS:
                 old_value = old_options.get(change.key)
@@ -1310,7 +1370,6 @@ class SchemaManager:
                             change.key, old_value, change.value)):
                     continue
                 proposed[change.key] = change.value
-                layout_changed = True
             elif isinstance(change, RemoveOption) and change.key in _PARTITION_LAYOUT_KEYS:
                 if change.key not in old_options:
                     continue
@@ -1318,9 +1377,6 @@ class SchemaManager:
                 if _same_effective_partition_option(change.key, old_value, None):
                     continue
                 proposed.pop(change.key, None)
-                layout_changed = True
-        if not layout_changed or not has_snapshots():
-            return False
         return self._live_files_use_partition_layout(proposed)
 
     def _live_files_use_partition_layout(self, proposed_options) -> bool:
@@ -1427,6 +1483,8 @@ class SchemaManager:
 
         allow_layout = self._allow_partition_layout_restore(
             old_options, changes, _has_snapshots)
+        _guard_partition_layout_without_cross_process_lock(
+            self.file_io, self.table_path, old_options, changes, _has_snapshots)
         for change in changes:
             if isinstance(change, SetOption):
                 # compare against the accumulated options so repeated changes to

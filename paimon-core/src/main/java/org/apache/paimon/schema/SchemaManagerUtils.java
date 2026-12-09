@@ -43,7 +43,10 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeCasts;
+import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.TimeType;
+import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.ReassignFieldId;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FileStorePathFactory;
@@ -1424,8 +1427,30 @@ final class SchemaManagerUtils {
         FileStorePathFactory writtenFactory = partitionPathFactory(tableRoot, partitionType, written);
         FileStorePathFactory proposedFactory =
                 partitionPathFactory(tableRoot, partitionType, proposed);
-        return partitionDirectoryPath(writtenFactory, entry.partition())
-                .equals(partitionDirectoryPath(proposedFactory, entry.partition()));
+        String writtenPath = partitionDirectoryPath(writtenFactory, entry.partition());
+        String proposedPath = partitionDirectoryPath(proposedFactory, entry.partition());
+        if (!writtenPath.equals(proposedPath)) {
+            return false;
+        }
+        if (!written.partitionDefaultName().equals(proposed.partitionDefaultName())) {
+            return true;
+        }
+        if (written.legacyPartitionName() != proposed.legacyPartitionName()) {
+            return legacyAffectsPartitionPaths(partitionType);
+        }
+        return false;
+    }
+
+    private static boolean legacyAffectsPartitionPaths(RowType partitionType) {
+        for (DataField field : partitionType.getFields()) {
+            DataType type = field.type();
+            if (type instanceof DateType
+                    || type instanceof TimestampType
+                    || type instanceof TimeType) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static FileStorePathFactory partitionPathFactory(
