@@ -24,6 +24,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
+import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
@@ -45,6 +46,8 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -56,6 +59,8 @@ import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -335,6 +340,61 @@ public class LuminaVectorGlobalIndexTest {
             assertThat(result.results().contains(1L)).isTrue();
             assertThat(result.results().contains(4L)).isTrue();
             assertThat(result.results().getLongCardinality()).isEqualTo(2);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, 0", "true, 0", "false, 2", "true, 2", "false,", "true,"})
+    public void testShardRowIdFilter(boolean batch, Long includedRowId) throws IOException {
+        float[] vector = {1.0f, 0.0f};
+        LuminaVectorIndexOptions options = new LuminaVectorIndexOptions(createDefaultOptions(2));
+        List<GlobalIndexIOMeta> metas;
+        try (LuminaVectorGlobalIndexWriter writer =
+                new LuminaVectorGlobalIndexWriter(
+                        createFileWriter(indexPath), vectorType, options)) {
+            writer.write(vector, 0);
+            metas = toIOMetas(writer.finish());
+        }
+
+        AtomicInteger fileOpens = new AtomicInteger();
+        GlobalIndexFileReader files =
+                meta -> {
+                    fileOpens.incrementAndGet();
+                    return fileIO.newInputStream(meta.filePath());
+                };
+        try (OffsetGlobalIndexReader reader =
+                new OffsetGlobalIndexReader(
+                        new LuminaVectorGlobalIndexReader(
+                                files, metas, vectorType, options, executor),
+                        2L,
+                        2L)) {
+            RoaringNavigableMap64 filter = null;
+            if (includedRowId != null) {
+                filter = new RoaringNavigableMap64();
+                filter.add(includedRowId);
+            }
+            List<Optional<ScoredGlobalIndexResult>> results;
+            if (batch) {
+                BatchVectorSearch search =
+                        new BatchVectorSearch(new float[][] {vector, vector}, 1, fieldName);
+                results = reader.visitBatchVectorSearch(search.withIncludeRowIds(filter)).join();
+            } else {
+                VectorSearch search = new VectorSearch(vector, 1, fieldName);
+                results =
+                        Collections.singletonList(
+                                reader.visitVectorSearch(search.withIncludeRowIds(filter)).join());
+            }
+            assertThat(results).hasSize(batch ? 2 : 1);
+            if (Long.valueOf(0).equals(includedRowId)) {
+                assertThat(results).containsOnly(Optional.empty());
+                assertThat(fileOpens.get()).isZero();
+                assertThat(((ThreadPoolExecutor) executor).getTaskCount()).isZero();
+            } else {
+                for (Optional<ScoredGlobalIndexResult> result : results) {
+                    assertThat(result.get().results()).containsExactly(2L);
+                }
+                assertThat(fileOpens.get()).isOne();
+            }
         }
     }
 
