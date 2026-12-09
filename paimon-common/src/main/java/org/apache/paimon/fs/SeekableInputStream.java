@@ -72,6 +72,7 @@ public abstract class SeekableInputStream extends InputStream {
     public static SeekableInputStream wrap(InputStream inputStream) {
         final InputStream in = inputStream;
         return new SeekableInputStream() {
+            // InputStream.skip uses our bulk read, so skipped bytes also advance the position.
             private long position;
 
             @Override

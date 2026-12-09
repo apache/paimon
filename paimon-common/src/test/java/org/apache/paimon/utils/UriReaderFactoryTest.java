@@ -199,6 +199,22 @@ public class UriReaderFactoryTest {
     }
 
     @Test
+    public void testHttpStreamPositionAfterSkipAndEof() throws Exception {
+        registerHttpHandler("/payload", exchange -> sendResponse(exchange, 200, new byte[] {7}));
+        String uri = httpUrl("/payload");
+        try (SeekableInputStream in = factory.create(uri).newInputStream(uri)) {
+            assertThat(in.skip(2)).isOne();
+            assertThat(in.getPos()).isOne();
+            assertThat(in.read()).isEqualTo(-1);
+            assertThat(in.getPos()).isOne();
+            assertThat(in.read(new byte[1], 0, 1)).isEqualTo(-1);
+            assertThat(in.getPos()).isOne();
+            assertThat(in.skip(1)).isZero();
+            assertThat(in.getPos()).isOne();
+        }
+    }
+
+    @Test
     public void testExistsReturnsFalseForMissingHttpResource() throws Exception {
         registerHttpHandler(
                 "/missing.txt",
