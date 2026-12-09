@@ -50,6 +50,7 @@ public class NewTableSchemaBuilder implements Serializable {
     private final boolean syncPKeysFromSourceSchema;
     private final CdcMetadataConverter[] metadataConverters;
     private final Map<String, List<String>> partitionKeyMultiple;
+    private final boolean recordSchemaIsEnriched;
 
     public NewTableSchemaBuilder(
             Map<String, String> tableConfig,
@@ -61,7 +62,8 @@ public class NewTableSchemaBuilder implements Serializable {
             boolean requirePrimaryKeys,
             boolean syncPKeysFromSourceSchema,
             Map<String, List<String>> partitionKeyMultiple,
-            CdcMetadataConverter[] metadataConverters) {
+            CdcMetadataConverter[] metadataConverters,
+            boolean recordSchemaIsEnriched) {
         this.tableConfig = tableConfig;
         this.tableConfigByTable = tableConfigByTable;
         this.caseSensitive = caseSensitive;
@@ -72,9 +74,24 @@ public class NewTableSchemaBuilder implements Serializable {
         this.requirePrimaryKeys = requirePrimaryKeys;
         this.syncPKeysFromSourceSchema = syncPKeysFromSourceSchema;
         this.partitionKeyMultiple = partitionKeyMultiple;
+        this.recordSchemaIsEnriched = recordSchemaIsEnriched;
     }
 
     public Optional<Schema> build(RichCdcMultiplexRecord record) {
+        return build(record, Optional.empty());
+    }
+
+    /**
+     * Builds the schema of a newly discovered table.
+     *
+     * @param existingPrimaryKeys primary keys of the destination table. An empty {@link Optional}
+     *     means the table doesn't exist, so the keys of the schema built here apply. {@code
+     *     Optional.of(emptyList())} means it exists without primary keys, so metadata-derived
+     *     computed columns are allowed. An existing table keeps its own keys, because it is created
+     *     with {@code ignoreIfExists}.
+     */
+    public Optional<Schema> build(
+            RichCdcMultiplexRecord record, Optional<List<String>> existingPrimaryKeys) {
         Schema sourceSchema = record.buildSchema();
         List<String> specifiedPartitionKeys = new ArrayList<>();
 
@@ -90,7 +107,10 @@ public class NewTableSchemaBuilder implements Serializable {
                         record.tableName(),
                         specifiedPartitionKeys,
                         primaryKeys,
-                        Collections.emptyList(),
+                        // Record parsers of Kafka-like sources already append computed and
+                        // metadata columns. MySQL history records carry the raw DDL schema and
+                        // its DML records carry no schema, so both must be added here.
+                        recordSchemaIsEnriched ? Collections.emptyList() : computedColumns,
                         tableConfigFor(record.tableName()),
                         sourceSchema,
                         metadataConverters,
@@ -98,11 +118,12 @@ public class NewTableSchemaBuilder implements Serializable {
                         false,
                         requirePrimaryKeys,
                         syncPKeysFromSourceSchema,
-                        true);
+                        recordSchemaIsEnriched);
 
+        List<String> effectivePrimaryKeys = existingPrimaryKeys.orElseGet(schema::primaryKeys);
         ComputedColumnUtils.validateMetadataComputedColumns(
                 computedColumns,
-                schema.primaryKeys(),
+                effectivePrimaryKeys,
                 sourceFieldsOf(sourceSchema),
                 metadataConverters,
                 caseSensitive);

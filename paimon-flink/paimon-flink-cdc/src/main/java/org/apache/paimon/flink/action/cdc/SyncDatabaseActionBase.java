@@ -234,7 +234,8 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
                         requirePrimaryKeys(),
                         syncPKeysFromSourceSchema,
                         partitionKeyMultiple,
-                        metadataConverters);
+                        metadataConverters,
+                        recordSchemaIsEnriched());
         Pattern tblIncludingPattern = Pattern.compile(includingTables);
         Pattern tblExcludingPattern =
                 excludingTables == null ? null : Pattern.compile(excludingTables);
@@ -264,6 +265,15 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
     }
 
     protected abstract boolean requirePrimaryKeys();
+
+    /**
+     * Whether the record parsers of this action emit schemas that already contain the configured
+     * metadata columns and computed columns. MySQL history records contain the raw DDL schema and
+     * its DML records carry no schema, so late table discovery must treat them as raw schemas.
+     */
+    protected boolean recordSchemaIsEnriched() {
+        return true;
+    }
 
     @Override
     protected void buildSink(

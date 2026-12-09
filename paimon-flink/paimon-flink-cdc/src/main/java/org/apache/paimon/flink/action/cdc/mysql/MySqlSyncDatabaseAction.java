@@ -34,6 +34,7 @@ import org.apache.paimon.flink.action.cdc.watermark.CdcTimestampExtractor;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Table;
 import org.apache.paimon.utils.Preconditions;
 
 import org.apache.flink.cdc.connectors.mysql.source.MySqlSource;
@@ -144,9 +145,24 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
         resolveComputedColumns();
         for (JdbcTableInfo tableInfo : jdbcTableInfos) {
             Schema fromMySql = buildPaimonSchema(tableInfo, tableNameConverter);
+            // An existing destination table keeps its own primary keys: createTable(..., true)
+            // ignores fromMySql. Validate the computed columns against the actual sink keys.
+            List<String> sinkPrimaryKeys = fromMySql.primaryKeys();
+            try {
+                Identifier identifier =
+                        Identifier.create(
+                                database,
+                                tableNameConverter.convert("", tableInfo.toPaimonTableName()));
+                Table existing = catalog.getTable(identifier);
+                if (existing instanceof FileStoreTable) {
+                    sinkPrimaryKeys = ((FileStoreTable) existing).schema().primaryKeys();
+                }
+            } catch (Catalog.TableNotExistException e) {
+                // The table will be created from the source schema below.
+            }
             ComputedColumnUtils.validateMetadataComputedColumns(
                     computedColumns,
-                    fromMySql.primaryKeys(),
+                    sinkPrimaryKeys,
                     tableInfo.schema().fields(),
                     metadataConverters,
                     caseSensitive);
@@ -271,6 +287,12 @@ public class MySqlSyncDatabaseAction extends SyncDatabaseActionBase {
     @Override
     protected boolean requirePrimaryKeys() {
         return true;
+    }
+
+    @Override
+    protected boolean recordSchemaIsEnriched() {
+        // MySQL history records contain the raw DDL schema, and DML records carry no schema.
+        return false;
     }
 
     private Schema buildPaimonSchema(

@@ -41,8 +41,10 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -258,6 +260,43 @@ public class SyncDatabaseActionBaseTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("MONGODB")
                 .hasMessageContaining("does not support metadata columns");
+    }
+
+    @Test
+    public void testMetadataComputedColumnRejectedForExistingDestinationKeys() {
+        kafkaSyncDbAction.withMetadataColumnPrefix("__kafka_");
+        kafkaSyncDbAction.withMetadataColumns(Collections.singletonList("timestamp"));
+        kafkaSyncDbAction.withComputedColumnArgs(
+                Collections.singletonList("dt=date_format(__kafka_timestamp,yyyy-MM-dd)"));
+        kafkaSyncDbAction.withPartitionKeys("dt");
+        kafkaSyncDbAction.syncPKeysFromSourceSchema(false);
+
+        RichCdcMultiplexRecordEventParser parser = newParser();
+        parser.setRawEvent(metadataRecord());
+
+        // The destination already exists with PRIMARY KEY(id, dt). Its real keys must be used
+        // instead of the keys of the schema that would be created.
+        assertThatThrownBy(() -> parser.parseNewTable(() -> Optional.of(Arrays.asList("id", "dt"))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Computed column 'dt'")
+                .hasMessageContaining("only supported for append-only tables");
+    }
+
+    @Test
+    public void testMetadataComputedColumnAllowedForExistingAppendOnlyDestination() {
+        kafkaSyncDbAction.withMetadataColumnPrefix("__kafka_");
+        kafkaSyncDbAction.withMetadataColumns(Collections.singletonList("timestamp"));
+        kafkaSyncDbAction.withComputedColumnArgs(
+                Collections.singletonList("dt=date_format(__kafka_timestamp,yyyy-MM-dd)"));
+        kafkaSyncDbAction.withPartitionKeys("dt");
+        kafkaSyncDbAction.syncPKeysFromSourceSchema(false);
+
+        RichCdcMultiplexRecordEventParser parser = newParser();
+        parser.setRawEvent(metadataRecord());
+
+        // An existing destination without primary keys must not fall back to the (empty) keys of
+        // the schema that would be created, and must not be rejected.
+        assertThat(parser.parseNewTable(() -> Optional.of(Collections.emptyList()))).isPresent();
     }
 
     private CdcRecord record(Map<String, String> data) {

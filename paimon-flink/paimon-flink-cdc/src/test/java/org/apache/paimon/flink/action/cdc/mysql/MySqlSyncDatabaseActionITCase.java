@@ -1443,6 +1443,99 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
     }
 
     @Test
+    @Timeout(120)
+    public void testMetadataColumnNamedLikePhysicalColumnRejectedInCombinedMode() throws Exception {
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "metadata_column_collision_combined");
+
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMode(COMBINED.configString())
+                        .withMetadataColumn(Collections.singletonList("database_name"))
+                        .build();
+
+        JobClient jobClient = runActionWithDefaultEnv(action);
+
+        // History records carry the raw DDL schema, so the collision must be rejected when the
+        // table is discovered at runtime.
+        assertThatThrownBy(() -> jobClient.getJobExecutionResult().get())
+                .hasMessageContaining("duplicate columns")
+                .hasMessageContaining("database_name");
+        assertTableNotExists("t1");
+    }
+
+    @Test
+    @Timeout(120)
+    public void testMetadataComputedColumnInCombinedModeCreatedTableSchema() throws Exception {
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "metadata");
+        Map<String, String> tableConfig = getBasicTableConfig();
+        tableConfig.put("bucket", "1");
+        tableConfig.put("bucket-key", "k");
+
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMode(COMBINED.configString())
+                        .withTableConfig(tableConfig)
+                        .withMetadataColumn(Collections.singletonList("op_ts"))
+                        .withComputedColumnArgs(
+                                Collections.singletonList("dt=date_format(op_ts,yyyy-MM-dd)"))
+                        .withPartitionKeys("dt")
+                        .build();
+        action.syncPKeysFromSourceSchema(false);
+
+        JobClient jobClient = runActionWithDefaultEnv(action);
+        try {
+            waitingTables("t1", "t2");
+            for (String tableName : Arrays.asList("t1", "t2")) {
+                FileStoreTable table =
+                        (FileStoreTable) catalog.getTable(new Identifier(database, tableName));
+                // Late table discovery must create the computed column, because DML records of
+                // MySQL carry no schema to add it later.
+                assertThat(table.schema().fieldNames()).containsExactly("k", "v1", "dt", "op_ts");
+                assertThat(table.partitionKeys()).containsExactly("dt");
+                assertThat(table.primaryKeys()).isEmpty();
+            }
+        } finally {
+            jobClient.cancel();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    public void testMetadataComputedColumnRejectedForExistingKeyedDestination() throws Exception {
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "existing_keyed_destination");
+
+        // The destination already exists with its own primary keys.
+        createFileStoreTable(
+                "t1",
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.STRING(), DataTypes.STRING()},
+                        new String[] {"k", "v1", "dt"}),
+                Collections.singletonList("dt"),
+                Arrays.asList("k", "dt"),
+                Collections.emptyList(),
+                Collections.singletonMap("bucket", "1"));
+
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMetadataColumn(Collections.singletonList("op_ts"))
+                        .withComputedColumnArgs(
+                                Collections.singletonList("dt=date_format(op_ts,yyyy-MM-dd)"))
+                        .withPartitionKeys("dt")
+                        .build();
+        action.syncPKeysFromSourceSchema(false);
+
+        // The existing sink keeps PRIMARY KEY(k, dt), so the metadata-derived dt must be
+        // rejected even though the schema built from the source has no primary keys.
+        assertThatThrownBy(() -> action.withStreamExecutionEnvironment(env).build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Computed column 'dt'")
+                .hasMessageContaining("only supported for append-only tables");
+    }
+
+    @Test
     @Timeout(60)
     public void testMetadataColumns() throws Exception {
         Map<String, String> mySqlConfig = getBasicMySqlConfig();
