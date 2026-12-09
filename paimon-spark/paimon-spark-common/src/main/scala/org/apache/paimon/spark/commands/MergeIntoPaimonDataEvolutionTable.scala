@@ -1421,8 +1421,11 @@ case class MergeIntoPaimonDataEvolutionTable(
     // Only admit partition filters that snapshot planning already applies to the target splits.
     val partitionRowType = table.schema().logicalPartitionType()
     if (
-      extractMergePartitionFilters(targetOnlyConditions, partitionRowType).size ==
-        residualConditions.size && residualConditions.forall(canConvertToPaimonPredicate)
+      residualConditions.isEmpty ||
+      (partitionRowType.getFieldCount > 0 &&
+        extractMergePartitionFilters(targetOnlyConditions, partitionRowType).size ==
+        residualConditions.size &&
+        residualConditions.forall(canConvertToPaimonPredicate))
     ) {
       Some(sourceRowId)
     } else {

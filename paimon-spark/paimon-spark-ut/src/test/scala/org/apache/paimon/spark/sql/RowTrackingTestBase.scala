@@ -1351,7 +1351,9 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
     )
   }
 
-  private def executeMergeIntoAndCollectPlans(mergeSql: String): (Seq[LogicalPlan], Seq[Long]) = {
+  private def executeMergeIntoAndCollectPlans(
+      mergeSql: String,
+      onAnalyzedPlan: LogicalPlan => Unit = _ => ()): (Seq[LogicalPlan], Seq[Long]) = {
     val mergeRowsPlans = new java.util.concurrent.CopyOnWriteArrayList[LogicalPlan]()
     val resultedTableFiles = new java.util.concurrent.CopyOnWriteArrayList[Long]()
 
@@ -1365,6 +1367,7 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
       }
 
       private def collectPlans(qe: QueryExecution): Unit = {
+        onAnalyzedPlan(qe.analyzed)
         if (qe.analyzed.collectFirst { case _: MergeRows => true }.nonEmpty) {
           mergeRowsPlans.add(qe.analyzed)
         }
@@ -1504,31 +1507,20 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
           sql("INSERT INTO target VALUES (5, 50, 'p2'), (6, 60, 'p2')")
 
           val filePruningJoinSeen = new java.util.concurrent.atomic.AtomicBoolean(false)
-          val listener = new QueryExecutionListener {
-            override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit = {
-              if (isTargetFilePruningJoinPlan(qe.analyzed)) {
+          val (_, targetFileCounts) = executeMergeIntoAndCollectPlans(
+            s"""
+               |MERGE INTO target
+               |USING source
+               |ON target._ROW_ID = source.rid
+               |   AND target.dt = 'p1'$residualCondition
+               |WHEN MATCHED THEN UPDATE SET b = source.b
+               |""".stripMargin,
+            plan => {
+              if (isTargetFilePruningJoinPlan(plan)) {
                 filePruningJoinSeen.set(true)
               }
             }
-
-            override def onFailure(
-                funcName: String,
-                qe: QueryExecution,
-                exception: Exception): Unit = onSuccess(funcName, qe, 0L)
-          }
-          spark.listenerManager.register(listener)
-          val (_, targetFileCounts) =
-            try {
-              executeMergeIntoAndCollectPlans(s"""
-                                                 |MERGE INTO target
-                                                 |USING source
-                                                 |ON target._ROW_ID = source.rid
-                                                 |   AND target.dt = 'p1'$residualCondition
-                                                 |WHEN MATCHED THEN UPDATE SET b = source.b
-                                                 |""".stripMargin)
-            } finally {
-              spark.listenerManager.unregister(listener)
-            }
+          )
 
           assert(filePruningJoinSeen.get() == !useShortcut)
           if (useShortcut) {
@@ -1570,14 +1562,22 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
             sql("INSERT INTO target VALUES (1, 10, 'p1'), (2, 20, 'p1')")
             sql("INSERT INTO target VALUES (3, 30, 'p1'), (4, 40, 'p1')")
 
-            val (_, targetFileCounts) =
-              executeMergeIntoAndCollectPlans("""
-                                                |MERGE INTO target
-                                                |USING source
-                                                |ON target._ROW_ID = source.`rid.value`
-                                                |   AND target.dt = 'p1'
-                                                |WHEN MATCHED THEN UPDATE SET b = source.b
-                                                |""".stripMargin)
+            val filePruningJoinSeen = new java.util.concurrent.atomic.AtomicBoolean(false)
+            val (_, targetFileCounts) = executeMergeIntoAndCollectPlans(
+              """
+                |MERGE INTO target
+                |USING source
+                |ON target._ROW_ID = source.`rid.value`
+                |   AND target.dt = 'p1'
+                |WHEN MATCHED THEN UPDATE SET b = source.b
+                |""".stripMargin,
+              plan => {
+                if (isTargetFilePruningJoinPlan(plan)) {
+                  filePruningJoinSeen.set(true)
+                }
+              }
+            )
+            assert(!filePruningJoinSeen.get())
             assert(targetFileCounts.nonEmpty && targetFileCounts.forall(_ == 1L))
             checkAnswer(
               sql("SELECT id, b FROM target ORDER BY id"),
