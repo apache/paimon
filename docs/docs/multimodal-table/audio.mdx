@@ -50,17 +50,7 @@ for one frame per row and `streamIndex=0` for the first audio stream. Keep sourc
 
 ## Descriptors and Physical Layout
 
-<pre>
-.audio (version 1, in file order)
-├─ Complete encoded audio payloads A, B, ...
-├─ Payload byte lengths
-├─ Run row counts
-├─ Run payload references (-1: NULL, -2: placeholder)
-├─ Run audio stream ordinals
-├─ Run starting sample positions
-├─ Run sample counts per row
-└─ Footer: six 4-byte index sizes, CRC32, magic, and version (33 bytes)
-</pre>
+![Audio file byte layout: complete payloads, six compressed index arrays, and a 33-byte footer. The footer stores six index sizes, CRC32, magic, and version.](/img/multimodal-audio-layout.svg)
 
 The six arrays use Delta-Varint encoding. Consecutive rows share a run when they reference
 the same payload and stream, have equal sample counts, and select adjacent sample ranges.

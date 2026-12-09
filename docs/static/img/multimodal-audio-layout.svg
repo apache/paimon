@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="900" viewBox="0 0 1140 900" role="img" aria-labelledby="title desc">
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements. See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership. The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License. You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied. See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+<title id="title">Audio v1 physical file layout</title>
+<desc id="desc">From offset zero to end of file: complete encoded audio payloads, six compressed index arrays, then a fixed 33-byte footer. The footer contains six four-byte index sizes, four-byte index CRC32, four-byte magic, and one-byte version. Run indexes map logical rows to payloads and sample ranges.</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#526277"/></marker></defs>
+<g font-family="Arial, Helvetica, sans-serif" fill="#172b4d">
+<rect x="1" y="1" width="1138" height="898" rx="8" fill="#fff" stroke="#d7dfeb"/>
+<text x="32" y="46" font-size="32" font-weight="700" fill="#172b4d">.audio v1 — Physical File Layout</text>
+<text x="32" y="78" font-size="18" font-weight="400" fill="#526277">Encoded payloads are copied without decoding or re-encoding. Region heights are schematic.</text>
+<text x="32" y="114" font-size="22" font-weight="700" fill="#2463b4">File order: offset 0 → EOF</text>
+<rect x="32" y="130" width="650" height="166" rx="8" fill="#e7f5f1" stroke="#d7dfeb"/>
+<text x="50" y="161" font-size="18" font-weight="700" fill="#14766b">DATA REGION</text>
+<rect x="50" y="178" width="294" height="65" rx="8" fill="#f8fbfa" stroke="#d7dfeb"/>
+<rect x="358" y="178" width="306" height="65" rx="8" fill="#f8fbfa" stroke="#d7dfeb"/>
+<text x="66" y="206" font-size="21" font-weight="700" fill="#14766b">Complete audio A</text>
+<text x="374" y="206" font-size="21" font-weight="700" fill="#14766b">Complete audio B, …</text>
+<text x="66" y="230" font-size="16" font-weight="400" fill="#526277">Original encoded bytes</text>
+<text x="374" y="230" font-size="16" font-weight="400" fill="#526277">Original encoded bytes</text>
+<text x="50" y="276" font-size="19" font-weight="400" fill="#526277">Payload offset = prefix sum of payload byte lengths</text>
+<rect x="32" y="310" width="650" height="282" rx="8" fill="#eaf2ff" stroke="#d7dfeb"/>
+<text x="50" y="341" font-size="20" font-weight="700" fill="#2463b4">INDEX REGION — Delta → ZigZag → Varint</text>
+<rect x="46" y="354" width="622" height="34" rx="4" fill="#fff" stroke="#d7dfeb"/>
+<text x="58" y="377" font-size="18" font-weight="700" fill="#2463b4">0</text>
+<text x="88" y="377" font-size="18" font-weight="400" fill="#172b4d">Payload byte lengths</text>
+<text x="385" y="377" font-size="16" font-weight="400" fill="#526277">N values</text>
+<rect x="46" y="392" width="622" height="34" rx="4" fill="#f4f8ff" stroke="#d7dfeb"/>
+<text x="58" y="415" font-size="18" font-weight="700" fill="#2463b4">1</text>
+<text x="88" y="415" font-size="18" font-weight="400" fill="#172b4d">Run row counts</text>
+<text x="385" y="415" font-size="16" font-weight="400" fill="#526277">R values</text>
+<rect x="46" y="430" width="622" height="34" rx="4" fill="#fff" stroke="#d7dfeb"/>
+<text x="58" y="453" font-size="18" font-weight="700" fill="#2463b4">2</text>
+<text x="88" y="453" font-size="18" font-weight="400" fill="#172b4d">Run payload references</text>
+<text x="385" y="453" font-size="16" font-weight="400" fill="#526277">R values; −1 NULL, −2 placeholder</text>
+<rect x="46" y="468" width="622" height="34" rx="4" fill="#f4f8ff" stroke="#d7dfeb"/>
+<text x="58" y="491" font-size="18" font-weight="700" fill="#2463b4">3</text>
+<text x="88" y="491" font-size="18" font-weight="400" fill="#172b4d">Run audio stream ordinals</text>
+<text x="385" y="491" font-size="16" font-weight="400" fill="#526277">R values</text>
+<rect x="46" y="506" width="622" height="34" rx="4" fill="#fff" stroke="#d7dfeb"/>
+<text x="58" y="529" font-size="18" font-weight="700" fill="#2463b4">4</text>
+<text x="88" y="529" font-size="18" font-weight="400" fill="#172b4d">Run first sample positions</text>
+<text x="385" y="529" font-size="16" font-weight="400" fill="#526277">R values</text>
+<rect x="46" y="544" width="622" height="34" rx="4" fill="#f4f8ff" stroke="#d7dfeb"/>
+<text x="58" y="567" font-size="18" font-weight="700" fill="#2463b4">5</text>
+<text x="88" y="567" font-size="18" font-weight="400" fill="#172b4d">Run sample counts per row</text>
+<text x="385" y="567" font-size="16" font-weight="400" fill="#526277">R values</text>
+<rect x="32" y="606" width="650" height="130" rx="8" fill="#fff3df" stroke="#d7dfeb"/>
+<text x="50" y="637" font-size="21" font-weight="700" fill="#94631e">FIXED FOOTER — 33 bytes</text>
+<rect x="50" y="652" width="302" height="61" rx="8" fill="#fff" stroke="#d7dfeb"/>
+<text x="60" y="677" font-size="18" font-weight="400" fill="#172b4d">6 index sizes</text>
+<text x="60" y="701" font-size="17" font-weight="700" fill="#94631e">24 B</text>
+<rect x="362" y="652" width="92" height="61" rx="8" fill="#fff" stroke="#d7dfeb"/>
+<text x="372" y="677" font-size="18" font-weight="400" fill="#172b4d">CRC32</text>
+<text x="372" y="701" font-size="17" font-weight="700" fill="#94631e">4 B</text>
+<rect x="464" y="652" width="108" height="61" rx="8" fill="#fff" stroke="#d7dfeb"/>
+<text x="474" y="677" font-size="18" font-weight="400" fill="#172b4d">Magic</text>
+<text x="474" y="701" font-size="17" font-weight="700" fill="#94631e">4 B</text>
+<rect x="582" y="652" width="82" height="61" rx="8" fill="#fff" stroke="#d7dfeb"/>
+<text x="592" y="677" font-size="15" font-weight="400" fill="#172b4d">Version</text>
+<text x="592" y="701" font-size="17" font-weight="700" fill="#94631e">1 B</text>
+<path d="M690 671 L710 671" fill="none" stroke="#526277" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="720" y="130" width="388" height="276" rx="8" fill="#fff9ee" stroke="#d7dfeb"/>
+<text x="738" y="163" font-size="22" font-weight="700" fill="#94631e">Footer byte offsets</text>
+<text x="738" y="192" font-size="17" font-weight="400" fill="#526277">Fixed-width integers: little-endian</text>
+<text x="738" y="224" font-size="18" font-weight="700" fill="#94631e">0–23</text>
+<text x="814" y="224" font-size="16" font-weight="400" fill="#526277">6 × 4 B</text>
+<text x="738" y="244" font-size="17" font-weight="400" fill="#172b4d">Index sizes, in array order</text>
+<text x="738" y="268" font-size="18" font-weight="700" fill="#94631e">24–27</text>
+<text x="814" y="268" font-size="16" font-weight="400" fill="#526277">4 B</text>
+<text x="738" y="288" font-size="17" font-weight="400" fill="#172b4d">CRC32</text>
+<text x="738" y="312" font-size="18" font-weight="700" fill="#94631e">28–31</text>
+<text x="814" y="312" font-size="16" font-weight="400" fill="#526277">4 B</text>
+<text x="738" y="332" font-size="17" font-weight="400" fill="#172b4d">Magic: 0x4F494455</text>
+<text x="738" y="356" font-size="18" font-weight="700" fill="#94631e">32</text>
+<text x="814" y="356" font-size="16" font-weight="400" fill="#526277">1 B</text>
+<text x="738" y="376" font-size="17" font-weight="400" fill="#172b4d">Version: 1</text>
+<rect x="720" y="424" width="388" height="312" rx="8" fill="#f8fbfa" stroke="#d7dfeb"/>
+<text x="738" y="457" font-size="22" font-weight="700" fill="#14766b">Read one logical row</text>
+<rect x="738" y="480" width="352" height="43" rx="6" fill="#e7f5f1" stroke="#d7dfeb"/>
+<text x="751" y="507" font-size="17" font-weight="400" fill="#172b4d">Selected row position</text>
+<path d="M914 525 L914 539" fill="none" stroke="#526277" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="738" y="542" width="352" height="43" rx="6" fill="#e7f5f1" stroke="#d7dfeb"/>
+<text x="751" y="569" font-size="17" font-weight="400" fill="#172b4d">Find run by cumulative row counts</text>
+<path d="M914 587 L914 601" fill="none" stroke="#526277" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="738" y="604" width="352" height="43" rx="6" fill="#e7f5f1" stroke="#d7dfeb"/>
+<text x="751" y="631" font-size="17" font-weight="400" fill="#172b4d">Resolve payload + stream + samples</text>
+<path d="M914 649 L914 663" fill="none" stroke="#526277" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="738" y="666" width="352" height="43" rx="6" fill="#e7f5f1" stroke="#d7dfeb"/>
+<text x="751" y="693" font-size="17" font-weight="400" fill="#172b4d">Decoder seek → target waveform</text>
+<rect x="32" y="758" width="1076" height="116" rx="8" fill="#f4f8ff" stroke="#d7dfeb"/>
+<text x="50" y="790" font-size="21" font-weight="700" fill="#2463b4">Row-to-sample mapping</text>
+<text x="50" y="822" font-size="23" font-weight="400" fill="#172b4d">start = first_sample + (row − first_row_in_run) × sample_count</text>
+<text x="50" y="854" font-size="18" font-weight="400" fill="#526277">CRC32 scope: six encoded index arrays + their 24 size bytes. N = payloads; R = runs.</text>
+</g>
+</svg>
