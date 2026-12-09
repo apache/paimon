@@ -234,25 +234,29 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     @Override
     public Optional<Statistics> statistics() {
-        Snapshot snapshot = TimeTravelUtil.tryTravelOrLatest(this);
-        if (snapshot != null) {
-            String file = snapshot.statistics();
-            if (file == null) {
-                return Optional.empty();
-            }
-            if (statsCache != null) {
-                Statistics stats = statsCache.getIfPresent(file);
-                if (stats != null) {
-                    return Optional.of(stats);
-                }
-            }
-            Statistics stats = store().newStatsFileHandler().readStats(file);
-            if (statsCache != null) {
-                statsCache.put(file, stats);
-            }
-            return Optional.of(stats);
+        return statistics(TimeTravelUtil.tryTravelOrLatest(this));
+    }
+
+    @Override
+    public Optional<Statistics> statistics(@Nullable Snapshot snapshot) {
+        if (snapshot == null) {
+            return Optional.empty();
         }
-        return Optional.empty();
+        String file = snapshot.statistics();
+        if (file == null) {
+            return Optional.empty();
+        }
+        if (statsCache != null) {
+            Statistics stats = statsCache.getIfPresent(file);
+            if (stats != null) {
+                return Optional.of(stats);
+            }
+        }
+        Statistics stats = store().newStatsFileHandler().readStats(file);
+        if (statsCache != null) {
+            statsCache.put(file, stats);
+        }
+        return Optional.of(stats);
     }
 
     @Override

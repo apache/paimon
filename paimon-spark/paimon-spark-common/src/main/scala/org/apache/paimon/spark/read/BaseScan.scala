@@ -199,11 +199,9 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   def estimateStatistics: Statistics = {
     val (snapshot, paimonStats) = scanSnapshotAndStats
     val tableRowCount =
-      // Commits after ANALYZE inherit the statistics file, but their writes make the row count
-      // stale; the ANALYZE commit rewrites no data, so its count still describes the scan.
       if (
-        snapshot != null && snapshot.commitKind() == Snapshot.CommitKind.ANALYZE &&
-        canUseTableRowCount && paimonStats.isPresent
+        snapshot != null && canUseTableRowCount && paimonStats.isPresent &&
+        analyzedSnapshotStats(snapshot, paimonStats.get)
       ) {
         tableRowCountOf(paimonStats.get)
       } else {
@@ -217,15 +215,22 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
       tableRowCount = tableRowCount)
   }
 
-  // One snapshot resolution and one statistics read per scan instance: table.statistics() would
-  // resolve the snapshot again, and repeated statistics asks would re-read the statistics file.
+  // The statistics file is attached by the ANALYZE commit, but a write racing that ANALYZE lands
+  // between the statistics computation and the commit, so the count is exact only when the
+  // statistics cover the analyzed data snapshot, one commit below.
+  private def analyzedSnapshotStats(snapshot: Snapshot, stats: TableStats): Boolean = {
+    snapshot.commitKind() == Snapshot.CommitKind.ANALYZE && stats.snapshotId() == snapshot.id() - 1
+  }
+
+  // One snapshot resolution per scan instance; the statistics read goes through the table's
+  // shared statistics cache, so repeat scans do not re-read the statistics file.
   @transient private lazy val scanSnapshotAndStats: (Snapshot, Optional[TableStats]) = table match {
     case fileStoreTable: FileStoreTable =>
       val snapshot = TimeTravelUtil.tryTravelOrLatest(fileStoreTable)
       if (snapshot == null) {
         (null, Optional.empty[TableStats]())
       } else {
-        (snapshot, fileStoreTable.store().newStatsFileHandler().readStats(snapshot))
+        (snapshot, fileStoreTable.statistics(snapshot))
       }
     case _ =>
       (null, table.statistics())
@@ -260,7 +265,7 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   // predicates that can skip files) must keep the split-based row count. Null checks from join
   // planning cannot skip a file unless it is entirely null, so the table row count stays a safe
   // estimate for them.
-  private def canUseTableRowCount: Boolean = {
+  protected def canUseTableRowCount: Boolean = {
     isFullSnapshotScan &&
     pushedBucketFilters.isEmpty &&
     pushedLimit.isEmpty &&
