@@ -527,3 +527,29 @@ CREATE TABLE t2 (
     v1 VARCHAR(10),
     PRIMARY KEY (k)
 );
+
+-- ################################################################################
+--  testMetadataColumnNamedLikePhysicalColumnRejectedInCombinedMode
+-- ################################################################################
+
+CREATE DATABASE metadata_column_collision_combined;
+USE metadata_column_collision_combined;
+
+CREATE TABLE t1 (
+    k INT,
+    database_name VARCHAR(10),
+    PRIMARY KEY (k)
+);
+
+-- ################################################################################
+--  testMetadataComputedColumnRejectedForExistingKeyedDestination
+-- ################################################################################
+
+CREATE DATABASE existing_keyed_destination;
+USE existing_keyed_destination;
+
+CREATE TABLE t1 (
+    k INT,
+    v1 VARCHAR(10),
+    PRIMARY KEY (k)
+);
