@@ -136,8 +136,7 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
             effectivePartitionFilter = partitionPredicate;
         } else {
             effectivePartitionFilter =
-                    PartitionPredicate.and(
-                            Arrays.asList(partitionPredicate, groupPartitionFilter));
+                    PartitionPredicate.and(Arrays.asList(partitionPredicate, groupPartitionFilter));
         }
 
         List<ManifestFileMeta> manifests =
@@ -148,6 +147,9 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
                         .withRowRangeIndex(RowRangeIndex.create(indexedRanges))
                         .read(snapshot, ScanMode.ALL)
                         .filteredManifests;
+        if (manifests.isEmpty()) {
+            return Collections.emptyList();
+        }
         ManifestFile manifestFile = table.store().manifestFileFactory().create();
 
         CompactFileIdentifierSet deleted = new CompactFileIdentifierSet();

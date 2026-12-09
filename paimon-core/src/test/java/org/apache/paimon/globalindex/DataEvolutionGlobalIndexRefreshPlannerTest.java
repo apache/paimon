@@ -501,7 +501,10 @@ class DataEvolutionGlobalIndexRefreshPlannerTest {
         Set<String> pt3Manifests =
                 manifestList.readDataManifests(s3).stream()
                         .map(ManifestFileMeta::fileName)
-                        .filter(name -> !pt1BaseManifests.contains(name) && !pt2Manifests.contains(name))
+                        .filter(
+                                name ->
+                                        !pt1BaseManifests.contains(name)
+                                                && !pt2Manifests.contains(name))
                         .collect(Collectors.toSet());
 
         // Snapshot 4: same partition pt=1, disjoint row range [30..39]
@@ -568,6 +571,7 @@ class DataEvolutionGlobalIndexRefreshPlannerTest {
         assertThat(opened).doesNotContainAnyElementsOf(pt2Manifests);
         assertThat(opened).doesNotContainAnyElementsOf(pt3Manifests);
         assertThat(opened).doesNotContainAnyElementsOf(pt1DisjointManifests);
+        assertThat(opened).anyMatch(name -> name.startsWith("manifest-"));
 
         // User partition predicate selecting only pt=2 must intersect to empty and open zero
         // data manifests for indexPt1.
@@ -586,12 +590,11 @@ class DataEvolutionGlobalIndexRefreshPlannerTest {
                 .isEmpty();
         assertThat(opened)
                 .noneMatch(
-                        name ->
-                                name.startsWith("manifest-") && !name.startsWith("manifest-list-"));
+                        name -> name.startsWith("manifest-") && !name.startsWith("manifest-list-"));
     }
 
-    private static void appendPartitionedRows(
-            FileStoreTable table, int pt, int startId, int count) throws Exception {
+    private static void appendPartitionedRows(FileStoreTable table, int pt, int startId, int count)
+            throws Exception {
         BatchWriteBuilder builder = table.newBatchWriteBuilder();
         try (BatchTableWrite write = builder.newWrite();
                 BatchTableCommit commit = builder.newCommit()) {
