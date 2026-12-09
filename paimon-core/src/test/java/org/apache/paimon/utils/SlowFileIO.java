@@ -38,6 +38,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 /** A local {@link FileIO} which adds configurable latency to each file operation. */
 public class SlowFileIO extends LocalFileIO {
@@ -52,7 +53,7 @@ public class SlowFileIO extends LocalFileIO {
             new AtomicReference<>(Collections.emptySet());
     private static final ConcurrentLinkedQueue<ClassLoader> DELETE_CONTEXT_CLASS_LOADERS =
             new ConcurrentLinkedQueue<>();
-    private static final AtomicReference<CountDownLatch> NEXT_DELETE_GATE = new AtomicReference<>();
+    private static final AtomicReference<DeleteGate> NEXT_DELETE_GATE = new AtomicReference<>();
     private static final AtomicInteger ACTIVE_DELETES = new AtomicInteger();
     private static final AtomicInteger MAX_ACTIVE_DELETES = new AtomicInteger();
 
@@ -70,9 +71,14 @@ public class SlowFileIO extends LocalFileIO {
 
     /** Makes the next delete wait until the returned latch is counted down. */
     public static CountDownLatch holdNextDelete() {
-        CountDownLatch gate = new CountDownLatch(1);
+        return holdNextDelete(path -> true, new CountDownLatch(0));
+    }
+
+    public static CountDownLatch holdNextDelete(
+            Predicate<Path> pathFilter, CountDownLatch started) {
+        DeleteGate gate = new DeleteGate(pathFilter, started);
         NEXT_DELETE_GATE.set(gate);
-        return gate;
+        return gate.release;
     }
 
     public static int activeDeletes() {
@@ -144,9 +150,12 @@ public class SlowFileIO extends LocalFileIO {
     public boolean delete(Path path, boolean recursive) throws IOException {
         MAX_ACTIVE_DELETES.accumulateAndGet(ACTIVE_DELETES.incrementAndGet(), Math::max);
         try {
-            CountDownLatch gate = NEXT_DELETE_GATE.getAndSet(null);
-            if (gate != null) {
-                gate.await();
+            DeleteGate gate = NEXT_DELETE_GATE.get();
+            if (gate != null
+                    && gate.pathFilter.test(path)
+                    && NEXT_DELETE_GATE.compareAndSet(gate, null)) {
+                gate.started.countDown();
+                gate.release.await();
             }
             if (DELAY_MILLIS.get() > 0) {
                 DELETE_CONTEXT_CLASS_LOADERS.add(Thread.currentThread().getContextClassLoader());
@@ -203,6 +212,17 @@ public class SlowFileIO extends LocalFileIO {
                 return;
             }
         } while (!MAX_ACTIVE_OPERATIONS.compareAndSet(current, active));
+    }
+
+    private static class DeleteGate {
+        private final Predicate<Path> pathFilter;
+        private final CountDownLatch started;
+        private final CountDownLatch release = new CountDownLatch(1);
+
+        private DeleteGate(Predicate<Path> pathFilter, CountDownLatch started) {
+            this.pathFilter = pathFilter;
+            this.started = started;
+        }
     }
 
     /** Loader for {@link SlowFileIO}. */
