@@ -316,7 +316,7 @@ class PaimonSinkTest extends PaimonSparkTestBase with StreamTest {
     }
   }
 
-  test("Paimon SinK: write-only batch write ignores full-compaction.delta-commits") {
+  test("Paimon Sink: write-only batch write ignores full-compaction.delta-commits") {
     for (useV2Write <- Seq("true", "false")) {
       withSparkSQLConf("spark.paimon.write.use-v2-write" -> useV2Write) {
         withTable("t") {

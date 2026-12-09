@@ -74,16 +74,16 @@ abstract class PaimonBatchWriteBase(
    * the writer would also rewrite files that this commit deletes. Commits stay on `table`, so they
    * still expire snapshots.
    */
-  private val writeTable: FileStoreTable = copyOnWriteScan match {
-    case Some(_) =>
-      table.copyWithoutTimeTravel(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"))
-    case None => table
-  }
-
-  private val dataWriteBuilder: BatchWriteBuilder =
-    if (copyOnWriteScan.isDefined) writeTable.newBatchWriteBuilder() else batchWriteBuilder
-
-  private lazy val writeOptions: CoreOptions = writeTable.coreOptions()
+  private val (dataWriteBuilder, writeOptions): (BatchWriteBuilder, CoreOptions) =
+    copyOnWriteScan match {
+      case Some(_) =>
+        val writeTable =
+          table.copyWithoutTimeTravel(
+            Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"))
+        (writeTable.newBatchWriteBuilder(), writeTable.coreOptions())
+      case None =>
+        (batchWriteBuilder, coreOptions)
+    }
 
   private val writeRowTracking: Boolean =
     coreOptions.rowTrackingEnabled() && copyOnWriteScan.isDefined

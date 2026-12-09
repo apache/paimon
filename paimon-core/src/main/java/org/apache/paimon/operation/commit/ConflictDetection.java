@@ -443,6 +443,10 @@ public abstract class ConflictDetection {
     /**
      * An overwrite may delete only some files of a partition, as a copy-on-write DELETE, UPDATE or
      * MERGE does. The files it adds must then use the bucket number of the files that stay.
+     *
+     * <p>This check throws directly rather than returning an {@code Optional<RuntimeException>} so
+     * that a bucket mismatch bypasses {@code CommitRollback.tryToRollback} even when {@code
+     * commit.auto-rollback-enabled} is true.
      */
     private void checkBucketKeepSameAfterOverwrite(
             List<SimpleFileEntry> deltaEntries, Collection<SimpleFileEntry> mergedEntries) {
