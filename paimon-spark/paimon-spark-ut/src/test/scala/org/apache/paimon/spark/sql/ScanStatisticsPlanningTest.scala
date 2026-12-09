@@ -306,6 +306,24 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
     assert(planCount.get == 0)
   }
 
+  test("a partition null check combined with a partition filter falls back to split planning") {
+    // Spark pushes IsNotNull below an equality filter; both reach the partition filters, and the
+    // equality must not be silently ignored.
+    val table = createTable(commits = 8, analyze = true)
+    val (scan, planCount) = buildScan(
+      table,
+      Array(
+        new SparkPredicate("IS_NOT_NULL", Array(stringColumn("p"))),
+        new SparkPredicate("=", Array(stringColumn("p"), stringLiteral("p0")))))
+
+    val statistics = scan.estimateStatistics()
+    assert(planCount.get == 0)
+
+    assert(statistics.numRows().isPresent)
+    assert(statistics.numRows().getAsLong == 4L)
+    assert(planCount.get == 1)
+  }
+
   test("estimateStatistics with a partition null check without column statistics falls back") {
     val table = createTable(commits = 8, analyze = true, analyzeColumns = false)
     val (scan, planCount) =

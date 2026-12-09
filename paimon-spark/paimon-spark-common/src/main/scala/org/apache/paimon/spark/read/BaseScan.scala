@@ -28,7 +28,7 @@ import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.spark.schema.PaimonMetadataColumn._
 import org.apache.paimon.spark.util.{OptionUtils, SplitUtils}
 import org.apache.paimon.stats.{Statistics => TableStats}
-import org.apache.paimon.table.{FallbackReadFileStoreTable, FileStoreTable, SpecialFields, Table}
+import org.apache.paimon.table.{DelegatedFileStoreTable, FallbackReadFileStoreTable, FileStoreTable, SpecialFields, Table}
 import org.apache.paimon.table.BlobDescriptorReadUtils
 import org.apache.paimon.table.source.{ReadBuilder, Split}
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil
@@ -197,7 +197,18 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   }
 
   def estimateStatistics: Statistics = {
-    val (paimonStats, tableRowCount) = resolveScanStatistics()
+    val (snapshot, paimonStats) = scanSnapshotAndStats
+    val tableRowCount =
+      // Commits after ANALYZE inherit the statistics file, but their writes make the row count
+      // stale; the ANALYZE commit rewrites no data, so its count still describes the scan.
+      if (
+        snapshot != null && snapshot.commitKind() == Snapshot.CommitKind.ANALYZE &&
+        canUseTableRowCount && paimonStats.isPresent
+      ) {
+        tableRowCountOf(paimonStats.get)
+      } else {
+        OptionalLong.empty()
+      }
     PaimonStatistics(
       () => inputSplits,
       SparkTypeUtils.toPaimonRowType(readSchema()),
@@ -206,34 +217,25 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
       tableRowCount = tableRowCount)
   }
 
-  // Resolve the scanned snapshot once and read the statistics from it; table.statistics() would
-  // resolve the snapshot again, doubling snapshot RPCs and racing concurrent commits.
-  private def resolveScanStatistics(): (Optional[TableStats], OptionalLong) = table match {
-    case fileStoreTable: FileStoreTable if canUseTableRowCount =>
+  // One snapshot resolution and one statistics read per scan instance: table.statistics() would
+  // resolve the snapshot again, and repeated statistics asks would re-read the statistics file.
+  @transient private lazy val scanSnapshotAndStats: (Snapshot, Optional[TableStats]) = table match {
+    case fileStoreTable: FileStoreTable =>
       val snapshot = TimeTravelUtil.tryTravelOrLatest(fileStoreTable)
       if (snapshot == null) {
-        (Optional.empty[TableStats](), OptionalLong.empty())
+        (null, Optional.empty[TableStats]())
       } else {
-        val paimonStats = fileStoreTable.store().newStatsFileHandler().readStats(snapshot)
-        // Commits after ANALYZE inherit the statistics file, but their writes make the row count
-        // stale; the ANALYZE commit rewrites no data, so its count still describes the scan.
-        val tableRowCount =
-          if (snapshot.commitKind() == Snapshot.CommitKind.ANALYZE && paimonStats.isPresent) {
-            tableRowCountOf(paimonStats.get)
-          } else {
-            OptionalLong.empty()
-          }
-        (paimonStats, tableRowCount)
+        (snapshot, fileStoreTable.store().newStatsFileHandler().readStats(snapshot))
       }
     case _ =>
-      (table.statistics(), OptionalLong.empty())
+      (null, table.statistics())
   }
 
   // A null-checked partition field reduces the row count by its column null count; without that
   // statistic the count cannot be corrected, so splits must be planned again.
   private def tableRowCountOf(stats: TableStats): OptionalLong = {
     val mergedRecordCount = stats.mergedRecordCount()
-    if (!mergedRecordCount.isPresent) {
+    if (!mergedRecordCount.isPresent || mergedRecordCount.getAsLong < 0) {
       OptionalLong.empty()
     } else {
       nullCheckedPartitionFields match {
@@ -281,8 +283,16 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
       mode == CoreOptions.StartupMode.FROM_SNAPSHOT_FULL) &&
     coreOptions.scanBucket() == null &&
     !coreOptions.queryAuthEnabled() &&
-    !table.isInstanceOf[FallbackReadFileStoreTable] &&
-    !coreOptions.toConfiguration.getOptional(CoreOptions.SCAN_BOUNDED_WATERMARK).isPresent
+    !isFallbackReadTable(table) &&
+    !coreOptions.toConfiguration.getOptional(CoreOptions.SCAN_BOUNDED_WATERMARK).isPresent &&
+    !coreOptions.toConfiguration.getOptional(CoreOptions.INCREMENTAL_TO_AUTO_TAG).isPresent
+  }
+
+  // A fallback table may sit under options-carrying delegating tables.
+  private def isFallbackReadTable(table: Table): Boolean = table match {
+    case fallback: FallbackReadFileStoreTable => true
+    case delegated: DelegatedFileStoreTable => isFallbackReadTable(delegated.wrapped())
+    case _ => false
   }
 
   // None when a partition predicate is not a null check, or null checks name more than one
@@ -299,8 +309,13 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   private def nullCheckedPartitionField(predicate: PartitionPredicate): Option[String] =
     predicate match {
       case and: AndPartitionPredicate =>
-        val fields = and.predicates().asScala.flatMap(nullCheckedPartitionField).toSet
-        if (fields.size == 1) fields.headOption else None
+        val fields = and.predicates().asScala.map(nullCheckedPartitionField)
+        if (fields.exists(_.isEmpty)) {
+          None
+        } else {
+          val names = fields.flatten.toSet
+          if (names.size == 1) names.headOption else None
+        }
       case default: DefaultPartitionPredicate => nullCheckedField(default.predicate())
       case _ => None
     }
