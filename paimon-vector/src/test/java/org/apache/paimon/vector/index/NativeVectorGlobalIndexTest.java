@@ -287,6 +287,8 @@ public class NativeVectorGlobalIndexTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testEmptyRowIdFilterSkipsVectorIndexFile(boolean batch) throws IOException {
+        // Fail if the reader submits a search task for the excluded shard.
+        executor.shutdown();
         GlobalIndexIOMeta meta =
                 new GlobalIndexIOMeta(new Path(indexPath, "index"), 100L, 1L, null);
         GlobalIndexFileReader fileReader =
