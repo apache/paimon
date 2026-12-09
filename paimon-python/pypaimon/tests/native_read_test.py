@@ -42,6 +42,7 @@ def _table_read(limit=None):
     read.table = Mock()
     read.table.is_primary_key_table = False
     read.table.options.native_read_enabled.return_value = True
+    read.table.options.audio_frame_fields.return_value = set()
     read.table.options.sequence_field.return_value = []
     read.table.options.file_format.return_value = 'parquet'
     read.table.options.data_file_path_directory.return_value = None

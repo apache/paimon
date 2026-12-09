@@ -62,6 +62,7 @@ def _scan(native_enabled, file_scanner):
     scan.table = Mock()
     scan.table.options.native_plan_enabled.return_value = native_enabled
     scan.table.options.native_read_enabled.return_value = False
+    scan.table.options.audio_frame_fields.return_value = set()
     scan.table.options.options.contains_key.return_value = False   # no time-travel
     scan.table.options.options.contains.return_value = False       # no incremental
     scan.table.options.merge_engine.return_value = None            # not first-row
