@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
@@ -32,8 +33,10 @@ from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.read.reader.audio_format_reader import AudioFileMeta
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
 from pypaimon.execution.python.write.audio_format_writer import AudioFormatWriter
+from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.read.audio import decode_audio_frames
 from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.blob import AudioFrameDescriptor, Blob, BlobDescriptor
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
@@ -271,3 +274,133 @@ def test_audio_storage_option_is_immutable(tmp_path):
     for value in ('', None, 'id'):
         with pytest.raises(ValueError, match='immutable'):
             table.copy({'audio-frame-field': value})
+
+
+def audio_table(catalog, options=None):
+    catalog.create_database('db', True)
+    fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'audio', AtomicType('BLOB'))]
+    configured = {'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+                  'audio-frame-field': 'audio', 'write.native.enabled': 'true',
+                  'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true',
+                  'commit.native.enabled': 'true'}
+    configured.update(options or {})
+    catalog.create_table('db.audio', Schema(fields=fields, options=configured), False)
+    return catalog.get_table('db.audio')
+
+
+def append_samples(table, source, stream=False):
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        for i in range(2):
+            writer.write_row(GenericRow([i, frame(table.file_io, source, i)], table.fields))
+        messages = writer.prepare_commit(1) if stream else writer.prepare_commit()
+        commit.commit(messages, 1) if stream else commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+
+
+def read_samples(table):
+    builder = table.new_read_builder().with_projection(['id', 'audio', '_ROW_ID'])
+    return builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id')
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
+@pytest.mark.parametrize('stream', [False, True])
+def test_rest_audio_commit_preserves_row_id_alignment(tmp_path, native_rest_catalog, stream):
+    source = tmp_path / 'source.wav'
+    source.write_bytes(b'encoded audio')
+    table = audio_table(native_rest_catalog)
+    append_samples(table, source, stream)
+    table = native_rest_catalog.get_table('db.audio')
+    assert table.snapshot_manager().get_latest_snapshot().next_row_id == 2
+    rows = read_samples(table)
+    assert rows['id'].to_pylist() == [0, 1]
+    assert rows['_ROW_ID'].to_pylist() == [0, 1]
+    frames = [AudioFrameDescriptor.deserialize(value) for value in rows['audio'].to_pylist()]
+    assert [value.start_sample for value in frames] == [0, 1]
+    assert all(value.uri.endswith('.audio') for value in frames)
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('native', [False, pytest.param(True, marks=pytest.mark.skipif(
+    not native_runtime_available(), reason='pypaimon-rust not installed'))])
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('incremental', [False, True])
+def test_audio_updates_keep_sample_descriptors_and_own_payloads(tmp_path, native, stream, incremental):
+    sf = pytest.importorskip('soundfile')
+    source = tmp_path / 'source.wav'
+    samples = np.arange(16, dtype='float32').reshape(8, 2) / 16
+    sf.write(str(source), samples, 48000, subtype='FLOAT')
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    table = audio_table(catalog, {'commit.native.enabled': 'false',
+                                  'write.native.enabled': str(native).lower()})
+    append_samples(table, source)
+    rows = read_samples(table)
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    update = builder.new_update().with_update_type(['audio'])
+    changed = pa.table({'_ROW_ID': rows['_ROW_ID'].slice(0, 1),
+                        'audio': pa.array([frame(table.file_io, source, 4, 2).to_descriptor().serialize()],
+                                          type=pa.large_binary())})
+    if incremental:
+        updater = update.new_update_by_row_id(2) if stream else update.new_update_by_row_id()
+        updater.update_columns(changed, ['audio'])
+        messages = updater.commit_messages
+    else:
+        messages = (update.update_by_arrow_with_row_id(changed, 2) if stream
+                    else update.update_by_arrow_with_row_id(changed))
+    commit = builder.new_commit()
+    try:
+        commit.commit(messages, 2) if stream else commit.commit(messages)
+    finally:
+        commit.close()
+    source.unlink()
+    rows = read_samples(table)
+    assert rows['id'].to_pylist() == [0, 1]
+    assert rows['_ROW_ID'].to_pylist() == [0, 1]
+    descriptors = [AudioFrameDescriptor.deserialize(value) for value in rows['audio'].to_pylist()]
+    assert [value.start_sample for value in descriptors] == [4, 1]
+    assert [value.sample_count for value in descriptors] == [2, 1]
+    assert all(value.uri.endswith('.audio') for value in descriptors)
+    decoded = decode_audio_frames(rows['audio'], file_io=table.file_io)
+    for (waveform, sample_rate), expected in zip(decoded, [samples[4:6], samples[1:2]]):
+        np.testing.assert_array_equal(waveform, expected)
+        assert sample_rate == 48000
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
+@pytest.mark.parametrize('operation', ['upsert', 'merge'])
+def test_audio_insert_branches_copy_payload_outside_updated_columns(tmp_path, operation):
+    source = tmp_path / 'source.wav'
+    source.write_bytes(b'encoded audio')
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    table = audio_table(catalog)
+    append_samples(table, source)
+    builder = table.new_batch_write_builder()
+    update = builder.new_update().with_update_type(['id'])
+    data = pa.table({'id': pa.array([0, 2], type=pa.int32()),
+                     'audio': pa.array([frame(table.file_io, source, 4).to_descriptor().serialize()] * 2,
+                                       type=pa.large_binary())})
+    if operation == 'upsert':
+        messages = update.upsert_by_arrow_with_key(data, ['id'])
+    else:
+        messages = update.merge_into(
+            data, on=['id'], when_matched=[WhenMatched.update({'id': source_col('id')})],
+            when_not_matched=[WhenNotMatched('*')])
+    commit = builder.new_commit()
+    try:
+        commit.commit(messages)
+    finally:
+        commit.close()
+    source.unlink()
+    rows = read_samples(table)
+    assert rows['id'].to_pylist() == [0, 1, 2]
+    descriptors = [AudioFrameDescriptor.deserialize(value) for value in rows['audio'].to_pylist()]
+    assert [value.start_sample for value in descriptors] == [0, 1, 4]
+    for descriptor in descriptors:
+        assert descriptor.uri.endswith('.audio')
+        with Blob.from_descriptor(UriReader.from_file(table.file_io), descriptor).new_input_stream() as payload:
+            assert payload.read() == b'encoded audio'

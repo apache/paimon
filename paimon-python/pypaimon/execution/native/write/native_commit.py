@@ -62,7 +62,9 @@ def native_messages_supported(table, messages, *, for_commit=False) -> bool:
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
     """Return a native committer only when its publication protocol matches Python."""
-    if not _rest_catalog_supported(table) or not native_runtime_available():
+    # Native commits do not yet align .audio column files with ordinary files.
+    if (table.options.audio_frame_fields()
+            or not _rest_catalog_supported(table) or not native_runtime_available()):
         return None
     native_table = create_native_write_table(table)
     if native_table is None:
