@@ -498,4 +498,152 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
       assert(countDf.head().getLong(0) == 3L)
     }
   }
+
+  test("vector_search supports range-constrained top-k in standalone and lateral queries") {
+    withTable("range_topk", "non_de_table") {
+      spark.sql("""
+                  |CREATE TABLE range_topk (id INT, tag STRING, v ARRAY<FLOAT>)
+                  |TBLPROPERTIES (
+                  |  'bucket' = '-1',
+                  |  'row-tracking.enabled' = 'true',
+                  |  'data-evolution.enabled' = 'true',
+                  |  'ivf-flat.metric' = 'l2',
+                  |  'vector-search.lateral-join.batch-size' = '2')
+                  |""".stripMargin)
+      spark.sql("""
+                  |INSERT INTO range_topk VALUES
+                  |  (1, 'keep', array(0.0F, 0.0F)),
+                  |  (2, 'keep', array(0.5F, 0.0F)),
+                  |  (3, 'drop', array(0.5F, 0.0F)),
+                  |  (4, 'keep', array(1.0F, 0.0F)),
+                  |  (5, 'keep', array(2.0F, 0.0F))
+                  |""".stripMargin)
+      spark
+        .sql("""
+               |CALL sys.create_global_index(
+               |  table => 'range_topk', index_column => 'v', index_type => 'ivf-flat',
+               |  options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=1')
+               |""".stripMargin)
+        .collect()
+      // Unindexed row at distance 0.25 with larger row ID than row 2.
+      spark.sql("INSERT INTO range_topk VALUES (6, 'keep', array(0.0F, 0.5F))")
+
+      // Exclude exact match (distance 0.0 < 0.25) and row 5 (distance 4.0 > 1.0);
+      // tie at distance 0.25 (rows 2, 3, 6) prefers smaller row IDs (2, 3) when k = 2.
+      val standalone = spark
+        .sql("""
+               |SELECT id, __paimon_search_score
+               |FROM vector_search(
+               |  'range_topk', 'v', array(0.0F, 0.0F), 2,
+               |  map('min_distance', '0.25', 'max_distance', '1.0'))
+               |ORDER BY __paimon_search_score DESC, id ASC
+               |""".stripMargin)
+        .collect()
+      assert(
+        standalone.map(row => (row.getInt(0), row.getFloat(1))).toList ==
+          List((2, 0.8f), (3, 0.8f)))
+
+      // Predicate pushdown runs before top-k selection, so dropping row 3 promotes row 6 into top-2.
+      val filteredStandalone = spark
+        .sql("""
+               |SELECT id
+               |FROM vector_search(
+               |  'range_topk', 'v', array(0.0F, 0.0F), 2,
+               |  'min_distance=0.25;max_distance=1.0')
+               |WHERE tag = 'keep'
+               |ORDER BY __paimon_search_score DESC, id ASC
+               |""".stripMargin)
+        .collect()
+      assert(filteredStandalone.map(_.getInt(0)).toList == List(2, 6))
+
+      val metaOnly = spark
+        .sql("""
+               |SELECT _ROW_ID, __paimon_search_score
+               |FROM vector_search(
+               |  'range_topk', 'v', array(0.0F, 0.0F), 1,
+               |  map('min_distance', '1.0', 'max_distance', '1.0'))
+               |""".stripMargin)
+        .collect()
+      assert(metaOnly.map(row => (row.getLong(0), row.getFloat(1))).toList == List((3L, 0.5f)))
+
+      val queries = """
+                      |(SELECT /*+ REPARTITION(2) */ * FROM VALUES
+                      |  (10, array(0.0F, 0.0F)),
+                      |  (20, array(1.0F, 0.0F)),
+                      |  (30, cast(NULL AS ARRAY<FLOAT>)),
+                      |  (40, array(10.0F, 0.0F))
+                      |AS input(query_id, qv)) q
+                      |""".stripMargin
+      val lateral = spark
+        .sql(s"""
+                |SELECT q.query_id, r.id, r.__paimon_search_score
+                |FROM $queries,
+                |LATERAL (
+                |  SELECT id, __paimon_search_score
+                |  FROM vector_search(
+                |    'range_topk', 'v', q.qv, 2,
+                |    map('min_distance', '0.25', 'max_distance', '1.0'))
+                |  WHERE tag = 'keep'
+                |) r
+                |""".stripMargin)
+        .collect()
+      assert(
+        lateral.map(row => (row.getInt(0), row.getInt(1), row.getFloat(2))).toSet ==
+          Set((10, 2, 0.8f), (10, 6, 0.8f), (20, 2, 0.8f), (20, 1, 0.5f)))
+
+      val lateralMeta = spark
+        .sql(s"""
+                |SELECT q.query_id, r._ROW_ID
+                |FROM $queries,
+                |LATERAL (
+                |  SELECT _ROW_ID
+                |  FROM vector_search(
+                |    'range_topk', 'v', q.qv, 1,
+                |    map('min_distance', '1.0', 'max_distance', '1.0'))
+                |) r
+                |""".stripMargin)
+        .collect()
+      assert(
+        lateralMeta.map(row => (row.getInt(0), row.getLong(1))).toSet ==
+          Set((10, 3L), (20, 0L)))
+
+      Seq(
+        "map('max_distance', 'abc')" -> "max_distance must be a finite number",
+        "map('max_distance', 'NaN')" -> "max_distance must be a finite number",
+        "map('min_distance', 'Infinity')" -> "min_distance must be a finite number",
+        "map('min_distance', '2.0', 'max_distance', '1.0')" -> "must not exceed"
+      ).foreach {
+        case (opts, expected) =>
+          val err = intercept[IllegalArgumentException] {
+            spark
+              .sql(s"SELECT id FROM vector_search('range_topk', 'v', array(0.0F, 0.0F), 2, $opts)")
+              .collect()
+          }
+          assert(err.getMessage.contains(expected))
+      }
+
+      val matrixErr = intercept[UnsupportedOperationException] {
+        spark
+          .sql("""
+                 |SELECT id FROM vector_search(
+                 |  'range_topk', 'v', array(array(0.0F, 0.0F)), 2,
+                 |  map('max_distance', '1.0'))
+                 |""".stripMargin)
+          .collect()
+      }
+      assert(matrixErr.getMessage.contains("single query vector"))
+
+      spark.sql("CREATE TABLE non_de_table (id INT, v ARRAY<FLOAT>)")
+      val deErr = intercept[IllegalArgumentException] {
+        spark
+          .sql("""
+                 |SELECT id FROM vector_search(
+                 |  'non_de_table', 'v', array(0.0F, 0.0F), 2,
+                 |  map('max_distance', '1.0'))
+                 |""".stripMargin)
+          .collect()
+      }
+      assert(deErr.getMessage.contains("Data Evolution"))
+    }
+  }
 }

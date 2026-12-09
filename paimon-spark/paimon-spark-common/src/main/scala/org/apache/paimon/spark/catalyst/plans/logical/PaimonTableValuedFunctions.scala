@@ -260,7 +260,7 @@ object PaimonTableValuedFunctions {
             DynamicVectorSearchExtraction(relation, projectList, projectOutput, searchFilters)) =>
         val stripOuterRef: Expression => Expression =
           _.transform { case OuterReference(a) => a.toAttribute }
-        if (relation.distanceRange.isEmpty) {
+        if (relation.limit > 0) {
           val vectorSearchOutput =
             vectorSearchOutputForProject(relation, projectList, searchFilters)
           if (
@@ -286,7 +286,8 @@ object PaimonTableValuedFunctions {
               vectorSearchOutput,
               projectList.map(stripOuterRef),
               projectOutput,
-              searchFilters
+              searchFilters,
+              relation.distanceRange
             )
           Some(condition.map(Filter(_, lateralVectorSearch)).getOrElse(lateralVectorSearch))
         } else {
@@ -638,15 +639,20 @@ case class VectorSearchQuery(override val args: Seq[Expression])
     }
     val query = argsWithoutTable(1)
     val limit = parsePositiveLimit(argsWithoutTable(2).eval())
-    val options: Map[String, String] =
+    val rawOptions: Map[String, String] =
       if (argsWithoutTable.size == 4) {
         extractOptions(argsWithoutTable(3))
       } else {
         Map.empty[String, String]
       }
+    val (distanceRange, options) = extractOptionalDistanceRange(innerTable, rawOptions)
     query.dataType match {
       case ArrayType(ArrayType(elementType, _), _)
           if elementType == FloatType || elementType == DoubleType =>
+        if (distanceRange.isDefined) {
+          throw new UnsupportedOperationException(
+            "vector_search distance bounds require a single query vector.")
+        }
         require(
           query.deterministic && !query.exists(_.isInstanceOf[Unevaluable]),
           "Query matrix must be a deterministic expression that Spark can evaluate during analysis."
@@ -661,7 +667,9 @@ case class VectorSearchQuery(override val args: Seq[Expression])
         VectorSearch.multiVector(vectors, limit, columnName, options.asJava)
       case ArrayType(_: ArrayType, _) =>
         throw new IllegalArgumentException("A query matrix requires FLOAT or DOUBLE coordinates.")
-      case _ => new VectorSearch(extractQueryVector(query), limit, columnName, options.asJava)
+      case _ =>
+        new VectorSearch(extractQueryVector(query), limit, columnName, options.asJava)
+          .withDistanceRange(distanceRange.orNull)
     }
   }
 
@@ -752,6 +760,46 @@ case class VectorSearchQuery(override val args: Seq[Expression])
     }
   }
 
+  private def extractOptionalDistanceRange(
+      innerTable: InnerTable,
+      rawOptions: Map[String, String]): (Option[VectorDistanceRange], Map[String, String]) = {
+    val minOpt = rawOptions.get("min_distance")
+    val maxOpt = rawOptions.get("max_distance")
+    if (minOpt.isEmpty && maxOpt.isEmpty) {
+      return (None, rawOptions)
+    }
+    require(
+      innerTable.isInstanceOf[FileStoreTable] &&
+        CoreOptions.fromMap(innerTable.options()).dataEvolutionEnabled(),
+      "vector_search distance bounds require a Data Evolution table."
+    )
+    def parseBound(key: String, raw: String): Double = {
+      val trimmed = raw.trim
+      require(
+        trimmed.nonEmpty && !trimmed.lastOption.exists(
+          c => c == 'd' || c == 'D' || c == 'f' || c == 'F'),
+        s"$key must be a finite number, got '$raw'."
+      )
+      val parsed =
+        try {
+          java.lang.Double.parseDouble(trimmed)
+        } catch {
+          case _: NumberFormatException =>
+            throw new IllegalArgumentException(s"$key must be a finite number, got '$raw'.")
+        }
+      require(java.lang.Double.isFinite(parsed), s"$key must be a finite number, got '$raw'.")
+      parsed
+    }
+    val range =
+      (minOpt.map(parseBound("min_distance", _)), maxOpt.map(parseBound("max_distance", _))) match {
+        case (Some(min), Some(max)) => VectorDistanceRange.closed(min, max)
+        case (Some(min), None) => VectorDistanceRange.atLeast(min)
+        case (None, Some(max)) => VectorDistanceRange.atMost(max)
+        case _ => throw new IllegalStateException("Expected min_distance or max_distance.")
+      }
+    (Some(range), rawOptions - "min_distance" - "max_distance")
+  }
+
   private def extractDistanceRange(expr: Expression): VectorDistanceRange = {
     require(
       expr.foldable && expr.dataType.isInstanceOf[MapType],
@@ -822,8 +870,7 @@ case class VectorSearchQuery(override val args: Seq[Expression])
     }
     val searchArgument = argsWithoutTable(2)
     val limit = if (range) 0 else parsePositiveLimit(searchArgument.eval())
-    val distanceRange = if (range) Some(extractDistanceRange(searchArgument)) else None
-    val options: Map[String, String] =
+    val rawOptions: Map[String, String] =
       if (argsWithoutTable.size == 4) {
         val optionsExpr = argsWithoutTable(3)
         if (range) {
@@ -839,6 +886,12 @@ case class VectorSearchQuery(override val args: Seq[Expression])
         extracted
       } else {
         Map.empty[String, String]
+      }
+    val (distanceRange, options) =
+      if (range) {
+        (Some(extractDistanceRange(searchArgument)), rawOptions)
+      } else {
+        extractOptionalDistanceRange(innerTable, rawOptions)
       }
     val query = argsWithoutTable(1)
     val queryContext = if (range) functionName else s"LATERAL $functionName"

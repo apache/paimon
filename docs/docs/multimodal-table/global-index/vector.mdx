@@ -508,6 +508,19 @@ LATERAL (
     )
 ) r;
 ```
+
+To select up to `k` best matches within a distance range (standalone or in a `LATERAL` query), pass
+`min_distance`, `max_distance`, or both in the fifth `options` argument of `vector_search`:
+
+```sql
+SELECT id, __paimon_search_score
+FROM vector_search(
+    'my_table', 'embedding', array(1.0f, 2.0f, 3.0f), 10,
+    map('min_distance', '0.05', 'max_distance', '0.20')
+)
+ORDER BY __paimon_search_score DESC;
+```
+
 ## Choose an Index Type
 
 | Index type | Layout | When to use it |

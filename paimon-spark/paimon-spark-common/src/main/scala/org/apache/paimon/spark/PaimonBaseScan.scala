@@ -262,17 +262,23 @@ object PaimonBaseScan {
       .withVectorColumn(vectorSearch.fieldName())
       .withLimit(vectorSearch.limit())
       .withOptions(vectorSearch.options())
-    val matrix = vectorSearch.multiVector()
-    if (matrix == null) {
-      vectorBuilder.withVector(vectorSearch.vector())
-    } else {
-      vectorBuilder.withMultiVector(matrix)
-    }
     if (pushedPartitionFilters.nonEmpty) {
       vectorBuilder.withPartitionFilter(PartitionPredicate.and(pushedPartitionFilters.asJava))
     }
     if (pushedDataFilters.nonEmpty) {
       vectorBuilder.withFilter(PredicateBuilder.and(pushedDataFilters.asJava))
+    }
+    if (vectorSearch.distanceRange() != null) {
+      val topK = vectorBuilder
+        .newVectorRangeRead(vectorSearch.distanceRange())
+        .searchTopK(Array(vectorSearch.vector()))
+      return SearchResult(topK.results().get(0), topK.snapshot())
+    }
+    val matrix = vectorSearch.multiVector()
+    if (matrix == null) {
+      vectorBuilder.withVector(vectorSearch.vector())
+    } else {
+      vectorBuilder.withMultiVector(matrix)
     }
     readVectorSearch(vectorBuilder)
   }
