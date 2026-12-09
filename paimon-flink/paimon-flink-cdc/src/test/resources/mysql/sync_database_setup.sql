@@ -550,6 +550,8 @@ CREATE TABLE t1 (
 CREATE DATABASE existing_keyed_destination;
 USE existing_keyed_destination;
 
+-- The test creates the Paimon destination with PRIMARY KEY (k, dt) in advance, so a
+-- metadata-derived computed column used as a key or partition must be rejected.
 CREATE TABLE t1 (
     k INT,
     v1 VARCHAR(10),
