@@ -91,6 +91,23 @@ class LocalDiskCacheManagerTest {
     }
 
     @Test
+    void testEvictionWhenAnotherManagerHasRemovedTheBlock() {
+        LocalDiskCacheManager first = new LocalDiskCacheManager(cacheDir, 2, 1);
+        LocalDiskCacheManager second = new LocalDiskCacheManager(cacheDir, 1, 1);
+        first.putBlock("file", 0, new byte[] {10});
+        first.putBlock("file", 1, new byte[] {11});
+
+        assertThat(second.getBlock("file", 0)).containsExactly(10);
+        second.putBlock("other", 0, new byte[] {20});
+
+        first.putBlock("file", 2, new byte[] {12});
+        first.putBlock("file", 3, new byte[] {13});
+        assertThat(first.getBlock("file", 2)).containsExactly(12);
+        assertThat(first.getBlock("file", 3)).containsExactly(13);
+        assertThat(first.currentSize()).isEqualTo(2);
+    }
+
+    @Test
     void testScanSizeOnRestart() {
         LocalDiskCacheManager cache1 = new LocalDiskCacheManager(cacheDir, Long.MAX_VALUE, 64);
         byte[] data0 = new byte[100];
