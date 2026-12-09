@@ -59,10 +59,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.SnapshotTest.newSnapshotManager;
@@ -283,6 +286,92 @@ public class FilesTableTest extends TableTestBase {
                                 Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "3"));
         assertThatThrownBy(() -> read(filesTable))
                 .satisfies(anyCauseMatches(IllegalArgumentException.class));
+    }
+
+    @Test
+    public void testTimeTravelListsPartitionsDroppedLater() throws Exception {
+        List<InternalRow> expectedRow = getExpectedResult(2L);
+        table.createTag("tag2", 2L);
+        Map<String, String> partition = new HashMap<>();
+        partition.put("pt1", "2");
+        partition.put("pt2", "20");
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.truncatePartitions(Collections.singletonList(partition));
+        }
+
+        assertThat(readPartBucketLevel(null))
+                .containsExactlyInAnyOrder("{1, 10}-0-0", "{1, 10}-0-0");
+        for (Map.Entry<String, String> option :
+                Arrays.asList(
+                        new SimpleEntry<>(CoreOptions.SCAN_SNAPSHOT_ID.key(), "2"),
+                        new SimpleEntry<>(CoreOptions.SCAN_TAG_NAME.key(), "tag2"),
+                        new SimpleEntry<>(CoreOptions.SCAN_VERSION.key(), "tag2"))) {
+            FilesTable travelled =
+                    (FilesTable)
+                            filesTable.copy(
+                                    Collections.singletonMap(option.getKey(), option.getValue()));
+            assertThat(read(travelled)).containsExactlyInAnyOrderElementsOf(expectedRow);
+        }
+
+        // the partition filter still applies to the snapshot of the time travel
+        filesTable =
+                (FilesTable)
+                        filesTable.copy(
+                                Collections.singletonMap(CoreOptions.SCAN_TAG_NAME.key(), "tag2"));
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        assertThat(readPartBucketLevel(builder.equal(0, BinaryString.fromString("{2, 20}"))))
+                .containsExactlyInAnyOrder("{2, 20}-0-0", "{2, 20}-0-0");
+        assertThat(
+                        readPartBucketLevel(
+                                buildInPredicate(
+                                        BinaryString.fromString("{1, 10}"),
+                                        BinaryString.fromString("{2, 20}"))))
+                .containsExactlyInAnyOrder(
+                        "{1, 10}-0-0", "{1, 10}-0-0", "{2, 20}-0-0", "{2, 20}-0-0");
+        assertThat(readPartBucketLevel(builder.greaterThan(0, BinaryString.fromString("{1, 10}"))))
+                .containsExactlyInAnyOrder("{2, 20}-0-0", "{2, 20}-0-0");
+    }
+
+    @Test
+    public void testTimeTravelListsPartitionsOverwrittenLater() throws Exception {
+        List<InternalRow> expectedRow = getExpectedResult(2L);
+        table.createTag("tag2", 2L);
+        // a static overwrite of the whole table that only writes partition {1, 10}
+        BatchWriteBuilder builder =
+                table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.DYNAMIC_PARTITION_OVERWRITE.key(), "false"))
+                        .newBatchWriteBuilder()
+                        .withOverwrite();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(9, 1, 10, 9));
+            commit.commit(write.prepareCommit());
+        }
+
+        assertThat(readPartBucketLevel(null)).containsExactlyInAnyOrder("{1, 10}-1-5");
+        filesTable =
+                (FilesTable)
+                        filesTable.copy(
+                                Collections.singletonMap(CoreOptions.SCAN_TAG_NAME.key(), "tag2"));
+        assertThat(read(filesTable)).containsExactlyInAnyOrderElementsOf(expectedRow);
+    }
+
+    @Test
+    public void testTimeTravelToMissingTagFailsWithoutPartitions() throws Exception {
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.truncateTable();
+        }
+
+        // the latest snapshot has no partition, so no split would report the missing tag
+        filesTable =
+                (FilesTable)
+                        filesTable.copy(
+                                Collections.singletonMap(CoreOptions.SCAN_TAG_NAME.key(), "nope"));
+        assertThatThrownBy(() -> read(filesTable))
+                .satisfies(
+                        anyCauseMatches(
+                                IllegalArgumentException.class, "Tag 'nope' doesn't exist."));
     }
 
     @Test
