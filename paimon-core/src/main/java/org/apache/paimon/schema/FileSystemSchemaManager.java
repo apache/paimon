@@ -19,6 +19,7 @@
 package org.apache.paimon.schema;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
@@ -43,10 +44,12 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -57,6 +60,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
 import static org.apache.paimon.schema.ColumnDirectiveUtils.applyDirectives;
+import static org.apache.paimon.schema.SchemaManagerUtils.entryMatchesProposedPartitionLayout;
 import static org.apache.paimon.utils.FileUtils.listVersionedFiles;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
@@ -338,7 +342,25 @@ public class FileSystemSchemaManager implements SchemaManager {
     private boolean liveFilesUsePartitionLayout(Map<String, String> proposedOptions) {
         SnapshotManager snapshotManager =
                 new SnapshotManager(fileIO, tableRoot, branch, null, null);
-        if (snapshotManager.latestSnapshot() == null) {
+        TagManager tagManager = new TagManager(fileIO, tableRoot, branch);
+        Map<Long, Snapshot> snapshots = new LinkedHashMap<>();
+        try {
+            snapshotManager
+                    .snapshotIdStream()
+                    .forEach(
+                            id -> {
+                                Snapshot snapshot = snapshotManager.snapshot(id);
+                                if (snapshot != null) {
+                                    snapshots.put(id, snapshot);
+                                }
+                            });
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        for (Snapshot tagged : tagManager.taggedSnapshots()) {
+            snapshots.putIfAbsent(tagged.id(), tagged);
+        }
+        if (snapshots.isEmpty()) {
             return false;
         }
         Options scanOptions = new Options();
@@ -347,29 +369,36 @@ public class FileSystemSchemaManager implements SchemaManager {
             scanOptions.set(CoreOptions.BRANCH, branch);
         }
         FileStoreTable table = FileStoreTableFactory.create(fileIO, scanOptions);
-        CoreOptions proposed = CoreOptions.fromMap(proposedOptions);
+        TableSchema latest =
+                latest().orElseThrow(() -> new IllegalStateException("Schema is missing."));
+        TableSchema proposedSchema = latest.copy(proposedOptions);
+        RowType partitionType = table.schema().logicalPartitionType();
         Map<Long, TableSchema> schemas = new HashMap<>();
         boolean sawFile = false;
-        Iterator<ManifestEntry> files = table.newSnapshotReader().readFileIterator();
-        while (files.hasNext()) {
-            ManifestEntry entry = files.next();
-            if (entry.kind() != FileKind.ADD) {
-                continue;
-            }
-            sawFile = true;
-            long schemaId = entry.file().schemaId();
-            TableSchema fileSchema = schemas.get(schemaId);
-            if (fileSchema == null) {
-                if (!schemaExists(schemaId)) {
+        for (Snapshot snapshot : new ArrayList<>(snapshots.values())) {
+            Options snapshotScan = new Options(scanOptions.toMap());
+            snapshotScan.set(CoreOptions.SCAN_SNAPSHOT_ID, snapshot.id());
+            FileStoreTable snapshotTable = FileStoreTableFactory.create(fileIO, snapshotScan);
+            Iterator<ManifestEntry> files = snapshotTable.newSnapshotReader().readFileIterator();
+            while (files.hasNext()) {
+                ManifestEntry entry = files.next();
+                if (entry.kind() != FileKind.ADD) {
+                    continue;
+                }
+                sawFile = true;
+                long schemaId = entry.file().schemaId();
+                TableSchema fileSchema = schemas.get(schemaId);
+                if (fileSchema == null) {
+                    if (!schemaExists(schemaId)) {
+                        return false;
+                    }
+                    fileSchema = schema(schemaId);
+                    schemas.put(schemaId, fileSchema);
+                }
+                if (!entryMatchesProposedPartitionLayout(
+                        tableRoot, partitionType, entry, fileSchema, proposedSchema)) {
                     return false;
                 }
-                fileSchema = schema(schemaId);
-                schemas.put(schemaId, fileSchema);
-            }
-            CoreOptions written = CoreOptions.fromMap(fileSchema.options());
-            if (!written.partitionDefaultName().equals(proposed.partitionDefaultName())
-                    || written.legacyPartitionName() != proposed.legacyPartitionName()) {
-                return false;
             }
         }
         return sawFile;

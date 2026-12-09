@@ -1819,6 +1819,63 @@ public class SchemaManagerTest {
                 .hasMessage("Change 'partition.legacy-name' is not supported yet.");
     }
 
+    @Test
+    public void testResetRejectedWhenRetainedTagWouldBreak() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("partition.default-name", "EMPTY");
+        SchemaManager manager =
+                createPartitionedTable(
+                        "retained-tag",
+                        RowType.of(new IntType(), new VarCharType()),
+                        options);
+        FileStoreTable table = fileStoreTable(manager);
+        writeRows(table, tempDir + "/io-retained-tag", GenericRow.of(1, null));
+        table.createTag("keep", 1);
+
+        Map<String, String> standardName = new HashMap<>(manager.latest().get().options());
+        standardName.put("partition.default-name", "__DEFAULT_PARTITION__");
+        commitSchemaBypassingChecks(manager, standardName);
+        writeRows(
+                fileStoreTable(manager),
+                tempDir + "/io-retained-tag-2",
+                GenericRow.of(2, null));
+
+        Map<String, String> emptyAgain = new HashMap<>(manager.latest().get().options());
+        emptyAgain.put("partition.default-name", "EMPTY");
+        commitSchemaBypassingChecks(manager, emptyAgain);
+
+        Map<String, String> taggedScan = new HashMap<>();
+        taggedScan.put("scan.snapshot-id", "1");
+        taggedScan.put("partition.default-name", "EMPTY");
+        assertThat(readRows(fileStoreTable(manager).copy(taggedScan), false))
+                .containsExactly("+I 1 null");
+
+        assertPartitionOptionRejected(
+                manager, SchemaChange.removeOption("partition.default-name"));
+    }
+
+    @Test
+    public void testResetAllowsSamePhysicalPathUnderDifferentOptions() throws Exception {
+        SchemaManager manager =
+                createPartitionedTable(
+                        "same-physical-path",
+                        RowType.of(new IntType(), new VarCharType()),
+                        Collections.emptyMap());
+        FileStoreTable table = fileStoreTable(manager);
+        writeRows(table, tempDir + "/io-same-path", GenericRow.of(1, null));
+        Map<String, String> emptyName = new HashMap<>(manager.latest().get().options());
+        emptyName.put("partition.default-name", "EMPTY");
+        commitSchemaBypassingChecks(manager, emptyName);
+        writeRows(
+                fileStoreTable(manager),
+                tempDir + "/io-same-path-2",
+                GenericRow.of(1, null),
+                GenericRow.of(2, BinaryString.fromString("a")));
+        manager.commitChanges(SchemaChange.removeOption("partition.default-name"));
+        assertThat(readRows(fileStoreTable(manager), false))
+                .containsExactlyInAnyOrder("+I 1 null", "+I 2 a");
+    }
+
     private void assertStaleLayoutCommitRejected(
             String name,
             RowType rowType,

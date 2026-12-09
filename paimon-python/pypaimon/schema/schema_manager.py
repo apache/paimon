@@ -1336,9 +1336,19 @@ class SchemaManager:
         from pypaimon.snapshot.snapshot_manager import SnapshotManager
         from pypaimon.table.file_store_table import FileStoreTable
 
+        from pypaimon.tag.tag_manager import TagManager
+
         snapshot_manager = SnapshotManager(
             self.file_io, self.table_path, self.branch)
-        if not snapshot_manager.list_snapshot_ids():
+        tag_manager = TagManager(self.file_io, self.table_path, self.branch)
+        snapshots_by_id = {}
+        for snapshot in snapshot_manager.list_snapshots():
+            snapshots_by_id[snapshot.id] = snapshot
+        for tag_name in tag_manager.list_tags():
+            tag = tag_manager.get(tag_name)
+            if tag is not None:
+                snapshots_by_id.setdefault(tag.id, tag)
+        if not snapshots_by_id:
             return False
         current = self.latest()
         if current is None:
@@ -1351,7 +1361,7 @@ class SchemaManager:
             current)
         schemas = {}
         saw_file = False
-        for snapshot in snapshot_manager.list_snapshots():
+        for snapshot in snapshots_by_id.values():
             manifests = ManifestListManager(table).read_all(snapshot)
             entries = FileEntry.merge_entries(
                 ManifestFileManager(table).read_entries_parallel(

@@ -15,10 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import multiprocessing
 import os
 import shutil
 import tempfile
-import threading
+import time
 import unittest
 from datetime import date
 
@@ -101,33 +102,36 @@ class PartitionLayoutTest(unittest.TestCase):
         self.assertIsNotNone(table.snapshot_manager().get_latest_snapshot())
 
     def test_publication_lock_serializes_alter_with_first_snapshot(self):
-        from pypaimon.snapshot.table_publication_lock import publication_lock
-
         identifier = "test_db.concurrent_first_snapshot"
         schema = pa.schema([("id", pa.int64()), ("pt", pa.string())])
         self._create(identifier, schema)
         table = self.catalog.get_table(identifier)
-        lock = publication_lock(table.table_path, table.current_branch())
-        lock.acquire()
-        try:
-            finished = threading.Event()
+        warehouse = self.catalog.warehouse
+        ready = os.path.join(self.temp_dir, "lock_ready")
+        release = os.path.join(self.temp_dir, "lock_release")
+        finished = os.path.join(self.temp_dir, "alter_finished")
 
-            def alter():
-                try:
-                    self.catalog.alter_table(
-                        identifier, [SchemaChange.set_option(
-                            "partition.default-name", "EMPTY")])
-                finally:
-                    finished.set()
-
-            thread = threading.Thread(target=alter)
-            thread.start()
-            thread.join(timeout=0.2)
-            self.assertFalse(finished.is_set())
-        finally:
-            lock.release()
-        finished.wait(timeout=5)
-        self.assertTrue(finished.is_set())
+        holder = multiprocessing.Process(
+            target=_hold_publication_lock,
+            args=(warehouse, identifier, ready, release),
+            daemon=True)
+        alter_proc = multiprocessing.Process(
+            target=_run_alter_partition_default,
+            args=(warehouse, identifier, ready, finished),
+            daemon=True)
+        holder.start()
+        alter_proc.start()
+        self.assertTrue(
+            _wait_for_file(ready, timeout=10),
+            "lock holder did not acquire publication lock")
+        time.sleep(0.3)
+        self.assertFalse(os.path.exists(finished))
+        open(release, "w", encoding="utf-8").close()
+        self.assertTrue(
+            _wait_for_file(finished, timeout=10),
+            "alter did not finish after publication lock release")
+        holder.join(timeout=10)
+        alter_proc.join(timeout=10)
         self.assertEqual(
             "EMPTY",
             self.catalog.get_table(identifier).table_schema.options.get(
@@ -144,6 +148,32 @@ class PartitionLayoutTest(unittest.TestCase):
             table_write.close()
             table_commit.close()
         self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
+
+    def test_copy_rejects_runtime_partition_layout_override(self):
+        identifier = "test_db.copy_override"
+        schema = pa.schema([("id", pa.int64()), ("pt", pa.string())])
+        self._create(identifier, schema)
+        table = self.catalog.get_table(identifier)
+        with self.assertRaises(NotImplementedError) as rejected:
+            table.copy({"partition.default-name": "EMPTY"})
+        self.assertIn("partition.default-name", str(rejected.exception))
+
+    def test_repair_checks_tag_snapshots_when_snapshot_file_expired(self):
+        identifier = "test_db.expired_tag_snapshot"
+        schema = pa.schema([("id", pa.int64()), ("pt", pa.string())])
+        self._create(identifier, schema, {"partition.default-name": "EMPTY"})
+        self._append(identifier, {"id": [1], "pt": [None]}, schema)
+        self.catalog.create_tag(identifier, "keep", 1)
+        self._append(identifier, {"id": [2], "pt": [None]}, schema)
+        table = self.catalog.get_table(identifier)
+        os.remove(table.snapshot_manager().get_snapshot_path(1))
+        self._diverge(identifier, {"partition.default-name": "__DEFAULT_PARTITION__"})
+        self._append(identifier, {"id": [3], "pt": [None]}, schema)
+        self._diverge(identifier, {"partition.default-name": "EMPTY"})
+        with self.assertRaises(RuntimeError) as rejected:
+            self.catalog.alter_table(
+                identifier, [SchemaChange.remove_option("partition.default-name")])
+        self.assertIn("not supported yet", str(rejected.exception))
 
     def test_reset_allows_same_physical_path_under_different_options(self):
         identifier = "test_db.same_physical_path"
@@ -300,3 +330,43 @@ class PartitionLayoutTest(unittest.TestCase):
         read_builder = table.new_read_builder()
         rows = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits())
         return rows.column("id").to_pylist()
+
+
+def _wait_for_file(path, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.exists(path):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _hold_publication_lock(warehouse, identifier, ready_path, release_path):
+    from pypaimon import CatalogFactory
+    from pypaimon.snapshot.table_publication_lock import publication_lock
+
+    catalog = CatalogFactory.create({"warehouse": warehouse})
+    table = catalog.get_table(identifier)
+    lock = publication_lock(table.table_path, table.current_branch())
+    lock.acquire()
+    try:
+        with open(ready_path, "w", encoding="utf-8") as ready:
+            ready.write("ready")
+        while not os.path.exists(release_path):
+            time.sleep(0.05)
+    finally:
+        lock.release()
+
+
+def _run_alter_partition_default(warehouse, identifier, ready_path, finished_path):
+    from pypaimon import CatalogFactory
+    from pypaimon.schema.schema_change import SchemaChange
+
+    while not os.path.exists(ready_path):
+        time.sleep(0.05)
+    catalog = CatalogFactory.create({"warehouse": warehouse})
+    catalog.alter_table(
+        identifier,
+        [SchemaChange.set_option("partition.default-name", "EMPTY")])
+    with open(finished_path, "w", encoding="utf-8") as finished:
+        finished.write("done")

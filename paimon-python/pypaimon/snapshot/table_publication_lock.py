@@ -15,21 +15,97 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Process-local lock shared by snapshot publication and schema alters."""
+"""Cross-process lock shared by snapshot publication and schema alters."""
 
+import errno
+import fcntl
+import os
 import threading
 from typing import Dict, Tuple
 
-_LOCKS: Dict[Tuple[str, str], threading.RLock] = {}
+_LOCKS: Dict[Tuple[str, str], "_PublicationLock"] = {}
 _META = threading.Lock()
 
 
-def publication_lock(table_path: str, branch: str = "main") -> threading.RLock:
-    """Return a re-entrant lock for one table branch."""
+def _lock_path(table_path: str, branch: str) -> str:
+    table_path = table_path.rstrip("/")
+    if branch and branch != "main":
+        return f"{table_path}/branch/branch-{branch}/.publication.lock"
+    return f"{table_path}/.publication.lock"
+
+
+class _PublicationLock:
+    """Re-entrant advisory lock backed by a shared lock file."""
+
+    def __init__(self, lock_file: str):
+        self._lock_file = lock_file
+        self._local = threading.local()
+
+    def _nesting(self) -> int:
+        value = getattr(self._local, "nesting", 0)
+        return value
+
+    def _set_nesting(self, value: int) -> None:
+        self._local.nesting = value
+
+    def _fd(self):
+        return getattr(self._local, "fd", None)
+
+    def _set_fd(self, fd):
+        self._local.fd = fd
+
+    def acquire(self) -> None:
+        nesting = self._nesting()
+        if nesting > 0:
+            self._set_nesting(nesting + 1)
+            return
+        directory = os.path.dirname(self._lock_file)
+        os.makedirs(directory, exist_ok=True)
+        fd = os.open(self._lock_file, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EINTR:
+                        os.close(fd)
+                        raise
+        except Exception:
+            os.close(fd)
+            raise
+        self._set_fd(fd)
+        self._set_nesting(1)
+
+    def release(self) -> None:
+        nesting = self._nesting()
+        if nesting <= 0:
+            raise RuntimeError("publication lock released without being acquired")
+        if nesting > 1:
+            self._set_nesting(nesting - 1)
+            return
+        fd = self._fd()
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+            self._set_fd(None)
+        self._set_nesting(0)
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.release()
+        return False
+
+
+def publication_lock(table_path: str, branch: str = "main") -> _PublicationLock:
+    """Return a cross-process lock for one table branch."""
     key = (table_path.rstrip("/"), branch)
     with _META:
         lock = _LOCKS.get(key)
         if lock is None:
-            lock = threading.RLock()
+            lock = _PublicationLock(_lock_path(table_path, branch))
             _LOCKS[key] = lock
         return lock

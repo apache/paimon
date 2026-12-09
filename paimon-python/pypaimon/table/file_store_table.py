@@ -530,6 +530,19 @@ class FileStoreTable(Table):
             raise ValueError('Cannot change immutable option ' + directory_key)
         if CoreOptions.BUCKET.key() in options and int(options.get(CoreOptions.BUCKET.key())) != self.options.bucket():
             raise ValueError("Cannot change bucket number")
+        from pypaimon.schema.schema_manager import (
+            _check_alter_table_option,
+            _is_unchanged_normalized_key,
+        )
+        persisted_options = self.table_schema.options
+        for key, new_value in options.items():
+            if new_value is None:
+                continue
+            old_value = persisted_options.get(key)
+            if old_value == new_value or _is_unchanged_normalized_key(
+                    key, old_value, new_value, self.table_schema):
+                continue
+            _check_alter_table_option(persisted_options, key, old_value, new_value)
         # Every reader and writer must agree on it, otherwise -D records written by one job make
         # the merge of the others fail. Mirrors Java AbstractFileStoreTable#checkImmutability.
         remove_key = "partial-update.remove-record-on-delete"
