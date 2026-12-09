@@ -535,9 +535,11 @@ CREATE TABLE t2 (
 CREATE DATABASE metadata_column_collision_combined;
 USE metadata_column_collision_combined;
 
+-- A valid table so that the eager initialization of combined mode succeeds. The test creates the
+-- conflicting table after the job has started, to cover the late discovery path.
 CREATE TABLE t1 (
     k INT,
-    database_name VARCHAR(10),
+    v1 VARCHAR(10),
     PRIMARY KEY (k)
 );
 

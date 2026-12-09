@@ -55,6 +55,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.flink.action.MultiTablesSinkMode.COMBINED;
 import static org.apache.paimon.flink.action.MultiTablesSinkMode.DIVIDED;
+import static org.apache.paimon.testutils.assertj.PaimonAssertions.anyCauseMatches;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -1448,6 +1449,12 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
         Map<String, String> mySqlConfig = getBasicMySqlConfig();
         mySqlConfig.put("database-name", "metadata_column_collision_combined");
 
+        // Guard against leftovers of a previous run in the same container.
+        try (Statement statement = getStatement()) {
+            statement.execute("USE metadata_column_collision_combined");
+            statement.executeUpdate("DROP TABLE IF EXISTS t_collision");
+        }
+
         MySqlSyncDatabaseAction action =
                 syncDatabaseActionBuilder(mySqlConfig)
                         .withMode(COMBINED.configString())
@@ -1455,13 +1462,45 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
                         .build();
 
         JobClient jobClient = runActionWithDefaultEnv(action);
+        try {
+            // Make sure the job steps into the incremental phase before adding a new table.
+            try (Statement statement = getStatement()) {
+                statement.execute("USE metadata_column_collision_combined");
+                statement.executeUpdate("INSERT INTO t1 VALUES (1, 'one')");
+            }
+            RowType rowType =
+                    RowType.of(
+                            new DataType[] {
+                                DataTypes.INT().notNull(),
+                                DataTypes.VARCHAR(10),
+                                DataTypes.STRING().notNull()
+                            },
+                            new String[] {"k", "v1", "database_name"});
+            waitForResult(
+                    Collections.singletonList("+I[1, one, metadata_column_collision_combined]"),
+                    getFileStoreTable("t1"),
+                    rowType,
+                    Collections.singletonList("k"));
 
-        // History records carry the raw DDL schema, so the collision must be rejected when the
-        // table is discovered at runtime.
-        assertThatThrownBy(() -> jobClient.getJobExecutionResult().get())
-                .hasMessageContaining("duplicate columns")
-                .hasMessageContaining("database_name");
-        assertTableNotExists("t1");
+            // A table created at runtime is discovered from its raw DDL schema. Its physical
+            // column named like the configured metadata column must be rejected instead of being
+            // silently overwritten by the metadata value.
+            try (Statement statement = getStatement()) {
+                statement.execute("USE metadata_column_collision_combined");
+                statement.executeUpdate(
+                        "CREATE TABLE t_collision (k INT, database_name VARCHAR(10), PRIMARY KEY (k))");
+                statement.executeUpdate("INSERT INTO t_collision VALUES (1, 'collision')");
+            }
+
+            assertThatThrownBy(() -> jobClient.getJobExecutionResult().get())
+                    .satisfies(
+                            anyCauseMatches(
+                                    IllegalStateException.class,
+                                    "duplicate columns: [database_name]"));
+            assertTableNotExists("t_collision");
+        } finally {
+            jobClient.cancel();
+        }
     }
 
     @Test
