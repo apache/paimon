@@ -19,7 +19,6 @@
 package org.apache.paimon.table.source.snapshot;
 
 import org.apache.paimon.CoreOptions;
-import org.apache.paimon.FileStore;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.codegen.CodeGenUtils;
 import org.apache.paimon.codegen.RecordComparator;
@@ -100,7 +99,6 @@ public class SnapshotReaderImpl implements SnapshotReader {
     private final ConsumerManager consumerManager;
     private final SplitGenerator splitGenerator;
     private final BiConsumer<FileStoreScan, Predicate> nonPartitionFilterConsumer;
-    private final FileStore<?> store;
     private final FileStorePathFactory pathFactory;
     private final String tableName;
     private final IndexFileHandler indexFileHandler;
@@ -120,7 +118,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
             ChangelogManager changelogManager,
             SplitGenerator splitGenerator,
             BiConsumer<FileStoreScan, Predicate> nonPartitionFilterConsumer,
-            FileStore<?> store,
+            FileStorePathFactory pathFactory,
             String tableName,
             IndexFileHandler indexFileHandler,
             @Nullable DVMetaCache dvMetaCache) {
@@ -137,8 +135,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
                         snapshotManager.branch());
         this.splitGenerator = splitGenerator;
         this.nonPartitionFilterConsumer = nonPartitionFilterConsumer;
-        this.store = store;
-        this.pathFactory = store.pathFactory();
+        this.pathFactory = pathFactory;
 
         this.tableName = tableName;
         this.indexFileHandler = indexFileHandler;
@@ -483,7 +480,8 @@ public class SnapshotReaderImpl implements SnapshotReader {
                     splitGroups = splitGenerator.splitForBatch(bucketFiles);
                 }
 
-                String bucketPath = bucketPath(partition, bucket, bucketFiles);
+                // Calculate bucketPath once per bucket to avoid repeated computation
+                String bucketPath = pathFactory.bucketPath(partition, bucket).toString();
                 for (SplitGenerator.SplitGroup splitGroup : splitGroups) {
                     List<DataFileMeta> dataFiles = splitGroup.files;
                     builder.withDataFiles(dataFiles)
@@ -813,19 +811,6 @@ public class SnapshotReaderImpl implements SnapshotReader {
         }
         DeletionVectorsIndexFile dvIndex = indexFileHandler.dvIndex(partition, bucket);
         return dvIndex.readDeletionVector(before).equals(dvIndex.readDeletionVector(after));
-    }
-
-    private String bucketPath(BinaryRow partition, int bucket, List<DataFileMeta> bucketFiles) {
-        FileStorePathFactory factory = pathFactory;
-        if (!bucketFiles.isEmpty()) {
-            long schemaId = bucketFiles.get(0).schemaId();
-            boolean sameSchema =
-                    bucketFiles.stream().allMatch(file -> file.schemaId() == schemaId);
-            if (sameSchema) {
-                factory = store.pathFactory(schemaId);
-            }
-        }
-        return factory.bucketPath(partition, bucket).toString();
     }
 
     /**

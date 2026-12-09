@@ -53,7 +53,6 @@ import org.apache.paimon.operation.commit.ConflictDetection;
 import org.apache.paimon.partition.PartitionExpireStrategy;
 import org.apache.paimon.partition.PartitionUpdateTimeExpireStrategy;
 import org.apache.paimon.partition.PartitionValuesTimeExpireStrategy;
-import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.service.ServiceManager;
@@ -133,21 +132,6 @@ abstract class AbstractFileStore<T> implements FileStore<T> {
     @Override
     public FileStorePathFactory pathFactory() {
         return pathFactory(options, options.fileFormatString());
-    }
-
-    @Override
-    public FileStorePathFactory pathFactory(long schemaId) {
-        if (schemaId == schema.id()) {
-            return pathFactory();
-        }
-        TableSchema fileSchema = schemaManager.schema(schemaId);
-        Options merged = Options.fromMap(fileSchema.options());
-        merged.set(CoreOptions.PATH, options.path().toString());
-        if (!Identifier.DEFAULT_MAIN_BRANCH.equals(options.branch())) {
-            merged.set(CoreOptions.BRANCH, options.branch());
-        }
-        CoreOptions mergedOptions = CoreOptions.fromMap(merged.toMap());
-        return pathFactory(mergedOptions, mergedOptions.fileFormatString());
     }
 
     protected FileStorePathFactory pathFactory(CoreOptions options, String format) {

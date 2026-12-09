@@ -323,21 +323,18 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     @Override
     public SnapshotReader newSnapshotReader() {
-        SnapshotReader reader =
-                new SnapshotReaderImpl(
-                        store().newScan(),
-                        tableSchema,
-                        coreOptions(),
-                        snapshotManager(),
-                        changelogManager(),
-                        splitGenerator(),
-                        nonPartitionFilterConsumer(),
-                        store(),
-                        name(),
-                        store().newIndexFileHandler(),
-                        dvmetaCache);
-        TimeTravelUtil.tryTravelToSnapshot(this).ifPresent(reader::withSnapshot);
-        return reader;
+        return new SnapshotReaderImpl(
+                store().newScan(),
+                tableSchema,
+                coreOptions(),
+                snapshotManager(),
+                changelogManager(),
+                splitGenerator(),
+                nonPartitionFilterConsumer(),
+                store().pathFactory(),
+                name(),
+                store().newIndexFileHandler(),
+                dvmetaCache);
     }
 
     @Override

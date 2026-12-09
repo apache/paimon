@@ -19,12 +19,13 @@
 package org.apache.paimon.schema;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
-import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.schema.ColumnDirectiveUtils.ConvertedColumn;
 import org.apache.paimon.schema.SchemaChange.AddColumn;
@@ -38,17 +39,16 @@ import org.apache.paimon.schema.SchemaChange.UpdateColumnNullability;
 import org.apache.paimon.schema.SchemaChange.UpdateColumnPosition;
 import org.apache.paimon.schema.SchemaChange.UpdateColumnType;
 import org.apache.paimon.schema.SchemaChange.UpdateComment;
-import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeCasts;
 import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.MapType;
-import org.apache.paimon.types.TimeType;
-import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.ReassignFieldId;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.TimeType;
+import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.Preconditions;
@@ -1424,7 +1424,8 @@ final class SchemaManagerUtils {
                 && written.legacyPartitionName() == proposed.legacyPartitionName()) {
             return true;
         }
-        FileStorePathFactory writtenFactory = partitionPathFactory(tableRoot, partitionType, written);
+        FileStorePathFactory writtenFactory =
+                partitionPathFactory(tableRoot, partitionType, written);
         FileStorePathFactory proposedFactory =
                 partitionPathFactory(tableRoot, partitionType, proposed);
         String writtenPath = partitionDirectoryPath(writtenFactory, entry.partition());

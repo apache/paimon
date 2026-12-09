@@ -1685,22 +1685,40 @@ public class SchemaManagerTest {
         try (RecordReaderIterator<InternalRow> iterator =
                 new RecordReaderIterator<>(
                         table.newRead().createReader(table.newSnapshotReader().read()))) {
-            while (iterator.hasNext()) {
-                InternalRow row = iterator.next();
-                String value;
-                if (row.isNullAt(1)) {
-                    value = "null";
-                } else if (datePartition) {
-                    value = String.valueOf(row.getInt(1));
-                } else {
-                    value = row.getString(1).toString();
-                }
-                actual.add(
-                        String.format(
-                                "%s %d %s", row.getRowKind().shortString(), row.getInt(0), value));
-            }
+            appendFormattedRows(actual, iterator, datePartition);
         }
         return actual;
+    }
+
+    private static List<String> readRowsViaBatchScan(FileStoreTable table, boolean datePartition)
+            throws Exception {
+        List<String> actual = new ArrayList<>();
+        org.apache.paimon.table.source.TableScan.Plan plan =
+                table.newReadBuilder().newScan().plan();
+        try (RecordReaderIterator<InternalRow> iterator =
+                new RecordReaderIterator<>(table.newRead().createReader(plan))) {
+            appendFormattedRows(actual, iterator, datePartition);
+        }
+        return actual;
+    }
+
+    private static void appendFormattedRows(
+            List<String> actual, RecordReaderIterator<InternalRow> iterator, boolean datePartition)
+            throws Exception {
+        while (iterator.hasNext()) {
+            InternalRow row = iterator.next();
+            String value;
+            if (row.isNullAt(1)) {
+                value = "null";
+            } else if (datePartition) {
+                value = String.valueOf(row.getInt(1));
+            } else {
+                value = row.getString(1).toString();
+            }
+            actual.add(
+                    String.format(
+                            "%s %d %s", row.getRowKind().shortString(), row.getInt(0), value));
+        }
     }
 
     private static void assertPartitionOptionRejected(
@@ -1825,9 +1843,7 @@ public class SchemaManagerTest {
         options.put("partition.default-name", "EMPTY");
         SchemaManager manager =
                 createPartitionedTable(
-                        "retained-tag",
-                        RowType.of(new IntType(), new VarCharType()),
-                        options);
+                        "retained-tag", RowType.of(new IntType(), new VarCharType()), options);
         FileStoreTable table = fileStoreTable(manager);
         writeRows(table, tempDir + "/io-retained-tag", GenericRow.of(1, null));
         table.createTag("keep", 1);
@@ -1835,22 +1851,22 @@ public class SchemaManagerTest {
         Map<String, String> standardName = new HashMap<>(manager.latest().get().options());
         standardName.put("partition.default-name", "__DEFAULT_PARTITION__");
         commitSchemaBypassingChecks(manager, standardName);
-        writeRows(
-                fileStoreTable(manager),
-                tempDir + "/io-retained-tag-2",
-                GenericRow.of(2, null));
+        writeRows(fileStoreTable(manager), tempDir + "/io-retained-tag-2", GenericRow.of(2, null));
 
         Map<String, String> emptyAgain = new HashMap<>(manager.latest().get().options());
         emptyAgain.put("partition.default-name", "EMPTY");
         commitSchemaBypassingChecks(manager, emptyAgain);
 
-        Map<String, String> taggedScan = new HashMap<>();
-        taggedScan.put(CoreOptions.SCAN_TAG_NAME.key(), "keep");
-        assertThat(readRows(fileStoreTable(manager).copy(taggedScan), false))
+        assertThat(
+                        readRowsViaBatchScan(
+                                fileStoreTable(manager)
+                                        .copy(
+                                                Collections.singletonMap(
+                                                        CoreOptions.SCAN_TAG_NAME.key(), "keep")),
+                                false))
                 .containsExactly("+I 1 null");
 
-        assertPartitionOptionRejected(
-                manager, SchemaChange.removeOption("partition.default-name"));
+        assertPartitionOptionRejected(manager, SchemaChange.removeOption("partition.default-name"));
     }
 
     @Test
