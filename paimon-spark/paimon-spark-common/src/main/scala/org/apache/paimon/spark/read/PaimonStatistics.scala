@@ -35,26 +35,30 @@ import java.util.{Optional, OptionalLong}
 
 import scala.collection.JavaConverters._
 
+/** @param splits split provider, invoked only when a statistic needs the split list. */
 case class PaimonStatistics(
-    splits: Array[Split],
+    splits: () => Array[Split],
     readRowType: RowType,
     tableRowType: RowType,
     paimonStats: Optional[stats.Statistics],
-    scanRowCount: OptionalLong = OptionalLong.empty()
+    scanRowCount: OptionalLong = OptionalLong.empty(),
+    tableRowCount: OptionalLong = OptionalLong.empty()
 ) extends Statistics {
 
-  private lazy val fileTotalSize: Long = splits.map(SplitUtils.splitSize).sum
+  private lazy val fileTotalSize: Long = splits().map(SplitUtils.splitSize).sum
 
   lazy val numRows: OptionalLong = {
     if (scanRowCount.isPresent) {
       val rowCount = scanRowCount.getAsLong
       // A scan may use a non-positive row count for unknown. Only zero from a scan with no splits
       // proves that the result is empty.
-      if (rowCount > 0 || (rowCount == 0 && splits.isEmpty)) {
+      if (rowCount > 0 || (rowCount == 0 && splits().isEmpty)) {
         scanRowCount
       } else {
         OptionalLong.empty()
       }
+    } else if (tableRowCount.isPresent) {
+      tableRowCount
     } else {
       sumSplitRowCounts
     }
@@ -62,6 +66,7 @@ case class PaimonStatistics(
 
   private def sumSplitRowCounts: OptionalLong = {
     var totalRowCount = 0L
+    val splits = this.splits()
     var index = 0
     while (index < splits.length) {
       val rowCount = splits(index).rowCount()
@@ -85,6 +90,9 @@ case class PaimonStatistics(
       // Avoid return too small size in bytes which may less than row count,
       // note the compression ratio on disk is usually bigger than memory.
       OptionalLong.of(Math.max(sizeInBytes, numRows.getAsLong))
+    } else if (tableRowCount.isPresent) {
+      // The table row count is authoritative for the whole-table scan; no files to weigh.
+      OptionalLong.of(0L)
     } else if (fileTotalSize > 0) {
       // Zero rows times any row size is zero, so weigh the files instead.
       OptionalLong.of((fileTotalSize * readRowSizeRatio).toLong)

@@ -19,15 +19,18 @@
 package org.apache.paimon.spark.read
 
 import org.apache.paimon.CoreOptions
+import org.apache.paimon.Snapshot
 import org.apache.paimon.partition.PartitionPredicate
-import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, Predicate, TopN, VectorSearch}
+import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, IsNotNull, LeafPredicate, Predicate, TopN, VectorSearch}
 import org.apache.paimon.spark.{PaimonBatch, PaimonInputPartition, PaimonNumSplitMetric, PaimonPartitionSizeMetric, PaimonReadBatchTimeMetric, PaimonResultedTableFilesMetric, PaimonResultedTableFilesTaskMetric, PhysicalBucketFilter, SparkTypeUtils}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.spark.schema.PaimonMetadataColumn._
 import org.apache.paimon.spark.util.{OptionUtils, SplitUtils}
-import org.apache.paimon.table.{SpecialFields, Table}
+import org.apache.paimon.stats.{Statistics => TableStats}
+import org.apache.paimon.table.{FileStoreTable, SpecialFields, Table}
 import org.apache.paimon.table.BlobDescriptorReadUtils
 import org.apache.paimon.table.source.{ReadBuilder, Split}
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.TypeUtils
 
@@ -35,6 +38,8 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Batch, Scan, Statistics, SupportsReportStatistics}
 import org.apache.spark.sql.types.StructType
+
+import java.util.OptionalLong
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ListBuffer
@@ -191,11 +196,55 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   }
 
   def estimateStatistics: Statistics = {
+    val paimonStats = table.statistics()
+    // Planning splits resolves the latest snapshot and scans manifests, and the optimizer asks
+    // for statistics of every scan copy, so a whole-table scan answers from table statistics.
+    val tableRowCount: OptionalLong =
+      if (canUseTableRowCount && paimonStats.isPresent) {
+        freshTableRowCount(paimonStats.get)
+      } else {
+        OptionalLong.empty()
+      }
     PaimonStatistics(
-      inputSplits,
+      () => inputSplits,
       SparkTypeUtils.toPaimonRowType(readSchema()),
       table.rowType(),
-      table.statistics())
+      paimonStats,
+      tableRowCount = tableRowCount)
+  }
+
+  // Commits after ANALYZE inherit the statistics file, but their writes make the row count stale;
+  // only the ANALYZE commit itself still describes the scan output exactly.
+  private def freshTableRowCount(stats: TableStats): OptionalLong = table match {
+    case fileStoreTable: FileStoreTable =>
+      val snapshot = TimeTravelUtil.tryTravelOrLatest(fileStoreTable)
+      if (snapshot != null && snapshot.commitKind() == Snapshot.CommitKind.ANALYZE) {
+        stats.mergedRecordCount()
+      } else {
+        OptionalLong.empty()
+      }
+    case _ => OptionalLong.empty()
+  }
+
+  // Row-count-affecting pushdown (partition/bucket pruning, limit, TopN, runtime filters, data
+  // predicates that can skip files) must keep the split-based row count. Null checks from join
+  // planning cannot skip a file unless it is entirely null, so the table row count stays a safe
+  // estimate for them.
+  private def canUseTableRowCount: Boolean = {
+    pushedPartitionFilters.isEmpty &&
+    pushedBucketFilters.isEmpty &&
+    pushedLimit.isEmpty &&
+    pushedTopN.isEmpty &&
+    pushedRuntimePartitionFilters.isEmpty &&
+    pushedVectorSearch.isEmpty &&
+    pushedHybridSearch.isEmpty &&
+    pushedFullTextSearch.isEmpty &&
+    pushedDataFilters.forall(isNullCheck)
+  }
+
+  private def isNullCheck(predicate: Predicate): Boolean = predicate match {
+    case leaf: LeafPredicate => leaf.function().isInstanceOf[IsNotNull]
+    case _ => false
   }
 
   def readRowSizeRatio: Double = {

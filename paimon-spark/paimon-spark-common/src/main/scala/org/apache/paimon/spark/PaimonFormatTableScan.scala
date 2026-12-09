@@ -55,7 +55,13 @@ case class PaimonFormatTableScan(
   }
 
   override def estimateStatistics: Statistics = {
+    // Keep planning eager: plannedRowCount is written by getInputSplits and read here.
     val splits = inputSplits
-    PaimonStatistics(splits, readTableRowType, table.rowType(), table.statistics(), plannedRowCount)
+    PaimonStatistics(
+      () => splits,
+      readTableRowType,
+      table.rowType(),
+      table.statistics(),
+      plannedRowCount)
   }
 }

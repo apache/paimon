@@ -167,7 +167,7 @@ abstract class PaimonBaseScan(table: InnerTable)
         planPostponeMerge()
           .map(_.corePlan.splits().asScala.toArray)
           .getOrElse(Array.empty[Split])
-      PaimonStatistics(splits, readTableRowType, table.rowType(), table.statistics())
+      PaimonStatistics(() => splits, readTableRowType, table.rowType(), table.statistics())
     } else {
       super.estimateStatistics
     }

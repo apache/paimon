@@ -1,0 +1,301 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to you under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.spark.sql
+
+import org.apache.paimon.partition.PartitionPredicate
+import org.apache.paimon.predicate.{Predicate, TopN}
+import org.apache.paimon.schema.TableSchema
+import org.apache.paimon.table.{DelegatedFileStoreTable, FileStoreTable}
+import org.apache.paimon.table.source.{ReadBuilder, StreamTableScan, TableRead, TableScan}
+import org.apache.paimon.types.RowType
+import org.apache.paimon.utils.{Filter, Range, RowRangeIndex}
+
+import org.apache.paimon.spark.{PaimonScanBuilder, PaimonSparkTestBase}
+
+import org.apache.spark.sql.connector.expressions.{Expression, Literal}
+import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
+import org.apache.spark.sql.connector.read.SupportsReportStatistics
+import org.apache.spark.sql.types.{DataType, IntegerType}
+
+import java.util.concurrent.atomic.AtomicInteger
+
+/** Wraps a table so that every split planning (scan.plan()) is counted. */
+class ScanPlanCountingTable(wrappedTable: FileStoreTable, val planCount: AtomicInteger)
+  extends DelegatedFileStoreTable(wrappedTable) {
+
+  override def newReadBuilder(): ReadBuilder =
+    new ScanPlanCountingReadBuilder(wrapped.newReadBuilder(), planCount)
+
+  override def copy(schema: TableSchema): FileStoreTable = wrapped.copy(schema)
+
+  override def copy(options: java.util.Map[String, String]): FileStoreTable =
+    wrapped.copy(options)
+
+  override def copyWithLatestSchema(): FileStoreTable = wrapped.copyWithLatestSchema()
+
+  override def copyWithoutQueryAuth(): FileStoreTable = wrapped.copyWithoutQueryAuth()
+
+  override def copyWithoutTimeTravel(options: java.util.Map[String, String]): FileStoreTable =
+    wrapped.copyWithoutTimeTravel(options)
+
+  override def switchToBranch(branch: String): FileStoreTable = wrapped.switchToBranch(branch)
+}
+
+/** Delegates everything but counts newScan(), which BaseScan#getInputSplits calls per planning.
+  * Fluent with* methods return this so the chain stays on the wrapper.
+  */
+class ScanPlanCountingReadBuilder(delegate: ReadBuilder, planCount: AtomicInteger)
+  extends ReadBuilder {
+
+  override def tableName(): String = delegate.tableName()
+
+  override def readType(): RowType = delegate.readType()
+
+  override def withFilter(predicates: java.util.List[Predicate]): ReadBuilder = {
+    delegate.withFilter(predicates)
+    this
+  }
+
+  override def withFilter(predicate: Predicate): ReadBuilder = {
+    delegate.withFilter(predicate)
+    this
+  }
+
+  override def withPartitionFilter(partitionSpec: java.util.Map[String, String]): ReadBuilder = {
+    delegate.withPartitionFilter(partitionSpec)
+    this
+  }
+
+  override def withPartitionFilter(partitionPredicate: PartitionPredicate): ReadBuilder = {
+    delegate.withPartitionFilter(partitionPredicate)
+    this
+  }
+
+  override def withBucket(bucket: Int): ReadBuilder = {
+    delegate.withBucket(bucket)
+    this
+  }
+
+  override def withBucketFilter(bucketFilter: Filter[Integer]): ReadBuilder = {
+    delegate.withBucketFilter(bucketFilter)
+    this
+  }
+
+  override def withReadType(readType: RowType): ReadBuilder = {
+    delegate.withReadType(readType)
+    this
+  }
+
+  override def withProjection(projection: Array[Int]): ReadBuilder = {
+    delegate.withProjection(projection)
+    this
+  }
+
+  override def withLimit(limit: Int): ReadBuilder = {
+    delegate.withLimit(limit)
+    this
+  }
+
+  override def withLimit(limit: Long): ReadBuilder = {
+    delegate.withLimit(limit)
+    this
+  }
+
+  override def withTopN(topN: TopN): ReadBuilder = {
+    delegate.withTopN(topN)
+    this
+  }
+
+  override def withShard(indexOfThisSubtask: Int, numberOfParallelSubtasks: Int): ReadBuilder = {
+    delegate.withShard(indexOfThisSubtask, numberOfParallelSubtasks)
+    this
+  }
+
+  override def withRowRanges(rowRanges: java.util.List[Range]): ReadBuilder = {
+    delegate.withRowRanges(rowRanges)
+    this
+  }
+
+  override def withRowRangeIndex(rowRangeIndex: RowRangeIndex): ReadBuilder = {
+    delegate.withRowRangeIndex(rowRangeIndex)
+    this
+  }
+
+  override def dropStats(): ReadBuilder = {
+    delegate.dropStats()
+    this
+  }
+
+  override def newScan(): TableScan = {
+    planCount.incrementAndGet()
+    delegate.newScan()
+  }
+
+  override def newStreamScan(): StreamTableScan = delegate.newStreamScan()
+
+  override def newRead(): TableRead = delegate.newRead()
+}
+
+/** Statistics reporting must not trigger split planning when statistics alone can answer. */
+class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
+
+  private def createTable(commits: Int, analyze: Boolean): FileStoreTable = {
+    sql("""
+          |CREATE TABLE T (a INT, b INT, p STRING) USING PAIMON PARTITIONED BY (p)
+          |""".stripMargin)
+    (1 to commits).foreach(i => sql(s"INSERT INTO T VALUES ($i, ${i}0, 'p${i % 2}')"))
+    if (analyze) {
+      sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+    }
+    loadTable("T")
+  }
+
+  private def buildScan(
+      table: FileStoreTable,
+      predicates: Array[SparkPredicate] = Array.empty): (SupportsReportStatistics, AtomicInteger) = {
+    val planCount = new AtomicInteger()
+    val builder = new PaimonScanBuilder(new ScanPlanCountingTable(table, planCount))
+    if (predicates.nonEmpty) {
+      builder.pushPredicates(predicates)
+    }
+    val scan = builder.build().asInstanceOf[SupportsReportStatistics]
+    (scan, planCount)
+  }
+
+  private def intLiteral(v: Int): Literal[Integer] = new Literal[Integer] {
+    override def value(): Integer = v
+
+    override def dataType(): DataType = IntegerType
+
+    override def children(): Array[Expression] = Array.empty
+
+    override def describe(): String = String.valueOf(v)
+  }
+
+  test("estimateStatistics with ANALYZE statistics reports without planning splits") {
+    val table = createTable(commits = 8, analyze = true)
+    val (scan, planCount) = buildScan(table)
+
+    val statistics = scan.estimateStatistics()
+    assert(planCount.get == 0, "estimateStatistics planned splits for a whole-table scan")
+
+    assert(statistics.numRows().isPresent)
+    assert(statistics.numRows().getAsLong == 8L)
+    assert(statistics.sizeInBytes().isPresent)
+    assert(statistics.sizeInBytes().getAsLong > 0)
+    assert(!statistics.columnStats().isEmpty)
+    assert(planCount.get == 0, "reading the statistics planned splits")
+  }
+
+  test("estimateStatistics without ANALYZE statistics defers split planning") {
+    val table = createTable(commits = 8, analyze = false)
+    val (scan, planCount) = buildScan(table)
+
+    val statistics = scan.estimateStatistics()
+    assert(planCount.get == 0, "estimateStatistics planned splits before stats were read")
+
+    assert(statistics.numRows().isPresent)
+    assert(statistics.numRows().getAsLong == 8L)
+    assert(statistics.sizeInBytes().isPresent)
+    // The row count needs the split row counts, planning happens once.
+    assert(planCount.get == 1)
+
+    statistics.numRows()
+    statistics.sizeInBytes()
+    assert(planCount.get == 1, "split planning repeated for the same scan")
+  }
+
+  test("estimateStatistics with a partition filter still weighs the planned splits") {
+    val table = createTable(commits = 8, analyze = true)
+    // A partition filter narrows the scan, so split row counts must be planned again.
+    val (scan, planCount) =
+      buildScan(table, Array(new SparkPredicate("=", Array(stringColumn("p"), stringLiteral("p0")))))
+
+    val statistics = scan.estimateStatistics()
+    assert(planCount.get == 0)
+
+    assert(statistics.numRows().isPresent)
+    assert(statistics.numRows().getAsLong == 4L)
+    assert(statistics.sizeInBytes().isPresent)
+    assert(planCount.get == 1)
+  }
+
+  test("estimateStatistics with a null-check data filter still reports the table row count") {
+    val table = createTable(commits = 8, analyze = true)
+    // Join planning pushes IsNotNull on join keys; it cannot skip a file unless it is all null.
+    val (scan, planCount) = buildScan(
+      table,
+      Array(new SparkPredicate("IS_NOT_NULL", Array(intColumn("a")))))
+
+    val statistics = scan.estimateStatistics()
+    assert(planCount.get == 0)
+
+    assert(statistics.numRows().isPresent)
+    assert(statistics.numRows().getAsLong == 8L)
+    assert(planCount.get == 0)
+  }
+
+  test("estimateStatistics with a selective data filter still weighs the planned splits") {
+    val table = createTable(commits = 8, analyze = true)
+    // A data predicate can skip files, so the split row counts must be planned again.
+    val (scan, planCount) =
+      buildScan(table, Array(new SparkPredicate("<", Array(intColumn("a"), intLiteral(5)))))
+
+    val statistics = scan.estimateStatistics()
+    assert(planCount.get == 0)
+
+    assert(statistics.numRows().isPresent)
+    assert(statistics.numRows().getAsLong == 4L)
+    assert(statistics.sizeInBytes().isPresent)
+    assert(planCount.get == 1)
+  }
+
+  test("statistics inherited by later writes fall back to split row counts") {
+    val table = createTable(commits = 8, analyze = true)
+    // Writes after ANALYZE inherit the statistics file, so its row count is stale.
+    (9 to 16).foreach(i => sql(s"INSERT INTO T VALUES ($i, ${i}0, 'p${i % 2}')"))
+    val (scan, planCount) = buildScan(loadTable("T"))
+
+    val statistics = scan.estimateStatistics()
+    assert(planCount.get == 0)
+
+    assert(statistics.numRows().isPresent)
+    assert(statistics.numRows().getAsLong == 16L)
+    assert(planCount.get == 1)
+  }
+
+  private def intColumn(name: String): Expression = {
+    import org.apache.spark.sql.connector.expressions.Expressions
+    Expressions.column(name)
+  }
+
+  private def stringColumn(name: String): Expression = {
+    import org.apache.spark.sql.connector.expressions.Expressions
+    Expressions.column(name)
+  }
+
+  private def stringLiteral(v: String): Literal[String] = new Literal[String] {
+    override def value(): String = v
+
+    override def dataType(): DataType = org.apache.spark.sql.types.StringType
+
+    override def children(): Array[Expression] = Array.empty
+
+    override def describe(): String = v
+  }
+}
