@@ -19,6 +19,9 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.options.Options
+import org.apache.paimon.partition.PartitionStatistics
+import org.apache.paimon.rest.RESTApi
 import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestWithRestCatalogBase
 import org.apache.paimon.types.DataTypes
@@ -175,9 +178,38 @@ class DescribeRegisteredPartitionTest extends PaimonSparkTestWithRestCatalogBase
 
       withSparkSQLConf("spark.paimon.scan.bucket" -> (1 - buckets.head).toString) {
         checkAnswer(sql("SELECT * FROM dp_bucket"), Nil)
-        intercept[NoSuchPartitionException] {
-          sql("DESCRIBE dp_bucket PARTITION (p = 'a')")
+        def assertPartitionMissing(): Unit = {
+          intercept[NoSuchPartitionException] {
+            sql("DESCRIBE dp_bucket PARTITION (p = 'a')")
+          }
         }
+        assertPartitionMissing()
+
+        val identifier = Identifier.create(dbName0, "dp_bucket")
+        val spec = Collections.singletonMap("p", "a")
+        val specs = Collections.singletonList(spec)
+        val reported = paimonCatalog.listPartitions(identifier).get(0)
+        // Unregister only the catalog entry so the new one can leave fileCount unknown.
+        new RESTApi(Options.fromMap(paimonCatalog.options()))
+          .dropPartitions(identifier, specs, false)
+        val statistics = new PartitionStatistics(
+          spec,
+          reported.recordCount(),
+          reported.fileSizeInBytes(),
+          PartitionStatistics.UNKNOWN,
+          reported.lastFileCreationTime(),
+          reported.totalBuckets())
+        paimonCatalog.createPartitions(
+          identifier,
+          specs,
+          true,
+          Collections.singletonList(statistics),
+          true,
+          null)
+        val updated = paimonCatalog.listPartitions(identifier).get(0)
+        assert(updated.fileCount() == PartitionStatistics.UNKNOWN)
+        assert(updated.recordCount() == 1 && updated.fileSizeInBytes() > 0)
+        assertPartitionMissing()
       }
     }
   }

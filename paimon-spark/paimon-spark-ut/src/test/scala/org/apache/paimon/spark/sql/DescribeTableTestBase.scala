@@ -19,6 +19,7 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.data.{GenericRow, Timestamp}
 import org.apache.paimon.partition.PartitionStatistics
 import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestBase
@@ -28,6 +29,7 @@ import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.analysis.NoSuchPartitionException
 import org.junit.jupiter.api.Assertions
 
+import java.time.LocalDateTime
 import java.util.Objects
 
 abstract class DescribeTableTestBase extends PaimonSparkTestBase {
@@ -315,6 +317,53 @@ abstract class DescribeTableTestBase extends PaimonSparkTestBase {
         sql("DESCRIBE FORMATTED dp_millis PARTITION (ts = '2026-01-01 10:00:00.123999')")
       }
     }
+  }
+
+  // The second value is Long.MaxValue in Spark's microsecond representation.
+  Seq("2026-01-01T10:00:00.123456", "+294247-01-10T04:00:54.775807").foreach {
+    timestamp =>
+      test(s"Paimon describe: combine partition statistics at Spark timestamp $timestamp") {
+        withTimeZone("UTC") {
+          withTable("dp_nanos") {
+            paimonCatalog.createTable(
+              Identifier.create(dbName0, "dp_nanos"),
+              Schema
+                .newBuilder()
+                .column("id", DataTypes.INT())
+                .column("ts", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(9))
+                .partitionKeys("ts")
+                .option("partition.legacy-name", "false")
+                .build(),
+              false
+            )
+            val builder = loadTable("dp_nanos").newBatchWriteBuilder()
+            val write = builder.newWrite()
+            val commit = builder.newCommit()
+            try {
+              val first = Timestamp.fromLocalDateTime(LocalDateTime.parse(s"${timestamp}100"))
+              val second = Timestamp.fromLocalDateTime(LocalDateTime.parse(s"${timestamp}900"))
+              write.write(GenericRow.of(Integer.valueOf(1), first))
+              write.write(GenericRow.of(Integer.valueOf(2), second))
+              write.write(GenericRow.of(Integer.valueOf(3), second))
+              commit.commit(write.prepareCommit())
+            } finally {
+              write.close()
+              commit.close()
+            }
+
+            val spec = s"PARTITION (ts = '${timestamp.replace('T', ' ')}')"
+            val details = partitionDetailsOf(s"DESCRIBE FORMATTED dp_nanos $spec")
+            assert(recordCountOf(details) == 3, details)
+            val information =
+              sql(s"SHOW TABLE EXTENDED IN $dbName0 LIKE 'dp_nanos' $spec")
+                .select("information")
+                .collect()
+                .head
+                .getString(0)
+            assert(information.contains("Partition Statistics: 3 rows,"), information)
+          }
+        }
+      }
   }
 
   test("Paimon describe: describe a timestamp partition finer than its column's precision") {

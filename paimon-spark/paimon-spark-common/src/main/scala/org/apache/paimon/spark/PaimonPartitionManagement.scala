@@ -218,9 +218,12 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
     val predicates = values.toSeq.zipWithIndex.map {
       case (null, i) => builder.isNull(i)
       case (timestamp: Timestamp, i) =>
+        // The spec is microsecond-aligned. Stay within that microsecond at Spark's upper limit.
+        val lastNanosecond =
+          Timestamp.fromEpochMillis(timestamp.getMillisecond, timestamp.getNanoOfMillisecond + 999)
         PredicateBuilder.and(
           builder.greaterOrEqual(i, timestamp),
-          builder.lessThan(i, Timestamp.fromMicros(timestamp.toMicros + 1)))
+          builder.lessOrEqual(i, lastNanosecond))
       case (value, i) => builder.equal(i, value)
     }
     PartitionPredicate.fromPredicate(
@@ -380,11 +383,13 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
           .withPartitionFilter(toLookupPredicate(ident))
           .listPartitionEntries()
           .asScala
-          // Compare as Spark reads the values, as listPartitionIdentifiers does.
-          .find {
+          .iterator
+          // Distinct physical partitions can have the same Spark values.
+          .filter {
             entry =>
               holdsValues(DataConverter.fromPaimon(entry.partition(), partitionRowType), ident)
           }
+          .reduceOption(_.merge(_))
 
         partitionEntry match {
           case Some(entry) =>

@@ -96,7 +96,7 @@ case class PaimonDescribeTableExec(
   }
 
   /**
-   * Whether a REST catalog lists the partition without reporting files in it, as it lists one
+   * Whether a REST catalog lists the partition without reporting data in it, as it lists one
    * registered before its first write. Other catalogs list partitions by scanning the table, as
    * loadPartitionMetadata already did. Asked only for a table partitioned in the metastore and
    * scanned in latest mode, since the catalog lists the table's current partitions. The full
@@ -114,19 +114,19 @@ case class PaimonDescribeTableExec(
             val tableIdentifier = Option(fileStoreTable.catalogEnvironment().identifier())
               .getOrElse(toIdentifier(identifier, catalog.name()))
             restCatalog.listPartitions(tableIdentifier).asScala.exists {
-              partition => partition.spec() == partitionSpec && !reportsFiles(partition)
+              partition => partition.spec() == partitionSpec && !reportsData(partition)
             }
         }
       case _ => false
     }
 
   /**
-   * Whether the catalog reports files in the partition. The scan finds such a partition unless the
-   * read leaves its files out, e.g. by `scan.bucket` or a row filter, or a blank value shares its
-   * name with the NULL partition.
+   * Any positive statistic indicates data, even when the catalog does not report a file count. The
+   * table scan may have skipped that data because of `scan.bucket` or a row filter, or because a
+   * blank partition value shares its catalog name with the NULL partition.
    */
-  private def reportsFiles(partition: Partition): Boolean =
-    PartitionStatistics.isKnown(partition.fileCount()) && partition.fileCount() > 0
+  private def reportsData(partition: Partition): Boolean =
+    partition.recordCount() > 0 || partition.fileSizeInBytes() > 0 || partition.fileCount() > 0
 
   /** Whether the table's startup mode is latest, so a batch scan reads the latest snapshot. */
   private def readsLatestSnapshot(fileStoreTable: FileStoreTable): Boolean =
