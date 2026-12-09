@@ -27,6 +27,7 @@ import org.apache.paimon.flink.action.cdc.schema.JdbcSchemasInfo;
 import org.apache.paimon.flink.action.cdc.schema.JdbcTableInfo;
 import org.apache.paimon.flink.action.cdc.watermark.CdcTimestampExtractor;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.FileStoreTable;
 
 import org.apache.flink.cdc.connectors.mysql.source.MySqlSource;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceOptions;
@@ -74,6 +75,7 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 public class MySqlSyncTableAction extends SyncTableActionBase {
 
     private JdbcSchemasInfo mySqlSchemasInfo;
+    private boolean addMissingColumnsOnStartup;
 
     public MySqlSyncTableAction(
             String database,
@@ -81,6 +83,33 @@ public class MySqlSyncTableAction extends SyncTableActionBase {
             Map<String, String> catalogConfig,
             Map<String, String> mySqlConfig) {
         super(database, table, catalogConfig, mySqlConfig, SyncJobHandler.SourceType.MYSQL);
+    }
+
+    public MySqlSyncTableAction withAddMissingColumnsOnStartup(boolean enabled) {
+        this.addMissingColumnsOnStartup = enabled;
+        return this;
+    }
+
+    @Override
+    protected void beforeBuildingSourceSink() throws Exception {
+        if (addMissingColumnsOnStartup) {
+            // Validate parser and connector options before adding columns.
+            recordParse();
+            buildSource().getConfigFactory().createConfig(Math.max(0, env.getParallelism() - 1));
+        }
+        super.beforeBuildingSourceSink();
+    }
+
+    @Override
+    protected FileStoreTable validateExistingTableSchema(
+            Identifier identifier, FileStoreTable table, Schema expected, Schema source)
+            throws Exception {
+        if (!addMissingColumnsOnStartup) {
+            return super.validateExistingTableSchema(identifier, table, expected, source);
+        }
+        validateMetadataComputedColumns(table.primaryKeys(), source.fields());
+        return MySqlStartupSchemaEvolution.addMissingColumns(
+                catalog, identifier, table, expected, source, caseSensitive, tableConfig);
     }
 
     @Override

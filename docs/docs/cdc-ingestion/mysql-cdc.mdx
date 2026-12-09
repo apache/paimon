@@ -45,6 +45,18 @@ All source tables selected by the table action must have primary keys, including
 `--primary_keys` for the target. Schemas must be compatible when merging multiple source tables.
 The partitioned examples below assume each source table has `id` and `create_time` fields.
 
+## Schema Evolution at Startup
+
+Set `--add_missing_columns_on_startup true` on `mysql_sync_table` or `mysql_sync_database` to
+append missing non-key MySQL columns as nullable fields during job submission, including savepoint
+restore. This can recover a job after a shadow table replacement. The option defaults to `false`.
+
+Existing columns keep their types and are not widened; they must also pass the usual CDC
+compatibility check, so pre-widen a Paimon column if it cannot hold the source data. Historical
+rows read as `NULL` for added columns. Additions commit per table and can persist if job submission
+fails later. For database synchronization, `--ignore_incompatible` controls whether incompatible
+tables are skipped.
+
 ## Synchronizing Tables
 
 By using [MySqlSyncTableAction](https://paimon.apache.org/docs/master/api/java/org/apache/paimon/flink/action/cdc/mysql/MySqlSyncTableAction.html) in a Flink DataStream job or directly through `flink run`, users can synchronize one or multiple tables from MySQL into one Paimon table.
@@ -119,6 +131,7 @@ Command syntax (square brackets indicate optional arguments):
     --table <table-name> \
     [--partition_keys <partition_keys>] \
     [--primary_keys <primary-keys>] \
+    [--add_missing_columns_on_startup <true/false>] \
     [--type_mapping <option1,option2...>] \
     [--computed_column <'column-name=expr-name(args[, ...])'> [--computed_column ...]] \
     [--metadata_column <metadata-column>] \
@@ -294,6 +307,7 @@ Command syntax (square brackets indicate optional arguments):
     [--excluding_tables <mysql-table-name|name-regular-expr>] \
     [--mode <sync-mode>] \
     [--metadata_column <metadata-column>] \
+    [--add_missing_columns_on_startup <true/false>] \
     [--type_mapping <option1,option2...>] \
     [--partition_keys <partition_keys>] \
     [--primary_keys <primary-keys>] \
