@@ -67,11 +67,13 @@ public abstract class SeekableInputStream extends InputStream {
 
     /**
      * Wrap a normal {@link InputStream} to a {@link SeekableInputStream}. The returned {@link
-     * SeekableInputStream} does not support seek operations.
+     * SeekableInputStream} counts bytes read from the wrapped stream and does not support seeking.
      */
     public static SeekableInputStream wrap(InputStream inputStream) {
         final InputStream in = inputStream;
         return new SeekableInputStream() {
+            private long position;
+
             @Override
             public void seek(long desired) {
                 throw new UnsupportedOperationException("Seek not supported");
@@ -79,12 +81,16 @@ public abstract class SeekableInputStream extends InputStream {
 
             @Override
             public long getPos() {
-                throw new UnsupportedOperationException("getPos not supported");
+                return position;
             }
 
             @Override
             public int read(byte[] b, int off, int len) throws IOException {
-                return in.read(b, off, len);
+                int count = in.read(b, off, len);
+                if (count > 0) {
+                    position += count;
+                }
+                return count;
             }
 
             @Override
@@ -94,7 +100,11 @@ public abstract class SeekableInputStream extends InputStream {
 
             @Override
             public int read() throws IOException {
-                return in.read();
+                int value = in.read();
+                if (value >= 0) {
+                    position++;
+                }
+                return value;
             }
         };
     }

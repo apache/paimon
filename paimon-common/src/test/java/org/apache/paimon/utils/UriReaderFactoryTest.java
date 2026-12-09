@@ -19,6 +19,8 @@
 package org.apache.paimon.utils;
 
 import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.fs.IsolatedDirectoryFileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
@@ -175,6 +177,25 @@ public class UriReaderFactoryTest {
 
         assertThat(factory.exists(file.toUri().toString())).isTrue();
         assertThat(factory.exists(tempPath.resolve("missing.txt").toUri().toString())).isFalse();
+    }
+
+    @Test
+    public void testReadBoundedHttpBlob() throws Exception {
+        registerHttpHandler(
+                "/payload", exchange -> sendResponse(exchange, 200, new byte[] {0, 2, 3, 4}));
+        String uri = httpUrl("/payload");
+        Blob blob = Blob.fromDescriptor(factory.create(uri), new BlobDescriptor(uri, 0, 3));
+
+        assertThat(blob.toData()).containsExactly(0, 2, 3);
+        try (SeekableInputStream in = blob.newInputStream()) {
+            assertThat(in.read()).isZero();
+            assertThat(in.getPos()).isOne();
+            byte[] rest = new byte[3];
+            assertThat(IOUtils.readNBytes(in, rest, 0, rest.length)).isEqualTo(2);
+            assertThat(rest).containsExactly(2, 3, 0);
+            assertThat(in.read()).isEqualTo(-1);
+            assertThat(in.getPos()).isEqualTo(3);
+        }
     }
 
     @Test
