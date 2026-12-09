@@ -380,7 +380,7 @@ and snapshots `1` and `2` exist. See [Manage Tags](../maintenance/manage-tags) f
 
 Specify a snapshot and retention period, or omit them to tag the latest snapshot without an
 explicit retention period. `IF NOT EXISTS` leaves an existing tag unchanged; `REPLACE TAG`
-updates an existing tag.
+updates an existing tag (and clears its retention if `RETAIN` is omitted).
 
 ```sql
 -- create a tag based on the latest snapshot without an explicit retention (uses tag.default-time-retained if set).
