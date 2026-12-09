@@ -61,6 +61,11 @@ public interface FileStore<T> {
 
     FileStorePathFactory pathFactory();
 
+    /** Path factory for files persisted under a historical schema id. */
+    default FileStorePathFactory pathFactory(long schemaId) {
+        return pathFactory();
+    }
+
     SnapshotManager snapshotManager();
 
     ChangelogManager changelogManager();

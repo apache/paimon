@@ -213,10 +213,7 @@ class PartitionLayoutTest(unittest.TestCase):
         self._append(identifier, {"id": [2], "pt": [None]}, schema)
         self._diverge(identifier, {"partition.default-name": "EMPTY"})
         table = self.catalog.get_table(identifier)
-        tagged = table.copy({
-            "scan.snapshot-id": "1",
-            "partition.default-name": "EMPTY",
-        })
+        tagged = table.copy({"scan.tag-name": "keep"})
         self.assertEqual([1], self._read_ids_from_table(tagged))
         with self.assertRaises(RuntimeError) as rejected:
             self.catalog.alter_table(

@@ -1844,6 +1844,11 @@ public class SchemaManagerTest {
         emptyAgain.put("partition.default-name", "EMPTY");
         commitSchemaBypassingChecks(manager, emptyAgain);
 
+        Map<String, String> taggedScan = new HashMap<>();
+        taggedScan.put(CoreOptions.SCAN_TAG_NAME.key(), "keep");
+        assertThat(readRows(fileStoreTable(manager).copy(taggedScan), false))
+                .containsExactly("+I 1 null");
+
         assertPartitionOptionRejected(
                 manager, SchemaChange.removeOption("partition.default-name"));
     }
@@ -1860,6 +1865,9 @@ public class SchemaManagerTest {
         Map<String, String> emptyName = new HashMap<>(manager.latest().get().options());
         emptyName.put("partition.default-name", "EMPTY");
         commitSchemaBypassingChecks(manager, emptyName);
+        // Append only the non-default partition row after diverging. Re-writing null would place a
+        // second null file under the EMPTY layout while snapshot 1 still uses the default name, so
+        // RESET would correctly fail rather than exercise the same-physical-path repair path.
         writeRows(
                 fileStoreTable(manager),
                 tempDir + "/io-same-path-2",
