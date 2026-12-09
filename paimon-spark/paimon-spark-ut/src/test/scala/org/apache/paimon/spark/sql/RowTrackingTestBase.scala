@@ -1716,7 +1716,8 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
 
   Seq(
     ("target partition condition", "", true),
-    ("source-dependent condition", " AND source.b > 0", false)
+    ("source-dependent condition", " AND source.b > 0", true),
+    ("cross-table condition", " AND target.b < source.b", false)
   ).foreach {
     case (conditionName, residualCondition, useShortcut) =>
       test(s"Data Evolution: row-id file pruning with $conditionName") {
