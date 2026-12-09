@@ -281,6 +281,10 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                 taskSplits);
                 Dataset<Row> partitioned;
                 if (shards != null) {
+                    boolean compressShardedNulls =
+                            compressNulls
+                                    && NullBitmapShuffle.shouldCompress(
+                                            input.select(functions.col(indexField.name())));
                     Dataset<Row> shardedInput =
                             input.withColumn(
                                     taskIdField,
@@ -294,7 +298,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                                     functions.col(SpecialFields.ROW_ID.name())));
                     partitioned =
                             NullBitmapShuffle.sortByTaskId(
-                                    shardedInput, partitionNum, compressNulls);
+                                    shardedInput, partitionNum, compressShardedNulls);
                 } else if (localSort) {
                     partitioned =
                             sortWithinBuildTasks(
@@ -309,9 +313,6 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                     compressNulls);
                 }
                 JavaRDD<Row> sortedRows = partitioned.javaRDD();
-                if (compressNulls) {
-                    sortedRows = sortedRows.mapPartitions(NullBitmapShuffle::expandRows);
-                }
                 JavaRDD<byte[]> written =
                         sortedRows
                                 .map(row -> (InternalRow) (new SparkRow(normalizedReadType, row)))

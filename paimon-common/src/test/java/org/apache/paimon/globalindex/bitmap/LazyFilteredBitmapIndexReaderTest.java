@@ -29,6 +29,7 @@ import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
+import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
@@ -70,6 +71,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /** Tests for {@link LazyFilteredBitmapReader}. */
 public class LazyFilteredBitmapIndexReaderTest {
@@ -626,6 +629,34 @@ public class LazyFilteredBitmapIndexReaderTest {
                 new BitmapGlobalIndexer(dataField, options)
                         .createShardedReader(fileReader, shards, newDirectExecutorService())) {
             assertRows(reader.visitContains(fieldRef, str("a")).join(), 0L, 1L << 32);
+        }
+    }
+
+    @Test
+    void testShardedLookupDeclinesWhenAnyFileDeclines() throws Exception {
+        BinaryString key = str("match");
+        GlobalIndexIOMeta first = writeData(Collections.singletonList(Pair.of(key, 0L)));
+        GlobalIndexIOMeta second = writeData(Collections.singletonList(Pair.of(key, 0L)));
+        Map<Range, List<GlobalIndexIOMeta>> shards = new HashMap<>();
+        shards.put(new Range(0, 0), Collections.singletonList(first));
+        shards.put(new Range(10, 10), Collections.singletonList(second));
+        BitmapIndexReader unsupported = mock(BitmapIndexReader.class);
+        when(unsupported.visitEqual(key)).thenReturn(Optional.empty());
+        try (LazyFilteredBitmapReader reader =
+                new LazyFilteredBitmapReader(
+                        fileReader,
+                        shards,
+                        KeySerializer.create(dataType),
+                        Long.MAX_VALUE,
+                        newDirectExecutorService()) {
+                    @Override
+                    protected BitmapIndexReader openReader(GlobalIndexIOMeta meta) {
+                        return meta.filePath().equals(second.filePath())
+                                ? unsupported
+                                : super.openReader(meta);
+                    }
+                }) {
+            assertThat(reader.visitEqual(fieldRef, key).join()).isEmpty();
         }
     }
 

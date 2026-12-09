@@ -136,16 +136,15 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
             return super.unionResults(selected, futures);
         }
         RoaringNavigableMap64 merged = new RoaringNavigableMap64();
-        boolean supported = false;
         for (int i = 0; i < futures.size(); i++) {
             Optional<GlobalIndexResult> current = futures.get(i).join();
-            if (current.isPresent()) {
-                long offset = ((ShardFile) selected.get(i)).offset;
-                merged.orWithOffset(current.get().results(), offset);
-                supported = true;
+            if (!current.isPresent()) {
+                return Optional.empty();
             }
+            long offset = ((ShardFile) selected.get(i)).offset;
+            merged.orWithOffset(current.get().results(), offset);
         }
-        return supported ? Optional.of(GlobalIndexResult.create(merged)) : Optional.empty();
+        return Optional.of(GlobalIndexResult.create(merged));
     }
 
     @Override

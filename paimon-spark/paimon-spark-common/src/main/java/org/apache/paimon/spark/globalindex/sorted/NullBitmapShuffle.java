@@ -68,14 +68,14 @@ final class NullBitmapShuffle {
         return sort(input, plan.partitioner, plan.compress);
     }
 
-    static Dataset<Row> sortByTaskId(Dataset<Row> input, int partitions, boolean candidate) {
-        return sort(input, new TaskIdPartitioner(partitions), candidate && shouldCompress(input));
+    static Dataset<Row> sortByTaskId(Dataset<Row> input, int partitions, boolean compress) {
+        return sort(input, new TaskIdPartitioner(partitions), compress);
     }
 
-    private static boolean shouldCompress(Dataset<Row> input) {
+    static boolean shouldCompress(Dataset<Row> keys) {
         JavaRDD<InternalRow> source =
                 JavaRDD.fromRDD(
-                        input.queryExecution().toRdd(), ClassTag$.MODULE$.apply(InternalRow.class));
+                        keys.queryExecution().toRdd(), ClassTag$.MODULE$.apply(InternalRow.class));
         long[] counts =
                 source.mapPartitions(
                                 rows -> {
@@ -83,7 +83,7 @@ final class NullBitmapShuffle {
                                     long nulls = 0;
                                     while (rows.hasNext()) {
                                         total++;
-                                        if (rows.next().isNullAt(1)) {
+                                        if (rows.next().isNullAt(0)) {
                                             nulls++;
                                         }
                                     }
