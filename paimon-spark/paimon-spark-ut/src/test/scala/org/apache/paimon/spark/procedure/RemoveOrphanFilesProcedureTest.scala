@@ -311,4 +311,125 @@ class RemoveOrphanFilesProcedureTest extends PaimonSparkTestBase {
         .contains(partitionValue))
   }
 
+  Seq("local", "distributed").foreach {
+    mode =>
+      test(s"Paimon procedure: partition filtered orphan cleanup in $mode mode") {
+        sql("""CREATE TABLE T (id INT, pt INT, value STRING) USING PAIMON
+              |PARTITIONED BY (pt)
+              |TBLPROPERTIES ('primary-key'='id,pt', 'bucket'='1')""".stripMargin)
+        sql("INSERT INTO T VALUES (1, 1, 'tagged'), (2, 2, 'current')")
+        val table = loadTable("T")
+        table.createTag("keep", table.snapshotManager().latestSnapshotId())
+        sql("DELETE FROM T WHERE pt = 1")
+        sql("CALL sys.expire_snapshots(table => 'T', retain_max => 1, retain_min => 1)")
+        table.createTag("branch_base", table.snapshotManager().latestSnapshotId())
+        table.createBranch("keep_branch", "branch_base")
+        sql("INSERT INTO `T$branch_keep_branch` VALUES (3, 0, 'branched')")
+
+        val fileIO = table.fileIO()
+        val orphanFiles = Seq(-1, 0, 1, 2).map {
+          pt =>
+            val path = new Path(table.location(), s"pt=$pt/bucket-0/orphan-$pt")
+            fileIO.writeFile(path, "a", true)
+            path
+        }
+        val metadata = new Path(table.location(), "manifest/orphan-manifest")
+        val snapshot = new Path(table.location(), "snapshot/uncommitted")
+        fileIO.writeFile(metadata, "a", true)
+        fileIO.writeFile(snapshot, "a", true)
+        Thread.sleep(20)
+        val olderThan = new java.sql.Timestamp(System.currentTimeMillis())
+        val arguments = s"table => 'T', older_than => '$olderThan', mode => '$mode'"
+
+        checkAnswer(
+          sql(
+            s"CALL sys.remove_orphan_files($arguments, where => 'pt <= 1 OR pt = 99', dry_run => true)"),
+          Row(3, 3) :: Nil)
+        assert((orphanFiles ++ Seq(metadata, snapshot)).forall(fileIO.exists))
+        checkAnswer(
+          sql(s"CALL sys.remove_orphan_files($arguments, where => 'pt <= 1 OR pt = 99')"),
+          Row(3, 3) :: Nil)
+        assert(orphanFiles.take(3).forall(path => !fileIO.exists(path)))
+        assert(fileIO.exists(orphanFiles.last))
+        assert(fileIO.exists(metadata))
+        assert(fileIO.exists(snapshot))
+
+        checkAnswer(sql("SELECT * FROM T"), Row(2, 2, "current") :: Nil)
+        checkAnswer(
+          sql("SELECT * FROM T VERSION AS OF 'keep'"),
+          Row(1, 1, "tagged") :: Row(2, 2, "current") :: Nil)
+        checkAnswer(
+          sql("SELECT * FROM `T$branch_keep_branch`"),
+          Row(2, 2, "current") :: Row(3, 0, "branched") :: Nil)
+        checkAnswer(
+          sql(s"CALL sys.remove_orphan_files($arguments, where => 'pt = 99')"),
+          Row(0, 0) :: Nil)
+      }
+
+      test(s"Paimon procedure: string and null partition predicates in $mode mode") {
+        sql("""CREATE TABLE T (id INT, dt STRING, p INT) USING PAIMON
+              |PARTITIONED BY (dt, p)
+              |TBLPROPERTIES ('bucket'='1', 'bucket-key'='id')""".stripMargin)
+        sql("INSERT INTO T VALUES (1, '20261201', 0)")
+        val table = loadTable("T")
+        val fileIO = table.fileIO()
+        val selected = new Path(table.location(), "dt=20261101/p=1/bucket-0/orphan")
+        val unselected = new Path(table.location(), "dt=20261202/p=1/bucket-0/orphan")
+        val nullPartition = new Path(
+          table.location(),
+          s"dt=${table.coreOptions().partitionDefaultName()}/p=1/bucket-0/orphan")
+        Seq(selected, unselected, nullPartition).foreach(fileIO.writeFile(_, "a", true))
+        Thread.sleep(20)
+        val olderThan = new java.sql.Timestamp(System.currentTimeMillis())
+        val arguments = s"table => 'T', older_than => '$olderThan', mode => '$mode'"
+        checkAnswer(
+          sql(
+            s"""CALL sys.remove_orphan_files($arguments, where => "dt < '20261201' AND p = 1")"""),
+          Row(1, 1) :: Nil)
+        assert(!fileIO.exists(selected))
+        assert(fileIO.exists(unselected))
+        assert(fileIO.exists(nullPartition))
+        checkAnswer(
+          sql(s"CALL sys.remove_orphan_files($arguments, where => 'dt IS NULL AND p = 1')"),
+          Row(1, 1) :: Nil)
+        assert(!fileIO.exists(nullPartition))
+        assert(fileIO.exists(unselected))
+        checkAnswer(sql("SELECT * FROM T"), Row(1, "20261201", 0) :: Nil)
+      }
+  }
+
+  test("Paimon procedure: reject invalid orphan cleanup predicates") {
+    sql("CREATE TABLE T (id INT, pt INT) USING PAIMON PARTITIONED BY (pt)")
+    Seq("id = 1", "true", "pt + rand() > 0", "pt IN (SELECT pt FROM T)").foreach {
+      where =>
+        val error = intercept[Exception] {
+          sql(s"CALL sys.remove_orphan_files(table => 'T', where => '$where', dry_run => true)")
+        }
+        assert(error.getMessage.contains("Only deterministic partition predicates"))
+    }
+    val blank = intercept[Exception] {
+      sql("CALL sys.remove_orphan_files(table => 'T', where => '', dry_run => true)")
+    }
+    assert(blank.getMessage.contains("where must not be empty"))
+    val database = intercept[Exception] {
+      sql("CALL sys.remove_orphan_files(table => 'test.*', where => 'pt = 1', dry_run => true)")
+    }
+    assert(database.getMessage.contains("where only supports a single table"))
+    val table = loadTable("T")
+    val orphan = new Path(table.location(), "pt=1/bucket-0/orphan")
+    table.fileIO().writeFile(orphan, "a", true)
+    Thread.sleep(20)
+    val olderThan = new java.sql.Timestamp(System.currentTimeMillis())
+    intercept[Exception] {
+      sql(s"""CALL sys.remove_orphan_files(table => 'T', older_than => '$olderThan',
+             |where => 'pt = 1 AND abs(pt) > 0')""".stripMargin)
+    }
+    assert(table.fileIO().exists(orphan))
+    sql("CREATE TABLE U (id INT) USING PAIMON")
+    val unpartitioned = intercept[Exception] {
+      sql("CALL sys.remove_orphan_files(table => 'U', where => 'id = 1', dry_run => true)")
+    }
+    assert(unpartitioned.getMessage.contains("where requires a partitioned FileStoreTable"))
+  }
+
 }

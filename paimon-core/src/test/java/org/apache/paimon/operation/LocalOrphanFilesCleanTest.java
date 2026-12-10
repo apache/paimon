@@ -37,6 +37,7 @@ import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.manifest.ManifestSidecar;
 import org.apache.paimon.mergetree.compact.ConcatRecordReader;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.RecordReaderIterator;
@@ -214,6 +215,151 @@ public class LocalOrphanFilesCleanTest {
         assertThat(fileIO.exists(managedBlob)).isTrue();
         assertThat(fileIO.exists(ordinaryOrphan)).isFalse();
         assertThat(deleted).doesNotContain(managedBlob);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testPartitionFilterPrunesFileEnumeration(boolean external) throws Exception {
+        Path dataPath = external ? new Path(tmpExternalPath.toString()) : tablePath;
+        if (external) {
+            table =
+                    table.copy(
+                            Collections.singletonMap(
+                                    CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(),
+                                    dataPath.toString()));
+        }
+        Path selected = new Path(dataPath, "part1=1/part2=A%2FB/bucket-0/orphan");
+        Path unselected = new Path(dataPath, "part1=1/part2=B/bucket-0/orphan");
+        Path otherPrefix = new Path(dataPath, "part1=2/part2=A%2FB/bucket-0/orphan");
+        Path metadata = new Path(manifestDir, "orphan-manifest");
+        Path snapshot = new Path(tablePath, "snapshot/uncommitted");
+        for (Path file : Arrays.asList(selected, unselected, otherPrefix, metadata, snapshot)) {
+            fileIO.writeFile(file, "a", true);
+        }
+
+        PredicateBuilder builder = new PredicateBuilder(table.schema().logicalPartitionType());
+        org.apache.paimon.predicate.Predicate filter =
+                PredicateBuilder.and(
+                        builder.equal(0, 1), builder.equal(1, BinaryString.fromString("A/B")));
+        List<Path> listed = Collections.synchronizedList(new ArrayList<>());
+        for (boolean dryRun : new boolean[] {true, false}) {
+            LocalOrphanFilesClean clean =
+                    new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000, dryRun) {
+                        @Override
+                        protected List<FileStatus> tryBestListingDirs(Path dir) {
+                            listed.add(dir);
+                            return super.tryBestListingDirs(dir);
+                        }
+                    };
+            clean.withPartitionFilter(filter);
+            assertThat(clean.clean().getDeletedFilesPath())
+                    .extracting(path -> path.toUri().getPath())
+                    .containsExactly(selected.toUri().getPath());
+            assertThat(fileIO.exists(selected)).isEqualTo(dryRun);
+            for (Path file : Arrays.asList(unselected, otherPrefix, metadata, snapshot)) {
+                assertThat(fileIO.exists(file)).isTrue();
+            }
+        }
+        // Equality predicates directly address the selected path, including escaped values.
+        assertThat(listed).doesNotContain(dataPath, tablePath, manifestDir);
+        assertThat(listed)
+                .noneMatch(
+                        path ->
+                                path.toString().contains("part1=2")
+                                        || path.toString().contains("part2=B"));
+    }
+
+    @Test
+    public void testPartitionRangePrunesUnselectedDirectories() throws Exception {
+        Path selected = new Path(tablePath, "part1=1/part2=A/bucket-0/orphan");
+        Path unselected = new Path(tablePath, "part1=2/part2=A/bucket-0/orphan");
+        Path unknownFile = new Path(tablePath, "part1=not-a-partition");
+        fileIO.writeFile(selected, "a", true);
+        fileIO.writeFile(unselected, "a", true);
+        fileIO.writeFile(unknownFile, "a", true);
+        List<Path> listed = Collections.synchronizedList(new ArrayList<>());
+        LocalOrphanFilesClean clean =
+                new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000) {
+                    @Override
+                    protected List<FileStatus> tryBestListingDirs(Path dir) {
+                        listed.add(dir);
+                        return super.tryBestListingDirs(dir);
+                    }
+                };
+        clean.withPartitionFilter(
+                new PredicateBuilder(table.schema().logicalPartitionType()).lessThan(0, 2));
+        assertThat(clean.clean().getDeletedFilesPath())
+                .extracting(path -> path.toUri().getPath())
+                .containsExactly(selected.toUri().getPath());
+        assertThat(fileIO.exists(unselected)).isTrue();
+        assertThat(fileIO.exists(unknownFile)).isTrue();
+        assertThat(listed).noneMatch(path -> path.toString().contains("part1=2"));
+    }
+
+    @Test
+    public void testPartitionFilterDisjunctionAndNull() throws Exception {
+        Path selected = new Path(tablePath, "part1=1/part2=A/bucket-0/orphan-selected");
+        Path unselected = new Path(tablePath, "part1=2/part2=A/bucket-0/orphan");
+        Path nullPartition =
+                new Path(
+                        tablePath,
+                        "part1=3/part2="
+                                + table.coreOptions().partitionDefaultName()
+                                + "/bucket-0/orphan-null");
+        for (Path file : Arrays.asList(selected, unselected, nullPartition)) {
+            fileIO.writeFile(file, "a", true);
+        }
+        PredicateBuilder builder = new PredicateBuilder(table.schema().logicalPartitionType());
+        LocalOrphanFilesClean clean =
+                new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000);
+        clean.withPartitionFilter(
+                PredicateBuilder.or(
+                        PredicateBuilder.and(
+                                builder.lessThan(0, 2),
+                                builder.equal(1, BinaryString.fromString("A"))),
+                        PredicateBuilder.and(builder.greaterThan(0, 2), builder.isNull(1))));
+        assertThat(clean.clean().getDeletedFilesPath())
+                .extracting(path -> path.toUri().getPath())
+                .containsExactlyInAnyOrder(
+                        selected.toUri().getPath(), nullPartition.toUri().getPath());
+        assertThat(fileIO.exists(unselected)).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testPartitionFilterWithDateNames(boolean legacy) throws Exception {
+        Path path = new Path(tablePath, "dates");
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key(), Boolean.toString(legacy));
+        RowType dateType = RowType.of(new DataType[] {DataTypes.DATE()}, new String[] {"dt"});
+        TableSchema schema =
+                SchemaUtils.forceCommit(
+                        new FileSystemSchemaManager(fileIO, path),
+                        new Schema(
+                                dateType.getFields(),
+                                Collections.singletonList("dt"),
+                                Collections.emptyList(),
+                                options,
+                                ""));
+        FileStoreTable dateTable = FileStoreTableFactory.create(fileIO, path, schema);
+        int day = 20000;
+        String selectedValue = legacy ? "20000" : java.time.LocalDate.ofEpochDay(day).toString();
+        String unselectedValue =
+                legacy ? "20001" : java.time.LocalDate.ofEpochDay(day + 1).toString();
+        Path selected = new Path(path, "dt=" + selectedValue + "/bucket-0/orphan");
+        Path unselected = new Path(path, "dt=" + unselectedValue + "/bucket-0/orphan");
+        fileIO.writeFile(unselected, "a", true);
+        PredicateBuilder builder = new PredicateBuilder(dateTable.schema().logicalPartitionType());
+        for (org.apache.paimon.predicate.Predicate filter :
+                Arrays.asList(builder.equal(0, day), builder.lessThan(0, day + 1))) {
+            fileIO.writeFile(selected, "a", true);
+            LocalOrphanFilesClean clean =
+                    new LocalOrphanFilesClean(dateTable, System.currentTimeMillis() + 2000);
+            clean.withPartitionFilter(filter);
+            assertThat(clean.clean().getDeletedFileCount()).isEqualTo(1);
+            assertThat(fileIO.exists(selected)).isFalse();
+            assertThat(fileIO.exists(unselected)).isTrue();
+        }
     }
 
     public void normallyRemoving(Path dataPath) throws Throwable {

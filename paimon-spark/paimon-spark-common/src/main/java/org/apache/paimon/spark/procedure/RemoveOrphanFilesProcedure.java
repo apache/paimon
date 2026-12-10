@@ -22,11 +22,17 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.operation.CleanOrphanFilesResult;
 import org.apache.paimon.operation.LocalOrphanFilesClean;
 import org.apache.paimon.operation.OrphanFilesClean;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.spark.catalog.WithPaimonCatalog;
+import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionUtils;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.Preconditions;
 
 import org.apache.spark.sql.catalyst.InternalRow;
+import org.apache.spark.sql.catalyst.expressions.Expression;
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
@@ -34,6 +40,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Locale;
+
+import scala.Option;
 
 import static org.apache.spark.sql.types.DataTypes.BooleanType;
 import static org.apache.spark.sql.types.DataTypes.IntegerType;
@@ -60,7 +68,8 @@ public class RemoveOrphanFilesProcedure extends BaseProcedure {
                 ProcedureParameter.optional("older_than", StringType),
                 ProcedureParameter.optional("dry_run", BooleanType),
                 ProcedureParameter.optional("parallelism", IntegerType),
-                ProcedureParameter.optional("mode", StringType)
+                ProcedureParameter.optional("mode", StringType),
+                ProcedureParameter.optional("where", StringType)
             };
 
     private static final StructType OUTPUT_TYPE =
@@ -109,6 +118,41 @@ public class RemoveOrphanFilesProcedure extends BaseProcedure {
 
         Catalog catalog = ((WithPaimonCatalog) tableCatalog()).paimonCatalog();
         String mode = args.isNullAt(4) ? "DISTRIBUTED" : args.getString(4);
+        Predicate partitionFilter = null;
+        if (!args.isNullAt(5)) {
+            String where = args.getString(5);
+            Preconditions.checkArgument(!where.trim().isEmpty(), "where must not be empty.");
+            Preconditions.checkArgument(
+                    !"*".equals(identifier.getTableName()), "where only supports a single table.");
+            org.apache.spark.sql.connector.catalog.Identifier sparkIdentifier =
+                    toIdentifier(tableId, PARAMETERS[0].name());
+            org.apache.paimon.table.Table table = loadSparkTable(sparkIdentifier).getTable();
+            Preconditions.checkArgument(
+                    table instanceof FileStoreTable && !table.partitionKeys().isEmpty(),
+                    "where requires a partitioned FileStoreTable.");
+            DataSourceV2Relation relation = createRelation(sparkIdentifier);
+            Expression condition = ExpressionUtils.resolveFilter(spark(), relation, where);
+            Preconditions.checkArgument(
+                    condition.deterministic()
+                            && condition.dataType().equals(BooleanType)
+                            && ExpressionUtils.isValidPredicate(
+                                    spark(),
+                                    condition,
+                                    table.partitionKeys().toArray(new String[0])),
+                    "Only deterministic partition predicates are supported for where: %s",
+                    where);
+            Option<Predicate> converted =
+                    ExpressionUtils.convertConditionToPaimonPredicate(
+                            condition,
+                            ((LogicalPlan) relation).output(),
+                            ((FileStoreTable) table).schema().logicalPartitionType(),
+                            false);
+            Preconditions.checkArgument(
+                    converted.isDefined(),
+                    "Cannot translate where to a partition predicate: %s",
+                    where);
+            partitionFilter = converted.get();
+        }
 
         CleanOrphanFilesResult cleanOrphanFilesResult;
         try {
@@ -121,7 +165,8 @@ public class RemoveOrphanFilesProcedure extends BaseProcedure {
                                     identifier.getTableName(),
                                     OrphanFilesClean.olderThanMillis(olderThan),
                                     parallelism,
-                                    dryRun);
+                                    dryRun,
+                                    partitionFilter);
                     break;
                 case "DISTRIBUTED":
                     cleanOrphanFilesResult =
@@ -131,7 +176,8 @@ public class RemoveOrphanFilesProcedure extends BaseProcedure {
                                     identifier.getTableName(),
                                     OrphanFilesClean.olderThanMillis(olderThan),
                                     parallelism,
-                                    dryRun);
+                                    dryRun,
+                                    partitionFilter);
                     break;
                 default:
                     throw new IllegalArgumentException(
