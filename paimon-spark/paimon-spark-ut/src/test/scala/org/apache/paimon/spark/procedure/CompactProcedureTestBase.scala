@@ -957,7 +957,7 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
   }
 
   test(
-    "Paimon Procedure: compact unaware bucket append table across batches expires after post-commit failure") {
+    "Paimon Procedure: compact unaware bucket append table across batches retains files after post-commit failure") {
     withTable("T") {
       spark.sql("""
                   |CREATE TABLE T (id INT)
@@ -989,15 +989,19 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
         .assertThat(
           table.newSnapshotReader.read.dataSplits.asScala.flatMap(_.dataFiles.asScala).size)
         .isEqualTo(5)
+      // A durable snapshot does not prove the post-commit publication completed, so deferred
+      // expiration is skipped and files referenced by the last published version are retained.
+      // Nothing expires at all: the write-only source table does not expire on insert, and the
+      // procedure's deferred expiration is the only path that could advance the earliest snapshot.
       Assertions
         .assertThat(table.snapshotManager().earliestSnapshotId())
-        .isEqualTo(lastSnapshotId(table))
+        .isEqualTo(1L)
       checkAnswer(spark.sql("SELECT * FROM T"), (0 until 6).map(Row(_)))
     }
   }
 
   test(
-    "Paimon Procedure: compact unaware bucket append table across batches expires after post-commit failure with a newer append snapshot") {
+    "Paimon Procedure: compact unaware bucket append table across batches retains files after post-commit failure with a newer append snapshot") {
     withTable("T") {
       spark.sql("""
                   |CREATE TABLE T (id INT)
@@ -1025,9 +1029,11 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
 
       Assertions.assertThat(lastSnapshotId(table)).isEqualTo(snapshotBefore + 2)
       Assertions.assertThat(lastSnapshotCommand(table)).isEqualTo(CommitKind.APPEND)
+      // The callback's own writer commits with write-only=true, so it does not expire either, and
+      // the failed batch marks the publication incomplete. Nothing expires in this invocation.
       Assertions
         .assertThat(table.snapshotManager().earliestSnapshotId())
-        .isEqualTo(snapshotBefore + 2)
+        .isEqualTo(1L)
       Assertions
         .assertThat(
           table.newSnapshotReader.read.dataSplits.asScala.flatMap(_.dataFiles.asScala).size)
