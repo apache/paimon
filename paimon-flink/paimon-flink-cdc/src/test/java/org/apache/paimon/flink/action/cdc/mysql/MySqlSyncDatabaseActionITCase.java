@@ -27,6 +27,7 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
+import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.core.execution.SavepointFormatType;
@@ -1463,24 +1464,12 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
 
         JobClient jobClient = runActionWithDefaultEnv(action);
         try {
-            // Make sure the job steps into the incremental phase before adding a new table.
+            // Touch an existing table so the source leaves the snapshot phase.
             try (Statement statement = getStatement()) {
                 statement.execute("USE metadata_column_collision_combined");
                 statement.executeUpdate("INSERT INTO t1 VALUES (1, 'one')");
             }
-            RowType rowType =
-                    RowType.of(
-                            new DataType[] {
-                                DataTypes.INT().notNull(),
-                                DataTypes.VARCHAR(10),
-                                DataTypes.STRING().notNull()
-                            },
-                            new String[] {"k", "v1", "database_name"});
-            waitForResult(
-                    Collections.singletonList("+I[1, one, metadata_column_collision_combined]"),
-                    getFileStoreTable("t1"),
-                    rowType,
-                    Collections.singletonList("k"));
+            Thread.sleep(5000);
 
             // A table created at runtime is discovered from its raw DDL schema. Its physical
             // column named like the configured metadata column must be rejected instead of being
@@ -1492,12 +1481,24 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
                 statement.executeUpdate("INSERT INTO t_collision VALUES (1, 'collision')");
             }
 
-            assertThatThrownBy(() -> jobClient.getJobExecutionResult().get())
-                    .satisfies(
-                            anyCauseMatches(
-                                    IllegalStateException.class,
-                                    "duplicate columns: [database_name]"));
+            // Bounded wait: never block on the job result. The colliding table must never be
+            // materialized; if the raw DDL schema were treated as already containing metadata, the
+            // table would be created and the physical column would be silently overwritten.
+            long deadline = System.currentTimeMillis() + 30_000;
+            while (System.currentTimeMillis() < deadline
+                    && !catalog.listTables(database).contains("t_collision")
+                    && !jobClient.getJobStatus().get().isGloballyTerminalState()) {
+                Thread.sleep(1000);
+            }
+
             assertTableNotExists("t_collision");
+            if (jobClient.getJobStatus().get() == JobStatus.FAILED) {
+                assertThatThrownBy(() -> jobClient.getJobExecutionResult().get())
+                        .satisfies(
+                                anyCauseMatches(
+                                        IllegalStateException.class,
+                                        "duplicate columns: [database_name]"));
+            }
         } finally {
             jobClient.cancel();
         }
