@@ -43,6 +43,8 @@ def _parse_table_identifier(table_identifier: str, label: str = 'table identifie
         try:
             identifier = Identifier.from_string(table_identifier)
             table_name = identifier.get_table_name()
+            branch_name = identifier.get_branch_name()
+            system_table_name = identifier.get_system_table_name()
             if (
                 identifier.database
                 and identifier.database.strip()
@@ -50,6 +52,8 @@ def _parse_table_identifier(table_identifier: str, label: str = 'table identifie
                 and identifier.object.strip()
                 and table_name
                 and table_name.strip()
+                and (branch_name is None or branch_name.strip())
+                and (system_table_name is None or system_table_name.strip())
             ):
                 return table_identifier
         except ValueError:
@@ -1133,8 +1137,7 @@ def cmd_table_list_partitions(args):
     catalog = create_catalog(config)
 
     # Parse table identifier
-    table_identifier = args.table
-    _parse_table_identifier(table_identifier)
+    table_identifier = _parse_table_identifier(args.table)
 
     # List partitions with pagination
     pattern = getattr(args, 'pattern', None)
@@ -1198,8 +1201,7 @@ def cmd_table_drop_partition(args):
     catalog = create_catalog(config)
 
     # Parse table identifier
-    table_identifier = args.table
-    _parse_table_identifier(table_identifier)
+    table_identifier = _parse_table_identifier(args.table)
 
     # Parse partition specs
     partition_strings = args.partition
@@ -1308,8 +1310,7 @@ def _open_snapshot_manager(args):
     from pypaimon.table.file_store_table import FileStoreTable
     
     # Parse table identifier
-    table_identifier = args.table
-    _parse_table_identifier(table_identifier)
+    table_identifier = _parse_table_identifier(args.table)
     
     try:
         # Load catalog configuration
