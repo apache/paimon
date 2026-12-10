@@ -119,8 +119,13 @@ class RuntimeFilteringReadBuilderTest extends PaimonSparkTestBase {
         val executed = df.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
         val reused = collectReusedExchanges(executed.executedPlan)
         assert(
-          reused.exists(_.child.isInstanceOf[ShuffleExchangeExec]),
-          "the aggregation exchange of the equal scalar subqueries should be reused")
+          reused.exists(
+            r =>
+              r.child.isInstanceOf[
+                ShuffleExchangeExec] && r.child.outputPartitioning.numPartitions == 1),
+          "the SinglePartition aggregation exchange of the equal scalar subqueries " +
+            "should be reused"
+        )
 
         // A cache key mutated after insertion stays in its hash bucket while its equals
         // state flips, so the second branch inserts a duplicate instead of a reuse.
