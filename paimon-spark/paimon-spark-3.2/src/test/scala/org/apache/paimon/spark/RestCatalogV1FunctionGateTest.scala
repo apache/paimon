@@ -18,27 +18,4 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.spark.catalog.SupportV1Function
-
-import org.apache.spark.sql.Row
-
-/**
- * v1 functions require Spark 3.4+, so the REST catalog must still initialize and serve tables on
- * older Spark with v1 functions disabled.
- */
-class RestCatalogV1FunctionGateTest extends PaimonSparkTestWithRestCatalogBase {
-
-  test("REST catalog initializes with v1 function disabled") {
-    val catalog =
-      spark.sessionState.catalogManager.catalog("paimon").asInstanceOf[SupportV1Function]
-    assert(!catalog.v1FunctionEnabled())
-
-    withTable("paimon.sales.smoke") {
-      sql("CREATE TABLE paimon.sales.smoke (id INT, v STRING)")
-      sql("INSERT INTO paimon.sales.smoke VALUES (1, 'a'), (2, 'b')")
-      checkAnswer(
-        sql("SELECT id, v FROM paimon.sales.smoke ORDER BY id"),
-        Seq(Row(1, "a"), Row(2, "b")))
-    }
-  }
-}
+class RestCatalogV1FunctionGateTest extends RestCatalogV1FunctionGateTestBase {}
