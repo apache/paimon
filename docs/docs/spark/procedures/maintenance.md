@@ -172,6 +172,7 @@ Compact manifest files.
 
 - `table` (`STRING`, required): the target table identifier.
 - `options` (`STRING`, optional): the additional dynamic options of the table. These override stored table properties and are overridden by explicit procedure arguments.
+- `distributed` (`BOOLEAN`, optional): defaults to false. Set to true to read and merge manifests on Spark executors with a spillable shuffle. Set `parallelism` in `options` to a positive integer to control shuffle tasks (default: Spark default parallelism). Each table partition stays in one shuffle task, so a large unpartitioned table uses one merge task. Distributed compaction does not support manifest sort.
 - `dry_run` (`BOOLEAN`, optional): when true, logs manifest metadata statistics without actually compacting. When manifest sort is enabled, the log also contains the number of manifest files in each level built by manifest sort. The result is printed to the application log; the SQL return value is still `true`.
 - `manifest_sort_enabled` (`BOOLEAN`, optional): whether to use manifest sort rewrite for this invocation.
 - `manifest_sort_partition_field` (`STRING`, optional): partition field used to sort manifest entries. Defaults to the first partition field.
@@ -182,6 +183,9 @@ amount of manifest data rewritten in one invocation.
 
 ```sql
 CALL sys.compact_manifest(`table` => 'default.T');
+
+CALL sys.compact_manifest(
+  `table` => 'default.T', distributed => true, options => 'parallelism=16');
 
 CALL sys.compact_manifest(`table` => 'default.T', dry_run => true);
 

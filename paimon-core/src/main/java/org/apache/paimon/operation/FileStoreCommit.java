@@ -24,6 +24,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.manifest.ManifestCommittable;
+import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.operation.metrics.CommitMetrics;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.stats.Statistics;
@@ -34,6 +35,7 @@ import javax.annotation.Nullable;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /** Commit operation which provides commit and overwrite. */
 public interface FileStoreCommit extends AutoCloseable {
@@ -129,6 +131,11 @@ public interface FileStoreCommit extends AutoCloseable {
 
     /** Compact the manifest entries only. */
     void compactManifest();
+
+    /** Compact using an engine-specific manifest merger and the normal snapshot publication. */
+    default void compactManifest(Function<List<ManifestFileMeta>, List<ManifestFileMeta>> merger) {
+        throw new UnsupportedOperationException("Engine manifest merge is not supported");
+    }
 
     /** Roll back to the target snapshot and materialize it as the latest snapshot. */
     boolean rollbackToAsLatest(Snapshot targetSnapshot);

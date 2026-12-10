@@ -59,7 +59,8 @@ public class CompactManifestProcedure extends BaseProcedure {
                 ProcedureParameter.optional("dry_run", BooleanType),
                 ProcedureParameter.optional("manifest_sort_enabled", BooleanType),
                 ProcedureParameter.optional("manifest_sort_partition_field", StringType),
-                ProcedureParameter.optional("manifest_sort_max_rewrite_size", StringType)
+                ProcedureParameter.optional("manifest_sort_max_rewrite_size", StringType),
+                ProcedureParameter.optional("distributed", BooleanType)
             };
 
     private static final StructType OUTPUT_TYPE =
@@ -107,7 +108,20 @@ public class CompactManifestProcedure extends BaseProcedure {
             dynamicOptions.put(
                     CoreOptions.MANIFEST_SORT_MAX_REWRITE_SIZE.key(), manifestSortMaxRewriteSize);
         }
+        boolean distributed = !args.isNullAt(6) && args.getBoolean(6);
+        String parallelismOption = dynamicOptions.remove("parallelism");
+        int parallelism =
+                parallelismOption == null
+                        ? spark().sparkContext().defaultParallelism()
+                        : Integer.parseInt(parallelismOption);
+        if (distributed && parallelism <= 0) {
+            throw new IllegalArgumentException("Manifest merge parallelism must be positive");
+        }
         table = table.copy(dynamicOptions);
+        if (distributed && ((FileStoreTable) table).coreOptions().manifestSortEnabled()) {
+            throw new IllegalArgumentException(
+                    "Distributed manifest compaction does not support manifest sort");
+        }
 
         if (dryRun) {
             String message = ManifestCompactDryRun.execute((FileStoreTable) table);
@@ -116,7 +130,15 @@ public class CompactManifestProcedure extends BaseProcedure {
         }
 
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
-            commit.compactManifests();
+            if (distributed) {
+                FileStoreTable fileTable = (FileStoreTable) table;
+                commit.compactManifests(
+                        inputs ->
+                                DistributedManifestMerger.merge(
+                                        spark(), fileTable, inputs, parallelism));
+            } else {
+                commit.compactManifests();
+            }
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

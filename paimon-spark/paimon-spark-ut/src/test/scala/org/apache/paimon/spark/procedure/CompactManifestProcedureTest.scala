@@ -18,33 +18,114 @@
 
 package org.apache.paimon.spark.procedure
 
+import org.apache.paimon.data.{BinaryRow, BinaryRowWriter}
+import org.apache.paimon.io.DataFileMeta
+import org.apache.paimon.manifest.{FileKind, ManifestEntry}
 import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.stats.SimpleStats
 
 import org.apache.spark.sql.streaming.StreamTest
 import org.assertj.core.api.Assertions
 
+import scala.collection.JavaConverters._
+
 /** Test compact manifest procedure. See [[CompactManifestProcedure]]. */
 class CompactManifestProcedureTest extends PaimonSparkTestBase with StreamTest {
 
-  test("Paimon Procedure: compact manifest") {
-    spark.sql(s"""
-                 |CREATE TABLE T (id INT, value STRING, dt STRING, hh INT)
-                 |TBLPROPERTIES ('bucket'='-1', 'write-only'='true', 'compaction.min.file-num'='2')
-                 |PARTITIONED BY (dt, hh)
-                 |""".stripMargin)
+  test("Paimon Procedure: distributed manifest merge keeps each partition together") {
+    spark.sql("""
+                |CREATE TABLE T (id INT, dt INT) USING paimon
+                |PARTITIONED BY (dt)
+                |TBLPROPERTIES ('bucket'='8', 'bucket-key'='id', 'manifest.target-file-size'='8 mb')
+                |""".stripMargin)
+    val table = loadTable("T")
+    val entries = (0 until 4).flatMap {
+      partition =>
+        val row = new BinaryRow(1)
+        val writer = new BinaryRowWriter(row)
+        writer.writeInt(0, partition)
+        writer.complete()
+        (0 until 64).map {
+          i =>
+            val file = DataFileMeta.forAppend(
+              s"file-$partition-$i.avro",
+              1,
+              1,
+              SimpleStats.EMPTY_STATS,
+              0,
+              0,
+              0,
+              new java.util.ArrayList[String](),
+              null,
+              null,
+              null,
+              null,
+              null,
+              null)
+            ManifestEntry.create(FileKind.ADD, row, i % 8, 8, file)
+        }
+    }
+    val manifest = table.store().manifestFileFactory().create()
+    // Each input contains multiple partitions, and each partition spans all input manifests.
+    val inputs = entries
+      .sortBy(e => (e.fileName().split("-").last, e.partition().getInt(0)))
+      .grouped(16)
+      .flatMap(es => manifest.write(es.asJava).asScala)
+      .toList
+    val outputs = DistributedManifestMerger.merge(spark, table, inputs.asJava, 8).asScala
+    val contents =
+      outputs.map(meta => manifest.read(meta.fileName(), meta.fileSize()).asScala.toSeq)
+    assert(contents.flatten.size == entries.size)
+    assert(contents.flatten.map(_.identifier()).toSet == entries.map(_.identifier()).toSet)
+    val partitionFiles = contents.zipWithIndex
+      .flatMap {
+        case (es, index) =>
+          es.map(entry => (entry.partition().getInt(0), index))
+      }
+      .groupBy(_._1)
+    assert(partitionFiles.size == 4)
+    partitionFiles.values.foreach(files => assert(files.map(_._2).distinct.size == 1))
+  }
 
-    spark.sql(s"INSERT INTO T VALUES (5, '5', '2024-01-02', 0), (6, '6', '2024-01-02', 1)")
-    spark.sql(s"INSERT OVERWRITE T VALUES (5, '5', '2024-01-02', 0), (6, '6', '2024-01-02', 1)")
-    spark.sql(s"INSERT OVERWRITE T VALUES (5, '5', '2024-01-02', 0), (6, '6', '2024-01-02', 1)")
-    spark.sql(s"INSERT OVERWRITE T VALUES (5, '5', '2024-01-02', 0), (6, '6', '2024-01-02', 1)")
+  for (distributed <- Seq(false, true)) {
+    test(s"Paimon Procedure: compact manifest distributed=$distributed") {
+      spark.sql(s"""
+                   |CREATE TABLE T (id INT, value STRING, dt STRING, hh INT)
+                   |TBLPROPERTIES ('bucket'='-1', 'write-only'='true', 'compaction.min.file-num'='2')
+                   |PARTITIONED BY (dt, hh)
+                   |""".stripMargin)
 
-    Thread.sleep(10000);
+      spark.sql(s"INSERT INTO T VALUES (5, '5', '2024-01-02', 0), (6, '6', '2024-01-02', 1)")
+      spark.sql(s"INSERT OVERWRITE T VALUES (5, '5', '2024-01-02', 0), (6, '6', '2024-01-02', 1)")
+      spark.sql(s"INSERT OVERWRITE T VALUES (5, '5', '2024-01-02', 0), (6, '6', '2024-01-02', 1)")
+      spark.sql(s"INSERT OVERWRITE T VALUES (5, '5', '2024-01-02', 0), (6, '6', '2024-01-02', 1)")
 
-    var rows = spark.sql("SELECT sum(num_deleted_files) FROM `T$manifests`").collectAsList()
-    Assertions.assertThat(rows.get(0).getLong(0)).isEqualTo(6L)
-    spark.sql("CALL sys.compact_manifest(table => 'T')")
-    rows = spark.sql("SELECT sum(num_deleted_files) FROM `T$manifests`").collectAsList()
-    Assertions.assertThat(rows.get(0).getLong(0)).isEqualTo(0L)
+      Thread.sleep(10000);
+
+      var rows = spark.sql("SELECT sum(num_deleted_files) FROM `T$manifests`").collectAsList()
+      Assertions.assertThat(rows.get(0).getLong(0)).isEqualTo(6L)
+      val before = spark.sql("SELECT * FROM T").collect().toSeq
+      spark.sql(
+        s"CALL sys.compact_manifest(table => 'T', distributed => $distributed, options => 'parallelism=2')")
+      checkAnswer(spark.sql("SELECT * FROM T"), before)
+      rows = spark.sql("SELECT sum(num_deleted_files) FROM `T$manifests`").collectAsList()
+      Assertions.assertThat(rows.get(0).getLong(0)).isEqualTo(0L)
+    }
+  }
+  test("Paimon Procedure: distributed manifest argument validation") {
+    spark.sql("CREATE TABLE T (id INT) USING paimon")
+    val invalidParallelism = intercept[Exception] {
+      spark.sql(
+        "CALL sys.compact_manifest(table => 'T', distributed => true, options => 'parallelism=0')")
+    }
+    assert(invalidParallelism.getMessage.contains("parallelism must be positive"))
+    val sorted = intercept[Exception] {
+      spark.sql(
+        "CALL sys.compact_manifest(table => 'T', distributed => true, manifest_sort_enabled => true)")
+    }
+    assert(sorted.getMessage.contains("does not support manifest sort"))
+    // An empty table has no snapshot to compact.
+    spark.sql("CALL sys.compact_manifest(table => 'T', distributed => true)")
   }
 
   test("Paimon Procedure: compact manifest dry run") {
