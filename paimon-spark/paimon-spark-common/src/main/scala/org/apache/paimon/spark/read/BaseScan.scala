@@ -328,7 +328,10 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   private def nullCheckedField(predicate: Predicate): Option[String] = {
     val leaves = PredicateBuilder.splitAnd(predicate).asScala
     if (leaves.forall(isNullCheck)) {
-      val fields = leaves.collect { case leaf: LeafPredicate => leaf.fieldName() }.toSet
+      val fields = leaves.collect {
+        case leaf: LeafPredicate if leaf.fieldRefOptional().isPresent =>
+          leaf.fieldRefOptional().get().name()
+      }.toSet
       if (fields.size == 1) fields.headOption else None
     } else {
       None
@@ -338,8 +341,10 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   private def isNullCheck(predicate: Predicate): Boolean =
     PredicateBuilder.splitAnd(predicate).asScala.forall(isNotNullLeaf)
 
+  // A null check on a transform, such as IsNotNull(UPPER(p)), is not a plain field null check.
   private def isNotNullLeaf(predicate: Predicate): Boolean = predicate match {
-    case leaf: LeafPredicate => leaf.function().isInstanceOf[IsNotNull]
+    case leaf: LeafPredicate =>
+      leaf.fieldRefOptional().isPresent && leaf.function().isInstanceOf[IsNotNull]
     case _ => false
   }
 

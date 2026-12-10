@@ -324,6 +324,21 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
     assert(planCount.get == 1)
   }
 
+  test("statistics survive a transform-wrapped partition null check") {
+    // UPPER(p) IS NOT NULL pushes a predicate on a transform, not on a plain field; join
+    // planning asks the scan for statistics while that predicate is in the partition filters.
+    sql("CREATE TABLE T (a INT, p STRING) USING PAIMON PARTITIONED BY (p)")
+    (1 to 8).foreach(i => sql(s"INSERT INTO T VALUES ($i, 'p${i % 2}')"))
+    sql("INSERT INTO T VALUES (9, NULL)")
+    sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+
+    withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+      val rows = sql("SELECT t1.a FROM T t1 JOIN T t2 ON t1.a = t2.a WHERE UPPER(t1.p) IS NOT NULL")
+        .collect()
+      assert(rows.map(_.getInt(0)).toSet == (1 to 8).toSet)
+    }
+  }
+
   test("estimateStatistics with a partition null check without column statistics falls back") {
     val table = createTable(commits = 8, analyze = true, analyzeColumns = false)
     val (scan, planCount) =
