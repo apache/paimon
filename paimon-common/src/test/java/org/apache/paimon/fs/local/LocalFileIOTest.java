@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assumptions.assumeThat;
@@ -50,6 +51,19 @@ public class LocalFileIOTest {
 
         fileIO.copyFile(srcFile, dstFile, false);
         assertThat(fileIO.readFileUtf8(dstFile)).isEqualTo("foobar");
+    }
+
+    @Test
+    public void testAtomicWriteInWorkingDirectory() throws Exception {
+        FileIO fileIO = LocalFileIO.create();
+        Path target = new Path("paimon-" + UUID.randomUUID());
+        try {
+            assertThat(fileIO.tryToWriteAtomic(target, "first")).isTrue();
+            assertThat(fileIO.tryToWriteAtomic(target, "second")).isFalse();
+            assertThat(fileIO.readFileUtf8(target)).isEqualTo("first");
+        } finally {
+            fileIO.delete(target, false);
+        }
     }
 
     @Test

@@ -214,7 +214,9 @@ public class LocalFileIO implements FileIO {
         File srcFile = toFile(src);
         File dstFile = toFile(dst);
         File dstParent = dstFile.getParentFile();
-        dstParent.mkdirs();
+        if (dstParent != null) {
+            dstParent.mkdirs();
+        }
         try {
             RENAME_LOCK.lock();
             if (dstFile.exists()) {
