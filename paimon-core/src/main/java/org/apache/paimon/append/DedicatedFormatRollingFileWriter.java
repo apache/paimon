@@ -130,6 +130,8 @@ public class DedicatedFormatRollingFileWriter
     private @Nullable List<BlobDescriptor> currentVideoGroup;
     private boolean pendingGroupAwareRoll;
     private boolean closed = false;
+    private boolean aborted = false;
+    private @Nullable Throwable failure;
 
     public DedicatedFormatRollingFileWriter(
             FileIO fileIO,
@@ -350,6 +352,7 @@ public class DedicatedFormatRollingFileWriter
      */
     @Override
     public void write(InternalRow row) throws IOException {
+        checkWritable();
         try {
             List<BlobDescriptor> nextVideoGroup = videoPayloadDescriptors(row);
             if (pendingGroupAwareRoll && !Objects.equals(currentVideoGroup, nextVideoGroup)) {
@@ -385,16 +388,23 @@ public class DedicatedFormatRollingFileWriter
                 }
             }
         } catch (Throwable e) {
-            handleWriteException(e);
+            handleException(e);
             throw e;
         }
     }
 
-    /** Handles write exceptions by logging and cleaning up resources. */
-    private void handleWriteException(Throwable e) {
+    /** Records the failure before cleaning up so this writer cannot expose invalid results. */
+    private void handleException(Throwable e) {
+        failure = e;
         String filePath = currentWriter == null ? null : currentWriter.writer().path().toString();
         LOG.warn("Exception occurs when writing file {}. Cleaning up.", filePath, e);
-        abort();
+        try {
+            abort();
+        } catch (Throwable cleanupFailure) {
+            if (cleanupFailure != e) {
+                e.addSuppressed(cleanupFailure);
+            }
+        }
     }
 
     /**
@@ -405,9 +415,18 @@ public class DedicatedFormatRollingFileWriter
      */
     @Override
     public void writeBundle(BundleRecords bundle) throws IOException {
-        // TODO: support bundle projection
-        for (InternalRow row : bundle) {
-            write(row);
+        checkWritable();
+        try {
+            // TODO: support bundle projection
+            for (InternalRow row : bundle) {
+                write(row);
+            }
+        } catch (Throwable e) {
+            // write() already records and cleans up its own failures.
+            if (failure == null) {
+                handleException(e);
+            }
+            throw e;
         }
     }
 
@@ -427,10 +446,13 @@ public class DedicatedFormatRollingFileWriter
      */
     @Override
     public void abort() {
+        aborted = true;
+        results.clear();
         if (currentWriter != null) {
             currentWriter.abort();
             currentWriter = null;
         }
+        // Retain executors so another abort can retry failed best-effort deletions.
         for (FileWriterAbortExecutor abortExecutor : closedWriters) {
             abortExecutor.abort();
         }
@@ -599,6 +621,8 @@ public class DedicatedFormatRollingFileWriter
      */
     @Override
     public List<DataFileMeta> result() {
+        checkNotFailed();
+        Preconditions.checkState(!aborted, "Cannot access the results of an aborted writer.");
         Preconditions.checkState(closed, "Cannot access the results unless close all writers.");
         return results;
     }
@@ -611,24 +635,30 @@ public class DedicatedFormatRollingFileWriter
      */
     @Override
     public void close() throws IOException {
-        if (closed) {
+        if (closed || aborted || failure != null) {
             return;
         }
 
         try {
             closeCurrentWriter();
-        } catch (IOException e) {
-            handleCloseException(e);
+        } catch (Throwable e) {
+            handleException(e);
             throw e;
         } finally {
             closed = true;
         }
     }
 
-    /** Handles exceptions that occur during closing. */
-    private void handleCloseException(IOException e) {
-        String filePath = (currentWriter == null) ? null : currentWriter.writer().path().toString();
-        LOG.warn("Exception occurs when writing file {}. Cleaning up.", filePath, e);
-        abort();
+    private void checkWritable() {
+        checkNotFailed();
+        Preconditions.checkState(
+                !closed && !aborted, "Cannot write to a closed or aborted writer.");
+    }
+
+    private void checkNotFailed() {
+        if (failure != null) {
+            throw new IllegalStateException(
+                    "Cannot reuse a failed dedicated format writer.", failure);
+        }
     }
 }

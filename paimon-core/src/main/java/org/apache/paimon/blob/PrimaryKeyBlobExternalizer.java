@@ -44,6 +44,8 @@ import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.RowDataToObjectArrayConverter;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -64,6 +66,7 @@ public class PrimaryKeyBlobExternalizer {
     private final RowDataToObjectArrayConverter rowConverter;
     private final ManagedBlobField[] blobFields;
     private final List<Path> uncommittedPacks;
+    private @Nullable Throwable failure;
 
     public PrimaryKeyBlobExternalizer(
             FileIO fileIO,
@@ -124,6 +127,7 @@ public class PrimaryKeyBlobExternalizer {
     }
 
     public InternalRow externalize(RowKind valueKind, InternalRow value) throws IOException {
+        checkNotFailed();
         if (!enabled()) {
             return value;
         }
@@ -180,8 +184,8 @@ public class PrimaryKeyBlobExternalizer {
                                     descriptor.length()));
                 }
             }
-        } catch (IOException | RuntimeException e) {
-            abort();
+        } catch (Throwable e) {
+            handleException(e);
             throw e;
         }
         return result == null ? value : result;
@@ -268,14 +272,33 @@ public class PrimaryKeyBlobExternalizer {
     }
 
     public void prepareCommit() throws IOException {
+        checkNotFailed();
         try {
             for (ManagedBlobField blobField : blobFields) {
                 blobField.packWriter.closeCurrent();
             }
             uncommittedPacks.clear();
-        } catch (IOException e) {
-            abort();
+        } catch (Throwable e) {
+            handleException(e);
             throw e;
+        }
+    }
+
+    private void handleException(Throwable e) {
+        failure = e;
+        try {
+            abort();
+        } catch (Throwable cleanupFailure) {
+            if (cleanupFailure != e) {
+                e.addSuppressed(cleanupFailure);
+            }
+        }
+    }
+
+    private void checkNotFailed() {
+        if (failure != null) {
+            throw new IllegalStateException(
+                    "Cannot reuse a failed primary-key BLOB writer.", failure);
         }
     }
 
