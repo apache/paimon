@@ -47,12 +47,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 
@@ -211,5 +213,111 @@ public class ChangelogCompactTaskTest {
             expected.add(String.format("(%d, %d)", i, i * 10));
         }
         assertThat(actual).hasSameElementsAs(expected);
+    }
+
+    @Test
+    public void testRenameReturnsFalse() throws Exception {
+        testRenameFailure(false);
+    }
+
+    @Test
+    public void testRenameTargetExists() throws Exception {
+        testRenameFailure(true);
+    }
+
+    private void testRenameFailure(boolean targetExists) throws Exception {
+        FailingRenameFileIO fileIO = new FailingRenameFileIO(targetExists);
+        try (FileSystemCatalog catalog =
+                new FileSystemCatalog(fileIO, new Path(tempDir.toString()))) {
+            catalog.createDatabase("default", false);
+            Map<String, String> options = new HashMap<>();
+            options.put(CoreOptions.BUCKET.key(), "1");
+            options.put(
+                    CoreOptions.CHANGELOG_PRODUCER.key(),
+                    CoreOptions.ChangelogProducer.INPUT.toString());
+            options.put(CoreOptions.FILE_FORMAT.key(), "avro");
+            Identifier identifier = Identifier.create("default", "T");
+            catalog.createTable(
+                    identifier,
+                    new Schema(
+                            Arrays.asList(
+                                    new DataField(0, "k", DataTypes.INT()),
+                                    new DataField(1, "v", DataTypes.INT())),
+                            Collections.emptyList(),
+                            Collections.singletonList("k"),
+                            options,
+                            ""),
+                    false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+            Map<Integer, List<DataFileMeta>> files = new HashMap<>();
+            try (TableWriteImpl<?> write = table.newWrite("test")) {
+                for (int i = 0; i < 2; i++) {
+                    write.write(GenericRow.of(i, i * 10));
+                    for (CommitMessage message : write.prepareCommit(false, 1)) {
+                        files.computeIfAbsent(message.bucket(), k -> new ArrayList<>())
+                                .addAll(
+                                        ((CommitMessageImpl) message)
+                                                .newFilesIncrement()
+                                                .changelogFiles());
+                    }
+                }
+            }
+            assertThat(files).hasSize(1);
+            assertThat(files.get(0)).hasSize(2);
+            long expectedSize = files.get(0).stream().mapToLong(DataFileMeta::fileSize).sum();
+            DataFilePathFactory pathFactory =
+                    table.store().pathFactory().createDataFilePathFactory(BinaryRow.EMPTY_ROW, 0);
+            for (DataFileMeta file : files.get(0)) {
+                assertThat(fileIO.exists(pathFactory.toPath(file))).isTrue();
+            }
+
+            ChangelogCompactTask task =
+                    new ChangelogCompactTask(
+                            1, BinaryRow.EMPTY_ROW, 1, files, Collections.emptyMap());
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                assertThatThrownBy(() -> task.doCompact(table, executor, MemorySize.ofMebiBytes(1)))
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining(fileIO.source.toString())
+                        .hasMessageContaining(fileIO.target.toString());
+            } finally {
+                executor.shutdownNow();
+            }
+
+            assertThat(fileIO.exists(fileIO.source)).isTrue();
+            assertThat(fileIO.getFileSize(fileIO.source)).isEqualTo(expectedSize);
+            assertThat(fileIO.exists(fileIO.target)).isEqualTo(targetExists);
+            if (targetExists) {
+                assertThat(fileIO.readFileUtf8(fileIO.target)).isEqualTo("existing changelog");
+            }
+            for (DataFileMeta file : files.get(0)) {
+                assertThat(fileIO.exists(pathFactory.toPath(file))).isFalse();
+            }
+        }
+    }
+
+    private static class FailingRenameFileIO extends LocalFileIO {
+
+        private final boolean targetExists;
+        private Path source;
+        private Path target;
+
+        private FailingRenameFileIO(boolean targetExists) {
+            this.targetExists = targetExists;
+        }
+
+        @Override
+        public boolean rename(Path src, Path dst) throws IOException {
+            if (!src.getName().startsWith("tmp-compacted-changelog-")) {
+                return super.rename(src, dst);
+            }
+            source = src;
+            target = dst;
+            if (targetExists) {
+                overwriteFileUtf8(dst, "existing changelog");
+                return super.rename(src, dst);
+            }
+            return false;
+        }
     }
 }

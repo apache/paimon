@@ -237,7 +237,13 @@ public class ChangelogCompactTask implements Serializable {
                     realPath,
                     realExternalDir);
         }
-        table.fileIO().rename(changelogTempPath, realPath);
+        if (!table.fileIO().rename(changelogTempPath, realPath)) {
+            throw new IOException(
+                    "Failed to rename changelog file from "
+                            + changelogTempPath
+                            + " to "
+                            + realPath);
+        }
 
         Map<Integer, List<Result>> bucketedResults = new HashMap<>();
         for (Result result : results) {
