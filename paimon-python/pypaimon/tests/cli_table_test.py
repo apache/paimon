@@ -1295,6 +1295,7 @@ class CliTableTest(unittest.TestCase):
         from pypaimon.index.index_file_meta import IndexFileMeta
         from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
         from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        from pypaimon.schema.schema_change import SchemaChange
 
         identifier, table = self._create_snapshot_table(snapshots=[])
         partition = GenericRow([], [])
@@ -1307,9 +1308,9 @@ class CliTableTest(unittest.TestCase):
         ])
         manager = table.snapshot_manager()
         table.file_io.mkdirs(manager.snapshot_dir)
-        for snapshot in (self._snapshot(1, index_manifest=index_manifest), self._snapshot(2)):
-            table.file_io.try_to_write_atomic(manager.get_snapshot_path(snapshot.id), JSON.to_json(snapshot))
-        table.file_io.try_to_write_atomic(manager.latest_file, '2')
+        first = self._snapshot(1, index_manifest=index_manifest)
+        table.file_io.try_to_write_atomic(manager.get_snapshot_path(first.id), JSON.to_json(first))
+        self.catalog.alter_table(identifier, [SchemaChange.rename_column('id', 'renamed')])
 
         result = json.loads(self._run_table_command_success(
             'indexes', identifier, '--snapshot-id', '1', '--limit', '1', '-f', 'json'))
@@ -1318,16 +1319,48 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual(('idx-range', 'BTREE', 2**53 + 1, 2**53 + 3, None),
                          (row['file_name'], row['index_type'], row['row_range_start'], row['row_range_end'],
                           row['dv_ranges']))
+        self.assertEqual('id', row['index_field_name'])
+        implicit = json.loads(self._run_table_command_success('indexes', identifier, '-l', '1', '-f', 'json'))
+        self.assertEqual(result, implicit)
         output = self._run_table_command_success('indexes', identifier, '--snapshot-id', '1', '-l', '1')
         header, index = output.splitlines()
         self.assertEqual('snapshot_id', header.split()[0])
         self.assertEqual('1', index.split()[0])
         self.assertIn(str(2**53 + 1), index.split())
         self.assertIn('idx-range', index.split())
+        second = self._snapshot(2, schema_id=1)
+        table.file_io.try_to_write_atomic(manager.get_snapshot_path(second.id), JSON.to_json(second))
+        table.file_io.try_to_write_atomic(manager.latest_file, '2')
         self.assertEqual(f"No indexes found for table '{identifier}' (snapshot 2).",
                          self._run_table_command_success('indexes', identifier).strip())
         result = json.loads(self._run_table_command_success('indexes', identifier, '-f', 'json'))
         self.assertEqual(dict(table=identifier, snapshot_id=2, indexes=[]), result)
+
+    def test_cli_table_file_key_ranges_uses_snapshot_partition_layout(self):
+        from pypaimon.schema.schema_change import SchemaChange
+
+        identifier = 'test_db.snapshot_partition_layout'
+        arrow_schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])
+        self.catalog.create_table(identifier, Schema.from_pyarrow_schema(arrow_schema, partition_keys=['pt']), False)
+        table = self.catalog.get_table(identifier)
+        builder = table.new_batch_write_builder()
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            writer.write_arrow(pa.Table.from_pydict({'id': [1], 'pt': [None]}, schema=arrow_schema))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+
+        snapshot_id = table.snapshot_manager().get_latest_snapshot().id
+        self.catalog.alter_table(identifier, [SchemaChange.set_option('partition.default-name', 'EMPTY')])
+        for selector in ((), ('--snapshot-id', str(snapshot_id))):
+            with self.subTest(selector=selector):
+                result = json.loads(self._run_table_command_success('file-key-ranges', identifier, *selector, '-f', 'json'))
+                self.assertEqual(snapshot_id, result['snapshot_id'])
+                file, = result['file_key_ranges']
+                self.assertIn('pt=__DEFAULT_PARTITION__/', file['file_path'])
+                self.assertTrue(os.path.isfile(file['file_path']), file['file_path'])
 
     def test_cli_table_file_key_ranges_reads_live_files(self):
         identifier, _, entry = self._create_manifest_table()

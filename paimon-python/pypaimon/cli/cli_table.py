@@ -692,7 +692,7 @@ def _show_snapshot_system_table(args, system_table, result_key, label):
         if table.options.query_auth_enabled:
             raise NotImplementedError('Raw file metadata is not supported on a query-auth table.')
 
-        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id, for_query=False)
+        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id, for_query=False, snapshot_metadata=True)
         batch = system_table(view)._build_arrow_table()
         if args.limit is not None:
             batch = batch.slice(0, args.limit)
@@ -1356,23 +1356,23 @@ def _open_schema_table(args):
         sys.exit(1)
 
 
-def _resolve_snapshot_view(table, snapshot_id, *, for_query=True):
-    """Pin a file-store scan to one snapshot, using its schema when an ID was requested."""
+def _resolve_snapshot_view(table, snapshot_id, *, for_query=True, snapshot_metadata=False):
+    """Pin a file-store scan, optionally resolving the latest snapshot's schema and paths."""
     from pypaimon.table.file_store_table import FileStoreTable
 
     if not isinstance(table, FileStoreTable):
         raise ValueError('Reading a snapshot requires a FileStoreTable.')
     manager = table.snapshot_manager()
-    if snapshot_id is None:
-        snapshot = manager.get_latest_snapshot()
+    snapshot = manager.get_latest_snapshot() if snapshot_id is None else manager.get_snapshot_by_id(snapshot_id)
+    if snapshot_id is None and (snapshot is None or not snapshot_metadata):
         return snapshot, table._copy_with_snapshot(snapshot)
 
-    snapshot = manager.get_snapshot_by_id(snapshot_id)
     if snapshot is None:
         raise ValueError(f"Snapshot {snapshot_id} not found for table '{table.identifier.get_full_name()}'.")
     dynamic_options = getattr(table, '_applied_dynamic_options', {})
     layout_keys = {'partition.default-name', 'partition.legacy-name', 'data-file.path-directory'}
-    if snapshot.schema_id == table.table_schema.id and (not for_query or layout_keys.isdisjoint(dynamic_options)):
+    restore_layout = for_query or snapshot_metadata
+    if snapshot.schema_id == table.table_schema.id and (not restore_layout or layout_keys.isdisjoint(dynamic_options)):
         return snapshot, table._copy_with_snapshot(snapshot)
     if snapshot.schema_id is None:
         raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
@@ -1381,18 +1381,20 @@ def _resolve_snapshot_view(table, snapshot_id, *, for_query=True):
     if schema is None:
         raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
     options = table._exclude_current_schema_field_options(schema, table.options.options, set(dynamic_options))
+    snapshot_options = layout_keys if restore_layout else set()
     if for_query:
-        # Use the snapshot's directory layout and honor explicit overrides of its merge options.
+        # Honor explicit overrides of the snapshot's merge options for queries.
         merge_keys = {'bucket', 'bucket-key', 'merge-engine', 'sequence.field', 'sequence.field.sort-order',
                       'ignore-delete', 'changelog-producer', 'deletion-vectors.enabled',
                       'deletion-vectors.merge-on-read'}
         prefixes = ('fields.', 'aggregation.', 'partial-update.', 'deduplicate.', 'first-row.')
         merge_keys.update(key for key in options.keys() | schema.options.keys() if key.startswith(prefixes))
-        for key in layout_keys | (merge_keys - dynamic_options.keys()):
-            if key in schema.options:
-                options[key] = schema.options[key]
-            else:
-                options.pop(key, None)
+        snapshot_options.update(merge_keys - dynamic_options.keys())
+    for key in snapshot_options:
+        if key in schema.options:
+            options[key] = schema.options[key]
+        else:
+            options.pop(key, None)
     view = FileStoreTable(table.file_io, table.identifier, table.table_path,
                           schema.copy(new_options=options), table.catalog_environment)
     view._applied_dynamic_options = dict(dynamic_options)
