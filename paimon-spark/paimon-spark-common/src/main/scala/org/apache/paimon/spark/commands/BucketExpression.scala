@@ -89,7 +89,8 @@ case class FixedBucketExpression(_children: Seq[Expression])
 
 /** Hashes the stored key using the table's declared bucket key types and configuration. */
 private[spark] case class StoredKeyBucket(
-    children: Seq[Expression],
+    keys: Seq[Expression],
+    bucketCount: Expression,
     keyType: RowType,
     options: CoreOptions)
   extends Expression
@@ -97,21 +98,27 @@ private[spark] case class StoredKeyBucket(
 
   @transient private lazy val function = BucketFunction.create(options, keyType)
   @transient private lazy val serializer = new InternalRowSerializer(keyType)
-  @transient private lazy val sparkRow = new SpecificInternalRow(children.map(_.dataType))
+  @transient private lazy val sparkRow = new SpecificInternalRow(keys.map(_.dataType))
   @transient private lazy val paimonRow =
-    new SparkInternalRowWrapper(SparkTypeUtils.fromPaimonRowType(keyType), children.size)
+    new SparkInternalRowWrapper(SparkTypeUtils.fromPaimonRowType(keyType), keys.size)
 
-  override def nullable: Boolean = false
+  override def children: Seq[Expression] = bucketCount +: keys
+
+  override def nullable: Boolean = true
 
   override def dataType: DataType = IntegerType
 
-  override def eval(input: SparkInternalRow): Int = {
-    children.zipWithIndex.foreach { case (key, index) => sparkRow.update(index, key.eval(input)) }
-    function.bucket(serializer.toBinaryRow(paimonRow.replace(sparkRow)), options.bucket())
+  override def eval(input: SparkInternalRow): Any = {
+    bucketCount.eval(input) match {
+      case count: Int if count > 0 =>
+        keys.zipWithIndex.foreach { case (key, index) => sparkRow.update(index, key.eval(input)) }
+        function.bucket(serializer.toBinaryRow(paimonRow.replace(sparkRow)), count)
+      case _ => null
+    }
   }
 
   override protected def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): Expression =
-    copy(children = newChildren)
+    copy(keys = newChildren.tail, bucketCount = newChildren.head)
 }
 
 object BucketExpression {

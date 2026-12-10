@@ -95,7 +95,10 @@ object PaimonMetadataColumn {
   val BUCKET: PaimonMetadataColumn =
     PaimonMetadataColumn(Int.MaxValue - 103, BUCKET_COLUMN, IntegerType)
   val CHAR_KEY_BUCKET: PaimonMetadataColumn =
-    PaimonMetadataColumn(Int.MaxValue - 107, CHAR_KEY_BUCKET_COLUMN, IntegerType)
+    PaimonMetadataColumn(
+      Int.MaxValue - 107,
+      CHAR_KEY_BUCKET_COLUMN,
+      new StructType().add("bucket", IntegerType).add("totalBuckets", IntegerType))
   val ROW_ID: PaimonMetadataColumn =
     PaimonMetadataColumn(Int.MaxValue - 104, ROW_ID_COLUMN, LongType)
   val SEQUENCE_NUMBER: PaimonMetadataColumn =

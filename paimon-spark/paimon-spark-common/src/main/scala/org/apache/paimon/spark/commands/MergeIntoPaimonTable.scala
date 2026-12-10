@@ -104,8 +104,21 @@ case class MergeIntoPaimonTable(
       remainDeletedRow = true,
       pruneJoinColumns = true)
     val bucketColumn = charKeyBucketColumn(table).name
+    val bucketGuard = targetDeleteOutput.exists(_.references.exists(_.name == bucketColumn))
+    val charKeys =
+      if (targetDeleteOutput.isEmpty) Set.empty[String] else parquetCharPrimaryKeys(table)
+    val needsCharKeyCheck = (matchedActions ++ notMatchedBySourceActions).exists {
+      case PaimonUpdateAction(_, assignments) =>
+        bucketGuard || assignments.exists {
+          case Assignment(key: Attribute, value) =>
+            charKeys.contains(key.name) && !key.semanticEquals(value)
+          case _ => false
+        }
+      case _: DeleteAction => bucketGuard
+      case _ => false
+    }
     val guardBeforeEvolution =
-      targetDeleteOutput.exists(_.references.exists(_.name == bucketColumn)) &&
+      needsCharKeyCheck &&
         OptionUtils.writeMergeSchemaEnabled() &&
         table.schema() != table.schemaManager().latestOrThrow("Missing MERGE target schema.")
     if (guardBeforeEvolution) {
@@ -123,6 +136,13 @@ case class MergeIntoPaimonTable(
       if (guardBeforeEvolution) {
         rows.unpersist()
       }
+    }
+  }
+
+  private def hasTargetWrite(actions: Seq[MergeAction]): Boolean = {
+    actions.exists {
+      case _: UpdateAction | _: DeleteAction => true
+      case _ => false
     }
   }
 
@@ -181,13 +201,6 @@ case class MergeIntoPaimonTable(
       // Files need to be read, but not rewritten
       val filePathsToRead = mutable.Set.empty[String]
 
-      def hasUpdate(actions: Seq[MergeAction]): Boolean = {
-        actions.exists {
-          case _: UpdateAction | _: DeleteAction => true
-          case _ => false
-        }
-      }
-
       // If there is filter, we need to output the __paimon__file_path metadata column explicitly.
       val targetDSWithFilePathCol = targetOnlyCondition.fold(targetDS) {
         condition =>
@@ -201,13 +214,13 @@ case class MergeIntoPaimonTable(
           "_left." + FILE_PATH_COLUMN)
       }
 
-      if (hasUpdate(matchedActions)) {
+      if (hasTargetWrite(matchedActions)) {
         filePathsToRewritten ++= findTouchedFiles0("inner")
       } else if (notMatchedActions.nonEmpty) {
         filePathsToRead ++= findTouchedFiles0("inner")
       }
 
-      if (hasUpdate(notMatchedBySourceActions)) {
+      if (hasTargetWrite(notMatchedBySourceActions)) {
         val noMatchedBySourceFilePaths = findTouchedFiles0("left_anti")
         filePathsToRewritten ++= noMatchedBySourceFilePaths
         filePathsToRead --= noMatchedBySourceFilePaths

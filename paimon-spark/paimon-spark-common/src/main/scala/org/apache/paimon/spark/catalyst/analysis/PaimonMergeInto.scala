@@ -21,16 +21,16 @@ package org.apache.paimon.spark.catalyst.analysis
 import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.{MergeIntoPaimonDataEvolutionTable, MergeIntoPaimonTable}
-import org.apache.paimon.spark.schema.PaimonMetadataColumn.{charKeyBucketColumn, parquetCharPrimaryKeys}
+import org.apache.paimon.spark.schema.PaimonMetadataColumn.parquetCharPrimaryKeys
 import org.apache.paimon.table.{FileStoreTable, Table}
 import org.apache.paimon.table.PrimaryKeyTableUtils.validatePKUpsertDeletable
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, EqualNullSafe, Expression, ExprId, If, StringTrimRight, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, EqualNullSafe, Expression, ExprId, StringTrimRight, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 
@@ -79,13 +79,16 @@ case class PaimonMergeInto(spark: SparkSession)
               primaryKeys)
           }
 
-          // Evolve the target schema in memory before alignment so the aligned plan sees the new
-          // columns; the commit is deferred to execution (the merge command's run).
+          // Reads use the original CHAR semantics, including comparisons already padded by Spark.
           val reads = if (unwrapped.isDefined) {
-            padMergeReads(merge, readSidePaddedColumns(input.targetTable, inputRelation))
+            padMergeReads(
+              merge,
+              readSidePaddedColumns(input.targetTable, inputRelation),
+              v2Table.getTable.partitionKeys().asScala.toSet)
           } else {
             merge
           }
+          // Alignment uses the evolved schema. The merge command commits it during execution.
           val (resolvedMerge, targetRelation) =
             evolveTargetIfNeeded(reads, relation, v2Table, spark, resolveNotMatchedBySourceActions)
               .map { case (m, r, t) => v2Table = t; (m, r) }
@@ -93,8 +96,7 @@ case class PaimonMergeInto(spark: SparkSession)
 
           val targetOutput = v2Table.getTable match {
             case table: FileStoreTable if parquetCharPrimaryKeys(table).nonEmpty =>
-              val bucketName = charKeyBucketColumn(table).name
-              targetRelation.output.filterNot(_.name == bucketName)
+              targetRelation.output.filterNot(_.isMetadataCol)
             case _ => targetRelation.output
           }
           val aligned = alignAllMergeActions(resolvedMerge, targetOutput)
@@ -145,7 +147,8 @@ case class PaimonMergeInto(spark: SparkSession)
   /** Pads the conditions and assigned values of `merge`; assignment keys are left as they are. */
   private def padMergeReads(
       merge: MergeIntoTable,
-      padded: Map[ExprId, Expression]): MergeIntoTable = {
+      padded: Map[ExprId, Expression],
+      partitions: Set[String]): MergeIntoTable = {
     if (padded.isEmpty) {
       merge
     } else {
@@ -167,7 +170,7 @@ case class PaimonMergeInto(spark: SparkSession)
       shim.createMergeIntoTable(
         merge.targetTable,
         merge.sourceTable,
-        pad(merge.mergeCondition),
+        padScanCondition(merge.mergeCondition, padded, partitions),
         merge.matchedActions.map(padAction),
         merge.notMatchedActions.map(padAction),
         resolveNotMatchedBySourceActions(merge).map(padAction),
@@ -240,7 +243,7 @@ case class PaimonMergeInto(spark: SparkSession)
       if (dataKeys.nonEmpty) parquetKeyCheck(relation, storeTable)
       else (relation, TrueLiteral)
     def guard(key: Attribute, value: Expression): Expression = {
-      if (dataKeys.contains(key.name)) requireParquetCharKey(keyCheck, value)
+      if (dataKeys.contains(key.name)) requireCharKey(keyCheck, value)
       else value
     }
     val target = merge.targetTable.transform {
@@ -251,9 +254,9 @@ case class PaimonMergeInto(spark: SparkSession)
       case PaimonUpdateAction(condition, assignments) =>
         val updated = assignments.map {
           case assignment @ Assignment(key: Attribute, value) if charKeys.contains(key.name) =>
-            val output = if (value.deterministic && !key.semanticEquals(value)) {
+            val output = if (!key.semanticEquals(value)) {
               val sameKey = EqualNullSafe(StringTrimRight(value), StringTrimRight(key))
-              If(sameKey, key, value)
+              requireCharKey(sameKey, key, "Can't update the CHAR primary key column in MERGE.")
             } else {
               value
             }
@@ -264,9 +267,8 @@ case class PaimonMergeInto(spark: SparkSession)
       case other => other
     }
 
-    val bucketName = charKeyBucketColumn(storeTable).name
     val targetValues = merge.targetTable.output
-      .filterNot(_.name == bucketName)
+      .filterNot(_.isMetadataCol)
       .map(attr => guard(attr, attr))
     (target, rewriteUpdate, targetValues)
   }

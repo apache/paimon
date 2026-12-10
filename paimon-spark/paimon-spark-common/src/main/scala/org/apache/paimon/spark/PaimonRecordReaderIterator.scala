@@ -68,7 +68,7 @@ case class PaimonRecordReaderIterator(
     }
 
   private val needMetadata = metadataColumns.nonEmpty
-  private lazy val charKeyBucket: Integer = {
+  private lazy val charKeyBucket: GenericRow = {
     def preservesCharKeys(files: java.util.List[DataFileMeta]): Boolean =
       files.asScala.forall(
         file => {
@@ -76,9 +76,10 @@ case class PaimonRecordReaderIterator(
           format == "parquet" || format == "avro"
         })
     Splits.underlying(split) match {
-      case dataSplit: DataSplit if preservesCharKeys(dataSplit.dataFiles()) => dataSplit.bucket()
+      case dataSplit: DataSplit if preservesCharKeys(dataSplit.dataFiles()) =>
+        GenericRow.of(Int.box(dataSplit.bucket()), dataSplit.totalBuckets())
       case chainSplit: ChainSplit if preservesCharKeys(chainSplit.dataFiles()) =>
-        chainSplit.bucket()
+        GenericRow.of(Int.box(chainSplit.bucket()), null)
       case _ => null
     }
   }
