@@ -469,6 +469,11 @@ public final class VectorRangeRead implements Serializable {
             this.split = split;
         }
 
+        /** Snapshot captured when planning this task. Tasks from one plan share it. */
+        public Snapshot snapshot() {
+            return snapshot;
+        }
+
         private synchronized List<FileGroup> fileGroups(
                 FileStoreTable table, @Nullable PartitionPredicate partitionFilter) {
             if (fileGroups == null) {

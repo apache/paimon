@@ -18,12 +18,17 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.predicate.VectorDistanceRange
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.catalyst.plans.logical.LateralVectorSearch
 import org.apache.paimon.spark.execution.LateralVectorSearchExec
 
 import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted, StageInfo}
 import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.paimon.Utils
+
+import scala.collection.mutable
 
 class VectorRangeSearchTest extends PaimonSparkTestBase {
 
@@ -687,18 +692,113 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
           .collect()
       }
       assert(deErr.getMessage.contains("Data Evolution"))
+    }
+  }
+
+  test("distributed standalone range-constrained top-k matches the local search") {
+    withTable("range_topk_dist") {
+      spark.sql("""
+                  |CREATE TABLE range_topk_dist (id INT, tag STRING, v ARRAY<FLOAT>)
+                  |TBLPROPERTIES (
+                  |  'bucket' = '-1',
+                  |  'row-tracking.enabled' = 'true',
+                  |  'data-evolution.enabled' = 'true',
+                  |  'ivf-flat.metric' = 'l2')
+                  |""".stripMargin)
+      // Row IDs 0-4 are indexed. Row IDs 5-7 are appended afterwards and scanned raw, so the
+      // plan has at least two range tasks and the hits below span both of them.
+      spark.sql("""
+                  |INSERT INTO range_topk_dist VALUES
+                  |  (1, 'keep', array(0.0F, 0.0F)),
+                  |  (2, 'drop', array(0.5F, 0.0F)),
+                  |  (3, 'keep', array(0.7F, 0.0F)),
+                  |  (4, 'keep', array(1.0F, 0.0F)),
+                  |  (5, 'keep', array(2.0F, 0.0F))
+                  |""".stripMargin)
+      spark
+        .sql("""
+               |CALL sys.create_global_index(
+               |  table => 'range_topk_dist', index_column => 'v', index_type => 'ivf-flat',
+               |  options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=1')
+               |""".stripMargin)
+        .collect()
+      spark.sql("""
+                  |INSERT INTO range_topk_dist VALUES
+                  |  (6, 'keep', array(0.0F, 0.5F)),
+                  |  (7, 'keep', array(0.0F, 1.0F)),
+                  |  (8, 'keep', array(0.0F, 0.1F))
+                  |""".stripMargin)
+
+      val plannedTasks = loadTable("range_topk_dist")
+        .newVectorSearchBuilder()
+        .withVectorColumn("v")
+        .newVectorRangeRead(VectorDistanceRange.closed(0.25, 1.0))
+        .plan()
+        .size()
+      assert(plannedTasks >= 2)
+
+      // Squared L2 distances from the origin, and score = 1 / (1 + distance):
+      //   row 1 (id 2, drop) 0.25 and row 5 (id 6) 0.25 tie at the lower endpoint across tasks;
+      //   row 2 (id 3) 0.49; row 3 (id 4) and row 6 (id 7) 1.0 tie at the upper endpoint;
+      //   ids 1 and 8 fall below the range and id 5 above it.
+      val cases = Seq(
+        (1, "", List(2)),
+        (3, "", List(2, 6, 3)),
+        (4, "", List(2, 6, 3, 4)),
+        (10, "", List(2, 6, 3, 4, 7)),
+        (1, "WHERE tag = 'keep'", List(6)),
+        (3, "WHERE tag = 'keep'", List(6, 3, 4))
+      )
+
+      def search(k: Int, where: String): Seq[(Int, Long, Float)] =
+        spark
+          .sql(s"""
+                  |SELECT id, _ROW_ID, __paimon_search_score
+                  |FROM vector_search(
+                  |  'range_topk_dist', 'v', array(0.0F, 0.0F), $k,
+                  |  map('min_distance', '0.25', 'max_distance', '1.0'))
+                  |$where
+                  |ORDER BY __paimon_search_score DESC, _ROW_ID ASC
+                  |""".stripMargin)
+          .collect()
+          .map(row => (row.getInt(0), row.getLong(1), row.getFloat(2)))
+          .toSeq
+
+      def runAndCollectStages(
+          f: => Seq[Seq[(Int, Long, Float)]]): (Seq[Seq[(Int, Long, Float)]], Seq[StageInfo]) = {
+        val stages = mutable.ArrayBuffer.empty[StageInfo]
+        val listener = new SparkListener {
+          override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit =
+            stages.synchronized(stages += event.stageInfo)
+        }
+        spark.sparkContext.addSparkListener(listener)
+        try {
+          val results = f
+          Utils.waitUntilEventEmpty(spark)
+          (results, stages.synchronized(stages.toList))
+        } finally {
+          spark.sparkContext.removeSparkListener(listener)
+        }
+      }
+
+      def rangeSearchStages(stages: Seq[StageInfo]): Seq[StageInfo] =
+        stages.filter(_.rddInfos.exists(_.name == "ParallelCollectionRDD"))
+
+      val (local, localStages) = runAndCollectStages(cases.map { case (k, w, _) => search(k, w) })
+      assert(rangeSearchStages(localStages).isEmpty)
+      cases.zip(local).foreach {
+        case ((k, where, expected), rows) =>
+          assert(rows.map(_._1).toList == expected, s"k=$k $where")
+      }
 
       spark.sql(
-        "ALTER TABLE range_topk SET TBLPROPERTIES ('vector-search.distribute.enabled' = 'true')")
-      val distributedErr = intercept[IllegalArgumentException] {
-        spark
-          .sql("""
-                 |SELECT id FROM vector_search(
-                 |  'range_topk', 'v', array(0.0F, 0.0F), 2, map('max_distance', '1.0'))
-                 |""".stripMargin)
-          .collect()
-      }
-      assert(distributedErr.getMessage.contains("vector-search.distribute.enabled=false"))
+        "ALTER TABLE range_topk_dist SET TBLPROPERTIES ('vector-search.distribute.enabled' = 'true')")
+      val (distributed, distributedStages) =
+        runAndCollectStages(cases.map { case (k, w, _) => search(k, w) })
+      val searchStages = rangeSearchStages(distributedStages)
+      assert(searchStages.nonEmpty)
+      assert(searchStages.forall(_.numTasks == plannedTasks))
+      assert(distributed == local)
     }
   }
 }

@@ -19,7 +19,7 @@
 package org.apache.paimon.spark
 
 import org.apache.paimon.{CoreOptions, Snapshot}
-import org.apache.paimon.globalindex.{DataEvolutionBatchScan, GlobalIndexResult}
+import org.apache.paimon.globalindex.{DataEvolutionBatchScan, GlobalIndexResult, GlobalIndexResultSerializer, ScoredGlobalIndexResult}
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder, VectorSearch}
 import org.apache.paimon.spark.PostponeMergeOnRead.MergePlan
@@ -28,7 +28,8 @@ import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, Paim
 import org.apache.paimon.spark.sources.PaimonMicroBatchStream
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.{DataTable, FileStoreTable, InnerTable}
-import org.apache.paimon.table.source.{FullTextSearchBuilder, InnerTableScan, Split, VectorSearchBuilder}
+import org.apache.paimon.table.source.{FullTextSearchBuilder, InnerTableScan, Split, VectorRangeRead, VectorSearchBuilder}
+import org.apache.paimon.utils.InstantiationUtil
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.SQLConfHelper
@@ -37,6 +38,8 @@ import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Batch, Statistics}
 import org.apache.spark.sql.connector.read.streaming.MicroBatchStream
 import org.apache.spark.sql.execution.SQLExecution
+
+import java.util.Collections
 
 import scala.collection.JavaConverters._
 
@@ -253,11 +256,6 @@ object PaimonBaseScan {
       pushedPartitionFilters: Seq[PartitionPredicate],
       pushedDataFilters: Seq[Predicate]): SearchResult = {
     val distributed = CoreOptions.fromMap(table.options).vectorSearchDistributeEnabled()
-    require(
-      !distributed || vectorSearch.distanceRange() == null,
-      "Standalone vector_search with distance bounds runs on the Spark driver and requires " +
-        "vector-search.distribute.enabled=false."
-    )
     val vectorSearchBuilder =
       if (distributed) {
         new SparkVectorSearchBuilderImpl(table)
@@ -275,10 +273,14 @@ object PaimonBaseScan {
       vectorBuilder.withFilter(PredicateBuilder.and(pushedDataFilters.asJava))
     }
     if (vectorSearch.distanceRange() != null) {
-      val topK = vectorBuilder
-        .newVectorRangeRead(vectorSearch.distanceRange())
-        .searchTopK(Array(vectorSearch.vector()))
-      return SearchResult(topK.results().get(0), topK.snapshot())
+      val rangeRead = vectorBuilder.newVectorRangeRead(vectorSearch.distanceRange())
+      val query = vectorSearch.vector()
+      return if (distributed) {
+        searchRangeTopKInSpark(rangeRead, query, vectorSearch.limit())
+      } else {
+        val topK = rangeRead.searchTopK(Array(query))
+        SearchResult(topK.results().get(0), topK.snapshot())
+      }
     }
     val matrix = vectorSearch.multiVector()
     if (matrix == null) {
@@ -287,6 +289,40 @@ object PaimonBaseScan {
       vectorBuilder.withMultiVector(matrix)
     }
     readVectorSearch(vectorBuilder)
+  }
+
+  /**
+   * Searches each planned range task in its own Spark task and merges the per-task top-k on the
+   * driver. The plan assigns each row ID to exactly one task, so the merged result equals a local
+   * search, including the higher-score-first and smaller-row-ID tie-breaking order.
+   */
+  private def searchRangeTopKInSpark(
+      rangeRead: VectorRangeRead,
+      query: Array[Float],
+      limit: Int): SearchResult = {
+    val tasks = rangeRead.plan()
+    if (tasks.size() <= 1) {
+      val topK = rangeRead.searchTopK(tasks, Array(query))
+      return SearchResult(topK.results().get(0), topK.snapshot())
+    }
+    // Tasks use Java serialization even when the RDD uses Kryo.
+    val encodedTasks = tasks.asScala.map(task => InstantiationUtil.serializeObject(task)).toVector
+    val remoteResults = SparkSession.active.sparkContext
+      .parallelize(encodedTasks, encodedTasks.size)
+      .map {
+        bytes =>
+          val task = InstantiationUtil.deserializeObject[VectorRangeRead.Task](
+            bytes,
+            Thread.currentThread().getContextClassLoader)
+          val result =
+            rangeRead.searchTopK(Collections.singletonList(task), Array(query)).results().get(0)
+          if (result.results().isEmpty) null
+          else new GlobalIndexResultSerializer().serialize(result)
+      }
+      .collect()
+    val serializer = new GlobalIndexResultSerializer()
+    val results = remoteResults.filter(_ != null).map(bytes => serializer.deserialize(bytes)).toSeq
+    SearchResult(ScoredGlobalIndexResult.merge(results.asJava).topK(limit), tasks.get(0).snapshot())
   }
 
   private def readVectorSearch(builder: VectorSearchBuilder): SearchResult = {
