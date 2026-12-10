@@ -294,24 +294,15 @@ object PaimonTableValuedFunctions {
           val (rangePredicates, residualRaw) =
             partitionRangeFilters(relation.innerTable, relation.output, searchFilters)
           val strippedProjectList = projectList.map(stripOuterRef)
-          val existingOutputByInputId: Map[ExprId, Attribute] =
-            strippedProjectList
-              .zip(projectOutput)
-              .collect {
-                case (attr: Attribute, out) => attr.exprId -> out
-                case (Alias(attr: Attribute, _), out) => attr.exprId -> out
-              }
-              .toMap
-          val strippedResiduals = residualRaw.map(stripOuterRef)
-          val residualRefs = AttributeSet.fromAttributeSets(strippedResiduals.map(_.references))
-          val extraAttrs = relation.output.filter(
-            attr => residualRefs.contains(attr) && !existingOutputByInputId.contains(attr.exprId))
-          val rewrittenResiduals = strippedResiduals.map(_.transform {
-            case attr: Attribute => existingOutputByInputId.getOrElse(attr.exprId, attr)
-          })
-          val fullProjectList = strippedProjectList ++ extraAttrs
-          val fullProjectOutput = projectOutput ++ extraAttrs
-          val vectorSearchOutput = vectorSearchOutputForProject(relation, fullProjectList, Nil)
+          val residuals = residualRaw.map(stripOuterRef)
+          val vectorSearchOutput =
+            vectorSearchOutputForProject(relation, strippedProjectList, residuals)
+          val (searchProjectList, searchProjectOutput) =
+            if (residuals.isEmpty) {
+              (strippedProjectList, projectOutput)
+            } else {
+              (vectorSearchOutput, vectorSearchOutput)
+            }
           val lateralVectorSearch =
             LateralVectorSearch(
               left,
@@ -321,23 +312,28 @@ object PaimonTableValuedFunctions {
               relation.limit,
               relation.options,
               vectorSearchOutput,
-              fullProjectList,
-              fullProjectOutput,
+              searchProjectList,
+              searchProjectOutput,
               Nil,
               relation.distanceRange,
               rangePredicates
             )
-          val withResidualFilter =
-            rewrittenResiduals
-              .reduceLeftOption(And)
-              .map(Filter(_, lateralVectorSearch))
-              .getOrElse(lateralVectorSearch)
           val withSubqueryProjection =
-            if (extraAttrs.isEmpty) {
-              withResidualFilter
-            } else {
-              Project(left.output ++ projectOutput, withResidualFilter)
-            }
+            residuals
+              .reduceLeftOption(And)
+              .map {
+                residual =>
+                  val qualifiedProjects = strippedProjectList.zip(projectOutput).map {
+                    case (attr: Attribute, output) if attr.exprId == output.exprId => output
+                    case (expression, output) =>
+                      Alias(stripAlias(expression), output.name)(
+                        exprId = output.exprId,
+                        qualifier = output.qualifier,
+                        explicitMetadata = Some(output.metadata))
+                  }
+                  Project(left.output ++ qualifiedProjects, Filter(residual, lateralVectorSearch))
+              }
+              .getOrElse(lateralVectorSearch)
           Some(condition.map(Filter(_, withSubqueryProjection)).getOrElse(withSubqueryProjection))
         }
     }

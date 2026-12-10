@@ -499,6 +499,20 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
         case search: LateralVectorSearch => search.vectorSearchOutput.map(_.name).toSet
       } == Seq(Set("__paimon_search_score")))
       assert(countDf.head().getLong(0) == 3L)
+
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        val computed = spark.sql("""
+                                   |SELECT r.quotient
+                                   |FROM VALUES (array(0.0F, 0.0F)) AS q(qv),
+                                   |LATERAL (
+                                   |  SELECT 10 DIV (id - 1) AS quotient
+                                   |  FROM vector_range_search(
+                                   |    'range_score_filter', 'v', q.qv, map('max_distance', 1.0D))
+                                   |  WHERE __paimon_search_score < 0.9F
+                                   |) r
+                                   |""".stripMargin)
+        assert(computed.collect().map(_.getLong(0)).sorted.toList == List(5L, 10L))
+      }
     }
   }
 
