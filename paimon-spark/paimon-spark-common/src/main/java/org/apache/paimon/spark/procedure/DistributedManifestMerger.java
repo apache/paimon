@@ -120,7 +120,8 @@ public final class DistributedManifestMerger {
                                                             entry.kind() == FileKind.DELETE ? 0 : 1,
                                                             serializer.serializeToBytes(entry),
                                                             SerializationUtils.serializeBinaryRow(
-                                                                    entry.partition()));
+                                                                    entry.partition()),
+                                                            entry.bucket());
                                                 } catch (IOException e) {
                                                     throw new RuntimeException(e);
                                                 }
@@ -132,13 +133,15 @@ public final class DistributedManifestMerger {
                             .add("identifier", DataTypes.BinaryType, false)
                             .add("kind", DataTypes.IntegerType, false)
                             .add("entry", DataTypes.BinaryType, false)
-                            .add("partition", DataTypes.BinaryType, false);
-            // Keep a partition's buckets and files together, while retaining the full identifier
-            // for matching deletes. Sorting by partition also keeps manifest partition stats tight.
+                            .add("partition", DataTypes.BinaryType, false)
+                            .add("bucket", DataTypes.IntegerType, false);
+            // Keep a table partition together. Without partition columns, distribute buckets
+            // across tasks instead of sending every entry to the same shuffle partition.
+            String shuffleKey = table.partitionKeys().isEmpty() ? "bucket" : "partition";
             Dataset<Row> sorted =
                     spark.createDataFrame(rows, schema)
                             .repartition(
-                                    parallelism, org.apache.spark.sql.functions.col("partition"))
+                                    parallelism, org.apache.spark.sql.functions.col(shuffleKey))
                             .sortWithinPartitions("partition", "identifier", "kind");
             List<byte[]> outputs =
                     sorted.javaRDD()
