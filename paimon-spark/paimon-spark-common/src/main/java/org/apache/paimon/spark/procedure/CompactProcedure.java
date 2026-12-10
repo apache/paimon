@@ -505,9 +505,12 @@ public class CompactProcedure extends BaseProcedure {
         CoreOptions options = table.coreOptions();
         if (options.compactionMultiBatchEnabled()) {
             if (table.catalogEnvironment().supportsVersionManagement()) {
-                // A version-managed catalog may publish a batch's snapshot file after later
-                // snapshots, so the deferred expiration cannot assume a contiguous snapshot
-                // range. Keep the single-batch behavior instead of failing the whole call.
+                // A version-managed catalog can acknowledge a snapshot before its file
+                // is readable, and can publish a batch's snapshot file after later ones.
+                // Deferred expiration skips unreadable snapshot ids and only guards the
+                // last retained one, so a gap in the middle would let EARLIEST move past
+                // it and strand the files deleted by the gap snapshot. Single-batch
+                // commits once, so its own snapshot is the latest and that guard applies.
                 LOG.warn(
                         "Multi-batch compaction requires filesystem-managed snapshots. Falling "
                                 + "back to single-batch compaction for table {}.",
@@ -598,7 +601,10 @@ public class CompactProcedure extends BaseProcedure {
             throw e;
         } finally {
             // Defer expiration until all scanning and rewriting in this invocation has ended.
-            if (commitState.snapshotPublished) {
+            // Skip it when any batch's commit did not return normally: the outcome is unknown in
+            // both directions, and the last published version may still reference the input files,
+            // so expiring them would corrupt external readers.
+            if (commitState.snapshotPublished && !commitState.publicationIncomplete) {
                 try (TableCommitImpl commit = table.newCommit(commitState.commitUser)) {
                     commit.expire(COMMIT_IDENTIFIER);
                 } catch (Throwable cleanupFailure) {
@@ -608,6 +614,14 @@ public class CompactProcedure extends BaseProcedure {
                         failure.addSuppressed(cleanupFailure);
                     }
                 }
+            } else if (commitState.publicationIncomplete) {
+                // Logged here rather than after the batch loop: publicationIncomplete is only set
+                // when a batch's commit throws, which always unwinds past the batch loop.
+                LOG.info(
+                        "Skipping deferred expiration for table {} because a batch commit did not "
+                                + "complete normally; files referenced by the last published version "
+                                + "are retained.",
+                        table.fullName());
             }
         }
     }
@@ -686,12 +700,24 @@ public class CompactProcedure extends BaseProcedure {
             if (commitState == null) {
                 commit.commit(messages);
             } else {
+                boolean committed = false;
                 try {
                     commit.commitBatch(commitIdentifier, messages);
+                    committed = true;
                 } finally {
-                    // The committer records publication before running post-commit callbacks.
-                    commitState.snapshotPublished |=
+                    // A batch that does not return normally leaves the outcome unknown in both
+                    // directions: the snapshot can be durable even when a post-commit callback
+                    // (e.g. external catalog publication) fails, and the publisher can fail after
+                    // the snapshot file is already written (RenamingSnapshotCommit updates the
+                    // LATEST hint only after writing the file) while lastCommittedSnapshotId()
+                    // still reports nothing. Neither a recorded id nor its absence proves the
+                    // external publication completed, so any failed batch must block expiration.
+                    boolean published =
                             commit.lastCommittedSnapshotId() >= Snapshot.FIRST_SNAPSHOT_ID;
+                    commitState.snapshotPublished |= published;
+                    if (!committed) {
+                        commitState.publicationIncomplete = true;
+                    }
                 }
             }
         } catch (Exception e) {
@@ -704,6 +730,7 @@ public class CompactProcedure extends BaseProcedure {
         private final String commitUser;
         private long nextCommitIdentifier;
         private boolean snapshotPublished;
+        private boolean publicationIncomplete;
 
         private AppendCompactCommitState(String commitUser) {
             this.commitUser = commitUser;
