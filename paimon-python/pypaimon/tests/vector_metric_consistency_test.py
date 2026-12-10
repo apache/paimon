@@ -44,13 +44,36 @@ def _scores(result):
 
 
 @pytest.mark.parametrize("batch", [False, True])
-@pytest.mark.parametrize("category, expected, index_opens", [
-    ("keep", [{"id": 0}], 1),
-    ("absent", [], 0),
-    ("raw", [{"id": 2}], None),
+@pytest.mark.parametrize("execution", ["local", "ray"])
+@pytest.mark.parametrize("category, second_metric, expected, index_opens", [
+    ("keep", "cosine", [{"id": 0}], 1),
+    ("absent", "cosine", [], 0),
+    ("raw", "cosine", [{"id": 2}], None),
+    pytest.param("raw", "l2", None, None, id="raw-mixed-metrics"),
 ])
-def test_filtered_ranges_preserve_raw_metric(tmp_path, batch, category, expected, index_opens):
+def test_filtered_ranges_preserve_raw_metric(
+        tmp_path, monkeypatch, batch, execution, category, second_metric, expected, index_opens):
     pytest.importorskip("paimon_vindex")
+    opened = []
+    opened_in_tasks = []
+    if execution == "ray":
+        pytest.importorskip("ray")
+        from pypaimon.ray.search_execution import RaySearchTaskExecutor
+
+        # Execute the actual worker tasks in-process so FileIO opens are observable.
+        def inline_map(executor, tasks, ordered=False):
+            shared = {}
+            for ordinal, task in enumerate(tasks):
+                for dependency in task.dependencies:
+                    if id(dependency) not in shared:
+                        shared[id(dependency)] = dependency.execute()
+                opens_before = len(opened)
+                result = task.execute(*(shared[id(dep)] for dep in task.dependencies))
+                opened_in_tasks.extend(opened[opens_before:])
+                yield ordinal, result
+
+        monkeypatch.setattr(RaySearchTaskExecutor, "map", inline_map)
+
     items = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
         "items",
         schema=pa.schema({
@@ -64,11 +87,14 @@ def test_filtered_ranges_preserve_raw_metric(tmp_path, batch, category, expected
             "vector-index.search-mode": "full",
         },
     )
-    items.add([{"id": 0, "category": "keep", "embedding": [1.0, 0.0]}])
-    items.add([{"id": 1, "category": "skip", "embedding": [0.0, 1.0]}])
-    assert items.create_index("embedding", "ivf-flat", options={
-        "ivf-flat.nlist": "1", "ivf-flat.distance.metric": "cosine",
-    }) == 2
+    for row, metric in (
+        ({"id": 0, "category": "keep", "embedding": [1.0, 0.0]}, "cosine"),
+        ({"id": 1, "category": "skip", "embedding": [0.0, 1.0]}, second_metric),
+    ):
+        items.add([row])
+        assert items.create_index("embedding", "ivf-flat", options={
+            "ivf-flat.nlist": "1", "ivf-flat.distance.metric": metric,
+        }) == 1
     items.add([
         # Cosine prefers id=2. L2 and inner product both prefer id=3.
         {"id": 2, "category": "raw", "embedding": [0.2, 0.0]},
@@ -76,7 +102,6 @@ def test_filtered_ranges_preserve_raw_metric(tmp_path, batch, category, expected
     ])
     items.create_index("category", "btree")
 
-    opened = []
     open_stream = LocalFileIO.new_input_stream
 
     def trace_open(file_io, path):
@@ -89,11 +114,18 @@ def test_filtered_ranges_preserve_raw_metric(tmp_path, batch, category, expected
     with patch.object(LocalFileIO, "new_input_stream", trace_open):
         query = (items.search_vectors([vector, vector], pre_filter=pre_filter)
                  if batch else items.search(vector, pre_filter=pre_filter))
-        result = query.limit(1).select("id").to_list()
+        query = query.limit(1).select("id")
+        if expected is None:
+            with pytest.raises(ValueError, match="Cannot merge vector indexes with different metrics"):
+                query.to_list(execution=execution)
+        else:
+            result = query.to_list(execution=execution)
+            assert result == ([expected, expected] if batch else expected)
 
-    assert result == ([expected, expected] if batch else expected)
     if index_opens is not None:
         assert len(opened) == index_opens
+    if execution == "ray":
+        assert opened == opened_in_tasks
 
 
 @unittest.skipUnless(importlib.util.find_spec("paimon_vindex"), "paimon-vindex is not installed")

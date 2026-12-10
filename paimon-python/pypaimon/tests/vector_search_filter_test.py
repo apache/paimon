@@ -1081,13 +1081,17 @@ class VectorSearchFilterTest(unittest.TestCase):
                                      [f.file_name for f in raw[0].scalar_index_files])
 
     def test_read_threads_prefilter_bitmap_as_include_row_ids(self):
-        """The matching split receives local Row IDs and its external index path."""
+        for first_id, expected in ((5, None), (6, [1, 2, 3, 4])):
+            with self.subTest(first_id=first_id):
+                self._check_prefilter_bitmap_as_include_row_ids(first_id, expected)
+
+    def _check_prefilter_bitmap_as_include_row_ids(self, first_id, expected):
         filter_pred = Predicate(method="greaterOrEqual", index=0, field="id",
-                                literals=[6])
+                                literals=[first_id])
         scan_plan = self._builder(filter_pred).new_vector_search_scan().scan()
 
         bitmap = RoaringBitmap64()
-        for rid in range(6, 10):
+        for rid in range(first_id, 10):
             bitmap.add(rid)
         scanner = mock.MagicMock()
         scanner.scan.return_value = GlobalIndexResult.create(bitmap)
@@ -1134,9 +1138,10 @@ class VectorSearchFilterTest(unittest.TestCase):
         self.assertEqual(1, scanner.scan.call_count)
         self.assertIs(filter_pred, scanner.scan.call_args[0][0])
 
-        # Skip [0,4] and rebase the matching IDs in [5,9].
+        # Skip [0,4] and pass no bitmap when [5,9] is fully included.
         self.assertEqual(1, len(captured_searches))
-        self.assertEqual([1, 2, 3, 4], captured_searches[0].include_row_ids.to_list())
+        include = captured_searches[0].include_row_ids
+        self.assertEqual(expected, None if include is None else include.to_list())
 
         # Vector reader io_meta carries external_path from IndexFileMeta.
         seen_paths = {meta.external_path
