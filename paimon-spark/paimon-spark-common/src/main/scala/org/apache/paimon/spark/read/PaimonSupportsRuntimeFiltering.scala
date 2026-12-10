@@ -85,7 +85,7 @@ trait PaimonSupportsRuntimeFiltering extends BaseScan with SupportsRuntimeV2Filt
       .map(PartitionPredicate.fromPredicate(partitionType, _))
     if (runtimePartitionFilters.nonEmpty) {
       synchronized {
-        pushedRuntimePartitionFilters.appendAll(runtimePartitionFilters)
+        appendRuntimePartitionFilters(runtimePartitionFilters)
         // Build a fresh ReadBuilder instead of mutating the previous instance in place:
         // batches already handed out (Spark AQE stage-cache keys) alias that instance.
         _readBuilder = buildReadBuilder(pushedPartitionFilters ++ pushedRuntimePartitionFilters)

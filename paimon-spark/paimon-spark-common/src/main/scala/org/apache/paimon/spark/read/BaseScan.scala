@@ -59,8 +59,18 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   def pushedVariantExtractions: Map[Seq[String], Seq[VariantExtractionInfo]] = Map.empty
   def pushedMapSelectedKeys: Map[String, Seq[String]] = Map.empty
 
-  // Runtime push down
-  val pushedRuntimePartitionFilters: ListBuffer[PartitionPredicate] = ListBuffer.empty
+  // Runtime push down: appended under the scan's monitor, read as a snapshot.
+  private val runtimePartitionFilters: ListBuffer[PartitionPredicate] = ListBuffer.empty
+
+  /** Snapshot of the accumulated runtime partition filters. */
+  def pushedRuntimePartitionFilters: Seq[PartitionPredicate] = synchronized {
+    runtimePartitionFilters.toList
+  }
+
+  protected def appendRuntimePartitionFilters(filters: Seq[PartitionPredicate]): Unit =
+    synchronized {
+      runtimePartitionFilters.appendAll(filters)
+    }
 
   // Input splits and partitions
   def inputSplits: Array[Split] = getInputSplits
@@ -133,6 +143,10 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
 
   private lazy val initialReadBuilder: ReadBuilder = buildReadBuilder(pushedPartitionFilters)
 
+  /**
+   * The scan's ReadBuilder; runtime filtering swaps in a rebuilt instance, so readers pairing it
+   * with inputPartitions must use batchInputPartitionsAndReadBuilder.
+   */
   def readBuilder: ReadBuilder = initialReadBuilder
 
   /** Builds a ReadBuilder; runtime filtering rebuilds one instead of mutating the previous. */
