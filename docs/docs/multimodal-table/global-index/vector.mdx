@@ -525,6 +525,9 @@ FROM vector_search(
 ORDER BY __paimon_search_score DESC;
 ```
 
+Standalone searches with distance bounds run on the Spark driver and require
+`vector-search.distribute.enabled=false`.
+
 ## Choose an Index Type
 
 | Index type | Layout | When to use it |

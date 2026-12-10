@@ -252,8 +252,14 @@ object PaimonBaseScan {
       vectorSearch: VectorSearch,
       pushedPartitionFilters: Seq[PartitionPredicate],
       pushedDataFilters: Seq[Predicate]): SearchResult = {
+    val distributed = CoreOptions.fromMap(table.options).vectorSearchDistributeEnabled()
+    require(
+      !distributed || vectorSearch.distanceRange() == null,
+      "Standalone vector_search with distance bounds runs on the Spark driver and requires " +
+        "vector-search.distribute.enabled=false."
+    )
     val vectorSearchBuilder =
-      if (CoreOptions.fromMap(table.options).vectorSearchDistributeEnabled()) {
+      if (distributed) {
         new SparkVectorSearchBuilderImpl(table)
       } else {
         table.newVectorSearchBuilder()

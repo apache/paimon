@@ -687,6 +687,18 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
           .collect()
       }
       assert(deErr.getMessage.contains("Data Evolution"))
+
+      spark.sql(
+        "ALTER TABLE range_topk SET TBLPROPERTIES ('vector-search.distribute.enabled' = 'true')")
+      val distributedErr = intercept[IllegalArgumentException] {
+        spark
+          .sql("""
+                 |SELECT id FROM vector_search(
+                 |  'range_topk', 'v', array(0.0F, 0.0F), 2, map('max_distance', '1.0'))
+                 |""".stripMargin)
+          .collect()
+      }
+      assert(distributedErr.getMessage.contains("vector-search.distribute.enabled=false"))
     }
   }
 }
