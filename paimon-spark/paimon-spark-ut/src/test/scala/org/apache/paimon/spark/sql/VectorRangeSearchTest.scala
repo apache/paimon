@@ -196,6 +196,12 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
       val randomValues = spark.sql(s"SELECT rand(42) FROM $constant").collect().map(_.getDouble(0))
       assert(randomValues.length == 2)
       assert(randomValues.forall(value => value >= 0.0 && value < 1.0))
+      withSparkSQLConf("spark.paimon.read.allow.fullScan" -> "false") {
+        val error = intercept[IllegalArgumentException] {
+          spark.sql(s"SELECT id FROM $constant WHERE part = 1").collect()
+        }
+        assert(error.getMessage.contains("spark.paimon.read.allow.fullScan=true"))
+      }
       assert(
         spark
           .sql("""

@@ -34,6 +34,7 @@ import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.spark.format.PaimonFormatTable
 import org.apache.paimon.spark.read.{VectorRangeSearchStream, VectorSearchResultUtils}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
+import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.{InnerTable, SpecialFields, Table}
 import org.apache.paimon.table.source.{BatchVectorSearchBuilder, DataSplit, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchPosition, PrimaryKeyVectorResult, ReadBuilder, VectorRangeRead, VectorScan}
 import org.apache.paimon.types.RowType
@@ -506,6 +507,10 @@ case class LateralVectorSearchExec(
   }
 
   private def executeRange(range: VectorDistanceRange): RDD[InternalRow] = {
+    require(
+      innerTable.partitionKeys().isEmpty || OptionUtils.readAllowFullScan(),
+      "vector_range_search on partitioned tables requires spark.paimon.read.allow.fullScan=true."
+    )
     val builder = innerTable
       .newVectorSearchBuilder()
       .withVectorColumn(columnName)

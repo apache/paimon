@@ -481,6 +481,8 @@ Pass a constant map with numeric `min_distance`, `max_distance`, or both as the 
 argument. Both endpoints are inclusive and use the distance units listed above. Use the optional
 fifth argument for execution options as a constant map or semicolon-separated `key=value` string.
 The returned rows expose `__paimon_search_score` for ranking.
+`vector_range_search` requires `spark.paimon.read.allow.fullScan=true` on partitioned tables,
+including queries with a partition filter.
 
 ```sql
 SELECT id, __paimon_search_score
