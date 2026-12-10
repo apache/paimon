@@ -193,6 +193,9 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
           .collect()
           .map(row => (row.getInt(0), row.getFloat(1)))
           .toSet == Set((1, 1f), (2, 0.5f)))
+      val randomValues = spark.sql(s"SELECT rand(42) FROM $constant").collect().map(_.getDouble(0))
+      assert(randomValues.length == 2)
+      assert(randomValues.forall(value => value >= 0.0 && value < 1.0))
       assert(
         spark
           .sql("""

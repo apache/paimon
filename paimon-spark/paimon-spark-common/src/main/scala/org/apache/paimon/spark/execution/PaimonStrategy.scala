@@ -547,6 +547,9 @@ case class LateralVectorSearchExec(
         val queryProjection = UnsafeProjection.create(Seq(queryVectorExpr), child.output)
         val outputProjection =
           UnsafeProjection.create(child.output ++ projectList, child.output ++ resultOutput)
+        val partitionId = TaskContext.getPartitionId()
+        queryProjection.initialize(partitionId)
+        outputProjection.initialize(partitionId)
         val sparkRow = SparkInternalRow.create(resultType)
         val metaRow = new GenericInternalRow(metadataColumns.size)
         val joined = new JoinedRow
