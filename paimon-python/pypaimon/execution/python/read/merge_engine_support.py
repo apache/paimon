@@ -27,8 +27,7 @@ where keys don't overlap). The unsupported-engine and
 unsupported-options checks need to fire regardless of which dispatch
 branch is picked — otherwise a single fresh snapshot whose splits are
 all raw-convertible would silently bypass the guard and produce wrong
-results when the table configures, e.g.,
-``partial-update.remove-record-on-delete=true``.
+results when the table configures, e.g., ``ignore-delete=true``.
 """
 
 from typing import Set
@@ -44,7 +43,6 @@ _PARTIAL_UPDATE_UNSUPPORTED_BOOLEAN_OPTIONS = (
     "partial-update.ignore-delete",
     "first-row.ignore-delete",
     "deduplicate.ignore-delete",
-    "partial-update.remove-record-on-delete",
     "partial-update.remove-record-on-sequence-group",
 )
 # Boolean-valued options that, when truthy, opt the table into the
@@ -113,9 +111,9 @@ def check_supported(table) -> None:
                 "options that pypaimon does not yet implement: {}. The "
                 "supported subset is per-key last-non-null merge with "
                 "no sequence-group, no per-field aggregator override, "
-                "no ignore-delete and no partial-update.remove-record-"
-                "on-* flags. These options are not yet supported; open "
-                "an issue to track support.".format(
+                "no ignore-delete and no partial-update.remove-record-on-"
+                "sequence-group flag. These options are not yet "
+                "supported; open an issue to track support.".format(
                     ", ".join(sorted(unsupported))
                 )
             )
@@ -143,6 +141,25 @@ def check_supported(table) -> None:
         "(supported: deduplicate, first-row, partial-update, sparse-update, aggregation). "
         "Open an issue to track support.".format(engine.value)
     )
+
+
+def raw_read_allowed(split) -> bool:
+    """Whether ``split`` may skip the merge reader and be read raw.
+
+    Mirrors Java ``PrimaryKeyTableRawFileSplitReadProvider#match``: the
+    raw reader neither reads ``_VALUE_KIND`` nor drops delete rows, so a
+    raw-convertible split is only safe when every file reports its
+    delete-row count. A missing count (legacy manifests) means delete
+    rows may be present and the split must go through the merge reader.
+
+    The check applies to every merge engine, not just the ones whose
+    merge function handles retract rows: ``_without_delete_row`` treats a
+    missing count as "no delete rows" for compatibility, so without it a
+    deduplicate / first-row table would return rows that were deleted.
+    """
+    if not split.raw_convertible:
+        return False
+    return all(file.delete_row_count is not None for file in split.files)
 
 
 def partial_update_unsupported_options(table) -> Set[str]:
@@ -216,4 +233,5 @@ def _option_is_truthy(raw) -> bool:
 __all__ = [
     "validate_read", "check_supported", "check_sequence_field_valid", "check_sequence_field_supported",
     "partial_update_unsupported_options", "aggregation_unsupported_options",
+    "raw_read_allowed",
 ]

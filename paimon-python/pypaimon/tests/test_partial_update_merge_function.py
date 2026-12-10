@@ -152,6 +152,195 @@ class PartialUpdateMergeFunctionTest(unittest.TestCase):
             mf.add(_kv((1,), 100, RowKind.UPDATE_BEFORE, (None, None)))
         self.assertIn('UPDATE_BEFORE', str(cm.exception))
 
+    # -- partial-update.remove-record-on-delete --------------------------
+
+    def test_delete_removes_whole_row(self):
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=2, remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.INSERT, ('a', 'x')))
+        mf.add(_kv((1,), 101, RowKind.DELETE, (None, None)))
+
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.DELETE.value)
+        # The delete row's values replace what earlier rows merged in.
+        self.assertEqual(_result_value(result), (None, None))
+        self.assertEqual(result.sequence_number, 101)
+
+    def test_delete_row_values_are_kept(self):
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=2, remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.INSERT, ('a', 'x')))
+        mf.add(_kv((1,), 101, RowKind.DELETE, ('d', 'y')))
+
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.DELETE.value)
+        self.assertEqual(_result_value(result), ('d', 'y'))
+
+    def test_insert_after_delete_revives_row(self):
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=2, remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.INSERT, ('a', 'x')))
+        mf.add(_kv((1,), 101, RowKind.DELETE, (None, None)))
+        mf.add(_kv((1,), 102, RowKind.INSERT, ('b', None)))
+
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.INSERT.value)
+        self.assertEqual(_result_value(result), ('b', None))
+        self.assertEqual(result.sequence_number, 102)
+
+    def test_insert_after_delete_does_not_inherit_deleted_values(self):
+        # Java builds a fresh row once a delete has removed the record, so a
+        # later insert's null fields stay null instead of resurrecting the
+        # deleted row's values.
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=2, remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.INSERT, ('a', 'x')))
+        mf.add(_kv((1,), 101, RowKind.DELETE, ('d', 'y')))
+        mf.add(_kv((1,), 102, RowKind.INSERT, ('b', None)))
+
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.INSERT.value)
+        self.assertEqual(_result_value(result), ('b', None))
+        self.assertEqual(result.sequence_number, 102)
+
+    def test_delete_then_update_before_still_yields_delete(self):
+        # Only an add-kind row clears the delete marker in Java; a trailing
+        # UPDATE_BEFORE must not revive the record as an insert.
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=2, remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.INSERT, ('a', 'x')))
+        mf.add(_kv((1,), 101, RowKind.DELETE, ('d', 'y')))
+        mf.add(_kv((1,), 102, RowKind.UPDATE_BEFORE, ('u', 'z')))
+
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.DELETE.value)
+        self.assertEqual(_result_value(result), ('d', 'y'))
+
+    def test_insert_after_delete_validates_not_null_on_fresh_row(self):
+        # The delete row's values are discarded, so a NOT NULL field the
+        # reviving insert leaves unset is a violation even if the delete row
+        # filled it.
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=2, nullables=[True, False],
+            remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.DELETE, (None, 'd')))
+        with self.assertRaises(ValueError) as cm:
+            mf.add(_kv((1,), 101, RowKind.INSERT, ('b', None)))
+        self.assertIn("at index 1", str(cm.exception))
+
+    def test_update_before_is_dropped(self):
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=2, remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.INSERT, ('a', 'x')))
+        mf.add(_kv((1,), 101, RowKind.UPDATE_BEFORE, (None, None)))
+
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.INSERT.value)
+        self.assertEqual(_result_value(result), ('a', 'x'))
+
+    def test_delete_only_group_yields_delete(self):
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=2, remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.DELETE, ('d', None)))
+
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.DELETE.value)
+        self.assertEqual(_result_value(result), ('d', None))
+
+    def test_update_before_only_group_yields_delete(self):
+        # No add-kind row was seen, so the result is a DELETE even though
+        # UPDATE_BEFORE itself does not remove the record.
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=2, remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.UPDATE_BEFORE, ('u', None)))
+
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.DELETE.value)
+        self.assertEqual(_result_value(result), ('u', None))
+
+    def test_delete_with_null_on_not_null_field_raises(self):
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=2, nullables=[True, False],
+            remove_record_on_delete=True)
+        mf.reset()
+        with self.assertRaises(ValueError) as cm:
+            mf.add(_kv((1,), 100, RowKind.DELETE, ('d', None)))
+        self.assertIn("at index 1", str(cm.exception))
+
+    def test_reset_clears_delete_state(self):
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=2, remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.DELETE, (None, None)))
+        self.assertEqual(
+            mf.get_result().value_row_kind_byte, RowKind.DELETE.value)
+
+        mf.reset()
+        mf.add(_kv((2,), 200, RowKind.INSERT, ('b', 'y')))
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.INSERT.value)
+        self.assertEqual(_result_value(result), ('b', 'y'))
+
+    # -- Ports of Java PartialUpdateMergeFunctionTest ---------------------
+    # Pin pypaimon's remove-record-on-delete semantics to the Java engine.
+    # The value row is the full table row (key columns included), and
+    # sequence numbers count up from 0, as in the Java test helpers.
+
+    def test_java_delete_reproduce_correct_sequence_number(self):
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=5, remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 0, RowKind.INSERT, (1, 1, 1, 1, 1)))
+        mf.add(_kv((1,), 1, RowKind.DELETE, (1, 1, 1, 1, 1)))
+
+        self.assertEqual(mf.get_result().sequence_number, 1)
+
+    def test_java_init_row_with_nullable_field_on_delete(self):
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=4, nullables=[False, False, True, True],
+            remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 0, RowKind.INSERT, (1, 3, 5, 7)))
+        mf.add(_kv((1,), 1, RowKind.DELETE, (1, 2, 2, None)))
+
+        self.assertEqual(_result_value(mf.get_result()), (1, 2, 2, None))
+
+    def test_java_remove_record_on_delete_ignores_update_before_until_insert(self):
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=2, remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 0, RowKind.INSERT, (1, 10)))
+        mf.add(_kv((1,), 1, RowKind.DELETE, (1, 10)))
+        mf.add(_kv((1,), 2, RowKind.UPDATE_BEFORE, (1, 10)))
+        self.assertEqual(
+            mf.get_result().value_row_kind_byte, RowKind.DELETE.value)
+
+        mf.add(_kv((1,), 3, RowKind.INSERT, (1, 20)))
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.INSERT.value)
+        self.assertEqual(_result_value(result), (1, 20))
+
+    def test_java_remove_record_on_delete_starts_a_new_row_after_delete(self):
+        mf = PartialUpdateMergeFunction(
+            key_arity=1, value_arity=3, remove_record_on_delete=True)
+        mf.reset()
+        mf.add(_kv((1,), 0, RowKind.INSERT, (1, 10, 100)))
+        mf.add(_kv((1,), 1, RowKind.DELETE, (1, 10, 100)))
+        mf.add(_kv((1,), 2, RowKind.INSERT, (1, None, 200)))
+        self.assertEqual(_result_value(mf.get_result()), (1, None, 200))
+
+        mf.add(_kv((1,), 3, RowKind.UPDATE_AFTER, (1, 30, None)))
+        self.assertEqual(_result_value(mf.get_result()), (1, 30, 200))
+
     def test_result_is_decoupled_from_input_kv(self):
         """The merge function must build a fresh result tuple — upstream
         readers reuse a single KeyValue instance and call ``replace`` on

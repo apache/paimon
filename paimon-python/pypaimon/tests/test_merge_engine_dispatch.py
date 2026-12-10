@@ -32,6 +32,7 @@ from pypaimon.execution.python.merge_engine_dispatch import (
     _option_is_truthy,
     build_merge_function,
     partial_update_unsupported_options,
+    remove_record_on_delete_enabled,
 )
 from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.execution.python.read.reader.partial_update_merge_function import (PartialUpdateMergeFunction)
@@ -98,6 +99,26 @@ class PartialUpdateUnsupportedOptionsTest(unittest.TestCase):
             {"bucket": "1", "merge-engine": "partial-update"})
         self.assertEqual(unsupported, set())
 
+    def test_remove_record_on_delete_is_supported(self):
+        unsupported = partial_update_unsupported_options(
+            {"partial-update.remove-record-on-delete": "true"})
+        self.assertEqual(unsupported, set())
+
+
+class RemoveRecordOnDeleteEnabledTest(unittest.TestCase):
+
+    def test_true_is_enabled(self):
+        self.assertTrue(remove_record_on_delete_enabled(
+            {"partial-update.remove-record-on-delete": "true"}))
+
+    def test_non_true_values_are_disabled(self):
+        for value in ("yes", "1", "false", ""):
+            self.assertFalse(remove_record_on_delete_enabled(
+                {"partial-update.remove-record-on-delete": value}), value)
+
+    def test_absent_option_is_disabled(self):
+        self.assertFalse(remove_record_on_delete_enabled({}))
+
 
 class BuildMergeFunctionTest(unittest.TestCase):
     """``build_merge_function`` forwards ``value_field_names`` to
@@ -129,6 +150,25 @@ class BuildMergeFunctionTest(unittest.TestCase):
         self.assertIsInstance(mf, PartialUpdateMergeFunction)
         self.assertIsNone(mf._value_field_names)
 
+    def test_partial_update_forwards_remove_record_on_delete(self):
+        mf = build_merge_function(
+            engine=MergeEngine.PARTIAL_UPDATE,
+            raw_options={"partial-update.remove-record-on-delete": "true"},
+            key_arity=1,
+            value_arity=2,
+            value_field_nullables=[True, True],
+        )
+        self.assertTrue(mf._remove_record_on_delete)
+
+    def test_partial_update_defaults_remove_record_on_delete_off(self):
+        mf = build_merge_function(
+            engine=MergeEngine.PARTIAL_UPDATE,
+            raw_options={},
+            key_arity=1,
+            value_arity=2,
+            value_field_nullables=[True, True],
+        )
+        self.assertFalse(mf._remove_record_on_delete)
 
 if __name__ == '__main__':
     unittest.main()
