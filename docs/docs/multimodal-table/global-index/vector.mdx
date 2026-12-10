@@ -483,6 +483,8 @@ fifth argument for execution options as a constant map or semicolon-separated `k
 The returned rows expose `__paimon_search_score` for ranking.
 `vector_range_search` requires `spark.paimon.read.allow.fullScan=true` on partitioned tables,
 including queries with a partition filter.
+Automatic read protection tags (`scan.plan-auto-tag-for-read.time-retained`) are unsupported
+for `vector_range_search`.
 
 ```sql
 SELECT id, __paimon_search_score

@@ -381,6 +381,26 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
     }
   }
 
+  test("range search rejects automatic read protection tags") {
+    withTable("range_protected") {
+      spark.sql("""
+                  |CREATE TABLE range_protected (id INT, v ARRAY<FLOAT>)
+                  |TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true',
+                  |               'data-evolution.enabled' = 'true',
+                  |               'scan.plan-auto-tag-for-read.time-retained' = '1 h')
+                  |""".stripMargin)
+      val error = intercept[IllegalArgumentException] {
+        spark
+          .sql("""
+                 |SELECT id FROM vector_range_search(
+                 |  'range_protected', 'v', array(0.0F, 0.0F), map('max_distance', 1.0D))
+                 |""".stripMargin)
+          .collect()
+      }
+      assert(error.getMessage.contains("scan.plan-auto-tag-for-read.time-retained"))
+    }
+  }
+
   test("standalone range search distributes reference tasks") {
     withTable("range_parallel") {
       spark.sql("""

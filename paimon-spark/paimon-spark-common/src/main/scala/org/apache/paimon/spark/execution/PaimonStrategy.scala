@@ -21,6 +21,7 @@ package org.apache.paimon.spark.execution
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.globalindex.{GlobalIndexResult, IndexedSplit, ScoredGlobalIndexResult}
+import org.apache.paimon.options.Options
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.partition.PartitionPredicate.splitPartitionPredicatesAndDataPredicates
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder, VectorDistanceRange}
@@ -511,6 +512,10 @@ case class LateralVectorSearchExec(
       innerTable.partitionKeys().isEmpty || OptionUtils.readAllowFullScan(),
       "vector_range_search on partitioned tables requires spark.paimon.read.allow.fullScan=true."
     )
+    val effectiveOptions = new CoreOptions(new Options(innerTable.options(), options.asJava))
+    require(
+      effectiveOptions.scanPlanAutoTagTimeRetained() == null,
+      "vector_range_search does not support scan.plan-auto-tag-for-read.time-retained.")
     val builder = innerTable
       .newVectorSearchBuilder()
       .withVectorColumn(columnName)
