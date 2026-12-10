@@ -1459,17 +1459,32 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
         MySqlSyncDatabaseAction action =
                 syncDatabaseActionBuilder(mySqlConfig)
                         .withMode(COMBINED.configString())
+                        // Combined sink requires a fixed bucket mode.
+                        .withTableConfig(getBasicTableConfig())
                         .withMetadataColumn(Collections.singletonList("database_name"))
                         .build();
 
         JobClient jobClient = runActionWithDefaultEnv(action);
         try {
-            // Touch an existing table so the source leaves the snapshot phase.
+            // Make sure the job is processing the binlog before adding a new table.
             try (Statement statement = getStatement()) {
                 statement.execute("USE metadata_column_collision_combined");
                 statement.executeUpdate("INSERT INTO t1 VALUES (1, 'one')");
             }
-            Thread.sleep(5000);
+            RowType rowType =
+                    RowType.of(
+                            new DataType[] {
+                                DataTypes.INT().notNull(),
+                                DataTypes.VARCHAR(10),
+                                DataTypes.STRING().notNull()
+                            },
+                            new String[] {"k", "v1", "database_name"});
+            waitForResult(
+                    jobClient,
+                    Collections.singletonList("+I[1, one, metadata_column_collision_combined]"),
+                    getFileStoreTable("t1"),
+                    rowType,
+                    Collections.singletonList("k"));
 
             // A table created at runtime is discovered from its raw DDL schema. Its physical
             // column named like the configured metadata column must be rejected instead of being
