@@ -120,5 +120,13 @@ class RowTypeTest {
         assertThat(full.isPrunedFrom(pruned)).isFalse();
         assertThat(other.isPrunedFrom(full)).isFalse();
         assertThat(DataTypes.ARRAY(other).isPrunedFrom(DataTypes.ARRAY(full))).isFalse();
+        assertThat(
+                        DataTypes.MAP(DataTypes.INT(), other)
+                                .isPrunedFrom(DataTypes.MAP(DataTypes.INT(), full)))
+                .isFalse();
+        assertThat(
+                        DataTypes.ROW(DataTypes.FIELD(10, "s", other))
+                                .isPrunedFrom(DataTypes.ROW(DataTypes.FIELD(10, "s", full))))
+                .isFalse();
     }
 }
