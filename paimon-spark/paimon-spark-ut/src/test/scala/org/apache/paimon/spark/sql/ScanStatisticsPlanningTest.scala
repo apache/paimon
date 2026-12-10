@@ -18,10 +18,12 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.CoreOptions
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, TopN}
 import org.apache.paimon.schema.TableSchema
 import org.apache.paimon.spark.{PaimonScanBuilder, PaimonSparkTestBase}
+import org.apache.paimon.spark.read.BaseScan
 import org.apache.paimon.table.{DelegatedFileStoreTable, FileStoreTable}
 import org.apache.paimon.table.source.{ReadBuilder, StreamTableScan, TableRead, TableScan}
 import org.apache.paimon.types.RowType
@@ -195,6 +197,25 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
     override def children(): Array[Expression] = Array.empty
 
     override def describe(): String = String.valueOf(v)
+  }
+
+  test("a scan hands split planning the snapshot it resolved for its statistics") {
+    val table = createTable(commits = 4, analyze = true)
+    val scan = new PaimonScanBuilder(table).build().asInstanceOf[BaseScan]
+
+    assert(scan.estimateStatistics().numRows().getAsLong == 4L)
+    assert(scan.pinnedScanSnapshot.map(_.id()).contains(table.latestSnapshot().get().id()))
+    assert(scan.inputSplits.map(_.rowCount()).sum == 4L)
+  }
+
+  test("a time travelling scan is left to resolve its own snapshot") {
+    val table = createTable(commits = 4, analyze = false)
+    val travelled =
+      table.copy(java.util.Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key, "2"))
+    val scan = new PaimonScanBuilder(travelled).build().asInstanceOf[BaseScan]
+
+    assert(scan.pinnedScanSnapshot.isEmpty)
+    assert(scan.inputSplits.map(_.rowCount()).sum == 2L)
   }
 
   test("estimateStatistics with ANALYZE statistics reports without planning splits") {

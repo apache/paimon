@@ -28,7 +28,7 @@ import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, Paim
 import org.apache.paimon.spark.sources.PaimonMicroBatchStream
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.{DataTable, FileStoreTable, InnerTable}
-import org.apache.paimon.table.source.{FullTextSearchBuilder, InnerTableScan, Split, VectorSearchBuilder}
+import org.apache.paimon.table.source.{DataTableScan, FullTextSearchBuilder, InnerTableScan, Split, VectorSearchBuilder}
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.SQLConfHelper
@@ -53,6 +53,10 @@ abstract class PaimonBaseScan(table: InnerTable)
 
   protected def getInputSplits: Array[Split] = {
     val baseScan = readBuilder.newScan().asInstanceOf[InnerTableScan]
+    baseScan match {
+      case dataScan: DataTableScan => pinnedScanSnapshot.foreach(dataScan.withSnapshot)
+      case _ =>
+    }
     val scan = evalGlobalIndexSearch()
       .map(search => withSearchResult(baseScan, search.result, search.snapshot))
       .getOrElse(baseScan)

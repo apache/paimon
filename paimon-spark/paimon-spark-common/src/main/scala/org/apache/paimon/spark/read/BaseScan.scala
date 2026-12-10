@@ -137,6 +137,17 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     TypeUtils.withMissingFields(tableRowType, readTableRowType, partitionFields.asJava)
   }
 
+  // The snapshot split planning should read: resolving the latest one again would cost another
+  // catalog lookup, and leave the statistics and the splits describing different snapshots.
+  private[paimon] def pinnedScanSnapshot: Option[Snapshot] = {
+    val mode = coreOptions.startupMode()
+    if (mode == CoreOptions.StartupMode.LATEST || mode == CoreOptions.StartupMode.LATEST_FULL) {
+      Option(scanSnapshot)
+    } else {
+      None
+    }
+  }
+
   lazy val readBuilder: ReadBuilder = {
     val _readBuilder = table.newReadBuilder().withReadType(readRowTypeWithPartitions)
     if (pushedPartitionFilters.nonEmpty) {
@@ -222,19 +233,25 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     snapshot.commitKind() == Snapshot.CommitKind.ANALYZE && stats.snapshotId() == snapshot.id() - 1
   }
 
-  // One snapshot resolution per scan instance; the statistics read goes through the table's
-  // shared statistics cache, so repeat scans do not re-read the statistics file.
-  @transient private lazy val scanSnapshotAndStats: (Snapshot, Optional[TableStats]) = table match {
-    case fileStoreTable: FileStoreTable =>
-      val snapshot = TimeTravelUtil.tryTravelOrLatest(fileStoreTable)
-      if (snapshot == null) {
-        (null, Optional.empty[TableStats]())
-      } else {
-        (snapshot, fileStoreTable.statistics(snapshot))
-      }
-    case _ =>
-      (null, table.statistics())
+  // One snapshot resolution per scan instance, shared with split planning.
+  @transient private lazy val scanSnapshot: Snapshot = table match {
+    case fileStoreTable: FileStoreTable => TimeTravelUtil.tryTravelOrLatest(fileStoreTable)
+    case _ => null
   }
+
+  // The statistics read goes through the table's shared statistics cache, so repeat scans do not
+  // re-read the statistics file.
+  @transient private lazy val scanSnapshotAndStats: (Snapshot, Optional[TableStats]) =
+    table match {
+      case fileStoreTable: FileStoreTable =>
+        if (scanSnapshot == null) {
+          (null, Optional.empty[TableStats]())
+        } else {
+          (scanSnapshot, fileStoreTable.statistics(scanSnapshot))
+        }
+      case _ =>
+        (null, table.statistics())
+    }
 
   // A null-checked partition field reduces the row count by its column null count; without that
   // statistic the count cannot be corrected, so splits must be planned again.
