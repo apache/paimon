@@ -139,13 +139,14 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
 
   // The snapshot split planning should read: resolving the latest one again would cost another
   // catalog lookup, and leave the statistics and the splits describing different snapshots.
-  private[paimon] def pinnedScanSnapshot: Option[Snapshot] = {
+  private[paimon] def pinnedScanSnapshot: Option[Snapshot] =
+    if (isLatestBatchMode) Option(scanSnapshot) else None
+
+  // In these modes a batch scan reads the latest snapshot whatever travel options are set; other
+  // modes resolve their own starting snapshot, so they must not be pinned.
+  private def isLatestBatchMode: Boolean = {
     val mode = coreOptions.startupMode()
-    if (mode == CoreOptions.StartupMode.LATEST || mode == CoreOptions.StartupMode.LATEST_FULL) {
-      Option(scanSnapshot)
-    } else {
-      None
-    }
+    mode == CoreOptions.StartupMode.LATEST || mode == CoreOptions.StartupMode.LATEST_FULL
   }
 
   lazy val readBuilder: ReadBuilder = {
@@ -233,9 +234,16 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     snapshot.commitKind() == Snapshot.CommitKind.ANALYZE && stats.snapshotId() == snapshot.id() - 1
   }
 
-  // One snapshot resolution per scan instance, shared with split planning.
+  // One snapshot resolution per scan instance, shared with split planning. Explicit latest modes
+  // resolve the latest snapshot directly: travel options bound what statistics describe, but a
+  // latest scan still reads the head, so they must not move the snapshot resolution either.
   @transient private lazy val scanSnapshot: Snapshot = table match {
-    case fileStoreTable: FileStoreTable => TimeTravelUtil.tryTravelOrLatest(fileStoreTable)
+    case fileStoreTable: FileStoreTable =>
+      if (isLatestBatchMode) {
+        fileStoreTable.latestSnapshot().orElse(null)
+      } else {
+        TimeTravelUtil.tryTravelOrLatest(fileStoreTable)
+      }
     case _ => null
   }
 

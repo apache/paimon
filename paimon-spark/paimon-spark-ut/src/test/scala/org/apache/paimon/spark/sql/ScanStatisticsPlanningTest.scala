@@ -19,12 +19,15 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.CoreOptions
+import org.apache.paimon.data.{BinaryString, GenericRow}
+import org.apache.paimon.manifest.ManifestCommittable
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, TopN}
 import org.apache.paimon.schema.TableSchema
 import org.apache.paimon.spark.{PaimonScanBuilder, PaimonSparkTestBase}
 import org.apache.paimon.spark.read.BaseScan
 import org.apache.paimon.table.{DelegatedFileStoreTable, FileStoreTable}
+import org.apache.paimon.table.sink.TableCommitImpl
 import org.apache.paimon.table.source.{ReadBuilder, StreamTableScan, TableRead, TableScan}
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.{Filter, Range, RowRangeIndex}
@@ -216,6 +219,64 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
 
     assert(scan.pinnedScanSnapshot.isEmpty)
     assert(scan.inputSplits.map(_.rowCount()).sum == 2L)
+  }
+
+  test("an explicit latest scan keeps reading the latest snapshot despite travel options") {
+    sql("CREATE TABLE T (a INT, b INT, p STRING) USING PAIMON PARTITIONED BY (p)")
+    val table = loadTable("T")
+    (1 to 4).foreach {
+      i =>
+        val builder = table.newBatchWriteBuilder()
+        val write = builder.newWrite()
+        val commit = builder.newCommit().asInstanceOf[TableCommitImpl]
+        try {
+          write.write(
+            GenericRow.of(Int.box(i), Int.box(i * 10), BinaryString.fromString(s"p${i % 2}")))
+          commit.commit(new ManifestCommittable(i, Long.box(i * 100L), write.prepareCommit()))
+        } finally {
+          try commit.close()
+          finally write.close()
+        }
+    }
+    // The watermark alone would travel to the second snapshot; an explicit latest mode must not.
+    val options = new java.util.HashMap[String, String]()
+    options.put(CoreOptions.SCAN_MODE.key, "latest")
+    options.put(CoreOptions.SCAN_WATERMARK.key, "150")
+    val scan = new PaimonScanBuilder(table.copy(options)).build().asInstanceOf[BaseScan]
+
+    assert(scan.pinnedScanSnapshot.map(_.id()).contains(table.latestSnapshot().get().id()))
+    assert(scan.estimateStatistics().numRows().getAsLong == 4L)
+    assert(scan.inputSplits.map(_.rowCount()).sum == 4L)
+  }
+
+  test("a Data Evolution scan keeps its splits on the snapshot its statistics resolved") {
+    sql("""
+          |CREATE TABLE T (a INT, b INT) USING PAIMON TBLPROPERTIES (
+          |'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true')
+          |""".stripMargin)
+    sql("INSERT INTO T VALUES (1, 10)")
+    sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+    val scan = new PaimonScanBuilder(loadTable("T")).build().asInstanceOf[BaseScan]
+
+    assert(scan.estimateStatistics().numRows().getAsLong == 1L)
+
+    // A commit between statistics resolution and split planning must not move the splits.
+    sql("INSERT INTO T VALUES (2, 20)")
+    assert(scan.inputSplits.map(_.rowCount()).sum == 1L)
+  }
+
+  test("analyze stamps the snapshot its statistics were computed from") {
+    sql("CREATE TABLE T (a INT, b INT, p STRING) USING PAIMON PARTITIONED BY (p)")
+    sql("INSERT INTO T VALUES (1, 10, 'p0')")
+    sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+    sql("INSERT INTO T VALUES (2, 20, 'p1')")
+    sql("ALTER TABLE T SET TBLPROPERTIES ('scan.snapshot-id'='1')")
+    sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+    sql("ALTER TABLE T UNSET TBLPROPERTIES ('scan.snapshot-id')")
+    val scan = new PaimonScanBuilder(loadTable("T")).build().asInstanceOf[BaseScan]
+
+    // Statistics from the historical analysis must not pose as full-table statistics.
+    assert(scan.estimateStatistics().numRows().getAsLong == 2L)
   }
 
   test("estimateStatistics with ANALYZE statistics reports without planning splits") {

@@ -23,6 +23,7 @@ import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.leafnode.PaimonLeafRunnableCommand
 import org.apache.paimon.stats.{ColStats, Statistics}
 import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil
 import org.apache.paimon.utils.Preconditions.checkState
 
 import org.apache.spark.sql.{PaimonStatsUtils, Row, SparkSession}
@@ -53,7 +54,10 @@ case class PaimonAnalyzeTableColumnCommand(
     val relation = DataSourceV2Relation.create(v2Table, Some(catalog), Some(identifier))
     val attributes = getColumnsToAnalyze(relation)
 
-    val currentSnapshot = table.snapshotManager().latestSnapshot()
+    // Stamp the snapshot the analysis actually reads: with travel options on the table the scan
+    // resolves a historical snapshot, and statistics stamped with the head would claim to cover
+    // a snapshot they do not describe.
+    val currentSnapshot = TimeTravelUtil.tryTravelOrLatest(table)
     if (currentSnapshot == null) {
       return Seq.empty[Row]
     }
