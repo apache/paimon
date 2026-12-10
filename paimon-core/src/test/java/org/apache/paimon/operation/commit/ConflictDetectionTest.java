@@ -51,6 +51,13 @@ import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SnapshotManager;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -72,6 +79,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.apache.paimon.data.BinaryRow.EMPTY_ROW;
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
@@ -288,6 +296,99 @@ class ConflictDetectionTest {
                                 + "Cause: Trying to delete file gone-1\n\n")
                 .contains("not fully displayed");
         assertThat(exception).hasCause(cause);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testConflictLogsSingleLineWarnAndFullEntriesOnlyAtDebug(boolean debug) {
+        // Line-based WARN filters must keep the whole summary; full lists are a DEBUG concern.
+        ConflictDetection detection = createConflictDetection(null, false, true);
+        List<SimpleFileEntry> baseEntries = new ArrayList<>();
+        for (int i = 0; i < 60; i++) {
+            baseEntries.add(createFileEntry("base-" + i, ADD));
+        }
+        List<SimpleFileEntry> changes = Collections.singletonList(createFileEntry("gone", DELETE));
+
+        try (CapturedLogs logs = new CapturedLogs(debug ? Level.DEBUG : Level.WARN)) {
+            RuntimeException exception =
+                    detection.conflict(
+                            "LSM conflicts detected! Give up committing. Conflict files are:\na\nb",
+                            snapshot(7),
+                            Snapshot.CommitKind.COMPACT,
+                            baseEntries,
+                            changes,
+                            new RuntimeException("first\nsecond"));
+
+            assertThat(exception)
+                    .hasMessageContaining("fileName=base-49")
+                    .hasMessageNotContaining("fileName=base-50")
+                    .hasMessageContaining(
+                            "Enable DEBUG logging for " + ConflictDetection.class.getName());
+            assertThat(logs.events(Level.WARN))
+                    .singleElement()
+                    .satisfies(
+                            warn -> {
+                                assertThat(warn.getMessage().getFormattedMessage())
+                                        .isEqualTo(
+                                                "LSM conflicts detected! Give up committing. "
+                                                        + "Conflict files are: a b "
+                                                        + "Conflict summary: commit kind COMPACT, latest snapshot 7, "
+                                                        + "base commit user commit-user, current commit user test-user, "
+                                                        + "60 base entries, 1 changes. Cause: first second");
+                                assertThat(warn.getThrown()).isNull();
+                            });
+            if (debug) {
+                assertThat(logs.events(Level.DEBUG))
+                        .singleElement()
+                        .satisfies(
+                                e ->
+                                        assertThat(e.getThrown())
+                                                .hasMessageContaining("fileName=base-59")
+                                                .hasMessageNotContaining("not fully displayed"));
+            } else {
+                assertThat(logs.events(Level.DEBUG)).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void testDeletionVectorConflictReportsLatestSnapshotCommitUser() {
+        // A failure while enriching DV entries must name the latest snapshot's user as the base.
+        ConflictDetection detection =
+                ConflictDetection.create(
+                        "test-table",
+                        "test-user",
+                        RowType.of(),
+                        null,
+                        null,
+                        BucketMode.BUCKET_UNAWARE,
+                        true,
+                        false,
+                        false,
+                        false,
+                        null,
+                        null,
+                        null);
+
+        Optional<RuntimeException> exception =
+                detection.checkConflicts(
+                        snapshot(3),
+                        Collections.emptyList(),
+                        Collections.singletonList(createFileEntry("f1", DELETE)),
+                        Arrays.asList(
+                                createDvIndexEntry("dv1", ADD, Collections.singletonList("f1")),
+                                createDvIndexEntry("dv2", ADD, Collections.singletonList("f1"))),
+                        null,
+                        Snapshot.CommitKind.COMPACT);
+
+        assertThat(exception)
+                .hasValueSatisfying(
+                        e ->
+                                assertThat(e)
+                                        .hasMessageContaining(
+                                                "base commit user commit-user, current commit user test-user")
+                                        .hasMessageContaining(
+                                                "Cause: Delta entry only can have one dv file"));
     }
 
     @Test
@@ -2387,5 +2488,41 @@ class ConflictDetectionTest {
                 null,
                 null,
                 null);
+    }
+
+    /** Captures the events {@link ConflictDetection} logs at or above the given level. */
+    private static class CapturedLogs extends AbstractAppender implements AutoCloseable {
+
+        private final Logger logger = (Logger) LogManager.getLogger(ConflictDetection.class);
+        private final Level previousLevel = logger.getLevel();
+        private final List<LogEvent> events = new ArrayList<>();
+
+        private CapturedLogs(Level level) {
+            super(
+                    "conflict-detection-logs",
+                    null,
+                    PatternLayout.createDefaultLayout(),
+                    false,
+                    Property.EMPTY_ARRAY);
+            start();
+            logger.addAppender(this);
+            logger.setLevel(level);
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            events.add(event.toImmutable());
+        }
+
+        private List<LogEvent> events(Level level) {
+            return events.stream().filter(e -> e.getLevel() == level).collect(Collectors.toList());
+        }
+
+        @Override
+        public void close() {
+            logger.removeAppender(this);
+            logger.setLevel(previousLevel);
+            stop();
+        }
     }
 }
