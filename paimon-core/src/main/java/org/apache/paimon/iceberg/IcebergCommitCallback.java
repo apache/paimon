@@ -198,7 +198,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         Preconditions.checkArgument(
                 formatVersion == IcebergMetadata.FORMAT_VERSION_V2
                         || formatVersion == IcebergMetadata.FORMAT_VERSION_V3,
-                "Unsupported iceberg format version! Only version 2 or version 3 is valid, but current version is ",
+                "Unsupported iceberg format version! Only version 2 or version 3 is valid, but current version is %s",
                 formatVersion);
 
         this.indexFileHandler = table.store().newIndexFileHandler();
@@ -698,7 +698,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                 Preconditions.checkState(
                         deletionFile.cardinality() != null,
                         "cardinality in DeletionFile is null, stop generating dv for iceberg. "
-                                + "dataFile path is {}, deletionFile is {}",
+                                + "dataFile path is %s, deletionFile is %s",
                         rawFile.path(),
                         deletionFile);
 
@@ -1881,7 +1881,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                     Preconditions.checkState(
                             dvMeta.cardinality() != null,
                             "cardinality in DeletionVector is null, stop generate dv for iceberg. "
-                                    + "dataFile path is {}, indexFile path is {}",
+                                    + "dataFile path is %s, indexFile path is %s",
                             new Path(bucketPath, dvMeta.dataFileName()),
                             indexFileHandler.filePath(entry).toString());
 
@@ -2087,8 +2087,10 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         if (baseFormatVersion != formatVersion) {
             Preconditions.checkArgument(
                     formatVersion > baseFormatVersion,
-                    "format version in base metadata is {}, and it's bigger than the current format version {}, "
-                            + "this is not allowed!");
+                    "format version in base metadata is %s, and it's bigger than the current format version %s, "
+                            + "this is not allowed!",
+                    baseFormatVersion,
+                    formatVersion);
 
             LOG.info(
                     "format version in base metadata is {}, and it's different from the current format version {}. "
