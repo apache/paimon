@@ -53,6 +53,7 @@ object PrunePaimonExistsProjection extends Rule[LogicalPlan] {
 
   private def isPaimonInput(plan: LogicalPlan): Boolean = plan match {
     case alias: SubqueryAlias => isPaimonInput(alias.child)
+    case Project(fields, child) if fields.forall(_.isInstanceOf[Attribute]) => isPaimonInput(child)
     case Filter(_, child) => isPaimonInput(child)
     case Join(left, right, _: InnerLike, _, _) => isPaimonInput(left) && isPaimonInput(right)
     case relation: DataSourceV2Relation => relation.table.isInstanceOf[SparkTable]

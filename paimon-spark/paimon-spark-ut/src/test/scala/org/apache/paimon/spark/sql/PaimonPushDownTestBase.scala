@@ -41,16 +41,19 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
     withSQLConf("spark.sql.adaptive.enabled" -> "false") {
       withTable("facts", "dim") {
         sql("CREATE TABLE facts (k INT, dim_id INT, payload STRING) USING paimon")
-        sql("CREATE TABLE dim (id INT, flag INT, payload STRING) USING paimon")
+        sql("CREATE TABLE dim (dim_id INT, flag INT, payload STRING) USING paimon")
         sql("INSERT INTO facts VALUES (1, 10, 'a'), (1, 10, 'b'), (2, 20, 'c'), (NULL, 10, 'd')")
         sql("INSERT INTO dim VALUES (10, 1, 'a'), (20, 0, 'b')")
 
-        for (negated <- Seq(false, true)) {
+        for {
+          joinCondition <- Seq("ON f.dim_id = d.dim_id", "USING (dim_id)")
+          negated <- Seq(false, true)
+        } {
           val predicate = if (negated) "NOT EXISTS" else "EXISTS"
           val result = spark.sql(s"""
                                     |SELECT k FROM VALUES (1), (1), (2), (NULL) AS o(k)
                                     |WHERE $predicate (
-                                    |  SELECT * FROM facts f JOIN dim d ON f.dim_id = d.id
+                                    |  SELECT * FROM facts f JOIN dim d $joinCondition
                                     |  WHERE f.k = o.k AND d.flag = 1)
                                     |""".stripMargin)
           val expected = if (negated) Seq(Row(2), Row(null)) else Seq(Row(1), Row(1))
@@ -61,8 +64,10 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
               val scan = batch.scan.asInstanceOf[PaimonScan]
               scan.table.name() -> scan.readSchema().fieldNames.toSeq
           }.toMap
-          assert(schemas("facts") == Seq("k", "dim_id"))
-          assert(schemas("dim") == Seq("id", "flag"))
+          withClue(s"$predicate with $joinCondition: ") {
+            assert(schemas("facts") == Seq("k", "dim_id"))
+            assert(schemas("dim") == Seq("dim_id", "flag"))
+          }
         }
       }
     }
