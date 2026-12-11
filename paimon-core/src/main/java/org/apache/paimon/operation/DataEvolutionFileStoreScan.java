@@ -231,7 +231,8 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
      * anchor file to lookup corresponding Deletion Files. Without deletion vectors, the anchor is
      * still kept when the kept files are all blob/vector-store files, which may cover only part of
      * the group's row-id range. A group without a normal file is kept whole unless the files
-     * holding read or filter columns cover all of its row ids.
+     * holding read or filter columns cover all of its row ids. When reading sequence numbers, all
+     * dedicated files contribute version information regardless of column coverage.
      */
     private List<ManifestEntry> pruneByReadType(List<ManifestEntry> group) {
         if (readType == null || group.size() <= 1) {
@@ -289,7 +290,10 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         // group's range from the files it gets, so prune only while the kept files still cover
         // every row id of the group.
         if (!hasNormalFile) {
-            return rowIdCoverage(kept).equals(rowIdCoverage(group)) ? kept : group;
+            return !readFieldIds.contains(SpecialFields.SEQUENCE_NUMBER.id())
+                            && rowIdCoverage(kept).equals(rowIdCoverage(group))
+                    ? kept
+                    : group;
         }
         if (anchor != null && !kept.contains(anchor)) {
             kept.add(anchor);

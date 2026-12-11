@@ -70,13 +70,17 @@ class DataEvolutionReadPlanner {
         List<DataField> readFields = readRowType.getFields();
         for (int i = 0; i < readFields.size(); i++) {
             if (plan.rowOffsets[i] == -1 && plan.nested[i] == null) {
-                checkArgument(
-                        readFields.get(i).type().isNullable(),
-                        "Field %s is not null but can't find any file contains it.",
-                        readFields.get(i));
+                checkMissingField(readFields.get(i));
             }
         }
         return plan;
+    }
+
+    static void checkMissingField(DataField field) {
+        checkArgument(
+                field.type().isNullable(),
+                "Field %s is not null but can't find any file contains it.",
+                field);
     }
 
     private DataEvolutionReadPlan planTopLevel() {

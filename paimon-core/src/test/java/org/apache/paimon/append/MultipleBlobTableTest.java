@@ -25,9 +25,11 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.operation.DataEvolutionSplitRead.FieldBunch;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
@@ -50,6 +52,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -258,6 +261,35 @@ public class MultipleBlobTableTest extends TableTestBase {
         assertThat(delta.get(0)[1]).isEqualTo(blobBytes2);
         assertThat(delta.get(1)[0]).isEqualTo(blobBytes2);
         assertThat(delta.get(1)[1]).isEqualTo(blobBytes1);
+
+        ReadBuilder rowIdOnly =
+                table.newReadBuilder().withReadType(RowType.of(SpecialFields.ROW_ID));
+        assertRowIds(rowIdOnly.newRead().createReader(deltaPlan), 0, 1);
+    }
+
+    @Test
+    public void testStreamScanReadsSingleBlobDelta() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        commitDefault(writeDataDefault(2, 1));
+        RowType rowType = table.rowType();
+        ReadBuilder readBuilder =
+                table.newReadBuilder().withReadType(rowType.project(Arrays.asList("f2", "f3")));
+        StreamTableScan streamScan = readBuilder.newStreamScan();
+        streamScan.plan();
+
+        writeBlobColumn("f3", blobBytes2, 1, 1);
+        TableScan.Plan deltaPlan = streamScan.plan();
+        assertThat(deltaPlan.splits().size()).isEqualTo(1);
+        assertThat(((DataSplit) deltaPlan.splits().get(0)).dataFiles().size()).isEqualTo(1);
+        List<byte[][]> delta = readBlobs(readBuilder, deltaPlan);
+        assertThat(delta.size()).isEqualTo(1);
+        assertThat(delta.get(0)[0]).isNull();
+        assertThat(delta.get(0)[1]).isEqualTo(blobBytes2);
+
+        ReadBuilder rowIdOnly =
+                table.newReadBuilder().withReadType(RowType.of(SpecialFields.ROW_ID));
+        assertRowIds(rowIdOnly.newRead().createReader(deltaPlan), 1);
     }
 
     @Test
@@ -340,15 +372,60 @@ public class MultipleBlobTableTest extends TableTestBase {
                                                         ? null
                                                         : new String(
                                                                 row.getBlob(0).toData(),
-                                                                java.nio.charset.StandardCharsets
-                                                                        .UTF_8))
+                                                                StandardCharsets.UTF_8))
                                                 + "@"
                                                 + row.getLong(1)));
-        assertThat(f3Rows.size()).isEqualTo(4);
-        assertThat(f3Rows.get(0)).endsWith("@0");
-        assertThat(f3Rows.get(1)).endsWith("@1");
-        assertThat(f3Rows.get(2)).endsWith("@2");
-        assertThat(f3Rows.get(3)).endsWith("@3");
+        String expectedF3 = new String(blobBytes2, StandardCharsets.UTF_8);
+        assertThat(f3Rows.toArray(new String[0]))
+                .containsExactly("null@0", "null@1", expectedF3 + "@2", expectedF3 + "@3");
+
+        ReadBuilder rowIdOnly =
+                table.newReadBuilder().withReadType(RowType.of(SpecialFields.ROW_ID));
+        assertRowIds(rowIdOnly.newRead().createReader(deltaPlan), 0, 1, 2, 3);
+        assertThat(deltaPlan.splits().size()).isEqualTo(1);
+        DataSplit delta = (DataSplit) deltaPlan.splits().get(0);
+        IndexedSplit selected =
+                new IndexedSplit(delta, Arrays.asList(new Range(1, 1), new Range(3, 4)), null);
+        assertRowIds(rowIdOnly.newRead().createReader(selected), 1, 3);
+    }
+
+    private static void assertRowIds(RecordReader<InternalRow> reader, long... expected)
+            throws Exception {
+        List<Long> rowIds = new ArrayList<>();
+        reader.forEachRemaining(row -> rowIds.add(row.getLong(0)));
+        assertThat(rowIds.stream().mapToLong(Long::longValue).toArray()).containsExactly(expected);
+    }
+
+    @Test
+    public void testIncrementalCountsOverlappingBlobFiles() throws Exception {
+        createTableDefault();
+        commitDefault(writeDataDefault(5, 1));
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        writeBlobColumn("f2", blobBytes1, 3, 0);
+        writeBlobColumn("f3", blobBytes2, 3, 2);
+        ReadBuilder builder =
+                table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.INCREMENTAL_BETWEEN.key(),
+                                        base + "," + (base + 2)))
+                        .newReadBuilder()
+                        .withProjection(new int[0]);
+        TableScan.Plan plan = builder.newScan().plan();
+        assertThat(plan.splits().size()).isEqualTo(1);
+        assertThat(plan.splits().get(0).mergedRowCount()).hasValue(5);
+
+        AtomicInteger rowCount = new AtomicInteger();
+        builder.newRead().createReader(plan).forEachRemaining(row -> rowCount.incrementAndGet());
+        assertThat(rowCount.get()).isEqualTo(5);
+
+        List<Long> sequences = new ArrayList<>();
+        builder.withReadType(RowType.of(SpecialFields.SEQUENCE_NUMBER))
+                .newRead()
+                .createReader(plan)
+                .forEachRemaining(row -> sequences.add(row.getLong(0)));
+        assertThat(sequences.toArray(new Long[0]))
+                .containsExactly(base + 1, base + 1, base + 2, base + 2, base + 2);
     }
 
     @Test
