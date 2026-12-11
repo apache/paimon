@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.flink.FlinkConnectorOptions.PartitionMarkDoneActionMode;
+import org.apache.paimon.flink.FlinkConnectorOptions.PartitionMarkDoneWatermarkTrigger;
 import org.apache.paimon.flink.sink.state.StateStore;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.Options;
@@ -39,7 +40,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -50,6 +50,9 @@ import java.util.Set;
 import static org.apache.paimon.CoreOptions.PARTITION_MARK_DONE_WHEN_END_INPUT;
 import static org.apache.paimon.flink.FlinkConnectorOptions.PARTITION_IDLE_TIME_TO_DONE;
 import static org.apache.paimon.flink.FlinkConnectorOptions.PARTITION_MARK_DONE_MODE;
+import static org.apache.paimon.flink.FlinkConnectorOptions.PARTITION_MARK_DONE_WATERMARK_TRIGGER;
+import static org.apache.paimon.flink.FlinkConnectorOptions.PARTITION_TIME_INTERVAL;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Mark partition done. */
 public class PartitionMarkDoneListener implements CommitListener {
@@ -72,7 +75,24 @@ public class PartitionMarkDoneListener implements CommitListener {
         CoreOptions coreOptions = table.coreOptions();
         Options options = coreOptions.toConfiguration();
 
-        if (disablePartitionMarkDone(isStreaming, table, options)) {
+        if (table.partitionKeys().isEmpty()
+                || (!isStreaming && !options.get(PARTITION_MARK_DONE_WHEN_END_INPUT))) {
+            return Optional.empty();
+        }
+
+        PartitionMarkDoneActionMode mode = options.get(PARTITION_MARK_DONE_MODE);
+        boolean markDoneAtPartitionEnd =
+                isStreaming
+                        && mode == PartitionMarkDoneActionMode.WATERMARK
+                        && options.get(PARTITION_MARK_DONE_WATERMARK_TRIGGER)
+                                == PartitionMarkDoneWatermarkTrigger.PARTITION_END;
+        if (markDoneAtPartitionEnd) {
+            checkArgument(
+                    options.get(PARTITION_TIME_INTERVAL) != null,
+                    "'%s' is required when '%s' is 'partition-end'.",
+                    PARTITION_TIME_INTERVAL.key(),
+                    PARTITION_MARK_DONE_WATERMARK_TRIGGER.key());
+        } else if (isStreaming && options.get(PARTITION_IDLE_TIME_TO_DONE) == null) {
             return Optional.empty();
         }
 
@@ -84,7 +104,8 @@ public class PartitionMarkDoneListener implements CommitListener {
                         coreOptions.legacyPartitionName());
 
         PartitionMarkDoneTrigger trigger =
-                PartitionMarkDoneTrigger.create(coreOptions, isRestored, stateStore);
+                PartitionMarkDoneTrigger.create(
+                        coreOptions, isRestored, stateStore, markDoneAtPartitionEnd);
 
         List<PartitionMarkDoneAction> actions =
                 PartitionMarkDoneAction.createActions(cl, table, coreOptions);
@@ -104,26 +125,7 @@ public class PartitionMarkDoneListener implements CommitListener {
 
         return Optional.of(
                 new PartitionMarkDoneListener(
-                        partitionComputer,
-                        trigger,
-                        actions,
-                        waitCompaction,
-                        options.get(PARTITION_MARK_DONE_MODE)));
-    }
-
-    private static boolean disablePartitionMarkDone(
-            boolean isStreaming, FileStoreTable table, Options options) {
-        boolean partitionMarkDoneWhenEndInput = options.get(PARTITION_MARK_DONE_WHEN_END_INPUT);
-        if (!isStreaming && !partitionMarkDoneWhenEndInput) {
-            return true;
-        }
-
-        Duration idleToDone = options.get(PARTITION_IDLE_TIME_TO_DONE);
-        if (isStreaming && idleToDone == null) {
-            return true;
-        }
-
-        return table.partitionKeys().isEmpty();
+                        partitionComputer, trigger, actions, waitCompaction, mode));
     }
 
     public PartitionMarkDoneListener(
