@@ -887,3 +887,69 @@ def test_uncertain_append_blocks_retry_until_late_commit_is_resolved(tmp_path, c
             latest = conn.get_table("robot_" + name).raw_table.snapshot_manager().get_latest_snapshot()
             assert latest.id == snapshots[name]
     conn.append_to_lerobot("robot", inputs[0], dataset_id=target)
+
+
+@pytest.mark.parametrize("component", ["datasets", "frames", "episodes"])
+@pytest.mark.parametrize("after_create", [False, True])
+def test_partial_append_pins_are_recoverable(tmp_path, component, after_create):
+    conn, inputs = _group(tmp_path)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    create = conn.catalog.create_tag
+
+    def fail(identifier, name, *args, **kwargs):
+        if name == aggregate._APPEND_TAG and identifier.get_table_name().endswith("_" + component):
+            if after_create:
+                create(identifier, name, *args, **kwargs)
+            raise TimeoutError("pin response lost")
+        return create(identifier, name, *args, **kwargs)
+
+    with patch.object(conn.catalog, "create_tag", side_effect=fail), \
+            patch.object(aggregate, "_prepare_dataset", side_effect=AssertionError("must not write")), \
+            pytest.raises(TimeoutError):
+        conn.append_to_lerobot("robot", inputs[1], dataset_id=target)
+    conn.recover_lerobot_append("robot", commits_resolved=True)
+    assert _rows(conn, "frames").num_rows == 12
+    conn.append_to_lerobot("robot", inputs[1], dataset_id=target)
+    assert _rows(conn, "frames").num_rows == 19
+
+
+def test_episode_append_checks_actual_narrow_starts(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    uri = source(tmp_path / "input", frames=70)
+    path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+    data = pq.read_table(path)
+    name = "dataset_from_index"
+    data = data.set_column(data.schema.get_field_index(name), pa.field(name, pa.int8()),
+                           data[name].cast(pa.int8()))
+    pq.write_table(data, path)
+    conn.load_from_lerobot("robot", uri)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    conn.append_to_lerobot("robot", uri, dataset_id=target)
+    starts = _rows(conn, "episodes")[name].to_pylist()
+    assert starts == [0, 35, 70, 105]
+    assert _rows(conn, "frames").num_rows == 140
+
+
+def test_published_append_recovery_preserves_fast_index(tmp_path):
+    conn, inputs = _group(tmp_path)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    overwrite = metadata._overwrite_arrow
+
+    def lose_response(*args, **kwargs):
+        overwrite(*args, **kwargs)
+        raise TimeoutError("publication response lost")
+
+    def fast_rows():
+        table = conn.get_table("robot_frames").raw_table.copy({"scalar-index.search-mode": "fast"})
+        builder = table.new_read_builder()
+        builder.with_filter(builder.new_predicate_builder().equal("dataset_id", target))
+        builder.with_projection(["index"])
+        return builder.new_read().to_arrow(builder.new_scan().plan().splits())["index"].to_pylist()
+
+    with patch.object(metadata, "_overwrite_arrow", side_effect=lose_response), pytest.raises(TimeoutError):
+        conn.append_to_lerobot("robot", inputs[1], dataset_id=target)
+    assert sorted(fast_rows()) == list(range(12))
+    before = conn.get_table("robot_frames").raw_table.snapshot_manager().get_latest_snapshot().id
+    conn.recover_lerobot_append("robot", commits_resolved=True)
+    assert conn.get_table("robot_frames").raw_table.snapshot_manager().get_latest_snapshot().id == before
+    assert sorted(fast_rows()) == list(range(12))

@@ -230,14 +230,18 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
         if declared:
             info["total_%ss" % singular] = len(entries)
     episode_schema = _target_schema(episodes)
-    for name, maximum in (("episode_index", episode_offset - 1),
-                          ("dataset_from_index", frame_offset - 1),
-                          ("dataset_to_index", frame_offset)):
-        try:
-            pa.scalar(maximum, type=episode_schema.field(name).type)
-        except (OverflowError, pa.ArrowInvalid, pa.ArrowTypeError) as error:
-            raise ValueError("Episode append %s=%d exceeds the stored %s schema."
-                             % (name, maximum, episode_schema.field(name).type)) from error
+    for plan in plans:
+        for index in range(len(plan["metadata"]["episodes"])):
+            episode = plan["metadata"]["episodes"][index]
+            controls = plan["stored_controls"]
+            for name, value in (("episode_index", index + controls["episode_index"]),
+                                ("dataset_from_index", episode["dataset_from_index"] + controls["index"]),
+                                ("dataset_to_index", episode["dataset_to_index"] + controls["index"])):
+                try:
+                    pa.scalar(value, type=episode_schema.field(name).type)
+                except (OverflowError, pa.ArrowInvalid, pa.ArrowTypeError) as error:
+                    raise ValueError("Episode append %s=%d exceeds the stored %s schema."
+                                     % (name, value, episode_schema.field(name).type)) from error
     info.update(total_frames=frame_offset, total_episodes=episode_offset,
                 splits={"train": "0:%d" % episode_offset})
     target["info"] = json.dumps(info, ensure_ascii=False)

@@ -132,8 +132,12 @@ def _pending_append(connection, components):
 
 def _clear_append_tags(connection, components):
     # Remove the publication marker last. Any partial cleanup still blocks writes.
+    from pypaimon.catalog.catalog_exception import TagNotExistException
     for name in ("frames", "episodes", "datasets"):
-        connection.catalog.delete_tag(components[name].identifier, _APPEND_TAG)
+        try:
+            connection.catalog.delete_tag(components[name].identifier, _APPEND_TAG)
+        except TagNotExistException:
+            pass
 
 
 def _recover_incomplete_append(connection, table_name, *, commits_resolved=False):
@@ -158,6 +162,18 @@ def _recover_incomplete_append(connection, table_name, *, commits_resolved=False
         targets = publication
     elif latest.id == pinned["datasets"]:
         targets = pinned
+        if any(pinned[name] is None for name in ("frames", "episodes")):
+            # No data writes start until all three tags exist.
+            from pypaimon.multimodal.lerobot.dataset import _read_arrow, _source_dataset_ranges
+            sources = _read_arrow(components["datasets"], ["id", "info"]).sort_by("id").to_pylist()
+            ranges = _source_dataset_ranges(sources)
+            for name, count in (("frames", ranges[-1][4]), ("episodes", ranges[-1][2])):
+                current = components[name].snapshot_manager().get_latest_snapshot()
+                if (current.next_row_id != count
+                        or (pinned[name] is not None and current.id != pinned[name])):
+                    raise RuntimeError("LeRobot component changed during partial pinning; recovery stopped.")
+            _clear_append_tags(connection, components)
+            return []
     else:
         raise RuntimeError("LeRobot Dataset publication does not match the pinned append; recovery stopped.")
     # Validate both identities before rolling back either component.
@@ -921,6 +937,13 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                 if table.raw_table.create_global_index(column, index_type="btree") <= 0:
                     raise RuntimeError("LeRobot append did not refresh %s index."
                                        % column)
+            indexed = table.raw_table.snapshot_manager().get_latest_snapshot()
+            data_snapshot = table.raw_table.snapshot_manager().get_snapshot_by_id(frames_snapshot)
+            if indexed.next_row_id != data_snapshot.next_row_id:
+                raise RuntimeError("LeRobot Frames changed during index refresh.")
+            published = json.loads(publication[_APPEND_SNAPSHOTS])
+            published["frames"] = indexed.id
+            publication[_APPEND_SNAPSHOTS] = json.dumps(published)
             if episode_append is None:
                 if _append_arrow(tables["datasets"], metadata["datasets_table"],
                                  snapshot_properties=publication) is None:
