@@ -22,7 +22,7 @@ import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.util.OptionUtils
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.analysis.Resolver
+import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, Resolver}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
@@ -42,8 +42,14 @@ object PaimonMergeIntoResolver extends ExpressionHelper {
     val resolvedNotMatched = resolveNotMatchedByTargetActions(merge, resolve, spark)
     val resolvedNotMatchedBySource = resolveNotMatchedBySourceActions(merge, resolve)
 
+    // Spark checks at most one alias for ACCEPT_ANY_SCHEMA before inserting assignment casts.
+    val resolvedTarget = target match {
+      case alias @ SubqueryAlias(_, nested: SubqueryAlias) =>
+        alias.copy(child = EliminateSubqueryAliases(nested))
+      case _ => target
+    }
     SparkShimLoader.shim.createMergeIntoTable(
-      merge.targetTable,
+      resolvedTarget,
       merge.sourceTable,
       resolvedCond,
       resolvedMatched,
