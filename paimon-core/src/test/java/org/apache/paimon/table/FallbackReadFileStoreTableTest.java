@@ -73,6 +73,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -123,6 +124,29 @@ public class FallbackReadFileStoreTableTest {
         assertThat(scan.withReadType(readType)).isSameAs(scan);
         Mockito.verify(mainScan).withReadType(readType);
         Mockito.verify(fallbackScan).withReadType(readType);
+    }
+
+    @Test
+    public void testQueryAuthMaskedColumnsAcrossBranches() throws Exception {
+        FileStoreTable main = createTable();
+        main.createBranch("backup");
+        FileStoreTable backup = createTableFromBranch(main, "backup");
+        DataTableScan mainScan = Mockito.mock(DataTableScan.class);
+        DataTableScan backupScan = Mockito.mock(DataTableScan.class);
+        DataTableScan scan =
+                new FallbackReadFileStoreTable(main, backup, true)
+                        .newFallbackScan(table -> table == main ? mainScan : backupScan);
+
+        Mockito.when(mainScan.queryAuthMaskedColumns())
+                .thenReturn(Optional.of(Collections.singleton("pt")));
+        Mockito.when(backupScan.queryAuthMaskedColumns())
+                .thenReturn(Optional.of(Collections.singleton("a")));
+        assertThat(scan.queryAuthMaskedColumns())
+                .hasValueSatisfying(
+                        masks -> assertThat(masks).containsExactlyInAnyOrder("pt", "a"));
+
+        Mockito.when(backupScan.queryAuthMaskedColumns()).thenReturn(Optional.empty());
+        assertThat(scan.queryAuthMaskedColumns()).isEmpty();
     }
 
     @ParameterizedTest
@@ -468,6 +492,7 @@ public class FallbackReadFileStoreTableTest {
         FallbackReadFileStoreTable fromFactory =
                 createFromFactory(mainTable, "empty", wrappedFirst, options);
         assertThat(fromFactory.other().coreOptions().scanSnapshotId()).isEqualTo(-1L);
+        assertThat(fromFactory.newScan().queryAuthMaskedColumns()).contains(Collections.emptySet());
         assertThat(readAndCollect(fromFactory, scan -> {})).containsExactly(Pair.of(1, 10));
         FallbackReadFileStoreTable table = (FallbackReadFileStoreTable) latest.copy(options);
         assertThat(table.other().coreOptions().scanSnapshotId()).isEqualTo(-1L);

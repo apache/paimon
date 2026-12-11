@@ -34,12 +34,14 @@ import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
+import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.Table;
+import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -226,6 +228,72 @@ public class SparkPartitionMetadataAuthTest {
                     "null".equals(mode)
                             ? Collections.emptyList()
                             : Arrays.asList(RowFactory.create(1), RowFactory.create(2)));
+        }
+    }
+
+    @ParameterizedTest(name = "chain={0}")
+    @ValueSource(booleans = {false, true})
+    public void testDynamicPartitionPruningOnMaskedJoinKey(boolean chain, @TempDir Path warehouse)
+            throws IOException {
+        try (SparkSession spark = createSession(warehouse)) {
+            createTable(spark, chain);
+            setPolicy(spark, chain, "constant", "id,region,dt");
+            spark.sql(
+                    "CREATE TABLE spark_test.default.D (region STRING, dt STRING, k INT) "
+                            + "USING paimon TBLPROPERTIES ('bucket'='-1')");
+            spark.sql("INSERT INTO spark_test.default.D VALUES ('CN','***',1),('US','other',0)");
+            spark.conf().set("spark.sql.optimizer.dynamicPartitionPruning.enabled", true);
+
+            String join = "FROM spark_test.default.T l JOIN spark_test.default.D r ON l.dt = r.dt ";
+            List<Row> expected =
+                    expectedRows(chain, "constant").stream()
+                            .map(row -> RowFactory.create(row.getInt(0)))
+                            .collect(Collectors.toList());
+            assertRows(spark, "SELECT l.id " + join + "WHERE r.k = 1", expected);
+
+            // The fact scan receives a runtime filter on region even though dt is masked.
+            Dataset<Row> result =
+                    spark.sql(
+                            "SELECT /*+ BROADCAST(r) */ l.id "
+                                    + join
+                                    + "AND l.region = r.region WHERE r.k = 1");
+            // Both dates in the chain contain the same two IDs in CN.
+            assertThat(result.collectAsList())
+                    .containsExactlyInAnyOrderElementsOf(
+                            chain ? expected : Collections.singletonList(RowFactory.create(1)));
+            assertThat(result.queryExecution().executedPlan().toString())
+                    .contains("PaimonScan: [T], RuntimePartitionFilters: [Equal(region, CN)]");
+        }
+    }
+
+    @ParameterizedTest(name = "chain={0}")
+    @ValueSource(booleans = {false, true})
+    public void testRuntimeFilterAttributesDoNotPlanSplits(boolean chain, @TempDir Path warehouse)
+            throws IOException, NoSuchTableException {
+        try (SparkSession spark = createSession(warehouse)) {
+            createTable(spark, chain);
+            spark.sql(
+                    "ALTER TABLE spark_test.default.T SET TBLPROPERTIES "
+                            + "('test.auth-mode'='constant', 'test.allowed'='id,payload,seq,region,dt', "
+                            + "'scan.plan-auto-tag-for-read.time-retained'='1 h')");
+            // In a chain, only the nested delta branch has query authorization enabled.
+            String authorizedTable = chain ? "`T$branch_delta`" : "T";
+            spark.sql(
+                    "ALTER TABLE spark_test.default."
+                            + authorizedTable
+                            + " SET TBLPROPERTIES ('query-auth.enabled'='true')");
+
+            SparkCatalog catalog =
+                    (SparkCatalog) spark.sessionState().catalogManager().catalog("spark_test");
+            Identifier id = Identifier.of(new String[] {"default"}, "T");
+            SparkTable table = (SparkTable) catalog.loadTable(id);
+            PaimonBaseScan scan =
+                    (PaimonBaseScan) table.newScanBuilder(CaseInsensitiveStringMap.empty()).build();
+
+            assertThat(scan.filterAttributes())
+                    .extracting(reference -> reference.fieldNames()[0])
+                    .containsExactly("region");
+            assertThat(((FileStoreTable) table.table()).tagManager().allTagNames()).isEmpty();
         }
     }
 
@@ -600,10 +668,10 @@ public class SparkPartitionMetadataAuthTest {
                 throws NoSuchTableException {
             SparkTable sparkTable = (SparkTable) super.loadSparkTable(identifier, extraOptions);
             FileStoreTable table = (FileStoreTable) sparkTable.table();
-            if (!table.coreOptions().queryAuthEnabled()) {
+            String mode = table.options().get("test.auth-mode");
+            if (mode == null || "disabled".equals(mode)) {
                 return sparkTable;
             }
-            String mode = table.options().get("test.auth-mode");
             List<String> allowed = Arrays.asList(table.options().get("test.allowed").split(","));
             List<String> filters =
                     "no-rules".equals(mode)
