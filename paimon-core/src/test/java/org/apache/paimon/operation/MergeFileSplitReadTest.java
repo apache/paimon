@@ -24,7 +24,9 @@ import org.apache.paimon.TestFileStore;
 import org.apache.paimon.TestKeyValueGenerator;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.disk.IOManager;
@@ -35,6 +37,8 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.mergetree.compact.DeduplicateMergeFunction;
 import org.apache.paimon.mergetree.compact.MergeFunction;
 import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
+import org.apache.paimon.mergetree.compact.aggregate.AggregateMergeFunction;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.FileSystemSchemaManager;
@@ -48,6 +52,7 @@ import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.IncrementalSplit;
 import org.apache.paimon.table.source.splitread.IncrementalDiffSplitRead;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
@@ -325,6 +330,124 @@ public class MergeFileSplitReadTest {
             expected.put(3, "new-3");
             assertThat(actual).containsExactlyInAnyOrderEntriesOf(expected);
         }
+    }
+
+    @Test
+    public void testPostponeMergeReaderPreservesKeyedNestedUpdateDelete() throws Exception {
+        RowType keyType =
+                RowType.of(
+                        new DataField(
+                                SpecialFields.KEY_FIELD_ID_START,
+                                SpecialFields.KEY_FIELD_PREFIX + "k",
+                                new IntType(false)));
+        RowType itemType =
+                RowType.of(
+                        new DataField(2, "item_id", new IntType()),
+                        new DataField(3, "tag", new VarCharType()));
+        RowType valueType =
+                RowType.of(
+                        new DataField(0, "k", new IntType(false)),
+                        new DataField(1, "items", new ArrayType(itemType)));
+
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.MERGE_ENGINE.key(), "aggregation");
+        options.put("fields.items.aggregate-function", "nested_update");
+        options.put("fields.items.nested-key", "item_id");
+        MergeFunctionFactory<KeyValue> mfFactory =
+                AggregateMergeFunction.factory(
+                        Options.fromMap(options), valueType, Collections.singletonList("k"));
+        TestFileStore store =
+                createStore(
+                        RowType.of(),
+                        keyType,
+                        valueType,
+                        PrimaryKeyTableUtils.PrimaryKeyFieldsExtractor.EXTRACTOR,
+                        mfFactory,
+                        options);
+
+        List<KeyValue> realRecords =
+                Arrays.asList(
+                        nestedUpdateKeyValue(
+                                1,
+                                0L,
+                                RowKind.INSERT,
+                                false,
+                                GenericRow.of(10, BinaryString.fromString("base"))),
+                        nestedUpdateKeyValue(
+                                2,
+                                1L,
+                                RowKind.INSERT,
+                                false,
+                                GenericRow.of(10, BinaryString.fromString("gone")),
+                                GenericRow.of(30, BinaryString.fromString("keep"))));
+        store.commitData(realRecords, ignored -> BinaryRow.EMPTY_ROW, ignored -> 0);
+
+        long snapshotId = store.snapshotManager().latestSnapshotId();
+        List<DataFileMeta> realFiles =
+                store.newScan().withSnapshot(snapshotId).plan().files().stream()
+                        .map(ManifestEntry::file)
+                        .collect(Collectors.toList());
+        DataSplit realSplit =
+                DataSplit.builder()
+                        .withSnapshot(snapshotId)
+                        .withPartition(BinaryRow.EMPTY_ROW)
+                        .withBucket(0)
+                        .withDataFiles(realFiles)
+                        .withBucketPath("not used")
+                        .build();
+
+        // Postpone input reduces (-D [10], +I [20]) for key 1 before merging with real bucket [10],
+        // and reduces (-D [10]) for key 2 before merging with real bucket [10, 30].
+        List<KeyValue> postponeRecords =
+                Arrays.asList(
+                        nestedUpdateKeyValue(
+                                1,
+                                KeyValue.UNKNOWN_SEQUENCE,
+                                RowKind.DELETE,
+                                true,
+                                GenericRow.of(10, BinaryString.fromString("base"))),
+                        nestedUpdateKeyValue(
+                                1,
+                                KeyValue.UNKNOWN_SEQUENCE,
+                                RowKind.INSERT,
+                                true,
+                                GenericRow.of(20, BinaryString.fromString("postpone"))),
+                        nestedUpdateKeyValue(
+                                2,
+                                KeyValue.UNKNOWN_SEQUENCE,
+                                RowKind.DELETE,
+                                true,
+                                GenericRow.of(10, BinaryString.fromString("gone"))));
+
+        RowType projectedValueType = valueType.project("items");
+        try (RecordReaderIterator<KeyValue> reader =
+                new RecordReaderIterator<>(
+                        store.newRead()
+                                .withReadType(projectedValueType)
+                                .createPostponeMergeReader(
+                                        realSplit,
+                                        new IteratorRecordReader<>(postponeRecords.iterator())))) {
+            Map<Integer, List<String>> actual = new HashMap<>();
+            while (reader.hasNext()) {
+                KeyValue kv = reader.next();
+                InternalArray items = kv.value().getArray(0);
+                List<String> formatted = new ArrayList<>(items.size());
+                for (int i = 0; i < items.size(); i++) {
+                    InternalRow item = items.getRow(i, 2);
+                    formatted.add(item.getInt(0) + ":" + item.getString(1));
+                }
+                actual.put(kv.key().getInt(0), formatted);
+            }
+            assertThat(actual.get(1)).containsExactly("20:postpone");
+            assertThat(actual.get(2)).containsExactly("30:keep");
+        }
+    }
+
+    private static KeyValue nestedUpdateKeyValue(
+            int key, long sequenceNumber, RowKind kind, boolean projected, InternalRow... items) {
+        GenericArray array = new GenericArray(items);
+        InternalRow value = projected ? GenericRow.of(array) : GenericRow.of(key, array);
+        return new KeyValue().replace(GenericRow.of(key), sequenceNumber, kind, value);
     }
 
     @Test

@@ -43,14 +43,10 @@ import javax.annotation.Nullable;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
 
 import static org.apache.paimon.codegen.CodeGenUtils.newProjection;
 import static org.apache.paimon.codegen.CodeGenUtils.newRecordComparator;
@@ -76,6 +72,8 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
 
     private final CoreOptions.NestedKeyNullStrategy nestedKeyNullStrategy;
     private final int countLimit;
+
+    @Nullable private transient TombstoneLog activeTombstones;
 
     public FieldNestedUpdateAgg(
             String name,
@@ -151,9 +149,12 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             return new GenericArray(rows.toArray());
         }
 
+        boolean accIsKeyed = accumulator instanceof KeyedNestedUpdateArray;
+        boolean inputIsKeyed = input instanceof KeyedNestedUpdateArray;
         Map<BinaryRow, InternalRow> map = new HashMap<>();
-        if (!(accumulator instanceof KeyedNestedUpdateArray)
-                && !(input instanceof KeyedNestedUpdateArray)) {
+
+        if (!accIsKeyed && !inputIsKeyed) {
+            releaseActiveTombstones();
             if (accumulator != null) {
                 addNestedRows((InternalArray) accumulator, map, false);
             }
@@ -161,30 +162,54 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             return new GenericArray(map.values().toArray());
         }
 
-        if (accumulator instanceof KeyedNestedUpdateArray
-                && !(input instanceof KeyedNestedUpdateArray)) {
+        if (accIsKeyed && !inputIsKeyed) {
             KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) accumulator;
-            if (!accArray.hasNullKey()
-                    || nestedKeyNullStrategy == CoreOptions.NestedKeyNullStrategy.MERGE) {
+            if (canReuseTombstonesDirectly(accArray)) {
                 addNestedRows(accArray, map, false);
                 addNestedRows(input, map, true);
-                return new KeyedNestedUpdateArray(
-                        new GenericArray(map.values().toArray()),
-                        accArray.retractedKeys(),
-                        accArray.hasNullKey());
+                return shareTombstones(new GenericArray(map.values().toArray()), accArray);
             }
         }
 
-        Set<BinaryRow> retractedKeys = new HashSet<>();
+        if (!accIsKeyed) {
+            KeyedNestedUpdateArray inputArray = (KeyedNestedUpdateArray) input;
+            if (canReuseTombstonesDirectly(inputArray)) {
+                if (accumulator != null) {
+                    addNestedRows((InternalArray) accumulator, map, false);
+                    removeRetractedRows(map, inputArray);
+                }
+                addNestedRows(inputArray, map, true);
+                return shareTombstones(new GenericArray(map.values().toArray()), inputArray);
+            }
+        }
+
+        if (accIsKeyed && inputIsKeyed) {
+            KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) accumulator;
+            KeyedNestedUpdateArray inputArray = (KeyedNestedUpdateArray) input;
+            if (canReuseTombstonesDirectly(accArray) && canReuseTombstonesDirectly(inputArray)) {
+                addNestedRows(accArray, map, false);
+                removeRetractedRows(map, inputArray);
+                addNestedRows(inputArray, map, true);
+                return unionTombstones(
+                        new GenericArray(map.values().toArray()), accArray, inputArray);
+            }
+        }
+
+        TombstoneLog retractedKeys = newActiveTombstones();
         boolean hasNullKey = false;
         if (accumulator != null) {
             InternalArray acc = (InternalArray) accumulator;
-            hasNullKey |= addRetractedKeys(acc, retractedKeys, null);
+            hasNullKey |= addValidatedRetractedKeys(acc, retractedKeys, null);
             addNestedRows(acc, map, false);
         }
-        hasNullKey |= addRetractedKeys(input, retractedKeys, map);
+        hasNullKey |= addValidatedRetractedKeys(input, retractedKeys, map);
         addNestedRows(input, map, true);
         return toKeyedResultArray(map, retractedKeys, hasNullKey);
+    }
+
+    @Override
+    public void reset() {
+        releaseActiveTombstones();
     }
 
     @Override
@@ -220,16 +245,73 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         } else {
             InternalArray retract = (InternalArray) retractField;
             Map<BinaryRow, InternalRow> map = new HashMap<>();
-            Set<BinaryRow> retractedKeys = new HashSet<>();
+            TombstoneLog retractedKeys = null;
             boolean hasNullKey = false;
 
-            if (accumulator != null) {
-                InternalArray acc = (InternalArray) accumulator;
-                hasNullKey |= addRetractedKeys(acc, retractedKeys, null);
-                addNestedRows(acc, map, false);
+            boolean accIsKeyed = accumulator instanceof KeyedNestedUpdateArray;
+            boolean retractIsKeyed = retract instanceof KeyedNestedUpdateArray;
+
+            if (!retractIsKeyed) {
+                if (accIsKeyed) {
+                    KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) accumulator;
+                    if (canReuseTombstonesDirectly(accArray)) {
+                        retractedKeys = acquireForAppend(accArray);
+                        hasNullKey = accArray.hasNullKey();
+                    } else {
+                        retractedKeys = newActiveTombstones();
+                        hasNullKey = addValidatedRetractedKeys(accArray, retractedKeys, null);
+                    }
+                    addNestedRows(accArray, map, false);
+                } else {
+                    releaseActiveTombstones();
+                    if (accumulator != null) {
+                        addNestedRows((InternalArray) accumulator, map, false);
+                    }
+                }
+            } else {
+                KeyedNestedUpdateArray retractArray = (KeyedNestedUpdateArray) retract;
+                if (accIsKeyed) {
+                    KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) accumulator;
+                    if (canReuseTombstonesDirectly(accArray)
+                            && canReuseTombstonesDirectly(retractArray)) {
+                        addNestedRows(accArray, map, false);
+                        removeRetractedRows(map, retractArray);
+                        if (retractArray.size() == 0) {
+                            return unionTombstones(
+                                    new GenericArray(map.values().toArray()),
+                                    accArray,
+                                    retractArray);
+                        }
+                        KeyedNestedUpdateArray unioned =
+                                unionTombstones(
+                                        new GenericArray(new Object[0]), accArray, retractArray);
+                        retractedKeys = acquireForAppend(unioned);
+                        hasNullKey = unioned.hasNullKey();
+                    } else {
+                        retractedKeys = newActiveTombstones();
+                        hasNullKey |= addValidatedRetractedKeys(accArray, retractedKeys, null);
+                        addNestedRows(accArray, map, false);
+                        hasNullKey |= addValidatedRetractedKeys(retractArray, retractedKeys, map);
+                    }
+                } else {
+                    if (accumulator != null) {
+                        addNestedRows((InternalArray) accumulator, map, false);
+                    }
+                    if (canReuseTombstonesDirectly(retractArray)) {
+                        removeRetractedRows(map, retractArray);
+                        if (retractArray.size() == 0) {
+                            return shareTombstones(
+                                    new GenericArray(map.values().toArray()), retractArray);
+                        }
+                        retractedKeys = acquireForAppend(retractArray);
+                        hasNullKey = retractArray.hasNullKey();
+                    } else {
+                        retractedKeys = newActiveTombstones();
+                        hasNullKey |= addValidatedRetractedKeys(retractArray, retractedKeys, map);
+                    }
+                }
             }
 
-            hasNullKey |= addRetractedKeys(retract, retractedKeys, map);
             for (int i = 0; i < retract.size(); i++) {
                 if (retract.isNullAt(i)) {
                     continue;
@@ -237,6 +319,9 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
                 BinaryRow key = keyProjection.apply(retract.getRow(i, nestedFields)).copy();
                 if (!applyNestedKeyNullStrategy(key)) {
                     continue;
+                }
+                if (retractedKeys == null) {
+                    retractedKeys = newActiveTombstones();
                 }
                 hasNullKey |= key.anyNull();
                 map.remove(key);
@@ -336,15 +421,104 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         }
     }
 
-    private boolean addRetractedKeys(
+    private void releaseActiveTombstones() {
+        if (activeTombstones != null) {
+            activeTombstones.detachOwner();
+            activeTombstones = null;
+        }
+    }
+
+    private TombstoneLog newActiveTombstones() {
+        releaseActiveTombstones();
+        TombstoneLog log = new TombstoneLog(this);
+        activeTombstones = log;
+        return log;
+    }
+
+    private boolean canReuseTombstonesDirectly(KeyedNestedUpdateArray array) {
+        return !array.hasNullKey()
+                || nestedKeyNullStrategy == CoreOptions.NestedKeyNullStrategy.MERGE;
+    }
+
+    private TombstoneLog acquireForAppend(KeyedNestedUpdateArray source) {
+        TombstoneLog log = source.tombstones();
+        int limit = source.tombstoneLimit();
+        if (log.canAppend(this, limit)) {
+            activeTombstones = log;
+            return log;
+        }
+        releaseActiveTombstones();
+        if (log.owner != this) {
+            log.detachOwner();
+        }
+        TombstoneLog forked = log.fork(limit, this);
+        activeTombstones = forked;
+        return forked;
+    }
+
+    private KeyedNestedUpdateArray shareTombstones(
+            GenericArray liveArray, KeyedNestedUpdateArray source) {
+        TombstoneLog log = source.tombstones();
+        if (log.owner != this) {
+            releaseActiveTombstones();
+            log.detachOwner();
+        }
+        return new KeyedNestedUpdateArray(
+                liveArray, log, source.tombstoneLimit(), source.hasNullKey());
+    }
+
+    private KeyedNestedUpdateArray unionTombstones(
+            GenericArray liveArray, KeyedNestedUpdateArray first, KeyedNestedUpdateArray second) {
+        boolean hasNullKey = first.hasNullKey() || second.hasNullKey();
+        if (first.tombstones() == second.tombstones()) {
+            KeyedNestedUpdateArray wider =
+                    first.tombstoneLimit() >= second.tombstoneLimit() ? first : second;
+            TombstoneLog log = wider.tombstones();
+            if (log.owner != this) {
+                releaseActiveTombstones();
+                log.detachOwner();
+            }
+            return new KeyedNestedUpdateArray(liveArray, log, wider.tombstoneLimit(), hasNullKey);
+        }
+
+        KeyedNestedUpdateArray larger =
+                first.tombstoneLimit() >= second.tombstoneLimit() ? first : second;
+        KeyedNestedUpdateArray smaller = larger == first ? second : first;
+        TombstoneLog target = acquireForAppend(larger);
+        int smallerLimit = smaller.tombstoneLimit();
+        for (int i = 0; i < smallerLimit; i++) {
+            target.add(smaller.tombstoneAt(i));
+        }
+        return new KeyedNestedUpdateArray(liveArray, target, target.size(), hasNullKey);
+    }
+
+    private static void removeRetractedRows(
+            Map<BinaryRow, InternalRow> liveRows, KeyedNestedUpdateArray keyed) {
+        if (liveRows.isEmpty()) {
+            return;
+        }
+        int tombstoneLimit = keyed.tombstoneLimit();
+        if (liveRows.size() <= tombstoneLimit) {
+            liveRows.keySet().removeIf(keyed::containsTombstone);
+        } else {
+            for (int i = 0; i < tombstoneLimit; i++) {
+                liveRows.remove(keyed.tombstoneAt(i));
+            }
+        }
+    }
+
+    private boolean addValidatedRetractedKeys(
             InternalArray array,
-            Set<BinaryRow> targetRetractedKeys,
+            TombstoneLog targetRetractedKeys,
             @Nullable Map<BinaryRow, InternalRow> liveRows) {
         if (!(array instanceof KeyedNestedUpdateArray)) {
             return false;
         }
+        KeyedNestedUpdateArray keyed = (KeyedNestedUpdateArray) array;
         boolean hasNullKey = false;
-        for (BinaryRow key : ((KeyedNestedUpdateArray) array).retractedKeys()) {
+        int limit = keyed.tombstoneLimit();
+        for (int i = 0; i < limit; i++) {
+            BinaryRow key = keyed.tombstoneAt(i);
             if (!applyNestedKeyNullStrategy(key)) {
                 continue;
             }
@@ -359,13 +533,79 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
 
     private InternalArray toKeyedResultArray(
             Map<BinaryRow, InternalRow> liveRows,
-            Set<BinaryRow> retractedKeys,
+            @Nullable TombstoneLog retractedKeys,
             boolean hasNullKey) {
         GenericArray liveArray = new GenericArray(liveRows.values().toArray());
-        if (retractedKeys.isEmpty()) {
+        if (retractedKeys == null || retractedKeys.size() == 0) {
             return liveArray;
         }
-        return new KeyedNestedUpdateArray(liveArray, retractedKeys, hasNullKey);
+        return new KeyedNestedUpdateArray(
+                liveArray, retractedKeys, retractedKeys.size(), hasNullKey);
+    }
+
+    /**
+     * Append-only log of distinct retracted nested keys owned at most by one active {@link
+     * FieldNestedUpdateAgg} instance. Each {@link KeyedNestedUpdateArray} views an immutable prefix
+     * {@code [0, tombstoneLimit)}, allowing amortized O(1) extension during a merge while keeping
+     * independent ownership when a summary is copied, reused, or handed to another merge.
+     */
+    private static final class TombstoneLog implements Serializable {
+
+        private static final long serialVersionUID = 1L;
+
+        private final List<BinaryRow> entries;
+        private final Map<BinaryRow, Integer> firstIndex;
+        @Nullable private transient FieldNestedUpdateAgg owner;
+
+        private TombstoneLog(@Nullable FieldNestedUpdateAgg owner) {
+            this.entries = new ArrayList<>();
+            this.firstIndex = new HashMap<>();
+            this.owner = owner;
+        }
+
+        private TombstoneLog(List<BinaryRow> prefixEntries, @Nullable FieldNestedUpdateAgg owner) {
+            int size = prefixEntries.size();
+            this.entries = new ArrayList<>(size + 4);
+            this.firstIndex = new HashMap<>(Math.max(16, (int) (size / 0.75f) + 1));
+            for (int i = 0; i < size; i++) {
+                BinaryRow key = prefixEntries.get(i);
+                this.entries.add(key);
+                this.firstIndex.put(key, i);
+            }
+            this.owner = owner;
+        }
+
+        private boolean canAppend(FieldNestedUpdateAgg caller, int snapshotLimit) {
+            return owner == caller && entries.size() == snapshotLimit;
+        }
+
+        private void add(BinaryRow key) {
+            int index = entries.size();
+            if (firstIndex.putIfAbsent(key, index) == null) {
+                entries.add(key);
+            }
+        }
+
+        private boolean contains(BinaryRow key, int snapshotLimit) {
+            Integer index = firstIndex.get(key);
+            return index != null && index < snapshotLimit;
+        }
+
+        private int size() {
+            return entries.size();
+        }
+
+        private BinaryRow get(int index) {
+            return entries.get(index);
+        }
+
+        private void detachOwner() {
+            this.owner = null;
+        }
+
+        private TombstoneLog fork(int snapshotLimit, @Nullable FieldNestedUpdateAgg newOwner) {
+            return new TombstoneLog(entries.subList(0, snapshotLimit), newOwner);
+        }
     }
 
     /**
@@ -377,18 +617,35 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         private static final long serialVersionUID = 1L;
 
         private final GenericArray liveValues;
-        private final Set<BinaryRow> retractedKeys;
+        private final TombstoneLog tombstones;
+        private final int tombstoneLimit;
         private final boolean hasNullKey;
 
         private KeyedNestedUpdateArray(
-                GenericArray liveValues, Set<BinaryRow> retractedKeys, boolean hasNullKey) {
+                GenericArray liveValues,
+                TombstoneLog tombstones,
+                int tombstoneLimit,
+                boolean hasNullKey) {
             this.liveValues = checkNotNull(liveValues);
-            this.retractedKeys = Collections.unmodifiableSet(retractedKeys);
+            this.tombstones = checkNotNull(tombstones);
+            this.tombstoneLimit = tombstoneLimit;
             this.hasNullKey = hasNullKey;
         }
 
-        private Set<BinaryRow> retractedKeys() {
-            return retractedKeys;
+        private TombstoneLog tombstones() {
+            return tombstones;
+        }
+
+        private int tombstoneLimit() {
+            return tombstoneLimit;
+        }
+
+        private BinaryRow tombstoneAt(int index) {
+            return tombstones.get(index);
+        }
+
+        private boolean containsTombstone(BinaryRow key) {
+            return tombstones.contains(key, tombstoneLimit);
         }
 
         private boolean hasNullKey() {
@@ -402,7 +659,9 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
 
         @Override
         public InternalArray withWrappedArray(GenericArray copiedArray) {
-            return new KeyedNestedUpdateArray(copiedArray, retractedKeys, hasNullKey);
+            tombstones.detachOwner();
+            return new KeyedNestedUpdateArray(
+                    copiedArray, tombstones.fork(tombstoneLimit, null), tombstoneLimit, hasNullKey);
         }
 
         @Override
@@ -544,12 +803,27 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
                 return false;
             }
             KeyedNestedUpdateArray that = (KeyedNestedUpdateArray) o;
-            return liveValues.equals(that.liveValues) && retractedKeys.equals(that.retractedKeys);
+            if (tombstoneLimit != that.tombstoneLimit || !liveValues.equals(that.liveValues)) {
+                return false;
+            }
+            if (tombstones == that.tombstones) {
+                return true;
+            }
+            for (int i = 0; i < tombstoneLimit; i++) {
+                if (!that.containsTombstone(tombstones.get(i))) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(liveValues, retractedKeys);
+            int tombstoneHash = 0;
+            for (int i = 0; i < tombstoneLimit; i++) {
+                tombstoneHash += tombstones.get(i).hashCode();
+            }
+            return 31 * liveValues.hashCode() + tombstoneHash;
         }
     }
 }

@@ -2338,6 +2338,90 @@ public class FieldAggregatorTest {
                 .containsExactlyInAnyOrder(row(0, 2, "new", 1), row(0, 3, "keep", 5));
     }
 
+    @Test
+    public void testFieldNestedUpdateAmortizedTombstonesAndIndependentOwnership() {
+        RowType elementRowType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(0, "k0", DataTypes.INT()),
+                        DataTypes.FIELD(1, "k1", DataTypes.INT()),
+                        DataTypes.FIELD(2, "v", DataTypes.STRING()),
+                        DataTypes.FIELD(3, "seq", DataTypes.INT()));
+        InternalArray.ElementGetter elementGetter =
+                InternalArray.createElementGetter(elementRowType);
+
+        FieldNestedUpdateAgg producerAgg =
+                new FieldNestedUpdateAgg(
+                        FieldNestedUpdateAggFactory.NAME,
+                        DataTypes.ARRAY(elementRowType),
+                        Arrays.asList("k0", "k1"),
+                        CoreOptions.NestedKeyNullStrategy.MERGE,
+                        Collections.singletonList("seq"),
+                        32);
+        FieldNestedUpdateAgg consumerAgg =
+                new FieldNestedUpdateAgg(
+                        FieldNestedUpdateAggFactory.NAME,
+                        DataTypes.ARRAY(elementRowType),
+                        Arrays.asList("k0", "k1"),
+                        CoreOptions.NestedKeyNullStrategy.MERGE,
+                        Collections.singletonList("seq"),
+                        32);
+
+        // 1. Reusing or handing off an intermediate summary keeps independent ownership.
+        InternalArray s1 =
+                (InternalArray) producerAgg.retract(null, singletonArray(row(0, 1, "d1", 1)));
+        InternalArray s2 =
+                (InternalArray) producerAgg.retract(s1, singletonArray(row(0, 2, "d2", 1)));
+        InternalArray branchedFromS1 =
+                (InternalArray) producerAgg.retract(s1, singletonArray(row(0, 3, "d3", 1)));
+
+        InternalArray baseRows =
+                (InternalArray)
+                        consumerAgg.agg(
+                                null,
+                                array(
+                                        row(0, 1, "k1", 1),
+                                        row(0, 2, "k2", 1),
+                                        row(0, 3, "k3", 1),
+                                        row(0, 4, "k4", 1)));
+        InternalArray consumerMerged = (InternalArray) consumerAgg.agg(baseRows, s1);
+        InternalArray consumerExtended =
+                (InternalArray)
+                        consumerAgg.retract(consumerMerged, singletonArray(row(0, 4, "d4", 1)));
+
+        // s1 must still only retract (0, 1) despite s2, branchedFromS1, and consumerExtended.
+        assertThat(unnest((InternalArray) consumerAgg.agg(baseRows, s1), elementGetter))
+                .containsExactlyInAnyOrder(
+                        row(0, 2, "k2", 1), row(0, 3, "k3", 1), row(0, 4, "k4", 1));
+        assertThat(unnest((InternalArray) consumerAgg.agg(baseRows, s2), elementGetter))
+                .containsExactlyInAnyOrder(row(0, 3, "k3", 1), row(0, 4, "k4", 1));
+        assertThat(unnest((InternalArray) consumerAgg.agg(baseRows, branchedFromS1), elementGetter))
+                .containsExactlyInAnyOrder(row(0, 2, "k2", 1), row(0, 4, "k4", 1));
+        assertThat(unnest(consumerExtended, elementGetter))
+                .containsExactlyInAnyOrder(row(0, 2, "k2", 1), row(0, 3, "k3", 1));
+
+        // 2. Accumulating thousands of distinct tombstones with 1 live item scales linearly.
+        producerAgg.reset();
+        Object acc = producerAgg.agg(null, singletonArray(row(0, 0, "live", 2)));
+        for (int i = 1; i <= 8_000; i++) {
+            acc = producerAgg.retract(acc, singletonArray(row(0, i, "del", 1)));
+        }
+
+        consumerAgg.reset();
+        InternalArray realBucketOlder =
+                (InternalArray)
+                        consumerAgg.agg(
+                                null,
+                                array(
+                                        row(0, 0, "stale", 1),
+                                        row(0, 1, "deleted-first", 5),
+                                        row(0, 4_000, "deleted-mid", 5),
+                                        row(0, 8_000, "deleted-last", 5),
+                                        row(0, 9_999, "survivor", 5)));
+        InternalArray finalMerged = (InternalArray) consumerAgg.agg(realBucketOlder, acc);
+        assertThat(unnest(finalMerged, elementGetter))
+                .containsExactlyInAnyOrder(row(0, 0, "live", 2), row(0, 9_999, "survivor", 5));
+    }
+
     private List<Object> unnest(InternalArray array, InternalArray.ElementGetter elementGetter) {
         return IntStream.range(0, array.size())
                 .mapToObj(i -> elementGetter.getElementOrNull(array, i))
