@@ -30,6 +30,40 @@ from datetime import datetime, timedelta, timezone
 from pypaimon.common.json_util import JSON
 
 
+def _parse_table_identifier(table_identifier: str, label: str = 'table identifier') -> str:
+    """Validate a ``database.table`` identifier, including decoded components."""
+    from pypaimon.common.identifier import Identifier
+
+    if '`' in table_identifier:
+        is_well_formed = not table_identifier.endswith('.')
+    else:
+        is_well_formed = len(table_identifier.split('.')) == 2
+
+    if is_well_formed:
+        try:
+            identifier = Identifier.from_string(table_identifier)
+            table_name = identifier.get_table_name()
+            branch_name = identifier.get_branch_name()
+            system_table_name = identifier.get_system_table_name()
+            if (
+                identifier.database
+                and identifier.database.strip()
+                and identifier.object
+                and identifier.object.strip()
+                and table_name
+                and table_name.strip()
+                and (branch_name is None or branch_name.strip())
+                and (system_table_name is None or system_table_name.strip())
+            ):
+                return table_identifier
+        except ValueError:
+            pass
+
+    print(f"Error: Invalid {label} '{table_identifier}'. "
+          f"Expected format: 'database.table'", file=sys.stderr)
+    sys.exit(1)
+
+
 def cmd_table_read(args):
     """
     Execute the 'table read' command.
@@ -49,20 +83,13 @@ def cmd_table_read(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
     
     # Get table
     snapshot_id = args.snapshot_id
     target = f"table '{table_identifier}'"
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
         if snapshot_id is not None:
             target += f" at snapshot {snapshot_id}"
             _, table = _resolve_snapshot_view(table, snapshot_id)
@@ -179,18 +206,11 @@ def cmd_table_explain(args):
     config = load_catalog_config(args.config)
     catalog = create_catalog(config)
 
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    database_name, table_name = parts
-
+    table_identifier = _parse_table_identifier(args.table)
     snapshot_id = args.snapshot_id
     target = f"table '{table_identifier}'"
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
         if snapshot_id is not None:
             target += f" at snapshot {snapshot_id}"
             _, table = _resolve_snapshot_view(table, snapshot_id)
@@ -280,17 +300,10 @@ def cmd_table_full_text_search(args):
     config = load_catalog_config(config_path)
     catalog = create_catalog(config)
 
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
 
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
         sys.exit(1)
@@ -781,16 +794,9 @@ def cmd_table_rollback(args):
     config = load_catalog_config(args.config)
     catalog = create_catalog(config)
 
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
         sys.exit(1)
@@ -838,14 +844,7 @@ def cmd_table_create(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
     
     # Load schema from JSON file
     schema_file = args.schema
@@ -871,9 +870,9 @@ def cmd_table_create(args):
     # Create table
     try:
         ignore_if_exists = args.ignore_if_exists
-        catalog.create_table(f"{database_name}.{table_name}", paimon_schema, ignore_if_exists)
+        catalog.create_table(table_identifier, paimon_schema, ignore_if_exists)
         
-        print(f"Table '{database_name}.{table_name}' created successfully.")
+        print(f"Table '{table_identifier}' created successfully.")
         
     except Exception as e:
         print(f"Error: Failed to create table: {e}", file=sys.stderr)
@@ -900,18 +899,11 @@ def cmd_table_import(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
     
     # Get table
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
         sys.exit(1)
@@ -968,7 +960,7 @@ def cmd_table_import(args):
         # Commit write
         table_commit.commit(table_write.prepare_commit())
         
-        print(f"Successfully imported {len(df)} rows into '{database_name}.{table_name}'.")
+        print(f"Successfully imported {len(df)} rows into '{table_identifier}'.")
         
     except Exception as e:
         print(f"Error: Failed to import data: {e}", file=sys.stderr)
@@ -999,21 +991,14 @@ def cmd_table_drop(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
     
     # Drop table
     try:
         ignore_if_not_exists = args.ignore_if_not_exists
-        catalog.drop_table(f"{database_name}.{table_name}", ignore_if_not_exists)
+        catalog.drop_table(table_identifier, ignore_if_not_exists)
         
-        print(f"Table '{database_name}.{table_name}' dropped successfully.")
+        print(f"Table '{table_identifier}' dropped successfully.")
         
     except Exception as e:
         print(f"Error: Failed to drop table: {e}", file=sys.stderr)
@@ -1038,17 +1023,8 @@ def cmd_table_rename(args):
     source_table = args.table
     target_table = args.target
 
-    source_parts = source_table.split('.')
-    if len(source_parts) != 2:
-        print(f"Error: Invalid source table identifier '{source_table}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-
-    target_parts = target_table.split('.')
-    if len(target_parts) != 2:
-        print(f"Error: Invalid target table identifier '{target_table}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
+    _parse_table_identifier(source_table, label='source table identifier')
+    _parse_table_identifier(target_table, label='target table identifier')
 
     try:
         catalog.rename_table(source_table, target_table)
@@ -1082,14 +1058,7 @@ def cmd_table_alter(args):
     catalog = create_catalog(config)
 
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
 
     # Build schema change based on alter subcommand
     alter_command = args.alter_command
@@ -1142,8 +1111,8 @@ def cmd_table_alter(args):
     # Apply schema changes
     try:
         ignore_if_not_exists = args.ignore_if_not_exists
-        catalog.alter_table(f"{database_name}.{table_name}", changes, ignore_if_not_exists)
-        print(f"Table '{database_name}.{table_name}' altered successfully.")
+        catalog.alter_table(table_identifier, changes, ignore_if_not_exists)
+        print(f"Table '{table_identifier}' altered successfully.")
     except Exception as e:
         print(f"Error: Failed to alter table: {e}", file=sys.stderr)
         sys.exit(1)
@@ -1168,12 +1137,7 @@ def cmd_table_list_partitions(args):
     catalog = create_catalog(config)
 
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
+    table_identifier = _parse_table_identifier(args.table)
 
     # List partitions with pagination
     pattern = getattr(args, 'pattern', None)
@@ -1237,12 +1201,7 @@ def cmd_table_drop_partition(args):
     catalog = create_catalog(config)
 
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
+    table_identifier = _parse_table_identifier(args.table)
 
     # Parse partition specs
     partition_strings = args.partition
@@ -1284,14 +1243,7 @@ def _open_schema_table(args):
     from pypaimon.cli.cli import load_catalog_config, create_catalog
     
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2 or not all(parts):
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
     
     try:
         # Load catalog configuration
@@ -1302,7 +1254,7 @@ def _open_schema_table(args):
         catalog = create_catalog(config)
         
         # Get table
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
         return table
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
@@ -1358,12 +1310,7 @@ def _open_snapshot_manager(args):
     from pypaimon.table.file_store_table import FileStoreTable
     
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2 or not all(parts):
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
+    table_identifier = _parse_table_identifier(args.table)
     
     try:
         # Load catalog configuration

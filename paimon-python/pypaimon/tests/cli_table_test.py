@@ -2913,6 +2913,76 @@ class CliTableTest(unittest.TestCase):
                 # argparse rejects the missing mutually-exclusive group.
                 self.assertNotEqual(ctx.exception.code, 0)
 
+    def test_cli_table_invalid_identifiers(self):
+        """All table commands reject malformed database.table identifiers consistently."""
+        invalid_identifiers = (
+            'db',
+            '.t',
+            'db.',
+            ' .t',
+            'db. ',
+            'db.t.extra',
+            'test_db. $snapshots',
+            'test_db.$snapshots',
+            'test_db.users$',
+            'test_db.users$branch_',
+            'test_db.users$ ',
+            'test_db.users$branch_ ',
+            'test_db.` `',
+            'test_db.``',
+            '` `.t',
+            '``.t',
+            'test_db.` `$snapshots',
+            'test_db.`unclosed',
+            '`a`.`b`.`c`',
+            'test_db.`a`.',
+        )
+        commands = (
+            lambda ident: ('read', ident),
+            lambda ident: ('explain', ident),
+            lambda ident: ('get', ident),
+            lambda ident: ('list-schemas', ident),
+            lambda ident: ('snapshot', ident),
+            lambda ident: ('list-snapshots', ident),
+            lambda ident: ('list-manifests', ident),
+            lambda ident: ('list-files', ident),
+            lambda ident: ('rollback', ident, '--snapshot-id', '1'),
+            lambda ident: ('create', ident, '--schema', 'schema.json'),
+            lambda ident: ('import', ident, '--input', 'data.json'),
+            lambda ident: ('drop', ident),
+            lambda ident: ('rename', ident, 'test_db.target'),
+            lambda ident: ('rename', 'test_db.users', ident),
+            lambda ident: ('alter', ident, 'set-option', '-k', 'k', '-v', 'v'),
+            lambda ident: ('list-partitions', ident),
+            lambda ident: ('drop-partition', ident, '--partition', 'dt=2024-01-01'),
+            lambda ident: ('full-text-search', ident, '--column', 'c', '--query', 'q'),
+        )
+        for make_args in commands:
+            for table in invalid_identifiers:
+                argv = make_args(table)
+                with self.subTest(argv=argv):
+                    out, err, code = self._run_table_command(*argv)
+                    self.assertEqual(('', 1), (out, code))
+                    self.assertIn("Expected format: 'database.table'", err)
+                    self.assertIn(table, err)
+
+    def test_cli_table_quoted_identifiers(self):
+        """Quoted blank/empty names fail before catalog lookup, while valid quoted names work."""
+        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+
+        with patch.object(FileSystemCatalog, 'get_table', side_effect=AssertionError('catalog lookup')):
+            for command, ident in (('get', 'test_db.` `'), ('get', 'test_db.``'),
+                                   ('read', 'test_db. $snapshots')):
+                with self.subTest(command=command, ident=ident):
+                    out, err, code = self._run_table_command(command, ident, '-f', 'json')
+                    self.assertEqual(('', 1), (out, code))
+                    self.assertIn(f"Invalid table identifier '{ident}'", err)
+                    self.assertIn("Expected format: 'database.table'", err)
+
+        out = self._run_table_command_success('get', '`test_db`.`users`')
+        payload = json.loads(out)
+        self.assertEqual([field['name'] for field in payload['fields']], ['id', 'name', 'age', 'city'])
+
 
 if __name__ == '__main__':
     unittest.main()
