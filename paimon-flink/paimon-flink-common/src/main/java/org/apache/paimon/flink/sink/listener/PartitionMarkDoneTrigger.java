@@ -47,6 +47,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static org.apache.paimon.CoreOptions.PARTITION_MARK_DONE_TIME_ZONE;
 import static org.apache.paimon.CoreOptions.PARTITION_MARK_DONE_WHEN_END_INPUT;
 import static org.apache.paimon.flink.FlinkConnectorOptions.PARTITION_IDLE_TIME_TO_DONE;
 import static org.apache.paimon.flink.FlinkConnectorOptions.PARTITION_TIME_INTERVAL;
@@ -63,6 +64,7 @@ public class PartitionMarkDoneTrigger {
 
     private final State state;
     private final PartitionTimeExtractor timeExtractor;
+    private final String watermarkTimeZone;
     // can be null when markDoneWhenEndInput is true
     @Nullable private final Long timeInterval;
     // can be null when markDoneWhenEndInput is true
@@ -94,9 +96,29 @@ public class PartitionMarkDoneTrigger {
             long currentTimeMillis,
             boolean markDoneWhenEndInput)
             throws Exception {
+        this(
+                state,
+                timeExtractor,
+                timeInterval,
+                idleTime,
+                currentTimeMillis,
+                markDoneWhenEndInput,
+                PARTITION_MARK_DONE_TIME_ZONE.defaultValue());
+    }
+
+    private PartitionMarkDoneTrigger(
+            State state,
+            PartitionTimeExtractor timeExtractor,
+            @Nullable Duration timeInterval,
+            @Nullable Duration idleTime,
+            long currentTimeMillis,
+            boolean markDoneWhenEndInput,
+            String watermarkTimeZone)
+            throws Exception {
         this.pendingPartitions = new HashMap<>();
         this.state = state;
         this.timeExtractor = timeExtractor;
+        this.watermarkTimeZone = watermarkTimeZone;
         this.timeInterval = timeInterval == null ? null : timeInterval.toMillis();
         this.idleTime = idleTime == null ? null : idleTime.toMillis();
         this.markDoneWhenEndInput = markDoneWhenEndInput;
@@ -157,11 +179,10 @@ public class PartitionMarkDoneTrigger {
             }
 
             if (watermarkEnabled) {
-                // watermark should be compared as UTC time
                 partitionStartTime =
                         partitionLocalDateTimeOpt
                                 .get()
-                                .atZone(ZoneId.of("UTC"))
+                                .atZone(ZoneId.of(watermarkTimeZone))
                                 .toInstant()
                                 .toEpochMilli();
             } else {
@@ -265,6 +286,8 @@ public class PartitionMarkDoneTrigger {
                         coreOptions.partitionTimestampFormatter()),
                 options.get(PARTITION_TIME_INTERVAL),
                 options.get(PARTITION_IDLE_TIME_TO_DONE),
-                options.get(PARTITION_MARK_DONE_WHEN_END_INPUT));
+                System.currentTimeMillis(),
+                options.get(PARTITION_MARK_DONE_WHEN_END_INPUT),
+                options.get(PARTITION_MARK_DONE_TIME_ZONE));
     }
 }

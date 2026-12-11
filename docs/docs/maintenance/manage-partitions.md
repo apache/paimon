@@ -209,6 +209,10 @@ By default, Flink will use process time as idle time to trigger partition mark d
 trigger partition mark done. This will make the partition mark done time more accurate when data is delayed. You can
 enable this by setting `'partition.mark-done-action.mode' = 'watermark'`.
 
+In watermark mode, `'partition.mark-done-action.time-zone'` controls how Flink converts a
+partition's date and time to an epoch timestamp before calculating its end time. The option
+defaults to `UTC`. Processing-time mode uses the JVM default time zone.
+
 ### Batch Mark Done
 
 For batch mode, you can trigger partition mark done when end input by setting `'partition.end-input-to-done'='true'`,

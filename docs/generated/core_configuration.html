@@ -1453,6 +1453,12 @@ For an internal format table in a REST catalog, it also makes the catalog own th
             <td>Mark done action will reports the partition to the remote http server, this can only be used by http-report partition mark done action.</td>
         </tr>
         <tr>
+            <td><h5>partition.mark-done-action.time-zone</h5></td>
+            <td style="word-wrap: break-word;">"UTC"</td>
+            <td>String</td>
+            <td>The time zone used to interpret partition dates and times for Flink partition mark done in watermark mode, such as 'Asia/Shanghai'.</td>
+        </tr>
+        <tr>
             <td><h5>partition.sink-strategy</h5></td>
             <td style="word-wrap: break-word;">NONE</td>
             <td><p>Enum</p></td>

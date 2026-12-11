@@ -2046,6 +2046,13 @@ public class CoreOptions implements Serializable {
                                             "Both can be configured at the same time: 'done-partition,success-file,mark-event,custom'.")
                                     .build());
 
+    public static final ConfigOption<String> PARTITION_MARK_DONE_TIME_ZONE =
+            key("partition.mark-done-action.time-zone")
+                    .stringType()
+                    .defaultValue("UTC")
+                    .withDescription(
+                            "The time zone used to interpret partition dates and times for Flink partition mark done in watermark mode, such as 'Asia/Shanghai'.");
+
     public static final ConfigOption<String> PARTITION_MARK_DONE_CUSTOM_CLASS =
             key("partition.mark-done-action.custom.class")
                     .stringType()
