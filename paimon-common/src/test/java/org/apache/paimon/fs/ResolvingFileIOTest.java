@@ -39,6 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -223,5 +224,22 @@ public class ResolvingFileIOTest {
         assertSame(marker, resolvingFileIO.listStatusIterative(tableRoot));
         // the interface default would construct its own iterator backed by listStatus
         verify(delegate, never()).listStatus(any());
+    }
+
+    @Test
+    public void testOverwriteMethodsReachResolvedOverrides() throws IOException {
+        FileIO delegate = mock(FileIO.class);
+        FileIOLoader loader = mock(FileIOLoader.class);
+        when(loader.load(any())).thenReturn(delegate);
+        when(loader.getScheme()).thenReturn("oss");
+        resolvingFileIO.configure(CatalogContext.create(new Options(), loader, null));
+        Path target = new Path("oss://bucket/table/snapshot/LATEST");
+
+        resolvingFileIO.overwriteFileUtf8(target, "content");
+        resolvingFileIO.overwriteHintFile(target, "hint");
+
+        verify(delegate).overwriteFileUtf8(target, "content");
+        verify(delegate).overwriteHintFile(target, "hint");
+        verify(delegate, never()).newOutputStream(any(), anyBoolean());
     }
 }

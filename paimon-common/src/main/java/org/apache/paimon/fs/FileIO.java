@@ -23,6 +23,7 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.fs.hadoop.HadoopFileIOLoader;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.utils.FileIOUtils;
 
 import org.apache.commons.io.IOUtils;
 import org.slf4j.Logger;
@@ -36,7 +37,6 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.InterruptedIOException;
-import java.io.OutputStreamWriter;
 import java.io.Serializable;
 import java.net.URI;
 import java.nio.channels.ClosedByInterruptException;
@@ -419,11 +419,7 @@ public interface FileIO extends Serializable, Closeable {
     }
 
     default void writeFile(Path path, String content, boolean overwrite) throws IOException {
-        try (PositionOutputStream out = newOutputStream(path, overwrite)) {
-            OutputStreamWriter writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);
-            writer.write(content);
-            writer.flush();
-        }
+        FileIOUtils.writeUtf8AndClose(newOutputStream(path, overwrite), content);
     }
 
     /**
@@ -431,30 +427,7 @@ public interface FileIO extends Serializable, Closeable {
      * implementations.
      */
     default void overwriteFileUtf8(Path path, String content) throws IOException {
-        // Some FileIO implementations (e.g. HDFS) rethrow the exact same exception instance from
-        // close() that was already thrown from write(), which makes the try-with-resources
-        // suppression mechanism fail with "Self-suppression not permitted". Therefore close the
-        // stream manually and only add suppressed exceptions that differ from the primary one.
-        IOException primaryException = null;
-        PositionOutputStream out = newOutputStream(path, true);
-        try {
-            OutputStreamWriter writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);
-            writer.write(content);
-            writer.flush();
-        } catch (IOException e) {
-            primaryException = e;
-            throw e;
-        } finally {
-            try {
-                out.close();
-            } catch (IOException closeException) {
-                if (primaryException == null) {
-                    throw closeException;
-                } else if (primaryException != closeException) {
-                    primaryException.addSuppressed(closeException);
-                }
-            }
-        }
+        FileIOUtils.writeUtf8AndClose(newOutputStream(path, true), content);
     }
 
     /**

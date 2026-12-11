@@ -55,6 +55,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -137,6 +138,90 @@ public class DataEvolutionMaterializedTableRefreshTest {
     void tearDown() throws Exception {
         LostCommitResponse.FAIL_NEXT.set(false);
         catalog.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"source", "target"})
+    void testReadScopeRejectsPrimaryKeyTables(String role) throws Exception {
+        FileStoreTable primaryKeyTable =
+                createTable(
+                        "primary_key",
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT().notNull())
+                                .primaryKey("id")
+                                .option(CoreOptions.BUCKET.key(), "1"));
+
+        assertThatThrownBy(
+                        () ->
+                                DataEvolutionMaterializedTableRefresh.validateReadScope(
+                                        primaryKeyTable, role))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("The materialized table %s must be an append-only table.", role);
+    }
+
+    @Test
+    void testQueryRefreshRejectsPrimaryKeySourceWithTableTypeDiagnostic() throws Exception {
+        FileStoreTable primaryKeyTable =
+                createTable(
+                        "primary_key_source",
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT().notNull())
+                                .primaryKey("id")
+                                .option(CoreOptions.BUCKET.key(), "1"));
+
+        assertThatThrownBy(
+                        () ->
+                                new DataEvolutionMaterializedQueryRefresh(
+                                        target,
+                                        Collections.singletonList(
+                                                new DataEvolutionMaterializedQueryRefresh.Source(
+                                                        primaryKeyTable,
+                                                        Collections.singletonList("id")))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("The materialized table source must be an append-only table.");
+    }
+
+    @Test
+    void testReadScopeDistinguishesAppendTablesFromMultipleBranches() throws Exception {
+        FileStoreTable appendTable =
+                createTable("append_events", Schema.newBuilder().column("id", DataTypes.INT()));
+        DataEvolutionMaterializedTableRefresh.validateReadScope(appendTable, "source");
+        DataEvolutionMaterializedTableRefresh.validateReadScope(source, "source");
+
+        FileStoreTable fallbackSource =
+                appendTable.copy(
+                        new Options().set(CoreOptions.SCAN_FALLBACK_BRANCH, "fallback").toMap());
+        assertThatThrownBy(
+                        () ->
+                                DataEvolutionMaterializedTableRefresh.validateReadScope(
+                                        fallbackSource, "source"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("The materialized table source must read a single branch.");
+    }
+
+    @Test
+    void testQueryRefreshRejectsCatalogLoadedFallbackSourceWithBranchDiagnostic() throws Exception {
+        FileStoreTable appendTable =
+                createTable("fallback_events", Schema.newBuilder().column("id", DataTypes.INT()));
+        appendTable.createBranch("fallback");
+        Identifier identifier = Identifier.create("db", "fallback_events");
+        catalog.alterTable(
+                identifier,
+                SchemaChange.setOption(CoreOptions.SCAN_FALLBACK_BRANCH.key(), "fallback"),
+                false);
+        FileStoreTable reloaded = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(reloaded).isInstanceOf(FallbackReadFileStoreTable.class);
+
+        assertThatThrownBy(
+                        () ->
+                                new DataEvolutionMaterializedQueryRefresh(
+                                        target,
+                                        Collections.singletonList(
+                                                new DataEvolutionMaterializedQueryRefresh.Source(
+                                                        reloaded,
+                                                        Collections.singletonList("id")))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("The materialized table source must read a single branch.");
     }
 
     @Test

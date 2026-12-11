@@ -17,6 +17,7 @@
 
 import json
 import logging
+import random
 import time
 import urllib.parse
 from abc import ABC, abstractmethod
@@ -25,6 +26,7 @@ from typing import Callable, Dict, Optional, Type, TypeVar
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3 import Retry
+from urllib3.exceptions import InvalidHeader, ProtocolError, ReadTimeoutError
 
 from pypaimon.api.api_response import ErrorResponse
 from pypaimon.api.rest_exception import (AlreadyExistsException,
@@ -155,32 +157,22 @@ class ExponentialRetry:
 
     @staticmethod
     def __create_retry_strategy(max_retries: int) -> Retry:
-        # Aligned with the Java client's retry triggers:
-        # - only 429 / 503 responses are retried; 502 / 504 are not,
-        #   because by then the gateway has consumed the request's
-        #   signature nonce, and retrying with the same signed headers is
-        #   rejected with "Specified signature nonce was used already"
-        # - read errors (including read timeouts) are not retried for the
-        #   same reason: the request has likely reached the server
-        # - connect failures are intentionally non-retriable: a connect
-        #   error usually means the host is wrong or the listener is down,
-        #   and burning the budget on it just delays the failure.
+        # Keep native retries limited to the existing 429 / 503 status policy.
+        # GET retries run in HttpClient to regenerate signatures. Transport
+        # retries stay disabled here to avoid reusing headers or stacking budgets.
         retry_kwargs = {
             'total': max_retries,
             'read': 0,
             'connect': 0,
+            # allowed_methods does not guard TLS and other transport errors.
+            'other': 0,
             'status': max_retries,
             'backoff_factor': 1,
             'status_forcelist': [429, 503],
             'raise_on_status': False,
             'raise_on_redirect': False,
+            'allowed_methods': ["HEAD", "PUT", "DELETE", "TRACE", "OPTIONS"],
         }
-        retry_methods = ["GET", "HEAD", "PUT", "DELETE", "TRACE", "OPTIONS"]
-        retry_instance = Retry()
-        if hasattr(retry_instance, 'allowed_methods'):
-            retry_kwargs['allowed_methods'] = retry_methods
-        else:
-            retry_kwargs['method_whitelist'] = retry_methods
         return Retry(**retry_kwargs)
 
 
@@ -291,6 +283,9 @@ class HttpClient(RESTClient):
     _CONNECT_TIMEOUT_SECONDS = 180
     _READ_TIMEOUT_SECONDS = 180
     _MAX_RETRIES = 5
+    _RETRYABLE_GET_STATUSES = (429, 502, 503, 504)
+    # Total backoff wait, including jitter; excludes time spent in requests.
+    _MAX_RETRY_WAIT_SECONDS = 64
 
     def __init__(self, uri: str, user_agent_value: Optional[str] = None):
         self.logger = logging.getLogger(self.__class__.__name__)
@@ -321,21 +316,21 @@ class HttpClient(RESTClient):
 
     def get(self, path: str, response_type: Type[T],
             rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
-        auth_headers = _get_headers(path, "GET", {}, "", rest_auth_function)
         url = self._get_request_url(path, None)
 
-        return self._execute_request("GET", url, headers=auth_headers,
-                                     response_type=response_type)
+        return self._execute_request(
+            "GET", url, response_type=response_type,
+            headers_factory=lambda: _get_headers(path, "GET", {}, "", rest_auth_function))
 
     def get_with_params(self, path: str, query_params: Dict[str, str],
                         response_type: Type[T],
                         rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
                         *, preserve_encoded_dots: bool = False) -> T:
-        auth_headers = _get_headers(path, "GET", query_params, None, rest_auth_function)
         url = self._get_request_url(path, query_params)
-        return self._execute_request("GET", url, headers=auth_headers,
-                                     response_type=response_type,
-                                     encoded_dot_path=path if preserve_encoded_dots else None)
+        return self._execute_request(
+            "GET", url, response_type=response_type,
+            encoded_dot_path=path if preserve_encoded_dots else None,
+            headers_factory=lambda: _get_headers(path, "GET", query_params, None, rest_auth_function))
 
     def post(self, path: str, body: RESTRequest,
              rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]]) -> T:
@@ -398,12 +393,26 @@ class HttpClient(RESTClient):
     def get_uri(self) -> str:
         return self.uri
 
+    @staticmethod
+    def _retry_delay(attempt: int, retry_after: Optional[str], remaining_wait: float) -> Optional[float]:
+        delay = min(2 ** attempt, 64)
+        if retry_after:
+            try:
+                # Zero or expired Retry-After still uses backoff to avoid busy retries.
+                delay = Retry().parse_retry_after(retry_after) or delay
+            except (InvalidHeader, ValueError, OverflowError):
+                pass
+        if delay > remaining_wait:
+            return None
+        return delay + random.uniform(0, min(delay * 0.1, remaining_wait - delay))
+
     def _execute_request(self, method: str, url: str,
                          data: Optional[str] = None,
                          headers: Optional[Dict[str, str]] = None,
                          response_type: Optional[Type[T]] = None,
                          encoded_dot_path: Optional[str] = None,
-                         expected_status: Optional[int] = None) -> T:
+                         expected_status: Optional[int] = None,
+                         headers_factory: Optional[Callable[[], Dict[str, str]]] = None) -> T:
         try:
             start_time = int(time.time() * 1_000_000_000)
             payload = data.encode('utf-8') if data else None
@@ -416,21 +425,80 @@ class HttpClient(RESTClient):
                     for offset, segment in enumerate(reversed(encoded_dot_path.split('/')), start=1)
                     if segment in ('%2E', '%2E%2E')
                 }
-            if encoded_dot_segments:
-                prepared = self.session.prepare_request(requests.Request(method, url, headers=headers, data=payload))
-                prepared_url = urllib.parse.urlsplit(prepared.url)
-                segments = prepared_url.path.split('/')
-                # Requests unescapes encoded dots. Restore only the signed resource segments,
-                # counting from the end so normalization of the base URI remains intact.
-                for offset, segment in encoded_dot_segments.items():
-                    segments[-offset] = segment
-                prepared.url = prepared_url._replace(path='/'.join(segments)).geturl()
-                settings = self.session.merge_environment_settings(prepared.url, {}, None, None, None)
-                response = self.session.send(prepared, timeout=self._timeout,
-                                             allow_redirects=allow_redirects, **settings)
-            else:
-                response = self.session.request(method=method, url=url, data=payload, headers=headers,
-                                                timeout=self._timeout, allow_redirects=allow_redirects)
+            retries = self._MAX_RETRIES if method == "GET" and headers_factory is not None else 0
+            connect_retries = 0
+            remaining_wait = self._MAX_RETRY_WAIT_SECONDS
+            for attempt in range(retries + 1):
+                if headers_factory is not None:
+                    headers = headers_factory()
+                response = None
+                response_body_complete = False
+                last_error = None
+                retry_count, retry_limit = attempt + 1, retries
+                try:
+                    if encoded_dot_segments:
+                        prepared = self.session.prepare_request(
+                            requests.Request(method, url, headers=headers, data=payload))
+                        prepared_url = urllib.parse.urlsplit(prepared.url)
+                        segments = prepared_url.path.split('/')
+                        # Requests unescapes encoded dots. Restore only the signed resource segments,
+                        # counting from the end so normalization of the base URI remains intact.
+                        for offset, segment in encoded_dot_segments.items():
+                            segments[-offset] = segment
+                        prepared.url = prepared_url._replace(path='/'.join(segments)).geturl()
+                        settings = self.session.merge_environment_settings(
+                            prepared.url, {}, method == "GET", None, None)
+                        response = self.session.send(prepared, timeout=self._timeout,
+                                                     allow_redirects=allow_redirects, **settings)
+                    else:
+                        response = self.session.request(method=method, url=url, data=payload, headers=headers,
+                                                        timeout=self._timeout, allow_redirects=allow_redirects,
+                                                        stream=method == "GET")
+                    if method == "GET":
+                        # urllib3 1.x otherwise accepts a truncated Content-Length body.
+                        if response.raw is not None:
+                            response.raw.enforce_content_length = True
+                        _ = response.content
+                    response_body_complete = True
+                except (requests.ConnectionError, requests.Timeout,
+                        requests.exceptions.ChunkedEncodingError) as error:
+                    last_error = error
+                    if response is not None:
+                        response.close()
+                        if not response.ok and response.status_code not in self._RETRYABLE_GET_STATUSES:
+                            break
+                    if attempt == retries or isinstance(error, (requests.ConnectTimeout, requests.exceptions.SSLError,
+                                                                requests.exceptions.ProxyError)):
+                        if response is not None and not response.ok:
+                            break
+                        raise
+                    connect_error = response is None and isinstance(error, requests.ConnectionError) and not (
+                        error.args and isinstance(error.args[0], (ProtocolError, ReadTimeoutError)))
+                    if connect_error:
+                        if connect_retries == 2:
+                            raise
+                        delay = random.uniform(0.1, 0.2) * (2 ** connect_retries)
+                        connect_retries += 1
+                        retry_count, retry_limit = connect_retries, 2
+                    else:
+                        retry_after = response.headers.get('Retry-After') if response is not None else None
+                        delay = self._retry_delay(attempt, retry_after, remaining_wait)
+                else:
+                    if attempt == retries or response.status_code not in self._RETRYABLE_GET_STATUSES:
+                        break
+                    retry_after = response.headers.get('Retry-After')
+                    response.close()
+                    delay = self._retry_delay(attempt, retry_after, remaining_wait)
+                if delay is None or delay > remaining_wait:
+                    # Keep the received HTTP error's type, body and request ID.
+                    if response is not None and not response.ok:
+                        break
+                    raise RESTException("REST GET retry wait budget exceeded", cause=last_error)
+                remaining_wait -= delay
+                reason = type(last_error).__name__ if last_error is not None else 'HTTP {}'.format(response.status_code)
+                self.logger.warning("Retrying REST GET %s (%d/%d): %s; waiting %.3fs",
+                                    urllib.parse.urlsplit(url).path, retry_count, retry_limit, reason, delay)
+                time.sleep(delay)
             duration_ms = (int(time.time() * 1_000_000_000) - start_time) // 1_000_000
             response_request_id = response.headers.get(self.REQUEST_ID_KEY, self.DEFAULT_REQUEST_ID)
 
@@ -442,7 +510,7 @@ class HttpClient(RESTClient):
                 response.status_code,
                 duration_ms
             )
-            response_body_str = response.text if response.text else None
+            response_body_str = response.text if response_body_complete and response.text else None
 
             if not response.ok:
                 error = _parse_error_response(response_body_str, response.status_code)

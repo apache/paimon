@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options.core_options import CoreOptions, MergeEngine
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.json_util import json_field
 from pypaimon.schema.data_types import (
@@ -30,6 +30,7 @@ from pypaimon.schema.data_types import (
     is_blob_file_field,
 )
 from pypaimon.schema.schema import Schema
+from pypaimon.table.special_fields import SpecialFields
 
 
 @dataclass
@@ -110,7 +111,8 @@ class TableSchema:
     ) -> List[DataField]:
         """Return fields physically stored in a data file.
 
-        A null ``write_cols`` normally represents the full schema. For a
+        A null ``write_cols`` normally represents the full value schema,
+        including sparse-update metadata when enabled. For a
         data-evolution schema which enables compact metadata and has dedicated
         BLOB or vector fields, it represents every non-dedicated field instead.
         Dedicated files retain explicit write columns.
@@ -124,6 +126,8 @@ class TableSchema:
             ]
 
         core_options = CoreOptions.from_dict(self.options)
+        if self.primary_keys and core_options.merge_engine() == MergeEngine.SPARSE_UPDATE:
+            return list(self.fields) + [SpecialFields.SPARSE_UPDATE]
         if (
             not core_options.data_evolution_enabled(False)
             or not core_options.data_evolution_write_cols_optimization_enabled(False)

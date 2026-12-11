@@ -49,8 +49,10 @@ public class DefaultGlobalIndexTopoBuilderTest {
     }
 
     @Test
-    void testBitmapUsesSortedTopologyBuilder() {
+    void testBitmapAndRTreeUseSortedTopologyBuilder() {
         assertThat(GlobalIndexTopologyBuilderUtils.createTopoBuilder("bitmap", new Options()))
+                .isInstanceOf(SortedIndexTopoBuilder.class);
+        assertThat(GlobalIndexTopologyBuilderUtils.createTopoBuilder("rtree", new Options()))
                 .isInstanceOf(SortedIndexTopoBuilder.class);
     }
 
