@@ -240,6 +240,33 @@ paimon table alter mydb.users alter-column -n age -t BIGINT -c 'User age in year
 paimon table alter mydb.users update-comment -c "Updated user information table"
 ```
 
+## Table Drop Partition
+
+Drop one or more partitions from a partitioned table. Each command commits one `OVERWRITE` snapshot that removes the matching partitions. Filesystem and REST catalogs support this command.
+
+```shell
+paimon table drop-partition mydb.orders --partition dt=2024-01-02,region=us
+```
+
+**Options:**
+
+- `--partition, -p`: Partition spec in `key1=value1,key2=value2` format - **Required**. Repeat it to drop several partitions. A spec that names only some partition keys, such as `dt=2024-01-01`, drops every partition with those values.
+
+**Examples:**
+
+```shell
+# Drop one partition
+paimon table drop-partition mydb.orders --partition dt=2024-01-02,region=us
+
+# Drop several partitions in one commit
+paimon table drop-partition mydb.orders -p dt=2024-01-01,region=us -p dt=2024-01-03,region=eu
+```
+
+Output:
+```
+Successfully dropped partition(s) [dt=2024-01-01,region=us; dt=2024-01-03,region=eu] from table 'mydb.orders'.
+```
+
 ## Table Drop
 
 Drop a table from the catalog. This will permanently delete the table and all its data.

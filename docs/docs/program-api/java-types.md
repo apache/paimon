@@ -68,17 +68,21 @@ See [Data Types](../concepts/data-types) for logical type definitions and additi
 Construct a `PredicateBuilder` from `table.rowType()`. Field indexes refer to the original table
 schema, even when the read uses projection.
 
-| SQL predicate | `PredicateBuilder` method |
-| --- | --- |
-| `AND`, `OR` | `and`, `or` |
-| `IS NULL`, `IS NOT NULL` | `isNull`, `isNotNull` |
-| `IN`, `NOT IN` | `in`, `notIn` |
-| `=`, `<>` | `equal`, `notEqual` |
-| `<`, `<=` | `lessThan`, `lessOrEqual` |
-| `>`, `>=` | `greaterThan`, `greaterOrEqual` |
-| `BETWEEN` | `between` |
-| `LIKE` | `like` |
-| Array membership | `arrayContains` |
+| SQL predicate                        | `PredicateBuilder` method                            |
+| ------------------------------------ | ---------------------------------------------------- |
+| `AND`, `OR`                          | `and`, `or`                                          |
+| `IS NULL`, `IS NOT NULL`             | `isNull`, `isNotNull`                                |
+| `IN`, `NOT IN`                       | `in`, `notIn`                                        |
+| `=`, `<>`                            | `equal`, `notEqual`                                  |
+| `<`, `<=`                            | `lessThan`, `lessOrEqual`                            |
+| `>`, `>=`                            | `greaterThan`, `greaterOrEqual`                      |
+| `BETWEEN`                            | `between`                                            |
+| `LIKE`, `NOT LIKE`                   | `like`, `notLike`                                    |
+| NaN check                            | `isNaN`                                              |
+| String prefix, suffix, and substring | `startsWith`, `endsWith`, `contains`                 |
+| Array membership                     | `arrayContains`, `arraysOverlap`, `arrayContainsAll` |
+| Geometry bounding-box intersection   | `bboxIntersects`                                     |
+| Constant `TRUE`, `FALSE`             | `alwaysTrue`, `alwaysFalse`                          |
 
 ```java
 import org.apache.paimon.data.BinaryString;
@@ -90,6 +94,10 @@ Predicate filter = PredicateBuilder.and(
         builder.equal(0, BinaryString.fromString("Alice")),
         builder.greaterOrEqual(1, 12));
 ```
+
+For `tags ARRAY<ROW<id BIGINT>>`, use `builder.arrayContains("tags.id", 123L)`.
+`arraysOverlap` and `arrayContainsAll` accept the same paths.
+Separate predicates may match different array elements.
 
 Pass predicates to `ReadBuilder.withFilter`. Enable `TableRead.executeFilter()` when the reader
 must also evaluate them per row; pruning alone can return candidate rows that do not match.

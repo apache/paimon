@@ -26,10 +26,12 @@ import org.apache.paimon.utils.Preconditions;
 import org.apache.flink.api.java.tuple.Tuple2;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.StringUtils.toLowerCaseIfNeed;
@@ -93,6 +95,45 @@ public class ComputedColumnUtils {
         }
 
         return computedColumns;
+    }
+
+    /**
+     * Rejects computed columns that read metadata for targets with primary keys, and marks all
+     * computed columns so that a later fallback to a metadata value fails when records are parsed.
+     *
+     * <p>{@code sourceFields} are the fields of the target that exist before computed columns and
+     * metadata columns are appended. A reference that matches both a source field and a metadata
+     * column is resolved from the source field and is accepted.
+     */
+    public static void validateMetadataComputedColumns(
+            List<ComputedColumn> computedColumns,
+            List<String> targetPrimaryKeys,
+            List<DataField> sourceFields,
+            CdcMetadataConverter[] metadataConverters,
+            boolean caseSensitive) {
+        if (targetPrimaryKeys.isEmpty()) {
+            return;
+        }
+
+        Set<String> metadataNames =
+                Arrays.stream(metadataConverters)
+                        .map(converter -> toLowerCaseIfNeed(converter.columnName(), caseSensitive))
+                        .collect(Collectors.toSet());
+        Set<String> availableFields =
+                sourceFields.stream()
+                        .map(field -> toLowerCaseIfNeed(field.name(), caseSensitive))
+                        .collect(Collectors.toSet());
+        for (ComputedColumn column : computedColumns) {
+            column.disallowMetadataReferences();
+            String reference = column.fieldReference();
+            if (reference != null) {
+                String name = toLowerCaseIfNeed(reference, caseSensitive);
+                if (metadataNames.contains(name) && !availableFields.contains(name)) {
+                    column.checkMetadataReferenceAllowed();
+                }
+            }
+            availableFields.add(toLowerCaseIfNeed(column.columnName(), caseSensitive));
+        }
     }
 
     private static LinkedHashMap<String, Tuple2<String, String[]>> sortComputedColumnArgs(

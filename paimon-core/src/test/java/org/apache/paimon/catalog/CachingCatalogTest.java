@@ -499,6 +499,30 @@ class CachingCatalogTest extends CatalogTestBase {
         assertThat(wrappedCatalog.tableCache().asMap()).doesNotContainKey(tableIdent);
     }
 
+    @Test
+    public void testInvalidateTablePropagatesThroughChainedCachingCatalogs() throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        CachingCatalog inner = new CachingCatalog(wrapped, new Options());
+        CachingCatalog outer = new CachingCatalog(inner, new Options());
+        Identifier identifier = Identifier.create("db", "t");
+        Table original = Mockito.mock(Table.class);
+        Table refreshed = Mockito.mock(Table.class);
+        when(wrapped.getTable(identifier)).thenReturn(original, refreshed);
+
+        assertThat(outer.getTable(identifier)).isSameAs(original);
+        assertThat(inner.tableCache().asMap()).containsKey(identifier);
+
+        outer.invalidateTable(identifier);
+
+        assertThat(outer.tableCache().asMap()).doesNotContainKey(identifier);
+        assertThat(inner.tableCache().asMap()).doesNotContainKey(identifier);
+        Mockito.verify(wrapped).invalidateTable(identifier);
+        Mockito.verify(wrapped).getTable(identifier);
+        Mockito.verifyNoMoreInteractions(wrapped);
+        assertThat(outer.getTable(identifier)).isSameAs(refreshed);
+        Mockito.verify(wrapped, Mockito.times(2)).getTable(identifier);
+    }
+
     public static Identifier[] sysTables(Identifier tableIdent) {
         return SystemTableLoader.SYSTEM_TABLES.stream()
                 .map(type -> Identifier.fromString(tableIdent.getFullName() + "$" + type))

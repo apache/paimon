@@ -27,6 +27,7 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
+import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.core.execution.SavepointFormatType;
@@ -55,6 +56,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.flink.action.MultiTablesSinkMode.COMBINED;
 import static org.apache.paimon.flink.action.MultiTablesSinkMode.DIVIDED;
+import static org.apache.paimon.testutils.assertj.PaimonAssertions.anyCauseMatches;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -1364,6 +1366,228 @@ public class MySqlSyncDatabaseActionITCase extends MySqlActionITCaseBase {
         assertThat(action.catalogConfig()).containsEntry("catalog-key", "catalog-value");
         assertThat(action.tableConfig())
                 .containsExactlyEntriesOf(Collections.singletonMap("table-key", "table-value"));
+    }
+
+    @Test
+    @Timeout(60)
+    public void testMetadataColumnNamedLikePhysicalColumnRejectedBeforeCreatingTables()
+            throws Exception {
+        // The metadata_column_collision database is created by mysql/sync_database_setup.sql.
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "metadata_column_collision");
+
+        // The parser would overwrite the physical column with the metadata value, so the
+        // collision must be rejected before any table is created.
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMetadataColumn(Collections.singletonList("database_name"))
+                        .build();
+
+        assertThatThrownBy(() -> action.withStreamExecutionEnvironment(env).build())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("duplicate columns")
+                .hasMessageContaining("database_name");
+        assertTableNotExists("t1");
+    }
+
+    @Test
+    @Timeout(60)
+    public void testMetadataComputedColumnRejectedBeforeCreatingTables() throws Exception {
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "metadata");
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMetadataColumn(Collections.singletonList("op_ts"))
+                        .withComputedColumnArgs(
+                                Collections.singletonList("dt=date_format(op_ts,yyyy-MM-dd)"))
+                        .withPartitionKeys("dt")
+                        .build();
+
+        // MySQL tables have primary keys, and op_ts differs between the insert and the delete
+        // of a row, so dt must not become a key or a partition.
+        assertThatThrownBy(() -> action.withStreamExecutionEnvironment(env).build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Computed column 'dt'")
+                .hasMessageContaining("only supported for append-only tables");
+        assertTableNotExists("t1", "t2");
+    }
+
+    @Test
+    @Timeout(60)
+    public void testMetadataComputedColumnInCreatedTableSchema() throws Exception {
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "metadata");
+        Map<String, String> tableConfig = getBasicTableConfig();
+        // Bucketed append tables need a fixed bucket number and a bucket-key; dynamic bucket
+        // (bucket = -1) does not support bucket-key.
+        tableConfig.put("bucket", "1");
+        tableConfig.put("bucket-key", "k");
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withTableConfig(tableConfig)
+                        .withMetadataColumn(Collections.singletonList("op_ts"))
+                        .withComputedColumnArgs(
+                                Collections.singletonList("dt=date_format(op_ts,yyyy-MM-dd)"))
+                        .withPartitionKeys("dt")
+                        .build();
+        action.syncPKeysFromSourceSchema(false);
+
+        action.withStreamExecutionEnvironment(env).build();
+
+        for (String tableName : Arrays.asList("t1", "t2")) {
+            FileStoreTable table =
+                    (FileStoreTable) catalog.getTable(new Identifier(database, tableName));
+            // DML records of MySQL carry no schema, so dt must exist right after creation.
+            assertThat(table.schema().fieldNames()).containsExactly("k", "v1", "dt", "op_ts");
+            assertThat(table.partitionKeys()).containsExactly("dt");
+            assertThat(table.primaryKeys()).isEmpty();
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    public void testMetadataColumnNamedLikePhysicalColumnRejectedInCombinedMode() throws Exception {
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "metadata_column_collision_combined");
+
+        // Guard against leftovers of a previous run in the same container.
+        try (Statement statement = getStatement()) {
+            statement.execute("USE metadata_column_collision_combined");
+            statement.executeUpdate("DROP TABLE IF EXISTS t_collision");
+        }
+
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMode(COMBINED.configString())
+                        // Combined sink requires a fixed bucket mode.
+                        .withTableConfig(getBasicTableConfig())
+                        .withMetadataColumn(Collections.singletonList("database_name"))
+                        .build();
+
+        JobClient jobClient = runActionWithDefaultEnv(action);
+        try {
+            // Make sure the job is processing the binlog before adding a new table.
+            try (Statement statement = getStatement()) {
+                statement.execute("USE metadata_column_collision_combined");
+                statement.executeUpdate("INSERT INTO t1 VALUES (1, 'one')");
+            }
+            RowType rowType =
+                    RowType.of(
+                            new DataType[] {
+                                DataTypes.INT().notNull(),
+                                DataTypes.VARCHAR(10),
+                                DataTypes.STRING().notNull()
+                            },
+                            new String[] {"k", "v1", "database_name"});
+            waitForResult(
+                    jobClient,
+                    Collections.singletonList("+I[1, one, metadata_column_collision_combined]"),
+                    getFileStoreTable("t1"),
+                    rowType,
+                    Collections.singletonList("k"));
+
+            // A table created at runtime is discovered from its raw DDL schema. Its physical
+            // column named like the configured metadata column must be rejected instead of being
+            // silently overwritten by the metadata value.
+            try (Statement statement = getStatement()) {
+                statement.execute("USE metadata_column_collision_combined");
+                statement.executeUpdate(
+                        "CREATE TABLE t_collision (k INT, database_name VARCHAR(10), PRIMARY KEY (k))");
+                statement.executeUpdate("INSERT INTO t_collision VALUES (1, 'collision')");
+            }
+
+            // Bounded wait: never block on the job result. The colliding table must never be
+            // materialized; if the raw DDL schema were treated as already containing metadata, the
+            // table would be created and the physical column would be silently overwritten.
+            long deadline = System.currentTimeMillis() + 30_000;
+            while (System.currentTimeMillis() < deadline
+                    && !catalog.listTables(database).contains("t_collision")
+                    && !jobClient.getJobStatus().get().isGloballyTerminalState()) {
+                Thread.sleep(1000);
+            }
+
+            assertTableNotExists("t_collision");
+            if (jobClient.getJobStatus().get() == JobStatus.FAILED) {
+                assertThatThrownBy(() -> jobClient.getJobExecutionResult().get())
+                        .satisfies(
+                                anyCauseMatches(
+                                        IllegalStateException.class,
+                                        "duplicate columns: [database_name]"));
+            }
+        } finally {
+            jobClient.cancel();
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    public void testMetadataComputedColumnInCombinedModeCreatedTableSchema() throws Exception {
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "metadata");
+        Map<String, String> tableConfig = getBasicTableConfig();
+        tableConfig.put("bucket", "1");
+        tableConfig.put("bucket-key", "k");
+
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMode(COMBINED.configString())
+                        .withTableConfig(tableConfig)
+                        .withMetadataColumn(Collections.singletonList("op_ts"))
+                        .withComputedColumnArgs(
+                                Collections.singletonList("dt=date_format(op_ts,yyyy-MM-dd)"))
+                        .withPartitionKeys("dt")
+                        .build();
+        action.syncPKeysFromSourceSchema(false);
+
+        JobClient jobClient = runActionWithDefaultEnv(action);
+        try {
+            waitingTables("t1", "t2");
+            for (String tableName : Arrays.asList("t1", "t2")) {
+                FileStoreTable table =
+                        (FileStoreTable) catalog.getTable(new Identifier(database, tableName));
+                // Late table discovery must create the computed column, because DML records of
+                // MySQL carry no schema to add it later.
+                assertThat(table.schema().fieldNames()).containsExactly("k", "v1", "dt", "op_ts");
+                assertThat(table.partitionKeys()).containsExactly("dt");
+                assertThat(table.primaryKeys()).isEmpty();
+            }
+        } finally {
+            jobClient.cancel();
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    public void testMetadataComputedColumnRejectedForExistingKeyedDestination() throws Exception {
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "existing_keyed_destination");
+
+        // The destination already exists with its own primary keys.
+        createFileStoreTable(
+                "t1",
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.STRING(), DataTypes.STRING()},
+                        new String[] {"k", "v1", "dt"}),
+                Collections.singletonList("dt"),
+                Arrays.asList("k", "dt"),
+                Collections.emptyList(),
+                Collections.singletonMap("bucket", "1"));
+
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMetadataColumn(Collections.singletonList("op_ts"))
+                        .withComputedColumnArgs(
+                                Collections.singletonList("dt=date_format(op_ts,yyyy-MM-dd)"))
+                        .withPartitionKeys("dt")
+                        .build();
+        action.syncPKeysFromSourceSchema(false);
+
+        // The existing sink keeps PRIMARY KEY(k, dt), so the metadata-derived dt must be
+        // rejected even though the schema built from the source has no primary keys.
+        assertThatThrownBy(() -> action.withStreamExecutionEnvironment(env).build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Computed column 'dt'")
+                .hasMessageContaining("only supported for append-only tables");
     }
 
     @Test

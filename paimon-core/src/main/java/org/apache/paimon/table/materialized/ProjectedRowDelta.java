@@ -26,7 +26,6 @@ import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.Projection;
-import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
@@ -63,6 +62,7 @@ final class ProjectedRowDelta {
             RowType inputType,
             RowType outputType,
             List<Range> ranges,
+            @Nullable Predicate scanPredicate,
             Projection projection,
             long budget)
             throws Exception {
@@ -76,8 +76,10 @@ final class ProjectedRowDelta {
         ProjectedRow input = ProjectedRow.from(inputType, readType);
         InternalRowSerializer beforeSerializer = new InternalRowSerializer(outputType);
         InternalRowSerializer afterSerializer = new InternalRowSerializer(outputType);
-        try (RecordReaderIterator<InternalRow> oldRows = open(before, readType, ranges);
-                RecordReaderIterator<InternalRow> newRows = open(after, readType, ranges)) {
+        try (RecordReaderIterator<InternalRow> oldRows =
+                        open(before, readType, ranges, scanPredicate);
+                RecordReaderIterator<InternalRow> newRows =
+                        open(after, readType, ranges, scanPredicate)) {
             InternalRow old = next(oldRows);
             InternalRow updated = next(newRows);
             while (old != null || updated != null) {
@@ -124,10 +126,21 @@ final class ProjectedRowDelta {
     }
 
     private static RecordReaderIterator<InternalRow> open(
-            FileStoreTable table, RowType type, List<Range> ranges) throws IOException {
-        ReadBuilder reader = table.newReadBuilder().withReadType(type);
-        List<Split> splits = RowIdAlignedMaterialization.orderedSourceSplits(reader, ranges);
-        return new RecordReaderIterator<>(reader.newRead().createReader(splits));
+            FileStoreTable table,
+            RowType type,
+            List<Range> ranges,
+            @Nullable Predicate scanPredicate)
+            throws IOException {
+        List<Split> splits =
+                DataEvolutionMaterializedTableRefresh.newSourceScan(table, type, scanPredicate)
+                        .withRowRanges(ranges)
+                        .plan()
+                        .splits();
+        return new RecordReaderIterator<>(
+                table.newRead()
+                        .withReadType(type)
+                        .createReader(
+                                RowIdAlignedMaterialization.orderedSourceSplits(splits, ranges)));
     }
 
     @Nullable
@@ -168,41 +181,100 @@ final class ProjectedRowDelta {
         }
     }
 
-    /** Uses a small set of projected scalar values for file pruning. */
+    /** Conjoins necessary filters for projected columns with a small set of deletion values. */
     @Nullable
     static Predicate deleteFilter(RowType type, Set<BinaryRow> values, int limit) {
-        if (values.size() > limit) {
-            return null;
-        }
-        for (int field = 0; field < type.getFieldCount(); field++) {
-            switch (type.getTypeAt(field).getTypeRoot()) {
-                case BOOLEAN:
-                case TINYINT:
-                case SMALLINT:
-                case INTEGER:
-                case BIGINT:
-                case DECIMAL:
-                case DATE:
-                case CHAR:
-                case VARCHAR:
-                    return valuesFilter(type, field, values);
-                default:
-            }
-        }
-        return null;
+        return deleteFilter(type, type, values, limit);
     }
 
-    private static Predicate valuesFilter(RowType type, int field, Set<BinaryRow> values) {
+    @Nullable
+    static Predicate deleteFilter(
+            RowType tableType, RowType keyType, Set<BinaryRow> values, int limit) {
+        List<Integer> fields = new ArrayList<>();
+        for (int field = 0; field < keyType.getFieldCount(); field++) {
+            if (supportsFileComparison(keyType.getTypeAt(field))) {
+                fields.add(field);
+            }
+        }
+        if (fields.isEmpty() || values.isEmpty()) {
+            return null;
+        }
+        List<Integer> targetFields = new ArrayList<>(fields.size());
+        for (int field : fields) {
+            targetFields.add(tableType.getFieldIndex(keyType.getFieldNames().get(field)));
+        }
+        PredicateBuilder builder = new PredicateBuilder(tableType);
+        // Small composite batches can prune the exact tuples, including NULL key components.
+        if (fields.size() > 1 && values.size() <= 256 / fields.size()) {
+            List<InternalRow.FieldGetter> getters = new ArrayList<>(fields.size());
+            for (int field : fields) {
+                getters.add(createNullCheckingFieldGetter(keyType.getTypeAt(field), field));
+            }
+            List<Predicate> tuples = new ArrayList<>(values.size());
+            for (BinaryRow row : values) {
+                List<Predicate> parts = new ArrayList<>(fields.size());
+                for (int i = 0; i < fields.size(); i++) {
+                    Object literal = getters.get(i).getFieldOrNull(row);
+                    int index = targetFields.get(i);
+                    parts.add(
+                            literal == null
+                                    ? builder.isNull(index)
+                                    : builder.equal(index, literal));
+                }
+                tuples.add(PredicateBuilder.and(parts));
+            }
+            return PredicateBuilder.or(tuples);
+        }
+        List<Predicate> filters = new ArrayList<>();
+        for (int i = 0; i < fields.size(); i++) {
+            Predicate filter =
+                    valuesFilter(
+                            builder, targetFields.get(i), keyType, fields.get(i), values, limit);
+            if (filter != null) {
+                filters.add(filter);
+            }
+        }
+        return filters.isEmpty() ? null : PredicateBuilder.and(filters);
+    }
+
+    static boolean supportsFileComparison(DataType type) {
+        // String and floating-point statistics can change the stored comparison bounds.
+        switch (type.getTypeRoot()) {
+            case BOOLEAN:
+            case TINYINT:
+            case SMALLINT:
+            case INTEGER:
+            case BIGINT:
+            case DECIMAL:
+            case DATE:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    @Nullable
+    private static Predicate valuesFilter(
+            PredicateBuilder builder,
+            int targetField,
+            RowType type,
+            int field,
+            Set<BinaryRow> values,
+            int limit) {
         InternalRow.FieldGetter getter =
                 createNullCheckingFieldGetter(type.getTypeAt(field), field);
         Set<Object> literals = new HashSet<>();
-        values.forEach(row -> literals.add(getter.getFieldOrNull(row)));
-        PredicateBuilder builder = new PredicateBuilder(type);
+        for (BinaryRow row : values) {
+            literals.add(getter.getFieldOrNull(row));
+            if (literals.size() > limit) {
+                return null;
+            }
+        }
         boolean includesNull = literals.remove(null);
         if (literals.isEmpty()) {
-            return builder.isNull(field);
+            return builder.isNull(targetField);
         }
-        Predicate in = builder.in(field, new ArrayList<>(literals));
-        return includesNull ? PredicateBuilder.or(in, builder.isNull(field)) : in;
+        Predicate in = builder.in(targetField, new ArrayList<>(literals));
+        return includesNull ? PredicateBuilder.or(in, builder.isNull(targetField)) : in;
     }
 }

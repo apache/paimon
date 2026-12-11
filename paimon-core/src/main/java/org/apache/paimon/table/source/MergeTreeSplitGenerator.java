@@ -18,11 +18,16 @@
 
 package org.apache.paimon.table.source;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.MergeEngine;
+import org.apache.paimon.data.BinaryArray;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.mergetree.SortedRun;
 import org.apache.paimon.mergetree.compact.IntervalPartition;
+import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.BinPacking;
 
 import java.util.ArrayList;
@@ -33,6 +38,9 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.MergeEngine.FIRST_ROW;
+import static org.apache.paimon.CoreOptions.MergeEngine.SPARSE_UPDATE;
+import static org.apache.paimon.types.DataTypeRoot.DOUBLE;
+import static org.apache.paimon.types.DataTypeRoot.FLOAT;
 
 /** Merge tree implementation of {@link SplitGenerator}. */
 public class MergeTreeSplitGenerator implements SplitGenerator {
@@ -47,35 +55,50 @@ public class MergeTreeSplitGenerator implements SplitGenerator {
 
     private final MergeEngine mergeEngine;
 
+    private final boolean pkClusteringMergeOnRead;
+    private final int clusteringKeyStatsArity;
+
     public MergeTreeSplitGenerator(
-            Comparator<InternalRow> keyComparator,
-            long targetSplitSize,
-            long openFileCost,
-            boolean deletionVectorsEnabled,
-            MergeEngine mergeEngine) {
+            Comparator<InternalRow> keyComparator, CoreOptions options, RowType keyType) {
         this.keyComparator = keyComparator;
-        this.targetSplitSize = targetSplitSize;
-        this.openFileCost = openFileCost;
-        this.deletionVectorsEnabled = deletionVectorsEnabled;
-        this.mergeEngine = mergeEngine;
+        this.targetSplitSize = options.splitTargetSize();
+        this.openFileCost = options.splitOpenFileCost();
+        this.deletionVectorsEnabled = options.deletionVectorsEnabled();
+        this.mergeEngine = options.mergeEngine();
+        this.pkClusteringMergeOnRead = options.pkClusteringMergeOnRead();
+        this.clusteringKeyStatsArity =
+                keyType.getFieldTypes().stream()
+                                .allMatch(
+                                        type ->
+                                                PushDownUtils.minmaxAvailable(type)
+                                                        && !type.isAnyOf(FLOAT, DOUBLE))
+                        ? keyType.getFieldCount()
+                        : 0;
     }
 
     @Override
     public boolean alwaysRawConvertible() {
-        return deletionVectorsEnabled || mergeEngine == FIRST_ROW;
+        return !pkClusteringMergeOnRead
+                && mergeEngine != SPARSE_UPDATE
+                && (deletionVectorsEnabled || mergeEngine == FIRST_ROW);
     }
 
     @Override
     public List<SplitGroup> splitForBatch(List<DataFileMeta> files) {
+        if (pkClusteringMergeOnRead && files.stream().anyMatch(file -> file.level() > 0)) {
+            return splitClusteringFiles(files);
+        }
+        return splitMergeTreeFiles(files);
+    }
+
+    private List<SplitGroup> splitMergeTreeFiles(List<DataFileMeta> files) {
         boolean rawConvertible =
                 files.stream().allMatch(file -> file.level() != 0 && withoutDeleteRow(file));
         boolean oneLevel =
                 files.stream().map(DataFileMeta::level).collect(Collectors.toSet()).size() == 1;
 
         if (rawConvertible && (deletionVectorsEnabled || mergeEngine == FIRST_ROW || oneLevel)) {
-            Function<DataFileMeta, Long> weightFunc =
-                    file -> Math.max(file.fileSize(), openFileCost);
-            return BinPacking.packForOrdered(files, weightFunc, targetSplitSize).stream()
+            return packFiles(files).stream()
                     .map(SplitGroup::rawConvertibleGroup)
                     .collect(Collectors.toList());
         }
@@ -114,10 +137,101 @@ public class MergeTreeSplitGenerator implements SplitGenerator {
                 .collect(Collectors.toList());
     }
 
+    private List<SplitGroup> splitClusteringFiles(List<DataFileMeta> files) {
+        List<DataFileMeta> levelZeroFiles =
+                files.stream().filter(file -> file.level() == 0).collect(Collectors.toList());
+        if (levelZeroFiles.isEmpty()) {
+            return packClusteredFiles(files);
+        }
+        if (clusteringKeyStatsArity == 0) {
+            return Collections.singletonList(SplitGroup.nonRawConvertibleGroup(files));
+        }
+
+        BinaryRow minPendingKey = levelZeroFiles.get(0).minKey();
+        BinaryRow maxPendingKey = levelZeroFiles.get(0).maxKey();
+        for (DataFileMeta file : levelZeroFiles) {
+            if (!hasCompleteKeyBounds(file.minKey(), file.maxKey())) {
+                return Collections.singletonList(SplitGroup.nonRawConvertibleGroup(files));
+            }
+            if (keyComparator.compare(file.minKey(), minPendingKey) < 0) {
+                minPendingKey = file.minKey();
+            }
+            if (keyComparator.compare(file.maxKey(), maxPendingKey) > 0) {
+                maxPendingKey = file.maxKey();
+            }
+        }
+
+        List<DataFileMeta> independentFiles = new ArrayList<>();
+        List<DataFileMeta> mergeFiles = new ArrayList<>(levelZeroFiles);
+        for (DataFileMeta file : files) {
+            if (file.level() == 0) {
+                continue;
+            }
+            // A compacted file's minKey and maxKey describe the clustering columns. Only
+            // complete primary-key statistics can prove that it is independent of L0.
+            SimpleStats keyStats = file.keyStats();
+            BinaryRow minKey = keyStats.minValues();
+            BinaryRow maxKey = keyStats.maxValues();
+            if (hasCompleteNonNullKeyStats(keyStats)
+                    && (keyComparator.compare(maxKey, minPendingKey) < 0
+                            || keyComparator.compare(minKey, maxPendingKey) > 0)) {
+                independentFiles.add(file);
+            } else {
+                mergeFiles.add(file);
+            }
+        }
+
+        List<SplitGroup> splits = new ArrayList<>(packClusteredFiles(independentFiles));
+        if (mergeFiles.size() == levelZeroFiles.size()) {
+            splits.addAll(splitMergeTreeFiles(levelZeroFiles));
+        } else {
+            splits.add(SplitGroup.nonRawConvertibleGroup(mergeFiles));
+        }
+        return splits;
+    }
+
+    private boolean hasCompleteNonNullKeyStats(SimpleStats stats) {
+        BinaryArray nullCounts = stats.nullCounts();
+        if (nullCounts.size() != clusteringKeyStatsArity
+                || !hasCompleteKeyBounds(stats.minValues(), stats.maxValues())) {
+            return false;
+        }
+        // Column minima and maxima exclude nulls, including inside composite keys.
+        for (int i = 0; i < clusteringKeyStatsArity; i++) {
+            if (nullCounts.isNullAt(i) || nullCounts.getLong(i) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean hasCompleteKeyBounds(BinaryRow minKey, BinaryRow maxKey) {
+        return minKey.getFieldCount() == clusteringKeyStatsArity
+                && maxKey.getFieldCount() == clusteringKeyStatsArity
+                && !minKey.anyNull()
+                && !maxKey.anyNull()
+                && keyComparator.compare(minKey, maxKey) <= 0;
+    }
+
+    private List<SplitGroup> packClusteredFiles(List<DataFileMeta> files) {
+        return packFiles(files).stream()
+                .map(
+                        group ->
+                                group.stream().allMatch(this::withoutDeleteRow)
+                                        ? SplitGroup.rawConvertibleGroup(group)
+                                        : SplitGroup.nonRawConvertibleGroup(group))
+                .collect(Collectors.toList());
+    }
+
     @Override
     public List<SplitGroup> splitForStreaming(List<DataFileMeta> files) {
         // We don't split streaming scan files
         return Collections.singletonList(SplitGroup.rawConvertibleGroup(files));
+    }
+
+    private List<List<DataFileMeta>> packFiles(List<DataFileMeta> files) {
+        return BinPacking.packForOrdered(
+                files, file -> Math.max(file.fileSize(), openFileCost), targetSplitSize);
     }
 
     private List<List<DataFileMeta>> packSplits(List<List<DataFileMeta>> sections) {

@@ -48,6 +48,7 @@
   max-width: 640px;
   margin: 0 auto;
   line-height: 1.5;
+  text-wrap: balance;
 }
 
 .hero-links {
@@ -68,22 +69,31 @@
 /* ===== Feature Columns ===== */
 .feature-columns {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 1.25rem;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.5rem 1.25rem;
   margin: 0;
   padding: 0 0.5rem;
+}
+
+.feature-column {
+  display: grid;
+  grid-row: span 4;
+  grid-template-rows: subgrid;
+  min-width: 0;
 }
 
 @media (max-width: 996px) {
   .feature-columns {
     grid-template-columns: 1fr;
+    row-gap: 1.25rem;
   }
-}
 
-.feature-column {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
+  .feature-column {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    grid-row: auto;
+  }
 }
 
 .feature-column-header {

@@ -521,13 +521,14 @@ public interface SchemaChange extends Serializable {
                 return false;
             }
             UpdateColumnType that = (UpdateColumnType) o;
-            return Arrays.equals(fieldNames, that.fieldNames)
+            return keepNullability == that.keepNullability
+                    && Arrays.equals(fieldNames, that.fieldNames)
                     && newDataType.equals(that.newDataType);
         }
 
         @Override
         public int hashCode() {
-            int result = Objects.hash(newDataType);
+            int result = Objects.hash(newDataType, keepNullability);
             result = 31 * result + Arrays.hashCode(fieldNames);
             return result;
         }

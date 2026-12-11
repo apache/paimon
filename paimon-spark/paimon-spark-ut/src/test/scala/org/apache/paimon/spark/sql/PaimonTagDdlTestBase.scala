@@ -101,6 +101,49 @@ abstract class PaimonTagDdlTestBase extends PaimonSparkTestBase {
       Row("tag-2", 2, "PT1H") :: Nil)
   }
 
+  test("Tag ddl: create tag without retain uses the table's default time retained") {
+    spark.sql(
+      "CREATE TABLE T (id INT, name STRING) USING PAIMON " +
+        "TBLPROPERTIES ('primary-key'='id', 'tag.default-time-retained'='1 d')")
+
+    spark.sql("insert into T values(1, 'a')")
+    spark.sql("insert into T values(2, 'b')")
+
+    spark.sql("alter table T create tag `tag-1`")
+    spark.sql("alter table T create tag `tag-2` as of version 1")
+    spark.sql("alter table T create or replace tag `tag-3`")
+    spark.sql("alter table T create tag `tag-4` RETAIN 2 HOURS")
+
+    checkAnswer(
+      spark.sql("select tag_name,snapshot_id,time_retained from `T$tags`"),
+      Row("tag-1", 2, "PT24H") :: Row("tag-2", 1, "PT24H") :: Row("tag-3", 2, "PT24H") :: Row(
+        "tag-4",
+        2,
+        "PT2H") :: Nil
+    )
+  }
+
+  test("Tag ddl: create or replace tag without retain keeps the stored time retained") {
+    spark.sql(
+      "CREATE TABLE T (id INT, name STRING) USING PAIMON " +
+        "TBLPROPERTIES ('primary-key'='id', 'tag.default-time-retained'='1 d')")
+
+    spark.sql("insert into T values(1, 'a')")
+    spark.sql("insert into T values(2, 'b')")
+
+    // the first run creates the tag, the second run replaces the existing tag
+    spark.sql("alter table T create or replace tag `daily`")
+    spark.sql("alter table T create or replace tag `daily` as of version 1")
+    spark.sql("alter table T create tag if not exists `tag-5`")
+    spark.sql("alter table T create tag `tag-6` RETAIN 2 HOURS")
+    spark.sql("alter table T create or replace tag `tag-6`")
+
+    checkAnswer(
+      spark.sql("select tag_name,snapshot_id,time_retained from `T$tags`"),
+      Row("daily", 1, "PT24H") :: Row("tag-5", 2, "PT24H") :: Row("tag-6", 2, "PT2H") :: Nil
+    )
+  }
+
   test("Tag ddl: alter table t create or replace tag twice") {
     sql("""
           |CREATE TABLE T (id INT, name STRING)

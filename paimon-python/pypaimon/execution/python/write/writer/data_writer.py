@@ -342,7 +342,8 @@ class DataWriter(ABC):
         elif file_format == CoreOptions.FILE_FORMAT_VORTEX:
             write_vortex_file(self.file_io, file_path, data,
                               compact=self.options.vortex_compact_encodings(),
-                              edition=self.options.vortex_write_edition())
+                              edition=self.options.vortex_write_edition(),
+                              cleanup_on_failure=False)
         elif file_format == CoreOptions.FILE_FORMAT_MOSAIC:
             self.file_io.write_mosaic(file_path, data, options=self.mosaic_writer_options)
         elif file_format == CoreOptions.FILE_FORMAT_ROW:
@@ -462,7 +463,7 @@ class DataWriter(ABC):
                     value_stats_cols=collector.columns)
 
     def _file_value_stats_collector(self, data, is_changelog=False):
-        fields = (self.table.fields if self.table.is_primary_key_table else
+        fields = (self.table.table_schema.data_file_fields(None) if self.table.is_primary_key_table else
                   PyarrowFieldParser.to_paimon_schema(data.schema))
         return self._value_stats_collector(fields, is_changelog)
 

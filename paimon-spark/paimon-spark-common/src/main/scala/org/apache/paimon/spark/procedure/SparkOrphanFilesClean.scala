@@ -24,6 +24,7 @@ import org.apache.paimon.fs.Path
 import org.apache.paimon.manifest.{ManifestEntry, ManifestFile}
 import org.apache.paimon.operation.{CleanOrphanFilesResult, OrphanFilesClean}
 import org.apache.paimon.operation.OrphanFilesClean.retryReadingFiles
+import org.apache.paimon.predicate.Predicate
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.utils.FileStorePathFactory.BUCKET_PATH_PREFIX
 import org.apache.paimon.utils.SerializableConsumer
@@ -120,7 +121,7 @@ case class SparkOrphanFilesClean(
 
     // find candidate files which can be removed
     val fileDirs = listPaimonFileDirs.asScala.map(_.toString).toSeq
-    val maxFileDirsParallelism = Math.min(fileDirs.size, parallelism)
+    val maxFileDirsParallelism = Math.max(1, Math.min(fileDirs.size, parallelism))
     val candidates = spark.sparkContext
       .parallelize(fileDirs, maxFileDirsParallelism)
       .flatMap {
@@ -203,6 +204,27 @@ object SparkOrphanFilesClean extends SQLConfHelper {
       olderThanMillis: Long,
       parallelismOpt: Integer,
       dryRun: Boolean): CleanOrphanFilesResult = {
+    executeDatabaseOrphanFiles(
+      catalog,
+      databaseName,
+      tableName,
+      olderThanMillis,
+      parallelismOpt,
+      dryRun,
+      null)
+  }
+
+  def executeDatabaseOrphanFiles(
+      catalog: Catalog,
+      databaseName: String,
+      tableName: String,
+      olderThanMillis: Long,
+      parallelismOpt: Integer,
+      dryRun: Boolean,
+      partitionFilter: Predicate): CleanOrphanFilesResult = {
+    require(
+      partitionFilter == null || (tableName != null && tableName != "*"),
+      "Partition filtering only supports a single table.")
     val spark = PaimonSparkSession.active
     val parallelism = if (parallelismOpt == null) {
       Math.max(spark.sparkContext.defaultParallelism, conf.numShufflePartitions)
@@ -229,13 +251,15 @@ object SparkOrphanFilesClean extends SQLConfHelper {
     }
     val (deleted, waitToRelease) = tables.map {
       table =>
-        new SparkOrphanFilesClean(
+        val clean = new SparkOrphanFilesClean(
           table,
           olderThanMillis,
           parallelism,
           dryRun,
           spark
-        ).doOrphanClean()
+        )
+        clean.withPartitionFilter(partitionFilter)
+        clean.doOrphanClean()
     }.unzip
     try {
       val result = deleted

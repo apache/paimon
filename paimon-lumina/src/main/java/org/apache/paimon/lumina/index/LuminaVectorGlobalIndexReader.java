@@ -93,6 +93,10 @@ public class LuminaVectorGlobalIndexReader implements GlobalIndexReader {
     @Override
     public CompletableFuture<Optional<ScoredGlobalIndexResult>> visitVectorSearch(
             VectorSearch vectorSearch) {
+        RoaringNavigableMap64 filter = vectorSearch.includeRowIds();
+        if (filter != null && filter.isEmpty()) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
         return CompletableFuture.supplyAsync(
                 () -> {
                     try {
@@ -112,6 +116,10 @@ public class LuminaVectorGlobalIndexReader implements GlobalIndexReader {
     @Override
     public CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> visitBatchVectorSearch(
             BatchVectorSearch batchVectorSearch) {
+        RoaringNavigableMap64 filter = batchVectorSearch.includeRowIds();
+        if (filter != null && filter.isEmpty()) {
+            return CompletableFuture.completedFuture(emptyResults(batchVectorSearch.vectorCount()));
+        }
         return CompletableFuture.supplyAsync(
                 () -> {
                     try {

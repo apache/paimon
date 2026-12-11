@@ -20,6 +20,7 @@ package org.apache.paimon.catalog;
 
 import org.apache.paimon.PagedList;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.consumer.ConsumerInfo;
 import org.apache.paimon.function.Function;
 import org.apache.paimon.function.FunctionChange;
 import org.apache.paimon.operation.Lock;
@@ -249,6 +250,20 @@ public abstract class DelegateCatalog implements Catalog {
     }
 
     @Override
+    public PagedList<ConsumerInfo> listConsumersPaged(
+            Identifier identifier, @Nullable Integer maxResults, @Nullable String pageToken)
+            throws TableNotExistException {
+        return wrapped.listConsumersPaged(identifier, maxResults, pageToken);
+    }
+
+    @Override
+    public void resetConsumer(
+            Identifier identifier, String consumerId, @Nullable Long nextSnapshotId)
+            throws TableNotExistException {
+        wrapped.resetConsumer(identifier, consumerId, nextSnapshotId);
+    }
+
+    @Override
     public void rollbackTo(
             Identifier identifier,
             @Nullable String tableUuid,
@@ -413,6 +428,37 @@ public abstract class DelegateCatalog implements Catalog {
     }
 
     @Override
+    public PagedList<String> listFunctionsPaged(
+            String databaseName,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken,
+            @Nullable String functionNamePattern)
+            throws DatabaseNotExistException {
+        return wrapped.listFunctionsPaged(databaseName, maxResults, pageToken, functionNamePattern);
+    }
+
+    @Override
+    public PagedList<Identifier> listFunctionsPagedGlobally(
+            @Nullable String databaseNamePattern,
+            @Nullable String functionNamePattern,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken) {
+        return wrapped.listFunctionsPagedGlobally(
+                databaseNamePattern, functionNamePattern, maxResults, pageToken);
+    }
+
+    @Override
+    public PagedList<Function> listFunctionDetailsPaged(
+            String databaseName,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken,
+            @Nullable String functionNamePattern)
+            throws DatabaseNotExistException {
+        return wrapped.listFunctionDetailsPaged(
+                databaseName, maxResults, pageToken, functionNamePattern);
+    }
+
+    @Override
     public Function getFunction(Identifier identifier) throws FunctionNotExistException {
         return wrapped.getFunction(identifier);
     }
@@ -441,6 +487,11 @@ public abstract class DelegateCatalog implements Catalog {
     public void markDonePartitions(Identifier identifier, List<Map<String, String>> partitions)
             throws TableNotExistException {
         wrapped.markDonePartitions(identifier, partitions);
+    }
+
+    @Override
+    public void invalidateTable(Identifier identifier) {
+        wrapped.invalidateTable(identifier);
     }
 
     @Override

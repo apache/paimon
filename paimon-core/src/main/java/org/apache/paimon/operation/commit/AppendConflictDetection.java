@@ -64,8 +64,7 @@ public class AppendConflictDetection extends ConflictDetection {
             List<IndexManifestEntry> deltaIndexEntries,
             Collection<SimpleFileEntry> mergedEntries,
             @Nullable RowIdConflictChecker rowIdConflictChecker,
-            CommitKind commitKind,
-            String baseCommitUser) {
+            CommitKind commitKind) {
         return Optional.empty();
     }
 }

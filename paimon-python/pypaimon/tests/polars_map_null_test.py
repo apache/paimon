@@ -14,10 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import patch
+
 import pyarrow as pa
 import pytest
 
 from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.utils.arrow_utils import zero_column_batch
 
 
 class _BatchReader(RecordBatchReader):
@@ -31,6 +34,22 @@ class _BatchReader(RecordBatchReader):
 
     def close(self):
         pass
+
+
+@pytest.mark.parametrize('num_rows', [0, 5])
+@pytest.mark.parametrize('method', ['tuple_iterator', 'read_batch'])
+def test_zero_column_iteration_preserves_rows_without_polars(num_rows, method):
+    batch = zero_column_batch(num_rows + 4).slice(2, num_rows)
+    reader = _BatchReader(batch)
+    # Older Polars drops the row count of a zero-column Arrow table.
+    with patch('polars.from_arrow', side_effect=AssertionError('Zero-column rows entered Polars')):
+        rows = getattr(reader, method)()
+        assert rows is not None
+        if method == 'tuple_iterator':
+            assert list(rows) == [()] * num_rows
+        else:
+            assert [row.arity for row in iter(rows.next, None)] == [0] * num_rows
+        assert getattr(reader, method)() is None
 
 
 _MAP = pa.map_(pa.string(), pa.int64())

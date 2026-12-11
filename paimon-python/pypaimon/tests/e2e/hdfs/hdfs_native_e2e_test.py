@@ -19,8 +19,8 @@
 
 Disabled by default. To run:
   1. Start an HDFS cluster — see docker-compose.yml in this directory.
-  2. Install pypaimon with the hdfs extra:
-       pip install -e '.[hdfs]'
+  2. Install pypaimon with the hdfs and vortex extras:
+       pip install -e '.[hdfs,vortex]'
   3. Point the tests at the cluster and run:
        PYPAIMON_HDFS_E2E_URL=hdfs://localhost:8020 \\
          python -m pytest pypaimon/tests/e2e/hdfs/hdfs_native_e2e_test.py -v
@@ -30,6 +30,7 @@ Hadoop config k/v in catalog options under the `dfs.*` / `fs.*` namespaces
 or via `hdfs.config.*` — both are forwarded to the underlying client.
 """
 
+import importlib.util
 import os
 import unittest
 import uuid
@@ -65,12 +66,12 @@ class HdfsNativeE2ETest(unittest.TestCase):
         })
         cls.catalog.create_database("default", True)
 
-    def _make_table(self, name, schema):
+    def _make_table(self, name, schema, options=None):
         from pypaimon.schema.schema import Schema
         fqn = f"default.{name}"
         s = Schema.from_pyarrow_schema(
             schema,
-            options={"file.format": "parquet"},
+            options=options if options is not None else {"file.format": "parquet"},
         )
         self.catalog.create_table(fqn, s, False)
         return self.catalog.get_table(fqn)
@@ -101,6 +102,38 @@ class HdfsNativeE2ETest(unittest.TestCase):
         result = reader.to_arrow(splits)
 
         self.assertEqual(result.num_rows, 100)
+
+    @unittest.skipIf(importlib.util.find_spec('vortex') is None, "vortex-data not installed")
+    def test_vortex_vector_write_then_read_back(self):
+        from pypaimon.manifest.schema.data_file_meta import DataFileMeta
+
+        schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32(), 3))])
+        data = pa.Table.from_pydict({'id': [1, 2], 'embedding': [[1, 2, 3], [-1, 0.5, 0]]}, schema=schema)
+        table = self._make_table('vortex_vectors', schema, options={
+            'file.format': 'vortex',
+            'vector.file.format': 'vortex',
+            'row-tracking.enabled': 'true',
+            'data-evolution.enabled': 'true',
+            'bucket': '-1',
+        })
+
+        builder = table.new_batch_write_builder()
+        writer = builder.new_write()
+        committer = builder.new_commit()
+        try:
+            writer.write_arrow(data)
+            messages = writer.prepare_commit()
+            files = [f.file_name for message in messages for f in message.new_files]
+            self.assertTrue(any(name.endswith('.vortex') and DataFileMeta.is_vector_file(name) for name in files))
+            self.assertTrue(any(name.endswith('.vortex') and not DataFileMeta.is_vector_file(name) for name in files))
+            committer.commit(messages)
+        finally:
+            writer.close()
+            committer.close()
+
+        read_builder = table.new_read_builder()
+        result = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits())
+        self.assertTrue(result.sort_by('id').equals(data))
 
 
 if __name__ == "__main__":

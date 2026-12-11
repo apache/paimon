@@ -24,18 +24,20 @@ import org.apache.paimon.Snapshot
 import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.deletionvectors.DeletionVector
 import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
+import org.apache.paimon.fs.Path
 import org.apache.paimon.index.GlobalIndexMeta
 import org.apache.paimon.io.{CompactIncrement, DataFileMeta, DataIncrement}
 import org.apache.paimon.manifest.IndexManifestEntry
 import org.apache.paimon.options.Options
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
+import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine
 import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalyst.analysis.PaimonRelation
 import org.apache.paimon.spark.catalyst.analysis.PaimonUpdateTable.toColumn
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.leafnode.PaimonLeafRunnableCommand
 import org.apache.paimon.spark.util.ScanPlanHelper.createNewScanPlan
-import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.table.{FallbackReadFileStoreTable, FileStoreTable}
 import org.apache.paimon.table.sink.{CommitMessage, CommitMessageImpl}
 import org.apache.paimon.table.source.DataSplit
 import org.apache.paimon.table.source.snapshot.SnapshotReader
@@ -45,18 +47,19 @@ import org.apache.paimon.types.VectorType.isVectorStoreFile
 import org.apache.paimon.utils.BranchManager
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.{Dataset, Row, SparkSession}
+import org.apache.spark.sql.{Column, Dataset, Row, SparkSession}
 import org.apache.spark.sql.PaimonUtils._
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.analysis.SimpleAnalyzer.resolver
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, CreateNamedStruct, EqualTo, Expression, ExprId, GetStructField, If, IsNotNull, IsNull, Literal, Or, PythonUDF, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, CreateNamedStruct, EqualNullSafe, EqualTo, Expression, ExprId, GetStructField, If, IsNotNull, IsNull, Literal, Or, PythonUDF, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
-import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, LeftOuter}
+import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{BooleanType, StructType}
+import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StructType}
 
 import java.util.{HashMap => JHashMap}
 
@@ -307,25 +310,75 @@ case class MergeIntoPaimonDataEvolutionTable(
   lazy val tableSchema: StructType = targetSparkTable.schema
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
+    val pinnedSource =
+      if (
+        table.coreOptions().dataEvolutionMergeIntoNarrowSource() &&
+        !table.coreOptions().dataEvolutionMergeIntoSourcePersist() &&
+        canReuseMergeJoin(sparkSession) && narrowSharedSourceKey.isDefined &&
+        sourceTable.output.exists(
+          attr =>
+            allSharedDependencies.contains(attr.exprId) &&
+              !updateSharedDependencies.contains(attr.exprId))
+      ) {
+        // Pinning replaces the scan and can bypass Spark's cache for the source or a child.
+        val cachedPlan = createDataset(sparkSession, sourceTable).queryExecution.withCachedData
+        if (cachedPlan.exists(_.isInstanceOf[InMemoryRelation])) {
+          None
+        } else {
+          pinNarrowSource(sourceTable, originalTargetRelation)
+        }
+      } else {
+        None
+      }
+    val command = pinnedSource.map(source => copy(sourceTable = source)).getOrElse(this)
     // Persist the schema that the analyzer evolved in memory (commit deferred to execution).
     SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(table, targetRelation, sparkSession)
-    invokeMergeInto(sparkSession)
+    command.invokeMergeWithPartitionPruning(sparkSession, pinnedSource.isDefined)
     Seq.empty[Row]
   }
 
-  private def invokeMergeInto(sparkSession: SparkSession): Unit = {
+  private def invokeMergeWithPartitionPruning(
+      sparkSession: SparkSession,
+      narrowSource: Boolean): Unit = {
     val readSnapshot = TimeTravelUtil.tryTravelOrLatest(table)
+    if (
+      readSnapshot != null && !narrowSource &&
+      sparkSession.conf.getOption(MergeRuntimePartitions.Enabled).exists(_.toBoolean) &&
+      notMatchedBySourceActions.isEmpty &&
+      !useSelfMergeShortcut && mergePartitionPredicate.isEmpty
+    ) {
+      MergeRuntimePartitions.withPrunedSource(
+        sparkSession,
+        table,
+        targetRelation,
+        sourceTable,
+        matchedCondition,
+        AttributeSet(mergeReadExpressions.flatMap(_.references))) {
+        (partitions, source) =>
+          invokeMergeInto(sparkSession, readSnapshot, partitions, source, narrowSource)
+      }
+    } else {
+      invokeMergeInto(sparkSession, readSnapshot, None, None, narrowSource)
+    }
+  }
+
+  private def invokeMergeInto(
+      sparkSession: SparkSession,
+      readSnapshot: Snapshot,
+      runtimePartitions: Option[Seq[BinaryRow]],
+      checkpointedSource: Option[Dataset[Row]],
+      narrowSource: Boolean): Unit = {
     val snapshotReader = table.newSnapshotReader()
     if (readSnapshot != null) {
       snapshotReader.withSnapshot(readSnapshot)
     }
     pushDownMergeFilters(snapshotReader)
-    val plan = snapshotReader.read()
-    val tableSplits: Seq[DataSplit] = plan
-      .splits()
-      .asScala
-      .map(_.asInstanceOf[DataSplit])
-      .toSeq
+    val tableSplits: Seq[DataSplit] = runtimePartitions match {
+      case Some(partitions) if partitions.isEmpty => Seq.empty
+      case partitions =>
+        partitions.foreach(values => snapshotReader.withPartitionFilter(values.asJava))
+        snapshotReader.read().splits().asScala.map(_.asInstanceOf[DataSplit]).toSeq
+    }
 
     val normalDataFiles: Seq[DataFileMeta] = tableSplits
       .flatMap(_.dataFiles().asScala)
@@ -367,7 +420,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       map.toMap
     }
 
-    val persistSourceDss: Option[Dataset[Row]] =
+    val persistSourceDss: Option[Dataset[Row]] = checkpointedSource.orElse {
       if (
         table.coreOptions().dataEvolutionMergeIntoSourcePersist()
         && (matchedActions.nonEmpty || notMatchedActions.nonEmpty || notMatchedBySourceActions.nonEmpty)
@@ -378,6 +431,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       } else {
         None
       }
+    }
 
     var targetActionCleanup = () => ()
     var sharedMatches: Option[SharedMergeJoin] = None
@@ -389,13 +443,18 @@ case class MergeIntoPaimonDataEvolutionTable(
         firstRowIds,
         rowIdRangeEnds,
         firstRowIdToBlobFirstRowIds,
-        persistSourceDss)
+        persistSourceDss,
+        runtimePartitions.isDefined)
       lazy val touchedFileTargetRelation =
         createNewScanPlan(matchedOrInsertDataSplits, targetRelation)
 
       if (canReuseMergeJoin(sparkSession) && matchedOrInsertDataSplits.nonEmpty) {
         sharedMatches = Some(
-          createSharedMergeJoin(sparkSession, touchedFileTargetRelation, persistSourceDss))
+          createSharedMergeJoin(
+            sparkSession,
+            touchedFileTargetRelation,
+            persistSourceDss,
+            narrowSource))
       }
 
       // step 2: invoke target-side action
@@ -451,7 +510,9 @@ case class MergeIntoPaimonDataEvolutionTable(
         try {
           sharedMatches.foreach(_.cleanup())
         } finally {
-          persistSourceDss.foreach(_.unpersist(blocking = false))
+          if (checkpointedSource.isEmpty) {
+            persistSourceDss.foreach(_.unpersist(blocking = false))
+          }
         }
       }
     }
@@ -484,11 +545,42 @@ case class MergeIntoPaimonDataEvolutionTable(
     }
   }
 
+  private lazy val updateSharedDependencies: Set[ExprId] = {
+    val expressions = Seq(matchedCondition) ++ matchedActions.flatMap {
+      case update: UpdateAction =>
+        update.condition.toSeq ++ update.assignments
+          .filter(a => updateColumns.contains(assignmentKeyAttribute(a)))
+          .map(_.value)
+      case action => action.condition.toSeq
+    }
+    (expressions.flatMap(extractFields) ++ updateColumns).map(_.exprId).toSet
+  }
+
+  private lazy val allSharedDependencies: Set[ExprId] =
+    (mergeReadExpressions.flatMap(extractFields) ++ updateColumns).map(_.exprId).toSet
+
+  private def narrowSharedSourceKey: Option[AttributeReference] = {
+    val sourceIds = sourceTable.output.map(_.exprId).toSet
+    val targetIds = targetRelation.output.map(_.exprId).toSet
+    def eligible(source: AttributeReference, target: AttributeReference): Boolean =
+      sourceIds.contains(source.exprId) && targetIds.contains(target.exprId) &&
+        (source.dataType == IntegerType || source.dataType == LongType) &&
+        source.dataType == target.dataType
+    matchedCondition match {
+      case EqualTo(left: AttributeReference, right: AttributeReference) =>
+        if (eligible(left, right)) Some(left)
+        else if (eligible(right, left)) Some(right)
+        else None
+      case _ => None
+    }
+  }
+
   private case class SharedMergeJoin(
       dataset: Dataset[Row],
       targetMarkerId: ExprId,
       sourceMarkerId: ExprId,
-      cleanup: () => Unit) {
+      cleanup: () => Unit,
+      rereadSourceKey: Option[AttributeReference]) {
     def targetMarker(plan: LogicalPlan): Attribute =
       plan.output.find(_.exprId == targetMarkerId).get
 
@@ -499,10 +591,10 @@ case class MergeIntoPaimonDataEvolutionTable(
   private def createSharedMergeJoin(
       sparkSession: SparkSession,
       touchedFileTargetRelation: DataSourceV2Relation,
-      persistSourceDss: Option[Dataset[Row]]): SharedMergeJoin = {
-    val needed = (mergeReadExpressions.flatMap(extractFields) ++ updateColumns)
-      .map(_.exprId)
-      .toSet
+      persistSourceDss: Option[Dataset[Row]],
+      narrowSource: Boolean): SharedMergeJoin = {
+    val rereadKey = if (narrowSource) narrowSharedSourceKey else None
+    val needed = if (rereadKey.isDefined) updateSharedDependencies else allSharedDependencies
     val targetAttributes = (targetRelation.output ++ targetRelation.metadataOutput)
       .foldLeft(Seq.empty[AttributeReference]) {
         (attrs, attr) => if (attrs.exists(_.exprId == attr.exprId)) attrs else attrs :+ attr
@@ -519,7 +611,7 @@ case class MergeIntoPaimonDataEvolutionTable(
     val (dataset, cleanup) = createDiskCachedDataset(
       sparkSession,
       Join(targetProject, sourceProject, FullOuter, Some(matchedCondition), JoinHint.NONE))
-    SharedMergeJoin(dataset, targetMarker.exprId, sourceMarker.exprId, cleanup)
+    SharedMergeJoin(dataset, targetMarker.exprId, sourceMarker.exprId, cleanup, rereadKey)
   }
 
   private def pushDownMergeFilters(snapshotReader: SnapshotReader): Unit = {
@@ -612,11 +704,12 @@ case class MergeIntoPaimonDataEvolutionTable(
       firstRowIds: immutable.IndexedSeq[Long],
       rowIdRangeEnds: immutable.IndexedSeq[Long],
       firstRowIdToBlobFirstRowIds: Map[Long, List[Long]],
-      persistSourceDss: Option[Dataset[Row]]): Seq[DataSplit] = {
+      persistSourceDss: Option[Dataset[Row]],
+      runtimePruned: Boolean): Seq[DataSplit] = {
     // Self-Merge shortcut:
     // Snapshot-level merge filters have already removed unrelated splits. MergeRows preserves
     // rows in the remaining splits which do not satisfy any matched action condition.
-    if (useSelfMergeShortcut) {
+    if (useSelfMergeShortcut || (runtimePruned && tableSplits.isEmpty)) {
       return tableSplits
     }
 
@@ -638,18 +731,21 @@ case class MergeIntoPaimonDataEvolutionTable(
           firstRowIds,
           rowIdRangeEnds,
           firstRowIdToBlobFirstRowIds,
-          sourceRowIdAttr.name).toSet
+          toColumn(sourceRowIdAttr)).toSet
 
       case None =>
         // Perform the full join to find related _FIRST_ROW_IDs.
-        val targetDss = createDataset(sparkSession, targetRelation)
+        val targetPlan =
+          if (runtimePruned) createNewScanPlan(tableSplits, targetRelation)
+          else targetRelation
+        val targetDss = createDataset(sparkSession, targetPlan)
         findRelatedFirstRowIds(
           targetDss.alias("_left").join(sourceDss, toColumn(matchedCondition), "inner"),
           sparkSession,
           firstRowIds,
           rowIdRangeEnds,
           firstRowIdToBlobFirstRowIds,
-          "_left." + ROW_ID_NAME
+          col("_left." + ROW_ID_NAME)
         ).toSet
     }
 
@@ -1219,30 +1315,31 @@ case class MergeIntoPaimonDataEvolutionTable(
     }
   }
 
-  private def disjointInsertCondition: Option[Expression] = {
-    notMatchedActions match {
-      case Seq(InsertAction(Some(condition), _))
-          if matchedActions.nonEmpty && matchedActions.forall(_.isInstanceOf[DeleteAction]) &&
-            notMatchedBySourceActions.isEmpty && matchedCondition.deterministic &&
-            !SubqueryExpression.hasSubquery(matchedCondition) =>
-        sourceLiteralEquality(condition).collect {
-          case (attribute, insertValue) if splitConjunctivePredicates(matchedCondition).exists {
-                conjunct =>
-                  sourceLiteralEquality(conjunct).exists {
-                    case (matchAttribute, matchValue) =>
-                      attribute.exprId == matchAttribute.exprId &&
-                      EqualTo(insertValue, matchValue).eval() == false
-                  }
-              } =>
-            condition
-        }
-      case _ => None
+  private def disjointInsertFilter: Option[Expression] = {
+    if (!matchedCondition.deterministic || SubqueryExpression.hasSubquery(matchedCondition)) {
+      return None
     }
+    val matchEqualities =
+      splitConjunctivePredicates(matchedCondition).flatMap(sourceLiteralEquality)
+    val disjointConditions = notMatchedActions.collect {
+      case InsertAction(Some(condition), _) if sourceLiteralEquality(condition).exists {
+            case (attribute, insertValue) =>
+              matchEqualities.exists {
+                case (matchAttribute, matchValue) =>
+                  attribute.exprId == matchAttribute.exprId &&
+                  EqualTo(insertValue, matchValue).eval() == false
+              }
+          } =>
+        condition
+    }
+    // Keep all potentially eligible rows. MergeRows still selects the first applicable action.
+    if (disjointConditions.size == notMatchedActions.size) disjointConditions.reduceOption(Or)
+    else None
   }
 
   private def insertActionInvoke(
       sparkSession: SparkSession,
-      touchedFileTargetRelation: DataSourceV2Relation,
+      touchedFileTargetRelation: => DataSourceV2Relation,
       persistSourceDss: Option[Dataset[Row]],
       sharedMatches: Option[SharedMergeJoin]): Seq[CommitMessage] = {
     val sourceReadPlan = persistSourceDss.map(_.queryExecution.logical).getOrElse(sourceTable)
@@ -1251,11 +1348,26 @@ case class MergeIntoPaimonDataEvolutionTable(
       case Some(shared) =>
         val plan = shared.dataset.queryExecution.analyzed
         val sourceIds = sourceTable.output.map(_.exprId).toSet
-        Project(
-          plan.output.filter(attr => sourceIds.contains(attr.exprId)),
-          Filter(IsNull(shared.targetMarker(plan)), plan))
+        shared.rereadSourceKey match {
+          case Some(key) =>
+            val cachedKey = plan.output.find(_.exprId == key.exprId).get
+            val membershipKey = Alias(cachedKey, "__paimon_unmatched_source_key")()
+            val unmatched =
+              Project(Seq(membershipKey), Filter(IsNull(shared.targetMarker(plan)), plan))
+            // Membership must retain NULL keys and every duplicate row in the fixed source.
+            Join(
+              sourceReadPlan,
+              unmatched,
+              LeftSemi,
+              Some(EqualNullSafe(key, membershipKey.toAttribute)),
+              JoinHint.NONE)
+          case None =>
+            Project(
+              plan.output.filter(attr => sourceIds.contains(attr.exprId)),
+              Filter(IsNull(shared.targetMarker(plan)), plan))
+        }
       case None =>
-        disjointInsertCondition match {
+        disjointInsertFilter match {
           case Some(condition) =>
             // Rows passing this INSERT condition cannot satisfy ON for any target row.
             Filter(condition, sourceReadPlan)
@@ -1304,7 +1416,8 @@ case class MergeIntoPaimonDataEvolutionTable(
    * `_ROW_ID`.
    *
    * This is a shortcut optimization for `MERGE INTO` to avoid a full, expensive join when the merge
-   * condition is a simple equality on the target's `_ROW_ID`.
+   * condition is an equality on the target's `_ROW_ID`, optionally combined with target partition
+   * predicates.
    *
    * @return
    *   An `Option` containing the sourceTable's attribute if a pattern like
@@ -1323,21 +1436,43 @@ case class MergeIntoPaimonDataEvolutionTable(
       (sourceTable.output ++ sourceTable.metadataOutput).exists(_.exprId.equals(attr.exprId))
     }
 
-    matchedCondition match {
-      // Case 1: target._ROW_ID = source.col
-      case EqualTo(left: AttributeReference, right: AttributeReference)
+    val conjuncts = splitConjunctivePredicates(matchedCondition)
+    val rowIdMappings = conjuncts.flatMap {
+      case equality @ EqualTo(left: AttributeReference, right: AttributeReference)
           if isTargetRowId(left) && isSourceAttribute(right) =>
-        Some(right)
-      // Case 2: source.col = target._ROW_ID
-      case EqualTo(left: AttributeReference, right: AttributeReference)
+        Some((equality, right))
+      case equality @ EqualTo(left: AttributeReference, right: AttributeReference)
           if isSourceAttribute(left) && isTargetRowId(right) =>
-        Some(left)
+        Some((equality, left))
       case _ => None
+    }
+    if (rowIdMappings.size != 1) {
+      return None
+    }
+
+    val (rowIdEquality, sourceRowId) = rowIdMappings.head
+    val residualConditions = conjuncts.filterNot(_ == rowIdEquality)
+    val targetOnlyConditions = residualConditions.filter {
+      condition => canEvaluate(condition, targetTable) && canEvaluateWithinJoin(condition)
+    }
+    // Only admit partition filters that snapshot planning already applies to the target splits.
+    val partitionRowType = table.schema().logicalPartitionType()
+    if (
+      residualConditions.isEmpty ||
+      (partitionRowType.getFieldCount > 0 &&
+        extractMergePartitionFilters(targetOnlyConditions, partitionRowType).size ==
+        residualConditions.size &&
+        residualConditions.forall(canConvertToPaimonPredicate))
+    ) {
+      Some(sourceRowId)
+    } else {
+      None
     }
   }
 
   private def checkUpdateResult(updateCommit: Seq[CommitMessage]): Seq[CommitMessage] = {
     if (
+      updateCommit.isEmpty ||
       table.coreOptions().globalIndexColumnUpdateAction() == GlobalIndexColumnUpdateAction.IGNORE
     ) {
       return updateCommit
@@ -1345,6 +1480,13 @@ case class MergeIntoPaimonDataEvolutionTable(
 
     val affectedParts: Set[BinaryRow] = updateCommit.map(_.partition()).toSet
     val rowType = table.rowType()
+    val updatedFieldIds: Set[Int] = rowType.getFields.asScala
+      .filter(field => updateColumns.exists(col => resolver(field.name(), col.name)))
+      .map(_.id())
+      .toSet
+    if (updatedFieldIds.isEmpty) {
+      return updateCommit
+    }
 
     // find all global index files of affected partitions and updated columns
     val latestSnapshot = table.latestSnapshot()
@@ -1355,13 +1497,10 @@ case class MergeIntoPaimonDataEvolutionTable(
     val filter: org.apache.paimon.utils.Filter[IndexManifestEntry] =
       (entry: IndexManifestEntry) => {
         val globalIndexMeta = entry.indexFile().globalIndexMeta()
-        if (globalIndexMeta == null) {
-          false
-        } else {
-          val indexedNames = globalIndexMeta.getIndexedFieldNames(rowType).asScala
-          affectedParts.contains(entry.partition()) && updateColumns.exists(
-            col => indexedNames.contains(col.name))
-        }
+        globalIndexMeta != null &&
+        affectedParts.contains(entry.partition()) &&
+        globalIndexMeta.getIndexedFieldIds.asScala.exists(
+          id => updatedFieldIds.contains(id.intValue()))
       }
 
     val affectedIndexEntries = table
@@ -1377,7 +1516,10 @@ case class MergeIntoPaimonDataEvolutionTable(
         case GlobalIndexColumnUpdateAction.THROW_ERROR =>
           val updatedColNames = updateColumns.map(_.name)
           val conflicted = affectedIndexEntries
-            .flatMap(e => e.indexFile().globalIndexMeta().getIndexedFieldNames(rowType).asScala)
+            .flatMap(e => e.indexFile().globalIndexMeta().getIndexedFieldIds.asScala)
+            .map(_.intValue())
+            .filter(updatedFieldIds.contains)
+            .map(id => rowType.getField(id).name())
             .toSet
           throw new RuntimeException(
             s"""MergeInto: update columns contain globally indexed columns, not supported now.
@@ -1407,7 +1549,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       firstRowIds: immutable.IndexedSeq[Long],
       rowIdRangeEnds: immutable.IndexedSeq[Long],
       firstRowIdToBlobFirstRowIds: Map[Long, List[Long]],
-      identifier: String): Array[Long] = {
+      rowIdColumn: Column): Array[Long] = {
     import sparkSession.implicits._
     // The column may come straight from the source table, so it can hold row ids that no longer
     // exist (rows overwritten or dropped since the source was built) or arbitrary values. Those
@@ -1415,7 +1557,7 @@ case class MergeIntoPaimonDataEvolutionTable(
     val firstRowIdUdf =
       udf((rowId: Long) => rowIdRangeStart(firstRowIds, rowIdRangeEnds, rowId))
     dataset
-      .select(firstRowIdUdf(col(identifier)).as(FIRST_ROW_ID_NAME))
+      .select(firstRowIdUdf(rowIdColumn).as(FIRST_ROW_ID_NAME))
       .filter(col(FIRST_ROW_ID_NAME).isNotNull)
       .distinct()
       .as[Long]
@@ -1468,6 +1610,104 @@ object MergeIntoPaimonDataEvolutionTable {
   final private val FIRST_ROW_ID_NAME = "_FIRST_ROW_ID";
   final private val MERGE_DELETED_NAME = "_PAIMON_MERGE_INTO_DELETED"
   final private val RAW_BLOB_PLACEHOLDER_MARKER_PREFIX = "__paimon_raw_blob_placeholder_"
+
+  private[commands] def pinNarrowSource(
+      plan: LogicalPlan,
+      targetRelation: DataSourceV2Relation): Option[LogicalPlan] = {
+    def identity(table: FileStoreTable): (String, String) =
+      (
+        table.location().toString,
+        BranchManager.normalizeBranch(CoreOptions.branch(table.options())))
+
+    val target = targetRelation.table match {
+      case sparkTable: SparkTable => sparkTable.getTable.asInstanceOf[FileStoreTable]
+      case _ => return None
+    }
+
+    def pin(current: LogicalPlan): Option[LogicalPlan] = current match {
+      case alias: SubqueryAlias => pin(alias.child).map(child => alias.copy(child = child))
+      case project: Project if project.projectList.forall {
+            case _: AttributeReference => true
+            case Alias(_: AttributeReference, _) => true
+            case _ => false
+          } =>
+        pin(project.child).map(child => project.copy(child = child))
+      // Spark applies relation options when building the scan, after replacing the table.
+      // Keep such sources on the wide path so reader overrides cannot change the pinned scan.
+      case relation: DataSourceV2Relation if relation.options.isEmpty =>
+        relation.table match {
+          case sparkTable: SparkTable =>
+            sparkTable.getTable match {
+              // Pinning one branch would time-travel the other branch as well.
+              case _: FallbackReadFileStoreTable => None
+              case source: FileStoreTable
+                  if source.primaryKeys().isEmpty && identity(source) != identity(target) &&
+                    !source.coreOptions().scanIgnoreLostFile() &&
+                    !source.coreOptions().scanIgnoreCorruptFile() &&
+                    Set(
+                      CoreOptions.StartupMode.LATEST_FULL,
+                      CoreOptions.StartupMode.LATEST,
+                      CoreOptions.StartupMode.FROM_TIMESTAMP,
+                      CoreOptions.StartupMode.FROM_SNAPSHOT,
+                      CoreOptions.StartupMode.FROM_SNAPSHOT_FULL
+                    )
+                      .contains(source.coreOptions().startupMode()) =>
+                val timestampMillis = CoreOptions.SCAN_TIMESTAMP_MILLIS
+                val (readTable, resolvedSnapshot) = source.coreOptions().startupMode() match {
+                  case CoreOptions.StartupMode.LATEST_FULL | CoreOptions.StartupMode.LATEST =>
+                    // Batch scans in these modes ignore time-travel selectors.
+                    (source, source.latestSnapshot().orElse(null))
+                  case _ =>
+                    // Resolving scan.version can mutate options; work on a private copy.
+                    val copied = source.copy(new JHashMap[String, String]())
+                    val scanOptions = copied.coreOptions().toConfiguration()
+                    if (!scanOptions.containsKey(timestampMillis.key())) {
+                      // TimeTravelUtil only resolves canonical keys.
+                      Option(copied.coreOptions().scanTimestampMills())
+                        .foreach(value => scanOptions.set(timestampMillis, value))
+                    }
+                    (copied, TimeTravelUtil.tryTravelOrLatest(copied))
+                }
+                Option(resolvedSnapshot)
+                  .filter(snapshot => readTable.snapshotManager().snapshotExists(snapshot.id()))
+                  .flatMap {
+                    snapshot =>
+                      val options = new JHashMap[String, String]()
+                      timeTravelOptionKeys.foreach(options.put(_, null))
+                      timestampMillis
+                        .fallbackKeys()
+                        .asScala
+                        .foreach(key => options.put(key.getKey(), null))
+                      options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), snapshot.id().toString)
+                      options.put(
+                        CoreOptions.SCAN_MODE.key(),
+                        CoreOptions.StartupMode.FROM_SNAPSHOT.toString)
+                      // A schema-only change is newer than the data snapshot's read schema.
+                      if (snapshot.schemaId() != source.schema().id()) {
+                        None
+                      } else {
+                        // Rollback can reuse a snapshot ID. Keep the resolved snapshot private to
+                        // this MERGE so both scans plan from the same manifest lists.
+                        val pinned = readTable.copyWithoutTimeTravel(options)
+                        val cache = Caffeine.newBuilder().build[Path, Snapshot]()
+                        cache.put(pinned.snapshotManager().snapshotPath(snapshot.id()), snapshot)
+                        pinned.setSnapshotCache(cache)
+                        Some(
+                          SparkShimLoader.shim.copyDataSourceV2Relation(
+                            relation,
+                            SparkTable.of(pinned),
+                            relation.output))
+                      }
+                  }
+              case _ => None
+            }
+          case _ => None
+        }
+      case _ => None
+    }
+
+    pin(plan)
+  }
 
   private[commands] def withMatchedUpdateScanOptions(
       v2Table: SparkTable,

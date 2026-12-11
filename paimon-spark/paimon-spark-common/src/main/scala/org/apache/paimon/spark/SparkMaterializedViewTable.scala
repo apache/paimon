@@ -19,23 +19,32 @@
 package org.apache.paimon.spark
 
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.SOURCE_ROW_ID
+import org.apache.paimon.table.materialized.MaterializedTableFields
 
+import org.apache.spark.sql.PaimonUtils
 import org.apache.spark.sql.connector.catalog.{SupportsRead, Table, TableCapability, TableCatalog}
+import org.apache.spark.sql.connector.expressions.{Expression, Literal, NamedReference, Transform}
+import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import java.util.{Collections, HashMap => JHashMap, Map => JMap, Set => JSet}
 
-/** The Spark relation for a ROW materialization created by CREATE MATERIALIZED VIEW. */
+import scala.collection.JavaConverters._
+
+/** The Spark relation for a materialization created by CREATE MATERIALIZED VIEW. */
 final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table with SupportsRead {
 
   override def name: String = table.fullName()
 
   override lazy val schema: StructType =
-    StructType(
-      SparkTypeUtils.fromPaimonRowType(table.rowType()).fields.filterNot(_.name == SOURCE_ROW_ID))
+    StructType(SparkTypeUtils.fromPaimonRowType(table.rowType()).fields.filterNot {
+      field => MaterializedTableFields.isInternalColumn(field.name)
+    })
+
+  override def partitioning: Array[Transform] =
+    table.partitionKeys().asScala.map(PaimonUtils.identityTransform).toArray
 
   override def capabilities(): JSet[TableCapability] =
     Collections.singleton(TableCapability.BATCH_READ)
@@ -47,8 +56,33 @@ final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table
   }
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
-    val builder = new PaimonScanBuilder(table.copy(options.asCaseSensitiveMap()))
+    val builder = new PaimonScanBuilder(table.copy(options.asCaseSensitiveMap())) {
+      override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+        val (pushable, residual) = predicates.partition(canPrune)
+        val postScan = super.pushPredicates(pushable)
+        hasPostScanPredicates = hasPostScanPredicates || residual.nonEmpty
+        postScan ++ residual
+      }
+    }
     builder.pruneColumns(schema)
     builder
   }
+
+  private def canPrune(expression: Expression): Boolean = expression match {
+    case predicate: Predicate =>
+      SparkMaterializedViewTable.PrunablePredicates.contains(predicate.name()) &&
+      predicate.children().forall(canPrune)
+    case reference: NamedReference if reference.fieldNames().length == 1 =>
+      schema.fields
+        .find(_.name == reference.fieldNames()(0))
+        .exists(field => SparkMaterializedView.supportsFileComparison(field.dataType))
+    case literal: Literal[_] =>
+      literal.value() == null || SparkMaterializedView.supportsFileComparison(literal.dataType())
+    case _ => false
+  }
+}
+
+object SparkMaterializedViewTable {
+  private val PrunablePredicates =
+    Set("=", "<=>", "<>", ">", ">=", "<", "<=", "IN", "IS_NULL", "IS_NOT_NULL", "AND", "OR", "NOT")
 }

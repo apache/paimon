@@ -20,6 +20,7 @@ package org.apache.paimon.operation;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
 import org.apache.paimon.index.IndexFileMeta;
@@ -253,7 +254,7 @@ class PrimaryKeyVectorIndexWriteTest {
                     null,
                     dvFactory,
                     pkFactory,
-                    "test-table",
+                    Identifier.create(Identifier.UNKNOWN_DATABASE, "test-table"),
                     new CoreOptions(Collections.singletonMap(CoreOptions.BUCKET.key(), "1")),
                     RowType.of());
             this.restoredWriter = mock(RecordWriter.class);
@@ -272,7 +273,7 @@ class PrimaryKeyVectorIndexWriteTest {
                     null,
                     null,
                     null,
-                    "test-table",
+                    Identifier.create(Identifier.UNKNOWN_DATABASE, "test-table"),
                     new CoreOptions(
                             Collections.singletonMap(
                                     CoreOptions.PK_INDEX_BUILD_PARALLELISM.key(),

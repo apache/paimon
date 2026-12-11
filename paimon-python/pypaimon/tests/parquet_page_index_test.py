@@ -117,6 +117,109 @@ def test_ranges_projection_missing_fields_and_fallback_in_same_file(fixture):
     assert result.column('added').null_count == len(result)
 
 
+@pytest.mark.parametrize('budget,fields', [
+    (1024, FIELDS), (8 * 1024 * 1024, FIELDS), (128 * 1024, FIELDS[:1]),
+])
+def test_decoded_cache_preserves_page_pruning_above_budget(fixture, budget, fields):
+    cache = reader_module._DecodedRowGroupCache(budget)
+    decoded = []
+    original = reader_module.FormatPyArrowReader._read_parquet_row_group_batches
+
+    def tracked(reader, group, columns):
+        for batch in original(reader, group, columns):
+            decoded.append(batch.num_rows)
+            yield batch
+
+    with patch.object(reader_module.FormatPyArrowReader, '_read_parquet_row_group_batches', tracked), \
+            patch.object(page_module.ParquetPageIndexReader, 'create',
+                         wraps=page_module.ParquetPageIndexReader.create) as create, \
+            patch.object(page_module.ParquetPageIndexReader, 'read_row_group', autospec=True,
+                         side_effect=page_module.ParquetPageIndexReader.read_row_group) as pages:
+        for runs in ([(4500, 4510)], [(4511, 4540)]):
+            result, _ = _read(fixture, fields=fields, row_ranges=runs, row_group_cache=cache)
+            assert result.equals(_expected(fixture[1], runs).select([field.name for field in fields]))
+    assert sum(decoded) == (0 if budget == 1024 else N // 2)
+    assert pages.call_count == (2 if budget == 1024 else 0)
+    assert create.call_count == (2 if budget == 1024 else 0)
+    assert cache._cache.estimated_size <= budget
+
+
+@pytest.mark.parametrize('name', ['id', 'nested', 'a.b'])
+def test_projected_chunks_fit_cache_without_initializing_pages(fixture, name):
+    path, _, file_io, counter = fixture
+    n = 1024
+    table = pa.table({
+        'id': range(n),
+        'payload': [hashlib.sha256(str(i).encode()).hexdigest() * 8 for i in range(n)],
+        'nested': [{'value': i, 'items': [i, i + 1]} for i in range(n)],
+        'a.b': range(n),
+        'a': [{'b': i} for i in range(n)],
+    })
+    pq.write_table(table, path, write_page_index=True, data_page_size=1024, write_batch_size=16)
+    assert pq.ParquetFile(path).metadata.row_group(0).total_byte_size > 64 * 1024
+    fields = PyarrowFieldParser.to_paimon_schema(table.select([name]).schema)
+    cache = reader_module._DecodedRowGroupCache(64 * 1024)
+    with patch.object(page_module.ParquetPageIndexReader, 'create',
+                      side_effect=AssertionError('unnecessary page-index footer parse')):
+        for runs in ([(3, 10)], [(100, 107)]):
+            actual, _ = _read((path, table, file_io, counter), fields=fields,
+                              row_ranges=runs, row_group_cache=cache)
+            assert actual.equals(_expected(table, runs).select([name]))
+
+
+def test_dictionary_expansion_above_budget_uses_pages_on_later_reads(fixture):
+    path, _, file_io, counter = fixture
+    table = pa.table({'id': range(1024), 'payload': ['x' * 4096] * 1024})
+    pq.write_table(table, path, write_page_index=True, data_page_size=1024, write_batch_size=16)
+    assert pq.ParquetFile(path).metadata.row_group(0).total_byte_size < 16 * 1024 < table.nbytes
+    cache = reader_module._DecodedRowGroupCache(16 * 1024)
+    decoded = []
+    original = reader_module.FormatPyArrowReader._read_parquet_row_group_batches
+
+    def tracked(reader, group, columns):
+        for batch in original(reader, group, columns):
+            decoded.append(batch.num_rows)
+            yield batch
+
+    with patch.object(reader_module.FormatPyArrowReader, '_read_parquet_row_group_batches', tracked), \
+            patch.object(page_module.ParquetPageIndexReader, 'read_row_group', autospec=True,
+                         side_effect=page_module.ParquetPageIndexReader.read_row_group) as pages:
+        for row in (3, 1023):
+            result, _ = _read((path, table, file_io, counter), row_ranges=[(row, row)], row_group_cache=cache)
+            assert result.equals(table.slice(row, 1))
+    assert sum(decoded) == 1024
+    assert pages.call_count == 1
+    assert cache._cache.estimated_size <= cache._cache.max_size
+
+
+def test_small_and_large_groups_share_cache_without_losing_page_pruning(fixture):
+    path, _, file_io, counter = fixture
+    table = pa.table({'id': range(N), 'payload': [
+        'small' if row < N // 2 else hashlib.sha256(str(row).encode()).hexdigest() * 2
+        for row in range(N)]})
+    pq.write_table(table, path, row_group_size=N // 2, write_page_index=True,
+                   data_page_size=4096, write_batch_size=128, dictionary_pagesize_limit=16 * 1024)
+    cache = reader_module._DecodedRowGroupCache(256 * 1024)
+    decoded = []
+    original = reader_module.FormatPyArrowReader._read_parquet_row_group_batches
+
+    def tracked(reader, group, columns):
+        for batch in original(reader, group, columns):
+            decoded.append((group, batch.num_rows))
+            yield batch
+
+    with patch.object(reader_module.FormatPyArrowReader, '_read_parquet_row_group_batches', tracked), \
+            patch.object(page_module.ParquetPageIndexReader, 'read_row_group', autospec=True,
+                         side_effect=page_module.ParquetPageIndexReader.read_row_group) as pages:
+        for runs in ([(0, 5)], [(N // 2, N // 2 + 5)], [(6, 10)], [(N - 6, N - 1)]):
+            result, _ = _read((path, table, file_io, counter), row_ranges=runs, row_group_cache=cache)
+            assert result.equals(_expected(table, runs))
+    assert sum(count for group, count in decoded if group == 0) == N // 2
+    assert all(group == 0 for group, _ in decoded)
+    assert pages.call_count == 2
+    assert cache._cache.estimated_size <= cache._cache.max_size
+
+
 @pytest.mark.parametrize(
     'mode', ['full', 'no_index', 'budget', 'location_budget', 'footer_bytes',
              'footer_chunks', 'footer_items', 'cache', 'scattered'])
