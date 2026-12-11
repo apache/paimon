@@ -417,8 +417,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             List<IndexManifestEntry> deltaIndexEntries,
             Collection<SimpleFileEntry> mergedEntries,
             @Nullable RowIdConflictChecker rowIdConflictChecker,
-            CommitKind commitKind,
-            String baseCommitUser) {
+            CommitKind commitKind) {
         // A refresh can import source row IDs that are absent from the current target.
         boolean checkAddedRowIds = !materializedTableRefresh || commitKind == CommitKind.COMPACT;
         Optional<RuntimeException> exception =

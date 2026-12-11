@@ -68,6 +68,26 @@ import static org.apache.paimon.utils.Preconditions.checkState;
 public abstract class ConflictDetection {
 
     private static final Logger LOG = LoggerFactory.getLogger(ConflictDetection.class);
+
+    private static final int MAX_ENTRIES = 50;
+
+    private static final String POSSIBLE_CAUSES =
+            String.join(
+                    "\n",
+                    "Don't panic!",
+                    "Conflicts during commits are normal and this failure is intended to resolve the conflicts.",
+                    "Conflicts are mainly caused by the following scenarios:",
+                    "1. Multiple jobs are writing into the same partition at the same time, "
+                            + "or you use STATEMENT SET to execute multiple INSERT statements into the same Paimon table.",
+                    "   You'll probably see different base commit user and current commit user above.",
+                    "   You can use "
+                            + "https://paimon.apache.org/docs/master/maintenance/dedicated-compaction#dedicated-compaction-job"
+                            + " to support multiple writing.",
+                    "2. You're recovering from an old savepoint, or you're creating multiple jobs from a savepoint.",
+                    "   The job will fail continuously in this scenario to protect metadata from corruption.",
+                    "   You can either recover from the latest savepoint, "
+                            + "or you can revert the table to the snapshot corresponding to the old savepoint.");
+
     private static final int FIXED_BUCKET_CHECK_CACHE_MAX_SIZE = 1000;
 
     private final String tableName;
@@ -225,7 +245,6 @@ public abstract class ConflictDetection {
             List<IndexManifestEntry> deltaIndexEntries,
             @Nullable RowIdConflictChecker rowIdConflictChecker,
             CommitKind commitKind) {
-        String baseCommitUser = latestSnapshot.commitUser();
         if (deletionVectorsEnabled && bucketMode.equals(BucketMode.BUCKET_UNAWARE)) {
             // Enrich dvName in fileEntry to checker for base ADD dv and delta DELETE dv.
             // For example:
@@ -245,7 +264,8 @@ public abstract class ConflictDetection {
                         buildDeltaEntriesWithDV(baseEntries, deltaEntries, deltaIndexEntries);
             } catch (Throwable e) {
                 return Optional.of(
-                        conflictException(commitUser, baseEntries, deltaEntries).apply(e));
+                        conflictException(latestSnapshot, commitKind, baseEntries, deltaEntries)
+                                .apply(e));
             }
         }
 
@@ -254,13 +274,13 @@ public abstract class ConflictDetection {
 
         Optional<RuntimeException> exception =
                 checkBucketKeepSame(
-                        baseEntries, deltaEntries, commitKind, allEntries, baseCommitUser);
+                        latestSnapshot, baseEntries, deltaEntries, commitKind, allEntries);
         if (exception.isPresent()) {
             return exception;
         }
 
         Function<Throwable, RuntimeException> conflictException =
-                conflictException(baseCommitUser, baseEntries, deltaEntries);
+                conflictException(latestSnapshot, commitKind, baseEntries, deltaEntries);
 
         try {
             // check the delta, it is important not to delete and add the same file. Since scan
@@ -292,8 +312,7 @@ public abstract class ConflictDetection {
                 deltaIndexEntries,
                 mergedEntries,
                 rowIdConflictChecker,
-                commitKind,
-                baseCommitUser);
+                commitKind);
     }
 
     protected abstract Optional<RuntimeException> checkTableSpecificConflicts(
@@ -303,8 +322,7 @@ public abstract class ConflictDetection {
             List<IndexManifestEntry> deltaIndexEntries,
             Collection<SimpleFileEntry> mergedEntries,
             @Nullable RowIdConflictChecker rowIdConflictChecker,
-            CommitKind commitKind,
-            String baseCommitUser);
+            CommitKind commitKind);
 
     public boolean canSkipDataFileConflictDetection(
             Snapshot latestSnapshot,
@@ -396,11 +414,11 @@ public abstract class ConflictDetection {
     }
 
     private Optional<RuntimeException> checkBucketKeepSame(
+            Snapshot latestSnapshot,
             List<SimpleFileEntry> baseEntries,
             List<SimpleFileEntry> deltaEntries,
             CommitKind commitKind,
-            List<SimpleFileEntry> allEntries,
-            String baseCommitUser) {
+            List<SimpleFileEntry> allEntries) {
         if (commitKind == CommitKind.OVERWRITE) {
             return Optional.empty();
         }
@@ -421,8 +439,8 @@ public abstract class ConflictDetection {
                 continue;
             }
 
-            Pair<RuntimeException, RuntimeException> conflictException =
-                    createConflictException(
+            return Optional.of(
+                    conflict(
                             "Total buckets of partition "
                                     + partToSimpleString(partitionType, entry.partition(), "-", 200)
                                     + " changed from "
@@ -430,12 +448,11 @@ public abstract class ConflictDetection {
                                     + " to "
                                     + entry.totalBuckets()
                                     + " without overwrite. Give up committing.",
-                            baseCommitUser,
+                            latestSnapshot,
+                            commitKind,
                             baseEntries,
                             deltaEntries,
-                            null);
-            LOG.warn("", conflictException.getLeft());
-            return Optional.of(conflictException.getRight());
+                            null));
         }
         return Optional.empty();
     }
@@ -481,20 +498,52 @@ public abstract class ConflictDetection {
     }
 
     private Function<Throwable, RuntimeException> conflictException(
-            String baseCommitUser,
+            Snapshot latestSnapshot,
+            CommitKind commitKind,
             List<SimpleFileEntry> baseEntries,
             List<SimpleFileEntry> deltaEntries) {
-        return e -> {
-            Pair<RuntimeException, RuntimeException> conflictException =
-                    createConflictException(
-                            "File deletion conflicts detected! Give up committing.",
-                            baseCommitUser,
-                            baseEntries,
-                            deltaEntries,
-                            e);
-            LOG.warn("", conflictException.getLeft());
-            return conflictException.getRight();
-        };
+        return e ->
+                conflict(
+                        "File deletion conflicts detected! Give up committing.",
+                        latestSnapshot,
+                        commitKind,
+                        baseEntries,
+                        deltaEntries,
+                        e);
+    }
+
+    /**
+     * Builds the conflict exception to throw and logs it. The WARN record is a single line with
+     * what conflicted and where, so line-based log filters keep it; the full entry lists are only
+     * built and logged when DEBUG is enabled.
+     */
+    protected final RuntimeException conflict(
+            String message,
+            Snapshot latestSnapshot,
+            CommitKind commitKind,
+            List<SimpleFileEntry> baseEntries,
+            List<SimpleFileEntry> changes,
+            @Nullable Throwable cause) {
+        String summary =
+                summary(
+                        message,
+                        "commit kind "
+                                + commitKind
+                                + ", latest snapshot "
+                                + latestSnapshot.id()
+                                + ", ",
+                        latestSnapshot.commitUser(),
+                        baseEntries,
+                        changes,
+                        cause);
+        LOG.warn(summary.replaceAll("\\s*\\n\\s*", " "));
+        boolean debug = LOG.isDebugEnabled();
+        Pair<RuntimeException, RuntimeException> exceptions =
+                createConflictException(summary, baseEntries, changes, cause, debug);
+        if (debug) {
+            LOG.debug("Full conflict details:", exceptions.getLeft());
+        }
+        return exceptions.getRight();
     }
 
     private Optional<RuntimeException> checkDeleteInEntries(
@@ -668,84 +717,93 @@ public abstract class ConflictDetection {
             String baseCommitUser,
             List<SimpleFileEntry> baseEntries,
             List<SimpleFileEntry> changes,
-            Throwable cause) {
-        String possibleCauses =
-                String.join(
-                        "\n",
-                        "Don't panic!",
-                        "Conflicts during commits are normal and this failure is intended to resolve the conflicts.",
-                        "Conflicts are mainly caused by the following scenarios:",
-                        "1. Multiple jobs are writing into the same partition at the same time, "
-                                + "or you use STATEMENT SET to execute multiple INSERT statements into the same Paimon table.",
-                        "   You'll probably see different base commit user and current commit user below.",
-                        "   You can use "
-                                + "https://paimon.apache.org/docs/master/maintenance/dedicated-compaction#dedicated-compaction-job"
-                                + " to support multiple writing.",
-                        "2. You're recovering from an old savepoint, or you're creating multiple jobs from a savepoint.",
-                        "   The job will fail continuously in this scenario to protect metadata from corruption.",
-                        "   You can either recover from the latest savepoint, "
-                                + "or you can revert the table to the snapshot corresponding to the old savepoint.");
-        String commitUserString =
-                "Base commit user is: "
+            @Nullable Throwable cause) {
+        return createConflictException(
+                summary(message, "", baseCommitUser, baseEntries, changes, cause),
+                baseEntries,
+                changes,
+                cause,
+                true);
+    }
+
+    private String summary(
+            String message,
+            String context,
+            String baseCommitUser,
+            List<SimpleFileEntry> baseEntries,
+            List<SimpleFileEntry> changes,
+            @Nullable Throwable cause) {
+        String summary =
+                message
+                        + "\nConflict summary: "
+                        + context
+                        + "base commit user "
                         + baseCommitUser
-                        + "; Current commit user is: "
-                        + commitUser;
-        String baseEntriesString =
-                "Base entries are:\n"
-                        + baseEntries.stream()
-                                .map(this::fileEntryToString)
-                                .collect(Collectors.joining("\n"));
-        String changesString =
-                "Changes are:\n"
-                        + changes.stream()
-                                .map(this::fileEntryToString)
-                                .collect(Collectors.joining("\n"));
-
-        RuntimeException fullException =
-                new RuntimeException(
-                        message
-                                + "\n\n"
-                                + possibleCauses
-                                + "\n\n"
-                                + commitUserString
-                                + "\n\n"
-                                + baseEntriesString
-                                + "\n\n"
-                                + changesString,
-                        cause);
-
-        RuntimeException simplifiedException;
-        int maxEntry = 50;
-        if (baseEntries.size() > maxEntry || changes.size() > maxEntry) {
-            baseEntriesString =
-                    "Base entries are:\n"
-                            + baseEntries.subList(0, Math.min(baseEntries.size(), maxEntry))
-                                    .stream()
-                                    .map(this::fileEntryToString)
-                                    .collect(Collectors.joining("\n"));
-            changesString =
-                    "Changes are:\n"
-                            + changes.subList(0, Math.min(changes.size(), maxEntry)).stream()
-                                    .map(this::fileEntryToString)
-                                    .collect(Collectors.joining("\n"));
-            simplifiedException =
-                    new RuntimeException(
-                            message
-                                    + "\n\n"
-                                    + possibleCauses
-                                    + "\n\n"
-                                    + commitUserString
-                                    + "\n\n"
-                                    + baseEntriesString
-                                    + "\n\n"
-                                    + changesString
-                                    + "\n\n"
-                                    + "The entry list above are not fully displayed, please refer to taskmanager.log for more information.",
-                            cause);
-            return Pair.of(fullException, simplifiedException);
-        } else {
-            return Pair.of(fullException, fullException);
+                        + ", current commit user "
+                        + commitUser
+                        + ", "
+                        + baseEntries.size()
+                        + " base entries, "
+                        + changes.size()
+                        + " changes.";
+        if (cause != null && cause.getMessage() != null) {
+            summary += "\nCause: " + cause.getMessage();
         }
+        return summary;
+    }
+
+    /**
+     * Returns (full exception, exception to throw). The thrown one lists at most {@code
+     * MAX_ENTRIES} entries of each kind; the full one lists all of them, and is only built when
+     * {@code buildFull} is set, otherwise it is the same as the thrown one.
+     */
+    private Pair<RuntimeException, RuntimeException> createConflictException(
+            String summary,
+            List<SimpleFileEntry> baseEntries,
+            List<SimpleFileEntry> changes,
+            @Nullable Throwable cause,
+            boolean buildFull) {
+        RuntimeException limited =
+                buildConflictException(summary, baseEntries, changes, MAX_ENTRIES, cause);
+        boolean truncated = baseEntries.size() > MAX_ENTRIES || changes.size() > MAX_ENTRIES;
+        RuntimeException full =
+                buildFull && truncated
+                        ? buildConflictException(
+                                summary, baseEntries, changes, Integer.MAX_VALUE, cause)
+                        : limited;
+        return Pair.of(full, limited);
+    }
+
+    private RuntimeException buildConflictException(
+            String summary,
+            List<SimpleFileEntry> baseEntries,
+            List<SimpleFileEntry> changes,
+            int limit,
+            @Nullable Throwable cause) {
+        String message =
+                summary
+                        + "\n\n"
+                        + POSSIBLE_CAUSES
+                        + "\n\n"
+                        + entriesToString("Base entries are:", baseEntries, limit)
+                        + "\n\n"
+                        + entriesToString("Changes are:", changes, limit);
+        if (baseEntries.size() > limit || changes.size() > limit) {
+            message +=
+                    "\n\nThe entry lists above are not fully displayed. Enable DEBUG logging for "
+                            + ConflictDetection.class.getName()
+                            + " to get the full lists in taskmanager.log.";
+        }
+        return new RuntimeException(message, cause);
+    }
+
+    private String entriesToString(String title, List<SimpleFileEntry> entries, int limit) {
+        return title
+                + "\n"
+                + entries.stream()
+                        .limit(limit)
+                        .map(this::fileEntryToString)
+                        .collect(Collectors.joining("\n"));
     }
 
     /**
