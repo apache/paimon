@@ -27,8 +27,12 @@ import org.apache.paimon.format.orc.OrcReaderFactory;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.Pair;
@@ -50,7 +54,10 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.sql.Date;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
 /** {@link SimpleStatsExtractor} for orc files. */
@@ -77,6 +84,49 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
     @Override
     public SimpleColStats[] extract(FileIO fileIO, Path path, long length) throws IOException {
         return extractWithFileInfo(fileIO, path, length).getLeft();
+    }
+
+    @Override
+    public Optional<RowType> physicalRowType(FileIO fileIO, Path path, long length)
+            throws IOException {
+        TypeDescription schema;
+        try (Reader reader =
+                OrcReaderFactory.createReader(new Configuration(false), fileIO, path, null)) {
+            schema = reader.getSchema();
+        }
+        if (schema.getCategory() != TypeDescription.Category.STRUCT) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of((RowType) skeleton(schema, new AtomicInteger()));
+        } catch (IllegalArgumentException e) {
+            // the names do not form a row type, e.g. a name is duplicated
+            return Optional.empty();
+        }
+    }
+
+    private static DataType skeleton(TypeDescription type, AtomicInteger fieldIds) {
+        List<TypeDescription> children = type.getChildren();
+        switch (type.getCategory()) {
+            case STRUCT:
+                List<String> names = type.getFieldNames();
+                List<DataField> fields = new ArrayList<>();
+                for (int i = 0; i < names.size(); i++) {
+                    fields.add(
+                            new DataField(
+                                    fieldIds.getAndIncrement(),
+                                    names.get(i),
+                                    skeleton(children.get(i), fieldIds)));
+                }
+                return new RowType(fields);
+            case LIST:
+                return new ArrayType(skeleton(children.get(0), fieldIds));
+            case MAP:
+                return new MapType(
+                        skeleton(children.get(0), fieldIds), skeleton(children.get(1), fieldIds));
+            default:
+                return DataTypes.STRING();
+        }
     }
 
     @Override
