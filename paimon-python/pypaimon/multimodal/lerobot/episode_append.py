@@ -45,7 +45,7 @@ def _batches(table, dataset_id, columns):
 
 def _shift_stats(stats, offset):
     result = copy.deepcopy(stats)
-    for key in ("min", "max", "mean", "q01", "q10", "q50", "q90", "q99"):
+    for key in (key for key in result if key in ("min", "max", "mean") or _is_quantile(key)):
         if result.get(key) is not None:
             result[key] = [value + offset for value in result[key]]
     return result
@@ -115,10 +115,20 @@ def _encode_variant(value):
     return {"value": variant.value(), "metadata": variant.metadata()}
 
 
+def _is_quantile(key):
+    return len(key) == 3 and key[0] == "q" and key[1:].isdigit() and 0 < int(key[1:]) < 100
+
+
 def _append_stats(parts):
     # LeRobot aggregates quantile summaries with sample-count weights.
-    result = _merge_stats(parts)
-    for key in ("q01", "q10", "q50", "q90", "q99"):
+    quantiles = {key for part in parts for key in part if _is_quantile(key)}
+    if any(any(part.get(key) is None for key in quantiles) for part in parts):
+        raise ValueError("Episode append requires matching quantile statistics in every source.")
+    result = _merge_stats([{key: value for key, value in part.items() if key not in quantiles}
+                           for part in parts])
+    for key in sorted(quantiles):
+        if any(np.asarray(part[key]).shape != np.asarray(part["mean"]).shape for part in parts):
+            raise ValueError("Episode append quantile shapes must match the mean.")
         if all(part.get(key) is not None for part in parts):
             result[key] = sum(
                 np.asarray(part[key], dtype=np.float64) * (part["count"][0] / result["count"][0])
@@ -136,6 +146,19 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
     rows = copy.deepcopy(sources)
     target = rows[ordinal]
     info = json.loads(target["info"])
+    parts = [json.loads(target["stats"])] if target["stats"] is not None else []
+    incoming_stats = [_json_table(plan["metadata"]["stats_table"])
+                      if plan["metadata"]["stats_table"] is not None else None for plan in plans]
+    if any((part is None) != (target["stats"] is None) for part in incoming_stats):
+        raise ValueError("Episode append requires statistics for every source or none.")
+    parts.extend(part for part in incoming_stats if part is not None)
+    merged_stats = {}
+    if parts:
+        names = {name for part in parts for name in part if name not in _CONTROLS}
+        for name in sorted(names):
+            if any(name not in part for part in parts):
+                raise ValueError("Episode append is missing statistics for feature %s." % name)
+            merged_stats[name] = _append_stats([part[name] for part in parts])
     chunk_size = _positive_integer(info.get("chunks_size", 1000), "chunks_size")
     frame_offset, episode_offset = info["total_frames"], info["total_episodes"]
     vocabularies = {}
@@ -206,6 +229,15 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
         target[singular + "s"] = entries if declared else None
         if declared:
             info["total_%ss" % singular] = len(entries)
+    episode_schema = _target_schema(episodes)
+    for name, maximum in (("episode_index", episode_offset - 1),
+                          ("dataset_from_index", frame_offset - 1),
+                          ("dataset_to_index", frame_offset)):
+        try:
+            pa.scalar(maximum, type=episode_schema.field(name).type)
+        except (OverflowError, pa.ArrowInvalid, pa.ArrowTypeError) as error:
+            raise ValueError("Episode append %s=%d exceeds the stored %s schema."
+                             % (name, maximum, episode_schema.field(name).type)) from error
     info.update(total_frames=frame_offset, total_episodes=episode_offset,
                 splits={"train": "0:%d" % episode_offset})
     target["info"] = json.dumps(info, ensure_ascii=False)
@@ -253,7 +285,8 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
                     file_coordinates={}, file_groups=files, next_chunks=next_chunks, chunk_size=chunk_size)
         for name in ("task_index", "subtask_index"):
             plan[name] = dict(enumerate(new_maps[ordinal][name]))
-    return {"rows": rows, "ordinal": ordinal, "local_stats": local_stats}
+    return {"rows": rows, "ordinal": ordinal, "local_stats": local_stats,
+            "merged_stats": merged_stats}
 
 
 def _transform_append_frames(plan, batch, episode):
@@ -291,7 +324,7 @@ def _append_episode_row(plan, row, original_index):
             histogram = plan["control_histograms"][original_index][name]
             values = sorted(histogram)
             cumulative = np.cumsum([histogram[value] for value in values])
-            for key in ("q01", "q10", "q50", "q90", "q99"):
+            for key in (key for key in original if _is_quantile(key)):
                 if original.get(key) is not None:
                     position = (int(cumulative[-1]) - 1) * int(key[1:]) / 100
                     lower = int(position)
@@ -303,7 +336,7 @@ def _append_episode_row(plan, row, original_index):
     groups = {name: GenericVariant.from_arrow_struct(row[name]).to_python()
               for name in ("meta", "data", "videos")}
     source = plan["source"]
-    origin = dict(copy.deepcopy(groups),
+    origin = dict({name: copy.deepcopy(value) for name, value in groups.items() if value},
                   path=source.root.as_uri() if source.root is not None else source.path,
                   episode_index=original_index,
                   data_path=plan["info"].get("data_path"), video_path=plan["info"].get("video_path"))
@@ -332,8 +365,7 @@ def _finish_episode_append(state, plans, schema):
     parts += [_json_table(plan["metadata"]["stats_table"]) for plan in plans
               if plan["metadata"]["stats_table"] is not None]
     if parts:
-        names = dict.fromkeys(name for part in parts for name in part if name not in _CONTROLS)
-        stats = {name: _append_stats([part[name] for part in parts if name in part]) for name in names}
+        stats = copy.deepcopy(state["merged_stats"])
         for name in _CONTROLS:
             summaries = ([state["local_stats"][name]] if name in state["local_stats"] else [])
             summaries += [stats[name] for plan in plans for stats in plan["stored_control_stats"].values()

@@ -316,11 +316,18 @@ and name, continue local indices, and update labels and statistics. FPS, robot
 type, and feature contracts must match; only full train splits are supported.
 Repeating a successful call adds the Episodes again.
 
-Serialize writes per group: the three tables commit separately. After an error,
-check the target Dataset's `info.total_episodes` and `info.total_frames` before
-retrying: a lost response can follow a successful commit. For an unpublished
-append, run `conn.recover_lerobot_append("robot_merged")` before retrying.
-Recovery retains added columns; it does not undo published appends or repair concurrent writes.
+Serialize writes per group: the three tables commit separately. An interrupted
+append keeps snapshot tags and blocks further appends. Stop writers and confirm
+that outstanding catalog commits have finished before calling
+`conn.recover_lerobot_append("robot_merged", commits_resolved=True)`.
+Recovery uses recorded snapshot IDs, preserves published appends and added columns,
+and does not repair concurrent writes. Check Dataset totals before retrying a call
+whose response was lost; it may already have succeeded.
+
+Upgrade all writers before the first Episode append; downgrading afterward is
+unsupported because Dataset metadata is overwritten. Incomplete feature statistics
+or quantile sets are rejected before writing. Quantiles use count-weighted summaries,
+not exact recomputation from frames.
 
 For FileIO URIs, pass credentials through `source_options`:
 

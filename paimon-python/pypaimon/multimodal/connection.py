@@ -190,10 +190,13 @@ class MultimodalConnection:
             max_parallelism=max_parallelism,
         )
 
-    def recover_lerobot_append(self, table_name: str):
-        """Recover a three-table group after an interrupted append."""
+    def recover_lerobot_append(self, table_name: str, *, commits_resolved=False):
+        """Recover an interrupted append after stopping writers.
+
+        Set commits_resolved only after outstanding catalog commits have finished.
+        """
         from pypaimon.multimodal.lerobot.aggregate import _recover_incomplete_append
-        return _recover_incomplete_append(self, table_name)
+        return _recover_incomplete_append(self, table_name, commits_resolved=commits_resolved)
 
     def create_lerobot_tag(self, table_name: str, tag_name: str):
         """Pin a LeRobot group by prefix or frame table name.

@@ -219,15 +219,20 @@ def test_append_episodes_recovers_using_published_dataset_counts(tmp_path, failu
             raise RuntimeError("injected failure")
         return commit(owner, messages)
 
-    def fail_overwrite(table, data):
+    def fail_overwrite(table, data, **kwargs):
         if failure == "response":
-            overwrite(table, data)
+            overwrite(table, data, **kwargs)
         raise RuntimeError("injected failure")
 
     with patch.object(aggregate, "_commit_messages", side_effect=fail_commit), \
             patch.object(metadata, "_overwrite_arrow", side_effect=fail_overwrite):
         with pytest.raises(RuntimeError, match="injected failure"):
             conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+    with pytest.raises(RuntimeError, match="uncertain outcome"):
+        conn.recover_lerobot_append("robot")
+    with pytest.raises(RuntimeError, match="append is pending"):
+        conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+    conn.recover_lerobot_append("robot", commits_resolved=True)
     expected = 19 if failure == "response" else 12
     assert _rows(conn, "frames").num_rows == expected
     assert _rows(conn, "episodes").num_rows == (6 if failure == "response" else 4)
@@ -765,3 +770,120 @@ def test_episode_append_preserves_source_file_locations(tmp_path):
         video_path = origin["video_path"].format(
             video_key="camera", chunk_index=video["camera/chunk_index"], file_index=video["camera/file_index"])
         assert (root / video_path).is_file()
+
+
+@pytest.mark.parametrize("failure", ["feature", "quantile"])
+def test_episode_append_rejects_incomplete_statistics_before_writing(tmp_path, failure):
+    conn, sources = _group(tmp_path)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    path = Path(sources[1][7:]) / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    if failure == "feature":
+        del stats["observation.state"]
+    else:
+        stats["action"].pop("q50")
+    path.write_text(json.dumps(stats))
+    before = {name: conn.get_table("robot_" + name).raw_table.snapshot_manager().get_latest_snapshot().id
+              for name in ("frames", "episodes", "datasets")}
+    with patch.object(aggregate, "_prepare_dataset", side_effect=AssertionError("must not write")):
+        with pytest.raises(ValueError, match="statistics|quantile"):
+            conn.append_to_lerobot("robot", sources[1], dataset_id=target)
+    for name, snapshot in before.items():
+        assert conn.get_table("robot_" + name).raw_table.snapshot_manager().get_latest_snapshot().id == snapshot
+
+
+def test_episode_append_aggregates_custom_quantiles(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    inputs = [source(tmp_path / name) for name in ("a", "b")]
+    for uri, offset in zip(inputs, (0, 10)):
+        path = Path(uri[7:]) / "meta/stats.json"
+        stats = json.loads(path.read_text())
+        stats["action"].update(q25=[1. + offset, 2.], q75=[3. + offset, 4.])
+        path.write_text(json.dumps(stats))
+    conn.load_from_lerobot("robot", inputs[0])
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    conn.append_to_lerobot("robot", inputs[1], dataset_id=target)
+    stats = json.loads(_rows(conn, "datasets")["stats"][0].as_py())["action"]
+    assert stats["q25"] == [6., 2.]
+    assert stats["q75"] == [8., 4.]
+
+
+def test_episode_append_validates_episode_range_capacity(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    uri = source(tmp_path / "input", frames=70)
+    path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+    data = pq.read_table(path)
+    for name in ("dataset_from_index", "dataset_to_index"):
+        data = data.set_column(data.schema.get_field_index(name), pa.field(name, pa.int8()),
+                               data[name].cast(pa.int8()))
+    pq.write_table(data, path)
+    conn.load_from_lerobot("robot", uri)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    with patch.object(aggregate, "_prepare_dataset", side_effect=AssertionError("must not write")):
+        with pytest.raises(ValueError, match="exceeds the stored"):
+            conn.append_to_lerobot("robot", uri, dataset_id=target)
+    assert _rows(conn, "frames").num_rows == 70
+
+
+def test_episode_append_provenance_is_parquet_compatible(tmp_path):
+    conn, inputs = _group(tmp_path)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    conn.append_to_lerobot("robot", inputs[1], dataset_id=target)
+    origins = []
+    for value in _rows(conn, "episodes")["meta"].to_pylist():
+        meta = GenericVariant.from_arrow_struct(value).to_python()
+        if "pypaimon/source" in meta:
+            origin = meta["pypaimon/source"]
+            assert "videos" not in origin
+            assert all(origin.get(name) != {} for name in ("meta", "data", "videos"))
+            origins.append({"meta/pypaimon/source": origin})
+    data = pa.Table.from_pylist(origins)
+    pq.write_table(data, tmp_path / "exported-episodes.parquet")
+    assert pq.read_table(tmp_path / "exported-episodes.parquet").to_pylist() == origins
+
+
+@pytest.mark.parametrize("component", ["frames", "datasets"])
+def test_uncertain_append_blocks_retry_until_late_commit_is_resolved(tmp_path, component):
+    conn, inputs = _group(tmp_path)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    original_commit, overwrite = aggregate._commit_messages, metadata._overwrite_arrow
+    delayed = []
+
+    def timeout_frames(owner, messages):
+        if not delayed:
+            delayed.extend(messages)
+            raise TimeoutError("commit still running")
+        return original_commit(owner, messages)
+
+    def timeout_datasets(table, data, **kwargs):
+        delayed.append((table, data, kwargs))
+        raise TimeoutError("commit still running")
+
+    injection = (patch.object(aggregate, "_commit_messages", side_effect=timeout_frames)
+                 if component == "frames" else
+                 patch.object(metadata, "_overwrite_arrow", side_effect=timeout_datasets))
+    with injection, pytest.raises(TimeoutError):
+        conn.append_to_lerobot("robot", inputs[1], dataset_id=target)
+    with pytest.raises(RuntimeError, match="pending"):
+        conn.append_to_lerobot("robot", inputs[0], dataset_id=target)
+    with pytest.raises(RuntimeError, match="uncertain outcome"):
+        conn.recover_lerobot_append("robot")
+    if component == "frames":
+        owner = conn.get_table("robot_frames").raw_table.new_batch_write_builder().new_commit()
+        try:
+            original_commit(owner, delayed)
+        finally:
+            owner.close()
+    else:
+        table, data, kwargs = delayed[0]
+        overwrite(table, data, **kwargs)
+        published = conn.get_table("robot_datasets").raw_table.snapshot_manager().get_latest_snapshot()
+        snapshots = json.loads(published.properties[aggregate._APPEND_SNAPSHOTS])
+    conn.recover_lerobot_append("robot", commits_resolved=True)
+    assert _rows(conn, "frames").num_rows == (12 if component == "frames" else 19)
+    assert _rows(conn, "episodes").num_rows == (4 if component == "frames" else 6)
+    if component == "datasets":
+        for name in ("frames", "episodes"):
+            latest = conn.get_table("robot_" + name).raw_table.snapshot_manager().get_latest_snapshot()
+            assert latest.id == snapshots[name]
+    conn.append_to_lerobot("robot", inputs[0], dataset_id=target)

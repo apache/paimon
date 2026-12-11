@@ -113,57 +113,105 @@ def _json_table(table):
     return {row["key"]: json.loads(row["value"]) for row in table.to_pylist()}
 
 
-def _recover_incomplete_append(connection, table_name):
-    """Restore component snapshots to the Dataset table's committed counts."""
-    from pypaimon.multimodal.lerobot.dataset import (
-        _read_arrow, _source_dataset_ranges,
-    )
+_APPEND_TAG = "__paimon_lerobot_append_pending"
+_APPEND_SNAPSHOTS = "paimon.lerobot.append.snapshots"
 
-    frames_name = _companion_identifier(
-        connection._identifier(table_name), "_frames")
-    frames = connection.get_table(frames_name).raw_table
+
+def _append_components(connection, table_name):
+    frames = connection.get_table(_companion_identifier(
+        connection._identifier(table_name), "_frames")).raw_table
     identifiers = _companion_table_identifiers(frames)
-    datasets = connection.catalog.get_table(identifiers["datasets"])
-    episodes = connection.catalog.get_table(identifiers["episodes"])
-    source_rows = _read_arrow(datasets, ["id", "info"]).sort_by("id").to_pylist()
-    if not source_rows:
-        raise ValueError("LeRobot append recovery requires Dataset metadata.")
-    ranges = _source_dataset_ranges(source_rows)
-    expected = {"frames": ranges[-1][4], "episodes": ranges[-1][2]}
+    return {"frames": frames, **{name: connection.catalog.get_table(identifiers[name])
+                                 for name in ("episodes", "datasets")}}
+
+
+def _pending_append(connection, components):
+    return {name: _tag_snapshot_id(connection.catalog, table.identifier, _APPEND_TAG)
+            for name, table in components.items()}
+
+
+def _clear_append_tags(connection, components):
+    # Remove the publication marker last. Any partial cleanup still blocks writes.
+    for name in ("frames", "episodes", "datasets"):
+        connection.catalog.delete_tag(components[name].identifier, _APPEND_TAG)
+
+
+def _recover_incomplete_append(connection, table_name, *, commits_resolved=False):
+    """Recover pinned snapshots only after outstanding commits have been resolved."""
+    components = _append_components(connection, table_name)
+    pinned = _pending_append(connection, components)
+    if not any(value is not None for value in pinned.values()):
+        from pypaimon.multimodal.lerobot.dataset import _read_arrow, _source_dataset_ranges
+        sources = _read_arrow(components["datasets"], ["id", "info"]).sort_by("id").to_pylist()
+        ranges = _source_dataset_ranges(sources)
+        for name, expected in (("frames", ranges[-1][4]), ("episodes", ranges[-1][2])):
+            latest = components[name].snapshot_manager().get_latest_snapshot()
+            if latest is None or latest.next_row_id != expected:
+                raise RuntimeError("LeRobot recovery has no pinned %s snapshot; cannot recover by row count." % name)
+        return []
+    if not commits_resolved:
+        raise RuntimeError("LeRobot append has an uncertain outcome. Stop writers and resolve outstanding "
+                           "catalog commits before calling recover_lerobot_append(commits_resolved=True).")
+    latest = components["datasets"].snapshot_manager().get_latest_snapshot()
+    publication = json.loads((latest.properties or {}).get(_APPEND_SNAPSHOTS, "null"))
+    if publication and publication["datasets"] == pinned["datasets"]:
+        targets = publication
+    elif latest.id == pinned["datasets"]:
+        targets = pinned
+    else:
+        raise RuntimeError("LeRobot Dataset publication does not match the pinned append; recovery stopped.")
+    # Validate both identities before rolling back either component.
+    snapshots = {}
+    for name in ("frames", "episodes"):
+        if targets[name] is None:
+            raise RuntimeError("LeRobot recovery is missing the pinned %s snapshot." % name)
+        snapshots[name] = components[name].snapshot_manager().get_snapshot_by_id(targets[name])
+        if snapshots[name] is None:
+            raise RuntimeError("LeRobot recovery snapshot for %s has expired." % name)
     restored = []
-    for name, table in (("frames", frames), ("episodes", episodes)):
-        manager = table.snapshot_manager()
-        latest = manager.get_latest_snapshot()
-        if latest is not None and latest.next_row_id == expected[name]:
-            continue
-        if latest is None or latest.next_row_id < expected[name]:
-            raise RuntimeError(
-                "LeRobot %s has fewer rows than Dataset metadata; rollback "
-                "cannot restore the group." % name)
-        previous = next((snapshot for snapshot in reversed(manager.list_snapshots())
-                         if snapshot.next_row_id == expected[name]), None)
-        if previous is None:
-            raise RuntimeError(
-                "LeRobot %s has no retained snapshot with %d rows."
-                % (name, expected[name]))
-        table.rollback_to(previous.id)
-        restored.append(name)
+    for name, snapshot in snapshots.items():
+        table = components[name]
+        if table.snapshot_manager().get_latest_snapshot().id != snapshot.id:
+            table.rollback_to(snapshot.id)
+            restored.append(name)
+    _clear_append_tags(connection, components)
     return restored
 
 
 @contextmanager
 def _recover_failed_append(connection, table_name):
+    components = _append_components(connection, table_name)
+    if any(value is not None for value in _pending_append(connection, components).values()):
+        raise RuntimeError("LeRobot append is pending; resolve it with recover_lerobot_append before retrying.")
+    pinned = {name: table.snapshot_manager().get_latest_snapshot().id
+              for name, table in components.items()}
+    # Use catalog-owned tags to pin the rollback boundary across process restarts.
+    for name in ("datasets", "frames", "episodes"):
+        connection.catalog.create_tag(components[name].identifier, _APPEND_TAG, pinned[name])
     try:
-        yield
-    except BaseException as error:
-        try:
-            _recover_incomplete_append(connection, table_name)
-        except Exception as recovery_error:
-            raise RuntimeError(
-                "LeRobot append failed and automatic recovery failed: %s. "
-                "Call recover_lerobot_append after resolving the cause."
-                % recovery_error) from error
+        yield pinned
+    except BaseException:
+        # A timeout does not establish failure. Keep tags and data for explicit recovery.
         raise
+    else:
+        _clear_append_tags(connection, components)
+
+
+def _validate_append_snapshots(table, tables, pinned, plans, frames_snapshot, episodes_snapshot):
+    ids = {"frames": frames_snapshot, "episodes": episodes_snapshot}
+    for name, count in (("frames", sum(plan["info"]["total_frames"] for plan in plans)),
+                        ("episodes", sum(plan["info"]["total_episodes"] for plan in plans))):
+        component = table if name == "frames" else tables[name]
+        manager = component.snapshot_manager()
+        previous = manager.get_snapshot_by_id(pinned[name])
+        committed = manager.get_snapshot_by_id(ids[name])
+        if (committed is None or ids[name] != pinned[name] + 1
+                or committed.next_row_id != previous.next_row_id + count
+                or manager.get_latest_snapshot().id != ids[name]):
+            raise RuntimeError("LeRobot %s commit does not match the planned append snapshots." % name)
+    if tables["datasets"].snapshot_manager().get_latest_snapshot().id != pinned["datasets"]:
+        raise RuntimeError("LeRobot Dataset metadata changed during append.")
+    return {_APPEND_SNAPSHOTS: json.dumps(dict(ids, datasets=pinned["datasets"]))}
 
 
 def _json_native_arrow_type(data_type):
@@ -251,8 +299,9 @@ def _stats_json(table):
 
 def _merge_stats(items):
     """Combine population moments; quantile summaries cannot be merged exactly."""
-    if any(set(item) - set(_STATS) - {"q01", "q10", "q50", "q90", "q99"}
-           for item in items):
+    if any(any(key not in _STATS and not (
+            len(key) == 3 and key[0] == "q" and key[1:].isdigit() and 0 < int(key[1:]) < 100)
+            for key in item) for item in items):
         raise ValueError("Unsupported LeRobot statistics fields.")
     if any(not set(_STATS).issubset(item) for item in items):
         raise ValueError("LeRobot statistics require min/max/mean/std/count.")
@@ -682,6 +731,9 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             identifiers = _companion_table_identifiers(table.raw_table)
             tables = {name: connection.catalog.get_table(identifier)
                       for name, identifier in identifiers.items()}
+            if any(value is not None for value in _pending_append(
+                    connection, dict(tables, frames=table.raw_table)).values()):
+                raise RuntimeError("LeRobot append is pending; resolve it with recover_lerobot_append before retrying.")
             datasets_schema = _target_schema(tables["datasets"])
             if _READ_CONTROL_STATS_COLUMN in datasets_schema.names:
                 field = datasets_schema.field(_READ_CONTROL_STATS_COLUMN)
@@ -806,7 +858,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                 metadata["datasets_table"].to_pylist(),
                 schema=_target_schema(tables["datasets"]))
         if existing is not None:
-            stack.enter_context(_recover_failed_append(connection, table_name))
+            append_snapshots = stack.enter_context(_recover_failed_append(connection, table_name))
         tables = _metadata_write_tables(tables)
         episode_schema = _target_schema(tables["episodes"])
         commit = table.raw_table.new_batch_write_builder().new_commit()
@@ -863,18 +915,21 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             _commit_metadata(connection, tables, tag_name, metadata, table.identifier,
                              frames_snapshot, episodes_snapshot)
         else:
+            publication = _validate_append_snapshots(
+                table.raw_table, tables, append_snapshots, plans, frames_snapshot, episodes_snapshot)
             for column in ("dataset_id", "index"):
                 if table.raw_table.create_global_index(column, index_type="btree") <= 0:
                     raise RuntimeError("LeRobot append did not refresh %s index."
                                        % column)
             if episode_append is None:
-                if _append_arrow(tables["datasets"], metadata["datasets_table"]) is None:
+                if _append_arrow(tables["datasets"], metadata["datasets_table"],
+                                 snapshot_properties=publication) is None:
                     raise RuntimeError("LeRobot append did not commit Dataset metadata.")
             else:
                 from pypaimon.multimodal.lerobot.episode_append import _finish_episode_append
                 from pypaimon.multimodal.lerobot.metadata import _overwrite_arrow
                 _overwrite_arrow(tables["datasets"], _finish_episode_append(
-                    episode_append, plans, _target_schema(tables["datasets"])))
+                    episode_append, plans, _target_schema(tables["datasets"])), snapshot_properties=publication)
             if tag_name is not None:
                 from pypaimon.multimodal.lerobot.metadata import create_lerobot_tag
                 create_lerobot_tag(connection, table_name, tag_name)
