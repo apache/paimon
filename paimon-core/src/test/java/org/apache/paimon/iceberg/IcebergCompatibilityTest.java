@@ -1950,6 +1950,63 @@ public class IcebergCompatibilityTest {
         commit.close();
     }
 
+    @Test
+    public void testUnsupportedFormatVersionReportsVersion() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        -1,
+                        Collections.singletonMap(IcebergOptions.FORMAT_VERSION.key(), "1"));
+
+        assertThatThrownBy(() -> new IcebergCommitCallback(table, UUID.randomUUID().toString()))
+                .hasMessage(
+                        "Unsupported iceberg format version! Only version 2 or version 3 is valid, "
+                                + "but current version is 1");
+    }
+
+    @Test
+    public void testDowngradingFormatVersionReportsBothVersions() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        -1,
+                        Collections.singletonMap(IcebergOptions.FORMAT_VERSION.key(), "3"));
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        TableCommitImpl commit = table.newCommit(commitUser);
+        write.write(GenericRow.of(1, 10));
+        commit.commit(1, write.prepareCommit(false, 1));
+        write.close();
+        commit.close();
+
+        FileStoreTable downgraded =
+                table.copy(Collections.singletonMap(IcebergOptions.FORMAT_VERSION.key(), "2"));
+        TableWriteImpl<?> downgradedWrite = downgraded.newWrite(commitUser);
+        TableCommitImpl downgradedCommit = downgraded.newCommit(commitUser);
+        downgradedWrite.write(GenericRow.of(2, 20));
+        assertThatThrownBy(
+                        () -> downgradedCommit.commit(2, downgradedWrite.prepareCommit(false, 2)))
+                .hasStackTraceContaining(
+                        "format version in base metadata is 3, "
+                                + "and it's bigger than the current format version 2");
+        downgradedWrite.close();
+        try {
+            downgradedCommit.close();
+        } catch (Exception ignored) {
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {2, 9})
     public void testDynamicallyEnablingIcebergRefusesHistoricalTimestampPrecisions(int precision)
