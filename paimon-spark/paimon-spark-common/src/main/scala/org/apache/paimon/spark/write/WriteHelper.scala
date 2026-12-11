@@ -21,7 +21,9 @@ package org.apache.paimon.spark.write
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.CoreOptions.TagCreationMode
 import org.apache.paimon.partition.actions.PartitionMarkDoneAction
+import org.apache.paimon.spark.StagedReplaceFileStoreTable
 import org.apache.paimon.spark.catalyst.Compatibility
+import org.apache.paimon.spark.metric.SparkMetricRegistry
 import org.apache.paimon.table.{BlobDescriptorReaderFactory, FileStoreTable}
 import org.apache.paimon.table.sink.CommitMessage
 import org.apache.paimon.tag.TagBatchCreation
@@ -73,7 +75,7 @@ trait WriteHelper extends Logging {
   }
 
   def postCommit(messages: Seq[CommitMessage]): Unit = {
-    if (messages.isEmpty) {
+    if (messages.isEmpty || table.isInstanceOf[StagedReplaceFileStoreTable]) {
       return
     }
 
@@ -146,5 +148,19 @@ trait WriteHelper extends Logging {
         actions.forEach(a => a.markDone(partition))
       }
     }
+  }
+}
+
+object WriteHelper {
+
+  def runPostCommit(
+      replacedTable: FileStoreTable,
+      messages: java.util.List[CommitMessage],
+      metricRegistry: SparkMetricRegistry): Unit = {
+    val helper = new WriteHelper {
+      override val table: FileStoreTable = replacedTable
+    }
+    helper.postDriverMetrics(metricRegistry.buildSparkCommitMetrics())
+    helper.postCommit(messages.asScala.toSeq)
   }
 }

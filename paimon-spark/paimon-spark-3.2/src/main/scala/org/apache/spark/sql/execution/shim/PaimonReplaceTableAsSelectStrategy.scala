@@ -18,15 +18,17 @@
 
 package org.apache.spark.sql.execution.shim
 
+import org.apache.paimon.Snapshot
 import org.apache.paimon.spark.SparkCatalog
 import org.apache.paimon.spark.catalog.SparkBaseCatalog
+import org.apache.paimon.spark.write.PaimonWriteOptions
 
 import org.apache.spark.sql.{SparkSession, Strategy}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, ReplaceTableAsSelect}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, ReplaceTable, ReplaceTableAsSelect}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, TableCatalog}
-import org.apache.spark.sql.execution.PaimonTableAsSelectHelper.supportsCatalog
+import org.apache.spark.sql.execution.PaimonTableAsSelectHelper.{canStageReplace, checkNonAtomicSelfReference, makeQualifiedDBObjectPath, pinSnapshotInQuery, supportsCatalog}
 import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Strategy, PaimonTableAsSelectWriteExec}
+import org.apache.spark.sql.execution.datasources.v2.{AtomicReplaceTableAsSelectExec, AtomicReplaceTableExec, DataSourceV2Strategy, PaimonTableAsSelectWriteExec, ReplaceTableAsSelectExec, ReplaceTableExec}
 
 import scala.collection.JavaConverters._
 
@@ -35,20 +37,68 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession) extends Strat
   // Keep Spark's replacement planning and prepare the write after the target table is created.
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
     plan match {
-      case ReplaceTableAsSelect(catalog: SparkBaseCatalog, ident, parts, _, props, _, _)
-          if supportsCatalog(catalog, props.get(TableCatalog.PROP_PROVIDER).orNull) =>
-        val properties = CatalogV2Util.withDefaultOwnership(props)
+      case ReplaceTableAsSelect(
+            catalog: SparkBaseCatalog,
+            ident,
+            parts,
+            query,
+            props,
+            writeOptions,
+            orCreate) if supportsCatalog(catalog, props.get(TableCatalog.PROP_PROVIDER).orNull) =>
+        val qualifiedProps = props.get(TableCatalog.PROP_LOCATION) match {
+          case Some(loc) =>
+            props.updated(TableCatalog.PROP_LOCATION, makeQualifiedDBObjectPath(spark, loc))
+          case None => props
+        }
+        val properties = CatalogV2Util.withDefaultOwnership(qualifiedProps)
+        val providerOpt = properties.get(TableCatalog.PROP_PROVIDER)
         catalog match {
           case paimon: SparkCatalog =>
             paimon.checkPartitionedFormatTableCtas(
               ident,
-              properties.get(TableCatalog.PROP_PROVIDER).orNull,
+              providerOpt.orNull,
               parts.nonEmpty,
               properties.asJava)
           case _ =>
         }
+        val stageable = canStageReplace(
+          catalog,
+          ident,
+          providerOpt,
+          properties,
+          properties.get(TableCatalog.PROP_LOCATION),
+          parts)
+        if (!stageable) {
+          checkNonAtomicSelfReference(catalog, ident, query)
+        }
+        val operation =
+          if (orCreate) Snapshot.Operation.CREATE_OR_REPLACE_TABLE_AS_SELECT
+          else Snapshot.Operation.REPLACE_TABLE_AS_SELECT
+        val pinnedQuery = pinSnapshotInQuery(catalog, ident, query)
+        val updatedPlan = ReplaceTableAsSelect(
+          catalog,
+          ident,
+          parts,
+          pinnedQuery,
+          qualifiedProps,
+          writeOptions + (PaimonWriteOptions.OPERATION_OPTION -> operation.name()),
+          orCreate)
         return new DataSourceV2Strategy(spark)
-          .apply(plan)
+          .apply(updatedPlan)
+          .map {
+            case exec: AtomicReplaceTableAsSelectExec if !stageable =>
+              ReplaceTableAsSelectExec(
+                exec.catalog,
+                exec.ident,
+                exec.partitioning,
+                exec.plan,
+                exec.query,
+                exec.properties,
+                exec.writeOptions,
+                exec.orCreate,
+                exec.invalidateCache)
+            case other => other
+          }
           .map(exec => PaimonTableAsSelectWriteExec.prepare(exec))
       case _ =>
     }
@@ -58,5 +108,43 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession) extends Strat
 
 case class PaimonReplaceTableStrategy(spark: SparkSession) extends Strategy {
 
-  override def apply(plan: LogicalPlan): Seq[SparkPlan] = Nil
+  override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
+    plan match {
+      case ReplaceTable(catalog: SparkBaseCatalog, ident, columns, parts, props, orCreate)
+          if supportsCatalog(catalog, props.get(TableCatalog.PROP_PROVIDER).orNull) =>
+        val qualifiedProps = props.get(TableCatalog.PROP_LOCATION) match {
+          case Some(loc) =>
+            props.updated(TableCatalog.PROP_LOCATION, makeQualifiedDBObjectPath(spark, loc))
+          case None => props
+        }
+        val properties = CatalogV2Util.withDefaultOwnership(qualifiedProps)
+        val stageable = canStageReplace(
+          catalog,
+          ident,
+          properties.get(TableCatalog.PROP_PROVIDER),
+          properties,
+          properties.get(TableCatalog.PROP_LOCATION),
+          parts)
+        val updatedPlan = ReplaceTable(catalog, ident, columns, parts, qualifiedProps, orCreate)
+        if (!stageable) {
+          return new DataSourceV2Strategy(spark)
+            .apply(updatedPlan)
+            .map {
+              case exec: AtomicReplaceTableExec =>
+                ReplaceTableExec(
+                  exec.catalog,
+                  exec.identifier,
+                  exec.tableSchema,
+                  exec.partitioning,
+                  exec.tableProperties,
+                  exec.orCreate,
+                  exec.invalidateCache)
+              case other => other
+            }
+        }
+        return new DataSourceV2Strategy(spark).apply(updatedPlan)
+      case _ =>
+    }
+    Nil
+  }
 }

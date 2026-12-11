@@ -24,24 +24,88 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonInclude;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
+
+import javax.annotation.Nullable;
 
 /** Request for replacing table. */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class ReplaceTableRequest implements RESTRequest {
 
     private static final String FIELD_SCHEMA = "schema";
+    private static final String FIELD_EXPECTED_TABLE_UUID = "expectedTableUuid";
+    private static final String FIELD_EXPECTED_SCHEMA_ID = "expectedSchemaId";
+    private static final String FIELD_EXPECTED_SNAPSHOT_ID = "expectedSnapshotId";
+    private static final String FIELD_CHECK_EXPECTED_SNAPSHOT = "checkExpectedSnapshot";
 
     @JsonProperty(FIELD_SCHEMA)
     private final Schema schema;
 
+    @Nullable
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonProperty(FIELD_EXPECTED_TABLE_UUID)
+    private final String expectedTableUuid;
+
+    @Nullable
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonProperty(FIELD_EXPECTED_SCHEMA_ID)
+    private final Long expectedSchemaId;
+
+    @Nullable
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonProperty(FIELD_EXPECTED_SNAPSHOT_ID)
+    private final Long expectedSnapshotId;
+
+    @Nullable
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonProperty(FIELD_CHECK_EXPECTED_SNAPSHOT)
+    private final Boolean checkExpectedSnapshot;
+
+    public ReplaceTableRequest(Schema schema) {
+        this(schema, null, null, null, null);
+    }
+
     @JsonCreator
-    public ReplaceTableRequest(@JsonProperty(FIELD_SCHEMA) Schema schema) {
+    public ReplaceTableRequest(
+            @JsonProperty(FIELD_SCHEMA) Schema schema,
+            @Nullable @JsonProperty(FIELD_EXPECTED_TABLE_UUID) String expectedTableUuid,
+            @Nullable @JsonProperty(FIELD_EXPECTED_SCHEMA_ID) Long expectedSchemaId,
+            @Nullable @JsonProperty(FIELD_EXPECTED_SNAPSHOT_ID) Long expectedSnapshotId,
+            @Nullable @JsonProperty(FIELD_CHECK_EXPECTED_SNAPSHOT) Boolean checkExpectedSnapshot) {
         this.schema = schema;
+        this.expectedTableUuid = expectedTableUuid;
+        this.expectedSchemaId = expectedSchemaId;
+        this.expectedSnapshotId = expectedSnapshotId;
+        this.checkExpectedSnapshot = checkExpectedSnapshot;
     }
 
     @JsonGetter(FIELD_SCHEMA)
     public Schema getSchema() {
         return schema;
+    }
+
+    @Nullable
+    @JsonGetter(FIELD_EXPECTED_TABLE_UUID)
+    public String getExpectedTableUuid() {
+        return expectedTableUuid;
+    }
+
+    @Nullable
+    @JsonGetter(FIELD_EXPECTED_SCHEMA_ID)
+    public Long getExpectedSchemaId() {
+        return expectedSchemaId;
+    }
+
+    @Nullable
+    @JsonGetter(FIELD_EXPECTED_SNAPSHOT_ID)
+    public Long getExpectedSnapshotId() {
+        return expectedSnapshotId;
+    }
+
+    @Nullable
+    @JsonGetter(FIELD_CHECK_EXPECTED_SNAPSHOT)
+    public Boolean getCheckExpectedSnapshot() {
+        return checkExpectedSnapshot;
     }
 }

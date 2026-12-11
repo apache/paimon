@@ -20,6 +20,7 @@ package org.apache.paimon.jdbc;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.PagedList;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.TableType;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.catalog.AbstractCatalog;
@@ -31,6 +32,7 @@ import org.apache.paimon.catalog.CatalogUtils;
 import org.apache.paimon.catalog.Database;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.catalog.PropertyChange;
+import org.apache.paimon.catalog.StagedTableReplace;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.jdbc.JdbcUtils.JdbcViewConflictException;
@@ -43,6 +45,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
@@ -739,6 +742,86 @@ public class JdbcCatalog extends AbstractCatalog {
             throw e;
         } catch (Exception e) {
             throw new RuntimeException("Failed to alter table " + identifier.getFullName(), e);
+        }
+    }
+
+    @Override
+    protected void replaceTableImpl(
+            Identifier identifier, FileStoreTable existingTable, Schema newSchema) {
+        assertMainBranch(identifier);
+        buildAndValidateReplacementSchema(existingTable, newSchema);
+        Snapshot preTruncateSnapshot = existingTable.snapshotManager().latestSnapshot();
+        truncateTable(existingTable);
+        long newSchemaId;
+        try {
+            newSchemaId = runWithLock(identifier, () -> appendNewSchema(existingTable, newSchema));
+        } catch (RuntimeException e) {
+            rollbackTruncateQuietly(existingTable, preTruncateSnapshot, e);
+            throw e;
+        } catch (Exception e) {
+            RuntimeException wrapped =
+                    new RuntimeException("Failed to replace table " + identifier.getFullName(), e);
+            rollbackTruncateQuietly(existingTable, preTruncateSnapshot, wrapped);
+            throw wrapped;
+        }
+        syncReplacedTablePropertiesToJdbc(
+                identifier, existingTable, newSchemaId, preTruncateSnapshot);
+    }
+
+    @Override
+    protected void commitStagedReplaceImpl(
+            Identifier identifier, FileStoreTable currentTable, StagedTableReplace staged) {
+        assertMainBranch(identifier);
+        Snapshot preTruncateSnapshot =
+                truncateTableAtExpectedSnapshot(identifier, currentTable, staged);
+        long newSchemaId;
+        try {
+            newSchemaId =
+                    runWithLock(
+                            identifier,
+                            () -> commitExpectedSchema(identifier, currentTable, staged));
+        } catch (RuntimeException e) {
+            rollbackTruncateQuietly(currentTable, preTruncateSnapshot, e);
+            throw e;
+        } catch (Exception e) {
+            RuntimeException wrapped =
+                    new RuntimeException("Failed to replace table " + identifier.getFullName(), e);
+            rollbackTruncateQuietly(currentTable, preTruncateSnapshot, wrapped);
+            throw wrapped;
+        }
+        syncReplacedTablePropertiesToJdbc(
+                identifier, currentTable, newSchemaId, preTruncateSnapshot);
+    }
+
+    private void syncReplacedTablePropertiesToJdbc(
+            Identifier identifier,
+            FileStoreTable table,
+            long newSchemaId,
+            Snapshot preTruncateSnapshot) {
+        if (!syncTableProperties()) {
+            return;
+        }
+        SchemaManager schemaManager = table.schemaManager();
+        try {
+            TableSchema updatedSchema = schemaManager.schema(newSchemaId);
+            execute(
+                    connections,
+                    JdbcUtils.DELETE_ALL_TABLE_PROPERTIES_SQL,
+                    catalogKey,
+                    identifier.getDatabaseName(),
+                    identifier.getTableName());
+            JdbcUtils.insertTableProperties(
+                    connections,
+                    catalogKey,
+                    identifier.getDatabaseName(),
+                    identifier.getTableName(),
+                    collectTableProperties(updatedSchema));
+        } catch (Exception e) {
+            schemaManager.deleteSchema(newSchemaId);
+            RuntimeException wrapped =
+                    new RuntimeException("Failed to replace table " + identifier.getFullName(), e);
+            rollbackTruncateQuietly(table, preTruncateSnapshot, wrapped);
+            throw wrapped;
         }
     }
 

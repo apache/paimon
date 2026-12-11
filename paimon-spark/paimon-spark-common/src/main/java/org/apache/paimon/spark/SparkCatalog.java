@@ -19,11 +19,13 @@
 package org.apache.paimon.spark;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.DelegateCatalog;
 import org.apache.paimon.catalog.PropertyChange;
+import org.apache.paimon.catalog.StagedTableReplace;
 import org.apache.paimon.function.Function;
 import org.apache.paimon.function.FunctionDefinition;
 import org.apache.paimon.options.Options;
@@ -101,7 +103,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.FILE_FORMAT;
@@ -148,7 +152,7 @@ public class SparkCatalog extends SparkBaseCatalog
 
     private static final String PRIMARY_KEY_IDENTIFIER = "primary-key";
 
-    private Catalog catalog;
+    protected Catalog catalog;
     private String defaultDatabase;
     private boolean disableCreateTableInDefaultDatabase;
     private boolean v1FunctionEnabled;
@@ -529,7 +533,8 @@ public class SparkCatalog extends SparkBaseCatalog
             Transform[] partitions,
             Map<String, String> properties)
             throws NoSuchNamespaceException, NoSuchTableException {
-        return stageReplaceInternal(ident, schema, partitions, properties);
+        return stageReplaceInternal(
+                ident, schema, partitions, properties, Snapshot.Operation.REPLACE_TABLE_AS_SELECT);
     }
 
     @Override
@@ -540,7 +545,12 @@ public class SparkCatalog extends SparkBaseCatalog
             Map<String, String> properties)
             throws NoSuchNamespaceException {
         try {
-            return stageReplaceInternal(ident, schema, partitions, properties);
+            return stageReplaceInternal(
+                    ident,
+                    schema,
+                    partitions,
+                    properties,
+                    Snapshot.Operation.CREATE_OR_REPLACE_TABLE_AS_SELECT);
         } catch (NoSuchTableException e) {
             try {
                 return stageCreate(ident, schema, partitions, properties);
@@ -554,43 +564,48 @@ public class SparkCatalog extends SparkBaseCatalog
             Identifier ident,
             StructType schema,
             Transform[] partitions,
-            Map<String, String> properties)
+            Map<String, String> properties,
+            Snapshot.Operation defaultOperation)
             throws NoSuchNamespaceException, NoSuchTableException {
         org.apache.paimon.catalog.Identifier tableIdent = toIdentifier(ident, catalogName);
+        if (!catalog.supportsStagedReplace()) {
+            try {
+                catalog.getTable(tableIdent);
+            } catch (Catalog.TableNotExistException e) {
+                throw new NoSuchTableException(ident);
+            }
+            throw new UnsupportedOperationException(
+                    String.format(
+                            "Catalog %s does not support failure-safe staged replaceTable for %s.",
+                            catalog.getClass().getName(), tableIdent.getFullName()));
+        }
         Schema targetSchema = toInitialSchema(schema, partitions, properties);
 
+        final Optional<StagedTableReplace> preparedOpt;
         try {
-            catalog.replaceTable(tableIdent, targetSchema, false);
-            return new RollbackStagedTable(loadTable(ident), () -> {});
+            preparedOpt = catalog.prepareStagedReplace(tableIdent, targetSchema);
         } catch (Catalog.TableNotExistException e) {
             throw new NoSuchTableException(ident);
-        } catch (UnsupportedOperationException e) {
-            // Catalog cannot replace in-place; fall back to drop+create, losing snapshot history.
-            LOG.warn(
-                    "Catalog {} does not support replaceTable, falling back to drop+create for {}.",
-                    catalog.getClass().getName(),
-                    tableIdent.getFullName(),
-                    e);
-            return stageReplaceByDropAndCreate(ident, tableIdent, targetSchema);
         }
-    }
 
-    private StagedTable stageReplaceByDropAndCreate(
-            Identifier ident, org.apache.paimon.catalog.Identifier tableIdent, Schema targetSchema)
-            throws NoSuchTableException, NoSuchNamespaceException {
-        try {
-            catalog.dropTable(tableIdent, false);
-        } catch (Catalog.TableNotExistException e) {
-            throw new NoSuchTableException(ident);
+        if (!preparedOpt.isPresent()) {
+            throw new UnsupportedOperationException(
+                    String.format(
+                            "Catalog %s does not support failure-safe staged replaceTable for %s.",
+                            catalog.getClass().getName(), tableIdent.getFullName()));
         }
-        try {
-            catalog.createTable(tableIdent, targetSchema, false);
-        } catch (Catalog.TableAlreadyExistException e) {
-            throw new RuntimeException(e);
-        } catch (Catalog.DatabaseNotExistException e) {
-            throw new NoSuchNamespaceException(ident.namespace());
-        }
-        return new RollbackStagedTable(loadTable(ident), () -> {});
+
+        StagedTableReplace prepared = preparedOpt.get();
+        String stageId = UUID.randomUUID().toString().replace("-", "");
+        StagedReplaceFileStoreTable stagedStoreTable =
+                StagedReplaceFileStoreTable.create(
+                        stageId, prepared.existingTable(), prepared.candidateTableSchema());
+        StagedReplaceContext context =
+                new StagedReplaceContext(
+                        stageId, catalog, tableIdent, prepared, stagedStoreTable, defaultOperation);
+        StagedReplaceContext.register(context);
+        return new RollbackStagedTable(
+                SparkTable$.MODULE$.of(stagedStoreTable), context::commit, context::abort);
     }
 
     private SchemaChange toSchemaChange(Identifier ident, TableChange change) {

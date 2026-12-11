@@ -2087,12 +2087,18 @@ public class RESTCatalogServer {
         Schema newSchema = requestBody.getSchema();
         TableMetadata tableMetadata = tableMetadataStore.get(identifier.getFullName());
         if (tableMetadata == null) {
-            throw new Catalog.TableNotExistException(identifier);
+            ErrorResponse conflict =
+                    RESTCatalogServerReplaceUtil.checkPreconditions(
+                            identifier, requestBody, null, null, catalog);
+            return mockResponse(conflict, 409);
         }
         synchronized (policyLock(tableMetadata.uuid())) {
             TableMetadata current = tableMetadataStore.get(identifier.getFullName());
-            if (current == null || !current.uuid().equals(tableMetadata.uuid())) {
-                throw new Catalog.TableNotExistException(identifier);
+            ErrorResponse conflict =
+                    RESTCatalogServerReplaceUtil.checkPreconditions(
+                            identifier, requestBody, tableMetadata, current, catalog);
+            if (conflict != null) {
+                return mockResponse(conflict, 409);
             }
             TableSchema replacementSchema =
                     createTableMetadata(
@@ -2109,7 +2115,17 @@ public class RESTCatalogServer {
                 throw new UnsupportedOperationException(
                         "replaceTable does not support format tables.");
             }
-            catalog.replaceTable(identifier, newSchema, false);
+            ErrorResponse commitConflict =
+                    RESTCatalogServerReplaceUtil.executeReplace(
+                            catalog,
+                            identifier,
+                            current,
+                            newSchema,
+                            replacementSchema,
+                            requestBody);
+            if (commitConflict != null) {
+                return mockResponse(commitConflict, 409);
+            }
             TableSchema replacedSchema = catalog.loadTableSchema(identifier);
             permissionStore.evolveTableColumns(identifier, current.schema(), replacedSchema);
             TableMetadata newTableMetadata =

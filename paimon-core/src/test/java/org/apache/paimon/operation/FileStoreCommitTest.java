@@ -61,7 +61,9 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.ColStats;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.stats.StatsFileHandler;
@@ -102,6 +104,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -2166,6 +2169,107 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
         }
         long id = store.snapshotManager().latestSnapshot().id();
         assertThat(id).isEqualTo(2);
+    }
+
+    @Test
+    public void testExpectedLatestSnapshotInMultiSnapshotCommit() throws Exception {
+        Path tablePath = new Path(tempDir.toUri());
+        TableSchema tableSchema =
+                new FileSystemSchemaManager(new LocalFileIO(), tablePath)
+                        .createTable(
+                                new Schema(
+                                        Collections.singletonList(
+                                                new DataField(0, "id", DataTypes.INT())),
+                                        Collections.emptyList(),
+                                        Collections.emptyList(),
+                                        Collections.emptyMap(),
+                                        null));
+        FileStoreTable table =
+                FileStoreTableFactory.create(new LocalFileIO(), tablePath, tableSchema);
+
+        // Non-null expected snapshot on an empty table (0 snapshots) is rejected.
+        assertThatThrownBy(
+                        () -> {
+                            try (FileStoreCommitImpl commit =
+                                    (FileStoreCommitImpl) table.store().newCommit("u", table)) {
+                                commit.withExpectedLatestSnapshot(1L);
+                                commit.ignoreEmptyCommit(false);
+                                commit.commit(new ManifestCommittable(0), false);
+                            }
+                        })
+                .isInstanceOf(ConcurrentModificationException.class)
+                .hasMessageContaining("(expected=1, actual=null)");
+
+        try (FileStoreCommit fileStoreCommit = table.store().newCommit("u", table)) {
+            fileStoreCommit.ignoreEmptyCommit(false);
+            fileStoreCommit.commit(new ManifestCommittable(0), false);
+        }
+        assertThat(checkNotNull(table.snapshotManager().latestSnapshot()).id()).isEqualTo(1L);
+
+        // Null or mismatched expected snapshot on a populated table is rejected.
+        assertThatThrownBy(
+                        () -> {
+                            try (FileStoreCommitImpl commit =
+                                    (FileStoreCommitImpl) table.store().newCommit("u", table)) {
+                                commit.withExpectedLatestSnapshot(null);
+                                commit.ignoreEmptyCommit(false);
+                                commit.commit(new ManifestCommittable(1), false);
+                            }
+                        })
+                .isInstanceOf(ConcurrentModificationException.class)
+                .hasMessageContaining("(expected=null, actual=1)");
+
+        assertThatThrownBy(
+                        () -> {
+                            try (FileStoreCommitImpl commit =
+                                    (FileStoreCommitImpl) table.store().newCommit("u", table)) {
+                                commit.withExpectedLatestSnapshot(99L);
+                                commit.ignoreEmptyCommit(false);
+                                commit.commit(new ManifestCommittable(1), false);
+                            }
+                        })
+                .isInstanceOf(ConcurrentModificationException.class)
+                .hasMessageContaining("(expected=99, actual=1)");
+        assertThat(checkNotNull(table.snapshotManager().latestSnapshot()).id()).isEqualTo(1L);
+
+        // Matching expected snapshot succeeds for APPEND and does not self-conflict on a follow-up
+        // COMPACT snapshot committed by the same FileStoreCommitImpl instance.
+        try (FileStoreCommitImpl commit =
+                (FileStoreCommitImpl) table.store().newCommit("u", table)) {
+            commit.withExpectedLatestSnapshot(1L);
+            Snapshot firstLatest = table.snapshotManager().latestSnapshot();
+            commit.tryCommitOnce(
+                    null,
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    2,
+                    null,
+                    Collections.emptyMap(),
+                    Snapshot.CommitKind.APPEND,
+                    false,
+                    firstLatest,
+                    true,
+                    null);
+            commit.tryCommitOnce(
+                    null,
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    2,
+                    null,
+                    Collections.emptyMap(),
+                    Snapshot.CommitKind.COMPACT,
+                    false,
+                    table.snapshotManager().latestSnapshot(),
+                    true,
+                    null);
+        }
+        assertThat(checkNotNull(table.snapshotManager().latestSnapshot()).id()).isEqualTo(3L);
+        assertThat(table.snapshotManager().snapshot(2L).commitKind())
+                .isEqualTo(Snapshot.CommitKind.APPEND);
+        assertThat(table.snapshotManager().snapshot(3L).commitKind())
+                .isEqualTo(Snapshot.CommitKind.COMPACT);
     }
 
     @ParameterizedTest

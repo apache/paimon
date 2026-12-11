@@ -78,4 +78,148 @@ class ReplaceTableWithRestCatalogTest extends PaimonSparkTestWithRestCatalogBase
       checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq((2L, "x2"), (3L, "x3")).toDF())
     }
   }
+
+  test(
+    "Replace table with REST catalog: failed RTAS preserves existing table and cleans staged files") {
+    assume(gteqSpark3_4)
+    withTable("t") {
+      sql("""
+            |CREATE TABLE t (id BIGINT, data STRING)
+            |TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '2')
+            |""".stripMargin)
+      sql("INSERT INTO t VALUES (1, 'old')")
+      val before = loadTable("t")
+      val oldSnapshotId = before.snapshotManager().latestSnapshotId()
+      val tableRoot =
+        org.apache.paimon.fs.local.LocalFileIO.create().toFile(before.location()).toPath
+
+      spark.udf.register(
+        "rest_rtas_fail",
+        (v: Long) => {
+          if (v > 12L) {
+            throw new RuntimeException("rest rtas task failure")
+          }
+          s"v_$v"
+        }
+      )
+
+      intercept[Exception] {
+        sql("""
+              |REPLACE TABLE t
+              |TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '4')
+              |AS SELECT id, rest_rtas_fail(id) AS data FROM RANGE(10, 16, 1, 2)
+              |""".stripMargin)
+      }
+
+      val after = loadTable("t")
+      Assertions.assertEquals(0L, after.schema().id())
+      Assertions.assertEquals(oldSnapshotId, after.snapshotManager().latestSnapshotId())
+      Assertions.assertEquals("2", after.options().get("bucket"))
+      checkAnswer(sql("SELECT * FROM t"), Seq((1L, "old")).toDF())
+
+      val stream = java.nio.file.Files.walk(tableRoot)
+      try {
+        import scala.collection.JavaConverters._
+        val leaked =
+          stream.iterator().asScala.filter(_.getFileName.toString.contains("rtas-")).toSeq
+        Assertions.assertTrue(leaked.isEmpty, s"Leaked staged files: $leaked")
+      } finally {
+        stream.close()
+      }
+    }
+
+    // Empty-table and location routing on REST catalog
+    withTable("empty_rest") {
+      sql("CREATE TABLE empty_rest (id BIGINT, data STRING) TBLPROPERTIES ('bucket' = '-1')")
+      val existingLoc = loadTable("empty_rest").location().toString
+      val restSparkCatalog =
+        spark.sessionState.catalogManager.currentCatalog
+          .asInstanceOf[org.apache.paimon.spark.catalog.SparkBaseCatalog]
+      val ident = org.apache.spark.sql.connector.catalog.Identifier
+        .of(spark.sessionState.catalogManager.currentNamespace, "empty_rest")
+      Assertions.assertTrue(
+        org.apache.spark.sql.execution.PaimonTableAsSelectHelper
+          .canStageReplace(restSparkCatalog, ident, None, Map.empty, Some(existingLoc), Seq.empty))
+      Assertions.assertFalse(
+        org.apache.spark.sql.execution.PaimonTableAsSelectHelper
+          .canStageReplace(
+            restSparkCatalog,
+            ident,
+            None,
+            Map("path" -> "/different/external/path"),
+            None,
+            Seq.empty))
+
+      sql(s"""
+             |REPLACE TABLE empty_rest
+             |LOCATION '$existingLoc'
+             |TBLPROPERTIES ('bucket' = '-1')
+             |AS SELECT 42L AS id, 'rest_empty_ok' AS data
+             |""".stripMargin)
+      Assertions.assertEquals(1L, loadTable("empty_rest").schema().id())
+      checkAnswer(sql("SELECT * FROM empty_rest"), Seq((42L, "rest_empty_ok")).toDF())
+    }
+  }
+
+  test(
+    "Replace table with REST catalog: concurrent write during RTAS fails with conflict and preserves data") {
+    assume(gteqSpark3_4)
+    withTable("t") {
+      sql("""
+            |CREATE TABLE t (id BIGINT, data STRING)
+            |TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '2')
+            |""".stripMargin)
+      sql("INSERT INTO t VALUES (1, 'old')")
+
+      StagedReplaceTestHooks.resetSideEffect(
+        () => {
+          val live = loadTable("t")
+          val wb = live.newBatchWriteBuilder()
+          val write = wb.newWrite()
+          val commit = wb.newCommit()
+          try {
+            write.write(
+              org.apache.paimon.data.GenericRow.of(
+                java.lang.Long.valueOf(77L),
+                org.apache.paimon.data.BinaryString.fromString("concurrent_rest")))
+            commit.commit(write.prepareCommit())
+          } finally {
+            write.close()
+            commit.close()
+          }
+        })
+
+      spark.udf.register(
+        "rest_trigger_concurrent_write",
+        (v: Long) => {
+          if (StagedReplaceTestHooks.sideEffectTriggered.compareAndSet(false, true)) {
+            StagedReplaceTestHooks.sideEffectAction()
+          }
+          s"new_$v"
+        }
+      )
+
+      val ex = intercept[Exception] {
+        sql("""
+              |REPLACE TABLE t
+              |TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '4')
+              |AS SELECT 10L AS id, rest_trigger_concurrent_write(10L) AS data
+              |""".stripMargin)
+      }
+      var cur: Throwable = ex
+      var foundConflict = false
+      while (cur != null) {
+        if (cur.isInstanceOf[java.util.ConcurrentModificationException]) {
+          foundConflict = true
+        }
+        cur = cur.getCause
+      }
+      Assertions.assertTrue(foundConflict, s"Expected ConcurrentModificationException, got: $ex")
+
+      Assertions.assertEquals("2", loadTable("t").options().get("bucket"))
+      checkAnswer(
+        sql("SELECT * FROM t ORDER BY id"),
+        Seq((1L, "old"), (77L, "concurrent_rest")).toDF())
+    }
+  }
 }

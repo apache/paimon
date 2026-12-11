@@ -259,6 +259,24 @@ public class CachingCatalog extends DelegateCatalog {
     }
 
     @Override
+    public Optional<StagedTableReplace> prepareStagedReplace(
+            Identifier identifier, Schema newSchema) throws TableNotExistException {
+        invalidateTable(identifier);
+        return super.prepareStagedReplace(identifier, newSchema);
+    }
+
+    @Override
+    public void commitStagedReplace(Identifier identifier, StagedTableReplace staged)
+            throws TableNotExistException {
+        invalidateTable(identifier);
+        try {
+            super.commitStagedReplace(identifier, staged);
+        } finally {
+            invalidateTable(identifier);
+        }
+    }
+
+    @Override
     public Table getTable(Identifier identifier) throws TableNotExistException {
         // For system table, do not cache it directly. Instead, cache the origin table and then wrap
         // it to generate the system table.

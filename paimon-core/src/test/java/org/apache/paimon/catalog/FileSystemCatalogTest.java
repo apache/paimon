@@ -578,6 +578,60 @@ public class FileSystemCatalogTest extends CatalogTestBase {
         assertThat(externalPath).exists();
     }
 
+    @Test
+    public void testReplaceTableSchemaCommitFailureRollsBackTruncate() throws Exception {
+        Catalog failingSchemaCommitCatalog =
+                new FileSystemCatalog(
+                        fileIO, new Path(warehouse), CatalogContext.create(new Options())) {
+                    @Override
+                    protected long commitExpectedSchema(
+                            Identifier identifier,
+                            FileStoreTable currentTable,
+                            StagedTableReplace staged) {
+                        throw new RuntimeException("simulated schema commit failure");
+                    }
+                };
+        failingSchemaCommitCatalog.createDatabase("rollback_db", true);
+        Identifier identifier = Identifier.create("rollback_db", "t");
+        failingSchemaCommitCatalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .build(),
+                false);
+        FileStoreTable initialTable =
+                (FileStoreTable) failingSchemaCommitCatalog.getTable(identifier);
+        BatchWriteBuilder writeBuilder = initialTable.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(42));
+            commit.commit(write.prepareCommit());
+        }
+
+        Schema newSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("extra", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option("bucket", "2")
+                        .build();
+        StagedTableReplace staged =
+                failingSchemaCommitCatalog.prepareStagedReplace(identifier, newSchema).get();
+        assertThatThrownBy(() -> failingSchemaCommitCatalog.commitStagedReplace(identifier, staged))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("simulated schema commit failure");
+
+        FileStoreTable afterFailure =
+                (FileStoreTable) failingSchemaCommitCatalog.getTable(identifier);
+        assertThat(afterFailure.schema().id()).isEqualTo(0L);
+        assertThat(afterFailure.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+        assertThat(read(afterFailure, null, null, null, null))
+                .extracting(row -> row.getInt(0))
+                .containsExactly(42);
+    }
+
     private FileSystemSchemaManager createLegacyTable(Identifier identifier, boolean cacheEnabled)
             throws Exception {
         return createLegacyTable(identifier, cacheEnabled, false);

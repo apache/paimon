@@ -899,7 +899,10 @@ public class RESTApi {
      *     this table
      */
     public void replaceTable(Identifier identifier, Schema schema) {
-        ReplaceTableRequest request = new ReplaceTableRequest(schema);
+        replaceTable(new ReplaceTableRequest(schema), identifier);
+    }
+
+    public void replaceTable(ReplaceTableRequest request, Identifier identifier) {
         client.post(
                 resourcePaths.replaceTable(
                         identifier.getDatabaseName(), identifier.getObjectName()),

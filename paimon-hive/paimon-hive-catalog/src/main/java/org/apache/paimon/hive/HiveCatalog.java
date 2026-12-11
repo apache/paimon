@@ -20,6 +20,7 @@ package org.apache.paimon.hive;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.PagedList;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.catalog.AbstractCatalog;
 import org.apache.paimon.catalog.Catalog;
@@ -30,6 +31,7 @@ import org.apache.paimon.catalog.CatalogLockFactory;
 import org.apache.paimon.catalog.CatalogUtils;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.catalog.PropertyChange;
+import org.apache.paimon.catalog.StagedTableReplace;
 import org.apache.paimon.catalog.TableMetadata;
 import org.apache.paimon.client.ClientPool;
 import org.apache.paimon.fs.FileIO;
@@ -1558,6 +1560,14 @@ public class HiveCatalog extends AbstractCatalog {
     }
 
     @Override
+    protected boolean canStageReplaceInPlace(
+            Identifier identifier, FileStoreTable existingTable, Schema newSchema)
+            throws TableNotExistException {
+        Table hmsTable = getHmsTable(identifier);
+        return isPaimonTable(hmsTable);
+    }
+
+    @Override
     protected void replaceTableImpl(
             Identifier identifier, FileStoreTable existingTable, Schema newSchema)
             throws TableNotExistException {
@@ -1566,6 +1576,8 @@ public class HiveCatalog extends AbstractCatalog {
             throw new UnsupportedOperationException("Only data table support replaceTable.");
         }
 
+        buildAndValidateReplacementSchema(existingTable, newSchema);
+        Snapshot preTruncateSnapshot = existingTable.snapshotManager().latestSnapshot();
         truncateTable(existingTable);
 
         SchemaManager schemaManager = existingTable.schemaManager();
@@ -1573,11 +1585,69 @@ public class HiveCatalog extends AbstractCatalog {
         try {
             newSchemaId = runWithLock(identifier, () -> appendNewSchema(existingTable, newSchema));
         } catch (RuntimeException e) {
+            rollbackTruncateQuietly(existingTable, preTruncateSnapshot, e);
             throw e;
         } catch (Exception e) {
-            throw new RuntimeException("Failed to replaceTable " + identifier.getFullName(), e);
+            RuntimeException wrapped =
+                    new RuntimeException("Failed to replaceTable " + identifier.getFullName(), e);
+            rollbackTruncateQuietly(existingTable, preTruncateSnapshot, wrapped);
+            throw wrapped;
         }
 
+        syncReplacedTableToHms(
+                hmsTable,
+                identifier,
+                existingTable,
+                schemaManager,
+                newSchemaId,
+                preTruncateSnapshot);
+    }
+
+    @Override
+    protected void commitStagedReplaceImpl(
+            Identifier identifier, FileStoreTable currentTable, StagedTableReplace staged)
+            throws TableNotExistException {
+        Table hmsTable = getHmsTable(identifier);
+        if (!isPaimonTable(hmsTable)) {
+            throw new UnsupportedOperationException("Only data table support replaceTable.");
+        }
+
+        Snapshot preTruncateSnapshot =
+                truncateTableAtExpectedSnapshot(identifier, currentTable, staged);
+
+        SchemaManager schemaManager = currentTable.schemaManager();
+        long newSchemaId;
+        try {
+            newSchemaId =
+                    runWithLock(
+                            identifier,
+                            () -> commitExpectedSchema(identifier, currentTable, staged));
+        } catch (RuntimeException e) {
+            rollbackTruncateQuietly(currentTable, preTruncateSnapshot, e);
+            throw e;
+        } catch (Exception e) {
+            RuntimeException wrapped =
+                    new RuntimeException("Failed to replaceTable " + identifier.getFullName(), e);
+            rollbackTruncateQuietly(currentTable, preTruncateSnapshot, wrapped);
+            throw wrapped;
+        }
+
+        syncReplacedTableToHms(
+                hmsTable,
+                identifier,
+                currentTable,
+                schemaManager,
+                newSchemaId,
+                preTruncateSnapshot);
+    }
+
+    private void syncReplacedTableToHms(
+            Table hmsTable,
+            Identifier identifier,
+            FileStoreTable table,
+            SchemaManager schemaManager,
+            long newSchemaId,
+            @Nullable Snapshot preTruncateSnapshot) {
         // currently only changes to main branch affect metastore
         if (!DEFAULT_MAIN_BRANCH.equals(identifier.getBranchNameOrDefault())) {
             return;
@@ -1588,7 +1658,9 @@ public class HiveCatalog extends AbstractCatalog {
             alterTableToHms(hmsTable, identifier, newTableSchema, Collections.emptySet());
         } catch (Exception te) {
             schemaManager.deleteSchema(newSchemaId);
-            throw new RuntimeException(te);
+            RuntimeException wrapped = new RuntimeException(te);
+            rollbackTruncateQuietly(table, preTruncateSnapshot, wrapped);
+            throw wrapped;
         }
     }
 

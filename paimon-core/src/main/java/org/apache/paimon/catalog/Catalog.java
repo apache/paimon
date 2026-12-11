@@ -386,6 +386,34 @@ public interface Catalog extends AutoCloseable {
                 "Catalog " + getClass().getName() + " does not support replaceTable.");
     }
 
+    default boolean supportsStagedReplace() {
+        return false;
+    }
+
+    default boolean supportsCustomTablePath() {
+        return false;
+    }
+
+    /**
+     * Validate and prepare a staged in-place table replacement without mutating catalog or table
+     * state. Returns {@link Optional#empty()} when the catalog or target table cannot perform
+     * failure-safe staged in-place replacement.
+     */
+    default Optional<StagedTableReplace> prepareStagedReplace(
+            Identifier identifier, Schema newSchema) throws TableNotExistException {
+        return Optional.empty();
+    }
+
+    /**
+     * Publish a previously prepared staged table replacement after verifying its optimistic
+     * concurrency preconditions.
+     */
+    default void commitStagedReplace(Identifier identifier, StagedTableReplace staged)
+            throws TableNotExistException {
+        throw new UnsupportedOperationException(
+                "Catalog " + getClass().getName() + " does not support commitStagedReplace.");
+    }
+
     // ======================= partition methods ===============================
 
     /**
