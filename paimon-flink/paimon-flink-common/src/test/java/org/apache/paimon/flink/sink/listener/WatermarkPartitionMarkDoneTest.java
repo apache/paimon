@@ -36,7 +36,11 @@ import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Arrays;
@@ -133,6 +137,68 @@ public class WatermarkPartitionMarkDoneTest extends TableTestBase {
                 Collections.singletonList("2025-03-01 16"));
 
         committer.close();
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = "15 min")
+    void testPartitionEndTrigger(String idleTime) throws Exception {
+        Identifier identifier = identifier("T");
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("a", DataTypes.STRING())
+                        .column("b", DataTypes.INT())
+                        .partitionKeys("a")
+                        .primaryKey("a", "b")
+                        .option(PARTITION_MARK_DONE_ACTION.key(), "success-file")
+                        .option(FILE_FORMAT.key(), CoreOptions.FILE_FORMAT_AVRO)
+                        .option(FlinkConnectorOptions.PARTITION_MARK_DONE_MODE.key(), "watermark")
+                        .option("partition.mark-done-action.watermark-trigger", "partition-end")
+                        .option(FlinkConnectorOptions.PARTITION_TIME_INTERVAL.key(), "1 h")
+                        .option(CoreOptions.PARTITION_TIMESTAMP_FORMATTER.key(), "yyyy-MM-dd HH")
+                        .option(BUCKET.key(), "1");
+        if (idleTime != null) {
+            schema.option(FlinkConnectorOptions.PARTITION_IDLE_TIME_TO_DONE.key(), idleTime);
+        }
+        catalog.createTable(identifier, schema.build(), true);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        String first = "2025-03-01 10";
+        String second = "2025-03-01 11";
+        String late = "2025-03-01 12";
+
+        try (TableWriteImpl<?> write = table.newWrite("user1");
+                StoreCommitter committer =
+                        new StoreCommitter(
+                                table, table.newCommit("user1"), createMockContext(true, false))) {
+            write.write(GenericRow.of(BinaryString.fromString(first), 1));
+            ManifestCommittable withoutWatermark = new ManifestCommittable(1L);
+            write.prepareCommit(true, 1L).forEach(withoutWatermark::addFileCommittable);
+            committer.commit(Collections.singletonList(withoutWatermark));
+
+            write.write(GenericRow.of(BinaryString.fromString(second), 1));
+            ManifestCommittable uninitializedWatermark =
+                    new ManifestCommittable(2L, Long.MIN_VALUE);
+            write.prepareCommit(true, 2L).forEach(uninitializedWatermark::addFileCommittable);
+            committer.commit(Collections.singletonList(uninitializedWatermark));
+            validatePartitions(table, emptyList(), Arrays.asList(first, second));
+
+            long firstEnd = Instant.parse("2025-03-01T11:00:00Z").toEpochMilli();
+            committer.commit(Collections.singletonList(new ManifestCommittable(3L, firstEnd)));
+            validatePartitions(table, emptyList(), Arrays.asList(first, second));
+
+            // A commit with only a watermark can mark partitions from earlier commits.
+            long pastSecondEnd = Instant.parse("2025-03-01T12:00:00.001Z").toEpochMilli();
+            committer.commit(Collections.singletonList(new ManifestCommittable(4L, pastSecondEnd)));
+            validatePartitions(table, Arrays.asList(first, second), emptyList());
+
+            // A write after the partition end does not postpone the marker.
+            write.write(GenericRow.of(BinaryString.fromString(late), 1));
+            long pastLateEnd = Instant.parse("2025-03-01T13:00:00.001Z").toEpochMilli();
+            ManifestCommittable lateWrite = new ManifestCommittable(5L, pastLateEnd);
+            write.prepareCommit(true, 5L).forEach(lateWrite::addFileCommittable);
+            committer.commit(Collections.singletonList(lateWrite));
+            validatePartitions(table, Collections.singletonList(late), emptyList());
+        }
     }
 
     private void validatePartitions(

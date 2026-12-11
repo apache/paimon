@@ -33,6 +33,7 @@ import org.apache.paimon.flink.sink.StoreCommitter;
 import org.apache.paimon.flink.sink.state.CoordinatorState;
 import org.apache.paimon.flink.sink.state.CoordinatorStateSerializer;
 import org.apache.paimon.flink.sink.state.MemoryBackendStateStore;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
@@ -60,6 +61,7 @@ import org.junit.jupiter.api.Timeout;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -576,6 +578,58 @@ public class CommittingWriteOperatorCoordinatorTest extends CommitterTestBase {
 
         assertThat(table.snapshotManager().latestSnapshot()).isNull();
         coordinator.close();
+    }
+
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    @Test
+    public void testPartitionEndUsesEmptyCheckpointWatermark() throws Exception {
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set(CoreOptions.BUCKET, -1);
+                            options.remove("bucket-key");
+                            options.set(
+                                    FlinkConnectorOptions.PARTITION_MARK_DONE_MODE,
+                                    FlinkConnectorOptions.PartitionMarkDoneActionMode.WATERMARK);
+                            options.set(
+                                    FlinkConnectorOptions.PARTITION_MARK_DONE_WATERMARK_TRIGGER,
+                                    FlinkConnectorOptions.PartitionMarkDoneWatermarkTrigger
+                                            .PARTITION_END);
+                            options.set(FlinkConnectorOptions.PARTITION_TIME_INTERVAL.key(), "1 h");
+                            options.set(CoreOptions.PARTITION_TIMESTAMP_FORMATTER, "yyyyMMddHH");
+                        },
+                        Collections.singletonList("a"));
+        TestingContext context = new TestingContext(new OperatorID(), 2);
+        Path marker = new Path(table.location(), "a=2025030110/_SUCCESS");
+        long partitionEnd = Instant.parse("2025-03-01T11:00:00Z").toEpochMilli();
+
+        try (CommittingWriteOperatorCoordinator coordinator = createCoordinator(table, context)) {
+            coordinator.start();
+            coordinator.waitProcessAllActions();
+            coordinator.handleEventFromOperator(
+                    0, 0, eventOf(1L, committables(table, 1L, GenericRow.of(2025030110, 1L))));
+            coordinator.handleEventFromOperator(1, 0, emptyEvent(1L));
+            coordinator.notifyCheckpointComplete(1L);
+            coordinator.waitProcessAllActions();
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+
+            coordinator.handleEventFromOperator(
+                    0, 0, eventOf(2L, Collections.emptyList(), partitionEnd + 2L));
+            coordinator.handleEventFromOperator(
+                    1, 0, eventOf(2L, Collections.emptyList(), partitionEnd));
+            coordinator.notifyCheckpointComplete(2L);
+            coordinator.waitProcessAllActions();
+            assertThat(table.fileIO().exists(marker)).isFalse();
+
+            for (int subtask = 0; subtask < 2; subtask++) {
+                coordinator.handleEventFromOperator(
+                        subtask, 0, eventOf(3L, Collections.emptyList(), partitionEnd + 2L));
+            }
+            coordinator.notifyCheckpointComplete(3L);
+            coordinator.waitProcessAllActions();
+            assertThat(table.fileIO().exists(marker)).isTrue();
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+        }
     }
 
     @Timeout(value = 30, unit = TimeUnit.SECONDS)

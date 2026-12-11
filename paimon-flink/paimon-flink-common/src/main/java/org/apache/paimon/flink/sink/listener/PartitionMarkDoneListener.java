@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.flink.FlinkConnectorOptions.PartitionMarkDoneActionMode;
+import org.apache.paimon.flink.FlinkConnectorOptions.PartitionMarkDoneWatermarkTrigger;
 import org.apache.paimon.flink.sink.state.StateStore;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.Options;
@@ -39,7 +40,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -50,6 +50,9 @@ import java.util.Set;
 import static org.apache.paimon.CoreOptions.PARTITION_MARK_DONE_WHEN_END_INPUT;
 import static org.apache.paimon.flink.FlinkConnectorOptions.PARTITION_IDLE_TIME_TO_DONE;
 import static org.apache.paimon.flink.FlinkConnectorOptions.PARTITION_MARK_DONE_MODE;
+import static org.apache.paimon.flink.FlinkConnectorOptions.PARTITION_MARK_DONE_WATERMARK_TRIGGER;
+import static org.apache.paimon.flink.FlinkConnectorOptions.PARTITION_TIME_INTERVAL;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Mark partition done. */
 public class PartitionMarkDoneListener implements CommitListener {
@@ -61,6 +64,7 @@ public class PartitionMarkDoneListener implements CommitListener {
     private final List<PartitionMarkDoneAction> actions;
     private final boolean waitCompaction;
     private final PartitionMarkDoneActionMode partitionMarkDoneActionMode;
+    private final boolean markDoneAtPartitionEnd;
 
     public static Optional<PartitionMarkDoneListener> create(
             ClassLoader cl,
@@ -71,9 +75,28 @@ public class PartitionMarkDoneListener implements CommitListener {
             throws Exception {
         CoreOptions coreOptions = table.coreOptions();
         Options options = coreOptions.toConfiguration();
-
-        if (disablePartitionMarkDone(isStreaming, table, options)) {
+        if (table.partitionKeys().isEmpty()
+                || (!isStreaming && !options.get(PARTITION_MARK_DONE_WHEN_END_INPUT))) {
             return Optional.empty();
+        }
+
+        boolean markDoneAtPartitionEnd =
+                isStreaming
+                        && options.get(PARTITION_MARK_DONE_MODE)
+                                == PartitionMarkDoneActionMode.WATERMARK
+                        && options.get(PARTITION_MARK_DONE_WATERMARK_TRIGGER)
+                                == PartitionMarkDoneWatermarkTrigger.PARTITION_END;
+        if (isStreaming
+                && !markDoneAtPartitionEnd
+                && options.get(PARTITION_IDLE_TIME_TO_DONE) == null) {
+            return Optional.empty();
+        }
+        if (markDoneAtPartitionEnd) {
+            checkArgument(
+                    options.get(PARTITION_TIME_INTERVAL) != null,
+                    "'%s' is required when '%s' is 'partition-end'.",
+                    PARTITION_TIME_INTERVAL.key(),
+                    PARTITION_MARK_DONE_WATERMARK_TRIGGER.key());
         }
 
         InternalRowPartitionComputer partitionComputer =
@@ -108,50 +131,51 @@ public class PartitionMarkDoneListener implements CommitListener {
                         trigger,
                         actions,
                         waitCompaction,
-                        options.get(PARTITION_MARK_DONE_MODE)));
+                        options.get(PARTITION_MARK_DONE_MODE),
+                        markDoneAtPartitionEnd));
     }
 
-    private static boolean disablePartitionMarkDone(
-            boolean isStreaming, FileStoreTable table, Options options) {
-        boolean partitionMarkDoneWhenEndInput = options.get(PARTITION_MARK_DONE_WHEN_END_INPUT);
-        if (!isStreaming && !partitionMarkDoneWhenEndInput) {
-            return true;
-        }
-
-        Duration idleToDone = options.get(PARTITION_IDLE_TIME_TO_DONE);
-        if (isStreaming && idleToDone == null) {
-            return true;
-        }
-
-        return table.partitionKeys().isEmpty();
-    }
-
-    public PartitionMarkDoneListener(
+    private PartitionMarkDoneListener(
             InternalRowPartitionComputer partitionComputer,
             PartitionMarkDoneTrigger trigger,
             List<PartitionMarkDoneAction> actions,
             boolean waitCompaction,
-            PartitionMarkDoneActionMode partitionMarkDoneActionMode) {
+            PartitionMarkDoneActionMode partitionMarkDoneActionMode,
+            boolean markDoneAtPartitionEnd) {
         this.partitionComputer = partitionComputer;
         this.trigger = trigger;
         this.actions = actions;
         this.waitCompaction = waitCompaction;
         this.partitionMarkDoneActionMode = partitionMarkDoneActionMode;
+        this.markDoneAtPartitionEnd = markDoneAtPartitionEnd;
+    }
+
+    boolean usesPartitionEndWatermark() {
+        return markDoneAtPartitionEnd;
     }
 
     @Override
     public void notifyCommittable(List<ManifestCommittable> committables) {
-        if (partitionMarkDoneActionMode == PartitionMarkDoneActionMode.WATERMARK) {
+        notifyCommittable(committables, Long.MIN_VALUE);
+    }
+
+    void notifyCommittable(List<ManifestCommittable> committables, long checkpointWatermark) {
+        if (partitionMarkDoneActionMode == PartitionMarkDoneActionMode.WATERMARK
+                && !markDoneAtPartitionEnd) {
             markDoneByWatermark(committables);
         } else {
-            markDoneByProcessTime(committables);
+            markDoneByPartitionUpdate(committables, checkpointWatermark);
         }
     }
 
-    private void markDoneByProcessTime(List<ManifestCommittable> committables) {
+    private void markDoneByPartitionUpdate(
+            List<ManifestCommittable> committables, long latestWatermark) {
         Set<BinaryRow> partitions = new HashSet<>();
         boolean endInput = false;
         for (ManifestCommittable committable : committables) {
+            if (markDoneAtPartitionEnd && committable.watermark() != null) {
+                latestWatermark = Math.max(latestWatermark, committable.watermark());
+            }
             for (CommitMessage commitMessage : committable.fileCommittables()) {
                 CommitMessageImpl message = (CommitMessageImpl) commitMessage;
                 if (waitCompaction || !message.newFilesIncrement().isEmpty()) {
@@ -168,7 +192,11 @@ public class PartitionMarkDoneListener implements CommitListener {
                 .map(PartitionPathUtils::generatePartitionPath)
                 .forEach(trigger::notifyPartition);
 
-        markDone(trigger.donePartitions(endInput), actions);
+        List<String> donePartitions =
+                markDoneAtPartitionEnd
+                        ? trigger.donePartitionsAtPartitionEnd(endInput, latestWatermark)
+                        : trigger.donePartitions(endInput);
+        markDone(donePartitions, actions);
     }
 
     private void markDoneByWatermark(List<ManifestCommittable> committables) {

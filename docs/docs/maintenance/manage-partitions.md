@@ -191,7 +191,7 @@ More options:
 ## Partition Mark Done
 
 You can use the option `'partition.mark-done-action'` to configure the action when a partition needs to be mark done.
-- `success-file`: add '_success' file to directory.
+- `success-file`: write an `_SUCCESS` file in the partition directory.
 - `done-partition`: add 'xxx.done' partition to metastore.
 - `mark-event`: mark partition event to metastore.
 - `http-report`: report partition mark done to remote http server.
@@ -202,12 +202,42 @@ Paimon partition mark done can be triggered both by streaming write and batch wr
 
 ### Streaming Mark Done
 
-You can use the options `'partition.idle-time-to-done'` to set a partition idle time to done duration. When a partition 
-has no new data after this time duration, the mark done action will be triggered to indicate that the data is ready.
+By default, Flink uses processing time to check whether a partition has been idle for the duration
+configured by `partition.idle-time-to-done`. Set `'partition.mark-done-action.mode' = 'watermark'`
+to use the watermark from the input stream.
 
-By default, Flink will use process time as idle time to trigger partition mark done. You can also use watermark to 
-trigger partition mark done. This will make the partition mark done time more accurate when data is delayed. You can
-enable this by setting `'partition.mark-done-action.mode' = 'watermark'`.
+In watermark mode, `partition.mark-done-action.watermark-trigger` selects the completion condition.
+
+- `idle-time` (default) waits until the watermark passes the later of the partition end and its
+  last update watermark by more than `partition.idle-time-to-done`.
+- `partition-end` marks a tracked partition done after a checkpoint completes with a watermark
+  strictly greater than the partition end. This trigger does not require `partition.idle-time-to-done`.
+  A checkpoint can trigger the action even when it has no new files and creates no table snapshot.
+
+Paimon derives the partition end by adding `partition.time-interval` to the start time parsed from
+the partition values. Set `partition.timestamp-pattern` and `partition.timestamp-formatter` to
+match your partition values when needed.
+
+For example, the following table expects hourly partitions with UTC date and hour values.
+Paimon writes `_SUCCESS` after committing a checkpoint whose watermark passes the partition end.
+
+```sql
+CREATE TABLE hourly_events (
+    event_id BIGINT,
+    dt STRING,
+    hh STRING
+) PARTITIONED BY (dt, hh) WITH (
+    'partition.timestamp-pattern' = '$dt $hh:00:00',
+    'partition.timestamp-formatter' = 'yyyy-MM-dd HH:mm:ss',
+    'partition.time-interval' = '1 h',
+    'partition.mark-done-action.mode' = 'watermark',
+    'partition.mark-done-action.watermark-trigger' = 'partition-end',
+    'partition.mark-done-action' = 'success-file'
+);
+```
+
+For `dt=2026-12-09/hh=10`, a committed watermark strictly later than 11:00 UTC can create
+`_SUCCESS`. Late records can still be written to a partition after it is marked done.
 
 ### Batch Mark Done
 

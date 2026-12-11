@@ -38,6 +38,7 @@ import javax.annotation.Nullable;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -65,7 +66,7 @@ public class PartitionMarkDoneTrigger {
     private final PartitionTimeExtractor timeExtractor;
     // can be null when markDoneWhenEndInput is true
     @Nullable private final Long timeInterval;
-    // can be null when markDoneWhenEndInput is true
+    // Can be null for end-of-input or watermark partition-end triggering.
     @Nullable private final Long idleTime;
     private final boolean markDoneWhenEndInput;
     private final Map<String, Long> pendingPartitions;
@@ -125,16 +126,27 @@ public class PartitionMarkDoneTrigger {
     @VisibleForTesting
     List<String> donePartitions(
             boolean endInput, long currentTimeMillis, boolean watermarkEnabled) {
+        ZoneId partitionTimeZone = watermarkEnabled ? ZoneOffset.UTC : ZoneId.systemDefault();
+        return donePartitions(endInput, currentTimeMillis, partitionTimeZone, false);
+    }
+
+    List<String> donePartitionsAtPartitionEnd(boolean endInput, long watermark) {
+        return donePartitions(endInput, watermark, ZoneOffset.UTC, true);
+    }
+
+    private List<String> donePartitions(
+            boolean endInput,
+            long currentTimeMillis,
+            ZoneId partitionTimeZone,
+            boolean partitionEndOnly) {
         if (endInput && markDoneWhenEndInput) {
             return new ArrayList<>(pendingPartitions.keySet());
         }
 
-        if (timeInterval == null || idleTime == null) {
+        if (timeInterval == null
+                || (partitionEndOnly ? currentTimeMillis == Long.MIN_VALUE : idleTime == null)) {
             return Collections.emptyList();
         }
-        LOG.debug(
-                "End input is true and markDoneWhenEndInput is enabled, mark all pending partitions done: {}",
-                String.join(",", pendingPartitions.keySet()));
 
         List<String> needDone = new ArrayList<>();
         Iterator<Map.Entry<String, Long>> iter = pendingPartitions.entrySet().iterator();
@@ -142,12 +154,7 @@ public class PartitionMarkDoneTrigger {
             Map.Entry<String, Long> entry = iter.next();
             String partition = entry.getKey();
             long lastUpdateTime = entry.getValue();
-            LOG.debug(
-                    "Partition {} is in progress, last update time: {}",
-                    partition,
-                    entry.getValue());
 
-            long partitionStartTime;
             Optional<LocalDateTime> partitionLocalDateTimeOpt = extractDateTime(partition);
             // skip illegal partition
             if (!partitionLocalDateTimeOpt.isPresent()) {
@@ -156,45 +163,29 @@ public class PartitionMarkDoneTrigger {
                 continue;
             }
 
-            if (watermarkEnabled) {
-                // watermark should be compared as UTC time
-                partitionStartTime =
-                        partitionLocalDateTimeOpt
-                                .get()
-                                .atZone(ZoneId.of("UTC"))
-                                .toInstant()
-                                .toEpochMilli();
-            } else {
-                partitionStartTime =
-                        partitionLocalDateTimeOpt
-                                .get()
-                                .atZone(ZoneId.systemDefault())
-                                .toInstant()
-                                .toEpochMilli();
-            }
+            long partitionStartTime =
+                    partitionLocalDateTimeOpt
+                            .get()
+                            .atZone(partitionTimeZone)
+                            .toInstant()
+                            .toEpochMilli();
             long partitionEndTime = partitionStartTime + timeInterval;
-            lastUpdateTime = Math.max(lastUpdateTime, partitionEndTime);
-            LOG.debug(
-                    "Partition {} start time: {}, end time: {}, last update time after compare: {}",
-                    partition,
-                    partitionStartTime,
-                    partitionEndTime,
-                    lastUpdateTime);
 
-            if (currentTimeMillis - lastUpdateTime > idleTime) {
-                LOG.debug(
-                        "Partition {} is idle for {} greater than idleTime {}, mark it done",
-                        partition,
-                        currentTimeMillis - lastUpdateTime,
-                        idleTime);
+            boolean done =
+                    partitionEndOnly
+                            ? currentTimeMillis > partitionEndTime
+                            : currentTimeMillis - Math.max(lastUpdateTime, partitionEndTime)
+                                    > idleTime;
+            LOG.debug(
+                    "Partition {} end time: {}, last update time: {}, trigger time: {}, done: {}",
+                    partition,
+                    partitionEndTime,
+                    lastUpdateTime,
+                    currentTimeMillis,
+                    done);
+            if (done) {
                 needDone.add(partition);
                 iter.remove();
-            } else {
-                LOG.debug(
-                        "Partition {} is idle for {} less than idleTime {}, no not mark it done",
-                        partition,
-                        currentTimeMillis - lastUpdateTime,
-                        idleTime);
             }
         }
         LOG.debug("Need done partitions: {}", String.join(",", needDone));

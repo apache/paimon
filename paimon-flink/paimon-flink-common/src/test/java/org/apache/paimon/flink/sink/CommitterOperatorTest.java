@@ -62,6 +62,7 @@ import org.apache.flink.util.Preconditions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -512,6 +513,62 @@ public class CommitterOperatorTest extends CommitterTestBase {
         testHarness.notifyOfCompletedCheckpoint(1);
         Snapshot snapshot = table.snapshotManager().latestSnapshot();
         assertThat(snapshot).isNull();
+    }
+
+    @Test
+    public void testPartitionEndUsesCompletedCheckpointWatermark() throws Exception {
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set(CoreOptions.BUCKET_KEY, "b");
+                            options.set(
+                                    FlinkConnectorOptions.PARTITION_MARK_DONE_MODE,
+                                    FlinkConnectorOptions.PartitionMarkDoneActionMode.WATERMARK);
+                            options.set(
+                                    FlinkConnectorOptions.PARTITION_MARK_DONE_WATERMARK_TRIGGER,
+                                    FlinkConnectorOptions.PartitionMarkDoneWatermarkTrigger
+                                            .PARTITION_END);
+                            options.set(FlinkConnectorOptions.PARTITION_TIME_INTERVAL.key(), "1 h");
+                            options.set(CoreOptions.PARTITION_TIMESTAMP_FORMATTER, "yyyyMMddHH");
+                        },
+                        Collections.singletonList("a"));
+        Path marker = new Path(table.location(), "a=2025030110/_SUCCESS");
+        long partitionEnd = Instant.parse("2025-03-01T11:00:00Z").toEpochMilli();
+        OperatorSubtaskState checkpoint;
+
+        try (OneInputStreamOperatorTestHarness<Committable, Committable> harness =
+                        createRecoverableTestHarness(table);
+                StreamTableWrite writer =
+                        table.newStreamWriteBuilder()
+                                .withCommitUser(initialCommitUser)
+                                .newWrite()) {
+            harness.open();
+            writer.write(GenericRow.of(2025030110, 1L));
+            for (CommitMessage message : writer.prepareCommit(false, 1L)) {
+                harness.processElement(new Committable(1L, message), 1L);
+            }
+            harness.snapshot(1L, 1L);
+            harness.notifyOfCompletedCheckpoint(1L);
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+
+            harness.processWatermark(new Watermark(partitionEnd));
+            harness.snapshot(2L, 2L);
+            harness.processWatermark(new Watermark(partitionEnd + 1L));
+            checkpoint = harness.snapshot(3L, 3L);
+
+            harness.notifyOfCompletedCheckpoint(2L);
+            assertThat(table.fileIO().exists(marker)).isFalse();
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+        }
+
+        // Recovery must use the watermark saved with the empty checkpoint.
+        try (OneInputStreamOperatorTestHarness<Committable, Committable> restored =
+                createRecoverableTestHarness(table)) {
+            restored.initializeState(checkpoint);
+            restored.open();
+            assertThat(table.fileIO().exists(marker)).isTrue();
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+        }
     }
 
     @Test
