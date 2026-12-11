@@ -89,6 +89,11 @@ for how byte, row, and file thresholds are applied.
 
 <ConfigTable html={sparkConnectorConfigurationHtml} />
 
+`sink.parallelism` — For fixed-bucket tables, a positive value sets the number of shuffle partitions for the write.
+If the option is unset, zero, or negative, Spark determines the write shuffle parallelism for
+each statement using its usual planning rules. Supports table, session and DataSource write
+options with the standard option precedence.
+
 ## Shared Paimon Options
 
 See [CatalogOptions](../maintenance/configurations#catalogoptions) for catalog settings and

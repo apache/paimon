@@ -104,6 +104,11 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
         }
 
         @Override
+        public boolean localSort() {
+            return true;
+        }
+
+        @Override
         public DataType keyType() {
             return elementType;
         }

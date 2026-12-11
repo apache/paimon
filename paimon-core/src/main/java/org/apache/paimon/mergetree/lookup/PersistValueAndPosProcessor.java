@@ -23,10 +23,15 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.JsonSerdeUtil;
 
 import javax.annotation.Nullable;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.UUID;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /** A {@link PersistProcessor} to return {@link PositionedKeyValue}. */
 public class PersistValueAndPosProcessor implements PersistProcessor<PositionedKeyValue> {
@@ -77,10 +82,24 @@ public class PersistValueAndPosProcessor implements PersistProcessor<PositionedK
     }
 
     public static Factory<PositionedKeyValue> factory(RowType valueType) {
+        return factory(valueType, "position-and-value");
+    }
+
+    public static Factory<PositionedKeyValue> sequenceFactory(RowType sequenceType) {
+        String layout =
+                JsonSerdeUtil.toFlatJson(
+                        sequenceType.getFields().stream()
+                                .map(field -> Arrays.asList(field.id(), field.type()))
+                                .collect(Collectors.toList()));
+        UUID layoutId = UUID.nameUUIDFromBytes(layout.getBytes(StandardCharsets.UTF_8));
+        return factory(sequenceType, "position-and-sequence-" + layoutId);
+    }
+
+    private static Factory<PositionedKeyValue> factory(RowType valueType, String identifier) {
         return new Factory<PositionedKeyValue>() {
             @Override
             public String identifier() {
-                return "position-and-value";
+                return identifier;
             }
 
             @Override

@@ -26,6 +26,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testvector.TestVectorGlobalIndexerFactory;
 import org.apache.paimon.index.IndexFileMeta;
@@ -44,6 +45,7 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.params.ParameterizedTest;
@@ -52,9 +54,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.Closeable;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
+import static org.apache.paimon.globalindex.rtree.RTreeTestUtils.writeSorted;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Spatial index candidates must be fully refined before taking ranked-search slots. */
@@ -172,8 +176,16 @@ class RTreeRankedFilterTest extends TableTestBase {
                                 Collections.singletonList(field),
                                 table.coreOptions().toConfiguration());
         try {
-            for (int i = 0; i < values.length; i++) {
-                writer.write(values[i], i);
+            if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(type)) {
+                List<Pair<byte[], Long>> geometries = new ArrayList<>(values.length);
+                for (int i = 0; i < values.length; i++) {
+                    geometries.add(Pair.of((byte[]) values[i], (long) i));
+                }
+                writeSorted(writer, geometries);
+            } else {
+                for (int i = 0; i < values.length; i++) {
+                    writer.write(values[i], i);
+                }
             }
             List<IndexFileMeta> files =
                     GlobalIndexBuilderUtils.toIndexFileMetas(
