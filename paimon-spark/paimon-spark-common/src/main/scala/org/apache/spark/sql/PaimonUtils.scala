@@ -45,8 +45,6 @@ import org.apache.spark.util.{Utils => SparkUtils}
  */
 object PaimonUtils {
 
-  def compilationErrors: QueryCompilationErrors.type = QueryCompilationErrors
-
   /**
    * Create a new [[DataFrame]] from the planned input, so writer-side transformations do not
    * reanalyze optimized logical plans containing dynamic pruning subqueries.

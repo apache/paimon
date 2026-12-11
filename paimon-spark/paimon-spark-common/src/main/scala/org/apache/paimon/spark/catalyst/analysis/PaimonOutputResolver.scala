@@ -24,9 +24,8 @@ import org.apache.spark.sql.PaimonUtils
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
-import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, CharVarcharUtils}
-import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.types._
 
 import scala.collection.mutable
@@ -433,10 +432,11 @@ object PaimonOutputResolver extends SQLConfHelper {
     } else {
       expected.dataType
     }
-    val casted = if (input.dataType == attrTypeWithoutCharVarchar) {
-      input
-    } else {
-      addCast(tableName, input, attrTypeWithoutCharVarchar, colPath)
+    val casted = (input.dataType, attrTypeWithoutCharVarchar) match {
+      case (from, to) if from == to => input
+      case (_: DecimalType, targetType: DecimalType) =>
+        resolveDecimalAssignment(tableName, input, targetType, colPath.mkString("."))
+      case _ => addCast(input, attrTypeWithoutCharVarchar)
     }
     val withStrLenCheck = if (conf.charVarcharAsString || !attrTypeHasCharVarchar) {
       casted
@@ -445,6 +445,25 @@ object PaimonOutputResolver extends SQLConfHelper {
     }
     val nullChecked = checkNullability(withStrLenCheck, expected, colPath)
     applyColumnMetadata(nullChecked, expected)
+  }
+
+  private def resolveDecimalAssignment(
+      tableName: String,
+      input: NamedExpression,
+      targetType: DecimalType,
+      columnName: String): Expression = {
+    val source = input.toAttribute
+    // Resolve the cast using a nullable target. Paimon checks the actual column's nullability.
+    val target = AttributeReference(columnName, targetType)()
+    val Project(Seq(assignment), _) = Compatibility.resolveTableOutputColumns(
+      tableName,
+      Seq(target),
+      LocalRelation(Seq(source)),
+      byName = false,
+      conf)
+    stripOuterAlias(assignment).transformUp {
+      case attr: Attribute if attr.exprId == source.exprId => stripOuterAlias(input)
+    }
   }
 
   private def checkNullability(
@@ -458,32 +477,10 @@ object PaimonOutputResolver extends SQLConfHelper {
     }
   }
 
-  private def addCast(
-      tableName: String,
-      expr: Expression,
-      dataType: DataType,
-      colPath: Seq[String]): Expression = {
-    def cast(ansi: Boolean): Cast = {
-      val result = Compatibility.cast(expr, dataType, Option(conf.sessionLocalTimeZone), ansi)
-      result.setTagValue(Compatibility.castByTableInsertionTag, ())
-      result
-    }
-
-    (expr.dataType, dataType) match {
-      case (from: DecimalType, to: DecimalType) =>
-        val column = colPath.map(quoteIfNeeded).mkString(".")
-        conf.storeAssignmentPolicy match {
-          case StoreAssignmentPolicy.ANSI =>
-            Compatibility.checkCastOverflowInTableInsert(cast(ansi = true), column)
-          case StoreAssignmentPolicy.LEGACY => cast(ansi = false)
-          case StoreAssignmentPolicy.STRICT =>
-            if (!Cast.canUpCast(from, to)) {
-              throw Compatibility.cannotSafelyCast(tableName, column, from.sql, to.sql)
-            }
-            cast(conf.ansiEnabled)
-        }
-      case _ => cast(conf.ansiEnabled)
-    }
+  private def addCast(expr: Expression, dataType: DataType): Expression = {
+    val cast = Compatibility.cast(expr, dataType, Option(conf.sessionLocalTimeZone))
+    cast.setTagValue(Compatibility.castByTableInsertionTag, ())
+    cast
   }
 
   private def nullFill(expected: Attribute): NamedExpression = {
