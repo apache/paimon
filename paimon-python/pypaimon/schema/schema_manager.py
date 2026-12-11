@@ -25,6 +25,7 @@ from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import CoreOptions, Options
+from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.schema.column_directive_utils import (
     apply_add_column_directive, apply_directives,
@@ -46,6 +47,7 @@ from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
                                            UpdateColumnPosition,
                                            UpdateColumnType, UpdateComment)
 from pypaimon.schema.table_schema import TableSchema
+from pypaimon.table.special_fields import SpecialFields
 
 
 # Python strips these control characters at field boundaries; the native reader keeps them.
@@ -1153,6 +1155,10 @@ class SchemaManager:
 
     def commit(self, new_schema: TableSchema, previous_options: Optional[dict] = None) -> bool:
         _validate_options(new_schema.options, previous_options)
+        if (new_schema.primary_keys
+                and any(field.name == SpecialFields.SPARSE_UPDATE.name for field in new_schema.fields)
+                and CoreOptions.from_dict(new_schema.options).merge_engine() == MergeEngine.SPARSE_UPDATE):
+            raise ValueError("Column '_SPARSE_UPDATE' is reserved for sparse-update metadata.")
         _validate_sequence_group_sort_order(new_schema)
         _validate_blob_fields(
             new_schema.fields,

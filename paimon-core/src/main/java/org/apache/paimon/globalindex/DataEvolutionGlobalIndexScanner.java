@@ -81,6 +81,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     private final DataEvolutionGlobalIndexCoverage coverage;
     private final FileStoreTable table;
     private final List<IndexFileMeta> indexFiles;
+    private final Map<Integer, List<IndexMetaFileGroup>> indexGroupsByField;
     private final FileIO fileIO;
 
     private DataEvolutionGlobalIndexScanner(
@@ -102,23 +103,30 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         this.coverage =
                 new DataEvolutionGlobalIndexCoverage(
                         table, snapshot, partitionFilter, coverageIndexFiles, searchMode, schema);
+        this.indexGroupsByField = groupIndexFiles(this.indexFiles);
+        this.globalIndexEvaluator = createEvaluator(null);
+    }
+
+    private GlobalIndexEvaluator createEvaluator(@Nullable RoaringNavigableMap64 eligibleRows) {
         GlobalIndexFileReader indexFileReader = meta -> fileIO.newInputStream(meta.filePath());
-        Map<Integer, List<IndexMetaFileGroup>> groupsByField = groupIndexFiles(indexFiles);
         IntFunction<Collection<GlobalIndexReader>> readersFunction =
                 fId -> {
                     List<IndexMetaFileGroup> groups =
-                            groupsByField.getOrDefault(fId, Collections.emptyList());
+                            indexGroupsByField.getOrDefault(fId, Collections.emptyList());
                     if (groups.isEmpty()) {
                         return Collections.emptyList();
                     }
 
                     List<GlobalIndexReader> allReaders = new ArrayList<>();
                     for (IndexMetaFileGroup indexGroup : groups) {
-                        allReaders.addAll(createReaders(indexFileReader, indexGroup, rowType));
+                        allReaders.addAll(
+                                createReaders(indexFileReader, indexGroup, rowType, eligibleRows));
                     }
-                    return Collections.singletonList(new UnionGlobalIndexReader(allReaders));
+                    return allReaders.isEmpty()
+                            ? Collections.emptyList()
+                            : Collections.singletonList(new UnionGlobalIndexReader(allReaders));
                 };
-        this.globalIndexEvaluator = new GlobalIndexEvaluator(rowType, readersFunction);
+        return new GlobalIndexEvaluator(rowType, readersFunction);
     }
 
     /** Groups metadata for both planning-time readers and reader-side query plans. */
@@ -420,6 +428,11 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     }
 
     public Optional<GlobalIndexEvaluator.Evaluation> scanWithCoverage(Predicate predicate) {
+        return scanWithCoverage(predicate, null);
+    }
+
+    public Optional<GlobalIndexEvaluator.Evaluation> scanWithCoverage(
+            Predicate predicate, @Nullable RoaringNavigableMap64 eligibleRows) {
         GlobalIndexQuery query =
                 predicate == null
                                 || indexFiles.stream()
@@ -435,12 +448,18 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         options,
                         indexFiles.stream()
                                 .map(file -> file.globalIndexMeta().rowRange())
-                                .collect(Collectors.toList()));
+                                .collect(Collectors.toList()),
+                        eligibleRows);
             } catch (IOException e) {
                 throw new RuntimeException("Failed to evaluate composite global index query", e);
             }
         }
-        return globalIndexEvaluator.evaluateWithContributingFields(predicate);
+        if (eligibleRows == null) {
+            return globalIndexEvaluator.evaluateWithContributingFields(predicate);
+        }
+        try (GlobalIndexEvaluator evaluator = createEvaluator(eligibleRows)) {
+            return evaluator.evaluateWithContributingFields(predicate, eligibleRows);
+        }
     }
 
     public Optional<GlobalIndexResult> scan(TopN topN) {
@@ -511,7 +530,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     }
 
     private Collection<GlobalIndexReader> createReaders(
-            GlobalIndexFileReader indexFileReadWrite, IndexMetaFileGroup group, RowType rowType) {
+            GlobalIndexFileReader indexFileReadWrite,
+            IndexMetaFileGroup group,
+            RowType rowType,
+            @Nullable RoaringNavigableMap64 eligibleRows) {
         List<DataField> indexFields =
                 group.fieldIds.stream().map(rowType::getField).collect(Collectors.toList());
         if (indexFields.size() > 1) {
@@ -521,12 +543,23 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         Set<GlobalIndexReader> readers = new HashSet<>();
         for (Map.Entry<String, Map<Range, List<IndexFileMeta>>> entry : group.metas.entrySet()) {
             String indexType = entry.getKey();
-            Map<Range, List<IndexFileMeta>> metas = entry.getValue();
+            List<Map.Entry<Range, List<IndexFileMeta>>> metas =
+                    entry.getValue().entrySet().stream()
+                            .filter(
+                                    meta ->
+                                            eligibleRows == null
+                                                    || eligibleRows.contains(meta.getKey().to)
+                                                    || eligibleRows.intersects(
+                                                            meta.getKey().from, meta.getKey().to))
+                            .collect(Collectors.toList());
+            if (metas.isEmpty()) {
+                continue;
+            }
             GlobalIndexer globalIndexer =
                     GlobalIndexer.createForRead(indexType, indexFields, options);
 
             List<CompletableFuture<GlobalIndexReader>> futures = new ArrayList<>(metas.size());
-            for (Map.Entry<Range, List<IndexFileMeta>> rangeMetas : metas.entrySet()) {
+            for (Map.Entry<Range, List<IndexFileMeta>> rangeMetas : metas) {
                 Range range = rangeMetas.getKey();
                 List<IndexFileMeta> indexFileMetas = rangeMetas.getValue();
                 List<GlobalIndexIOMeta> globalMetas =
