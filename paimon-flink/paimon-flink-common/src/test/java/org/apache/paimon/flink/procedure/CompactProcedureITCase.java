@@ -27,9 +27,13 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.StreamTableScan;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.utils.BlockingIterator;
+import org.apache.paimon.utils.SlowFileIO;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.StringUtils;
 
+import org.apache.flink.api.common.JobID;
+import org.apache.flink.api.common.JobStatus;
+import org.apache.flink.client.program.ClusterClient;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.config.TableConfigOptions;
@@ -37,12 +41,15 @@ import org.apache.flink.types.Row;
 import org.apache.flink.types.RowKind;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -359,6 +366,57 @@ public class CompactProcedureITCase extends CatalogITCaseBase {
     }
 
     // ----------------------- Minor Compact -----------------------
+
+    @Test
+    @Timeout(90)
+    public void testBatchMinorCompactWaitsForSnapshotExpiryAfterPublishing() throws Exception {
+        sql(
+                "CREATE CATALOG slow_catalog WITH ('type' = 'paimon', 'warehouse' = '%s://%s')",
+                SlowFileIO.SCHEME, getTempDirPath());
+        tEnv.useCatalog("slow_catalog");
+        tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        sql(
+                "CREATE TABLE T (k INT, dt STRING) PARTITIONED BY (dt) WITH ("
+                        + "'bucket' = '1', 'bucket-key' = 'k', 'write-only' = 'true',"
+                        + "'compaction.min.file-num' = '2', 'snapshot.num-retained.min' = '1',"
+                        + "'snapshot.num-retained.max' = '1', 'snapshot.expire.execution-mode' = 'sync')");
+        sql("INSERT INTO T VALUES (1, '20260101')");
+        sql("INSERT INTO T VALUES (2, '20260101')");
+
+        FileStoreTable table = paimonTable("T");
+        checkLatestSnapshot(table, 2, Snapshot.CommitKind.APPEND);
+        List<DataFileMeta> files = table.newSnapshotReader().read().dataSplits().get(0).dataFiles();
+        assertThat(files).hasSize(2);
+        String oldFile = files.get(0).fileName();
+
+        tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, false);
+        try (ClusterClient<?> client = MINI_CLUSTER_EXTENSION.createRestClusterClient()) {
+            CountDownLatch deleteStarted = new CountDownLatch(1);
+            CountDownLatch resumeDelete =
+                    SlowFileIO.holdNextDelete(
+                            path -> oldFile.equals(path.getName()), deleteStarted);
+            JobID jobId;
+            try {
+                String result =
+                        sql("CALL sys.compact(`table` => 'default.T', "
+                                        + "partitions => 'dt=20260101', compact_strategy => 'minor')")
+                                .get(0)
+                                .getFieldAs(0);
+                jobId = JobID.fromHexString(result.substring("JobID=".length()));
+                assertThat(deleteStarted.await(30, TimeUnit.SECONDS)).isTrue();
+                checkLatestSnapshot(table, 3, Snapshot.CommitKind.COMPACT);
+                assertThat(table.snapshotManager().earliestSnapshotId()).isEqualTo(1L);
+                assertThat(client.getJobStatus(jobId).get(10, TimeUnit.SECONDS))
+                        .isEqualTo(JobStatus.RUNNING);
+            } finally {
+                resumeDelete.countDown();
+            }
+            client.requestJobResult(jobId)
+                    .get(30, TimeUnit.SECONDS)
+                    .toJobExecutionResult(getClass().getClassLoader());
+            assertThat(table.snapshotManager().earliestSnapshotId()).isEqualTo(3L);
+        }
+    }
 
     @Test
     public void testBatchMinorCompactStrategy() throws Exception {
