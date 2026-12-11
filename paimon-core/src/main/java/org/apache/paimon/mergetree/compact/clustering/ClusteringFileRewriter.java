@@ -323,7 +323,7 @@ public class ClusteringFileRewriter {
 
         for (int i = 1; i < sorted.size(); i++) {
             DataFileMeta file = sorted.get(i);
-            if (clusteringComparatorAlone.compare(currentMax, file.minKey()) >= 0) {
+            if (clusteringComparatorAlone.compare(currentMax, file.minKey()) > 0) {
                 currentSection.add(file);
                 if (clusteringComparatorAlone.compare(file.maxKey(), currentMax) > 0) {
                     currentMax = file.maxKey();
