@@ -1752,6 +1752,64 @@ trait MergeIntoPrimaryKeyTableTest extends PaimonSparkTestBase with PaimonPrimar
     }
   }
 
+  for {
+    action <- Seq("MATCHED", "NOT MATCHED BY SOURCE")
+    format <- Seq("parquet", "orc")
+  } {
+    test(s"Paimon MergeInto: CHAR primary key DELETE on $action with $format files") {
+      assume(gteqSpark3_4)
+      withTable("char_source", "char_target") {
+        withSparkSQLConf(
+          "spark.sql.readSideCharPadding" -> "true",
+          "spark.paimon.write.merge-schema" -> "true") {
+          spark.sql(s"""
+                       |CREATE TABLE char_target (k CHAR(3), v INT)
+                       |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='$format')
+                       |""".stripMargin)
+          // Write the key that the DELETE must retract without Spark's CHAR padding.
+          writeWithJavaApi(
+            "char_target",
+            GenericRow.of(BinaryString.fromString("a"), Int.box(10)),
+            GenericRow.of(BinaryString.fromString("b"), Int.box(20)))
+          spark.sql("ALTER TABLE char_target SET TBLPROPERTIES ('file.format' = 'parquet')")
+          spark.sql("CREATE TABLE char_source (k CHAR(3), v INT, extra STRING)")
+          val matchedDelete = action == "MATCHED"
+          val sourceKey = if (matchedDelete) "a" else "b"
+          spark.sql(s"INSERT INTO char_source VALUES ('$sourceKey', 99, 'match'), ('c', 30, 'new')")
+
+          val matched = if (matchedDelete) "WHEN MATCHED THEN DELETE" else ""
+          val notMatchedBySource =
+            if (matchedDelete) "" else "WHEN NOT MATCHED BY SOURCE THEN DELETE"
+          val merge = s"""
+                         |MERGE INTO char_target t USING char_source s ON t.k = s.k
+                         |$matched
+                         |WHEN NOT MATCHED THEN INSERT *
+                         |$notMatchedBySource
+                         |""".stripMargin
+
+          if (format == "parquet") {
+            spark.sql(merge)
+            checkAnswer(
+              spark.sql("SELECT k, v, extra FROM char_target"),
+              Seq(Row("b  ", 20, null), Row("c  ", 30, "new")))
+          } else {
+            val target = loadTable("char_target")
+            val schemaId = target.schema().id()
+            val snapshotId = target.snapshotManager().latestSnapshotId()
+            assertThatThrownBy(() => spark.sql(merge).collect())
+              .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+            val after = loadTable("char_target")
+            assertThat(after.schema().id()).isEqualTo(schemaId)
+            assertThat(after.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId)
+            checkAnswer(
+              spark.sql("SELECT k, v FROM char_target"),
+              Seq(Row("a  ", 10), Row("b  ", 20)))
+          }
+        }
+      }
+    }
+  }
+
   test("Paimon MergeInto: equal composite CHAR keys retain each stored key and bucket") {
     assume(gteqSpark3_4)
     withTable("char_source", "char_target") {
