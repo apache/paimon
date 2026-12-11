@@ -2788,8 +2788,15 @@ public class SparkChainTableITCase {
 
         assertThat(fallbackRows(spark, "chain_fallback_delete", "dt = '20250813'"))
                 .containsExactlyInAnyOrder("[1,1,s1,20250813]", "[2,1,s2,20250813]");
+        // A chain-table read of a delta partition also returns the snapshot anchor partition and
+        // relabels all partition columns to the queried value, so 20250814 contains both branches.
+        // Before the fix the DELETE widened to this partition and removed the t1 = 1 row from it.
         assertThat(fallbackRows(spark, "chain_fallback_delete", "dt = '20250814'"))
-                .containsExactlyInAnyOrder("[3,1,d3,20250814]", "[4,1,d4,20250814]");
+                .containsExactlyInAnyOrder(
+                        "[1,1,s1,20250814]",
+                        "[2,1,s2,20250814]",
+                        "[3,1,d3,20250814]",
+                        "[4,1,d4,20250814]");
 
         spark.sql("DROP TABLE IF EXISTS `my_db1`.`chain_fallback_delete`;");
         spark.close();
