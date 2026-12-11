@@ -55,6 +55,60 @@ abstract class DeleteFromTableTestBase extends PaimonSparkTestBase {
     )
   }
 
+  test("Paimon Delete: condition on a CHAR column") {
+    Seq(
+      "",
+      "TBLPROPERTIES ('deletion-vectors.enabled' = 'true')",
+      "TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '1')"
+    ).foreach {
+      props =>
+        withTable("t", "s") {
+          sql(s"CREATE TABLE t (id INT, c CHAR(3), b INT) $props")
+          sql("INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)")
+
+          sql("DELETE FROM t WHERE c = 'a'")
+          checkAnswer(
+            sql("SELECT id, c, b FROM t ORDER BY id"),
+            Seq(Row(2, "b  ", 20), Row(3, "c  ", 30)))
+
+          // A correlated subquery reads it through an outer reference.
+          sql("CREATE TABLE s (k CHAR(3))")
+          sql("INSERT INTO s VALUES ('b')")
+          sql("DELETE FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.c)")
+          checkAnswer(sql("SELECT id, c, b FROM t ORDER BY id"), Seq(Row(3, "c  ", 30)))
+        }
+    }
+  }
+
+  test("Paimon Delete: CHAR column stored without padding is read padded") {
+    // The ORC reader drops the trailing spaces of a CHAR value; Spark pads it back on read since
+    // 3.4, and the DELETE must see the same value as a SELECT.
+    assume(gteqSpark3_4)
+    Seq(
+      "'file.format' = 'orc'",
+      "'file.format' = 'orc', 'deletion-vectors.enabled' = 'true'",
+      "'file.format' = 'orc', 'primary-key' = 'id', 'bucket' = '1'"
+    ).foreach {
+      props =>
+        withTable("t", "s") {
+          sql(s"CREATE TABLE t (id INT, c CHAR(3), b INT) TBLPROPERTIES ($props)")
+          sql("INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)")
+          checkAnswer(sql("SELECT id FROM t WHERE c = 'a'"), Seq(Row(1)))
+
+          sql("DELETE FROM t WHERE c = 'a'")
+          checkAnswer(
+            sql("SELECT id, c, b FROM t ORDER BY id"),
+            Seq(Row(2, "b  ", 20), Row(3, "c  ", 30)))
+
+          // A correlated subquery reads it through an outer reference.
+          sql("CREATE TABLE s (k CHAR(3))")
+          sql("INSERT INTO s VALUES ('b')")
+          sql("DELETE FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.c)")
+          checkAnswer(sql("SELECT id, c, b FROM t ORDER BY id"), Seq(Row(3, "c  ", 30)))
+        }
+    }
+  }
+
   test(s"Paimon Delete: append-only table, no match and full delete scenarios") {
     spark.sql(s"""
                  |CREATE TABLE T (id INT, name STRING, dt STRING)

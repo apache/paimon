@@ -363,6 +363,41 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
     checkAnswer(sql("SELECT * FROM T"), Seq(Row(1, "s", "b")))
   }
 
+  test("Paimon update: CHAR column stored without padding is read padded") {
+    // The ORC reader drops the trailing spaces of a CHAR value; Spark pads it back on read since
+    // 3.4, and the UPDATE must see the same value as a SELECT.
+    assume(gteqSpark3_4)
+    Seq(
+      "'file.format' = 'orc'",
+      "'file.format' = 'orc', 'deletion-vectors.enabled' = 'true'",
+      "'file.format' = 'orc', 'primary-key' = 'id', 'bucket' = '1'"
+    ).foreach {
+      props =>
+        withTable("t", "s") {
+          sql(s"CREATE TABLE t (id INT, c CHAR(3), b INT) TBLPROPERTIES ($props)")
+          sql("INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20)")
+          checkAnswer(sql("SELECT id FROM t WHERE c = 'a'"), Seq(Row(1)))
+
+          sql("UPDATE t SET b = length(c) WHERE c = 'a'")
+          checkAnswer(
+            sql("SELECT id, c, b FROM t ORDER BY id"),
+            Seq(Row(1, "a  ", 3), Row(2, "b  ", 20)))
+
+          // A correlated subquery reads it through an outer reference. Only on the primary-key
+          // table, whose UPDATE keeps the condition in a Filter: the non-pk UPDATE moves it into a
+          // Project.
+          if (props.contains("primary-key")) {
+            sql("CREATE TABLE s (k CHAR(3))")
+            sql("INSERT INTO s VALUES ('b')")
+            sql("UPDATE t SET b = 7 WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.c)")
+            checkAnswer(
+              sql("SELECT id, c, b FROM t ORDER BY id"),
+              Seq(Row(1, "a  ", 3), Row(2, "b  ", 7)))
+          }
+        }
+    }
+  }
+
   test("Paimon update: CHAR column that is read or left untouched") {
     Seq(
       "",

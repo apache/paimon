@@ -58,7 +58,7 @@ case class OptimizeMetadataOnlyDeleteFromPaimonTable(spark: SparkSession)
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
     plan.transform {
-      case d @ DeleteFromPaimonTableCommand(r: DataSourceV2Relation, table, condition) =>
+      case d @ DeleteFromPaimonTableCommand(r: DataSourceV2Relation, table, condition, _) =>
         if (isTruncateTable(table, condition)) {
           TruncatePaimonTableWithFilter(table, None)
         } else if (isTruncatePartition(table, condition)) {

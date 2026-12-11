@@ -1003,6 +1003,161 @@ abstract class MergeIntoTableTestBase extends PaimonSparkTestBase with PaimonTab
     }
   }
 
+  for {
+    (targetType, pad) <- Seq("VARCHAR(4)" -> "", "CHAR(4)" -> "  ")
+    (clauses, updated) <- Seq(
+      "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *" -> true,
+      "WHEN NOT MATCHED THEN INSERT *" -> false)
+  } {
+    val label = if (updated) "" else ", insert only"
+    test(
+      s"Paimon MergeInto: merge-schema adds a column to a target with a $targetType column$label") {
+      withTable("source", "target") {
+        withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+          createTable("source", "a INT, b STRING, c INT", Seq("a"))
+          spark.sql("INSERT INTO source VALUES (1, 'u1', 10), (3, 'u3', 30), (4, 'toolong', 40)")
+
+          def mergeInto(condition: String): Unit = {
+            sql("DROP TABLE IF EXISTS target")
+            createTable("target", s"a INT, b $targetType", Seq("a"))
+            sql("INSERT INTO target VALUES (1, 'v1'), (2, 'v2')")
+            sql(s"""
+                   |MERGE INTO target
+                   |USING (SELECT * FROM source WHERE $condition) s
+                   |ON target.a = s.a
+                   |$clauses
+                   |""".stripMargin)
+          }
+
+          mergeInto("a < 4")
+          val first = if (updated) Row(1, s"u1$pad", 10) else Row(1, s"v1$pad", null)
+          checkAnswer(
+            sql("SELECT * FROM target ORDER BY a"),
+            Seq(first, Row(2, s"v2$pad", null), Row(3, s"u3$pad", 30)))
+
+          // `b` keeps its type, so the length limit still applies.
+          assertThatThrownBy(() => mergeInto("a = 4"))
+            .hasMessageContaining("Exceeds char/varchar type length limitation")
+        }
+      }
+    }
+  }
+
+  test("Paimon MergeInto: CHAR column that is read or left untouched") {
+    withTable("source", "target") {
+      createTable("target", "a INT, b CHAR(3), x INT", Seq("a"))
+      sql("INSERT INTO target VALUES (1, 'v1', 1), (2, 'v2', 2)")
+      createTable("source", "a INT, b CHAR(3), x INT", Seq("a"))
+      sql("INSERT INTO source VALUES (1, 'u1', 10), (2, 'u2', 20), (3, 'u3', 30)")
+
+      // The CHAR column is neither assigned nor read.
+      sql("""
+            |MERGE INTO target USING source ON target.a = source.a
+            |WHEN MATCHED AND target.a = 1 THEN UPDATE SET x = source.x
+            |""".stripMargin)
+      checkAnswer(sql("SELECT * FROM target ORDER BY a"), Seq(Row(1, "v1 ", 10), Row(2, "v2 ", 2)))
+
+      // A clause condition and an assignment value read it.
+      sql("""
+            |MERGE INTO target USING source ON target.a = source.a
+            |WHEN MATCHED AND target.b = 'v2' THEN UPDATE SET x = length(target.b)
+            |""".stripMargin)
+      checkAnswer(sql("SELECT * FROM target ORDER BY a"), Seq(Row(1, "v1 ", 10), Row(2, "v2 ", 3)))
+
+      // The merge condition reads the CHAR columns of both sides, and an explicit assignment
+      // writes one.
+      sql("""
+            |MERGE INTO target USING source
+            |ON target.a = source.a AND target.b = 'v2' AND source.b = 'u2'
+            |WHEN MATCHED THEN UPDATE SET b = source.b
+            |""".stripMargin)
+      checkAnswer(sql("SELECT * FROM target ORDER BY a"), Seq(Row(1, "v1 ", 10), Row(2, "u2 ", 3)))
+
+      // `*` and a literal assign it; the stored values are padded on write.
+      sql("""
+            |MERGE INTO target USING source ON target.a = source.a
+            |WHEN MATCHED AND target.a = 1 THEN UPDATE SET *
+            |WHEN NOT MATCHED THEN INSERT (a, b, x) VALUES (source.a, 'w', source.x)
+            |""".stripMargin)
+      val expected = Seq(Row(1, "u1 ", 10), Row(2, "u2 ", 3), Row(3, "w  ", 30))
+      if (gteqSpark3_4) {
+        withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+          checkAnswer(sql("SELECT * FROM target ORDER BY a"), expected)
+        }
+      } else {
+        checkAnswer(sql("SELECT * FROM target ORDER BY a"), expected)
+      }
+
+      assertThatThrownBy(() => sql("""
+                                     |MERGE INTO target USING source ON target.a = source.a
+                                     |WHEN MATCHED THEN UPDATE SET b = 'toolong'
+                                     |""".stripMargin))
+        .hasMessageContaining("Exceeds char/varchar type length limitation")
+    }
+  }
+
+  test("Paimon MergeInto: CHAR column stored without padding is read padded") {
+    // The ORC reader drops the trailing spaces of a CHAR value; Spark pads it back on read since
+    // 3.4, and the MERGE must see the same value as a SELECT.
+    assume(gteqSpark3_4)
+    withTable("source", "target") {
+      createTable("target", "a INT, b CHAR(3), x INT", Seq("a"), extraProps = orcProps)
+      sql("INSERT INTO target VALUES (1, 'v1', 1), (2, 'v2', 2)")
+      createTable("source", "a INT, b CHAR(3), x INT", Seq("a"))
+      sql("INSERT INTO source VALUES (1, 'v1', 10), (3, 'v3', 30)")
+      checkAnswer(sql("SELECT a FROM target WHERE b = 'v1'"), Seq(Row(1)))
+
+      sql("""
+            |MERGE INTO target USING source ON target.a = source.a
+            |WHEN MATCHED AND target.b = 'v1' THEN UPDATE SET x = length(target.b)
+            |""".stripMargin)
+      checkAnswer(sql("SELECT * FROM target ORDER BY a"), Seq(Row(1, "v1 ", 3), Row(2, "v2 ", 2)))
+
+      // Shift the source keys, so a source row that fails to match is inserted as a new row
+      // instead of upserting onto key 1 of a primary-key target.
+      sql("""
+            |MERGE INTO target USING (SELECT a + 10 AS a, b, x FROM source) s ON target.b = s.b
+            |WHEN MATCHED THEN UPDATE SET x = s.x
+            |WHEN NOT MATCHED THEN INSERT *
+            |""".stripMargin)
+      checkAnswer(
+        sql("SELECT * FROM target ORDER BY a"),
+        Seq(Row(1, "v1 ", 10), Row(2, "v2 ", 2), Row(13, "v3 ", 30)))
+    }
+  }
+
+  private val orcProps = Map("file.format" -> "orc")
+
+  test("Paimon MergeInto: merge-schema widens a VARCHAR column and adds a column") {
+    withTable("source", "target") {
+      createTable("target", "a INT, b VARCHAR(4)", Seq("a"))
+      spark.sql("INSERT INTO target VALUES (1, 'v1'), (2, 'v2')")
+
+      createTable("source", "a INT, b STRING, c INT", Seq("a"))
+      spark.sql("INSERT INTO source VALUES (1, 'toolong', 10), (3, 'u3', 30)")
+
+      withSparkSQLConf(
+        "spark.paimon.write.merge-schema" -> "true",
+        "spark.paimon.write.merge-schema.type-widening" -> "true") {
+        spark.sql("""
+                    |MERGE INTO target
+                    |USING source
+                    |ON target.a = source.a
+                    |WHEN MATCHED THEN
+                    |UPDATE SET *
+                    |WHEN NOT MATCHED THEN
+                    |INSERT *
+                    |""".stripMargin)
+
+        // `b` is widened to STRING, so the old length limit no longer applies.
+        checkAnswer(
+          spark.sql("SELECT * FROM target ORDER BY a"),
+          Seq(Row(1, "toolong", 10), Row(2, "v2", null), Row(3, "u3", 30)))
+        assert(loadTable("target").rowType().getField("b").`type`().asSQLString() == "STRING")
+      }
+    }
+  }
+
   test("Paimon MergeInto: merge-schema disabled silently drops source-extra columns") {
     withTable("source", "target") {
       withSparkSQLConf("spark.paimon.write.merge-schema" -> "false") {

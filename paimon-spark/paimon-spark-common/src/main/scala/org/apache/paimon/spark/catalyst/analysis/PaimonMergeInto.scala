@@ -25,9 +25,11 @@ import org.apache.paimon.table.PrimaryKeyTableUtils.validatePKUpsertDeletable
 import org.apache.paimon.table.Table
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Expression, ExprId, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 
 import scala.collection.JavaConverters._
@@ -46,10 +48,12 @@ case class PaimonMergeInto(spark: SparkSession)
     // append-only tables on 4.1+ are handled earlier by `Spark41MergeIntoRewrite`.
     AnalysisHelper.allowInvokingTransformsInAnalyzer {
       plan.transformDown {
-        case merge: MergeIntoTable
-            if merge.resolved && PaimonRelation.isPaimonTable(merge.targetTable) &&
-              !PaimonMergeActionTags.isAligned(merge) =>
-          val relation = PaimonRelation.getPaimonRelation(merge.targetTable)
+        case m: MergeIntoTable
+            if m.resolved && PaimonRelation.isPaimonTable(m.targetTable) &&
+              !PaimonMergeActionTags.isAligned(m) =>
+          val paddedRelation = PaimonRelation.getPaimonRelation(m.targetTable)
+          val unwrapped = unwrapReadSidePadding(m, paddedRelation)
+          val (merge, relation) = unwrapped.getOrElse((m, paddedRelation))
           var v2Table = relation.table.asInstanceOf[SparkTable]
 
           checkPaimonTable(v2Table.getTable)
@@ -69,37 +73,132 @@ case class PaimonMergeInto(spark: SparkSession)
               primaryKeys)
           }
 
+          // The V1 commands read the target's CHAR columns as stored; pad what the MERGE reads,
+          // as a SELECT does. After the primary-key check, which looks for bare attributes.
+          val padded = readSidePaddedColumns(
+            m.targetTable,
+            paddedRelation,
+            v2Table.getTable.partitionKeys().asScala.toSeq)
+          val paddedMerge = padMergeReads(merge, padded)
+
           // Evolve the target schema in memory before alignment so the aligned plan sees the new
           // columns; the commit is deferred to execution (the merge command's run).
-          val (resolvedMerge, targetOutput) =
-            evolveTargetIfNeeded(merge, relation, v2Table, spark, resolveNotMatchedBySourceActions)
-              .map { case (m, r, t) => v2Table = t; (m, r.output) }
-              .getOrElse((merge, relation.output))
+          val (resolvedMerge, targetRelation) =
+            evolveTargetIfNeeded(
+              paddedMerge,
+              relation,
+              v2Table,
+              spark,
+              resolveNotMatchedBySourceActions)
+              .map { case (m, r, t) => v2Table = t; (m, r) }
+              .getOrElse((paddedMerge, relation))
 
-          val aligned = alignAllMergeActions(resolvedMerge, targetOutput)
+          val aligned = alignAllMergeActions(resolvedMerge, targetRelation.output)
 
           if (!shouldFallbackToV1MergeInto(aligned)) {
             // Tag so the analyzer's idempotence re-run skips this node (V1 fallback is a different
             // node type and doesn't need the tag).
             PaimonMergeActionTags.markAligned(aligned)
           } else {
-            buildV1Command(v2Table, resolvedMerge, aligned)
+            val v1Merge =
+              if (unwrapped.isDefined) withCleanedRelation(aligned, targetRelation) else aligned
+            buildV1Command(v2Table, v1Merge)
           }
       }
     }
   }
 
-  private def buildV1Command(
-      v2Table: SparkTable,
-      resolvedMerge: MergeIntoTable,
-      aligned: MergeIntoTable): LogicalPlan = {
+  /**
+   * For a CHAR column the analyzer reads the target through a `readSidePadding` Project over a copy
+   * of the relation without the declared types in its metadata, and the MERGE references the
+   * Project's attributes. The V1 commands plan on the relation, so replace the Project with the
+   * relation, its attributes carrying the Project's metadata, and rebind the MERGE to them. None
+   * when the target has no such Project.
+   */
+  private def unwrapReadSidePadding(
+      merge: MergeIntoTable,
+      relation: DataSourceV2Relation): Option[(MergeIntoTable, DataSourceV2Relation)] = {
+    val paddedOutput = merge.targetTable.output
+    if (paddedOutput.map(_.exprId) == relation.output.map(_.exprId)) {
+      None
+    } else {
+      val restoredOutput = relation.output.zip(paddedOutput).map {
+        case (attr, padded) => attr.withMetadata(padded.metadata)
+      }
+      val restored =
+        SparkShimLoader.shim.copyDataSourceV2Relation(relation, relation.table, restoredOutput)
+      val unwrapped = merge
+        .transformDown { case p: Project if p.child eq relation => restored }
+        .asInstanceOf[MergeIntoTable]
+      val rebind = relationAttributeRewriter(paddedOutput, unwrapped.targetTable.output)
+      Some((unwrapped.mapExpressions(rebind).asInstanceOf[MergeIntoTable], restored))
+    }
+  }
+
+  /** Pads the conditions and assigned values of `merge`; assignment keys are left as they are. */
+  private def padMergeReads(
+      merge: MergeIntoTable,
+      padded: Map[ExprId, Expression]): MergeIntoTable = {
+    if (padded.isEmpty) {
+      merge
+    } else {
+      val shim = SparkShimLoader.shim
+      val pad = padReads(padded) _
+      def padValues(assignments: Seq[Assignment]): Seq[Assignment] =
+        assignments.map(a => a.copy(value = pad(a.value)))
+      def padAction(action: MergeAction): MergeAction = {
+        val rebuilt = action match {
+          case DeleteAction(condition) => DeleteAction(condition.map(pad))
+          case PaimonUpdateAction(condition, assignments) =>
+            shim.createUpdateAction(condition.map(pad), padValues(assignments))
+          case InsertAction(condition, assignments) =>
+            shim.createInsertAction(condition.map(pad), padValues(assignments))
+          case other => other
+        }
+        PaimonMergeActionTags.carryFromStar(action, rebuilt)
+      }
+      shim.createMergeIntoTable(
+        merge.targetTable,
+        merge.sourceTable,
+        pad(merge.mergeCondition),
+        merge.matchedActions.map(padAction),
+        merge.notMatchedActions.map(padAction),
+        resolveNotMatchedBySourceActions(merge).map(padAction),
+        withSchemaEvolution = false
+      )
+    }
+  }
+
+  /**
+   * The V1 commands analyze the target again, and a relation whose attributes carry a CHAR type
+   * gets a `readSidePadding` Project again. Strip the declared types from the relation and from the
+   * references to it; the aligned values already carry the length checks.
+   */
+  private def withCleanedRelation(
+      aligned: MergeIntoTable,
+      relation: DataSourceV2Relation): MergeIntoTable = {
+    val cleaned = SparkShimLoader.shim.copyDataSourceV2Relation(
+      relation,
+      relation.table,
+      relation.output.map(CharVarcharUtils.cleanAttrMetadata))
+    val relationAttrs = relation.outputSet
+    aligned
+      .transformDown { case r: DataSourceV2Relation if r eq relation => cleaned }
+      .mapExpressions(_.transform {
+        case a: AttributeReference if relationAttrs.contains(a) =>
+          CharVarcharUtils.cleanAttrMetadata(a)
+      })
+      .asInstanceOf[MergeIntoTable]
+  }
+
+  private def buildV1Command(v2Table: SparkTable, aligned: MergeIntoTable): LogicalPlan = {
     val notMatchedBySource = resolveNotMatchedBySourceActions(aligned)
     if (v2Table.coreOptions.dataEvolutionEnabled()) {
       MergeIntoPaimonDataEvolutionTable(
         v2Table,
-        resolvedMerge.targetTable,
-        resolvedMerge.sourceTable,
-        resolvedMerge.mergeCondition,
+        aligned.targetTable,
+        aligned.sourceTable,
+        aligned.mergeCondition,
         aligned.matchedActions,
         aligned.notMatchedActions,
         notMatchedBySource
@@ -107,9 +206,9 @@ case class PaimonMergeInto(spark: SparkSession)
     } else {
       MergeIntoPaimonTable(
         v2Table,
-        resolvedMerge.targetTable,
-        resolvedMerge.sourceTable,
-        resolvedMerge.mergeCondition,
+        aligned.targetTable,
+        aligned.sourceTable,
+        aligned.mergeCondition,
         aligned.matchedActions,
         aligned.notMatchedActions,
         notMatchedBySource
