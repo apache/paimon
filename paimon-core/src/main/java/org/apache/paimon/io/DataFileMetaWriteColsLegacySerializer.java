@@ -37,7 +37,7 @@ public class DataFileMetaWriteColsLegacySerializer extends ObjectSerializer<Data
     private static final long serialVersionUID = 1L;
 
     public static final RowType SCHEMA =
-            DataFileMeta.SCHEMA.project(
+            DataFileMetaSerializer.LEGACY_STATS_SCHEMA.project(
                     DataFileMeta.FILE_NAME,
                     DataFileMeta.FILE_SIZE,
                     DataFileMeta.ROW_COUNT,
@@ -71,8 +71,8 @@ public class DataFileMetaWriteColsLegacySerializer extends ObjectSerializer<Data
                 meta.rowCount(),
                 serializeBinaryRow(meta.minKey()),
                 serializeBinaryRow(meta.maxKey()),
-                meta.keyStats().toRow(),
-                meta.valueStats().toRow(),
+                meta.keyStats().toScalarRow(),
+                meta.valueStats().toScalarRow(),
                 meta.minSequenceNumber(),
                 meta.maxSequenceNumber(),
                 meta.schemaId(),

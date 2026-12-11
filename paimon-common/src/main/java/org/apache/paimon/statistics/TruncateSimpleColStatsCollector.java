@@ -107,9 +107,9 @@ public class TruncateSimpleColStatsCollector extends AbstractSimpleColStatsColle
         Object min = truncateMin(source.min());
         Object max = truncateMax(source.max());
         if (max == null) {
-            return new SimpleColStats(null, null, source.nullCount());
+            return new SimpleColStats(null, null, source.nullCount(), source.geometryBounds());
         }
-        return new SimpleColStats(min, max, source.nullCount());
+        return new SimpleColStats(min, max, source.nullCount(), source.geometryBounds());
     }
 
     @Override

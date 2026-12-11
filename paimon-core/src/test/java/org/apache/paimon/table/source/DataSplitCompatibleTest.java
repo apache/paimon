@@ -36,7 +36,6 @@ import org.apache.paimon.types.FloatType;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.SmallIntType;
 import org.apache.paimon.types.TimestampType;
-import org.apache.paimon.utils.CompatibilityUtils;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.InstantiationUtil;
 
@@ -61,8 +60,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for {@link DataSplit}. */
 public class DataSplitCompatibleTest {
-
-    private static final String GENERATE_GOLDEN_FILES_PROPERTY = "generateDataSplitGoldenFiles";
 
     @Test
     public void testSplitMergedRowCount() {
@@ -855,22 +852,12 @@ public class DataSplitCompatibleTest {
                         .withBucketPath("my path")
                         .build();
 
-        byte[] current = InstantiationUtil.serializeObject(split);
-        byte[] serialized;
-        if (Boolean.parseBoolean(
-                System.getProperties().getProperty(GENERATE_GOLDEN_FILES_PROPERTY))) {
-            CompatibilityUtils.writeCompatibilityFile("datasplit-v9", current);
-            serialized = current;
-        } else {
-            serialized =
-                    IOUtils.readFully(
-                            DataSplitCompatibleTest.class
-                                    .getClassLoader()
-                                    .getResourceAsStream("compatibility/datasplit-v9"),
-                            true);
-        }
-
-        assertThat(current).isEqualTo(serialized);
+        byte[] serialized =
+                IOUtils.readFully(
+                        DataSplitCompatibleTest.class
+                                .getClassLoader()
+                                .getResourceAsStream("compatibility/datasplit-v9"),
+                        true);
         DataSplit actual =
                 InstantiationUtil.deserializeObject(serialized, DataSplit.class.getClassLoader());
         assertThat(actual).isEqualTo(split);

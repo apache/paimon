@@ -21,6 +21,7 @@ package org.apache.paimon.geo;
 import java.io.Serializable;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Objects;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -114,6 +115,26 @@ public final class BoundingBox implements Serializable {
                 Math.min(minY, other.minY),
                 Math.max(maxX, other.maxX),
                 Math.max(maxY, other.maxY));
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+        if (this == obj) {
+            return true;
+        }
+        if (!(obj instanceof BoundingBox)) {
+            return false;
+        }
+        BoundingBox other = (BoundingBox) obj;
+        return Double.compare(minX, other.minX) == 0
+                && Double.compare(minY, other.minY) == 0
+                && Double.compare(maxX, other.maxX) == 0
+                && Double.compare(maxY, other.maxY) == 0;
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(minX, minY, maxX, maxY);
     }
 
     private static final class WkbReader {

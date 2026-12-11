@@ -97,8 +97,8 @@ public class CommitMessageLegacyV2Serializer {
         fields.add(new DataField(2, "_ROW_COUNT", new BigIntType(false)));
         fields.add(new DataField(3, "_MIN_KEY", newBytesType(false)));
         fields.add(new DataField(4, "_MAX_KEY", newBytesType(false)));
-        fields.add(new DataField(5, "_KEY_STATS", SimpleStats.SCHEMA));
-        fields.add(new DataField(6, "_VALUE_STATS", SimpleStats.SCHEMA));
+        fields.add(new DataField(5, "_KEY_STATS", SimpleStats.SCALAR_SCHEMA));
+        fields.add(new DataField(6, "_VALUE_STATS", SimpleStats.SCALAR_SCHEMA));
         fields.add(new DataField(7, "_MIN_SEQUENCE_NUMBER", new BigIntType(false)));
         fields.add(new DataField(8, "_MAX_SEQUENCE_NUMBER", new BigIntType(false)));
         fields.add(new DataField(9, "_SCHEMA_ID", new BigIntType(false)));
@@ -134,8 +134,8 @@ public class CommitMessageLegacyV2Serializer {
                     meta.rowCount(),
                     serializeBinaryRow(meta.minKey()),
                     serializeBinaryRow(meta.maxKey()),
-                    meta.keyStats().toRow(),
-                    meta.valueStats().toRow(),
+                    meta.keyStats().toScalarRow(),
+                    meta.valueStats().toScalarRow(),
                     meta.minSequenceNumber(),
                     meta.maxSequenceNumber(),
                     meta.schemaId(),

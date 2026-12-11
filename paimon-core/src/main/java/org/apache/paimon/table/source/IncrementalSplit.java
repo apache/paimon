@@ -49,7 +49,7 @@ public class IncrementalSplit implements Split {
 
     private static final long serialVersionUID = 1L;
 
-    private static final int VERSION = 2;
+    private static final int VERSION = 3;
 
     private long snapshotId;
     private BinaryRow partition;
@@ -255,7 +255,9 @@ public class IncrementalSplit implements Split {
         ObjectSerializer<DataFileMeta> dataFileMetaSerializer =
                 version == 1
                         ? new DataFileMetaWriteColsLegacySerializer()
-                        : new DataFileMetaSerializer();
+                        : version == 2
+                                ? DataFileMetaSerializer.legacyStatsSerializer()
+                                : new DataFileMetaSerializer();
         FunctionWithIOException<DataInputView, DeletionFile> deletionFileSerializer =
                 DeletionFile::deserialize;
 
