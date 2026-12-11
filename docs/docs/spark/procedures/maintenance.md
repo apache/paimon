@@ -330,6 +330,12 @@ because null, empty and whitespace-only values share the default partition direc
 `IS NULL` to select that shared physical partition. In local mode, matching empty partition
 directories are also eligible for cleanup, subject to `older_than` and `dry_run`.
 
+Spark exposes timestamp values at microsecond precision. To avoid selecting physical partitions
+outside the requested Spark predicate, `where` value predicates referring to timestamp partition
+columns with precision greater than 6 are rejected, including comparisons and `IN` predicates
+inside `AND`, `OR` or `NOT`. Direct `IS NULL` / `IS NOT NULL` checks on those columns and
+predicates on other partition columns remain supported. Calls without `where` are unaffected.
+
 This procedure does not delete primary-key `.managed.blob` packs. Use [`remove_orphan_blobs`](#remove_orphan_blobs).
 
 ```sql

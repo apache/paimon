@@ -18,15 +18,19 @@
 
 package org.apache.paimon.spark.procedure
 
+import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.data.{GenericRow, Timestamp}
 import org.apache.paimon.fs.Path
-import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.types.DataTypeRoot
+import org.apache.paimon.schema.Schema
+import org.apache.paimon.spark.{PaimonSparkTestBase, SparkTypeUtils}
+import org.apache.paimon.types.{DataTypeChecks, DataTypeRoot, DataTypes}
 import org.apache.paimon.utils.{DateTimeUtils, InternalRowPartitionComputer, PartitionPathUtils}
 
 import org.apache.spark.sql.Row
 
 import java.util.concurrent.TimeUnit
+
+import scala.util.Try
 
 class RemoveOrphanFilesProcedureTest extends PaimonSparkTestBase {
 
@@ -465,6 +469,135 @@ class RemoveOrphanFilesProcedureTest extends PaimonSparkTestBase {
             checkAnswer(sql("SELECT id FROM T"), Row(1) :: Nil)
           }
         }
+      }
+
+      Seq(
+        DataTypes.TIMESTAMP(7),
+        DataTypes.TIMESTAMP(8),
+        DataTypes.TIMESTAMP(9),
+        DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(9)).foreach {
+        timestampType =>
+          test(
+            s"Paimon procedure: reject ${timestampType.asSQLString()} value predicates in $mode mode") {
+            withTimeZone("UTC") {
+              withSparkSQLConf("spark.paimon.legacy-timestamp-mapping.enabled" -> "false") {
+                paimonCatalog.createTable(
+                  Identifier.create(dbName0, "T"),
+                  Schema
+                    .newBuilder()
+                    .column("id", DataTypes.INT())
+                    .column("p", DataTypes.INT())
+                    .column("ts", timestampType)
+                    .partitionKeys("p", "ts")
+                    .option("bucket", "-1")
+                    .build(),
+                  false
+                )
+                val table = loadTable("T")
+                val subMicros = DataTypeChecks.getPrecision(timestampType).intValue() match {
+                  case 7 => 700
+                  case 8 => 780
+                  case _ => 789
+                }
+                val timestamp = Timestamp.fromEpochMillis(123L, 456000 + subMicros)
+                val rows = Seq(
+                  (1, 1, timestamp),
+                  (2, 1, Timestamp.fromEpochMillis(123L, 456000)),
+                  (3, 1, null),
+                  (4, 2, timestamp))
+                val builder = table.newBatchWriteBuilder()
+                val writer = builder.newWrite()
+                val commit = builder.newCommit()
+                try {
+                  rows.foreach {
+                    case (id, p, ts) => writer.write(GenericRow.of(Int.box(id), Int.box(p), ts))
+                  }
+                  commit.commit(writer.prepareCommit())
+                } finally {
+                  writer.close()
+                  commit.close()
+                }
+
+                val computer = new InternalRowPartitionComputer(
+                  table.coreOptions().partitionDefaultName(),
+                  table.schema().logicalPartitionType(),
+                  Array("p", "ts"),
+                  table.coreOptions().legacyPartitionName())
+                val files = rows.map {
+                  case (id, p, ts) =>
+                    val partition = PartitionPathUtils.generatePartitionPath(
+                      computer.generatePartValues(GenericRow.of(Int.box(p), ts)))
+                    val file =
+                      new Path(new Path(table.location(), partition), s"bucket-0/orphan-$id")
+                    table.fileIO().writeFile(file, "a", true)
+                    file
+                }
+                Thread.sleep(20)
+                val olderThan = new java.sql.Timestamp(System.currentTimeMillis())
+                val arguments = s"table => 'T', older_than => '$olderThan', mode => '$mode'"
+                val sparkType = SparkTypeUtils.fromPaimonType(timestampType).sql
+                val literal = s"CAST('1970-01-01 00:00:00.123456' AS $sparkType)"
+
+                // Spark exposes both physical fractions as the same microsecond value.
+                checkAnswer(
+                  sql("SELECT id, CAST(ts AS STRING) FROM T WHERE id IN (1, 2)"),
+                  Seq(Row(1, "1970-01-01 00:00:00.123456"), Row(2, "1970-01-01 00:00:00.123456")))
+                // Evaluate the reference condition in Spark without connector partition pushdown.
+                val scanned = sql("SELECT id, p, ts FROM T")
+                val visible = spark.createDataFrame(
+                  spark.sparkContext.parallelize(scanned.collect().toSeq),
+                  scanned.schema)
+                checkAnswer(visible.where(s"p = 1 AND ts > $literal").select("id"), Nil)
+                val predicates = Seq(s"p = 1 AND ts > $literal") ++
+                  Seq("=", "<>", "<", "<=", ">=", "<=>").map(op => s"ts $op $literal") ++
+                  Seq(
+                    s"ts IN ($literal)",
+                    s"ts NOT IN ($literal)",
+                    s"ts IS NULL OR ts > $literal",
+                    s"NOT (ts <= $literal)")
+                predicates.foreach {
+                  predicate =>
+                    Seq(true, false).foreach {
+                      dryRun =>
+                        val result = Try(
+                          sql(s"""CALL sys.remove_orphan_files($arguments,
+                                 |where => "$predicate", dry_run => $dryRun)""".stripMargin)
+                            .collect()
+                            .toSeq)
+                        assert(
+                          result.isFailure,
+                          s"Spark predicate $predicate unexpectedly selected ${result.toOption}")
+                        assert(result.failed.get.getMessage
+                          .contains("timestamp partition values with precision greater than 6"))
+                        assert(files.forall(table.fileIO().exists))
+                    }
+                }
+
+                Seq("ts IS NULL", "NOT (ts IS NOT NULL)", "ts <=> NULL").foreach {
+                  predicate =>
+                    checkAnswer(
+                      sql(
+                        s"""CALL sys.remove_orphan_files($arguments, where => "$predicate", dry_run => true)"""),
+                      Row(1, 1) :: Nil)
+                }
+                checkAnswer(
+                  sql(
+                    s"CALL sys.remove_orphan_files($arguments, where => 'ts IS NOT NULL', dry_run => true)"),
+                  Row(3, 3) :: Nil)
+                checkAnswer(
+                  sql(s"CALL sys.remove_orphan_files($arguments, where => 'p = 2')"),
+                  Row(1, 1) :: Nil)
+                assert(files.take(3).forall(table.fileIO().exists))
+                assert(!table.fileIO().exists(files.last))
+                checkAnswer(
+                  sql(s"CALL sys.remove_orphan_files($arguments, where => 'ts IS NULL')"),
+                  Row(1, 1) :: Nil)
+                assert(files.take(2).forall(table.fileIO().exists))
+                assert(!table.fileIO().exists(files(2)))
+                checkAnswer(sql("SELECT id FROM T"), rows.map(row => Row(row._1)))
+              }
+            }
+          }
       }
   }
 
