@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.sql.types._
 
 import scala.collection.mutable
@@ -433,7 +434,7 @@ object PaimonOutputResolver extends SQLConfHelper {
     val casted = if (input.dataType == attrTypeWithoutCharVarchar) {
       input
     } else {
-      addCast(input, attrTypeWithoutCharVarchar)
+      addCast(input, attrTypeWithoutCharVarchar, colPath)
     }
     val withStrLenCheck = if (conf.charVarcharAsString || !attrTypeHasCharVarchar) {
       casted
@@ -455,8 +456,22 @@ object PaimonOutputResolver extends SQLConfHelper {
     }
   }
 
-  private def addCast(expr: Expression, dataType: DataType): Expression = {
-    val cast = Compatibility.cast(expr, dataType, Option(conf.sessionLocalTimeZone))
+  private def addCast(expr: Expression, dataType: DataType, colPath: Seq[String]): Expression = {
+    val ansiEnabled = (expr.dataType, dataType) match {
+      case (from: DecimalType, to: DecimalType) =>
+        conf.storeAssignmentPolicy match {
+          case StoreAssignmentPolicy.ANSI => true
+          case StoreAssignmentPolicy.LEGACY => false
+          case StoreAssignmentPolicy.STRICT =>
+            require(
+              Cast.canUpCast(from, to),
+              s"Cannot safely cast `${colPath.mkString(".")}` from ${from.sql} to ${to.sql} " +
+                "under the STRICT store assignment policy.")
+            conf.ansiEnabled
+        }
+      case _ => conf.ansiEnabled
+    }
+    val cast = Compatibility.cast(expr, dataType, Option(conf.sessionLocalTimeZone), ansiEnabled)
     cast.setTagValue(Compatibility.castByTableInsertionTag, ())
     cast
   }

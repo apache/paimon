@@ -38,6 +38,38 @@ abstract class DataFrameWriteTestBase extends PaimonSparkTestBase {
 
   import testImplicits._
 
+  for (ansi <- Seq("false", "true")) {
+    test(s"decimal assignments use the store assignment policy with ansi.enabled=$ansi") {
+      withTable("t") {
+        sql("CREATE TABLE t (amount DECIMAL(7,2)) USING paimon")
+        val overflow = "INSERT INTO t SELECT CAST(100000.00 + id AS DECIMAL(17,2)) FROM range(1)"
+        withSparkSQLConf("spark.sql.ansi.enabled" -> ansi) {
+          withSparkSQLConf("spark.sql.storeAssignmentPolicy" -> "ANSI") {
+            val error = intercept[Exception](sql(overflow))
+            assert(ExceptionUtils.findThrowable(error, classOf[ArithmeticException]).isPresent)
+            checkAnswer(sql("SELECT * FROM t"), Seq.empty[Row])
+            sql("INSERT INTO t VALUES (CAST(99999.99 AS DECIMAL(17,2)))")
+          }
+
+          withSparkSQLConf("spark.sql.storeAssignmentPolicy" -> "LEGACY") {
+            sql(overflow)
+          }
+
+          withSparkSQLConf("spark.sql.storeAssignmentPolicy" -> "STRICT") {
+            val error = intercept[IllegalArgumentException] {
+              sql("INSERT INTO t VALUES (CAST(1.00 AS DECIMAL(17,2)))")
+            }
+            assert(error.getMessage.contains("Cannot safely cast"))
+            sql("INSERT INTO t VALUES (CAST(-1.00 AS DECIMAL(3,2))), (CAST(NULL AS DECIMAL(3,2)))")
+          }
+          checkAnswer(
+            sql("SELECT CAST(amount AS STRING) FROM t"),
+            Seq(Row("99999.99"), Row(null), Row("-1.00"), Row(null)))
+        }
+      }
+    }
+  }
+
   test("Paimon dataframe: insert into partitioned table") {
     for (useV2Write <- Seq("true", "false")) {
       withSparkSQLConf("spark.paimon.write.use-v2-write" -> useV2Write) {
