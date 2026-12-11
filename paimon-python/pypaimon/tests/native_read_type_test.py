@@ -155,12 +155,6 @@ def test_list_output_order_and_nullable_parents(tmp_path, native, mode):
         ):
             result = read.to_arrow(splits).sort_by('id').to_pylist()
     else:
-        # ROW fallback in DE remains deliberately unsupported in the existing
-        # Python split reader; Native is exercised above for that mode.
-        if mode == 'de':
-            with pytest.raises(NotImplementedError, match='ROW nested-field'):
-                read.to_arrow(splits)
-            return
         result = read.to_arrow(splits).sort_by('id').to_pylist()
         rows = [tuple(row.get_field(i) for i in range(3)) for row in read.to_iterator(splits)]
         assert sorted(rows, key=lambda row: row[2]) == [(7, 20, 1), (None, None, 2), (None, None, 3)]
