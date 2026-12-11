@@ -27,9 +27,8 @@ import org.apache.paimon.spark.metric.SparkMetricRegistry
 import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, PaimonStatistics, PaimonSupportsRuntimeFiltering, SparkHybridSearchBuilderImpl, SparkVectorSearchBuilderImpl}
 import org.apache.paimon.spark.sources.PaimonMicroBatchStream
 import org.apache.paimon.spark.util.OptionUtils
-import org.apache.paimon.table.{AppendOnlyFileStoreTable, BucketMode, DataTable, FileStoreTable, InnerTable, PrimaryKeyFileStoreTable}
+import org.apache.paimon.table.{BucketMode, DataTable, FileStoreTable, InnerTable}
 import org.apache.paimon.table.source.{AbstractBatchTableScan, FullTextSearchBuilder, InnerTableScan, Split, VectorSearchBuilder}
-import org.apache.paimon.table.source.snapshot.TimeTravelUtil
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.SQLConfHelper
@@ -54,35 +53,8 @@ abstract class PaimonBaseScan(table: InnerTable)
 
   @transient private lazy val postponeMergeOnRead = new PostponeMergeOnRead(this)
 
-  // Reuse the latest snapshot for statistics and split planning, including runtime replans.
-  @transient private lazy val latestBatchSnapshot: Option[(FileStoreTable, Snapshot)] = {
-    val mode = coreOptions.startupMode()
-    table match {
-      case fileStore: FileStoreTable
-          if (fileStore.isInstanceOf[AppendOnlyFileStoreTable] ||
-            fileStore.isInstanceOf[PrimaryKeyFileStoreTable]) &&
-            (mode == CoreOptions.StartupMode.LATEST || mode == CoreOptions.StartupMode.LATEST_FULL) &&
-            coreOptions.toConfiguration.get(
-              CoreOptions.STREAM_SCAN_MODE) == CoreOptions.StreamScanMode.NONE &&
-            !TimeTravelUtil.hasTimeTravelOptions(coreOptions.toConfiguration) &&
-            !coreOptions.dataEvolutionEnabled() &&
-            !coreOptions.queryAuthEnabled() &&
-            coreOptions.scanPlanAutoTagTimeRetained() == null &&
-            pushedVectorSearch.isEmpty && pushedHybridSearch.isEmpty && pushedFullTextSearch.isEmpty =>
-        Option(fileStore.latestSnapshot().orElse(null)).map(snapshot => (fileStore, snapshot))
-      case _ => None
-    }
-  }
-
   protected def getInputSplits: Array[Split] = {
     val baseScan = readBuilder.newScan().asInstanceOf[InnerTableScan]
-    baseScan match {
-      case batchScan: AbstractBatchTableScan =>
-        latestBatchSnapshot.foreach {
-          case (_, snapshot) => batchScan.withStartingSnapshot(snapshot)
-        }
-      case _ =>
-    }
     val scan = evalGlobalIndexSearch()
       .map(search => withSearchResult(baseScan, search.result, search.snapshot))
       .getOrElse(baseScan)
@@ -198,37 +170,47 @@ abstract class PaimonBaseScan(table: InnerTable)
           .map(_.corePlan.splits().asScala.toArray)
           .getOrElse(Array.empty[Split])
       PaimonStatistics(splits, readTableRowType, table.rowType(), table.statistics())
+    } else if (pushedRuntimePartitionFilters.isEmpty && OptionUtils.readAllowFullScan()) {
+      snapshotStatistics.getOrElse(super.estimateStatistics)
     } else {
-      latestBatchSnapshot match {
-        case Some((fileStore, snapshot)) =>
-          // Like the split estimate, totalRecordCount sums rows in live files.
-          val recordCount = snapshot.totalRecordCount()
-          val useSnapshotCount = recordCount > 0 && canUseSnapshotCount
-          val scanRowCount =
-            if (useSnapshotCount) OptionalLong.of(recordCount) else OptionalLong.empty()
-          PaimonStatistics(
-            if (useSnapshotCount) Array.empty[Split] else inputSplits,
-            SparkTypeUtils.toPaimonRowType(readSchema()),
-            table.rowType(),
-            fileStore.statistics(snapshot),
-            scanRowCount
-          )
-        case None => super.estimateStatistics
-      }
+      super.estimateStatistics
     }
   }
 
-  private def canUseSnapshotCount: Boolean = {
-    pushedPartitionFilters.isEmpty &&
-    pushedDataFilters.isEmpty &&
-    pushedBucketFilters.isEmpty &&
-    pushedRuntimePartitionFilters.isEmpty &&
-    pushedLimit.isEmpty &&
-    pushedTopN.isEmpty &&
+  @transient private lazy val snapshotStatistics: Option[PaimonStatistics] = table match {
+    case fileStore: FileStoreTable if canEstimateFromSnapshot =>
+      fileStore.newScan() match {
+        case scan: AbstractBatchTableScan =>
+          Option(scan.prepareSnapshot()).filter(_.totalRecordCount() > 0).map {
+            snapshot =>
+              PaimonStatistics(
+                Array.empty[Split],
+                SparkTypeUtils.toPaimonRowType(readSchema()),
+                fileStore.rowType(),
+                fileStore.statistics(snapshot),
+                OptionalLong.of(snapshot.totalRecordCount())
+              )
+          }
+        case _ => None
+      }
+    case _ => None
+  }
+
+  private def canEstimateFromSnapshot: Boolean = {
+    val mode = coreOptions.startupMode()
+    val hasFilters =
+      Seq(pushedPartitionFilters, pushedDataFilters, pushedBucketFilters).exists(_.nonEmpty)
+    val hasLimitOrSearch =
+      Seq(pushedLimit, pushedTopN, pushedVectorSearch, pushedHybridSearch, pushedFullTextSearch)
+        .exists(_.isDefined)
+    // The snapshot count describes all data files, so use it only for an unpruned latest scan.
+    (mode == CoreOptions.StartupMode.LATEST || mode == CoreOptions.StartupMode.LATEST_FULL) &&
+    !hasFilters && !hasLimitOrSearch &&
     coreOptions.scanBucket() == null &&
     coreOptions.bucket() != BucketMode.POSTPONE_BUCKET &&
     !coreOptions.batchScanSkipLevel0() &&
-    OptionUtils.readAllowFullScan()
+    !coreOptions.queryAuthEnabled() &&
+    coreOptions.scanPlanAutoTagTimeRetained() == null
   }
 
   final private[spark] def planPostponeMerge(): Option[MergePlan] = {

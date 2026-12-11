@@ -41,12 +41,11 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
     assert(scan.reportDriverMetrics().isEmpty)
 
     sql("INSERT INTO T VALUES (3, 'p0')")
-    assert(scan.inputSplits.map(_.rowCount()).sum == 2L)
+    assert(scan.inputSplits.map(_.rowCount()).sum == 3L)
 
     scan.filter(
-      Array(new Predicate("=", Array(Expressions.column("p"), Expressions.literal("p0")))))
+      Array(new Predicate("=", Array(Expressions.column("p"), Expressions.literal("p1")))))
     assert(scan.estimateStatistics().numRows().getAsLong == 1L)
-    assert(buildScan(loadTable("T")).estimateStatistics().numRows().getAsLong == 3L)
   }
 
   test("a single-bucket ANALYZE leaves the full scan row count available") {
@@ -85,15 +84,19 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
     assert(scan.reportDriverMetrics().nonEmpty)
   }
 
-  test("time travel uses the selected snapshot for scan statistics") {
+  test("scan statistics follow the batch startup mode") {
     sql("CREATE TABLE T (a INT) USING PAIMON")
     sql("INSERT INTO T VALUES (1)")
     sql("INSERT INTO T VALUES (2)")
-    val table = loadTable("T").copy(Map(CoreOptions.SCAN_SNAPSHOT_ID.key -> "1").asJava)
-    val scan = buildScan(table)
+    val table = loadTable("T")
+    val scan = buildScan(table.copy(Map(CoreOptions.SCAN_SNAPSHOT_ID.key -> "1").asJava))
 
     assert(scan.estimateStatistics().numRows().getAsLong == 1L)
     assert(scan.reportDriverMetrics().nonEmpty)
+
+    val latest = buildScan(table.copy(Map(CoreOptions.SCAN_MODE.key -> "latest").asJava))
+    assert(latest.estimateStatistics().numRows().getAsLong == 2L)
+    assert(latest.reportDriverMetrics().isEmpty)
   }
 
   test("statistics for Data Evolution scans use the planned splits") {
