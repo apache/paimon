@@ -142,6 +142,35 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
                                 .collect(Collectors.toList()));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"btree", "bitmap"})
+    public void testSortedIndexRespectsDeletionVectorsAcrossRowIdGaps(String indexType)
+            throws Exception {
+        sql(
+                "CREATE TABLE T_DV_INDEX (id INT, idx INT, p INT) PARTITIONED BY (p) WITH ("
+                        + "'bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true', "
+                        + "'global-index.enabled' = 'true', 'scalar-index.search-mode' = 'fast')");
+        sql("INSERT INTO T_DV_INDEX VALUES (1, 1, 0), (2, CAST(NULL AS INT), 0)");
+        sql("INSERT INTO T_DV_INDEX VALUES (3, 3, 1)");
+        sql("INSERT INTO T_DV_INDEX VALUES (4, 4, 0), (5, CAST(NULL AS INT), 0)");
+        sql("DELETE FROM T_DV_INDEX WHERE p = 0 AND id IN (1, 5)");
+
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.T_DV_INDEX', index_column => 'idx', "
+                        + "index_type => '"
+                        + indexType
+                        + "', partitions => 'p=0')");
+        FileStoreTable table = paimonTable("T_DV_INDEX");
+        assertThat(indexEntries(table, indexType))
+                .extracting(entry -> entry.indexFile().rowCount())
+                .containsExactlyInAnyOrder(1L, 1L);
+        assertThat(sql("SELECT id FROM T_DV_INDEX WHERE p = 0 AND idx IS NULL"))
+                .containsExactly(Row.of(2));
+        assertThat(sql("SELECT id FROM T_DV_INDEX WHERE p = 0 AND idx >= 1"))
+                .containsExactly(Row.of(4));
+    }
+
     @Test
     public void testCompressedScalarNullBitmapShuffleAndQueries() throws Exception {
         checkCompressedScalarNullBitmap(20000, "btree", false);
