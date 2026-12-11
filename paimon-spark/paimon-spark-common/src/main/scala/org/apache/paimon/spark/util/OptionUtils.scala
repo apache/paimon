@@ -79,6 +79,12 @@ object OptionUtils extends SQLConfHelper with Logging {
       .toBoolean
   }
 
+  def writeParallelism(options: CoreOptions): Option[Int] = {
+    Option(options.toConfiguration.get(SparkConnectorOptions.SINK_PARALLELISM))
+      .map(_.intValue())
+      .filter(_ > 0)
+  }
+
   def writeMergeSchemaEnabled(): Boolean = {
     getOptionString(SparkConnectorOptions.MERGE_SCHEMA).toBoolean
   }
@@ -108,7 +114,9 @@ object OptionUtils extends SQLConfHelper with Logging {
   }
 
   def v1FunctionEnabled(): Boolean = {
-    getOptionString(SparkCatalogOptions.V1FUNCTION_ENABLED).toBoolean
+    // Aligned with the Spark version gate in SparkCatalog#initialize.
+    getOptionString(SparkCatalogOptions.V1FUNCTION_ENABLED).toBoolean &&
+    org.apache.spark.SPARK_VERSION >= "3.4"
   }
 
   def readAllowFullScan(): Boolean = {

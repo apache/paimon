@@ -145,12 +145,13 @@ class MultimodalConnection:
             dataset_name=None,
             extra_dataset_fields=None,
             schema_evolution=True,
+            append=False,
             max_parallelism=None,
             dry_run: bool = False) -> Optional[dict]:
         """Import LeRobot v3 sources using table_name as the group prefix.
 
         Creates <table_name>_frames, <table_name>_episodes, and
-        <table_name>_datasets. Use append_to_lerobot for an existing group.
+        <table_name>_datasets. Set append=True to use an existing group.
 
         parallelism="auto" sizes Ray tasks from the source data.
         max_parallelism limits the number of outstanding tasks in auto mode.
@@ -169,6 +170,7 @@ class MultimodalConnection:
             dataset_name=dataset_name,
             extra_dataset_fields=extra_dataset_fields,
             schema_evolution=schema_evolution,
+            append=append,
             max_parallelism=max_parallelism,
             dry_run=dry_run,
         )
