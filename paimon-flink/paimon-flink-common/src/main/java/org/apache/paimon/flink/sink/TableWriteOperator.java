@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.sink;
 
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.compact.CompactionExecutionException;
 import org.apache.paimon.flink.sink.StoreSinkWriteState.StateValueFilter;
 import org.apache.paimon.flink.sink.coordinator.CoordinatedWriteRestore;
 import org.apache.paimon.flink.sink.coordinator.WriteOperatorCoordinator;
@@ -37,16 +38,23 @@ import org.apache.flink.streaming.api.operators.CoordinatedOperatorFactory;
 import org.apache.flink.streaming.api.operators.StreamOperator;
 import org.apache.flink.streaming.api.operators.StreamOperatorFactory;
 import org.apache.flink.streaming.api.operators.StreamOperatorParameters;
+import org.apache.flink.streaming.runtime.tasks.StreamTask;
+import org.apache.flink.util.ExceptionUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 
 /** An abstract class for table write operator. */
 public abstract class TableWriteOperator<IN> extends PrepareCommitOperator<IN, Committable> {
 
     private static final long serialVersionUID = 1L;
+
+    private static final Logger LOG = LoggerFactory.getLogger(TableWriteOperator.class);
 
     protected FileStoreTable table;
 
@@ -133,8 +141,27 @@ public abstract class TableWriteOperator<IN> extends PrepareCommitOperator<IN, C
     public void close() throws Exception {
         super.close();
         if (write != null) {
-            write.close();
+            try {
+                write.close();
+            } catch (CompactionExecutionException e) {
+                StreamTask<?, ?> task = getContainingTask();
+                if ((!task.isFailing() && !task.isCanceled()) || !isCompactionIoFailure(e)) {
+                    throw e;
+                }
+                // Flink treats exceptions during failed-task cleanup as fatal to the TaskExecutor.
+                LOG.warn(
+                        "Compaction failed while closing the writer of a failing or canceled task.",
+                        e);
+            }
         }
+    }
+
+    private static boolean isCompactionIoFailure(Throwable failure) {
+        return failure instanceof CompactionExecutionException
+                && ExceptionUtils.findThrowable(failure, IOException.class).isPresent()
+                && !ExceptionUtils.findThrowable(failure, Error.class).isPresent()
+                && Arrays.stream(failure.getSuppressed())
+                        .allMatch(TableWriteOperator::isCompactionIoFailure);
     }
 
     @Override
