@@ -304,7 +304,8 @@ def test_index_reader_is_reused_and_closed_between_query_blocks(table, fail_seco
     offset = SimpleNamespace(visit_batch_vector_search=search)
     split = IndexVectorSearchSplit(0, 1, [])
     context = (reader._table, reader._vector_column, queries, 1, {}, None, None, None)
-    with patch.object(BatchVectorSearchReadImpl, "_open_offset_reader", return_value=(native, offset)) as opened:
+    with patch.object(search_module, "_worker_pre_filter", return_value=None), \
+            patch.object(BatchVectorSearchReadImpl, "_open_offset_reader", return_value=(native, offset)) as opened:
         if fail_second_block:
             with pytest.raises(ValueError, match="failed query block"):
                 search_module._search_batch_index_split(context, split)
