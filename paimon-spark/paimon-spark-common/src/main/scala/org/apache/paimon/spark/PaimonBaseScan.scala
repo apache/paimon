@@ -19,7 +19,7 @@
 package org.apache.paimon.spark
 
 import org.apache.paimon.{CoreOptions, Snapshot}
-import org.apache.paimon.globalindex.{DataEvolutionBatchScan, GlobalIndexResult}
+import org.apache.paimon.globalindex.{DataEvolutionBatchScan, GlobalIndexResult, GlobalIndexResultSerializer, ScoredGlobalIndexResult}
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder, VectorSearch}
 import org.apache.paimon.spark.PostponeMergeOnRead.MergePlan
@@ -28,7 +28,8 @@ import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, Paim
 import org.apache.paimon.spark.sources.PaimonMicroBatchStream
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.{DataTable, FileStoreTable, InnerTable}
-import org.apache.paimon.table.source.{FullTextSearchBuilder, InnerTableScan, Split, VectorSearchBuilder}
+import org.apache.paimon.table.source.{FullTextSearchBuilder, InnerTableScan, Split, VectorRangeRead, VectorSearchBuilder}
+import org.apache.paimon.utils.InstantiationUtil
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.SQLConfHelper
@@ -37,6 +38,8 @@ import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Batch, Statistics}
 import org.apache.spark.sql.connector.read.streaming.MicroBatchStream
 import org.apache.spark.sql.execution.SQLExecution
+
+import java.util.Collections
 
 import scala.collection.JavaConverters._
 
@@ -234,6 +237,17 @@ object PaimonBaseScan {
     )
   }
 
+  /**
+   * Distance-range searches scan every partition the filters admit, and their projections may be
+   * served without a regular table scan. Check the full-scan setting up front so that every entry
+   * point and projection obeys it.
+   */
+  private[spark] def requireFullScanForDistanceRange(table: InnerTable, entry: String): Unit = {
+    require(
+      table.partitionKeys().isEmpty || OptionUtils.readAllowFullScan(),
+      s"$entry on partitioned tables requires spark.paimon.read.allow.fullScan=true.")
+  }
+
   private[spark] def evalVectorSearch(
       table: InnerTable,
       vectorSearch: VectorSearch,
@@ -252,8 +266,9 @@ object PaimonBaseScan {
       vectorSearch: VectorSearch,
       pushedPartitionFilters: Seq[PartitionPredicate],
       pushedDataFilters: Seq[Predicate]): SearchResult = {
+    val distributed = CoreOptions.fromMap(table.options).vectorSearchDistributeEnabled()
     val vectorSearchBuilder =
-      if (CoreOptions.fromMap(table.options).vectorSearchDistributeEnabled()) {
+      if (distributed) {
         new SparkVectorSearchBuilderImpl(table)
       } else {
         table.newVectorSearchBuilder()
@@ -262,19 +277,64 @@ object PaimonBaseScan {
       .withVectorColumn(vectorSearch.fieldName())
       .withLimit(vectorSearch.limit())
       .withOptions(vectorSearch.options())
-    val matrix = vectorSearch.multiVector()
-    if (matrix == null) {
-      vectorBuilder.withVector(vectorSearch.vector())
-    } else {
-      vectorBuilder.withMultiVector(matrix)
-    }
     if (pushedPartitionFilters.nonEmpty) {
       vectorBuilder.withPartitionFilter(PartitionPredicate.and(pushedPartitionFilters.asJava))
     }
     if (pushedDataFilters.nonEmpty) {
       vectorBuilder.withFilter(PredicateBuilder.and(pushedDataFilters.asJava))
     }
+    if (vectorSearch.distanceRange() != null) {
+      requireFullScanForDistanceRange(table, "vector_search with distance bounds")
+      val rangeRead = vectorBuilder.newVectorRangeRead(vectorSearch.distanceRange())
+      val query = vectorSearch.vector()
+      return if (distributed) {
+        searchRangeTopKInSpark(rangeRead, query, vectorSearch.limit())
+      } else {
+        val topK = rangeRead.searchTopK(Array(query))
+        SearchResult(topK.results().get(0), topK.snapshot())
+      }
+    }
+    val matrix = vectorSearch.multiVector()
+    if (matrix == null) {
+      vectorBuilder.withVector(vectorSearch.vector())
+    } else {
+      vectorBuilder.withMultiVector(matrix)
+    }
     readVectorSearch(vectorBuilder)
+  }
+
+  /**
+   * Searches each planned range task in its own Spark task and merges the per-task top-k on the
+   * driver. The plan assigns each row ID to exactly one task, so the merged result equals a local
+   * search, including the higher-score-first and smaller-row-ID tie-breaking order.
+   */
+  private def searchRangeTopKInSpark(
+      rangeRead: VectorRangeRead,
+      query: Array[Float],
+      limit: Int): SearchResult = {
+    val tasks = rangeRead.plan()
+    if (tasks.size() <= 1) {
+      val topK = rangeRead.searchTopK(tasks, Array(query))
+      return SearchResult(topK.results().get(0), topK.snapshot())
+    }
+    // Tasks use Java serialization even when the RDD uses Kryo.
+    val encodedTasks = tasks.asScala.map(task => InstantiationUtil.serializeObject(task)).toVector
+    val remoteResults = SparkSession.active.sparkContext
+      .parallelize(encodedTasks, encodedTasks.size)
+      .map {
+        bytes =>
+          val task = InstantiationUtil.deserializeObject[VectorRangeRead.Task](
+            bytes,
+            Thread.currentThread().getContextClassLoader)
+          val result =
+            rangeRead.searchTopK(Collections.singletonList(task), Array(query)).results().get(0)
+          if (result.results().isEmpty) null
+          else new GlobalIndexResultSerializer().serialize(result)
+      }
+      .collect()
+    val serializer = new GlobalIndexResultSerializer()
+    val results = remoteResults.filter(_ != null).map(bytes => serializer.deserialize(bytes)).toSeq
+    SearchResult(ScoredGlobalIndexResult.merge(results.asJava).topK(limit), tasks.get(0).snapshot())
   }
 
   private def readVectorSearch(builder: VectorSearchBuilder): SearchResult = {

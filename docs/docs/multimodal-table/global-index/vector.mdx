@@ -466,13 +466,70 @@ try (RecordReader<InternalRow> rows = topKRead.createTopKReader(result, 0, proje
     rows.forEachRemaining(row -> System.out.println(row.getInt(0)));
 }
 ```
-
 Without a table or query search-mode setting, `detail` also searches uncovered rows using their
 original vectors. Set `vector-index.search-mode` to `fast` to restrict the search to index coverage.
 Range search probes all centroid shards and IVF lists and uses exhaustive DiskANN search by default.
 You can set `centroid.nprobe`, `ivf.nprobe`, or `diskann.l_search` to reduce search work. Narrower
 probing can miss matching rows. Quantized indexes use estimated distances, so some rows can
 cross a boundary in either direction even with full probing.
+
+### Spark SQL Range Search
+
+The SQL signature is
+`vector_range_search(table, column, query_vector, distance_bounds[, search_options])`.
+Pass a constant map with numeric `min_distance`, `max_distance`, or both as the fourth
+argument. Both endpoints are inclusive and use the distance units listed above. Use the optional
+fifth argument for execution options as a constant map or semicolon-separated `key=value` string.
+The returned rows expose `__paimon_search_score` for ranking.
+`vector_range_search` requires `spark.paimon.read.allow.fullScan=true` on partitioned tables,
+including queries with a partition filter.
+Automatic read protection tags (`scan.plan-auto-tag-for-read.time-retained`) are unsupported
+for `vector_range_search`.
+
+```sql
+SELECT id, __paimon_search_score
+FROM vector_range_search(
+    'my_table', 'embedding', array(1.0f, 2.0f, 3.0f),
+    map('max_distance', 0.2D)
+);
+```
+
+For batch retrieval, use a lateral query with one query vector per input row. Spark searches the
+reference table on executors and returns each matching row alongside its query ID.
+
+```sql
+SELECT q.query_id, r.id, r.__paimon_search_score
+FROM VALUES
+    (1, array(1.0f, 2.0f, 3.0f)),
+    (2, array(3.0f, 2.0f, 1.0f))
+AS q(query_id, query_vector),
+LATERAL (
+    SELECT id, __paimon_search_score
+    FROM vector_range_search(
+        'my_table', 'embedding', q.query_vector,
+        map('min_distance', 0.05D, 'max_distance', 0.2D),
+        map('ivf.nprobe', '1')
+    )
+) r;
+```
+
+To select up to `k` best matches within a distance range (standalone or in a `LATERAL` query), pass
+`min_distance`, `max_distance`, or both in the fifth `options` argument of `vector_search`:
+
+```sql
+SELECT id, __paimon_search_score
+FROM vector_search(
+    'my_table', 'embedding', array(1.0f, 2.0f, 3.0f), 10,
+    map('min_distance', '0.05', 'max_distance', '0.20')
+)
+ORDER BY __paimon_search_score DESC;
+```
+
+Pushed `WHERE` predicates apply before the `k` matches are selected. With
+`vector-search.distribute.enabled=true`, a standalone search whose plan has more than one task runs
+each task on a Spark executor and merges the per-task matches on the driver. A single-task plan is
+searched on the driver. `LATERAL` queries search each input partition in parallel. Distance-bounded
+searches on partitioned tables require `spark.paimon.read.allow.fullScan=true`.
 
 ## Choose an Index Type
 
