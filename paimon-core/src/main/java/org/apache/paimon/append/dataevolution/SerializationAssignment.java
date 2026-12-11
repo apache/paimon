@@ -38,6 +38,7 @@ import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.zip.CRC32;
@@ -122,6 +123,12 @@ public final class SerializationAssignment {
                 range,
                 mapped);
         return mapped;
+    }
+
+    /** Returns the relocated portions of a range, omitting row IDs the plan did not move. */
+    public List<Range> relocatedRanges(BinaryRow partition, Range range) {
+        RowRangeMappingIndex mapping = rowIdMappings.get(partition);
+        return mapping == null ? Collections.emptyList() : mapping.mappedRanges(range);
     }
 
     /** Returns a plan only for the snapshot that committed it, ignoring inherited properties. */

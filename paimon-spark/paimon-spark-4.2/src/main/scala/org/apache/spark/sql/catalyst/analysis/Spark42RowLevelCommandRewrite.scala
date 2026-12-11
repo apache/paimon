@@ -42,7 +42,8 @@ object Spark42RowLevelCommandRewrite
         case RestoredMetadataOnlyDelete(command) => command
 
         case u: UpdateTable if u.resolved && u.rewritable && eligible(u.table) =>
-          val assignments = PaimonAssignmentUtils.alignUpdateAssignments(
+          val tableName = PaimonRelation.getPaimonRelation(u.table).table.name()
+          val assignments = new PaimonAssignmentUtils(tableName).alignUpdateAssignments(
             u.table.output,
             u.assignments,
             fromStar = false,

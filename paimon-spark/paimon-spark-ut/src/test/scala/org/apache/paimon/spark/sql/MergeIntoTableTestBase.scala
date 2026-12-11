@@ -24,6 +24,7 @@ import org.apache.paimon.spark.{PaimonAppendTable, PaimonPrimaryKeyTable, Paimon
 import org.apache.paimon.spark.catalyst.analysis.MergeInto
 import org.apache.paimon.table.source.DataSplit
 import org.apache.paimon.types.DataTypes
+import org.apache.paimon.utils.ExceptionUtils
 
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.plans.FullOuter
@@ -2161,6 +2162,72 @@ trait MergeIntoAppendTableTest extends PaimonSparkTestBase with PaimonAppendTabl
       assert(latestSnapshot.id == 3)
       // new data is updated, so the commit kind is OVERWRITE
       assert(latestSnapshot.commitKind.equals(Snapshot.CommitKind.OVERWRITE))
+    }
+  }
+
+  test("Paimon MergeInto: rewriting files of a fixed-bucket append table does not compact them") {
+    for (fullCompaction <- Seq(false, true)) {
+      withTable("t") {
+        val props = if (fullCompaction) ", 'full-compaction.delta-commits' = '1'" else ""
+        sql(
+          s"CREATE TABLE t (id INT, v STRING) TBLPROPERTIES ('bucket' = '1', 'bucket-key' = 'id'$props)")
+        sql("INSERT INTO t VALUES (1, 'a'), (5, 'e')")
+        // With the rewritten file the bucket holds 5 files, the default compaction.min.file-num.
+        Seq(2, 3, 4).foreach(i => sql(s"INSERT INTO t VALUES ($i, 'v$i')"))
+        val table = loadTable("t")
+        val before = table.latestSnapshot().get().id
+
+        sql("""
+              |MERGE INTO t
+              |USING (SELECT 1 AS id) s
+              |ON t.id = s.id
+              |WHEN MATCHED THEN UPDATE SET v = 'x'
+              |""".stripMargin)
+        checkAnswer(
+          sql("SELECT * FROM t ORDER BY id"),
+          Seq(Row(1, "x"), Row(2, "v2"), Row(3, "v3"), Row(4, "v4"), Row(5, "e")))
+        val latestSnapshot = table.latestSnapshot().get()
+        assert(latestSnapshot.id == before + 1)
+        assert(latestSnapshot.commitKind.equals(Snapshot.CommitKind.OVERWRITE))
+      }
+    }
+  }
+
+  test("Paimon MergeInto: rewriting a fixed-bucket table after changing bucket number fails") {
+    // An unmatched source row commits only added files. A matched one also deletes the file
+    // holding id 1, while the file of the other bucket stays.
+    for (ordered <- Seq(true, false); sourceId <- Seq(10002, 1)) {
+      withTable("t") {
+        sql(s"""
+               |CREATE TABLE t (id INT, v INT) TBLPROPERTIES (
+               |  'bucket' = '2',
+               |  'bucket-key' = 'id',
+               |  'bucket-append-ordered' = '$ordered')
+               |""".stripMargin)
+        sql("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60)")
+        sql("ALTER TABLE t SET TBLPROPERTIES ('bucket' = '4')")
+        val table = loadTable("t")
+        assert(table.store().newScan().plan().files().size() == 2)
+        val before = table.latestSnapshot().get().id
+
+        val error = intercept[Exception] {
+          sql(s"""
+                 |MERGE INTO t
+                 |USING (SELECT $sourceId AS id, 0 AS v) s
+                 |ON t.id = s.id
+                 |WHEN MATCHED THEN UPDATE SET v = s.v
+                 |WHEN NOT MATCHED THEN INSERT *
+                 |""".stripMargin)
+        }
+        // The writer or the commit rejects the bucket number, depending on the write path.
+        val trace = ExceptionUtils.stringifyException(error)
+        assert(
+          trace.contains("new bucket num 4, but the previous bucket num is 2") ||
+            trace.contains("changed from 2 to 4 without overwrite"),
+          trace)
+        assert(table.latestSnapshot().get().id == before)
+        checkAnswer(sql("SELECT count(*), sum(v) FROM t"), Row(6, 210))
+      }
     }
   }
 

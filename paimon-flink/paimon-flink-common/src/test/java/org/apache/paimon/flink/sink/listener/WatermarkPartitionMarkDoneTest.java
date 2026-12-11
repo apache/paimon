@@ -79,17 +79,22 @@ public class WatermarkPartitionMarkDoneTest extends TableTestBase {
                 new StoreCommitter(table, commit, createMockContext(true, false));
 
         write.write(GenericRow.of(BinaryString.fromString("2025-03-01 12"), 1, 1));
+        ManifestCommittable initialCommittable = new ManifestCommittable(1L, Long.MIN_VALUE);
+        write.prepareCommit(true, 1L).forEach(initialCommittable::addFileCommittable);
+        committer.commit(Collections.singletonList(initialCommittable));
+        validatePartitions(table, emptyList(), Collections.singletonList("2025-03-01 12"));
+
         write.write(GenericRow.of(BinaryString.fromString("2025-03-01 13"), 1, 1));
         write.write(GenericRow.of(BinaryString.fromString("2025-03-01 14"), 1, 1));
         ManifestCommittable committable1 =
                 new ManifestCommittable(
-                        1L,
+                        2L,
                         LocalDateTime.parse("2025-03-01T12:50:30.00")
                                 .atZone(ZoneId.of("UTC"))
                                 .toInstant()
                                 .toEpochMilli());
 
-        write.prepareCommit(true, 1L).forEach(committable1::addFileCommittable);
+        write.prepareCommit(true, 2L).forEach(committable1::addFileCommittable);
         committer.commit(Collections.singletonList(committable1));
 
         // No partition will be marked done.
@@ -101,12 +106,12 @@ public class WatermarkPartitionMarkDoneTest extends TableTestBase {
         write.write(GenericRow.of(BinaryString.fromString("2025-03-01 15"), 1, 1));
         ManifestCommittable committable2 =
                 new ManifestCommittable(
-                        2L,
+                        3L,
                         LocalDateTime.parse("2025-03-01T14:30:30.00")
                                 .atZone(ZoneId.of("UTC"))
                                 .toInstant()
                                 .toEpochMilli());
-        write.prepareCommit(true, 2L).forEach(committable2::addFileCommittable);
+        write.prepareCommit(true, 3L).forEach(committable2::addFileCommittable);
         committer.commit(Collections.singletonList(committable2));
 
         // Partitions before 2025-03-01T13:15 will be marked done.
@@ -118,12 +123,12 @@ public class WatermarkPartitionMarkDoneTest extends TableTestBase {
         write.write(GenericRow.of(BinaryString.fromString("2025-03-01 16"), 2, 1));
         ManifestCommittable committable3 =
                 new ManifestCommittable(
-                        3L,
+                        4L,
                         LocalDateTime.parse("2025-03-01T16:20:30.00")
                                 .atZone(ZoneId.of("UTC"))
                                 .toInstant()
                                 .toEpochMilli());
-        write.prepareCommit(true, 3L).forEach(committable3::addFileCommittable);
+        write.prepareCommit(true, 4L).forEach(committable3::addFileCommittable);
         committer.commit(Collections.singletonList(committable3));
 
         // Partitions before 2025-03-01T15:15 will be marked done.

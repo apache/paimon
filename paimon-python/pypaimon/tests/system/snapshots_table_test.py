@@ -25,6 +25,7 @@ import unittest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.json_util import JSON
+from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.schema.data_types import DataField
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.system.system_table import metadata_local_millis
@@ -173,6 +174,47 @@ class SnapshotsTableTest(unittest.TestCase):
                     ])).with_projection(["snapshot_id"])
                     result = builder.new_read().to_arrow(builder.new_scan().plan().splits())
                     self.assertEqual(expected, result.column("snapshot_id").to_pylist())
+
+    def test_commit_time_text_membership(self):
+        _seed_two_snapshots(self.table)
+        snapshots = self.catalog.get_table("db.t$snapshots")
+        builder = snapshots.new_read_builder()
+        pb = builder.new_predicate_builder()
+        splits = builder.new_scan().plan().splits()
+        first = builder.new_read().to_arrow(splits).column("commit_time")[0].as_py().isoformat(" ")
+        builder.with_projection(["snapshot_id"])
+
+        for operator, expected in [("IN", [1]), ("NOT IN", [2])]:
+            where = "commit_time {} ('{}')".format(operator, first)
+            leaf = parse_where_clause(where, snapshots.row_type().fields)
+            nested = leaf
+            for _ in range(511):
+                nested = pb.or_predicates([nested, pb.equal("snapshot_id", 0)])
+            for shape, predicate in [
+                ("single", leaf),
+                ("with LIKE", pb.and_predicates([leaf, pb.like("commit_kind", "%E%")])),
+                ("nested OR", nested),
+            ]:
+                with self.subTest(operator=operator, shape=shape):
+                    result = builder.with_filter(predicate).new_read().to_arrow(splits)
+                    self.assertEqual(expected, result.column("snapshot_id").to_pylist())
+
+    def test_commit_time_invalid_text_membership(self):
+        _seed_two_snapshots(self.table)
+        builder = self.catalog.get_table("db.t$snapshots").new_read_builder()
+        pb = builder.new_predicate_builder()
+        splits = builder.new_scan().plan().splits()
+        invalid = pb.is_in("commit_time", ["invalid timestamp"])
+        with self.assertRaises((TypeError, ValueError)) as arrow_error:
+            builder.with_filter(invalid).new_read().to_arrow(splits)
+
+        appended = pb.startswith("commit_kind", "APP")
+        with self.assertRaises(type(arrow_error.exception)):
+            builder.with_filter(pb.and_predicates([appended, invalid])).new_read().to_arrow(splits)
+
+        not_in = pb.is_not_in("commit_time", ["invalid timestamp", None])
+        result = builder.with_filter(pb.and_predicates([appended, not_in])).new_read().to_arrow(splits)
+        self.assertEqual(0, result.num_rows)
 
     def test_lists_committed_snapshots_in_id_order(self):
         _seed_two_snapshots(self.table)

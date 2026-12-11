@@ -61,7 +61,8 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
               // `readSidePadding` Project whose output has different exprIds than `relation`, and
               // the parsed assignment keys reference the Project's attributes. Order matches
               // `relation.output` 1:1, so the subsequent zip stays correct.
-              lazy val alignedAssignments = PaimonAssignmentUtils.alignUpdateAssignments(
+              val assignmentUtils = new PaimonAssignmentUtils(table.name)
+              lazy val alignedAssignments = assignmentUtils.alignUpdateAssignments(
                 u.table.output,
                 assignments,
                 fromStar = false,
@@ -105,7 +106,13 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
                   if (dataEvolutionEnabled) Set.empty[String]
                   else parquetCharPrimaryKeys(paimonTable)
                 if (charKeys.nonEmpty) {
-                  preserveParquetKeys(u, relation, paimonTable, charKeys, toRelationAttributes)
+                  preserveParquetKeys(
+                    u,
+                    relation,
+                    paimonTable,
+                    charKeys,
+                    toRelationAttributes,
+                    assignmentUtils)
                 } else {
                   val expressions =
                     alignedAssignments.map(a => toRelationAttributes(a.value)).zip(relation.output)
@@ -130,7 +137,8 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
       relation: DataSourceV2Relation,
       table: FileStoreTable,
       charKeys: Set[String],
-      toRelation: Expression => Expression): UpdatePaimonTableCommand = {
+      toRelation: Expression => Expression,
+      assignmentUtils: PaimonAssignmentUtils): UpdatePaimonTableCommand = {
     val padded = readSidePaddedColumns(update.table, relation)
     val partitions = table.partitionKeys().asScala.toSet
     val dataKeys = charKeys -- partitions
@@ -139,7 +147,7 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
       else (relation, TrueLiteral)
     val pad = padReads(padded) _
     val assignments = update.assignments.map(a => a.copy(value = pad(a.value)))
-    val aligned = PaimonAssignmentUtils.alignUpdateAssignments(
+    val aligned = assignmentUtils.alignUpdateAssignments(
       update.table.output,
       assignments,
       fromStar = false,

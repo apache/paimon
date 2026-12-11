@@ -18,7 +18,16 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
@@ -26,24 +35,42 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.manifest.ManifestFileMeta;
+import org.apache.paimon.manifest.ManifestList;
+import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.FloatType;
 import org.apache.paimon.types.IntType;
+import org.apache.paimon.utils.TraceableFileIO;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
@@ -426,6 +453,173 @@ class DataEvolutionGlobalIndexRefreshPlannerTest {
 
             assertThat(plan(dataEntries, indexEntries))
                     .containsExactlyElementsOf(bruteForcePlan(dataEntries, indexEntries));
+        }
+    }
+
+    @Test
+    void testTableRefreshPrunesUntouchedPartitionsAndRowRangeManifests(
+            @TempDir java.nio.file.Path tempDir) throws Exception {
+        Path warehouse = new Path(TraceableFileIO.SCHEME + "://" + tempDir.toUri().getPath());
+        Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(warehouse));
+        catalog.createDatabase("default", true);
+        Identifier identifier = Identifier.create("default", "refresh_pruning_t");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("pt", DataTypes.INT())
+                        .column("id", DataTypes.INT())
+                        .column("val", DataTypes.INT())
+                        .partitionKeys("pt")
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.MANIFEST_MERGE_MIN_COUNT.key(), "1000")
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+
+        // Snapshot 1: pt=1 rows [0..9]
+        appendPartitionedRows(table, 1, 0, 10);
+        Snapshot s1 = table.snapshotManager().latestSnapshot();
+        ManifestList manifestList = table.store().manifestListFactory().create();
+        Set<String> pt1BaseManifests =
+                manifestList.readDataManifests(s1).stream()
+                        .map(ManifestFileMeta::fileName)
+                        .collect(Collectors.toSet());
+
+        // Snapshot 2 & 3: unrelated partitions pt=2 [10..19], pt=3 [20..29]
+        appendPartitionedRows(table, 2, 10, 10);
+        Snapshot s2 = table.snapshotManager().latestSnapshot();
+        Set<String> pt2Manifests =
+                manifestList.readDataManifests(s2).stream()
+                        .map(ManifestFileMeta::fileName)
+                        .filter(name -> !pt1BaseManifests.contains(name))
+                        .collect(Collectors.toSet());
+
+        appendPartitionedRows(table, 3, 20, 10);
+        Snapshot s3 = table.snapshotManager().latestSnapshot();
+        Set<String> pt3Manifests =
+                manifestList.readDataManifests(s3).stream()
+                        .map(ManifestFileMeta::fileName)
+                        .filter(
+                                name ->
+                                        !pt1BaseManifests.contains(name)
+                                                && !pt2Manifests.contains(name))
+                        .collect(Collectors.toSet());
+
+        // Snapshot 4: same partition pt=1, disjoint row range [30..39]
+        appendPartitionedRows(table, 1, 30, 10);
+        Snapshot s4 = table.snapshotManager().latestSnapshot();
+        Set<String> pt1DisjointManifests =
+                manifestList.readDataManifests(s4).stream()
+                        .map(ManifestFileMeta::fileName)
+                        .filter(
+                                name ->
+                                        !pt1BaseManifests.contains(name)
+                                                && !pt2Manifests.contains(name)
+                                                && !pt3Manifests.contains(name))
+                        .collect(Collectors.toSet());
+
+        // Snapshot 5: partial-column update on pt=1 overlapping [0..9]
+        updatePartitionedColumn(table, 1, 0L, "val", 10);
+        Snapshot s5 = table.snapshotManager().latestSnapshot();
+
+        DataField valField = table.rowType().getField("val");
+        IndexManifestEntry indexPt1 =
+                new IndexManifestEntry(
+                        FileKind.ADD,
+                        BinaryRow.singleColumn(1),
+                        0,
+                        new IndexFileMeta(
+                                "btree",
+                                "btree-pt1",
+                                1L,
+                                10L,
+                                new GlobalIndexMeta(
+                                        0L,
+                                        9L,
+                                        valField.id(),
+                                        null,
+                                        null,
+                                        new DataEvolutionIndexSourceMeta(s1.id()).serialize()),
+                                null));
+
+        Set<String> opened = ConcurrentHashMap.newKeySet();
+        FileStoreTable observed =
+                FileStoreTableFactory.create(
+                        new TraceableFileIO() {
+                            @Override
+                            public SeekableInputStream newInputStream(Path path)
+                                    throws IOException {
+                                opened.add(path.getName());
+                                return super.newInputStream(path);
+                            }
+                        },
+                        table.location());
+
+        List<IndexManifestEntry> toRefresh =
+                DataEvolutionGlobalIndexRefreshPlanner.findIndexesToRefresh(
+                        observed,
+                        s5,
+                        null,
+                        Collections.singletonList(indexPt1),
+                        Collections.singletonList(valField));
+        assertThat(toRefresh).containsExactly(indexPt1);
+        assertThat(pt2Manifests).isNotEmpty();
+        assertThat(pt3Manifests).isNotEmpty();
+        assertThat(pt1DisjointManifests).isNotEmpty();
+        assertThat(opened).doesNotContainAnyElementsOf(pt2Manifests);
+        assertThat(opened).doesNotContainAnyElementsOf(pt3Manifests);
+        assertThat(opened).doesNotContainAnyElementsOf(pt1DisjointManifests);
+        assertThat(opened).anyMatch(name -> name.startsWith("manifest-"));
+
+        // User partition predicate selecting only pt=2 must intersect to empty and open zero
+        // data manifests for indexPt1.
+        opened.clear();
+        PartitionPredicate onlyPt2 =
+                PartitionPredicate.fromMultiple(
+                        table.schema().logicalPartitionType(),
+                        Collections.singleton(BinaryRow.singleColumn(2)));
+        assertThat(
+                        DataEvolutionGlobalIndexRefreshPlanner.findIndexesToRefresh(
+                                observed,
+                                s5,
+                                onlyPt2,
+                                Collections.singletonList(indexPt1),
+                                Collections.singletonList(valField)))
+                .isEmpty();
+        assertThat(opened)
+                .noneMatch(
+                        name -> name.startsWith("manifest-") && !name.startsWith("manifest-list-"));
+    }
+
+    private static void appendPartitionedRows(FileStoreTable table, int pt, int startId, int count)
+            throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int i = 0; i < count; i++) {
+                write.write(GenericRow.of(pt, startId + i, (startId + i) * 10));
+            }
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    private static void updatePartitionedColumn(
+            FileStoreTable table, int pt, long firstRowId, String column, int count)
+            throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write =
+                        builder.newWrite().withWriteType(table.rowType().project("pt", column));
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int i = 0; i < count; i++) {
+                write.write(GenericRow.of(pt, i + 1000));
+            }
+            List<CommitMessage> messages = write.prepareCommit();
+            List<DataFileMeta> files =
+                    ((CommitMessageImpl) messages.get(0)).newFilesIncrement().newFiles();
+            files.set(0, files.get(0).assignFirstRowId(firstRowId));
+            commit.commit(messages);
         }
     }
 

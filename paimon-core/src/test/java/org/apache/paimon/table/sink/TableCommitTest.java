@@ -59,6 +59,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -391,6 +392,91 @@ public class TableCommitTest {
         }
         write1.close();
         commit1.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testOverwriteDeletingSomeFilesKeepsTotalBuckets(boolean deleteAllFiles)
+            throws Exception {
+        String path = tempDir.toString();
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.BIGINT()},
+                        new String[] {"k", "v"});
+
+        Options options = new Options();
+        options.set(CoreOptions.PATH, path);
+        options.set(CoreOptions.BUCKET, 1);
+        options.set(CoreOptions.BUCKET_KEY, "k");
+        options.set(CoreOptions.BUCKET_APPEND_ORDERED, false);
+        TableSchema tableSchema =
+                SchemaUtils.forceCommit(
+                        new FileSystemSchemaManager(LocalFileIO.create(), new Path(path)),
+                        new Schema(
+                                rowType.getFields(),
+                                Collections.emptyList(),
+                                Collections.emptyList(),
+                                options.toMap(),
+                                ""));
+        FileStoreTable table =
+                FileStoreTableFactory.create(
+                        LocalFileIO.create(),
+                        new Path(path),
+                        tableSchema,
+                        CatalogEnvironment.empty());
+
+        String commitUser = UUID.randomUUID().toString();
+        try (TableWriteImpl<?> write = table.newWrite(commitUser);
+                TableCommitImpl commit = table.newCommit(commitUser)) {
+            for (int i = 0; i < 2; i++) {
+                write.write(GenericRow.of(i, (long) i));
+                commit.commit(i, write.prepareCommit(false, i));
+            }
+        }
+        List<DataFileMeta> oldFiles =
+                table.store().newScan().plan().files().stream()
+                        .map(entry -> entry.file())
+                        .collect(Collectors.toList());
+        assertThat(oldFiles).hasSize(2);
+        long snapshotBefore = table.snapshotManager().latestSnapshotId();
+
+        // Rewrite like a copy-on-write DML after changing the bucket number without rescaling:
+        // an unordered write-only writer restores no files, so it writes with the new number.
+        options = new Options(table.options());
+        options.set(CoreOptions.BUCKET, 2);
+        options.set(CoreOptions.WRITE_ONLY, true);
+        FileStoreTable rescaledTable = table.copy(tableSchema.copy(options.toMap()));
+        List<CommitMessage> messages = new ArrayList<>();
+        try (TableWriteImpl<?> write = rescaledTable.newWrite(commitUser)) {
+            write.write(GenericRow.of(10, 10L));
+            messages.addAll(write.prepareCommit(false, 2));
+        }
+        List<DataFileMeta> deletedFiles = deleteAllFiles ? oldFiles : oldFiles.subList(0, 1);
+        messages.add(
+                new CommitMessageImpl(
+                        BinaryRow.EMPTY_ROW,
+                        0,
+                        1,
+                        new DataIncrement(
+                                Collections.emptyList(), deletedFiles, Collections.emptyList()),
+                        CompactIncrement.emptyIncrement()));
+
+        try (TableCommitImpl commit = table.newCommit(commitUser)) {
+            if (deleteAllFiles) {
+                commit.commit(2, messages);
+                assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                        .isEqualTo(Snapshot.CommitKind.OVERWRITE);
+                assertThat(table.store().newScan().plan().files())
+                        .hasSize(1)
+                        .allMatch(entry -> entry.totalBuckets() == 2);
+            } else {
+                assertThatThrownBy(() -> commit.commit(2, messages))
+                        .hasMessageContaining(
+                                "Try to write table with a new bucket num 2, "
+                                        + "but the previous bucket num is 1");
+                assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotBefore);
+            }
+        }
     }
 
     @ParameterizedTest

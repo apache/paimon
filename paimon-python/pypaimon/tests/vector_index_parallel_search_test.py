@@ -27,8 +27,9 @@ from pypaimon.common.options.options import Options
 from pypaimon.globalindex.global_index_reader import _completed_future
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.python.read.search.vector_search_read import BatchVectorSearchReadImpl, DataEvolutionVectorRead
-from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
 from pypaimon.tests.vector_search_filter_test import _StubTable, _field, _entry, _bitmap
+from pypaimon.utils.range import Range
 
 MODULE = "pypaimon.execution.python.read.search.vector_search_read"
 
@@ -99,6 +100,29 @@ def test_parallel_open_search_close_and_ordered_results(batch):
     assert closed == set(range(4))
     assert filters == {i: [1] for i in range(4)}
     assert read._index_metric == "l2"
+
+
+def test_raw_fallback_reads_index_metrics_in_parallel():
+    read, splits = make_read(False, {"global-index.thread-num": "2"})
+    barrier = threading.Barrier(2, timeout=5)
+
+    def metric():
+        barrier.wait()
+        return "cosine"
+
+    readers = [mock.Mock(vector_metric=metric) for _ in splits]
+
+    def factory(index_type, file_io, path, metas, options):
+        return readers[int(metas[0].file_name)]
+
+    with mock.patch(MODULE + "._create_vector_reader", side_effect=factory), \
+            mock.patch(MODULE + ".ThreadPoolExecutor", wraps=ThreadPoolExecutor) as executor:
+        read._prepare_raw_search(splits, [RawVectorSearchSplit([Range(40, 42)])], None)
+
+    executor.assert_called_once_with(max_workers=2)
+    assert read._index_metric == "cosine"
+    for reader in readers:
+        reader.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize("batch", [False, True])

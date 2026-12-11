@@ -1339,6 +1339,233 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
     }
   }
 
+  test("Data Evolution: MERGE runtime partition pruning ignores unused source projections") {
+    withTable("target", "runtime_source") {
+      sql("""CREATE TABLE target (id INT, v INT, p INT) PARTITIONED BY (p)
+            |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')
+            |""".stripMargin)
+      sql("INSERT INTO target VALUES (1, 10, 1), (2, 20, 2)")
+      sql("CREATE TABLE runtime_source (id INT, v INT, p INT, raw STRING)")
+      sql("INSERT INTO runtime_source VALUES (1, 100, 1, 'not-an-integer')")
+
+      for (filePruning <- Seq(false, true)) {
+        withSparkSQLConf(
+          "spark.sql.ansi.enabled" -> "true",
+          "spark.paimon.data-evolution.merge-into.file-pruning" -> filePruning.toString,
+          "spark.paimon.data-evolution.merge-into.dynamic-partition-pruning.enabled" -> "true"
+        ) {
+          sql("""
+                |MERGE INTO target t USING (
+                |  SELECT id, v, p, CAST(raw AS INT) AS unused FROM runtime_source
+                |) s ON t.id = s.id AND t.p = s.p
+                |WHEN MATCHED THEN UPDATE SET v = s.v
+                |""".stripMargin).collect()
+          checkAnswer(sql("SELECT * FROM target"), Seq(Row(1, 100, 1), Row(2, 20, 2)))
+        }
+      }
+    }
+  }
+
+  test("Data Evolution: MERGE prunes target by complete runtime partition keys") {
+    Seq((false, false, 4), (true, false, 2), (true, true, 2)).foreach {
+      case (runtimePruning, filePruning, expectedFiles) =>
+        withTable("target", "runtime_source") {
+          sql("""
+                |CREATE TABLE target (id INT, value INT, dt INT, region STRING)
+                |PARTITIONED BY (dt, region)
+                |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')
+                |""".stripMargin)
+          sql("""
+                |INSERT INTO target VALUES
+                |  (1, 10, 1, 'x'), (2, 20, 2, 'y'), (3, 30, 1, 'y'), (4, 40, 2, 'x')
+                |""".stripMargin)
+          sql("CREATE TABLE runtime_source (id INT, value INT, dt INT, region STRING)")
+          sql(
+            "INSERT INTO runtime_source VALUES (1, 100, 1, 'x'), (2, 200, 2, 'y'), (5, 500, 1, 'x')")
+
+          withSparkSQLConf(
+            "spark.paimon.data-evolution.merge-into.file-pruning" -> filePruning.toString,
+            "spark.paimon.data-evolution.merge-into.dynamic-partition-pruning.enabled" -> runtimePruning.toString
+          ) {
+            val (_, targetFiles) = executeMergeIntoAndCollectPlans(
+              """
+                |MERGE INTO target t USING runtime_source s
+                |ON t.id = s.id AND t.dt = s.dt AND t.region = s.region
+                |WHEN MATCHED THEN UPDATE SET value = s.value
+                |WHEN NOT MATCHED THEN INSERT *
+                |""".stripMargin)
+            assert(
+              targetFiles.nonEmpty && targetFiles.forall(_ == expectedFiles),
+              targetFiles.mkString(", "))
+            if (filePruning) {
+              assert(
+                targetFiles.size >= 3,
+                "Expected the file-pruning probe to use the restricted splits.")
+            }
+          }
+
+          checkAnswer(
+            sql("SELECT * FROM target"),
+            Seq(
+              Row(1, 100, 1, "x"),
+              Row(2, 200, 2, "y"),
+              Row(3, 30, 1, "y"),
+              Row(4, 40, 2, "x"),
+              Row(5, 500, 1, "x")))
+        }
+    }
+  }
+
+  test("Data Evolution: MERGE runtime partition pruning preserves NULL and empty source behavior") {
+    withTable("target", "runtime_source") {
+      sql("""
+            |CREATE TABLE target (id INT, value INT, dt INT) PARTITIONED BY (dt)
+            |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')
+            |""".stripMargin)
+      sql("INSERT INTO target VALUES (1, 10, NULL), (2, 20, 2)")
+      sql("CREATE TABLE runtime_source (id INT, value INT, dt INT)")
+      sql("INSERT INTO runtime_source VALUES (1, 100, NULL)")
+
+      withSparkSQLConf(
+        "spark.paimon.data-evolution.merge-into.file-pruning" -> "false",
+        "spark.paimon.data-evolution.merge-into.dynamic-partition-pruning.enabled" -> "true") {
+        val (_, nullSafeFiles) =
+          executeMergeIntoAndCollectPlans("""
+                                            |MERGE INTO target t USING runtime_source s
+                                            |ON t.id = s.id AND t.dt <=> s.dt
+                                            |WHEN MATCHED THEN UPDATE SET value = s.value
+                                            |WHEN NOT MATCHED THEN INSERT *
+                                            |""".stripMargin)
+        assert(nullSafeFiles.nonEmpty && nullSafeFiles.forall(_ == 1), nullSafeFiles.mkString(", "))
+
+        val (_, emptyFiles) = executeMergeIntoAndCollectPlans(
+          """
+            |MERGE INTO target t USING (SELECT * FROM runtime_source WHERE value < 0) s
+            |ON t.id = s.id AND t.dt <=> s.dt
+            |WHEN MATCHED THEN UPDATE SET value = s.value
+            |WHEN NOT MATCHED THEN INSERT *
+            |""".stripMargin)
+        assert(emptyFiles.forall(_ == 0), emptyFiles.mkString(", "))
+
+        val (_, ordinaryFiles) = executeMergeIntoAndCollectPlans(
+          """
+            |MERGE INTO target t USING runtime_source s
+            |ON t.id = s.id AND t.dt = s.dt
+            |WHEN MATCHED THEN UPDATE SET value = s.value
+            |WHEN NOT MATCHED THEN INSERT (id, value, dt) VALUES (s.id, s.value + 1, s.dt)
+            |""".stripMargin)
+        assert(ordinaryFiles.forall(_ == 0), ordinaryFiles.mkString(", "))
+      }
+
+      checkAnswer(
+        sql("SELECT * FROM target"),
+        Seq(Row(1, 100, null), Row(1, 101, null), Row(2, 20, 2)))
+    }
+  }
+
+  test(
+    "Data Evolution: MERGE runtime partition pruning falls back for large or unsupported domains") {
+    withTable("target", "runtime_source") {
+      sql("""
+            |CREATE TABLE target (id INT, value INT, pt STRING) PARTITIONED BY (pt)
+            |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')
+            |""".stripMargin)
+      sql("INSERT INTO target VALUES (1, 10, 'x'), (2, 20, 'y')")
+      sql("CREATE TABLE runtime_source (id INT, value INT, pt STRING, kind INT)")
+      sql("""
+            |INSERT INTO runtime_source
+            |SELECT 1, 100, 'x', 0
+            |UNION ALL SELECT 1, 100, repeat('z', 513), 1
+            |UNION ALL SELECT 1, 100, CAST(id AS STRING), 2 FROM range(1025)
+            |""".stripMargin)
+
+      withSparkSQLConf(
+        "spark.paimon.data-evolution.merge-into.file-pruning" -> "false",
+        "spark.paimon.data-evolution.merge-into.dynamic-partition-pruning.enabled" -> "true") {
+        val stagedBefore = spark.sparkContext.getPersistentRDDs.keySet
+        val sources = Seq(
+          "SELECT id, value, pt FROM runtime_source WHERE kind < 2",
+          "SELECT id, value, pt FROM runtime_source WHERE kind != 1",
+          "SELECT id, value, pt FROM runtime_source WHERE kind = 0 UNION ALL " +
+            "SELECT id, value, pt FROM runtime_source WHERE kind = 1"
+        )
+        sources.zipWithIndex.foreach {
+          case (source, index) =>
+            val (_, files) = executeMergeIntoAndCollectPlans(
+              s"""
+                 |MERGE INTO target t USING ($source) s
+                 |ON t.id = s.id AND t.pt = s.pt
+                 |WHEN MATCHED THEN UPDATE SET value = s.value + $index
+                 |""".stripMargin)
+            assert(files.nonEmpty && files.forall(_ >= 2), files.mkString(", "))
+            assert(spark.sparkContext.getPersistentRDDs.keySet == stagedBefore)
+        }
+      }
+
+      checkAnswer(sql("SELECT * FROM target"), Seq(Row(1, 102, "x"), Row(2, 20, "y")))
+    }
+  }
+
+  test("Data Evolution: MERGE runtime partition pruning keeps target-only actions unrestricted") {
+    if (gteqSpark3_4) {
+      withTable("target", "runtime_source") {
+        sql("""
+              |CREATE TABLE target (id INT, value INT, dt INT) PARTITIONED BY (dt)
+              |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+              |'deletion-vectors.enabled' = 'true')
+              |""".stripMargin)
+        sql("INSERT INTO target VALUES (1, 10, 1), (2, 20, 2)")
+        sql("CREATE TABLE runtime_source (id INT, value INT, dt INT)")
+        sql("INSERT INTO runtime_source VALUES (1, 100, 1)")
+
+        withSparkSQLConf(
+          "spark.paimon.data-evolution.merge-into.file-pruning" -> "false",
+          "spark.paimon.data-evolution.merge-into.dynamic-partition-pruning.enabled" -> "true") {
+          val (_, files) =
+            executeMergeIntoAndCollectPlans("""
+                                              |MERGE INTO target t USING runtime_source s
+                                              |ON t.id = s.id AND t.dt = s.dt
+                                              |WHEN MATCHED THEN UPDATE SET value = s.value
+                                              |WHEN NOT MATCHED BY SOURCE THEN DELETE
+                                              |""".stripMargin)
+          assert(files.nonEmpty && files.forall(_ == 2), files.mkString(", "))
+        }
+
+        checkAnswer(sql("SELECT * FROM target"), Seq(Row(1, 100, 1)))
+      }
+    }
+  }
+
+  test("Data Evolution: MERGE runtime partition pruning cleans up a failed write") {
+    withTable("target", "runtime_source") {
+      sql("""
+            |CREATE TABLE target (id INT, value INT, dt INT) PARTITIONED BY (dt)
+            |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')
+            |""".stripMargin)
+      sql("INSERT INTO target VALUES (1, 10, 1), (2, 20, 2)")
+      sql("CREATE TABLE runtime_source (id INT, value INT, dt INT)")
+      sql("INSERT INTO runtime_source VALUES (1, 100, 1)")
+
+      val before = spark.sparkContext.getPersistentRDDs.keySet
+      withSparkSQLConf(
+        "spark.paimon.data-evolution.merge-into.dynamic-partition-pruning.enabled" ->
+          "true") {
+        val failure = intercept[Exception] {
+          sql(
+            """
+              |MERGE INTO target t USING runtime_source s
+              |ON t.id = s.id AND t.dt = s.dt
+              |WHEN MATCHED THEN UPDATE SET value = CAST(raise_error('runtime pruning test') AS INT)
+              |""".stripMargin).collect()
+        }
+        assert(failure.toString.contains("runtime pruning test"))
+      }
+      assert(spark.sparkContext.getPersistentRDDs.keySet == before)
+      checkAnswer(sql("SELECT snapshot_id FROM `target$snapshots`"), Seq(Row(1L)))
+      checkAnswer(sql("SELECT * FROM target"), Seq(Row(1, 10, 1), Row(2, 20, 2)))
+    }
+  }
+
   private def executeMergeIntoAndAssertPartitionPruned(mergeSql: String): Unit = {
     val (_, resultedTableFiles) = executeMergeIntoAndCollectPlans(mergeSql)
     assert(

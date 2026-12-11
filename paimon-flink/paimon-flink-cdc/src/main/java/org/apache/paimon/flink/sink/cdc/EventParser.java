@@ -25,6 +25,7 @@ import org.apache.paimon.types.DataField;
 import java.io.Serializable;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Parse a CDC change event to a list of {@link DataField}s or {@link CdcRecord}.
@@ -63,6 +64,19 @@ public interface EventParser<T> {
      */
     default Optional<Schema> parseNewTable() {
         return Optional.empty();
+    }
+
+    /**
+     * Parse newly added table schema from event, validating metadata-derived computed columns
+     * against the primary keys of an existing destination table.
+     *
+     * @param existingPrimaryKeys supplies the primary keys of the destination table. An empty
+     *     {@link Optional} means the table doesn't exist, while {@code Optional.of(emptyList())}
+     *     means it exists without primary keys. It is only invoked when a new table is actually
+     *     created.
+     */
+    default Optional<Schema> parseNewTable(Supplier<Optional<List<String>>> existingPrimaryKeys) {
+        return parseNewTable();
     }
 
     /** Factory to create an {@link EventParser}. */

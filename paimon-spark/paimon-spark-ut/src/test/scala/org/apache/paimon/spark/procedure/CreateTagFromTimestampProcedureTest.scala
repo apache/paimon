@@ -177,4 +177,21 @@ class CreateTagFromTimestampProcedureTest extends PaimonSparkTestBase with Strea
     }
   }
 
+  test("Paimon Procedure: create tag from timestamp uses the table's default time retained") {
+    spark.sql("CREATE TABLE T (a INT, b STRING) TBLPROPERTIES ('tag.default-time-retained'='1 d')")
+    spark.sql("INSERT INTO T VALUES (1, 'a')")
+    val commitTime = loadTable("T").snapshotManager.latestSnapshot().timeMillis
+
+    spark.sql(
+      "CALL paimon.sys.create_tag_from_timestamp(" +
+        s"table => 'test.T', tag => 'test_tag1', timestamp => $commitTime)")
+    spark.sql(
+      "CALL paimon.sys.create_tag_from_timestamp(" +
+        s"table => 'test.T', tag => 'test_tag2', timestamp => $commitTime, time_retained => '2 h')")
+
+    checkAnswer(
+      spark.sql("SELECT tag_name, time_retained FROM `T$tags`"),
+      Row("test_tag1", "PT24H") :: Row("test_tag2", "PT2H") :: Nil)
+  }
+
 }
