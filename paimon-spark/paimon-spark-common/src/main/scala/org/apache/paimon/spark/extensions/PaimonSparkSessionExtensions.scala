@@ -55,6 +55,12 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     extensions.injectResolutionRule(spark => PaimonFunctionResolver(spark))
     extensions.injectResolutionRule(spark => SparkShimLoader.shim.createCustomResolution(spark))
     extensions.injectResolutionRule(spark => PaimonIncompatibleResolutionRules(spark))
+    if (org.apache.spark.SPARK_VERSION.startsWith("3.2.")) {
+      val module =
+        Class.forName("org.apache.paimon.spark.catalyst.analysis.PrunePaimonExistsProjection$")
+      val rule = module.getField("MODULE$").get(null).asInstanceOf[Rule[LogicalPlan]]
+      extensions.injectPostHocResolutionRule(_ => rule)
+    }
     extensions.injectPostHocResolutionRule(spark => ReplacePaimonFunctions(spark))
     extensions.injectPostHocResolutionRule(spark => PaimonPostHocResolutionRules(spark))
 
