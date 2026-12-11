@@ -553,7 +553,7 @@ class PythonTableRead:
                     else nested_name_paths),
                 outer_extract_name_paths=outer_extract_name_paths,
                 outer_flat_read_type=(
-                    read._adapter_read_type if outer_extract_name_paths else None),
+                    effective_read_type if outer_extract_name_paths else None),
                 limit=effective_limit,
                 post_merge_filter=post_merge_filter,
                 eager_blob_fields=eager_blob_fields,

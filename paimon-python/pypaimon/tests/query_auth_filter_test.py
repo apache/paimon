@@ -613,3 +613,64 @@ def test_unmasked_null_comparison_after_merge_matches_no_rows(tmp_path):
     authorize(table, rules())
     predicate = PredicateBuilder(table.fields).not_equal('score', None)
     assert read(table, predicate, projection=['id', 'score']) == []
+
+
+def test_data_evolution_widened_split_read_aligns_outer_flat_read_type(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog.create_database('db', True)
+    fields = pa.schema([
+        ('id', pa.int32()),
+        ('attributes', pa.map_(pa.string(), pa.int64())),
+        ('secret', pa.string()),
+    ])
+    options = {
+        'bucket': '-1',
+        'file.format': 'parquet',
+        'data-evolution.enabled': 'true',
+        'row-tracking.enabled': 'true',
+        'scan.native-plan.enabled': 'false',
+        'read.native.enabled': 'false',
+        'write.native.enabled': 'false',
+    }
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(fields, options=options), False)
+    table = catalog.get_table('db.t')
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(pa.Table.from_pydict({
+            'id': [1, 2],
+            'attributes': [[('first', 10)], []],
+            'secret': ['alpha', 'beta'],
+        }, schema=fields))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+
+    update_builder = table.new_batch_write_builder()
+    messages = update_builder.new_update().with_update_type(['secret']).update_by_arrow_with_row_id(
+        pa.Table.from_pydict({
+            '_ROW_ID': pa.array([0], type=pa.int64()),
+            'secret': pa.array(['alpha_v2'], type=pa.string()),
+        })
+    )
+    update_builder.new_commit().commit(messages)
+
+    table = catalog.get_table('db.t')
+    read_builder = table.new_read_builder().with_projection(['id', "attributes['first']"])
+    splits = read_builder.new_scan().plan().splits()
+    assert len(splits[0].files) == 2
+    table_read = read_builder.new_read()
+    secret_field = next(field for field in table.fields if field.name == 'secret')
+    widened_read_type = list(table_read._adapter_read_type) + [secret_field]
+
+    split_read = PythonTableRead(table_read)._create_split_read(splits[0], read_type=widened_read_type)
+    reader = split_read.create_reader()
+    try:
+        batches = list(iter(reader.read_arrow_batch, None))
+    finally:
+        reader.close()
+    assert split_read.outer_flat_read_type == widened_read_type
+    assert arrow_rows(pa.Table.from_batches(batches)) == [
+        {'id': 1, 'attributes_first': 10, 'secret': 'alpha_v2'},
+        {'id': 2, 'attributes_first': None, 'secret': 'beta'},
+    ]
