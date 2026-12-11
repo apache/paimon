@@ -282,6 +282,9 @@ public abstract class ConflictDetection {
         if (exception.isPresent()) {
             return exception;
         }
+        if (commitKind == CommitKind.OVERWRITE) {
+            checkBucketKeepSameAfterOverwrite(deltaEntries, mergedEntries);
+        }
         return checkTableSpecificConflicts(
                 latestSnapshot,
                 baseEntries,
@@ -435,6 +438,28 @@ public abstract class ConflictDetection {
             return Optional.of(conflictException.getRight());
         }
         return Optional.empty();
+    }
+
+    /**
+     * An overwrite may delete only some files of a partition, as a copy-on-write DELETE, UPDATE or
+     * MERGE does. The files it adds must then use the bucket number of the files that stay.
+     *
+     * <p>This check throws directly rather than returning an {@code Optional<RuntimeException>} so
+     * that a bucket mismatch bypasses {@code CommitRollback.tryToRollback} even when {@code
+     * commit.auto-rollback-enabled} is true.
+     */
+    private void checkBucketKeepSameAfterOverwrite(
+            List<SimpleFileEntry> deltaEntries, Collection<SimpleFileEntry> mergedEntries) {
+        Map<BinaryRow, Integer> addedTotalBuckets = collectBucketPartitions(deltaEntries);
+        if (addedTotalBuckets.isEmpty()) {
+            return;
+        }
+        for (SimpleFileEntry entry : mergedEntries) {
+            Integer added = addedTotalBuckets.get(entry.partition());
+            if (added != null && entry.totalBuckets() > 0 && entry.totalBuckets() != added) {
+                throwBucketNumMismatch(entry.partition(), added, entry.totalBuckets());
+            }
+        }
     }
 
     private void throwBucketNumMismatch(
