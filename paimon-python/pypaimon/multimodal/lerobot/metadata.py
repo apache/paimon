@@ -337,10 +337,15 @@ def create_lerobot_tag(connection, table_name, tag_name):
     return snapshots
 
 
+_INTERNAL_TAG_PREFIX = "__paimon_lerobot_"
+
+
 def _validate_tag_name(tag_name):
     if not isinstance(tag_name, str) or not tag_name.strip() \
             or any(character in tag_name for character in ("/", "\\", "\x00")):
         raise ValueError("tag_name must be a non-blank name without path separators.")
+    if tag_name.startswith(_INTERNAL_TAG_PREFIX):
+        raise ValueError("tag_name uses the reserved LeRobot internal prefix.")
 
 
 def _require_initial_snapshot(component, snapshot_id):
@@ -458,6 +463,16 @@ def _create_tag(catalog, identifier, tag_name, snapshot_id):
                 % (tag_name, identifier, actual_snapshot_id, snapshot_id)
             ) from error
         raise error
+
+
+def _delete_tag(catalog, identifier, tag_name):
+    try:
+        try:
+            catalog.delete_tag(identifier, tag_name)
+        except NotImplementedError:
+            catalog.get_table(identifier).delete_tag(tag_name)
+    except TagNotExistException:
+        pass
 
 
 def _tag_snapshot_id(catalog, identifier, tag_name):

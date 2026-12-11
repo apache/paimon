@@ -323,6 +323,9 @@ that outstanding catalog commits have finished before calling
 Recovery uses recorded snapshot IDs, preserves published appends and added columns,
 and does not repair concurrent writes. Check Dataset totals before retrying a call
 whose response was lost; it may already have succeeded.
+Tag names starting with `__paimon_lerobot_` are reserved. Existing legacy
+`__paimon_lerobot_append_pending` tags require manual inspection; recovery
+leaves them untouched because their ownership is unknown.
 
 Upgrade all writers before the first Episode append; downgrading afterward is
 unsupported because Dataset metadata is overwritten. Incomplete feature statistics

@@ -37,7 +37,7 @@ from pypaimon.multimodal.lerobot.loader import (
 from pypaimon.multimodal.lerobot.metadata import (
     _EPISODE_CONTROL_COLUMNS, _TABLE_SUFFIXES, _append_arrow,
     _commit_metadata, _companion_identifier, _companion_table_identifiers,
-    _dataset_fps, _json_value, _load_dataset_metadata, _tag_snapshot_id,
+    _create_tag, _delete_tag, _dataset_fps, _json_value, _load_dataset_metadata, _tag_snapshot_id,
     _episode_task_indices, _metadata_table, _metadata_write_tables,
     _prepare_metadata_tables,
     _source_episode_tables, _validated_episode_tables,
@@ -113,7 +113,8 @@ def _json_table(table):
     return {row["key"]: json.loads(row["value"]) for row in table.to_pylist()}
 
 
-_APPEND_TAG = "__paimon_lerobot_append_pending"
+_LEGACY_APPEND_TAG = "__paimon_lerobot_append_pending"
+_APPEND_TAG = "__paimon_lerobot_append_pending_v1"
 _APPEND_SNAPSHOTS = "paimon.lerobot.append.snapshots"
 
 
@@ -126,18 +127,18 @@ def _append_components(connection, table_name):
 
 
 def _pending_append(connection, components):
+    if any(_tag_snapshot_id(connection.catalog, table.identifier, _LEGACY_APPEND_TAG) is not None
+           for table in components.values()):
+        raise RuntimeError("Legacy LeRobot append tag has unknown ownership; inspect it manually. "
+                           "It will not be removed by recovery.")
     return {name: _tag_snapshot_id(connection.catalog, table.identifier, _APPEND_TAG)
             for name, table in components.items()}
 
 
 def _clear_append_tags(connection, components):
     # Remove the publication marker last. Any partial cleanup still blocks writes.
-    from pypaimon.catalog.catalog_exception import TagNotExistException
     for name in ("frames", "episodes", "datasets"):
-        try:
-            connection.catalog.delete_tag(components[name].identifier, _APPEND_TAG)
-        except TagNotExistException:
-            pass
+        _delete_tag(connection.catalog, components[name].identifier, _APPEND_TAG)
 
 
 def _recover_incomplete_append(connection, table_name, *, commits_resolved=False):
@@ -201,9 +202,9 @@ def _recover_failed_append(connection, table_name):
         raise RuntimeError("LeRobot append is pending; resolve it with recover_lerobot_append before retrying.")
     pinned = {name: table.snapshot_manager().get_latest_snapshot().id
               for name, table in components.items()}
-    # Use catalog-owned tags to pin the rollback boundary across process restarts.
+    # Pin the rollback boundary across process restarts.
     for name in ("datasets", "frames", "episodes"):
-        connection.catalog.create_tag(components[name].identifier, _APPEND_TAG, pinned[name])
+        _create_tag(connection.catalog, components[name].identifier, _APPEND_TAG, pinned[name])
     try:
         yield pinned
     except BaseException:

@@ -903,6 +903,13 @@ def test_partial_append_pins_are_recoverable(tmp_path, component, after_create):
             raise TimeoutError("pin response lost")
         return create(identifier, name, *args, **kwargs)
 
+    if after_create:
+        # A matching tag read-back resolves a lost create response.
+        with patch.object(conn.catalog, "create_tag", side_effect=fail):
+            conn.append_to_lerobot("robot", inputs[1], dataset_id=target)
+        assert _rows(conn, "frames").num_rows == 19
+        assert conn.recover_lerobot_append("robot") == []
+        return
     with patch.object(conn.catalog, "create_tag", side_effect=fail), \
             patch.object(aggregate, "_prepare_dataset", side_effect=AssertionError("must not write")), \
             pytest.raises(TimeoutError):
@@ -953,3 +960,61 @@ def test_published_append_recovery_preserves_fast_index(tmp_path):
     conn.recover_lerobot_append("robot", commits_resolved=True)
     assert conn.get_table("robot_frames").raw_table.snapshot_manager().get_latest_snapshot().id == before
     assert sorted(fast_rows()) == list(range(12))
+
+
+@pytest.mark.parametrize("failure", [None, "frames", "datasets"])
+def test_jdbc_episode_append_and_recovery(tmp_path, failure):
+    conn = pm.connect(options={"metastore": "jdbc", "warehouse": str(tmp_path / "warehouse"),
+                               "uri": "jdbc:sqlite:" + str(tmp_path / "catalog.db"),
+                               "catalog-key": "lerobot-test"})
+    conn.load_from_lerobot("robot", source(tmp_path / "old"))
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    incoming = source(tmp_path / "incoming", frames=7)
+    overwrite = metadata._overwrite_arrow
+
+    def lose_response(*args, **kwargs):
+        if failure == "datasets":
+            overwrite(*args, **kwargs)
+        raise TimeoutError("publication failed")
+
+    if failure:
+        with patch.object(metadata, "_overwrite_arrow", side_effect=lose_response), pytest.raises(TimeoutError):
+            conn.append_to_lerobot("robot", incoming, dataset_id=target)
+        conn.recover_lerobot_append("robot", commits_resolved=True)
+        assert _rows(conn, "frames").num_rows == (12 if failure == "datasets" else 5)
+    else:
+        conn.append_to_lerobot("robot", incoming, dataset_id=target)
+    assert conn.recover_lerobot_append("robot") == []
+    for component in ("frames", "episodes", "datasets"):
+        assert aggregate._APPEND_TAG not in conn.get_table("robot_" + component).raw_table.list_tags()
+    conn.append_to_lerobot("robot", incoming, dataset_id=target)
+
+
+@pytest.mark.parametrize("tag", [aggregate._LEGACY_APPEND_TAG, aggregate._APPEND_TAG])
+def test_public_lerobot_tags_reject_reserved_names(tmp_path, tag):
+    conn, inputs = _group(tmp_path)
+    with pytest.raises(ValueError, match="reserved"):
+        conn.create_lerobot_tag("robot", tag)
+    with pytest.raises(ValueError, match="reserved"):
+        conn.load_from_lerobot("new_robot", inputs[0], tag_name=tag)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    with pytest.raises(ValueError, match="reserved"):
+        conn.append_to_lerobot("robot", inputs[1], dataset_id=target, tag_name=tag)
+
+
+def test_recovery_preserves_legacy_user_tag(tmp_path):
+    conn, inputs = _group(tmp_path)
+    snapshots = {}
+    for component in ("frames", "episodes", "datasets"):
+        table = conn.get_table("robot_" + component).raw_table
+        snapshots[component] = table.snapshot_manager().get_latest_snapshot().id
+        table.create_tag(aggregate._LEGACY_APPEND_TAG, snapshot_id=snapshots[component])
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    with pytest.raises(RuntimeError, match="unknown ownership"):
+        conn.append_to_lerobot("robot", inputs[1], dataset_id=target)
+    with pytest.raises(RuntimeError, match="unknown ownership"):
+        conn.recover_lerobot_append("robot", commits_resolved=True)
+    for component, snapshot in snapshots.items():
+        table = conn.get_table("robot_" + component).raw_table
+        assert table.tag_manager().get(aggregate._LEGACY_APPEND_TAG).id == snapshot
+        assert table.snapshot_manager().get_latest_snapshot().id == snapshot
