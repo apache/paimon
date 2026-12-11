@@ -25,10 +25,15 @@ import java.io.IOException;
 import java.io.Serializable;
 import java.util.Optional;
 
-/** Loader to load latest snapshot. */
+/** Loads snapshots from a catalog that manages snapshot versions. */
 public interface SnapshotLoader extends Serializable {
 
     Optional<Snapshot> load() throws IOException;
+
+    /** Returns the requested snapshot, or empty if the loader cannot supply it. */
+    default Optional<Snapshot> load(long snapshotId) throws IOException {
+        return Optional.empty();
+    }
 
     void rollback(Instant instant) throws IOException;
 

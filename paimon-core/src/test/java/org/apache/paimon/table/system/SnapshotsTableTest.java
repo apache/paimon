@@ -40,13 +40,17 @@ import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.SnapshotLoader;
 import org.apache.paimon.utils.SnapshotManager;
+
+import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -61,10 +65,13 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.apache.paimon.SnapshotTest.newSnapshotManager;
 import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /** Tests for {@link SnapshotsTable}. */
 public class SnapshotsTableTest extends TableTestBase {
@@ -109,6 +116,32 @@ public class SnapshotsTableTest extends TableTestBase {
         List<InternalRow> expectedRow = getExpectedResult(new long[] {1, 2});
         List<InternalRow> result = read(snapshotsTable);
         assertThat(result).containsExactlyInAnyOrderElementsOf(expectedRow);
+    }
+
+    @Test
+    public void testRangeExcludesCatalogSnapshotBeforeFilePublication() throws Exception {
+        Snapshot catalogHead = snapshotManager.snapshot(2);
+        snapshotManager.deleteSnapshot(2);
+        snapshotManager.commitLatestHint(1);
+
+        SnapshotLoader loader = mock(SnapshotLoader.class);
+        when(loader.load()).thenReturn(Optional.of(catalogHead));
+        CatalogEnvironment environment = mock(CatalogEnvironment.class);
+        when(environment.snapshotLoader()).thenReturn(loader);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier(tableName));
+        FileStoreTable managedTable =
+                FileStoreTableFactory.create(
+                        table.fileIO(), table.location(), table.schema(), environment);
+        managedTable.setSnapshotCache(Caffeine.newBuilder().build());
+        assertThat(managedTable.snapshotManager().latestSnapshot()).isEqualTo(catalogHead);
+
+        snapshotsTable = new SnapshotsTable(managedTable);
+        List<InternalRow> expected = getExpectedResult(new long[] {1});
+        assertThat(read(snapshotsTable)).containsExactlyElementsOf(expected);
+        PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
+        int id = snapshotsTable.rowType().getFieldIndex("snapshot_id");
+        assertThat(readWithFilter(builder.lessOrEqual(id, 2L))).containsExactlyElementsOf(expected);
+        assertThat(readWithFilter(builder.greaterOrEqual(id, 2L))).isEmpty();
     }
 
     @Test

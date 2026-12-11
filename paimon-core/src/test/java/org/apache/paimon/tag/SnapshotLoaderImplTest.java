@@ -18,20 +18,36 @@
 
 package org.apache.paimon.tag;
 
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.rest.RESTApi;
+import org.apache.paimon.rest.RESTCatalog;
+import org.apache.paimon.rest.RESTCatalogInternalOptions;
+import org.apache.paimon.rest.RESTCatalogOptions;
+import org.apache.paimon.rest.responses.GetVersionSnapshotResponse;
 import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.Instant;
 import org.apache.paimon.utils.SnapshotLoader;
 
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.concurrent.TimeUnit;
+
+import static org.apache.paimon.utils.SnapshotManagerTest.createSnapshotWithMillis;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
-/** Tests table incarnation propagation through catalog snapshot loaders. */
+/** Tests for {@link SnapshotLoaderImpl}. */
 class SnapshotLoaderImplTest {
     @ParameterizedTest
     @CsvSource({"main,main-uuid", "dev,branch-uuid", "main,", "dev,"})
@@ -77,6 +93,37 @@ class SnapshotLoaderImplTest {
         loader.copyWithBranch(target).rollback(instant);
 
         verify(catalog).rollbackTo(new Identifier("db", "table", target), null, instant, null);
+    }
+
+    @Test
+    void testLoadSnapshotByIdFromBranch() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.start();
+            Options options = new Options();
+            options.set(RESTCatalogOptions.URI, server.url("/").toString());
+            options.set(RESTCatalogOptions.TOKEN_PROVIDER, "bear");
+            options.set(RESTCatalogOptions.TOKEN, "token");
+            options.set(RESTCatalogInternalOptions.PREFIX, "catalog");
+            SnapshotLoader loader =
+                    new SnapshotLoaderImpl(
+                                    () -> new RESTCatalog(CatalogContext.create(options), false),
+                                    Identifier.create("db", "table"),
+                                    null)
+                            .copyWithBranch("dev");
+            Snapshot snapshot = createSnapshotWithMillis(1, 1000);
+            server.enqueue(
+                    new MockResponse()
+                            .setBody(RESTApi.toJson(new GetVersionSnapshotResponse(snapshot))));
+            assertThat(loader.load(1L)).contains(snapshot);
+            assertThat(server.takeRequest(5, TimeUnit.SECONDS).getPath())
+                    .isEqualTo("/v1/catalog/databases/db/tables/table%24branch_dev/snapshots/1");
+
+            server.enqueue(new MockResponse().setResponseCode(501).setBody("{}"));
+            assertThat(loader.load(1L)).isEmpty();
+            server.enqueue(new MockResponse().setResponseCode(403).setBody("{}"));
+            assertThatThrownBy(() -> loader.load(1L))
+                    .isInstanceOf(Catalog.TableNoPermissionException.class);
+        }
     }
 
     private CatalogEnvironment environment(Catalog catalog, Identifier identifier, String uuid) {
