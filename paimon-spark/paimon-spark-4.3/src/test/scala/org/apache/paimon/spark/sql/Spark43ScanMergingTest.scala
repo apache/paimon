@@ -27,7 +27,7 @@ import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.types.{DataType, DataTypes}
 
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
+import org.apache.spark.sql.catalyst.expressions.{EqualTo, ScalarSubquery}
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, Project}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCapability, TableCatalog}
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
@@ -174,8 +174,15 @@ class Spark43ScanMergingTest extends PaimonSparkTestBase {
         .analyzed
         .collectFirst { case r: DataSourceV2Relation => r }
         .get
-      val delete = DeleteFromTable(relation, TrueLiteral)
-      assert(PaimonScanMerging(delete).asInstanceOf[DeleteFromTable].table eq relation)
+      val source = relation.newInstance()
+      val delete = DeleteFromTable(
+        relation,
+        EqualTo(relation.output.head, ScalarSubquery(Project(source.output, source))))
+      val processed = PaimonScanMerging(delete).asInstanceOf[DeleteFromTable]
+      assert(processed.table eq relation)
+      assert(
+        !processed.collectWithSubqueries { case r: DataSourceV2Relation => r }.exists(_ eq source))
+
       val read = PaimonScanMerging(Project(relation.output, relation))
       assert(!read.collectFirst { case r: DataSourceV2Relation => r }.get.eq(relation))
     }
@@ -243,6 +250,32 @@ class Spark43ScanMergingTest extends PaimonSparkTestBase {
       // The filter is also evaluated above the scan, so the rows would not show it was dropped.
       val scan = scans.head.asInstanceOf[BatchScanExec].scan.asInstanceOf[PaimonScan]
       assert(scan.pushedBucketFilters.nonEmpty)
+    }
+  }
+
+  test("scans with different case-sensitive statement options stay separate") {
+    withTable("T") {
+      withTempView("bucket_opts", "uppercase_opts") {
+        sql("CREATE TABLE T (id INT, x BIGINT) TBLPROPERTIES ('bucket' = '4', 'bucket-key' = 'id')")
+        sql("INSERT INTO T SELECT CAST(id AS INT), id FROM range(20)")
+        sql("SELECT * FROM T WITH ('scan.bucket' = '1')").createOrReplaceTempView("bucket_opts")
+        sql("SELECT * FROM T WITH ('SCAN.BUCKET' = '1')").createOrReplaceTempView("uppercase_opts")
+
+        val bucketSum = sql("SELECT sum(id) FROM bucket_opts").head().getLong(0)
+        val allRowsSum = sql("SELECT sum(x) FROM uppercase_opts").head().getLong(0)
+        assert(bucketSum > 0 && bucketSum < allRowsSum)
+        assert(allRowsSum == 190L)
+
+        val query =
+          "SELECT (SELECT sum(id) FROM bucket_opts), (SELECT sum(x) FROM uppercase_opts)"
+        checkAnswer(sql(query), Row(bucketSum, allRowsSum))
+        assert(scanCount(query) == 2)
+
+        val sameOptions =
+          "SELECT (SELECT sum(id) FROM uppercase_opts), (SELECT sum(x) FROM uppercase_opts)"
+        checkAnswer(sql(sameOptions), Row(allRowsSum, allRowsSum))
+        assert(scanCount(sameOptions) == 1)
+      }
     }
   }
 
@@ -586,6 +619,55 @@ class Spark43ScanMergingTest extends PaimonSparkTestBase {
       val query = "SELECT (SELECT sum(a) FROM T), (SELECT sum(b) FROM T WHERE a = 10)"
       assert(scanCount(query) == 2)
       checkAnswer(sql(query), Row(10L, 1L))
+    }
+  }
+
+  Seq(false, true).foreach {
+    nested =>
+      val column = if (nested) "s.b" else "b"
+      test(s"do not merge scans when $column is added as NOT NULL in a single schema change") {
+        withTable("T") {
+          val columns = if (nested) "a BIGINT, s STRUCT<x: INT>" else "a BIGINT"
+          sql(
+            s"CREATE TABLE T ($columns) " +
+              "TBLPROPERTIES ('alter-column-null-to-not-null.disabled' = 'false')")
+          val oldRow = if (nested) "(0, named_struct('x', 0))" else "(0)"
+          sql(s"INSERT INTO T VALUES $oldRow")
+
+          val field = column.split("\\.")
+          val manager = loadTable("T").schemaManager()
+          manager.commitChanges(
+            SchemaChange.addColumn(field, DataTypes.BIGINT(), null, null),
+            SchemaChange.updateColumnNullability(field, false))
+          sql("REFRESH TABLE T")
+          val newRow =
+            if (nested) "(10, named_struct('x', 0, 'b', CAST(1 AS BIGINT)))" else "(10, 1)"
+          sql(s"INSERT INTO T VALUES $newRow")
+
+          val query = s"SELECT (SELECT sum(a) FROM T), (SELECT sum($column) FROM T WHERE a = 10)"
+          assert(!declares(loadTable("T")))
+          assert(scanCount(query) == 2)
+          checkAnswer(sql(query), Row(10L, 1L))
+        }
+      }
+  }
+
+  test("merge Data Evolution scans after a partial-column update only with safe options") {
+    withTable("T") {
+      sql(
+        "CREATE TABLE T (id INT, a INT, b INT) TBLPROPERTIES (" +
+          "'bucket' = '-1', 'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')")
+      sql("INSERT INTO T VALUES (1, 10, 100), (2, 20, 200)")
+      sql(
+        "MERGE INTO T t USING (SELECT 1 AS id, 300 AS b) s ON t.id = s.id " +
+          "WHEN MATCHED THEN UPDATE SET t.b = s.b")
+
+      Seq("" -> 1, "WITH ('scan.ignore-lost-files' = 'true')" -> 2).foreach {
+        case (options, count) =>
+          val query = s"SELECT (SELECT sum(a) FROM T $options), (SELECT sum(b) FROM T $options)"
+          assert(scanCount(query) == count)
+          checkAnswer(sql(query), Row(30L, 500L))
+      }
     }
   }
 

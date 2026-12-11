@@ -33,8 +33,9 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.catalog.TableCapability
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
-import java.util.{Collections, List => JList, Map => JMap}
+import java.util.{Collections, List => JList, Locale, Map => JMap}
 
 import scala.collection.JavaConverters._
 import scala.util.Try
@@ -163,7 +164,12 @@ object PaimonScanMerging extends Rule[LogicalPlan] {
     case (f: RowType, t: RowType) =>
       val fromTypes = f.getFields.asScala.map(field => field.id() -> field.`type`()).toMap
       t.getFields.asScala.forall {
-        field => fromTypes.get(field.id()).forall(castCannotFail(_, field.`type`()))
+        field =>
+          val fieldType = field.`type`()
+          fromTypes.get(field.id()) match {
+            case Some(fromType) => castCannotFail(fromType, fieldType)
+            case None => fieldType.isNullable
+          }
       }
     case (f: ArrayType, t: ArrayType) => castCannotFail(f.getElementType, t.getElementType)
     case (f: MapType, t: MapType) =>
@@ -198,26 +204,51 @@ object PaimonScanMerging extends Rule[LogicalPlan] {
       .flatMap(_.collect { case r: DataSourceV2Relation => r })
     plan.transformWithSubqueries {
       case relation: DataSourceV2Relation if !writeTargets.exists(_ eq relation) =>
-        withScanOptions(relation).getOrElse(relation)
+        withScanOptions(relation)
     }
   }
 
-  private def withScanOptions(relation: DataSourceV2Relation): Option[DataSourceV2Relation] = {
-    val options = relation.options
-      .asCaseSensitiveMap()
-      .asScala
-      .filter { case (key, _) => ScanOptionChecks.keys.contains(key) }
-      .asJava
+  private def withScanOptions(relation: DataSourceV2Relation): DataSourceV2Relation =
     relation.table match {
-      case sparkTable: SparkTable if !options.isEmpty =>
-        sparkTable.table match {
-          case table: FileStoreTable
-              if capabilities(table).nonEmpty && !readsSameRowsForAnyColumns(table, options) =>
-            // These keys do not change which class `SparkTable.of` returns.
-            Some(relation.copy(table = SparkTable.of(table.copyWithoutTimeTravel(options))))
-          case _ => None
+      case SparkTable(table: FileStoreTable) if !relation.options.isEmpty =>
+        val originalOptions = relation.options.asCaseSensitiveMap()
+        val readRelation =
+          if (
+            !relation.options.isInstanceOf[CaseSensitiveScanOptions] &&
+            originalOptions.keySet().asScala.exists(key => key != key.toLowerCase(Locale.ROOT))
+          ) {
+            relation.copy(options = new CaseSensitiveScanOptions(relation.options))
+          } else {
+            relation
+          }
+        val options =
+          originalOptions.asScala.filter {
+            case (key, _) => ScanOptionChecks.keys.contains(key)
+          }.asJava
+        if (
+          !options.isEmpty && capabilities(table).nonEmpty &&
+          !readsSameRowsForAnyColumns(table, options)
+        ) {
+          // These keys do not change which class `SparkTable.of` returns.
+          readRelation.copy(table = SparkTable.of(table.copyWithoutTimeTravel(options)))
+        } else {
+          readRelation
         }
-      case _ => None
+      case _ => relation
     }
+
+  // Spark compares relation options when merging scans. Paimon's reader uses the original keys.
+  final private class CaseSensitiveScanOptions(source: CaseInsensitiveStringMap)
+    extends CaseInsensitiveStringMap(source) {
+    private val originalOptions = source.asCaseSensitiveMap()
+
+    override def asCaseSensitiveMap(): JMap[String, String] = originalOptions
+
+    override def equals(other: Any): Boolean = other match {
+      case that: CaseSensitiveScanOptions => originalOptions == that.originalOptions
+      case _ => false
+    }
+
+    override def hashCode(): Int = originalOptions.hashCode()
   }
 }
