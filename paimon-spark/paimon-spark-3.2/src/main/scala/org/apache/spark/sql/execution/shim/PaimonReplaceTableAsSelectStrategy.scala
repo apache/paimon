@@ -20,7 +20,7 @@ package org.apache.spark.sql.execution.shim
 
 import org.apache.paimon.spark.{PaimonScan, SparkCatalog}
 import org.apache.paimon.spark.catalog.SparkBaseCatalog
-import org.apache.paimon.table.InnerTable
+import org.apache.paimon.table.DataTable
 
 import org.apache.spark.sql.{SparkSession, Strategy}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, ReplaceTableAsSelect}
@@ -85,9 +85,18 @@ object PaimonReplaceTableAsSelectStrategy {
         query.transformDownWithSubqueries {
           case s: DataSourceV2ScanRelation =>
             s.scan match {
-              case scan: PaimonScan if pin.matches(s.relation, scan.table.options()) =>
-                s.copy(scan = scan.copy(table =
-                  pin.pin(scan.table, s.output.map(_.name)).asInstanceOf[InnerTable]))
+              case scan: PaimonScan =>
+                scan.table match {
+                  case table: DataTable =>
+                    pin
+                      .snapshotForRead(s.relation, table, table.options())
+                      .map(
+                        snapshot =>
+                          s.copy(scan =
+                            scan.copy(table = pin.pin(table, snapshot, s.output.map(_.name)))))
+                      .getOrElse(s)
+                  case _ => s
+                }
               case _ => s
             }
         }

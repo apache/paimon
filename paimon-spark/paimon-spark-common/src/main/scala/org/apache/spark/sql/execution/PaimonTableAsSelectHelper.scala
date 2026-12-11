@@ -21,6 +21,7 @@ package org.apache.spark.sql.execution
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.CoreOptions.StartupMode
 import org.apache.paimon.CoreOptions.TYPE
+import org.apache.paimon.Snapshot
 import org.apache.paimon.catalog.{Identifier => PaimonIdentifier}
 import org.apache.paimon.fs.Path
 import org.apache.paimon.iceberg.IcebergOptions
@@ -34,6 +35,7 @@ import org.apache.paimon.spark.read.BaseScan
 import org.apache.paimon.spark.utils.{CatalogUtils => SparkCatalogUtils}
 import org.apache.paimon.table.{DataTable, FallbackReadFileStoreTable, FileStoreTable, FormatTable, Table => PaimonTable}
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil
+import org.apache.paimon.table.system.FileMonitorTable
 import org.apache.paimon.utils.BranchManager
 
 import org.apache.hadoop.fs.{Path => HadoopPath}
@@ -53,8 +55,12 @@ import org.apache.spark.sql.internal.StaticSQLConf.WAREHOUSE_PATH
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
+import java.nio.file.Paths
+import java.util.Locale
+
 import scala.collection.JavaConverters._
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /** Shared trait for CreateTableAsSelect and ReplaceTableAsSelect strategies. */
 trait PaimonTableAsSelectHelper {
@@ -105,63 +111,135 @@ object PaimonTableAsSelectHelper {
       target: FileStoreTable,
       snapshotId: Long) {
 
-    private val targetBranch = CoreOptions.branch(target.options())
+    private val targetBranch = target.snapshotManager().branch()
 
     /**
-     * Whether `relation` reads the latest snapshot of the target's branch. Throws for a read of
-     * that branch in a scan mode that reads relative to the latest snapshot, which the replace
-     * truncates, such as `latest-delta`.
+     * Selects the snapshot to pin for reads of the target's branch. A selector that can move after
+     * truncation must be resolved first, or the replace must be rejected.
      */
-    def matches(
+    def snapshotForRead(
         relation: DataSourceV2Relation,
-        readOptions: java.util.Map[String, String]): Boolean = {
-      val readsBranch =
-        isRelationOf(catalog, ident, Some(locationId(target.location())), relation) &&
-          CoreOptions.branch(readOptions) == targetBranch &&
-          !TimeTravelUtil.hasTimeTravelOptions(Options.fromMap(readOptions))
+        table: DataTable,
+        readOptions: java.util.Map[String, String]): Option[Snapshot] = {
+      if (
+        !isRelationOf(catalog, ident, Some(locationId(target.location())), relation) ||
+        BranchManager.normalizeBranch(CoreOptions.branch(readOptions)) != targetBranch
+      ) {
+        return None
+      }
       // The table derives the mode from other scan options too, such as incremental-to-auto-tag.
       val effective = Options.fromMap(readOptions)
       CoreOptions.setDefaultValues(effective)
-      val mode = new CoreOptions(effective).startupMode()
-      if (!readsBranch || mode == StartupMode.INCREMENTAL) {
-        false
-      } else if (LatestModes.contains(mode)) {
-        true
-      } else {
-        throw new UnsupportedOperationException(
-          s"Cannot replace table $ident because the replacement query reads from the same table " +
-            s"in scan mode '$mode', which reads relative to the latest snapshot that the replace " +
-            "truncates. Write the query result to a temporary table first.")
+      // The batch scan checks this override before its ordinary startup mode.
+      effective.get(CoreOptions.STREAM_SCAN_MODE) match {
+        case CoreOptions.StreamScanMode.FILE_MONITOR if !table.isInstanceOf[FileMonitorTable] =>
+          return Some(target.snapshotManager().snapshot(snapshotId))
+        case CoreOptions.StreamScanMode.NONE =>
+        case mode =>
+          throw new UnsupportedOperationException(
+            s"Cannot replace table $ident because the replacement query reads from the same " +
+              s"table in stream scan mode '$mode', which cannot be pinned for a batch read.")
+      }
+      val options = new CoreOptions(effective)
+      val mode = options.startupMode()
+      mode match {
+        case StartupMode.LATEST_FULL | StartupMode.LATEST =>
+          Some(target.snapshotManager().snapshot(snapshotId))
+        case StartupMode.FROM_TIMESTAMP =>
+          Some(resolveSnapshot(effective))
+        case StartupMode.FROM_SNAPSHOT if usesWatermark(options) =>
+          Some(resolveSnapshot(effective))
+        case StartupMode.FROM_SNAPSHOT | StartupMode.FROM_SNAPSHOT_FULL =>
+          // A missing explicit snapshot could be created by the truncate itself.
+          resolveSnapshot(effective)
+          None
+        case StartupMode.INCREMENTAL if effective.contains(CoreOptions.INCREMENTAL_BETWEEN) =>
+          checkIncrementalBounds(table, readOptions)
+          None
+        case _ =>
+          throw new UnsupportedOperationException(
+            s"Cannot replace table $ident because the replacement query reads from the same table " +
+              s"in scan mode '$mode', which reads relative to the latest snapshot that the " +
+              "replace truncates. Write the query result to a temporary table first.")
       }
     }
 
+    private def resolveSnapshot(options: Options): Snapshot = {
+      try {
+        TimeTravelUtil
+          .tryTravelToSnapshot(options, target.snapshotManager(), target.tagManager())
+          .orElseThrow(() => new IllegalArgumentException("Missing snapshot selector."))
+      } catch {
+        case NonFatal(e) =>
+          throw new UnsupportedOperationException(
+            s"Cannot replace table $ident because the replacement query reads from the same " +
+              "table and cannot resolve its snapshot before truncation.",
+            e)
+      }
+    }
+
+    private def checkIncrementalBounds(
+        table: DataTable,
+        readOptions: java.util.Map[String, String]): Unit = {
+      // DELTA and DIFF differ in which endpoints must exist. Plan the fixed range with the
+      // ordinary batch scanner now, before truncation can make a missing endpoint appear.
+      val preflightOptions = new java.util.HashMap[String, String](readOptions)
+      preflightOptions.put(CoreOptions.SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED.key(), null)
+      try {
+        table.copy(preflightOptions).newReadBuilder().newScan().plan()
+      } catch {
+        case NonFatal(e) =>
+          throw new UnsupportedOperationException(
+            s"Cannot replace table $ident because the replacement query reads from the same " +
+              "table and its incremental bounds cannot be resolved before truncation.",
+            e
+          )
+      }
+    }
+
+    private def usesWatermark(options: CoreOptions): Boolean =
+      options.scanSnapshotId() == null && options.scanTagName() == null &&
+        (options.scanWatermark() != null ||
+          Option(options.scanVersion()).exists(
+            version => version.startsWith("watermark-") && !target.tagManager().tagExists(version)))
+
     /** `columns` are the names of the target's columns that the query reads through the pin. */
-    def pin(table: PaimonTable, columns: Seq[String]): PaimonTable = {
+    def pin(table: DataTable, snapshot: Snapshot, columns: Seq[String]): DataTable = {
       // The fallback branch is read as of the pinned main snapshot's time, which can be older
       // than the latest snapshot the original query reads, so the pin would drop its newer rows.
-      if (table.isInstanceOf[FallbackReadFileStoreTable]) {
+      if (
+        target.isInstanceOf[FallbackReadFileStoreTable] ||
+        table.isInstanceOf[FallbackReadFileStoreTable]
+      ) {
         throw new UnsupportedOperationException(
           s"Cannot replace table $ident because the replacement query reads from the same table " +
             "and the table has a fallback branch, whose latest rows cannot be pinned. " +
             "Write the query result to a temporary table first.")
       }
-      checkSameColumns(columns)
       val options = new java.util.HashMap[String, String]()
+      options.put(CoreOptions.SCAN_TIMESTAMP.key(), null)
+      options.put(CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), null)
+      options.put(CoreOptions.SCAN_VERSION.key(), null)
+      options.put(CoreOptions.SCAN_TAG_NAME.key(), null)
+      options.put(CoreOptions.SCAN_WATERMARK.key(), null)
+      options.put(CoreOptions.STREAM_SCAN_MODE.key(), null)
       // An explicit latest mode would reject the snapshot id.
       options.put(CoreOptions.SCAN_MODE.key(), StartupMode.FROM_SNAPSHOT.toString)
-      options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), snapshotId.toString)
-      table.copy(options)
+      options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), snapshot.id().toString)
+      val pinned = table.copy(options).asInstanceOf[DataTable]
+      checkSameColumns(table, pinned, columns)
+      pinned
     }
 
-    // A read at the snapshot uses the snapshot's columns, see AbstractFileStoreTable.tryTimeTravel,
-    // and every scan copies the table again, so a pin cannot keep the columns the query was
-    // analyzed with. Reject a read of a column that is not the same one, with the same type, at
-    // the snapshot, such as a column added, renamed or retyped after the last commit.
-    private def checkSameColumns(columns: Seq[String]): Unit = {
-      val snapshotSchemaId = target.snapshotManager().snapshot(snapshotId).schemaId()
-      if (snapshotSchemaId != target.schema().id()) {
-        val atSnapshot = target.schemaManager().schema(snapshotSchemaId).fields().asScala
-        val current = target.schema().fields().asScala
+    // Copying a table at an explicit snapshot also restores that snapshot's schema. Preserve the
+    // type and ID of the columns Spark has already resolved, including for system tables.
+    private def checkSameColumns(
+        table: DataTable,
+        pinned: DataTable,
+        columns: Seq[String]): Unit = {
+      if (table.rowType() != pinned.rowType()) {
+        val current = table.rowType().getFields.asScala
+        val atSnapshot = pinned.rowType().getFields.asScala
         val changed = columns.distinct.filter {
           name =>
             // Metadata columns such as __paimon_file_path are not in the schema.
@@ -183,9 +261,6 @@ object PaimonTableAsSelectHelper {
     }
   }
 
-  // The modes in which a batch scan reads the latest snapshot.
-  private val LatestModes = Set(StartupMode.LATEST_FULL, StartupMode.LATEST)
-
   /** None when the target is missing, is not a data table, or has no snapshot. */
   def snapshotPin(catalog: TableCatalog, ident: Identifier): Option[SnapshotPin] = {
     val target =
@@ -205,8 +280,8 @@ object PaimonTableAsSelectHelper {
   /**
    * Pin snapshot for self-referencing RTAS queries. When the query reads from the same table being
    * replaced, this rewrites the DataSourceV2Relation to pin it to the pre-truncation snapshot,
-   * including relations inside subquery expressions. Relations of another branch and relations with
-   * user-specified time travel options are left unchanged.
+   * including relations inside subquery expressions. Reads of another branch and reads of a fixed
+   * snapshot or tag already have stable bindings.
    */
   def pinSnapshotInQuery(
       catalog: TableCatalog,
@@ -219,22 +294,33 @@ object PaimonTableAsSelectHelper {
           r.table match {
             // The scan applies the relation's read options on top of the table's, see
             // PaimonSparkTableBase.newScanBuilder.
-            case sparkTable: SparkTable
-                if pin.matches(r, withReadOptions(sparkTable.getTable.options(), r.options)) =>
-              val readMode = Option(r.options.get(CoreOptions.SCAN_MODE.key()))
-              // `default` with the pinned snapshot id still reads that snapshot.
-              if (readMode.exists(!_.equalsIgnoreCase(StartupMode.DEFAULT.toString))) {
-                throw new UnsupportedOperationException(
-                  s"Cannot replace table $ident because the replacement query reads from the " +
-                    s"same table with '${CoreOptions.SCAN_MODE.key()}' in its read options, " +
-                    "which would override the snapshot it has to read. " +
-                    "Write the query result to a temporary table first.")
-              }
-              SparkShimLoader.shim.copyDataSourceV2Relation(
-                r,
-                SparkTable.of(
-                  pin.pin(sparkTable.getTable, r.output.filter(read.contains).map(_.name))),
-                r.output)
+            case SparkTable(table: DataTable) =>
+              pin
+                .snapshotForRead(r, table, withReadOptions(table.options(), r.options))
+                .map {
+                  snapshot =>
+                    val readMode = Option(r.options.get(CoreOptions.SCAN_MODE.key()))
+                    val streamMode = Option(r.options.get(CoreOptions.STREAM_SCAN_MODE.key()))
+                    // An option on the relation is applied again after the table is pinned.
+                    if (
+                      readMode.exists(!_.equalsIgnoreCase(StartupMode.DEFAULT.toString)) ||
+                      streamMode.exists(
+                        !_.equalsIgnoreCase(CoreOptions.StreamScanMode.NONE.toString)) ||
+                      TimeTravelUtil.hasTimeTravelOptions(
+                        Options.fromMap(r.options.asCaseSensitiveMap()))
+                    ) {
+                      throw new UnsupportedOperationException(
+                        s"Cannot replace table $ident because the replacement query reads from the same " +
+                          "table with settings in its read options that would override its pinned snapshot. " +
+                          "Write the query result to a temporary table first.")
+                    }
+                    SparkShimLoader.shim.copyDataSourceV2Relation(
+                      r,
+                      SparkTable.of(
+                        pin.pin(table, snapshot, r.output.filter(read.contains).map(_.name))),
+                      r.output)
+                }
+                .getOrElse(r)
             case _ => r
           }
       }
@@ -328,11 +414,14 @@ object PaimonTableAsSelectHelper {
 
     /** The replace truncates the main branch, the catalog rejects a branch target. */
     def isMainBranch(table: PaimonTable): Boolean =
-      BranchManager.isMainBranch(CoreOptions.branch(table.options()))
+      isMainBranch(CoreOptions.branch(table.options()))
+
+    private def isMainBranch(branch: String): Boolean =
+      BranchManager.isMainBranch(BranchManager.normalizeBranch(branch))
 
     // An engine format table is a Spark FileTable; compare its location with the qualified roots
     // of a file scan without listing the table.
-    private lazy val qualifiedRoot: Option[HadoopPath] = target match {
+    private lazy val qualifiedRoot: Option[String] = target match {
       case Some(_: FileTable) =>
         val formatTable = catalog match {
           case paimon: WithPaimonCatalog =>
@@ -349,11 +438,14 @@ object PaimonTableAsSelectHelper {
       case _ => None
     }
 
-    private def qualify(path: HadoopPath): Option[HadoopPath] =
+    private def qualify(path: HadoopPath): Option[String] =
       Try(
-        path
-          .getFileSystem(SparkSession.active.sessionState.newHadoopConf())
-          .makeQualified(path)).toOption
+        locationId(
+          new Path(
+            path
+              .getFileSystem(SparkSession.active.sessionState.newHadoopConf())
+              .makeQualified(path)
+              .toUri))).toOption
 
     def reads(relation: DataSourceV2Relation): Boolean =
       isRelationOf(catalog, ident, locationKey, relation) ||
@@ -369,7 +461,7 @@ object PaimonTableAsSelectHelper {
         relation.identifier.exists {
           other =>
             Try(new PaimonIdentifier("", other.name)).toOption.exists(
-              id => id.isSystemTable && BranchManager.isMainBranch(id.getBranchNameOrDefault))
+              id => id.isSystemTable && isMainBranch(id.getBranchNameOrDefault))
         }
 
     /**
@@ -382,7 +474,7 @@ object PaimonTableAsSelectHelper {
         Try {
           val id = new PaimonIdentifier("", paimonScan.table.name())
           val name = id.getTableName
-          id.isSystemTable && BranchManager.isMainBranch(id.getBranchNameOrDefault) &&
+          id.isSystemTable && isMainBranch(id.getBranchNameOrDefault) &&
           (sameName(catalog, name, ident.name) || location.exists(_.getName == name))
         }.getOrElse(false)
       case _ => false
@@ -420,14 +512,23 @@ object PaimonTableAsSelectHelper {
   /**
    * Identifies a location so that spellings Paimon resolves to the same directory compare equal,
    * such as `/w/db.db/t`, `file:/w/db.db/t` and `file:///w/db.db/t`, or a host name in another
-   * case. Like `FileIO.get`, a path without a scheme is local; the Hadoop default file system is
-   * not consulted, so a local path and a path on another file system never match.
+   * case. Local paths resolve symlinks, and Paimon's S3 alias uses the same storage identity. Like
+   * `FileIO.get`, a path without a scheme is local.
    */
   private def locationId(path: Path): String = {
     val uri = path.toUri
-    val scheme = Option(uri.getScheme).getOrElse("file").toLowerCase(java.util.Locale.ROOT)
-    val authority = Option(uri.getAuthority).getOrElse("").toLowerCase(java.util.Locale.ROOT)
-    s"$scheme://$authority${uri.getPath}"
+    val scheme = Option(uri.getScheme).getOrElse("file").toLowerCase(Locale.ROOT) match {
+      case "s3a" => "s3"
+      case other => other
+    }
+    val authority = Option(uri.getAuthority).getOrElse("").toLowerCase(Locale.ROOT)
+    val pathString = uri.getPath
+    val resolvedPath = if (scheme == "file" && authority.isEmpty) {
+      Try(Paths.get(pathString).toRealPath().toString).getOrElse(pathString)
+    } else {
+      pathString
+    }
+    s"$scheme://$authority$resolvedPath"
   }
 
   /** `location` is the target's [[locationId]]. */

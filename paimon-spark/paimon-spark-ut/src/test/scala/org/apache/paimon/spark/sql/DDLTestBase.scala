@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.analysis.NoSuchPartitionsException
 import org.apache.spark.sql.types.TimestampType
 import org.junit.jupiter.api.Assertions
 
+import java.nio.file.Files
 import java.sql.{Date, Timestamp}
 import java.time.LocalDateTime
 
@@ -650,6 +651,11 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
           "WHERE id <= (SELECT count(*) FROM `q$branch_main$snapshots`)",
         "q$branch_main$snapshots, which is read after the replace"
       )
+      assertCannotReplace(
+        "REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM src " +
+          "WHERE id <= (SELECT count(*) FROM `q$branch_$snapshots`)",
+        "q$branch_$snapshots, which is read after the replace"
+      )
       withTempView("s") {
         // A view of a cached DataFrame keeps its plan, so Spark 3.2 and 3.3 substitute the cache.
         val cached = spark.table("`q$snapshots`").select("snapshot_id").cache()
@@ -753,6 +759,17 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon DDL: RTAS reading a blank branch option reads the main branch") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) USING paimon")
+      sql("INSERT INTO t VALUES (1), (2)")
+
+      spark.read.option("branch", "").table("t").writeTo("t").replace()
+
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1) :: Row(2) :: Nil)
+    }
+  }
+
   test("Paimon DDL: self-referencing RTAS on a table with a fallback branch is rejected") {
     withTable("q") {
       sql("CREATE TABLE q (id INT, p INT) USING paimon PARTITIONED BY (p)")
@@ -808,6 +825,100 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
         checkAnswer(sql("SELECT * FROM q ORDER BY id"), rows)
       } finally {
         Seq(conf, s"$conf.warehouse").foreach(spark.conf.unset)
+      }
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS recognizes a symlinked warehouse") {
+    withTable("q") {
+      withTempDir {
+        dir =>
+          val link = Files.createSymbolicLink(dir.toPath.resolve("warehouse"), tempDBDir.toPath)
+          val conf = "spark.sql.catalog.paimon_symlink"
+          spark.conf.set(conf, classOf[SparkCatalog].getName)
+          spark.conf.set(s"$conf.warehouse", link.toString)
+          try {
+            sql("CREATE TABLE q (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
+            sql("INSERT INTO q VALUES (7, 'a'), (8, 'b')")
+            val rows = Seq(Row(7, "a"), Row(8, "b"))
+            checkAnswer(sql("SELECT * FROM paimon_symlink.test.q"), rows)
+
+            assertCannotReplace(
+              "REPLACE TABLE q USING paimon AS SELECT * FROM paimon_symlink.test.q",
+              nonAtomicReplace)
+            checkAnswer(sql("SELECT * FROM q"), rows)
+          } finally {
+            Seq(conf, s"$conf.warehouse").foreach(spark.conf.unset)
+            Files.deleteIfExists(link)
+          }
+      }
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS pins a future timestamp before truncating") {
+    assume(gteqSpark3_3)
+    withTable("q") {
+      sql("CREATE TABLE q (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
+      sql("INSERT INTO q VALUES (7, 'a'), (8, 'b')")
+      val oldRows = "SELECT * FROM q TIMESTAMP AS OF '2099-01-01 00:00:00'"
+      val rows = Seq(Row(7, "a"), Row(8, "b"))
+      checkAnswer(sql(oldRows), rows)
+
+      sql(s"REPLACE TABLE q PARTITIONED BY (dt) AS $oldRows")
+      checkAnswer(sql("SELECT * FROM q"), rows)
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS pins the batch file-monitor scan") {
+    withTable("q") {
+      sql(
+        "CREATE TABLE q (id INT, dt STRING) USING paimon PARTITIONED BY (dt) " +
+          "TBLPROPERTIES ('stream-scan-mode' = 'file-monitor')")
+      sql("INSERT INTO q VALUES (7, 'a'), (8, 'b')")
+      val rows = Seq(Row(7, "a"), Row(8, "b"))
+      checkAnswer(sql("SELECT * FROM q"), rows)
+
+      sql("REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM q")
+      checkAnswer(sql("SELECT * FROM q"), rows)
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS rejects a snapshot that does not yet exist") {
+    assume(gteqSpark3_3)
+    withTable("q") {
+      sql("CREATE TABLE q (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
+      sql("INSERT INTO q VALUES (7, 'a'), (8, 'b')")
+      val before = loadTable("q").snapshotManager().latestSnapshotId()
+      assertCannotReplace(
+        s"REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM q VERSION AS OF ${before + 1}",
+        "cannot resolve its snapshot before truncation")
+      assert(loadTable("q").snapshotManager().latestSnapshotId() == before)
+      checkAnswer(sql("SELECT * FROM q"), Seq(Row(7, "a"), Row(8, "b")))
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS rejects moving or unavailable incremental bounds") {
+    withTable("q") {
+      sql("CREATE TABLE q (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
+      sql("INSERT INTO q VALUES (7, 'a'), (8, 'b')")
+      val before = loadTable("q").snapshotManager().latestSnapshotId()
+      val replace = "REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM q"
+      Seq(
+        ("incremental-between-timestamp", "0,4102444800000", "diff", "scan mode 'incremental'"),
+        ("incremental-between", s"$before,${before + 1}", "delta", "incremental bounds"),
+        ("incremental-between", s"0,$before", "diff", "incremental bounds")
+      ).foreach {
+        case (key, bounds, mode, error) =>
+          sql(
+            s"ALTER TABLE q SET TBLPROPERTIES ('$key' = '$bounds', " +
+              s"'incremental-between-scan-mode' = '$mode')")
+          try {
+            assertCannotReplace(replace, error)
+          } finally {
+            sql(s"ALTER TABLE q UNSET TBLPROPERTIES ('$key', 'incremental-between-scan-mode')")
+          }
+          assert(loadTable("q").snapshotManager().latestSnapshotId() == before)
+          checkAnswer(sql("SELECT * FROM q"), Seq(Row(7, "a"), Row(8, "b")))
       }
     }
   }
