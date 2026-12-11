@@ -25,6 +25,7 @@ import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.utils.Pair;
@@ -314,6 +315,22 @@ public class LocalOrphanFilesClean extends OrphanFilesClean {
             @Nullable Integer parallelism,
             boolean dryRun)
             throws Catalog.DatabaseNotExistException, Catalog.TableNotExistException {
+        return executeDatabaseOrphanFiles(
+                catalog, databaseName, tableName, olderThanMillis, parallelism, dryRun, null);
+    }
+
+    public static CleanOrphanFilesResult executeDatabaseOrphanFiles(
+            Catalog catalog,
+            String databaseName,
+            @Nullable String tableName,
+            long olderThanMillis,
+            @Nullable Integer parallelism,
+            boolean dryRun,
+            @Nullable Predicate partitionFilter)
+            throws Catalog.DatabaseNotExistException, Catalog.TableNotExistException {
+        checkArgument(
+                partitionFilter == null || (tableName != null && !"*".equals(tableName)),
+                "Partition filtering only supports a single table.");
         List<LocalOrphanFilesClean> tableCleans =
                 createOrphanFilesCleans(
                         catalog, databaseName, tableName, olderThanMillis, parallelism, dryRun);
@@ -322,6 +339,7 @@ public class LocalOrphanFilesClean extends OrphanFilesClean {
                 Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors());
         List<Future<CleanOrphanFilesResult>> tasks = new ArrayList<>(tableCleans.size());
         for (LocalOrphanFilesClean clean : tableCleans) {
+            clean.withPartitionFilter(partitionFilter);
             tasks.add(executorService.submit(clean::clean));
         }
 

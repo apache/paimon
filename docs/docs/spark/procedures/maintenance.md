@@ -315,6 +315,26 @@ Remove the orphan data files and metadata files.
 - `dry_run` (`BOOLEAN`, optional): when true, view only orphan files, don't actually remove files. Default is false.
 - `parallelism` (`INT`, optional): The maximum number of concurrent deleting files. By default is the number of processors available to the Java virtual machine.
 - `mode` (`STRING`, optional): The mode of remove orphan clean procedure (local or distributed) . By default is distributed.
+- `where` (`STRING`, optional): a deterministic predicate on partition columns of a single partitioned table. Supports both `local` and `distributed` modes. Cannot be combined with `database_name.*`.
+
+When `where` is set, only matching physical partition directories are searched for orphan data
+files, including expired partitions no longer present in snapshots. Equality predicates can
+address partition directories directly; range predicates enumerate partition directories and
+prune nonmatching subtrees before listing bucket contents. References from all retained snapshots,
+tags, changelogs and branches are still checked across the table. Table-wide orphan metadata
+files are not removed by a partition-filtered invocation. Omitting `where` keeps the existing
+table-wide cleanup behavior.
+
+Unparseable partition directories are skipped. Blank string literals in `where` are rejected
+because null, empty and whitespace-only values share the default partition directory. Use
+`IS NULL` to select that shared physical partition. In local mode, matching empty partition
+directories are also eligible for cleanup, subject to `older_than` and `dry_run`.
+
+Spark exposes timestamp values at microsecond precision. To avoid selecting physical partitions
+outside the requested Spark predicate, `where` value predicates referring to timestamp partition
+columns with precision greater than 6 are rejected, including comparisons and `IN` predicates
+inside `AND`, `OR` or `NOT`. Direct `IS NULL` / `IS NOT NULL` checks on those columns and
+predicates on other partition columns remain supported. Calls without `where` are unaffected.
 
 This procedure does not delete primary-key `.managed.blob` packs. Use [`remove_orphan_blobs`](#remove_orphan_blobs).
 
@@ -324,6 +344,12 @@ CALL sys.remove_orphan_files(table => 'default.T', older_than => '2023-10-31 12:
 CALL sys.remove_orphan_files(table => 'default.*', older_than => '2023-10-31 12:00:00');
 
 CALL sys.remove_orphan_files(table => 'default.T', older_than => '2023-10-31 12:00:00', dry_run => true);
+
+CALL sys.remove_orphan_files(
+  table => 'default.T',
+  where => 'year = 2026 AND month <= 10',
+  dry_run => true
+);
 
 CALL sys.remove_orphan_files(
   table => 'default.T',

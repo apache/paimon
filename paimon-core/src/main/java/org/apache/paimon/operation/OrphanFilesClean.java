@@ -20,6 +20,8 @@ package org.apache.paimon.operation;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.blob.ManagedBlobReferenceFile;
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileStatus;
@@ -29,12 +31,23 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
+import org.apache.paimon.predicate.CompoundPredicate;
+import org.apache.paimon.predicate.Equal;
+import org.apache.paimon.predicate.IsNull;
+import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.PartitionPredicateVisitor;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.ChangelogManager;
 import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.FileStorePathFactory;
+import org.apache.paimon.utils.InternalRowPartitionComputer;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.PartitionPathUtils;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.SupplierWithIOException;
@@ -48,11 +61,15 @@ import javax.annotation.Nullable;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.Serializable;
+import java.time.DateTimeException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
@@ -69,6 +86,7 @@ import static org.apache.paimon.utils.HintFileUtils.EARLIEST;
 import static org.apache.paimon.utils.HintFileUtils.LATEST;
 import static org.apache.paimon.utils.SnapshotManager.SNAPSHOT_PREFIX;
 import static org.apache.paimon.utils.StringUtils.isNullOrWhitespaceOnly;
+import static org.apache.paimon.utils.TypeUtils.castFromString;
 
 /**
  * To remove the data files and metadata files that are not used by table (so-called "orphan
@@ -99,6 +117,11 @@ public abstract class OrphanFilesClean implements Serializable {
     protected final int partitionKeysNum;
     protected final Path location;
 
+    @Nullable private org.apache.paimon.predicate.Predicate partitionFilter;
+    private final List<org.apache.paimon.predicate.Predicate> partitionPrefixFilters =
+            new ArrayList<>();
+    private final Map<String, String> partitionEqualValues = new HashMap<>();
+
     public OrphanFilesClean(FileStoreTable table, long olderThanMillis, boolean dryRun) {
         this.table = table;
         this.fileIO = table.fileIO();
@@ -106,6 +129,89 @@ public abstract class OrphanFilesClean implements Serializable {
         this.location = table.location();
         this.olderThanMillis = olderThanMillis;
         this.dryRun = dryRun;
+    }
+
+    /**
+     * Restrict candidate data files to physical partitions matching a predicate bound to {@link
+     * org.apache.paimon.schema.TableSchema#logicalPartitionType()}. Referenced files are still
+     * collected from every retained snapshot, tag and branch. Table-wide metadata is not cleaned
+     * when a partition filter is set.
+     */
+    public OrphanFilesClean withPartitionFilter(
+            @Nullable org.apache.paimon.predicate.Predicate filter) {
+        Preconditions.checkArgument(
+                filter == null || partitionKeysNum > 0,
+                "Partition filtering requires a partitioned table.");
+        Preconditions.checkArgument(
+                filter == null
+                        || filter.visit(new PartitionPredicateVisitor(table.partitionKeys())),
+                "Only partition predicates are supported.");
+        if (filter != null) {
+            validatePartitionLiterals(filter);
+        }
+        partitionFilter = filter;
+        partitionPrefixFilters.clear();
+        partitionEqualValues.clear();
+        if (filter == null) {
+            return this;
+        }
+
+        List<org.apache.paimon.predicate.Predicate> conjuncts = PredicateBuilder.splitAnd(filter);
+        for (int depth = 1; depth <= partitionKeysNum; depth++) {
+            PartitionPredicateVisitor visitor =
+                    new PartitionPredicateVisitor(table.partitionKeys().subList(0, depth));
+            partitionPrefixFilters.add(
+                    PredicateBuilder.andNullable(
+                            conjuncts.stream()
+                                    .filter(predicate -> predicate.visit(visitor))
+                                    .collect(Collectors.toList())));
+        }
+
+        RowType partitionType = table.schema().logicalPartitionType();
+        InternalRowPartitionComputer computer =
+                new InternalRowPartitionComputer(
+                        table.coreOptions().partitionDefaultName(),
+                        partitionType,
+                        table.partitionKeys().toArray(new String[0]),
+                        table.coreOptions().legacyPartitionName());
+        for (org.apache.paimon.predicate.Predicate predicate : conjuncts) {
+            if (predicate instanceof LeafPredicate) {
+                LeafPredicate leaf = (LeafPredicate) predicate;
+                if (leaf.function() instanceof Equal || leaf.function() instanceof IsNull) {
+                    GenericRow row = new GenericRow(partitionKeysNum);
+                    if (leaf.function() instanceof Equal) {
+                        row.setField(leaf.index(), leaf.literals().get(0));
+                    }
+                    partitionEqualValues.put(
+                            leaf.fieldName(),
+                            computer.generatePartValues(row).get(leaf.fieldName()));
+                }
+            }
+        }
+        return this;
+    }
+
+    private void validatePartitionLiterals(org.apache.paimon.predicate.Predicate filter) {
+        if (filter instanceof CompoundPredicate) {
+            ((CompoundPredicate) filter).children().forEach(this::validatePartitionLiterals);
+        } else if (filter instanceof LeafPredicate) {
+            List<Object> literals = ((LeafPredicate) filter).literals();
+            Preconditions.checkArgument(
+                    literals == null
+                            || literals.stream()
+                                    .noneMatch(
+                                            literal ->
+                                                    literal instanceof BinaryString
+                                                            && isNullOrWhitespaceOnly(
+                                                                    literal.toString())),
+                    "Blank string partition literals are not supported because null, empty and "
+                            + "whitespace values share the default partition directory. "
+                            + "Use IS NULL to select that shared directory.");
+        }
+    }
+
+    protected boolean hasPartitionFilter() {
+        return partitionFilter != null;
     }
 
     protected List<String> validBranches() {
@@ -142,6 +248,9 @@ public abstract class OrphanFilesClean implements Serializable {
             String branch,
             Consumer<Path> deletedFilesConsumer,
             Consumer<Long> deletedFilesLenInBytesConsumer) {
+        if (hasPartitionFilter()) {
+            return;
+        }
         LOG.info("Start to clean snapshot directory of branch {}.", branch);
         FileStoreTable branchTable = table.switchToBranch(branch);
         SnapshotManager snapshotManager = branchTable.snapshotManager();
@@ -366,9 +475,11 @@ public abstract class OrphanFilesClean implements Serializable {
         long start = System.currentTimeMillis();
         List<Path> paimonFileDirs = new ArrayList<>();
 
-        paimonFileDirs.add(new Path(manifestPath));
-        paimonFileDirs.add(new Path(indexPath));
-        paimonFileDirs.add(new Path(statisticsPath));
+        if (!hasPartitionFilter()) {
+            paimonFileDirs.add(new Path(manifestPath));
+            paimonFileDirs.add(new Path(indexPath));
+            paimonFileDirs.add(new Path(statisticsPath));
+        }
         paimonFileDirs.addAll(listFileDirs(new Path(dataFilePath), partitionKeysNum));
 
         // add external data paths
@@ -390,6 +501,9 @@ public abstract class OrphanFilesClean implements Serializable {
      * depth.
      */
     private List<Path> listFileDirs(Path dir, int level) {
+        if (hasPartitionFilter()) {
+            return listPartitionFileDirs(dir, level, new LinkedHashMap<>());
+        }
         List<FileStatus> dirs = tryBestListingDirs(dir);
 
         if (level == 0) {
@@ -411,6 +525,101 @@ public abstract class OrphanFilesClean implements Serializable {
             }
         }
         return result;
+    }
+
+    private List<Path> listPartitionFileDirs(
+            Path dir, int level, LinkedHashMap<String, String> partitionSpec) {
+        if (!partitionSpec.isEmpty()) {
+            org.apache.paimon.predicate.Predicate prefixFilter =
+                    partitionPrefixFilters.get(partitionSpec.size() - 1);
+            if (prefixFilter != null) {
+                RowType partitionType = table.schema().logicalPartitionType();
+                GenericRow row = new GenericRow(partitionKeysNum);
+                for (Map.Entry<String, String> entry : partitionSpec.entrySet()) {
+                    String name = entry.getKey();
+                    Object value;
+                    try {
+                        value =
+                                partitionValue(
+                                        entry.getValue(), partitionType.getField(name).type());
+                    } catch (IllegalArgumentException | DateTimeException e) {
+                        LOG.warn("Skipping unparseable partition directory {}.", dir, e);
+                        return emptyList();
+                    }
+                    row.setField(partitionType.getFieldNames().indexOf(name), value);
+                }
+                if (!prefixFilter.test(row)) {
+                    return emptyList();
+                }
+            }
+        }
+
+        if (level == 0) {
+            List<FileStatus> dirs = tryBestListingDirs(dir);
+            if (dirs.isEmpty()) {
+                try {
+                    if (fileIO.getFileStatus(dir).isDir()) {
+                        return Collections.singletonList(dir);
+                    }
+                } catch (IOException e) {
+                    LOG.debug("Failed to check directory {}, skip it.", dir, e);
+                }
+            }
+            return filterDirs(dirs, p -> p.getName().startsWith(BUCKET_PATH_PREFIX));
+        }
+
+        String partitionKey = table.partitionKeys().get(partitionKeysNum - level);
+        if (partitionEqualValues.containsKey(partitionKey)) {
+            String value = partitionEqualValues.get(partitionKey);
+            LinkedHashMap<String, String> nextSpec = new LinkedHashMap<>(partitionSpec);
+            nextSpec.put(partitionKey, value);
+            LinkedHashMap<String, String> pathSpec = new LinkedHashMap<>();
+            pathSpec.put(partitionKey, value);
+            return listPartitionFileDirs(
+                    new Path(dir, PartitionPathUtils.generatePartitionPath(pathSpec)),
+                    level - 1,
+                    nextSpec);
+        }
+
+        List<Path> result = new ArrayList<>();
+        for (FileStatus status : tryBestListingDirs(dir)) {
+            if (!status.isDir()) {
+                continue;
+            }
+            String name = status.getPath().getName();
+            int separator = name.indexOf('=');
+            if (separator <= 0
+                    || !partitionKey.equals(
+                            PartitionPathUtils.unescapePathName(name.substring(0, separator)))) {
+                continue;
+            }
+            LinkedHashMap<String, String> nextSpec = new LinkedHashMap<>(partitionSpec);
+            nextSpec.put(
+                    partitionKey,
+                    PartitionPathUtils.unescapePathName(name.substring(separator + 1)));
+            result.addAll(listPartitionFileDirs(status.getPath(), level - 1, nextSpec));
+        }
+        return result;
+    }
+
+    private Object partitionValue(String value, DataType type) {
+        if (table.coreOptions().partitionDefaultName().equals(value)) {
+            return null;
+        }
+        if (table.coreOptions().legacyPartitionName()) {
+            switch (type.getTypeRoot()) {
+                case DATE:
+                case TIME_WITHOUT_TIME_ZONE:
+                    return Integer.parseInt(value);
+                case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                    // Legacy names use Timestamp.toString(), which formats the UTC value.
+                    return DateTimeUtils.parseTimestampData(
+                            value, DataTypeChecks.getPrecision(type));
+                default:
+                    break;
+            }
+        }
+        return castFromString(value, type);
     }
 
     private List<Path> filterDirs(List<FileStatus> statuses, Predicate<Path> filter) {
