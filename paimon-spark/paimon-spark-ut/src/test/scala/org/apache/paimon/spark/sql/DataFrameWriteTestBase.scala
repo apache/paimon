@@ -21,8 +21,8 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.utils.ExceptionUtils
 
-import org.apache.spark.SparkConf
-import org.apache.spark.sql.Row
+import org.apache.spark.{SparkConf, SparkThrowable}
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.types.{DecimalType, StructType}
 import org.junit.jupiter.api.Assertions
 
@@ -46,7 +46,15 @@ abstract class DataFrameWriteTestBase extends PaimonSparkTestBase {
         withSparkSQLConf("spark.sql.ansi.enabled" -> ansi) {
           withSparkSQLConf("spark.sql.storeAssignmentPolicy" -> "ANSI") {
             val error = intercept[Exception](sql(overflow))
-            assert(ExceptionUtils.findThrowable(error, classOf[ArithmeticException]).isPresent)
+            val overflowError =
+              ExceptionUtils.findThrowable(error, classOf[ArithmeticException]).get()
+            if (gteqSpark3_4) {
+              assert(
+                overflowError
+                  .asInstanceOf[SparkThrowable]
+                  .getErrorClass == "CAST_OVERFLOW_IN_TABLE_INSERT")
+              assert(overflowError.getMessage.contains("amount"))
+            }
             checkAnswer(sql("SELECT * FROM t"), Seq.empty[Row])
             sql("INSERT INTO t VALUES (CAST(99999.99 AS DECIMAL(17,2)))")
           }
@@ -56,10 +64,13 @@ abstract class DataFrameWriteTestBase extends PaimonSparkTestBase {
           }
 
           withSparkSQLConf("spark.sql.storeAssignmentPolicy" -> "STRICT") {
-            val error = intercept[IllegalArgumentException] {
+            val error = intercept[AnalysisException] {
               sql("INSERT INTO t VALUES (CAST(1.00 AS DECIMAL(17,2)))")
             }
-            assert(error.getMessage.contains("Cannot safely cast"))
+            if (gteqSpark3_5) {
+              assert(error.getErrorClass == "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST")
+            }
+            assert(error.getMessage.contains("amount"))
             sql("INSERT INTO t VALUES (CAST(-1.00 AS DECIMAL(3,2))), (CAST(NULL AS DECIMAL(3,2)))")
           }
           checkAnswer(

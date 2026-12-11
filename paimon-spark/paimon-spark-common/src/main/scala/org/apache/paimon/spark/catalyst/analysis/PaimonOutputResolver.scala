@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, CharVarcharUtils}
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.sql.types._
 
@@ -257,7 +257,7 @@ object PaimonOutputResolver extends SQLConfHelper {
           behavior,
           colPath)
       case _ =>
-        checkField(input, expected, colPath)
+        checkField(tableName, input, expected, colPath)
     }
   }
 
@@ -422,6 +422,7 @@ object PaimonOutputResolver extends SQLConfHelper {
   }
 
   private def checkField(
+      tableName: String,
       input: NamedExpression,
       expected: Attribute,
       colPath: Seq[String]): NamedExpression = {
@@ -434,7 +435,7 @@ object PaimonOutputResolver extends SQLConfHelper {
     val casted = if (input.dataType == attrTypeWithoutCharVarchar) {
       input
     } else {
-      addCast(input, attrTypeWithoutCharVarchar, colPath)
+      addCast(tableName, input, attrTypeWithoutCharVarchar, colPath)
     }
     val withStrLenCheck = if (conf.charVarcharAsString || !attrTypeHasCharVarchar) {
       casted
@@ -456,24 +457,32 @@ object PaimonOutputResolver extends SQLConfHelper {
     }
   }
 
-  private def addCast(expr: Expression, dataType: DataType, colPath: Seq[String]): Expression = {
-    val ansiEnabled = (expr.dataType, dataType) match {
-      case (from: DecimalType, to: DecimalType) =>
-        conf.storeAssignmentPolicy match {
-          case StoreAssignmentPolicy.ANSI => true
-          case StoreAssignmentPolicy.LEGACY => false
-          case StoreAssignmentPolicy.STRICT =>
-            require(
-              Cast.canUpCast(from, to),
-              s"Cannot safely cast `${colPath.mkString(".")}` from ${from.sql} to ${to.sql} " +
-                "under the STRICT store assignment policy.")
-            conf.ansiEnabled
-        }
-      case _ => conf.ansiEnabled
+  private def addCast(
+      tableName: String,
+      expr: Expression,
+      dataType: DataType,
+      colPath: Seq[String]): Expression = {
+    def cast(ansi: Boolean): Cast = {
+      val result = Compatibility.cast(expr, dataType, Option(conf.sessionLocalTimeZone), ansi)
+      result.setTagValue(Compatibility.castByTableInsertionTag, ())
+      result
     }
-    val cast = Compatibility.cast(expr, dataType, Option(conf.sessionLocalTimeZone), ansiEnabled)
-    cast.setTagValue(Compatibility.castByTableInsertionTag, ())
-    cast
+
+    (expr.dataType, dataType) match {
+      case (from: DecimalType, to: DecimalType) =>
+        val column = colPath.map(quoteIfNeeded).mkString(".")
+        conf.storeAssignmentPolicy match {
+          case StoreAssignmentPolicy.ANSI =>
+            Compatibility.checkCastOverflowInTableInsert(cast(ansi = true), column)
+          case StoreAssignmentPolicy.LEGACY => cast(ansi = false)
+          case StoreAssignmentPolicy.STRICT =>
+            if (!Cast.canUpCast(from, to)) {
+              throw Compatibility.cannotSafelyCast(tableName, column, from.sql, to.sql)
+            }
+            cast(conf.ansiEnabled)
+        }
+      case _ => cast(conf.ansiEnabled)
+    }
   }
 
   private def nullFill(expected: Attribute): NamedExpression = {
