@@ -54,10 +54,11 @@ case class PaimonAnalyzeTableColumnCommand(
     val relation = DataSourceV2Relation.create(v2Table, Some(catalog), Some(identifier))
     val attributes = getColumnsToAnalyze(relation)
 
-    // Stamp the snapshot the analysis actually reads: with travel options on the table the scan
-    // resolves a historical snapshot, and statistics stamped with the head would claim to cover
-    // a snapshot they do not describe.
-    val currentSnapshot = TimeTravelUtil.tryTravelOrLatest(table)
+    // Resolve the snapshot the way the analysis scan does, by startup mode: explicit latest modes
+    // read the head even with travel options set, and the stamp must follow what is analyzed.
+    // Coverage is recorded so a narrowed analysis (for example a single bucket) cannot pose as
+    // whole-snapshot statistics later.
+    val currentSnapshot = TimeTravelUtil.batchScanSnapshot(table)
     if (currentSnapshot == null) {
       return Seq.empty[Row]
     }
@@ -89,7 +90,8 @@ case class PaimonAnalyzeTableColumnCommand(
       currentSnapshot.schemaId(),
       mergedRecordCount,
       mergedRecordSize,
-      colStatsMap)
+      colStatsMap,
+      table.coreOptions().scanBucket() == null)
 
     // commit stats
     val commit = table.newBatchWriteBuilder().newCommit()

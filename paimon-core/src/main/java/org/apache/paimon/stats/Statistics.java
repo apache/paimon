@@ -61,6 +61,9 @@ public class Statistics {
     private static final String FIELD_MERGED_RECORD_COUNT = "mergedRecordCount";
     private static final String FIELD_MERGED_RECORD_SIZE = "mergedRecordSize";
     private static final String FIELD_COL_STATS = "colStats";
+    // Whether the analysis read the whole snapshot, not a narrowed scan such as a single bucket;
+    // absent in older files means unknown
+    private static final String FIELD_WHOLE_SNAPSHOT = "wholeSnapshot";
 
     @JsonProperty(FIELD_SNAPSHOT_ID)
     private final long snapshotId;
@@ -79,23 +82,44 @@ public class Statistics {
     @JsonProperty(FIELD_COL_STATS)
     private final Map<String, ColStats<?>> colStats;
 
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonProperty(FIELD_WHOLE_SNAPSHOT)
+    private final @Nullable Boolean wholeSnapshot;
+
     @JsonCreator
     public Statistics(
             @JsonProperty(FIELD_SNAPSHOT_ID) long snapshotId,
             @JsonProperty(FIELD_SCHEMA_ID) long schemaId,
             @JsonProperty(FIELD_MERGED_RECORD_COUNT) @Nullable Long mergedRecordCount,
             @JsonProperty(FIELD_MERGED_RECORD_SIZE) @Nullable Long mergedRecordSize,
-            @JsonProperty(FIELD_COL_STATS) Map<String, ColStats<?>> colStats) {
+            @JsonProperty(FIELD_COL_STATS) Map<String, ColStats<?>> colStats,
+            @JsonProperty(FIELD_WHOLE_SNAPSHOT) @Nullable Boolean wholeSnapshot) {
         this.snapshotId = snapshotId;
         this.schemaId = schemaId;
         this.mergedRecordCount = mergedRecordCount;
         this.mergedRecordSize = mergedRecordSize;
         this.colStats = colStats;
+        this.wholeSnapshot = wholeSnapshot;
     }
 
     public Statistics(
             long snapshotId, long schemaId, Long mergedRecordCount, Long mergedRecordSize) {
-        this(snapshotId, schemaId, mergedRecordCount, mergedRecordSize, Collections.emptyMap());
+        this(
+                snapshotId,
+                schemaId,
+                mergedRecordCount,
+                mergedRecordSize,
+                Collections.emptyMap(),
+                null);
+    }
+
+    public Statistics(
+            long snapshotId,
+            long schemaId,
+            Long mergedRecordCount,
+            Long mergedRecordSize,
+            Map<String, ColStats<?>> colStats) {
+        this(snapshotId, schemaId, mergedRecordCount, mergedRecordSize, colStats, null);
     }
 
     public long snapshotId() {
@@ -116,6 +140,14 @@ public class Statistics {
 
     public Map<String, ColStats<?>> colStats() {
         return colStats;
+    }
+
+    /**
+     * Whether the analysis read the whole snapshot it is stamped with; {@code null} means the
+     * writer did not record coverage, and {@code false} means the analysis was narrowed.
+     */
+    public @Nullable Boolean wholeSnapshot() {
+        return wholeSnapshot;
     }
 
     public void serializeFieldsToString(TableSchema schema) {
@@ -190,12 +222,14 @@ public class Statistics {
                 && schemaId == stats.schemaId
                 && Objects.equals(mergedRecordCount, stats.mergedRecordCount)
                 && Objects.equals(mergedRecordSize, stats.mergedRecordSize)
-                && Objects.equals(colStats, stats.colStats);
+                && Objects.equals(colStats, stats.colStats)
+                && Objects.equals(wholeSnapshot, stats.wholeSnapshot);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(snapshotId, schemaId, mergedRecordCount, mergedRecordSize, colStats);
+        return Objects.hash(
+                snapshotId, schemaId, mergedRecordCount, mergedRecordSize, colStats, wholeSnapshot);
     }
 
     @Override

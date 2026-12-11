@@ -78,6 +78,19 @@ public class TimeTravelUtil {
         return tryTravelToSnapshot(table).orElseGet(() -> table.latestSnapshot().orElse(null));
     }
 
+    /**
+     * The snapshot a batch scan of this table resolves: explicit latest modes take the head
+     * directly, so travel options bound only what statistics describe and cannot move the scan.
+     */
+    @Nullable
+    public static Snapshot batchScanSnapshot(FileStoreTable table) {
+        CoreOptions.StartupMode mode = table.coreOptions().startupMode();
+        if (mode == CoreOptions.StartupMode.LATEST || mode == CoreOptions.StartupMode.LATEST_FULL) {
+            return table.latestSnapshot().orElse(null);
+        }
+        return tryTravelOrLatest(table);
+    }
+
     public static Optional<Snapshot> tryTravelToSnapshot(FileStoreTable table) {
         return tryTravelToSnapshot(
                 table.coreOptions().toConfiguration(), table.snapshotManager(), table.tagManager());

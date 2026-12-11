@@ -238,12 +238,18 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     val tableRowCount =
       if (
         snapshot != null && canUseTableRowCount && paimonStats.isPresent &&
-        analyzedSnapshotStats(snapshot, paimonStats.get)
+        analyzedSnapshotStats(snapshot, paimonStats.get) &&
+        nullCheckedDataFieldsHaveNoNulls(paimonStats.get)
       ) {
         tableRowCountOf(paimonStats.get)
       } else {
         OptionalLong.empty()
       }
+    // A read protection tag is created while planning splits; with deferred planning it would
+    // appear only at execution, after the pinned snapshot's files may have been expired.
+    if (coreOptions.scanPlanAutoTagTimeRetained() != null) {
+      inputSplits
+    }
     PaimonStatistics(
       () => inputSplits,
       SparkTypeUtils.toPaimonRowType(readSchema()),
@@ -254,21 +260,18 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
 
   // The statistics file is attached by the ANALYZE commit, but a write racing that ANALYZE lands
   // between the statistics computation and the commit, so the count is exact only when the
-  // statistics cover the analyzed data snapshot, one commit below.
+  // statistics cover the analyzed data snapshot, one commit below, and cover it entirely: a
+  // narrowed analysis (for example a single bucket) still produces that relationship.
   private def analyzedSnapshotStats(snapshot: Snapshot, stats: TableStats): Boolean = {
-    snapshot.commitKind() == Snapshot.CommitKind.ANALYZE && stats.snapshotId() == snapshot.id() - 1
+    snapshot.commitKind() == Snapshot.CommitKind.ANALYZE &&
+    stats.snapshotId() == snapshot.id() - 1 &&
+    java.lang.Boolean.TRUE.equals(stats.wholeSnapshot())
   }
 
-  // One snapshot resolution per scan instance, shared with split planning. Explicit latest modes
-  // resolve the latest snapshot directly: travel options bound what statistics describe, but a
-  // latest scan still reads the head, so they must not move the snapshot resolution either.
+  // One snapshot resolution per scan instance, shared with split planning and resolved the way
+  // the scan itself resolves: explicit latest modes take the head even with travel options set.
   @transient private lazy val scanSnapshot: Snapshot = table match {
-    case fileStoreTable: FileStoreTable =>
-      if (isLatestBatchMode) {
-        fileStoreTable.latestSnapshot().orElse(null)
-      } else {
-        TimeTravelUtil.tryTravelOrLatest(fileStoreTable)
-      }
+    case fileStoreTable: FileStoreTable => TimeTravelUtil.batchScanSnapshot(fileStoreTable)
     case _ => null
   }
 
@@ -327,6 +330,26 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     pushedDataFilters.forall(isNullCheck) &&
     nullCheckedPartitionFields.exists(_.size <= 1)
   }
+
+  // An all-null file is skipped by a null check on its column, so the whole-table count is safe
+  // for data-column null checks only when those columns have no nulls anywhere; otherwise the
+  // planned splits see fewer rows than the statistics report.
+  private def nullCheckedDataFieldsHaveNoNulls(stats: TableStats): Boolean = {
+    val fields = nullCheckedDataFields
+    fields.isEmpty || fields.forall {
+      field =>
+        val colStats = stats.colStats().get(field)
+        colStats != null && colStats.nullCount().isPresent && colStats.nullCount().getAsLong == 0
+    }
+  }
+
+  private def nullCheckedDataFields: Set[String] =
+    pushedDataFilters.toSeq
+      .flatMap(PredicateBuilder.splitAnd(_).asScala)
+      .collect {
+        case leaf: LeafPredicate if isNotNullLeaf(leaf) => leaf.fieldRefOptional().get().name()
+      }
+      .toSet
 
   // The row count describes only a full read of one snapshot; these modes and options narrow or
   // reinterpret the scan, and query authorization also hides rows.

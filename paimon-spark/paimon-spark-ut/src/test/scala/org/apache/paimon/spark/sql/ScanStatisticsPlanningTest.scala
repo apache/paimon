@@ -21,6 +21,7 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.data.{BinaryString, GenericRow}
 import org.apache.paimon.manifest.ManifestCommittable
+import org.apache.paimon.options.ExpireConfig
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, TopN}
 import org.apache.paimon.schema.TableSchema
@@ -29,6 +30,7 @@ import org.apache.paimon.spark.read.BaseScan
 import org.apache.paimon.table.{DelegatedFileStoreTable, FileStoreTable}
 import org.apache.paimon.table.sink.TableCommitImpl
 import org.apache.paimon.table.source.{ReadBuilder, StreamTableScan, TableRead, TableScan}
+import org.apache.paimon.tag.BatchReadTagCreator
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.{Filter, Range, RowRangeIndex}
 
@@ -37,6 +39,7 @@ import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPred
 import org.apache.spark.sql.connector.read.SupportsReportStatistics
 import org.apache.spark.sql.types.{DataType, IntegerType}
 
+import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters._
@@ -277,6 +280,92 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
 
     // Statistics from the historical analysis must not pose as full-table statistics.
     assert(scan.estimateStatistics().numRows().getAsLong == 2L)
+  }
+
+  test("analyze follows the batch scan mode over travel options") {
+    sql("CREATE TABLE T (a INT, b INT, p STRING) USING PAIMON PARTITIONED BY (p)")
+    val table = loadTable("T")
+    (1 to 4).foreach {
+      i =>
+        val builder = table.newBatchWriteBuilder()
+        val write = builder.newWrite()
+        val commit = builder.newCommit().asInstanceOf[TableCommitImpl]
+        try {
+          write.write(
+            GenericRow.of(Int.box(i), Int.box(i * 10), BinaryString.fromString(s"p${i % 2}")))
+          commit.commit(new ManifestCommittable(i, Long.box(i * 100L), write.prepareCommit()))
+        } finally {
+          try commit.close()
+          finally write.close()
+        }
+    }
+    // The analysis scan reads the latest snapshot in an explicit latest mode, and the row-count
+    // check inside the command must not compare those rows against a travelled snapshot.
+    sql("ALTER TABLE T SET TBLPROPERTIES ('scan.mode'='latest', 'scan.watermark'='150')")
+    sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+    val scan = new PaimonScanBuilder(loadTable("T")).build().asInstanceOf[BaseScan]
+
+    assert(scan.estimateStatistics().numRows().getAsLong == 4L)
+  }
+
+  test("a read-protected scan plans its splits before statistics are returned") {
+    sql("""
+          |CREATE TABLE T (a INT, b STRING)
+          |TBLPROPERTIES ('scan.plan-auto-tag-for-read.time-retained' = '1 h')
+          |""".stripMargin)
+    sql("INSERT INTO T VALUES (1, 'v1'), (2, 'v2')")
+    sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+    val table = loadTable("T")
+    val scan = new PaimonScanBuilder(table).build().asInstanceOf[BaseScan]
+
+    assert(scan.estimateStatistics().numRows().getAsLong == 2L)
+    val tags = table.tagManager().allTagNames().asScala.map(_.toString)
+    assert(tags.exists(BatchReadTagCreator.isBatchReadTag), "no protection tag after planning")
+
+    // With the tag in place, expiring everything but the latest must not lose the pinned files.
+    sql("INSERT OVERWRITE T VALUES (3, 'v3')")
+    loadTable("T")
+      .newExpireSnapshots()
+      .config(
+        ExpireConfig
+          .builder()
+          .snapshotMaxDeletes(Integer.MAX_VALUE)
+          .snapshotRetainMax(1)
+          .snapshotRetainMin(1)
+          .snapshotTimeRetain(Duration.ZERO)
+          .build())
+      .expire()
+
+    assert(scan.inputSplits.map(_.rowCount()).sum == 2L)
+  }
+
+  test("a single-bucket analysis cannot pose as whole-snapshot statistics") {
+    sql("""
+          |CREATE TABLE T (a INT, b INT, p STRING) USING PAIMON PARTITIONED BY (p)
+          |TBLPROPERTIES ('primary-key' = 'a', 'bucket' = '2')
+          |""".stripMargin)
+    sql("INSERT INTO T VALUES (1, 10, 'p0'), (2, 20, 'p1'), (3, 30, 'p0')")
+    sql("ALTER TABLE T SET TBLPROPERTIES ('scan.bucket' = '0')")
+    sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+    sql("ALTER TABLE T UNSET TBLPROPERTIES ('scan.bucket')")
+    val scan = new PaimonScanBuilder(loadTable("T")).build().asInstanceOf[BaseScan]
+
+    // A bucket-narrowed analysis covers only part of the snapshot, so the split-based row count
+    // applies instead of the analyzed count.
+    assert(scan.estimateStatistics().numRows().getAsLong == scan.inputSplits.map(_.rowCount()).sum)
+  }
+
+  test("a data-column null check falls back when the column has nulls") {
+    sql("CREATE TABLE T (a INT, b STRING) USING PAIMON")
+    // One all-null file and one non-null file.
+    sql("INSERT INTO T VALUES (CAST(NULL AS INT), 'n1'), (CAST(NULL AS INT), 'n2')")
+    sql("INSERT INTO T VALUES (1, 'v1')")
+    sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+    val (scan, _) =
+      buildScan(loadTable("T"), Array(new SparkPredicate("IS_NOT_NULL", Array(intColumn("a")))))
+
+    // The all-null file is skipped by the null check, so only the split-based count is safe.
+    assert(scan.estimateStatistics().numRows().getAsLong == 1L)
   }
 
   test("estimateStatistics with ANALYZE statistics reports without planning splits") {
