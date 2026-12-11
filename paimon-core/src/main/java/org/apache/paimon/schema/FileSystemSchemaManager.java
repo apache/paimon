@@ -24,11 +24,14 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.SchemaModification;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.BranchManager;
 import org.apache.paimon.utils.ChangelogManager;
+import org.apache.paimon.utils.ExceptionUtils;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TagManager;
@@ -49,6 +52,7 @@ import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
 import static org.apache.paimon.schema.ColumnDirectiveUtils.applyDirectives;
 import static org.apache.paimon.utils.FileUtils.listVersionedFiles;
@@ -208,9 +212,9 @@ public class FileSystemSchemaManager implements SchemaManager {
     /**
      * Update {@link SchemaChange}s, optionally reusing the latest schema if it is unchanged.
      *
-     * @param allowSchemaReuse whether an unchanged result can reuse the latest schema version.
-     *     Callers that may roll back their schema commit must disable reuse so that each ALTER has
-     *     its own version to delete.
+     * @param allowSchemaReuse whether an unchanged result can reuse the latest schema version or an
+     *     identical persisted schema can acknowledge an uncertain write. Callers that may roll back
+     *     their schema commit must disable reuse so that each ALTER has its own version to delete.
      */
     public TableSchema commitChanges(List<SchemaChange> changes, boolean allowSchemaReuse)
             throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
@@ -248,7 +252,10 @@ public class FileSystemSchemaManager implements SchemaManager {
                 return oldTableSchema;
             }
             try {
-                boolean success = commit(newTableSchema);
+                boolean success =
+                        allowSchemaReuse
+                                ? commitOrVerifySchema(newTableSchema)
+                                : commit(newTableSchema);
                 if (success) {
                     return newTableSchema;
                 }
@@ -256,6 +263,33 @@ public class FileSystemSchemaManager implements SchemaManager {
                 throw new RuntimeException(e);
             }
         }
+    }
+
+    private boolean commitOrVerifySchema(TableSchema newSchema) throws Exception {
+        IOException writeFailure = null;
+        try {
+            if (commit(newSchema)) {
+                return true;
+            }
+        } catch (IOException e) {
+            writeFailure = e;
+        }
+
+        // A conditional retry can reject a key that this attempt already published.
+        try (SeekableInputStream input = fileIO.newInputStream(toSchemaPath(newSchema.id()))) {
+            if (Arrays.equals(
+                    newSchema.toString().getBytes(UTF_8), IOUtils.readFully(input, false))) {
+                return true;
+            }
+        } catch (FileNotFoundException ignored) {
+            // The attempted schema may not have been published.
+        } catch (IOException readFailure) {
+            throw ExceptionUtils.firstOrSuppressed(readFailure, writeFailure);
+        }
+        if (writeFailure != null) {
+            throw writeFailure;
+        }
+        return false;
     }
 
     /**
