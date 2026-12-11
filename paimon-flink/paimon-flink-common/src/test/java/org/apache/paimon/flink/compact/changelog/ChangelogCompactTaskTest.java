@@ -25,6 +25,8 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.PositionOutputStream;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
@@ -45,6 +47,8 @@ import org.apache.paimon.utils.CloseableIterator;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -60,6 +64,11 @@ import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
 
 /** Tests for {@link ChangelogCompactTask}. */
 public class ChangelogCompactTaskTest {
@@ -215,18 +224,10 @@ public class ChangelogCompactTaskTest {
         assertThat(actual).hasSameElementsAs(expected);
     }
 
-    @Test
-    public void testRenameReturnsFalse() throws Exception {
-        testRenameFailure(false);
-    }
-
-    @Test
-    public void testRenameTargetExists() throws Exception {
-        testRenameFailure(true);
-    }
-
-    private void testRenameFailure(boolean targetExists) throws Exception {
-        FailingRenameFileIO fileIO = new FailingRenameFileIO(targetExists);
+    @ParameterizedTest
+    @EnumSource(FailureMode.class)
+    public void testFailureAndRetry(FailureMode mode) throws Exception {
+        FailingFileIO fileIO = new FailingFileIO(mode);
         try (FileSystemCatalog catalog =
                 new FileSystemCatalog(fileIO, new Path(tempDir.toString()))) {
             catalog.createDatabase("default", false);
@@ -264,11 +265,13 @@ public class ChangelogCompactTaskTest {
             }
             assertThat(files).hasSize(1);
             assertThat(files.get(0)).hasSize(2);
-            long expectedSize = files.get(0).stream().mapToLong(DataFileMeta::fileSize).sum();
             DataFilePathFactory pathFactory =
                     table.store().pathFactory().createDataFilePathFactory(BinaryRow.EMPTY_ROW, 0);
-            for (DataFileMeta file : files.get(0)) {
-                assertThat(fileIO.exists(pathFactory.toPath(file))).isTrue();
+            List<Path> inputs =
+                    files.get(0).stream().map(pathFactory::toPath).collect(Collectors.toList());
+            fileIO.failingReadPath = inputs.get(1);
+            for (Path input : inputs) {
+                assertThat(fileIO.exists(input)).isTrue();
             }
 
             ChangelogCompactTask task =
@@ -276,34 +279,120 @@ public class ChangelogCompactTaskTest {
                             1, BinaryRow.EMPTY_ROW, 1, files, Collections.emptyMap());
             ExecutorService executor = Executors.newSingleThreadExecutor();
             try {
-                assertThatThrownBy(() -> task.doCompact(table, executor, MemorySize.ofMebiBytes(1)))
-                        .isInstanceOf(IOException.class)
-                        .hasMessageContaining(fileIO.source.toString())
-                        .hasMessageContaining(fileIO.target.toString());
+                Throwable thrown =
+                        catchThrowable(
+                                () -> task.doCompact(table, executor, MemorySize.ofMebiBytes(1)));
+                assertThat(thrown).isInstanceOf(IOException.class);
+                if (mode == FailureMode.FALSE || mode == FailureMode.TARGET_EXISTS) {
+                    assertThat(thrown)
+                            .hasMessageContaining(fileIO.source.toString())
+                            .hasMessageContaining(fileIO.target.toString());
+                } else {
+                    assertThat(thrown).isSameAs(fileIO.failure);
+                }
+                assertThat(fileIO.source).isNotNull();
+                assertThat(fileIO.outputClosed).isTrue();
+                assertThat(fileIO.exists(fileIO.source)).isFalse();
+                for (Path input : inputs) {
+                    assertThat(fileIO.exists(input)).isTrue();
+                }
+                Path failedTarget = fileIO.target;
+                if (failedTarget != null) {
+                    assertThat(fileIO.exists(failedTarget))
+                            .isEqualTo(mode == FailureMode.TARGET_EXISTS);
+                }
+                if (mode == FailureMode.TARGET_EXISTS) {
+                    assertThat(fileIO.readFileUtf8(failedTarget)).isEqualTo("existing changelog");
+                }
+
+                fileIO.failing = false;
+                List<CommitMessage> messages =
+                        task.doCompact(table, executor, MemorySize.ofMebiBytes(1)).stream()
+                                .map(c -> (CommitMessageImpl) c.commitMessage())
+                                .collect(Collectors.toList());
+                assertThat(messages).hasSize(1);
+                for (Path input : inputs) {
+                    assertThat(fileIO.exists(input)).isFalse();
+                }
+                if (mode == FailureMode.TARGET_EXISTS) {
+                    assertThat(fileIO.readFileUtf8(failedTarget)).isEqualTo("existing changelog");
+                }
+                try (TableCommitImpl commit = table.newCommit("test")) {
+                    commit.commit(messages);
+                }
+                List<String> actual = new ArrayList<>();
+                StreamDataTableScan scan = table.newStreamScan();
+                scan.restore(1L);
+                try (CloseableIterator<InternalRow> rows =
+                        new RecordReaderIterator<>(table.newRead().createReader(scan.plan()))) {
+                    while (rows.hasNext()) {
+                        InternalRow row = rows.next();
+                        actual.add(row.getInt(0) + "," + row.getInt(1));
+                    }
+                }
+                assertThat(actual).containsExactlyInAnyOrder("0,0", "1,10");
             } finally {
                 executor.shutdownNow();
-            }
-
-            assertThat(fileIO.exists(fileIO.source)).isTrue();
-            assertThat(fileIO.getFileSize(fileIO.source)).isEqualTo(expectedSize);
-            assertThat(fileIO.exists(fileIO.target)).isEqualTo(targetExists);
-            if (targetExists) {
-                assertThat(fileIO.readFileUtf8(fileIO.target)).isEqualTo("existing changelog");
-            }
-            for (DataFileMeta file : files.get(0)) {
-                assertThat(fileIO.exists(pathFactory.toPath(file))).isFalse();
             }
         }
     }
 
-    private static class FailingRenameFileIO extends LocalFileIO {
+    private enum FailureMode {
+        FALSE,
+        TARGET_EXISTS,
+        RENAME,
+        READ,
+        WRITE,
+        CLOSE
+    }
 
-        private final boolean targetExists;
+    private static class FailingFileIO extends LocalFileIO {
+
+        private final FailureMode mode;
+        private final IOException failure = new IOException("Injected failure");
+        private boolean failing = true;
+        private Path failingReadPath;
         private Path source;
         private Path target;
+        private boolean outputClosed;
 
-        private FailingRenameFileIO(boolean targetExists) {
-            this.targetExists = targetExists;
+        private FailingFileIO(FailureMode mode) {
+            this.mode = mode;
+        }
+
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            if (failing && mode == FailureMode.READ && path.equals(failingReadPath)) {
+                throw failure;
+            }
+            return super.newInputStream(path);
+        }
+
+        @Override
+        public PositionOutputStream newOutputStream(Path path, boolean overwrite)
+                throws IOException {
+            PositionOutputStream out = super.newOutputStream(path, overwrite);
+            if (!path.getName().startsWith("tmp-compacted-changelog-")) {
+                return out;
+            }
+            source = path;
+            outputClosed = false;
+            PositionOutputStream tracked = spy(out);
+            if (failing && mode == FailureMode.WRITE) {
+                doThrow(failure).when(tracked).write(any(byte[].class));
+            }
+            doAnswer(
+                            invocation -> {
+                                invocation.callRealMethod();
+                                outputClosed = true;
+                                if (failing && mode == FailureMode.CLOSE) {
+                                    throw failure;
+                                }
+                                return null;
+                            })
+                    .when(tracked)
+                    .close();
+            return tracked;
         }
 
         @Override
@@ -311,13 +400,17 @@ public class ChangelogCompactTaskTest {
             if (!src.getName().startsWith("tmp-compacted-changelog-")) {
                 return super.rename(src, dst);
             }
-            source = src;
             target = dst;
-            if (targetExists) {
-                overwriteFileUtf8(dst, "existing changelog");
-                return super.rename(src, dst);
+            if (failing && mode == FailureMode.RENAME) {
+                throw failure;
             }
-            return false;
+            if (failing && mode == FailureMode.FALSE) {
+                return false;
+            }
+            if (failing && mode == FailureMode.TARGET_EXISTS) {
+                writeFile(dst, "existing changelog", false);
+            }
+            return super.rename(src, dst);
         }
     }
 }
