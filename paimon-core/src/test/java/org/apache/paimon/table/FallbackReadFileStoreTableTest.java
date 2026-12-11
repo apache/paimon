@@ -1234,6 +1234,8 @@ public class FallbackReadFileStoreTableTest {
         Options options = new Options(main.options());
         options.set(CoreOptions.CHAIN_TABLE_ENABLED, true);
         options.set(CoreOptions.CHAIN_TABLE_FALLBACK_LAST_ENABLED, true);
+        options.set(CoreOptions.SCAN_FALLBACK_SNAPSHOT_BRANCH, "snapshot");
+        options.set(CoreOptions.SCAN_FALLBACK_DELTA_BRANCH, "delta");
         return new ChainTableFileStoreTable(
                 main.copy(options.toMap()), new ChainGroupReadTable(snapshot, delta));
     }
@@ -1244,6 +1246,11 @@ public class FallbackReadFileStoreTableTest {
         options.set(CoreOptions.DATA_EVOLUTION_ENABLED, false);
         options.set(CoreOptions.ROW_TRACKING_ENABLED, false);
         options.set(CoreOptions.BUCKET, 1);
+        options.set(CoreOptions.SEQUENCE_FIELD, "a");
+        options.set(CoreOptions.PARTITION_TIMESTAMP_PATTERN, "$pt");
+        options.set(CoreOptions.PARTITION_TIMESTAMP_FORMATTER, "yyyyMMdd");
+        options.set(CoreOptions.SCAN_FALLBACK_SNAPSHOT_BRANCH, "snapshot");
+        options.set(CoreOptions.SCAN_FALLBACK_DELTA_BRANCH, "delta");
         extraOptions.forEach(options::set);
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
@@ -1251,7 +1258,7 @@ public class FallbackReadFileStoreTableTest {
                         new Schema(
                                 ROW_TYPE.getFields(),
                                 Collections.singletonList("pt"),
-                                Collections.singletonList("pt"),
+                                Arrays.asList("pt", "a"),
                                 options.toMap(),
                                 ""));
         return new PrimaryKeyFileStoreTable(fileIO, tablePath, tableSchema);
