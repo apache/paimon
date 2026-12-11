@@ -37,6 +37,7 @@ import org.apache.paimon.reader.DataEvolutionRow;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -457,6 +458,20 @@ public class DataEvolutionFileStoreScanTest {
         assertThat(prune(group, "e1", deletionVectorsEnabled, true))
                 .extracting(e -> e.file().fileName())
                 .containsExactlyInAnyOrder("data-e1-0.vector.avro", "data-e1-2.vector.avro");
+        assertThat(
+                        DataEvolutionFileStoreScan.pruneByReadType(
+                                group,
+                                RowType.of(
+                                        schemas.get(0L).logicalRowType().getField("e1"),
+                                        SpecialFields.SEQUENCE_NUMBER),
+                                Collections.emptySet(),
+                                deletionVectorsEnabled,
+                                true,
+                                entry ->
+                                        fileFieldIds(
+                                                schemas.get(entry.file().schemaId()),
+                                                entry.file())))
+                .containsExactlyElementsOf(group);
 
         // e1 backfilled for [0, 1] and [3, 3] leaves row 2 uncovered, so the group is kept whole.
         ManifestEntry e1Last = singleColumnEntry("data-e1-3.vector.avro", "e1", 5L, 3L, 1L);

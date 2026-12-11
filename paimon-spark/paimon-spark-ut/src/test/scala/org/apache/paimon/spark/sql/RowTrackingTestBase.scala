@@ -42,6 +42,7 @@ import org.apache.spark.sql.catalyst.expressions.{EqualTo, Expression, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{Deduplicate, Join, LogicalPlan, MergeRows, RepartitionByExpression, Sort, SubqueryAlias}
 import org.apache.spark.sql.connector.catalog.SupportsRowLevelOperations
 import org.apache.spark.sql.connector.metric.CustomTaskMetric
+import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
@@ -1212,6 +1213,53 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
         checkAnswer(
           sql("SELECT id, x, embedding[0] FROM t"),
           Seq(first, Row(1, 0, null), Row(2, 0, 2.0f), Row(3, 0, 3.0f)))
+      }
+    }
+  }
+
+  test("Data Evolution: vector-only delta keeps sequence metadata and pushed counts") {
+    withTable("t") {
+      sql("""
+            |CREATE TABLE t (id INT) TBLPROPERTIES (
+            |  'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true',
+            |  'vector.file.format' = 'parquet')
+            |""".stripMargin)
+      sql("INSERT INTO t SELECT /*+ REPARTITION(1) */ CAST(id AS INT) FROM range(0, 4)")
+      paimonCatalog.alterTable(
+        Identifier.create(dbName0, "t"),
+        Seq(
+          SchemaChange.addColumn("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT())),
+          SchemaChange.addColumn("embedding_v2", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+        ).asJava,
+        false
+      )
+      val start = loadTable("t").latestSnapshot().get().id()
+      backfillVectors(loadTable("t"), "embedding", 0L, Seq(10f, 11f, 12f))
+      backfillVectors(loadTable("t"), "embedding_v2", 2L, Seq(22f, 23f))
+
+      val delta = spark.read
+        .format("paimon")
+        .option("incremental-between", s"$start,${start + 2}")
+        .option("incremental-between-scan-mode", "delta")
+        .table("t")
+      checkAnswer(
+        delta.selectExpr("_ROW_ID", "_SEQUENCE_NUMBER"),
+        Seq(Row(0L, start + 1), Row(1L, start + 1), Row(2L, start + 2), Row(3L, start + 2)))
+      checkAnswer(
+        delta.selectExpr("_ROW_ID", "_SEQUENCE_NUMBER", "embedding[0]"),
+        Seq(
+          Row(0L, start + 1, 10f),
+          Row(1L, start + 1, 11f),
+          Row(2L, start + 2, 12f),
+          Row(3L, start + 2, null)))
+
+      val count = delta.selectExpr("COUNT(*)")
+      checkAnswer(count, Row(4L))
+      if (gteqSpark3_3) {
+        assert(collect(count.queryExecution.executedPlan) {
+          case scan: LocalTableScanExec => scan
+        }.size == 1)
       }
     }
   }

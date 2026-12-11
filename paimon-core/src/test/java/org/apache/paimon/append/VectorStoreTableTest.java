@@ -62,6 +62,7 @@ import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -607,6 +608,46 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
         assertThat(readRowIds(rowIdsBetween(base, base + 3))).containsExactly(0L, 1L, 2L, 3L);
     }
 
+    @ParameterizedTest
+    @CsvSource({"3, 2", "4, 2", "4, 0"})
+    public void testVectorOnlyDeltaSequenceDoesNotDependOnProjection(
+            int embeddingRows, int v2FirstRowId) throws Exception {
+        createTableWithEmbeddingV2(vectorSchema("json"));
+        long base = getTableDefault().latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("embedding"), vectorRows(embeddingRows, 300));
+        updateVectors(
+                v2FirstRowId,
+                Collections.singletonList("embedding_v2"),
+                vectorRows(4 - v2FirstRowId, 200));
+
+        RowType tableType = getTableDefault().rowType();
+        List<String> expected = new ArrayList<>();
+        for (long id = 0; id < 4; id++) {
+            expected.add(id + "@" + (id < v2FirstRowId ? base + 1 : base + 2));
+        }
+        ReadBuilder builder = rowIdsBetween(base, base + 2);
+        List<RowType> readTypes =
+                Arrays.asList(
+                        RowType.of(SpecialFields.ROW_ID, SpecialFields.SEQUENCE_NUMBER),
+                        RowType.of(
+                                SpecialFields.ROW_ID,
+                                SpecialFields.SEQUENCE_NUMBER,
+                                tableType.getField("embedding")),
+                        RowType.of(
+                                SpecialFields.ROW_ID,
+                                SpecialFields.SEQUENCE_NUMBER,
+                                tableType.getField("embedding_v2")));
+        for (RowType readType : readTypes) {
+            ReadBuilder projected = builder.withReadType(readType);
+            List<String> actual = new ArrayList<>();
+            try (RecordReader<InternalRow> reader =
+                    projected.newRead().createReader(projected.newScan().plan())) {
+                reader.forEachRemaining(row -> actual.add(row.getLong(0) + "@" + row.getLong(1)));
+            }
+            assertThat(actual).as("projection %s", readType).containsExactlyElementsOf(expected);
+        }
+    }
+
     @Test
     public void testIncrementalReadOfVectorOnlyChangesWithAPartialUnreadColumn() throws Exception {
         // embedding covers only rows [2, 3] and is never read; embedding_v2 covers [0, 3].
@@ -723,12 +764,17 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
         }
         assertThat(rowIds).containsExactly(0L, 1L, 2L, 3L);
 
+        TableScan.Plan countPlan = countScan.plan();
         AtomicInteger count = new AtomicInteger();
-        try (RecordReader<InternalRow> reader =
-                countBuilder.newRead().createReader(countScan.plan())) {
+        try (RecordReader<InternalRow> reader = countBuilder.newRead().createReader(countPlan)) {
             reader.forEachRemaining(row -> count.incrementAndGet());
         }
         assertThat(count.get()).isEqualTo(4);
+        assertThat(
+                        countPlan.splits().stream()
+                                .mapToLong(split -> split.mergedRowCount().getAsLong())
+                                .sum())
+                .isEqualTo(4);
     }
 
     @Test

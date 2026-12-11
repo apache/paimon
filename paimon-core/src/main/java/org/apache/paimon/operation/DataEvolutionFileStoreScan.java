@@ -292,7 +292,7 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
      * can emit the right number of NULL-filled rows. A group without a normal file, which delta
      * scans can see, is kept whole unless the files holding read or filter columns cover all of its
      * row ids. This holds only for a group of vector-store files, whose reader plans by row id
-     * range.
+     * range. A sequence-number projection keeps all files that may provide that metadata.
      *
      * <p>If Deletion-Vector is enabled, we always keep the oldest normal file for each group as the
      * anchor file to lookup corresponding Deletion Files. A group without a normal file is then
@@ -342,6 +342,10 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         checkState(
                 hasNormalFile || !deletionVectorsEnabled || (deltaScan && vectorStoreOnly),
                 "A data-evolution row range group must contain a normal (non-blob, non-vector-store) anchor file.");
+        if (vectorStoreOnly && readType.containsField(SpecialFields.SEQUENCE_NUMBER.name())) {
+            // A newer file can supply the sequence number without a projected data field.
+            return group;
+        }
         ManifestEntry anchor =
                 deletionVectorsEnabled && hasNormalFile
                         ? retrieveAnchorFile(group, ManifestEntry::file)
