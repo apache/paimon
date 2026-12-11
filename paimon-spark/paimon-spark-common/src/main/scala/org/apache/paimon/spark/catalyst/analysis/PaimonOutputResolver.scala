@@ -434,8 +434,10 @@ object PaimonOutputResolver extends SQLConfHelper {
     }
     val casted = (input.dataType, attrTypeWithoutCharVarchar) match {
       case (from, to) if from == to => input
-      case (_: DecimalType, targetType: DecimalType) =>
-        resolveDecimalAssignment(tableName, input, targetType, colPath.mkString("."))
+      case (
+            _: NumericType,
+            targetType @ (_: DecimalType | ByteType | ShortType | IntegerType | LongType)) =>
+        resolveNumericAssignment(tableName, input, targetType, colPath.mkString("."))
       case _ => addCast(input, attrTypeWithoutCharVarchar)
     }
     val withStrLenCheck = if (conf.charVarcharAsString || !attrTypeHasCharVarchar) {
@@ -447,10 +449,10 @@ object PaimonOutputResolver extends SQLConfHelper {
     applyColumnMetadata(nullChecked, expected)
   }
 
-  private def resolveDecimalAssignment(
+  private def resolveNumericAssignment(
       tableName: String,
       input: NamedExpression,
-      targetType: DecimalType,
+      targetType: DataType,
       columnName: String): Expression = {
     val source = input.toAttribute
     // Resolve the cast using a nullable target. Paimon checks the actual column's nullability.
