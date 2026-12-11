@@ -79,6 +79,7 @@ import static org.apache.paimon.CoreOptions.DELETION_VECTORS_ENABLED;
 import static org.apache.paimon.CoreOptions.DELETION_VECTORS_MODIFIABLE;
 import static org.apache.paimon.CoreOptions.DISTINCT;
 import static org.apache.paimon.CoreOptions.FIELDS_PREFIX;
+import static org.apache.paimon.CoreOptions.FIELDS_SEPARATOR;
 import static org.apache.paimon.CoreOptions.IGNORE_DELETE;
 import static org.apache.paimon.CoreOptions.IGNORE_RETRACT;
 import static org.apache.paimon.CoreOptions.IGNORE_UPDATE_BEFORE;
@@ -87,6 +88,8 @@ import static org.apache.paimon.CoreOptions.MAP_SHARED_SHREDDING_COLUMN_PLACEMEN
 import static org.apache.paimon.CoreOptions.MAP_SHARED_SHREDDING_MAX_COLUMNS;
 import static org.apache.paimon.CoreOptions.MAP_STORAGE_LAYOUT;
 import static org.apache.paimon.CoreOptions.NESTED_KEY;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP;
 import static org.apache.paimon.CoreOptions.PK_CLUSTERING_OVERRIDE;
 import static org.apache.paimon.CoreOptions.SEQUENCE_FIELD;
 import static org.apache.paimon.catalog.AbstractCatalog.DB_SUFFIX;
@@ -98,6 +101,7 @@ import static org.apache.paimon.schema.ColumnDirectiveUtils.applyAddColumnDirect
 import static org.apache.paimon.schema.ColumnDirectiveUtils.parseAddColumnComment;
 import static org.apache.paimon.types.BlobType.isBlobFileField;
 import static org.apache.paimon.utils.DefaultValueUtils.validateDefaultValue;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** Utilities shared by schema manager implementations. */
@@ -467,7 +471,7 @@ final class SchemaManagerUtils {
                         highestFieldId.get(),
                         newSchema.partitionKeys(),
                         newSchema.primaryKeys(),
-                        newSchema.options(),
+                        applyRenameColumnToSequenceGroupDeleteOption(newSchema, changes),
                         newSchema.comment());
         String strategy = DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
         SchemaValidation.validateExternalPathStrategyChange(
@@ -475,6 +479,42 @@ final class SchemaManagerUtils {
         SchemaValidation.validateGeneratedColumnEvolution(oldTableSchema, newTableSchema);
         SchemaValidation.validateTableSchema(newTableSchema);
         return newTableSchema;
+    }
+
+    private static Map<String, String> applyRenameColumnToSequenceGroupDeleteOption(
+            Schema schema, List<SchemaChange> changes) {
+        Map<String, String> options = schema.options();
+        String key = PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP.key();
+        String value = options.get(key);
+        // Migrate the row deletion list for a standalone top-level rename only.
+        // A batch can reuse the old column name, so the list must move with the sequence-group
+        // keys and sort-order options.
+        if (value == null
+                || changes.size() != 1
+                || !(changes.get(0) instanceof RenameColumn)
+                || schema.primaryKeys().isEmpty()
+                || CoreOptions.fromMap(options).mergeEngine()
+                        != CoreOptions.MergeEngine.PARTIAL_UPDATE) {
+            return options;
+        }
+
+        RenameColumn rename = (RenameColumn) changes.get(0);
+        List<String> fields = Arrays.asList(value.split(FIELDS_SEPARATOR));
+        if (rename.fieldNames().length == 1 && fields.contains(rename.fieldNames()[0])) {
+            List<String> renamedFields =
+                    applyNotNestedColumnRename(
+                            fields,
+                            Collections.singletonMap(rename.fieldNames()[0], rename.newName()));
+            String renamedValue = String.join(FIELDS_SEPARATOR, renamedFields);
+            // Check that the merge function will parse the same list of fields.
+            checkArgument(
+                    renamedFields.equals(Arrays.asList(renamedValue.split(FIELDS_SEPARATOR))),
+                    "Column '%s' cannot be represented in '%s'.",
+                    rename.newName(),
+                    key);
+            options.put(key, renamedValue);
+        }
+        return options;
     }
 
     // gets the rootType at the defined depth
@@ -1133,6 +1173,20 @@ final class SchemaManagerUtils {
             }
         }
 
+        if (PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key().equals(key)) {
+            boolean oldRemoveRecordOnDelete =
+                    oldValue == null
+                            ? PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.defaultValue()
+                            : Boolean.parseBoolean(oldValue);
+            boolean newRemoveRecordOnDelete = Boolean.parseBoolean(newValue);
+            if (oldRemoveRecordOnDelete && !newRemoveRecordOnDelete) {
+                throw new UnsupportedOperationException(
+                        String.format(
+                                "Cannot change %s from true to false.",
+                                PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key()));
+            }
+        }
+
         if (IGNORE_UPDATE_BEFORE.key().equals(key)) {
             boolean oldIgnoreUpdateBefore =
                     oldValue == null
@@ -1191,6 +1245,14 @@ final class SchemaManagerUtils {
         if (IGNORE_UPDATE_BEFORE.key().equals(key)) {
             checkAlterTableOption(
                     options, key, options.get(key), IGNORE_UPDATE_BEFORE.defaultValue().toString());
+        }
+
+        if (PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key().equals(key)) {
+            checkAlterTableOption(
+                    options,
+                    key,
+                    options.get(key),
+                    PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.defaultValue().toString());
         }
 
         if (options.containsKey(PK_CLUSTERING_OVERRIDE.key())

@@ -40,7 +40,7 @@ import org.apache.spark.sql.types.StructType
  * still fill / preserve unmentioned columns. Merge-schema mode: missing top-level columns get
  * `CURRENT_DEFAULT` / NULL; source-extras kept for write-time schema evolution.
  */
-object PaimonAssignmentUtils extends SQLConfHelper {
+class PaimonAssignmentUtils(tableName: String) extends SQLConfHelper {
 
   def alignActions(
       actions: Seq[MergeAction],
@@ -129,6 +129,7 @@ object PaimonAssignmentUtils extends SQLConfHelper {
         } else {
           val actual = restoreActualType(attr)
           PaimonOutputResolver.resolveValue(
+            tableName,
             matching.head.value,
             actual,
             MissingFieldBehavior.of(mergeSchemaEnabled),
@@ -177,7 +178,7 @@ object PaimonAssignmentUtils extends SQLConfHelper {
         case _ =>
           (MissingFieldBehavior.of(mergeSchemaEnabled), None)
       }
-      PaimonOutputResolver.resolveValue(value, col, behavior, targetExpr, colPath)
+      PaimonOutputResolver.resolveValue(tableName, value, col, behavior, targetExpr, colPath)
     } else {
       applyFieldAssignments(col, colExpr, fieldAssignments, colPath, mergeSchemaEnabled)
     }

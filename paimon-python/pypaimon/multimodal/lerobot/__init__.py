@@ -17,6 +17,8 @@
 """LeRobot Dataset v3 integration for multimodal Paimon tables."""
 
 from pypaimon.multimodal.lerobot.api import append_to_lerobot, load_from_lerobot
+from pypaimon.multimodal.lerobot.export import export_to_lerobot
+from pypaimon.multimodal.lerobot.merge import merge_lerobot_datasets
 from pypaimon.multimodal.lerobot.dataset import (
     PaimonDatasetReader,
     PaimonLeRobotDataset,
@@ -30,4 +32,6 @@ __all__ = [
     "PaimonLeRobotWriter",
     "load_from_lerobot",
     "append_to_lerobot",
+    "export_to_lerobot",
+    "merge_lerobot_datasets",
 ]

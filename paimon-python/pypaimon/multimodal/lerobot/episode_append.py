@@ -28,7 +28,7 @@ import pyarrow.compute as pc
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.lerobot.aggregate import (
     _CONTROLS, _READ_CONTROL_STATS_COLUMN, _REBUILT_INFO, _STATS,
-    _batch_stats, _feature_contract, _json_table, _merge_stats,
+    _batch_stats, _feature_contract, _is_quantile, _merge_stats,
     _vocabulary_rows,
 )
 from pypaimon.multimodal.lerobot.dataset import _source_dataset_ranges, _source_vocabulary
@@ -115,10 +115,6 @@ def _encode_variant(value):
     return {"value": variant.value(), "metadata": variant.metadata()}
 
 
-def _is_quantile(key):
-    return len(key) == 3 and key[0] == "q" and key[1:].isdigit() and 0 < int(key[1:]) < 100
-
-
 def _append_stats(parts):
     # LeRobot aggregates quantile summaries with sample-count weights.
     quantiles = {key for part in parts for key in part if _is_quantile(key)}
@@ -147,8 +143,7 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
     target = rows[ordinal]
     info = json.loads(target["info"])
     parts = [json.loads(target["stats"])] if target["stats"] is not None else []
-    incoming_stats = [_json_table(plan["metadata"]["stats_table"])
-                      if plan["metadata"]["stats_table"] is not None else None for plan in plans]
+    incoming_stats = [plan["metadata"]["stats"] for plan in plans]
     if any((part is None) != (target["stats"] is None) for part in incoming_stats):
         raise ValueError("Episode append requires statistics for every source or none.")
     parts.extend(part for part in incoming_stats if part is not None)
@@ -366,8 +361,7 @@ def _append_episode_row(plan, row, original_index):
 def _finish_episode_append(state, plans, schema):
     rows, target = state["rows"], state["rows"][state["ordinal"]]
     parts = [json.loads(target["stats"])] if target["stats"] is not None else []
-    parts += [_json_table(plan["metadata"]["stats_table"]) for plan in plans
-              if plan["metadata"]["stats_table"] is not None]
+    parts += [plan["metadata"]["stats"] for plan in plans if plan["metadata"]["stats"] is not None]
     if parts:
         stats = copy.deepcopy(state["merged_stats"])
         for name in _CONTROLS:

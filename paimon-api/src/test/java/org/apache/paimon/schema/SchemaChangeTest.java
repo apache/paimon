@@ -22,6 +22,9 @@ import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+import java.util.HashSet;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for {@link SchemaChange}. */
@@ -61,6 +64,16 @@ public class SchemaChangeTest {
         assertEqualHashCode(
                 SchemaChange.updateColumnType(fieldNames(), DataTypes.BIGINT(), false),
                 SchemaChange.updateColumnType(fieldNames(), DataTypes.BIGINT(), false));
+    }
+
+    @Test
+    void testUpdateColumnTypeEqualityIncludesKeepNullability() {
+        SchemaChange keep = SchemaChange.updateColumnType("v", DataTypes.BIGINT(), true);
+        SchemaChange replace = SchemaChange.updateColumnType("v", DataTypes.BIGINT(), false);
+
+        assertThat(new HashSet<>(Arrays.asList(keep, replace))).hasSize(2);
+        assertThat(keep).isNotEqualTo(replace);
+        assertEqualHashCode(keep, SchemaChange.updateColumnType("v", DataTypes.BIGINT(), true));
     }
 
     @Test

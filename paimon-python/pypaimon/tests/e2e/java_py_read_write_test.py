@@ -208,6 +208,41 @@ class JavaPyReadWriteTest(unittest.TestCase):
                 writer.close()
                 commit.close()
 
+    def test_py_write_renamed_sequence_field(self):
+        nbsp_ts = '\u00a0ts'
+        arrow_schema = pa.schema([
+            pa.field('id', pa.int32(), nullable=False),
+            ('t0', pa.int32()), (nbsp_ts, pa.int32()), ('ts', pa.int32()), ('amount', pa.int32()),
+        ])
+        for case, changes in [
+            # Rename both fields so Python still resolves the stripped name to its original field.
+            ('bound', [SchemaChange.rename_column(nbsp_ts, '\u00a0stamp'),
+                       SchemaChange.rename_column('ts', 'stamp')]),
+            ('other', [SchemaChange.rename_column('ts', 'stamp')]),
+        ]:
+            table_name = 'default.renamed_sequence_field_' + case
+            self.catalog.drop_table(table_name, True)
+            self.catalog.create_table(table_name, Schema.from_pyarrow_schema(
+                arrow_schema, primary_keys=['id'], options={
+                    'bucket': '1', 'file.format': 'parquet', 'merge-engine': 'partial-update',
+                    'sequence.field': 't0,' + nbsp_ts,
+                    'write.native.enabled': 'false', 'commit.native.enabled': 'false',
+                }), False)
+            table = self.catalog.get_table(table_name)
+            # Separate commits leave both versions for Java to merge by the NBSP column.
+            for values in [(1, 5, 10, 1, 100), (1, 5, 9, 99, 900)]:
+                builder = table.new_batch_write_builder()
+                writer, commit = builder.new_write(), builder.new_commit()
+                try:
+                    writer.write_arrow(pa.Table.from_pydict({
+                        name: [value] for name, value in zip(arrow_schema.names, values)
+                    }, schema=arrow_schema))
+                    commit.commit(writer.prepare_commit())
+                finally:
+                    writer.close()
+                    commit.close()
+            self.catalog.alter_table(table_name, changes)
+
     def test_py_write_column_default_values(self):
         # Java testReadPythonColumnDefaultValues opens a writer on this schema,
         # which casts every default, and checks the values it fills in.

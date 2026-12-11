@@ -267,7 +267,7 @@ def test_append_episode_rejects_invalid_target_without_writing(tmp_path, change)
         else:
             info["features"]["action"]["names"] = ["other", "labels"]
         path.write_text(json.dumps(info))
-    with pytest.raises(TypeError if change == "name" else ValueError):
+    with pytest.raises(ValueError):
         conn.append_to_lerobot("robot", sources[1], **options)
     for name, rows in before.items():
         assert _rows(conn, name).to_pylist() == rows
@@ -437,7 +437,7 @@ def test_episode_append_keeps_quantiles_when_task_ids_are_reordered(tmp_path):
 
 
 @pytest.mark.parametrize("via_function", [False, True])
-def test_load_creates_datasets_and_append_requires_existing_dataset(tmp_path, via_function):
+def test_load_and_append_select_dataset_or_episode(tmp_path, via_function):
     from functools import partial
     from pypaimon.multimodal.lerobot import append_to_lerobot, load_from_lerobot
 
@@ -454,16 +454,16 @@ def test_load_creates_datasets_and_append_requires_existing_dataset(tmp_path, vi
     append("robot", incoming, dataset_id=first_id)
     assert _rows(conn, "datasets")["id"].to_pylist() == ids
     assert json.loads(_rows(conn, "datasets")["info"][0].as_py())["total_frames"] == 10
+    append("robot", incoming, dataset_name="third")
+    assert _rows(conn, "datasets").num_rows == 3
     before = _rows(conn, "frames").to_pylist()
-    with pytest.raises(TypeError, match="dataset_id"):
-        append("robot", incoming)
     with pytest.raises(TypeError, match="dataset_id"):
         load("robot", incoming, append=True, dataset_id=first_id)
     assert _rows(conn, "frames").to_pylist() == before
 
 
 @pytest.mark.parametrize("via_function", [False, True])
-@pytest.mark.parametrize("dataset_id", [None, "", 7])
+@pytest.mark.parametrize("dataset_id", ["", 7])
 def test_append_rejects_invalid_identity_before_creating_tables(tmp_path, via_function, dataset_id):
     from pypaimon.multimodal.lerobot import append_to_lerobot
 
@@ -1018,3 +1018,95 @@ def test_recovery_preserves_legacy_user_tag(tmp_path):
         table = conn.get_table("robot_" + component).raw_table
         assert table.tag_manager().get(aggregate._LEGACY_APPEND_TAG).id == snapshot
         assert table.snapshot_manager().get_latest_snapshot().id == snapshot
+
+
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize("catalog", ["filesystem", "jdbc", "rest"])
+def test_append_recovers_expired_snapshots_from_tags(tmp_path, published, catalog, request):
+    options = {"warehouse": str(tmp_path / "warehouse")}
+    if catalog == "jdbc":
+        options.update(metastore="jdbc", uri="jdbc:sqlite:" + str(tmp_path / "catalog.db"),
+                       **{"catalog-key": "expiry-test"})
+    if catalog == "rest":
+        from pypaimon.multimodal.connection import MultimodalConnection
+        conn = MultimodalConnection(request.getfixturevalue("native_rest_catalog"))
+    else:
+        conn = pm.connect(options=options)
+    conn.load_from_lerobot("robot", source(tmp_path / "old"))
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    overwrite = metadata._overwrite_arrow
+
+    def fail(*args, **kwargs):
+        if published:
+            overwrite(*args, **kwargs)
+        raise TimeoutError("publication interrupted")
+
+    incoming = source(tmp_path / "incoming", frames=7)
+    with patch.object(metadata, "_overwrite_arrow", side_effect=fail), pytest.raises(TimeoutError):
+        conn.append_to_lerobot("robot", incoming, dataset_id=target)
+    tag = aggregate._PUBLISHED_TAG if published else aggregate._APPEND_TAG
+    targets = {}
+    for name in ("frames", "episodes"):
+        table = conn.get_table("robot_" + name).raw_table
+        targets[name] = metadata._tag_snapshot_id(conn.catalog, table.identifier, tag)
+        if published:
+            # Model later metadata snapshots before expiry of the publication snapshot.
+            metadata._append_arrow(table, pa.Table.from_batches([], schema=episode_append._target_schema(table)),
+                                   allow_empty=True)
+        manager = table.snapshot_manager()
+        table.file_io.delete(manager.get_snapshot_path(targets[name]), recursive=False)
+        assert manager.get_snapshot_by_id(targets[name]) is None
+    conn.recover_lerobot_append("robot", commits_resolved=True)
+    for name, snapshot in targets.items():
+        assert conn.get_table("robot_" + name).raw_table.snapshot_manager().get_latest_snapshot().id == snapshot
+    assert _rows(conn, "frames").num_rows == (12 if published else 5)
+    assert _rows(conn, "episodes").num_rows == (4 if published else 2)
+    conn.append_to_lerobot("robot", incoming, dataset_id=target)
+
+
+@pytest.mark.parametrize("via_function", [False, True])
+@pytest.mark.parametrize("parallelism", [1, 2])
+def test_legacy_dataset_append_call(tmp_path, via_function, parallelism, ray_cluster):
+    from pypaimon.multimodal.lerobot import append_to_lerobot
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "old"))
+    uri = source(tmp_path / "incoming", frames=7)
+    if via_function:
+        append_to_lerobot(conn, "robot", uri, dataset_name="incoming", tag_name="after", parallelism=parallelism)
+    else:
+        conn.append_to_lerobot("robot", uri, dataset_name="incoming", tag_name="after", parallelism=parallelism)
+    datasets = _rows(conn, "datasets")
+    assert datasets.num_rows == 2
+    assert datasets["name"].to_pylist()[-1] == "incoming"
+    assert _rows(conn, "frames").num_rows == 12
+    assert conn.get_table("robot_frames").raw_table.tag_manager().get("after") is not None
+
+
+def test_episode_append_accepts_endpoint_quantiles(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    inputs = [source(tmp_path / name, value=value) for name, value in (("a", 0), ("b", 20))]
+    summaries = []
+    for uri in inputs:
+        root = Path(uri[7:])
+        values = np.asarray(pq.read_table(root / "data/chunk-000/file-000.parquet")["action"].to_pylist())
+        stats_path = root / "meta/stats.json"
+        stats = json.loads(stats_path.read_text())
+        for quantile in (0, 25, 75, 100):
+            stats["action"]["q%02d" % quantile] = np.quantile(values, quantile / 100, axis=0).tolist()
+        stats_path.write_text(json.dumps(stats))
+        summaries.append(stats["action"])
+    conn.load_from_lerobot("robot", inputs[0])
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    conn.append_to_lerobot("robot", inputs[1], dataset_id=target)
+    merged = json.loads(_rows(conn, "datasets")["stats"][0].as_py())["action"]
+    for key in ("q00", "q25", "q75", "q100"):
+        np.testing.assert_allclose(merged[key], (np.asarray(summaries[0][key]) + summaries[1][key]) / 2)
+    assert merged["count"] == [10]
+
+
+def test_episode_append_rejects_dataset_only_dry_run_before_io(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    with pytest.raises(ValueError, match="dry_run"):
+        conn.append_to_lerobot("unused", "unused", dataset_id="uuid", dry_run=True)
+    assert conn.catalog.list_databases() == []

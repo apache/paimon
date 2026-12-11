@@ -107,7 +107,11 @@ public class CreateTagFromTimestampProcedure extends BaseProcedure {
                                     "Could not find any snapshot whose commit-time later than %s.",
                                     timestamp));
 
-                    fileStoreTable.createTag(tag, snapshot.id(), timeRetained);
+                    if (timeRetained == null) {
+                        fileStoreTable.createTag(tag, snapshot.id());
+                    } else {
+                        fileStoreTable.createTag(tag, snapshot.id(), timeRetained);
+                    }
 
                     InternalRow outputRow =
                             newInternalRow(

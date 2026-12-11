@@ -92,13 +92,23 @@ public class MergeIntoUpdateChecker extends BoundedOneInputOperator<Committable,
     private void checkUpdatedColumns() {
         CoreOptions.GlobalIndexColumnUpdateAction updateAction =
                 table.coreOptions().globalIndexColumnUpdateAction();
-        if (updateAction == CoreOptions.GlobalIndexColumnUpdateAction.IGNORE) {
+        if (updateAction == CoreOptions.GlobalIndexColumnUpdateAction.IGNORE
+                || affectedPartitions.isEmpty()) {
             return;
         }
 
         Optional<Snapshot> latestSnapshot = table.latestSnapshot();
         RowType rowType = table.rowType();
         Preconditions.checkState(latestSnapshot.isPresent());
+        Set<Integer> updatedFieldIds = new HashSet<>();
+        for (String updatedColumn : updatedColumns) {
+            if (rowType.containsField(updatedColumn)) {
+                updatedFieldIds.add(rowType.getField(updatedColumn).id());
+            }
+        }
+        if (updatedFieldIds.isEmpty()) {
+            return;
+        }
 
         List<IndexManifestEntry> affectedEntries =
                 table.store()
@@ -108,16 +118,12 @@ public class MergeIntoUpdateChecker extends BoundedOneInputOperator<Committable,
                                 entry -> {
                                     GlobalIndexMeta globalIndexMeta =
                                             entry.indexFile().globalIndexMeta();
-                                    if (globalIndexMeta != null) {
-                                        List<String> indexedNames =
-                                                globalIndexMeta.getIndexedFieldNames(rowType);
-                                        boolean overlaps =
-                                                indexedNames.stream()
-                                                        .anyMatch(updatedColumns::contains);
-                                        return overlaps
-                                                && affectedPartitions.contains(entry.partition());
+                                    if (globalIndexMeta == null
+                                            || !affectedPartitions.contains(entry.partition())) {
+                                        return false;
                                     }
-                                    return false;
+                                    return globalIndexMeta.getIndexedFieldIds().stream()
+                                            .anyMatch(updatedFieldIds::contains);
                                 });
 
         if (!affectedEntries.isEmpty()) {
@@ -126,7 +132,9 @@ public class MergeIntoUpdateChecker extends BoundedOneInputOperator<Committable,
                     Set<String> conflictedColumns =
                             affectedEntries.stream()
                                     .map(file -> file.indexFile().globalIndexMeta())
-                                    .flatMap(meta -> meta.getIndexedFieldNames(rowType).stream())
+                                    .flatMap(meta -> meta.getIndexedFieldIds().stream())
+                                    .filter(updatedFieldIds::contains)
+                                    .map(id -> rowType.getField(id).name())
                                     .collect(Collectors.toSet());
 
                     throw new RuntimeException(

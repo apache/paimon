@@ -49,6 +49,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.function.BiConsumer;
@@ -146,39 +147,56 @@ public class ChangelogCompactTask implements Serializable {
 
         Semaphore semaphore = new Semaphore((int) bufferSize.getBytes());
         BlockingQueue<ReadTask> finishedTasks = new LinkedBlockingQueue<>();
-        ThreadPoolUtils.submitAllTasks(
-                executor,
-                t -> {
-                    // Why not create `finishedTasks` as a blocking queue and use it to limit the
-                    // total size of bytes awaiting to be copied? Because finished tasks are added
-                    // after their contents are read, so even if `finishedTasks` is full, each
-                    // thread can still read one more file, and the limit will become
-                    // `bytesInThreads + bufferSize`, not just `bufferSize`.
-                    try {
-                        semaphore.acquire((int) t.meta.fileSize());
-                        t.readFully();
-                        finishedTasks.put(t);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new RuntimeException(e);
-                    }
-                },
-                tasks);
+        List<Future<?>> futures =
+                ThreadPoolUtils.submitAllTasks(
+                        executor,
+                        t -> {
+                            // Why not limit bytes awaiting copying with `finishedTasks`? Tasks
+                            // are added after their contents are read, so a full queue still lets
+                            // each thread read one more file. The limit would be
+                            // `bytesInThreads + bufferSize`, not just `bufferSize`.
+                            try {
+                                semaphore.acquire((int) t.meta.fileSize());
+                                t.readFully();
+                                finishedTasks.put(t);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new RuntimeException(e);
+                            }
+                        },
+                        tasks);
 
         OutputStream outputStream = new OutputStream();
-        List<Result> results = new ArrayList<>();
-        for (int i = 0; i < tasks.size(); i++) {
-            // copy all files into a new big file
-            ReadTask task = finishedTasks.take();
-            if (task.exception != null) {
-                throw task.exception;
+        try {
+            List<Result> results = new ArrayList<>();
+            for (int i = 0; i < tasks.size(); i++) {
+                // copy all files into a new big file
+                ReadTask task = finishedTasks.take();
+                if (task.exception != null) {
+                    throw task.exception;
+                }
+                write(task, outputStream, results);
+                task.result = null;
+                semaphore.release((int) task.meta.fileSize());
             }
-            write(task, outputStream, results);
-            semaphore.release((int) task.meta.fileSize());
-        }
-        outputStream.out.close();
+            outputStream.out.close();
+            outputStream.out = null;
 
-        return produceNewCommittables(results, table, pathFactory, outputStream.path);
+            List<Committable> committables =
+                    produceNewCommittables(results, table, pathFactory, outputStream.path);
+            for (ReadTask task : tasks) {
+                table.fileIO().deleteQuietly(task.path);
+            }
+            return committables;
+        } finally {
+            for (Future<?> future : futures) {
+                future.cancel(true);
+            }
+            IOUtils.closeQuietly(outputStream.out);
+            if (outputStream.path != null) {
+                table.fileIO().deleteQuietly(outputStream.path);
+            }
+        }
     }
 
     private void write(ReadTask task, OutputStream outputStream, List<Result> results)
@@ -237,7 +255,13 @@ public class ChangelogCompactTask implements Serializable {
                     realPath,
                     realExternalDir);
         }
-        table.fileIO().rename(changelogTempPath, realPath);
+        if (!table.fileIO().rename(changelogTempPath, realPath)) {
+            throw new IOException(
+                    "Failed to rename changelog file from "
+                            + changelogTempPath
+                            + " to "
+                            + realPath);
+        }
 
         Map<Integer, List<Result>> bucketedResults = new HashMap<>();
         for (Result result : results) {
@@ -342,7 +366,6 @@ public class ChangelogCompactTask implements Serializable {
         private void readFully() {
             try {
                 result = IOUtils.readFully(table.fileIO().newInputStream(path), true);
-                table.fileIO().deleteQuietly(path);
             } catch (Exception e) {
                 exception = e;
             }

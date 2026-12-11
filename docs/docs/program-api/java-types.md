@@ -95,6 +95,10 @@ Predicate filter = PredicateBuilder.and(
         builder.greaterOrEqual(1, 12));
 ```
 
+For `tags ARRAY<ROW<id BIGINT>>`, use `builder.arrayContains("tags.id", 123L)`.
+`arraysOverlap` and `arrayContainsAll` accept the same paths.
+Separate predicates may match different array elements.
+
 Pass predicates to `ReadBuilder.withFilter`. Enable `TableRead.executeFilter()` when the reader
 must also evaluate them per row; pruning alone can return candidate rows that do not match.
 See [Java Reads](java-reading#batch-read) for a complete example.

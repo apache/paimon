@@ -27,6 +27,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -34,6 +35,7 @@ import java.io.IOException;
 import java.io.ObjectOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 
@@ -99,6 +101,22 @@ class HdfsBehaviorTest extends FileIOBehaviorTestBase {
 
         fs.tryAtomicOverwriteViaRename(file, "Hello");
         assertThat(fs.readFileUtf8(file)).isEqualTo("Hello");
+    }
+
+    @Test
+    public void testAtomicOverwritePreservesFlushFailure() throws IOException {
+        Path file = new Path(getBasePath(), randomName());
+        fs.overwriteFileUtf8(file, "original");
+        HadoopFileIO failing = Mockito.spy(fs);
+        PositionOutputStream out = Mockito.mock(PositionOutputStream.class);
+        IOException failure = new IOException("flush failed");
+        Mockito.doReturn(out).when(failing).newOutputStream(Mockito.any(), Mockito.eq(false));
+        Mockito.doThrow(failure).when(out).flush();
+        Mockito.doThrow(failure).when(out).close();
+
+        assertThatThrownBy(() -> failing.overwriteFileUtf8(file, "replacement")).isSameAs(failure);
+        Mockito.verify(out).close();
+        assertThat(fs.readFileUtf8(file)).isEqualTo("original");
     }
 
     @Test

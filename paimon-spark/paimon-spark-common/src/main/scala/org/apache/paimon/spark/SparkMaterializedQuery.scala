@@ -22,12 +22,14 @@ import org.apache.paimon.CoreOptions.WRITE_ONLY
 import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.data.serializer.InternalRowSerializer
 import org.apache.paimon.memory.{MemorySegment, MemorySegmentUtils}
+import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.spark.read.PaimonSplitScanBuilder
 import org.apache.paimon.spark.write.{PaimonV2DataWriter, WriteTaskResult}
 import org.apache.paimon.table.{BlobDescriptorReaderFactory, FileStoreTable, KnownSplitsTable}
 import org.apache.paimon.table.sink.CommitMessage
+import org.apache.paimon.table.source.Split
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.{InternalRowUtils, Range}
 
@@ -40,7 +42,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, Logic
 import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Literal => V2Literal, NamedReference}
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
-import org.apache.spark.sql.connector.read.ScanBuilder
+import org.apache.spark.sql.connector.read.{Scan, ScanBuilder}
 import org.apache.spark.sql.connector.write.WriterCommitMessage
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{abs, col, length, sum}
@@ -59,7 +61,8 @@ private[spark] object SparkMaterializedQuery {
   def pinnedRelation(
       relation: DataSourceV2Relation,
       input: FileStoreTable,
-      allowAggregation: Boolean = true): DataSourceV2Relation = {
+      allowAggregation: Boolean = true,
+      partitionFilter: Option[PartitionPredicate] = None): DataSourceV2Relation = {
     val partitions = input.partitionKeys().asScala.toSet
     def column(field: NamedReference): Option[AttributeReference] = field.fieldNames() match {
       case Array(name) => relation.output.find(_.name == name)
@@ -89,7 +92,7 @@ private[spark] object SparkMaterializedQuery {
       override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
         new PaimonScanBuilder(input) {
           override def pushAggregation(aggregation: Aggregation): Boolean =
-            allowAggregation && super.pushAggregation(aggregation)
+            allowAggregation && partitionFilter.isEmpty && super.pushAggregation(aggregation)
 
           override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] = {
             val (safe, residual) = predicates.partition(supports)
@@ -97,9 +100,33 @@ private[spark] object SparkMaterializedQuery {
             hasPostScanPredicates = hasPostScanPredicates || residual.nonEmpty
             unsupported ++ residual
           }
+
+          override def build(): Scan = {
+            val pushed = pushedPartitionFilters
+            pushedPartitionFilters = pushed ++ partitionFilter
+            try super.build()
+            finally pushedPartitionFilters = pushed
+          }
         }
     }
     SparkShimLoader.shim.copyDataSourceV2Relation(relation, table, relation.output)
+  }
+
+  def splitRelation(
+      relation: DataSourceV2Relation,
+      table: FileStoreTable,
+      splits: Array[Split]): DataSourceV2Relation = {
+    // Known splits keep the captured read schema, including after a schema-only change.
+    val input = KnownSplitsTable.create(table, splits)
+    val sparkTable = new SparkTable(input) {
+      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+        new PaimonSplitScanBuilder(input) {
+          // Catalyst evaluates the exact predicates over the selected splits.
+          override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] =
+            predicates
+        }
+    }
+    SparkShimLoader.shim.copyDataSourceV2Relation(relation, sparkTable, relation.output)
   }
 }
 
@@ -256,19 +283,15 @@ final private[spark] class SparkMaterializedQuery(spark: SparkSession, output: S
     val reader = table.newReadBuilder()
     predicates.foreach(reader.withFilter(_))
     ranges.foreach(reader.withRowRanges)
-    // Known splits keep the captured read schema, including after a schema-only change.
-    val splits = reader.newScan().plan().splits().asScala.toArray
-    val input = KnownSplitsTable.create(table, splits)
-    val sparkTable = new SparkTable(input) {
-      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
-        new PaimonSplitScanBuilder(input) {
-          // Split planning already applied safe pruning. Catalyst evaluates the exact predicates.
-          override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] =
-            predicates
-        }
-    }
-    val pinned =
-      SparkShimLoader.shim.copyDataSourceV2Relation(relation, sparkTable, relation.output)
+    scan(relation, table, reader.newScan().plan().splits().asScala.toArray, rowFilter)
+  }
+
+  def scan(
+      relation: DataSourceV2Relation,
+      table: FileStoreTable,
+      splits: Array[Split],
+      rowFilter: Option[Expression]): LogicalPlan = {
+    val pinned = SparkMaterializedQuery.splitRelation(relation, table, splits)
     rowFilter.map(Filter(_, pinned)).getOrElse(pinned)
   }
 

@@ -129,6 +129,10 @@ public class PartitionMarkDoneTrigger {
             return new ArrayList<>(pendingPartitions.keySet());
         }
 
+        if (watermarkEnabled && currentTimeMillis == Long.MIN_VALUE) {
+            return Collections.emptyList();
+        }
+
         if (timeInterval == null || idleTime == null) {
             return Collections.emptyList();
         }

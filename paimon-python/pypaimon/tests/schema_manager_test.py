@@ -19,6 +19,7 @@ import os
 import tempfile
 import unittest
 from copy import deepcopy
+from datetime import date
 from unittest.mock import patch
 
 from pypaimon import CatalogFactory
@@ -27,11 +28,12 @@ from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
 from pypaimon.common.file_io import FileIO
+from pypaimon.common.json_util import JSON
 from pypaimon.common.options.core_options import CoreOptions, MergeEngine
 from pypaimon.common.options.options import Options
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         MapType, MultisetType, RowType, VectorType)
-from pypaimon.schema.default_value import validate_default_value
+from pypaimon.schema.default_value import convert_default_value, validate_default_value
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import (RemoveOption, SchemaChange, SetOption,
                                            UpdateColumnDefaultValue)
@@ -590,6 +592,49 @@ class TestOptionValidation(unittest.TestCase):
                       options={"bucket": "1" if primary_keys else "-1",
                                "merge-engine": "partial-update", **options})
 
+    def test_create_rejects_empty_sequence_field(self):
+        key = CoreOptions.SEQUENCE_FIELD.key()
+        manager = SchemaManager(self.file_io, self.table_path)
+        with self.assertRaisesRegex(ValueError, r"'sequence\.field' must not be empty"):
+            manager.create_table(self._group_schema({key: ""}))
+        self.assertIsNone(manager.latest())
+
+    def test_alter_rejects_empty_sequence_field(self):
+        key = CoreOptions.SEQUENCE_FIELD.key()
+        manager = SchemaManager(self.file_io, self.table_path)
+        original = manager.create_table(self._group_schema({key: "ts"}))
+
+        with self.assertRaisesRegex(RuntimeError, r"'sequence\.field' must not be empty"):
+            manager.commit_changes([SetOption(key, "")])
+
+        persisted = SchemaManager(self.file_io, self.table_path).latest()
+        self.assertEqual(persisted.id, original.id)
+        self.assertEqual(persisted.options[key], "ts")
+
+    def test_alter_legacy_empty_sequence_field(self):
+        key = CoreOptions.SEQUENCE_FIELD.key()
+        manager = SchemaManager(self.file_io, self.table_path)
+        legacy = TableSchema.from_schema(0, self._group_schema({key: ""}))
+        self.assertTrue(self.file_io.try_to_write_atomic(manager._to_schema_path(0), JSON.to_json(legacy)))
+        self.assertEqual(manager.latest().options[key], "")
+
+        manager.commit_changes([SetOption("write-only", "true")])
+
+        persisted = SchemaManager(self.file_io, self.table_path).latest()
+        self.assertEqual(persisted.id, 1)
+        self.assertEqual(persisted.options["write-only"], "true")
+        self.assertEqual(persisted.options[key], "")
+
+        with self.assertRaisesRegex(RuntimeError, r"'sequence\.field' must not be empty"):
+            manager.commit_changes([SetOption(key, "")])
+        self.assertEqual(SchemaManager(self.file_io, self.table_path).latest().id, 1)
+
+        manager.commit_changes([RemoveOption(key)])
+
+        persisted = SchemaManager(self.file_io, self.table_path).latest()
+        self.assertEqual(persisted.id, 2)
+        self.assertNotIn(key, persisted.options)
+
     def test_create_rejects_invalid_sequence_group_sort_order(self):
         group = "fields.ts.sequence-group"
         order = group + ".sort-order"
@@ -607,6 +652,51 @@ class TestOptionValidation(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     manager.create_table(self._group_schema(options, primary_keys))
                 self.assertIsNone(manager.latest())
+
+    def test_create_rejects_conflicting_partial_update_delete_options(self):
+        conflict = "{} and {} have conflicting behavior so should not be enabled at the same time."
+        cases = [
+            ({"ignore-delete": "true", "partial-update.remove-record-on-delete": "true"},
+             conflict.format("ignore-delete", "partial-update.remove-record-on-delete")),
+            ({"partial-update.ignore-delete": "true", "partial-update.remove-record-on-delete": "true"},
+             conflict.format("ignore-delete", "partial-update.remove-record-on-delete")),
+            ({"ignore-delete": "true", "fields.ts.sequence-group": "channel",
+              "partial-update.remove-record-on-sequence-group": "ts"},
+             conflict.format("ignore-delete", "partial-update.remove-record-on-sequence-group")),
+            ({"fields.ts.sequence-group": "channel", "partial-update.remove-record-on-delete": "true"},
+             conflict.format("sequence-group", "partial-update.remove-record-on-delete")),
+            ({"fields.ts.sequence-group": "channel", "partial-update.remove-record-on-sequence-group": "offset"},
+             "field 'offset' defined in 'partial-update.remove-record-on-sequence-group' option "
+             "must be part of sequence groups"),
+        ]
+        for i, (options, message) in enumerate(cases):
+            with self.subTest(options=options):
+                manager = SchemaManager(self.file_io, f"{self.table_path}_{i}")
+                with self.assertRaises(ValueError) as ctx:
+                    manager.create_table(self._group_schema(options))
+                self.assertEqual(message, str(ctx.exception))
+                self.assertIsNone(manager.latest())
+        # only primary-key partial-update tables are checked, like Java
+        for i, (options, primary_keys) in enumerate([
+            ({"merge-engine": "deduplicate", "ignore-delete": "true",
+              "partial-update.remove-record-on-delete": "true"}, ["id"]),
+            ({"ignore-delete": "true", "partial-update.remove-record-on-delete": "true"}, []),
+        ]):
+            manager = SchemaManager(self.file_io, f"{self.table_path}_ok_{i}")
+            manager.create_table(self._group_schema(options, primary_keys))
+
+    def test_alter_rejects_enabling_remove_record_on_delete_with_conflicts(self):
+        for i, options in enumerate([{"ignore-delete": "true"}, {"fields.ts.sequence-group": "channel"}]):
+            with self.subTest(options=options):
+                manager = SchemaManager(self.file_io, f"{self.table_path}_{i}")
+                manager.create_table(self._group_schema(options))
+                with self.assertRaisesRegex(RuntimeError, "have conflicting behavior"):
+                    manager.commit_changes([SetOption("partial-update.remove-record-on-delete", "true")])
+                self.assertEqual(manager.latest().id, 0)
+        manager = SchemaManager(self.file_io, f"{self.table_path}_enable")
+        manager.create_table(self._group_schema({}))
+        manager.commit_changes([SetOption("partial-update.remove-record-on-delete", "true")])
+        self.assertEqual(manager.latest().options["partial-update.remove-record-on-delete"], "true")
 
     def test_alter_validates_final_sequence_group_sort_order(self):
         group = "fields.ts,offset.sequence-group"
@@ -721,6 +811,8 @@ class TestAlterTableOptions(unittest.TestCase):
         for key, message in [
             ("ignore-delete", "Cannot change ignore-delete from true to false."),
             ("ignore-update-before", "Cannot change ignore-update-before from true to false."),
+            ("partial-update.remove-record-on-delete",
+             "Cannot change partial-update.remove-record-on-delete from true to false."),
             ("data-evolution.nested-field.enabled",
              "Cannot disable table option 'data-evolution.nested-field.enabled'."),
         ]:
@@ -1158,6 +1250,20 @@ class TestUpdateColumnDefaultValue(unittest.TestCase):
             self.manager.commit_changes([
                 UpdateColumnDefaultValue(["missing"], "1"),
             ])
+
+    def test_default_dates_outside_datetime_year_range(self):
+        def legacy_weekday(year, month, day):
+            # Python 3.6 computes calendar weekdays directly with datetime.date.
+            return date(year, month, day).weekday()
+
+        with patch('calendar.weekday', side_effect=legacy_weekday):
+            validate_default_value(AtomicType('DATE'), '0000-02-29')
+            timestamp_type = AtomicType('TIMESTAMP(3)')
+            validate_default_value(timestamp_type, '+12345-01-01')
+            self.assertEqual(
+                convert_default_value(timestamp_type, '+12000-02-31'),
+                convert_default_value(timestamp_type, '+12000-02-29'),
+            )
 
     def test_accepts_scalar_defaults_java_accepts(self):
         cases = [

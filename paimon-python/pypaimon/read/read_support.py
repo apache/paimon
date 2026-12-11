@@ -152,13 +152,18 @@ def _try_to_pad_batch_by_schema(
     """
     if batch.schema.equals(target_schema, check_metadata=True):
         return batch
+    if not target_schema and batch.num_rows:
+        return pyarrow.Table.from_batches(
+            [zero_column_batch(batch.num_rows)], schema=target_schema).to_batches()[0]
 
     columns = []
     num_rows = batch.num_rows
-    same_order = batch.schema.names == target_schema.names
+    names = batch.schema.names
+    same_order = names == target_schema.names
+    available_names = set(names)
 
     for index, field in enumerate(target_schema):
-        if field.name in batch.schema.names:
+        if field.name in available_names:
             # Result projections may repeat a column. A name lookup is
             # ambiguous even when the batch already has the correct order.
             col = batch.column(index if same_order else field.name)

@@ -22,6 +22,7 @@ import org.apache.paimon.AppendOnlyFileStore;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.append.AppendOnlyWriter;
 import org.apache.paimon.append.cluster.Sorter;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.compact.CompactManager;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BlobConsumer;
@@ -108,7 +109,7 @@ public abstract class BaseAppendFileStoreWrite extends MemoryFileStoreWrite<Inte
             FileStoreScan scan,
             CoreOptions options,
             @Nullable BucketedDvMaintainer.Factory dvMaintainerFactory,
-            String tableName) {
+            Identifier tableIdentifier) {
         super(
                 snapshotManager,
                 scan,
@@ -117,7 +118,7 @@ public abstract class BaseAppendFileStoreWrite extends MemoryFileStoreWrite<Inte
                 null,
                 dvMaintainerFactory,
                 null,
-                tableName);
+                tableIdentifier);
         this.fileIO = fileIO;
         this.readForCompact = readForCompact;
         this.schemaId = schemaId;
@@ -149,7 +150,7 @@ public abstract class BaseAppendFileStoreWrite extends MemoryFileStoreWrite<Inte
             blobFetchMetrics =
                     new BlobFetchMetrics(
                             metricRegistry,
-                            tableName,
+                            tableIdentifier,
                             options.toConfiguration()
                                     .get(CoreOptions.BLOB_TRANSFER_METRICS_ENABLED));
             blobContext = blobContext.withBlobFetchMetricReporter(blobFetchMetrics);

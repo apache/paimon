@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
@@ -122,9 +123,14 @@ public class RichCdcMultiplexRecordEventParser implements EventParser<RichCdcMul
 
     @Override
     public Optional<Schema> parseNewTable() {
+        return parseNewTable(Optional::empty);
+    }
+
+    @Override
+    public Optional<Schema> parseNewTable(Supplier<Optional<List<String>>> existingPrimaryKeys) {
         if (shouldCreateCurrentTable()) {
             checkNotNull(schemaBuilder, "NewTableSchemaBuilder hasn't been set.");
-            return schemaBuilder.build(record);
+            return schemaBuilder.build(record, existingPrimaryKeys.get());
         }
 
         return Optional.empty();

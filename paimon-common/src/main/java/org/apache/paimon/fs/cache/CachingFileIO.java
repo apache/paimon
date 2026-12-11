@@ -192,6 +192,16 @@ public class CachingFileIO implements FileIO {
     }
 
     @Override
+    public void overwriteFileUtf8(Path path, String content) throws IOException {
+        delegate.overwriteFileUtf8(path, content);
+    }
+
+    @Override
+    public void overwriteHintFile(Path path, String content) throws IOException {
+        delegate.overwriteHintFile(path, content);
+    }
+
+    @Override
     public boolean tryToWriteAtomic(Path path, String content) throws IOException {
         // the interface default (temp file + rename) would bypass the delegate's atomic override
         return delegate.tryToWriteAtomic(path, content);
