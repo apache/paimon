@@ -427,15 +427,21 @@ def create_native_predicate_delete(table, commit_user, predicate):
     # Core selects whole-partition metadata deletes for append/PK tables too;
     # only the row-level branch requires row tracking and deletion vectors.
     from pypaimon.write.update_validation import predicate_fields
-    fields = set() if predicate is None else predicate_fields(predicate)
-    partition_delete = (table.is_primary_key_table and bool(fields)
-                        and fields.issubset(table.partition_keys) and canonical_paths(predicate))
+    partition_delete = (table.is_primary_key_table and predicate is not None and bool(table.partition_keys)
+                        and predicate_fields(predicate).issubset(table.partition_keys) and canonical_paths(predicate))
     # Partition deletion removes complete file/index metadata. It does not
     # produce row-level changes, even when the PK writer emits changelogs.
     # Core still validates the translated predicate and selects this fast path.
     native_table = _native_update_table(table, allow_changelog=partition_delete)
     if native_table is None:
         return None
+    constant = predicate.constant_value() if partition_delete else None
+    if constant is not None:
+        # Native predicate leaves need a field name. Complementary null checks work for every partition value.
+        pb = table.new_read_builder().new_predicate_builder()
+        key = table.partition_keys[0]
+        checks = [pb.is_null(key), pb.is_not_null(key)]
+        predicate = pb.or_predicates(checks) if constant else pb.and_predicates(checks)
     native_predicate = None if predicate is None else _predicate_to_native(predicate)
     if native_predicate is not None:
         # Resolve all fields/operators before selecting the mutating operation.

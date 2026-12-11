@@ -25,7 +25,7 @@ from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import (_catalog_metastore, _filesystem_vector_table_supported, _native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options, _result
+from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options, _native_search_filters, _result
 
 
 def _has_vector_layout_api():
@@ -63,7 +63,7 @@ def _has_centroid_indexes(entries, fields):
                for meta in (entry.index_file.global_index_meta for entry in entries))
 
 
-def _native_vector_builder(builder, batch=False):
+def _native_vector_builder(builder, batch=False, *, for_execution=False):
     """Configure a native builder, or return None before execution.
 
     Search, scalar filtering, refinement and physical-position selection all
@@ -84,6 +84,10 @@ def _native_vector_builder(builder, batch=False):
     if catalog == 'rest' and (not native_runtime_available()
                               or (_multi_vector_requested(builder) and not _has_vector_layout_api())):
         return None
+    filters = _native_search_filters(builder)
+    if filters is None and (for_execution or builder._is_primary_key_vector_search()):
+        return None
+    row_filter, partition_filter = filters or (None, None)
     native_table = _native_table(table)
     native = (native_table.new_batch_vector_search_builder() if batch else
               native_table.new_vector_search_builder())
@@ -91,10 +95,10 @@ def _native_vector_builder(builder, batch=False):
         native.with_vector_column(builder._vector_column.name)
     native.with_limit(builder._limit).with_options(_native_prefilter_options(table, builder._options))
     try:
-        if builder._filter is not None:
-            native.with_filter(_predicate_to_native(builder._filter))
-        if builder._partition_filter is not None:
-            native.with_partition_filter(_predicate_to_native(builder._partition_filter))
+        if row_filter is not None:
+            native.with_filter(_predicate_to_native(row_filter))
+        if partition_filter is not None:
+            native.with_partition_filter(_predicate_to_native(partition_filter))
     except ValueError:
         # Qualify unsupported typed literals before searching.
         return None
@@ -111,7 +115,7 @@ def _set_native_query(native, builder, queries, batch):
 
 
 def try_native_vector_search(builder, queries, batch=False):
-    native = _native_vector_builder(builder, batch)
+    native = _native_vector_builder(builder, batch, for_execution=True)
     if native is None:
         return None
     table = builder._table

@@ -28,7 +28,7 @@ Supported operators:
   LIKE '...', NOT LIKE '...'
 
 Supported connectors: AND, OR (AND has higher precedence than OR).
-Parenthesized grouping is supported.
+Parenthesized grouping and the constant predicates TRUE and FALSE are supported.
 
 Examples:
   "age > 18"
@@ -37,6 +37,7 @@ Examples:
   "score BETWEEN 60 AND 100"
   "name LIKE 'A%'"
   "deleted_at IS NULL"
+  "FALSE"
   "age > 18 OR (name = 'Bob' AND status = 'active')"
 """
 
@@ -290,9 +291,13 @@ def _parse_primary(
         tokens = tokens[1:]  # consume ')'
         return predicate, tokens
 
-    # Must be a condition starting with a field name
     field_name = tokens[0]
     tokens = tokens[1:]
+
+    # A comparison can still reference a column named TRUE or FALSE.
+    keyword = field_name.upper()
+    if keyword in ('TRUE', 'FALSE') and (not tokens or tokens[0].upper() in ('AND', 'OR', ')')):
+        return (builder.always_true() if keyword == 'TRUE' else builder.always_false()), tokens
 
     if not tokens:
         raise ValueError(f"Unexpected end after field name '{field_name}'")

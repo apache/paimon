@@ -35,6 +35,7 @@ from pypaimon.tests import native_variant_iterator_test
 
 
 pytestmark = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
+catalog = native_variant_iterator_test.catalog
 variant_table = native_variant_iterator_test.variant_table
 variant_builder = native_variant_iterator_test.variant_builder
 

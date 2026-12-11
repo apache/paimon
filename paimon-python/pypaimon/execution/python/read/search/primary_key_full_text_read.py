@@ -37,7 +37,7 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
     """Search PK full-text payloads and localize hits to data-file positions."""
 
     def __init__(self, table, limit, text_column, query, definition,
-                 partition_filter=None):
+                 partition_filter=None, filter_=None):
         mode = CoreOptions(
             Options(dict(table.table_schema.options))
         ).full_text_index_search_mode()
@@ -47,13 +47,15 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
                 "full-text index search mode; FULL and DETAIL require "
                 "merge-aware logical-row fallback.")
         self._definition = definition
-        super().__init__(table, limit, text_column, query, partition_filter)
+        super().__init__(table, limit, text_column, query, partition_filter, filter_)
 
     def read_plan(self, plan, executor=None):
         if executor is not None:
             return self._with_executor(executor).read_plan(plan)
         if not isinstance(plan, PrimaryKeyFullTextScanPlan):
             raise ValueError("Primary-key full-text read requires a PrimaryKeyFullTextScanPlan.")
+        if self._filter is not None and self._filter.constant_value() is False:
+            return PrimaryKeyScoredResult(plan.snapshot_id, [], [])
         futures = []
         contexts = []
         for split in plan.splits():

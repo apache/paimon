@@ -23,12 +23,13 @@ from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.file_store_table import FileStoreTable
-from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options, _result
+from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options, _native_search_filters, _result
 from pypaimon.execution.native.read.native_vector_search import _filesystem_vector_search_supported
 from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
+from pypaimon.read.push_down_utils import simplify_filter
 
 
-def _native_full_text_builder(builder, require_limit=True):
+def _native_full_text_builder(builder, require_limit=True, *, for_execution=False):
     """Qualify the route before execution; Rust owns scan, filtering and ranking."""
     table = builder._table
     reject_search_under_query_auth(table)
@@ -48,7 +49,16 @@ def _native_full_text_builder(builder, require_limit=True):
         raise NotImplementedError('Primary-key full-text search only supports the FAST full-text index search mode')
     if require_limit and (builder._limit is None or builder._limit <= 0):
         raise ValueError('Limit must be positive, set via with_limit()')
-    options = _native_prefilter_options(table, {}) if builder._filter is not None else {}
+    if not for_execution and require_limit and not table.options.data_evolution_enabled():
+        # A false partition filter must not hide an unsupported row filter from the reader.
+        row_filter = simplify_filter(builder._filter)
+        if row_filter is not None and row_filter.constant_value() is None:
+            return None
+    filters = _native_search_filters(builder)
+    if filters is None and for_execution:
+        return None
+    row_filter, partition_filter = filters or (None, None)
+    options = _native_prefilter_options(table, {}) if row_filter is not None else {}
     search_table = table.copy_without_time_travel(options) if options else table
     native = _native_table(search_table).new_full_text_search_builder()
     if builder._field_name is not None and builder._query is not None:
@@ -56,10 +66,10 @@ def _native_full_text_builder(builder, require_limit=True):
     if builder._limit is not None:
         native.with_limit(builder._limit)
     try:
-        if builder._partition_filter is not None:
-            native.with_partition_filter(_predicate_to_native(builder._partition_filter))
-        if builder._filter is not None:
-            native.with_filter(_predicate_to_native(builder._filter))
+        if partition_filter is not None:
+            native.with_partition_filter(_predicate_to_native(partition_filter))
+        if row_filter is not None:
+            native.with_filter(_predicate_to_native(row_filter))
     except ValueError:
         # Qualify literal support before searching. Some Python literals cannot
         # be represented by the strict typed predicate FFI.
@@ -68,7 +78,7 @@ def _native_full_text_builder(builder, require_limit=True):
 
 
 def try_native_full_text_search(builder):
-    native = _native_full_text_builder(builder)
+    native = _native_full_text_builder(builder, for_execution=True)
     if native is None:
         return None
     table = builder._table

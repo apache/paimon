@@ -132,6 +132,35 @@ def test_captured_plan_does_not_resolve_latest_again_and_accepts_another_query(s
         assert sum(batch.num_rows for batch in result.new_read_builder().with_projection(['id']).read()) == len(result)
 
 
+@pytest.mark.parametrize('native', ['false', 'true'])
+@pytest.mark.parametrize('value', [True, False])
+def test_constant_pk_full_text_search_preserves_plan_snapshot(source, native, value):
+    from pypaimon.table.source.search_types import PrimaryKeyFullTextScanPlan
+
+    table, _ = source
+    table = table.copy({'read.native.enabled': native, 'scan.native-plan.enabled': native, 'scan.snapshot-id': '6'})
+    builder = _builder(table)
+    plan = builder.new_full_text_scan().scan()
+    unfiltered = builder.new_full_text_read().read_plan(plan)
+    assert plan.snapshot_id == 6 and unfiltered.positions
+    pb = table.new_read_builder().new_predicate_builder()
+    builder.with_filter(pb.always_true() if value else pb.always_false())
+    supplied = PrimaryKeyFullTextScanPlan(plan.snapshot_id, plan.splits())
+    for result in (builder.execute_local(), builder.new_full_text_read().read_plan(supplied)):
+        assert isinstance(result, PrimaryKeyScoredResult)
+        assert result.snapshot_id == plan.snapshot_id
+        assert result.positions == (unfiltered.positions if value else ())
+        assert len(result.splits) == (len(unfiltered.splits) if value else 0)
+
+
+def test_python_pk_full_text_rejects_row_filter(source):
+    table, _ = source
+    table = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    pb = table.new_read_builder().new_predicate_builder()
+    with pytest.raises(NotImplementedError, match='Full-text row filters require a data-evolution table'):
+        _builder(table).with_filter(pb.equal('id', 1)).new_full_text_read()
+
+
 def test_search_returns_metadata_without_opening_user_parquet_files(source):
     table, server = source
     expected = _native(table).execute().positions()

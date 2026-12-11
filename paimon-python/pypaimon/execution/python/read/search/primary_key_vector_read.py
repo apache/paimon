@@ -28,6 +28,7 @@ from pypaimon.execution.python.read.search.primary_key_vector_scan import Primar
 from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
 from pypaimon.execution.python.read.search.vector_search_read import (
     _iter_arrow_scores)
+from pypaimon.read.push_down_utils import simplify_filter
 from pypaimon.read.split import DataSplit
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
@@ -47,11 +48,19 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         validate_query_vectors([self._query_vector])
         return DistributedPrimaryKeyVectorRead(self, executor)
 
+    def _filtered_plan(self, plan):
+        if not isinstance(plan, PrimaryKeyVectorScanPlan):
+            raise ValueError("Primary-key vector read requires a PrimaryKeyVectorScanPlan.")
+        for predicate in (self._filter, self._partition_filter):
+            predicate = simplify_filter(predicate)
+            if predicate is not None and predicate.constant_value() is False:
+                return PrimaryKeyVectorScanPlan(plan.snapshot_id, [], plan.snapshot())
+        return plan
+
     def read_plan(self, plan, executor=None):
         if executor is not None:
             return self._with_executor(executor).read_plan(plan)
-        if not isinstance(plan, PrimaryKeyVectorScanPlan):
-            raise ValueError("Primary-key vector read requires a PrimaryKeyVectorScanPlan.")
+        plan = self._filtered_plan(plan)
         self._scoring_queries = {}
         self._index_metric = None
         index_type = VectorIndexOptions.resolve(

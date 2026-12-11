@@ -28,6 +28,7 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
+from pypaimon.read.push_down_utils import simplify_filter
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import DataField, MapType
@@ -161,13 +162,24 @@ class NativeTableRead:
 
     def _read_kwargs(self, blob_parallelism=None):
         read = self._read
+        predicate = simplify_filter(read.predicate)
+        read_type = read.read_type
+        if predicate != read.predicate and read.table.options.query_auth_enabled:
+            # Authorization still needs the columns referenced before constant folding.
+            required = {path[0] for path in read._reader_adapter()[1]}
+            required.update(field.name for field in read._predicate_extra_fields)
+            required.difference_update(field.name for field in read_type)
+            read_type = read_type + [field for field in read._table_read_fields() if field.name in required]
+        limit = read.limit
+        if predicate is not None and predicate.constant_value() is False:
+            predicate, limit = None, 0
         kwargs = {
-            'predicate': read.predicate,
-            'limit': read.limit,
+            'predicate': predicate,
+            'limit': limit,
         }
         if blob_parallelism is not None:
             kwargs['blob_parallelism'] = blob_parallelism
-        kwargs['read_type'] = read.read_type
+        kwargs['read_type'] = read_type
         if read.include_row_kind:
             kwargs['include_row_kind'] = True
         return kwargs

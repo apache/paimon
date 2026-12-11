@@ -46,6 +46,10 @@ class DistributedFullTextRead(DataEvolutionFullTextRead):
     def read(self, splits):
         # Keep bitmap construction and candidate data reads off the driver.
         index_splits, raw_splits = _split_search_splits(splits)
+        if (not index_splits and not raw_splits) or (
+                self._filter is not None and self._filter.constant_value() is False):
+            return DictBasedScoredIndexResult({})
+
         splits_by_column = {}
         for split in index_splits:
             splits_by_column.setdefault(split.column_name, []).append(split)

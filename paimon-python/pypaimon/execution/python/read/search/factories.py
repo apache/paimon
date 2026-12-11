@@ -20,6 +20,7 @@
 from typing import NamedTuple
 
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
+from pypaimon.read.push_down_utils import simplify_filter
 
 
 class _VectorSearchTypes(NamedTuple):
@@ -49,7 +50,7 @@ def new_vector_scan(request):
     return _vector_search_types(request).scan(
         request._table,
         request._vector_column,
-        filter_=request._filter,
+        filter_=simplify_filter(request._filter),
         partition_filter=request._partition_filter,
         options=request._options,
     )
@@ -63,13 +64,21 @@ def new_batch_vector_read(request):
     return _new_vector_reader(request, _vector_search_types(request).batch_read, request._query_vectors)
 
 
+def _read_filter(request):
+    # A supplied plan may still contain candidates excluded by a false partition filter.
+    partition_filter = simplify_filter(request._partition_filter)
+    if partition_filter is not None and partition_filter.constant_value() is False:
+        return partition_filter
+    return simplify_filter(request._filter)
+
+
 def _new_vector_reader(request, read_class, queries):
     return read_class(
         request._table,
         request._limit,
         request._vector_column,
         queries,
-        filter_=request._filter,
+        filter_=_read_filter(request),
         partition_filter=request._partition_filter,
         options=request._options,
     )
@@ -86,17 +95,21 @@ def new_full_text_scan(request):
         request._table,
         request._text_columns(),
         partition_filter=request._partition_filter,
-        filter_=request._filter,
+        filter_=simplify_filter(request._filter),
     )
 
 
 def new_full_text_read(request):
     definition = request._primary_key_full_text_definition()
+    if request._filter is not None and not request._table.options.data_evolution_enabled():
+        row_filter = simplify_filter(request._filter)
+        if row_filter is not None and row_filter.constant_value() is None:
+            raise NotImplementedError("Full-text row filters require a data-evolution table.")
     if definition is not None:
         from pypaimon.execution.python.read.search.primary_key_full_text_read import PrimaryKeyFullTextRead
         return PrimaryKeyFullTextRead(
             request._table, request._limit, request._text_columns(), request._query,
-            definition=definition, partition_filter=request._partition_filter)
+            definition=definition, partition_filter=request._partition_filter, filter_=_read_filter(request))
     from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
     return DataEvolutionFullTextRead(
         request._table,
@@ -104,5 +117,5 @@ def new_full_text_read(request):
         request._text_columns(),
         request._query,
         partition_filter=request._partition_filter,
-        filter_=request._filter,
+        filter_=_read_filter(request),
     )

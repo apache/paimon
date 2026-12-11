@@ -130,6 +130,79 @@ def test_single_and_batch_search_match_python(vector_table, metric, filtered):
         assert len(rows) == 3
 
 
+def test_indexed_vector_search_with_constant_filters(vector_table):
+    vector_table.create_global_index('embedding', index_type='ivf-flat', options={
+        'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.distance.metric': 'l2'})
+    native = vector_table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    pb = native.new_read_builder().new_predicate_builder()
+
+    expected = _scores(_single(native, limit=6).execute_local())
+    assert len(expected) == 5
+    assert _scores(_single(native, limit=6).with_filter(pb.always_true()).execute_local()) == expected
+    assert _single(native, limit=6).with_filter(pb.always_false()).execute_local().is_empty()
+
+
+@pytest.mark.parametrize('partitioned', [False, True], ids=['unpartitioned', 'partitioned'])
+@pytest.mark.parametrize('batch', [False, True], ids=['single', 'batch'])
+def test_false_vector_search_without_vindex(rest_catalog, batch, partitioned):
+    from pypaimon.tests.native_sorted_index_build_test import _create
+
+    schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32())), ('pt', pa.int32())])
+    table = _create(rest_catalog[0], schema=schema, partitioned=partitioned, options={'read.native.enabled': 'true'})
+    _write(table, [{'id': 1, 'embedding': [1, 0], 'pt': 0}, {'id': 2, 'embedding': [0, 1], 'pt': 1}])
+    table.create_global_index('embedding', index_type='ivf-flat', options={
+        'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.distance.metric': 'l2'})
+    pb = table.new_read_builder().new_predicate_builder()
+    with patch.dict('sys.modules', {'paimon_vindex': None}):
+        if batch:
+            queries = [[1, 0], [0, 1], [1, 0]]
+            builder = (table.new_batch_vector_search_builder().with_vector_column('embedding')
+                       .with_query_vectors(queries).with_limit(2))
+            expected = [_scores(r) for r in builder.execute_batch_local()]
+            assert [set(scores) for scores in expected] == [{0, 1}] * len(queries)
+            builder.with_filter(pb.always_true())
+            assert [_scores(r) for r in builder.execute_batch_local()] == expected
+            plan = builder.new_vector_search_scan().scan()
+            builder.with_filter(pb.always_false())
+            assert [_scores(r) for r in builder.execute_batch_local()] == [{}] * len(queries)
+            reader = builder.new_batch_vector_search_read()
+            assert [_scores(r) for r in reader.read_batch_plan(plan)] == [{}] * len(queries)
+        else:
+            builder = _single(table)
+            expected = _scores(builder.execute_local())
+            assert set(expected) == {0, 1}
+            assert _scores(builder.with_filter(pb.always_true()).execute_local()) == expected
+            plan = builder.new_vector_search_scan().scan()
+            builder.with_filter(pb.always_false())
+            assert builder.execute_local().is_empty()
+            assert builder.new_vector_search_read().read_plan(plan).is_empty()
+        assert plan.splits()
+        empty_plan = builder.new_vector_search_scan().scan()
+        assert not empty_plan.splits()
+        assert empty_plan.snapshot().id == plan.snapshot().id
+
+
+@pytest.mark.parametrize('batch', [False, True], ids=['single', 'batch'])
+def test_false_vector_search_validates_request(vector_table, batch):
+    native = vector_table.copy({'read.native.enabled': 'true'})
+    if batch:
+        builder = native.new_batch_vector_search_builder()
+        execute = builder.execute_batch_local
+    else:
+        builder = native.new_vector_search_builder()
+        execute = builder.execute_local
+    builder.with_limit(1).with_vector_column('embedding')
+    builder.with_filter(native.new_read_builder().new_predicate_builder().always_false())
+    with pytest.raises(ValueError, match='must be set'):
+        execute()
+    if batch:
+        builder.with_query_vectors([[1, 0], []])
+    else:
+        builder.with_query_vector([])
+    with pytest.raises(ValueError, match='cannot be empty'):
+        execute()
+
+
 @pytest.mark.parametrize('empty', ['table', 'filter', 'partition'])
 def test_empty_search_keeps_batch_arity(vector_table, rest_catalog, empty):
     native = vector_table.copy({'read.native.enabled': 'true'})
@@ -195,6 +268,27 @@ def pk_vector_table(rest_catalog, golden_catalog):
     assert table.table_path == destination.as_uri()
     assert table.catalog_environment.catalog_loader is not None
     return table
+
+
+@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
+def test_false_pk_vector_reader_ignores_candidates_from_supplied_plan(pk_vector_table, native):
+    from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
+    from pypaimon.tests.search_task_execution_test import InlineExecutor
+
+    table = pk_vector_table.copy({'read.native.enabled': str(native).lower()})
+    builder = _single(table, [1, 0, 0, 0], limit=4)
+    plan = builder.new_vector_search_scan().scan()
+    assert plan.splits()
+    predicate = table.new_read_builder().new_predicate_builder().always_false()
+    reader = builder.with_filter(predicate).new_vector_search_read()
+    supplied = PrimaryKeyVectorScanPlan(plan.snapshot_id, plan.splits())
+    for result in (reader.read_plan(supplied), reader.read_plan(plan, executor=InlineExecutor())):
+        assert isinstance(result, PrimaryKeyScoredResult)
+        assert result.snapshot_id == plan.snapshot_id and not result.positions and not result.splits
+    batch = (table.new_batch_vector_search_builder().with_vector_column('embedding').with_limit(4)
+             .with_query_vectors([[1, 0, 0, 0], [0, 1, 0, 0]]).with_filter(predicate))
+    results = batch.new_batch_vector_search_read().read_batch_plan(plan)
+    assert [(r.snapshot_id, r.positions) for r in results] == [(plan.snapshot_id, ())] * 2
 
 
 @pytest.mark.parametrize('filtered', [False, True])

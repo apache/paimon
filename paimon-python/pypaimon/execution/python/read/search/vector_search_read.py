@@ -128,6 +128,13 @@ class AbstractVectorSearchReadImpl:
                 % (self._index_metric, metric, self._vector_column.name))
         self._index_metric = metric
 
+    def _prepare_read(self, splits, snapshot):
+        self._scoring_queries = {}
+        self._index_metric = None
+        if self._filter is not None and self._filter.constant_value() is False:
+            return [], []
+        return self._prepare_search_splits(splits, snapshot)
+
     def _prepare_search_splits(self, splits, snapshot):
         """Route unevaluable scalar filters through raw scoring, as in Java."""
         index_splits, raw_splits = _split_search_splits(splits)
@@ -695,9 +702,7 @@ class DataEvolutionVectorRead(AbstractVectorSearchReadImpl, VectorSearchRead):
         return DistributedVectorSearchRead(self, executor)
 
     def _read(self, splits, snapshot):
-        self._scoring_queries = {}
-        self._index_metric = None
-        index_splits, raw_splits = self._prepare_search_splits(splits, snapshot)
+        index_splits, raw_splits = self._prepare_read(splits, snapshot)
         if not index_splits and not raw_splits:
             return GlobalIndexResult.create_empty()
 
@@ -758,10 +763,8 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         return DistributedBatchVectorSearchRead(self, executor)
 
     def _read_batch(self, splits, snapshot):
-        self._scoring_queries = {}
-        self._index_metric = None
         n = len(self._query_vectors)
-        index_splits, raw_splits = self._prepare_search_splits(splits, snapshot)
+        index_splits, raw_splits = self._prepare_read(splits, snapshot)
         if not index_splits and not raw_splits:
             return [GlobalIndexResult.create_empty() for _ in range(n)]
 

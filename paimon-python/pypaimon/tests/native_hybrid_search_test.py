@@ -30,10 +30,12 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.table.source.hybrid_search_builder import HybridSearchRoute, HybridSearchRouteBuilder
 from pypaimon.tests import native_sorted_index_build_test as indexes
+from pypaimon.tests.native_full_text_search_test import _builder as _full_text_builder
 from pypaimon.tests.native_full_text_search_test import _scores
 from pypaimon.tests.vector_search_filter_test import match_query, boost_query
 
@@ -50,11 +52,11 @@ def _rows(start=0, count=8):
              'label': 'keep' if i % 2 else 'drop', 'pt': i // 4} for i in range(start, start + count)]
 
 
-def _table(catalog, options=None, indexed=True, partial=False):
+def _table(catalog, options=None, indexed=True, partial=False, partitioned=True):
     settings = {'read.native.enabled': 'true', 'vector-index.search-mode': 'full',
                 'full-text-index.search-mode': 'full', 'scalar-index.search-mode': 'full'}
     settings.update(options or {})
-    table = indexes._create(catalog, schema=SCHEMA, partitioned=True, options=settings)
+    table = indexes._create(catalog, schema=SCHEMA, partitioned=partitioned, options=settings)
     indexes._append(table, _rows(), schema=SCHEMA)
     if indexed:
         table.create_global_index('content', index_type='full-text')
@@ -99,6 +101,109 @@ def _compare(table, **kwargs):
     assert set(actual) == set(expected)
     assert actual == pytest.approx(expected, abs=1e-6, rel=1e-6)
     return actual
+
+
+@pytest.mark.parametrize('build', [_full_text_builder, _builder], ids=['full-text', 'hybrid'])
+@pytest.mark.parametrize('filter_arg,data_evolution', [('predicate', True), ('partition', True), ('predicate', False)])
+def test_native_constant_search_filters(rest_catalog, build, filter_arg, data_evolution):
+    options = {} if data_evolution else {'data-evolution.enabled': 'false', 'vector-index.search-mode': 'fast',
+                                         'full-text-index.search-mode': 'fast', 'scalar-index.search-mode': 'fast'}
+    table = _table(rest_catalog[0], options, partitioned=filter_arg == 'partition')
+    pb = table.new_read_builder().new_predicate_builder()
+    with _core_only(), patch.object(FullTextSearchBuilderImpl, 'new_full_text_scan',
+                                    side_effect=AssertionError('Python full-text scan')):
+        unfiltered = _scores(build(table).execute_local())
+        assert set(unfiltered) == {0, 1, 2, 4, 5, 6, 7}
+        assert _scores(build(table, **{filter_arg: pb.always_true()}).execute_local()) == unfiltered
+    filtered = build(table, **{filter_arg: pb.always_false()})
+    with patch.dict('sys.modules', {'paimon_vindex': None}):
+        assert filtered.execute_local().is_empty()
+    if build is _full_text_builder:
+        plan = build(table).new_full_text_scan().scan()
+        empty = filtered.new_full_text_scan().scan()
+        assert plan.splits() and not empty.splits() and empty.snapshot().id == plan.snapshot().id
+        assert filtered.new_full_text_read().read_plan(plan).is_empty()
+    else:
+        snapshot_id = table.snapshot_manager().get_latest_snapshot().id
+        for route in filtered.route_builders():
+            search = route.search_builder
+            scan = search.new_vector_search_scan() if route.route.is_vector() else search.new_full_text_scan()
+            assert scan.scan().snapshot().id == snapshot_id and route.execute_local().is_empty()
+
+
+def test_append_search_validates_filters_and_query_columns(rest_catalog):
+    table = indexes._create(rest_catalog[0], schema=SCHEMA, options={
+        'read.native.enabled': 'true', 'data-evolution.enabled': 'false'})
+    pb = table.new_read_builder().new_predicate_builder()
+    with pytest.raises(NotImplementedError, match='Full-text row filters'):
+        _full_text_builder(table, predicate=pb.equal('label', 'keep')).new_full_text_read()
+    for builder in (_full_text_builder(table, column='missing'),
+                    table.new_hybrid_search_builder().add_vector_route('missing', [0., 0.], 2).with_limit(2)):
+        with pytest.raises(ValueError, match='missing'):
+            builder.with_filter(pb.always_false()).execute_local()
+
+
+@pytest.mark.parametrize('kind', ['vector', 'batch', 'full-text', 'hybrid'])
+@pytest.mark.parametrize('partitioned,method,index_type', [
+    (True, 'with_filter', None), (True, 'with_partition_filter', None),
+    (False, 'with_filter', 'btree'), (False, 'with_filter', 'bitmap'),
+    (True, 'with_filter', 'btree'), (True, 'with_filter', 'bitmap'),
+])
+@pytest.mark.python_plan
+@pytest.mark.python_read
+def test_python_constant_search_filters(rest_catalog, kind, partitioned, method, index_type):
+    from copy import deepcopy
+
+    options = {'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}
+    if index_type is not None:
+        options['scalar-index.prefilter.search-mode'] = 'fast'
+    table = _table(rest_catalog[0], options, partitioned=partitioned)
+    if index_type is not None:
+        for column in ('id', 'pt'):
+            table.create_global_index(column, index_type=index_type)
+    pb = table.new_read_builder().new_predicate_builder()
+    cases = [
+        (pb.always_true(), {0, 1, 2, 4, 5, 6, 7}), (pb.always_false(), set()),
+        (pb.and_predicates([pb.always_true(), pb.equal('pt', 1)]), {4, 5, 6, 7}),
+        (pb.or_predicates([pb.always_false(), pb.equal('pt', 1)]), {4, 5, 6, 7}),
+        (pb.and_predicates([pb.equal('pt', 1), pb.always_false()]), set()),
+        (pb.or_predicates([pb.equal('pt', 1), pb.always_true()]), {0, 1, 2, 4, 5, 6, 7}),
+    ]
+    if method == 'with_filter':
+        cases.extend([
+            (pb.and_predicates([pb.always_true(), pb.equal('id', 5)]), {5}),
+            (pb.or_predicates([pb.always_false(), pb.equal('id', 5)]), {5}),
+            (pb.or_predicates([pb.always_true(), pb.equal('id', 5)]), {0, 1, 2, 4, 5, 6, 7}),
+            (pb.and_predicates([pb.always_false(), pb.equal('id', 5)]), set()),
+            (pb.and_predicates([pb.always_true(), pb.or_predicates([
+                pb.always_false(), pb.equal('id', 5)])]), {5}),
+            (pb.and_predicates([pb.or_predicates([
+                pb.equal('id', 0), pb.always_false(), pb.equal('id', 5)]),
+                pb.always_true(), pb.equal('pt', 1)]), {5}),
+            (pb.or_predicates([pb.always_false(), pb.and_predicates([
+                pb.always_true(), pb.always_false()])]), set()),
+            (pb.and_predicates([pb.always_true(), pb.or_predicates([
+                pb.always_false(), pb.always_true()])]), {0, 1, 2, 4, 5, 6, 7}),
+        ])
+    for predicate, expected in cases:
+        if kind in ('vector', 'batch'):
+            builder = (table.new_vector_search_builder() if kind == 'vector' else
+                       table.new_batch_vector_search_builder())
+            builder.with_vector_column('embedding').with_limit(16).with_option('ivf.nprobe', '1')
+            if kind == 'vector':
+                builder.with_query_vector([0., 0.])
+            else:
+                builder.with_query_vectors([[0., 0.], [1., 0.]])
+        elif kind == 'full-text':
+            builder = table.new_full_text_search_builder().with_query('content', match_query('paimon')).with_limit(16)
+        else:
+            builder = _builder(table)
+        original = deepcopy(predicate)
+        getattr(builder, method)(predicate)
+        results = builder.execute_batch_local() if kind == 'batch' else [builder.execute_local()]
+        for result in results:
+            assert set(_scores(result)) == expected
+        assert predicate == original
 
 
 @pytest.mark.parametrize('routes', ['vector', 'text', 'mixed', 'many'])

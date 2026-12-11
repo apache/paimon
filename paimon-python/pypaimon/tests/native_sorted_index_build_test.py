@@ -267,6 +267,30 @@ def test_partition_selection_and_incremental_coverage(rest_catalog, kind, select
 
 
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])
+def test_refresh_with_constant_partition_filters(rest_catalog, kind):
+    from pypaimon.tests.native_iterator_test import _write
+
+    table = _create(rest_catalog[0], partitioned=True)
+    _write(table, ROWS, SCHEMA)
+    assert table.create_global_index('id', index_type=kind) > 0
+    _write(table, [{'id': 6, 'name': 'new', 'pt': 1}], SCHEMA)
+    before = table.snapshot_manager().get_latest_snapshot().id
+    existing = {file.file_name for file in _files(table)}
+    pb = table.new_read_builder().new_predicate_builder()
+
+    with patch.object(PythonGlobalIndexBuilder, 'build', side_effect=AssertionError('Python index build ran')):
+        assert table.create_global_index('id', index_type=kind, partition_filter=pb.always_false()) == 0
+        assert table.snapshot_manager().get_latest_snapshot().id == before
+        assert {file.file_name for file in _files(table)} == existing
+        assert table.create_global_index('id', index_type=kind, partition_filter=pb.always_true()) == 1
+        assert table.create_global_index('id', index_type=kind, partition_filter=pb.always_true()) == 0
+    assert table.snapshot_manager().get_latest_snapshot().id == before + 1
+    files = _files(table)
+    assert existing < {file.file_name for file in files}
+    assert [file.row_count for file in files if file.file_name not in existing] == [1]
+
+
+@pytest.mark.parametrize('kind', ['btree', 'bitmap'])
 def test_external_paths_remain_readable_and_explicit_abort_removes_only_private_files(rest_catalog, tmp_path, kind):
     catalog, _ = rest_catalog
     root = (tmp_path / 'external-indexes').as_uri()

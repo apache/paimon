@@ -21,14 +21,15 @@ from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.native.table import (_native_table, _options_to_native)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
-from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options
+from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options, _native_search_filters
 from pypaimon.execution.native.read.native_vector_search import _filesystem_vector_search_supported
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.file_store_table import FileStoreTable
 from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
+from pypaimon.read.push_down_utils import simplify_filter
 
 
-def _native_builder(builder, executor=None):
+def _native_builder(builder, executor=None, *, for_execution=False):
     """Qualify the complete request before executing or capturing any route."""
     table = builder._table
     if type(table) is not FileStoreTable:
@@ -44,9 +45,20 @@ def _native_builder(builder, executor=None):
     builder._validate_search()
     if executor is not None and not table.options.data_evolution_enabled():
         raise ValueError('Distributed search supports only data-evolution tables')
-    options = _native_prefilter_options(table, {}) if builder._filter is not None else {}
+    filters = _native_search_filters(builder)
+    if (for_execution and filters is None and not table.options.data_evolution_enabled()
+            and any(route.is_full_text() for route in builder._routes)):
+        # Let the full-text reader validate the row filter before using an empty snapshot.
+        row_filter = simplify_filter(builder._filter)
+        if row_filter is not None and row_filter.constant_value() is None:
+            return None
+    row_filter, partition_filter = filters or (None, None)
+    options = _native_prefilter_options(table, {}) if row_filter is not None else {}
     search_table = table.copy_without_time_travel(options) if options else table
     native = _native_table(search_table).new_hybrid_search_builder()
+    if filters is None and for_execution:
+        # Run all routes against an empty view. Public route builders still capture the real snapshot.
+        native.with_snapshot(None)
     native.with_limit(builder._limit).with_ranker(builder._ranker)
     for route in builder._routes:
         if route.is_vector():
@@ -56,10 +68,10 @@ def _native_builder(builder, executor=None):
             native.add_full_text_route(
                 route.field_name, route.full_text_query, route.limit, route.weight, _options_to_native(route.options))
     try:
-        if builder._partition_filter is not None:
-            native.with_partition_filter(_predicate_to_native(builder._partition_filter))
-        if builder._filter is not None:
-            native.with_filter(_predicate_to_native(builder._filter))
+        if partition_filter is not None:
+            native.with_partition_filter(_predicate_to_native(partition_filter))
+        if row_filter is not None:
+            native.with_filter(_predicate_to_native(row_filter))
     except (ValueError, NotImplementedError):
         # Qualify strict literal support before executing any route or ranking.
         return None
@@ -68,7 +80,7 @@ def _native_builder(builder, executor=None):
 
 def try_native_hybrid_search(builder, executor=None):
     """Core owns one snapshot, routes and fusion for the complete query."""
-    configured = _native_builder(builder, executor)
+    configured = _native_builder(builder, executor, for_execution=True)
     if configured is None:
         return None
     table, native = configured

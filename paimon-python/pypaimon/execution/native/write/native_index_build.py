@@ -23,6 +23,7 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.write.native_commit import _rest_catalog_supported, from_native_commit_messages
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
+from pypaimon.read.push_down_utils import simplify_filter
 
 
 def build_native_global_index(builder, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
@@ -70,7 +71,10 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
     native = _native_table(native_table).new_global_index_build_builder()
     native.with_index_column(builder._index_columns[0]).with_index_type(builder._index_type)
     native.with_options(options)
+    partition_filter = simplify_filter(partition_filter)
     if partition_filter is not None:
+        if partition_filter.constant_value() is False:
+            return []
         native.with_partition_filter(_predicate_to_native(partition_filter))
     if execution == "ray":
         from pypaimon.ray.vector_index_build import build_native_vector_index
