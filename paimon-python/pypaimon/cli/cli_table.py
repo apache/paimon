@@ -777,6 +777,89 @@ def cmd_table_file(args):
         sys.exit(1)
 
 
+def cmd_table_list_indexes(args):
+    """
+    Execute the 'table list-indexes' command.
+
+    Lists the index files referenced by a snapshot's index manifest.
+
+    Args:
+        args: Parsed command line arguments.
+    """
+    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.system.table_indexes_table import TableIndexesTable
+
+    table = _open_schema_table(args)
+    try:
+        if not isinstance(table, FileStoreTable):
+            raise ValueError('Cannot list indexes for this table type (expected a FileStoreTable).')
+        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id)
+        indexes = TableIndexesTable(view)._build_arrow_table()
+        if indexes.num_rows == 0 and snapshot is not None and snapshot.index_manifest:
+            # The system table also returns no rows when its referenced manifest is missing.
+            view.file_io.get_file_status(f"{view.path_factory().manifest_path()}/{snapshot.index_manifest}")
+        if args.limit is not None:
+            indexes = indexes.slice(0, args.limit)
+        snapshot_id = snapshot.id if snapshot is not None else None
+        # Column conversion preserves nullable integers and nested deletion-vector ranges on PyArrow 6.
+        columns = indexes.to_pydict()
+        rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
+        if args.format == 'json':
+            print(json.dumps({'table': args.table, 'snapshot_id': snapshot_id, 'indexes': rows},
+                             ensure_ascii=False, indent=2, allow_nan=False))
+        elif not rows:
+            print(f"No indexes found for table '{args.table}' (snapshot {_snapshot_display_value(snapshot_id)}).")
+        else:
+            import pandas as pd
+            values = [[_snapshot_display_value(value) for value in row.values()] for row in rows]
+            print(pd.DataFrame(values, columns=['snapshot_id'] + indexes.column_names).to_string(index=False))
+    except Exception as e:
+        print(f"Error: Failed to list indexes for table '{args.table}': {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_table_list_file_key_ranges(args):
+    """
+    Execute the 'table list-file-key-ranges' command.
+
+    Lists live data files and their recorded key bounds and first row IDs.
+
+    Args:
+        args: Parsed command line arguments.
+    """
+    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.system.file_key_ranges_table import FileKeyRangesTable
+
+    table = _open_schema_table(args)
+    try:
+        if not isinstance(table, FileStoreTable):
+            raise ValueError('Cannot list file key ranges for this table type (expected a FileStoreTable).')
+        if table.options.query_auth_enabled:
+            raise NotImplementedError(
+                "System table 'file_key_ranges' is not supported on a query-auth table: it reports "
+                "raw file statistics, which column masking cannot be applied to.")
+        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id)
+        ranges = FileKeyRangesTable(view)._build_arrow_table()
+        if args.limit is not None:
+            ranges = ranges.slice(0, args.limit)
+        snapshot_id = snapshot.id if snapshot is not None else None
+        columns = ranges.to_pydict()
+        rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
+        if args.format == 'json':
+            print(json.dumps({'table': args.table, 'snapshot_id': snapshot_id, 'file_key_ranges': rows},
+                             ensure_ascii=False, indent=2, allow_nan=False))
+        elif not rows:
+            print(f"No file key ranges found for table '{args.table}' "
+                  f"(snapshot {_snapshot_display_value(snapshot_id)}).")
+        else:
+            import pandas as pd
+            values = [[_snapshot_display_value(value) for value in row.values()] for row in rows]
+            print(pd.DataFrame(values, columns=['snapshot_id'] + ranges.column_names).to_string(index=False))
+    except Exception as e:
+        print(f"Error: Failed to list file key ranges for table '{args.table}': {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def cmd_table_rollback(args):
     """
     Execute the 'table rollback' command.
@@ -1262,7 +1345,7 @@ def _open_schema_table(args):
 
 
 def _resolve_snapshot_view(table, snapshot_id, *, for_query=True):
-    """Pin a file-store scan to one snapshot, using its schema when an ID was requested."""
+    """Pin a file-store scan to one snapshot and resolve its read schema and layout."""
     from pypaimon.table.file_store_table import FileStoreTable
 
     if not isinstance(table, FileStoreTable):
@@ -1270,11 +1353,13 @@ def _resolve_snapshot_view(table, snapshot_id, *, for_query=True):
     manager = table.snapshot_manager()
     if snapshot_id is None:
         snapshot = manager.get_latest_snapshot()
-        return snapshot, table._copy_with_snapshot(snapshot)
-
-    snapshot = manager.get_snapshot_by_id(snapshot_id)
-    if snapshot is None:
-        raise ValueError(f"Snapshot {snapshot_id} not found for table '{table.identifier.get_full_name()}'.")
+        # list-files displays the current schema's column statistics when no ID is specified.
+        if snapshot is None or not for_query:
+            return snapshot, table._copy_with_snapshot(snapshot)
+    else:
+        snapshot = manager.get_snapshot_by_id(snapshot_id)
+        if snapshot is None:
+            raise ValueError(f"Snapshot {snapshot_id} not found for table '{table.identifier.get_full_name()}'.")
     dynamic_options = getattr(table, '_applied_dynamic_options', {})
     layout_keys = {'partition.default-name', 'partition.legacy-name', 'data-file.path-directory'}
     if snapshot.schema_id == table.table_schema.id and (not for_query or layout_keys.isdisjoint(dynamic_options)):
@@ -1660,6 +1745,42 @@ def add_table_subcommands(table_parser):
         help='Output format: json (default) or table'
     )
     file_parser.set_defaults(func=cmd_table_file)
+
+    # table list-indexes command
+    list_indexes_parser = table_subparsers.add_parser('list-indexes', help='List the index files of a snapshot')
+    list_indexes_parser.add_argument('table', help='Table identifier in format: database.table')
+    list_indexes_parser.add_argument(
+        '--snapshot-id', type=_positive_int, default=None,
+        help='Snapshot ID to inspect (default: the latest snapshot)'
+    )
+    list_indexes_parser.add_argument(
+        '--limit', '-l', type=_positive_int, default=None,
+        help='Maximum number of index files to display (default: all)'
+    )
+    list_indexes_parser.add_argument(
+        '--format', '-f', choices=['table', 'json'], default='table',
+        help='Output format: table (default) or json'
+    )
+    list_indexes_parser.set_defaults(func=cmd_table_list_indexes)
+
+    # table list-file-key-ranges command
+    list_file_key_ranges_parser = table_subparsers.add_parser(
+        'list-file-key-ranges', help='List data-file key bounds and first row IDs'
+    )
+    list_file_key_ranges_parser.add_argument('table', help='Table identifier in format: database.table')
+    list_file_key_ranges_parser.add_argument(
+        '--snapshot-id', type=_positive_int, default=None,
+        help='Snapshot ID to inspect (default: the latest snapshot)'
+    )
+    list_file_key_ranges_parser.add_argument(
+        '--limit', '-l', type=_positive_int, default=None,
+        help='Maximum number of data files to display (default: all)'
+    )
+    list_file_key_ranges_parser.add_argument(
+        '--format', '-f', choices=['table', 'json'], default='table',
+        help='Output format: table (default) or json'
+    )
+    list_file_key_ranges_parser.set_defaults(func=cmd_table_list_file_key_ranges)
 
     # table rollback command
     rollback_parser = table_subparsers.add_parser(
