@@ -29,6 +29,7 @@ import java.io.Serializable;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * The {@code Committer} is responsible for creating and committing an aggregated committable, which
@@ -39,6 +40,12 @@ import java.util.Map;
 public interface Committer<CommitT, GlobalCommitT> extends AutoCloseable {
 
     boolean forceCreatingSnapshot();
+
+    /** Records a checkpoint watermark when there are no commit messages for that checkpoint. */
+    default Optional<GlobalCommitT> checkpointWatermarkCommittable(
+            long checkpointId, long watermark) {
+        return Optional.empty();
+    }
 
     /** Compute an aggregated committable from a list of committables. */
     GlobalCommitT combine(long checkpointId, long watermark, List<CommitT> committables)

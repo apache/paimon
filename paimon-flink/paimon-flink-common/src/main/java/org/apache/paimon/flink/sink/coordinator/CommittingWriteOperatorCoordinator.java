@@ -454,7 +454,7 @@ public class CommittingWriteOperatorCoordinator implements OperatorCoordinator {
         }
         // A checkpoint could be aligned with all subtasks reporting empty committables; in that
         // case there is nothing to combine, but the per-checkpoint watermark stays available in
-        // watermarkPerCheckpoint for commitUpToCheckpoint's forceCreatingSnapshot fallback.
+        // watermarkPerCheckpoint for commitUpToCheckpoint.
         return committablesPerCheckpoint;
     }
 
@@ -500,6 +500,12 @@ public class CommittingWriteOperatorCoordinator implements OperatorCoordinator {
             CommitAction commitAction)
             throws Exception {
         List<ManifestCommittable> committables = new ArrayList<>(toCommit.values());
+        if (!toCommit.containsKey(checkpointId)) {
+            long watermark = watermarkPerCheckpoint.getOrDefault(checkpointId, Long.MIN_VALUE);
+            committer
+                    .checkpointWatermarkCommittable(checkpointId, watermark)
+                    .ifPresent(committables::add);
+        }
         if (committables.isEmpty() && committer.forceCreatingSnapshot()) {
             // Empty commit: the aligned watermark still needs to travel with the forced snapshot,
             // otherwise the snapshot would silently regress the table's watermark to

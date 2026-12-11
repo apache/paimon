@@ -43,17 +43,24 @@ public class CommitListeners implements Closeable {
         this.listeners = listeners;
     }
 
-    public void notifyCommittable(List<ManifestCommittable> committables) {
-        for (CommitListener listener : listeners) {
-            listener.notifyCommittable(committables);
-        }
+    public boolean usesPartitionEndWatermark() {
+        return listeners.stream()
+                .filter(PartitionMarkDoneListener.class::isInstance)
+                .map(PartitionMarkDoneListener.class::cast)
+                .anyMatch(PartitionMarkDoneListener::usesPartitionEndWatermark);
     }
 
     public void notifyCommittable(
-            List<ManifestCommittable> committables, boolean partitionMarkDoneRecoverFromState) {
+            List<ManifestCommittable> committables,
+            boolean notifyPartitionMarkDone,
+            long checkpointWatermark) {
         for (CommitListener listener : listeners) {
-            if (partitionMarkDoneRecoverFromState
-                    || !(listener instanceof PartitionMarkDoneListener)) {
+            if (listener instanceof PartitionMarkDoneListener) {
+                if (notifyPartitionMarkDone) {
+                    ((PartitionMarkDoneListener) listener)
+                            .notifyCommittable(committables, checkpointWatermark);
+                }
+            } else {
                 listener.notifyCommittable(committables);
             }
         }

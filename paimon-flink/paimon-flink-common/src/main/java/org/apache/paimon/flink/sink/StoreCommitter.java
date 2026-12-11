@@ -40,9 +40,14 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.stream.Collectors;
 
 /** {@link Committer} for dynamic store. */
 public class StoreCommitter implements Committer<Committable, ManifestCommittable> {
+
+    // This committable is persisted in Flink state but must never reach the table commit.
+    private static final String CHECKPOINT_WATERMARK_ONLY = "flink.checkpoint-watermark-only";
 
     private final TableCommitImpl commit;
     @Nullable private final CommitterMetrics committerMetrics;
@@ -88,6 +93,17 @@ public class StoreCommitter implements Committer<Committable, ManifestCommittabl
     }
 
     @Override
+    public Optional<ManifestCommittable> checkpointWatermarkCommittable(
+            long checkpointId, long watermark) {
+        if (!commitListeners.usesPartitionEndWatermark() || watermark == Long.MIN_VALUE) {
+            return Optional.empty();
+        }
+        ManifestCommittable progress = new ManifestCommittable(checkpointId, watermark);
+        progress.addProperty(CHECKPOINT_WATERMARK_ONLY, "true");
+        return Optional.of(progress);
+    }
+
+    @Override
     public ManifestCommittable combine(
             long checkpointId, long watermark, List<Committable> committables) {
         ManifestCommittable manifestCommittable = new ManifestCommittable(checkpointId, watermark);
@@ -110,9 +126,11 @@ public class StoreCommitter implements Committer<Committable, ManifestCommittabl
     @Override
     public void commit(List<ManifestCommittable> committables)
             throws IOException, InterruptedException {
-        commit.commitMultiple(committables, false);
-        calcNumBytesAndRecordsOut(committables);
-        commitListeners.notifyCommittable(committables);
+        List<ManifestCommittable> tableCommittables = tableCommittables(committables);
+        commit.commitMultiple(tableCommittables, false);
+        calcNumBytesAndRecordsOut(tableCommittables);
+        commitListeners.notifyCommittable(
+                tableCommittables, true, checkpointWatermark(committables));
     }
 
     @Override
@@ -120,12 +138,47 @@ public class StoreCommitter implements Committer<Committable, ManifestCommittabl
             List<ManifestCommittable> globalCommittables,
             boolean checkAppendFiles,
             boolean partitionMarkDoneRecoverFromState) {
-        int committed = commit.filterAndCommitMultiple(globalCommittables, checkAppendFiles);
+        List<ManifestCommittable> tableCommittables = tableCommittables(globalCommittables);
+        int committed = commit.filterAndCommitMultiple(tableCommittables, checkAppendFiles);
         // update bytes/records metrics for filter-and-commit path as well
-        calcNumBytesAndRecordsOut(globalCommittables);
-        commitListeners.notifyCommittable(globalCommittables, partitionMarkDoneRecoverFromState);
+        calcNumBytesAndRecordsOut(tableCommittables);
+        commitListeners.notifyCommittable(
+                tableCommittables,
+                partitionMarkDoneRecoverFromState,
+                checkpointWatermark(globalCommittables));
 
         return committed;
+    }
+
+    private List<ManifestCommittable> tableCommittables(List<ManifestCommittable> committables) {
+        if (committables.stream().noneMatch(StoreCommitter::isCheckpointWatermarkOnly)) {
+            return committables;
+        }
+
+        List<ManifestCommittable> files =
+                committables.stream()
+                        .filter(committable -> !isCheckpointWatermarkOnly(committable))
+                        .collect(Collectors.toList());
+        if (files.isEmpty() && forceCreatingSnapshot()) {
+            // Preserve the existing forced empty snapshot with the checkpoint's watermark.
+            ManifestCommittable latest = committables.get(committables.size() - 1);
+            files.add(new ManifestCommittable(latest.identifier(), latest.watermark()));
+        }
+        return files;
+    }
+
+    private long checkpointWatermark(List<ManifestCommittable> committables) {
+        return commitListeners.usesPartitionEndWatermark()
+                ? committables.stream()
+                        .filter(StoreCommitter::isCheckpointWatermarkOnly)
+                        .mapToLong(ManifestCommittable::watermark)
+                        .max()
+                        .orElse(Long.MIN_VALUE)
+                : Long.MIN_VALUE;
+    }
+
+    private static boolean isCheckpointWatermarkOnly(ManifestCommittable committable) {
+        return committable.properties().containsKey(CHECKPOINT_WATERMARK_ONLY);
     }
 
     @Override

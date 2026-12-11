@@ -126,7 +126,13 @@ under the License.
             <td><h5>partition.mark-done-action.mode</h5></td>
             <td style="word-wrap: break-word;">process-time</td>
             <td><p>Enum</p></td>
-            <td>How to trigger partition mark done action.<br /><br />Possible values:<ul><li>"process-time": Based on the time of the machine, mark the partition done once the processing time passes period time plus delay.</li><li>"watermark": Based on the watermark of the input, mark the partition done once the watermark passes period time plus delay.</li></ul></td>
+            <td>How to trigger partition mark done action.<br /><br />Possible values:<ul><li>"process-time": Based on the time of the machine, mark the partition done once the processing time passes period time plus delay.</li><li>"watermark": Use the input watermark to check the condition set by partition.mark-done-action.watermark-trigger.</li></ul></td>
+        </tr>
+        <tr>
+            <td><h5>partition.mark-done-action.watermark-trigger</h5></td>
+            <td style="word-wrap: break-word;">idle-time</td>
+            <td><p>Enum</p></td>
+            <td>The condition for marking a partition done in watermark mode.<br /><br />Possible values:<ul><li>"idle-time": Wait for the configured idle time after the later of the partition end and the last update watermark.</li><li>"partition-end": Mark the partition done as soon as the watermark is greater than the partition end.</li></ul></td>
         </tr>
         <tr>
             <td><h5>partition.mark-done.recover-from-state</h5></td>

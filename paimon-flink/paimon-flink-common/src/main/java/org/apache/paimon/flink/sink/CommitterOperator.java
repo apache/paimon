@@ -169,6 +169,14 @@ public class CommitterOperator<CommitT, GlobalCommitT> extends AbstractStreamOpe
     public void snapshotState(StateSnapshotContext context) throws Exception {
         super.snapshotState(context);
         pollInputs();
+        long checkpointId = context.getCheckpointId();
+        if (!committablesPerCheckpoint.containsKey(checkpointId)) {
+            committer
+                    .checkpointWatermarkCommittable(checkpointId, currentWatermark)
+                    .ifPresent(
+                            committable ->
+                                    committablesPerCheckpoint.put(checkpointId, committable));
+        }
         committer.snapshotState();
         committableStateManager.snapshotState(committables(committablesPerCheckpoint));
     }

@@ -448,6 +448,14 @@ public class FlinkConnectorOptions {
                     .defaultValue(PartitionMarkDoneActionMode.PROCESS_TIME)
                     .withDescription("How to trigger partition mark done action.");
 
+    public static final ConfigOption<PartitionMarkDoneWatermarkTrigger>
+            PARTITION_MARK_DONE_WATERMARK_TRIGGER =
+                    key("partition.mark-done-action.watermark-trigger")
+                            .enumType(PartitionMarkDoneWatermarkTrigger.class)
+                            .defaultValue(PartitionMarkDoneWatermarkTrigger.IDLE_TIME)
+                            .withDescription(
+                                    "The condition for marking a partition done in watermark mode.");
+
     public static final ConfigOption<Duration> PARTITION_IDLE_TIME_TO_DONE =
             key("partition.idle-time-to-done")
                     .durationType()
@@ -814,12 +822,40 @@ public class FlinkConnectorOptions {
                 "Based on the time of the machine, mark the partition done once the processing time passes period time plus delay."),
         WATERMARK(
                 "watermark",
-                "Based on the watermark of the input, mark the partition done once the watermark passes period time plus delay.");
+                "Use the input watermark to check the condition set by partition.mark-done-action.watermark-trigger.");
 
         private final String value;
         private final String description;
 
         PartitionMarkDoneActionMode(String value, String description) {
+            this.value = value;
+            this.description = description;
+        }
+
+        @Override
+        public String toString() {
+            return value;
+        }
+
+        @Override
+        public InlineElement getDescription() {
+            return text(description);
+        }
+    }
+
+    /** The condition for marking a partition done in watermark mode. */
+    public enum PartitionMarkDoneWatermarkTrigger implements DescribedEnum {
+        IDLE_TIME(
+                "idle-time",
+                "Wait for the configured idle time after the later of the partition end and the last update watermark."),
+        PARTITION_END(
+                "partition-end",
+                "Mark the partition done as soon as the watermark is greater than the partition end.");
+
+        private final String value;
+        private final String description;
+
+        PartitionMarkDoneWatermarkTrigger(String value, String description) {
             this.value = value;
             this.description = description;
         }
