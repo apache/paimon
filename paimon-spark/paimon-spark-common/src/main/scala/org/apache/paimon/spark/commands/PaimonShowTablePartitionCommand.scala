@@ -19,9 +19,11 @@
 package org.apache.paimon.spark.commands
 
 import org.apache.paimon.partition.PartitionStatistics
+import org.apache.paimon.spark.PaimonPartitionManagement
 import org.apache.paimon.spark.catalyst.Compatibility
 import org.apache.paimon.spark.leafnode.PaimonLeafRunnableCommand
 import org.apache.paimon.spark.util.PartitionStatisticsDisplay
+import org.apache.paimon.table.FileStoreTable
 
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.ResolvedPartitionSpec
@@ -72,7 +74,12 @@ case class PaimonShowTablePartitionCommand(
            |Verify the partition specification and table name.
            |""".stripMargin)
     }
-    assert(partitionIdentifiers.length == 1)
+    // File store tables can combine metadata for distinct partitions with the same Spark values.
+    val canCombineMetadata = partitionTable match {
+      case paimonTable: PaimonPartitionManagement => paimonTable.table.isInstanceOf[FileStoreTable]
+      case _ => false
+    }
+    assert(partitionIdentifiers.length == 1 || canCombineMetadata)
     val row = partitionIdentifiers.head
     val len = partitionSchema.length
     val partitions = new Array[String](len)

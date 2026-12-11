@@ -26,7 +26,7 @@ import org.apache.paimon.partition.{PartitionPredicate, PartitionStatistics}
 import org.apache.paimon.predicate.PredicateBuilder
 import org.apache.paimon.table.{FileStoreTable, FormatTable, Table}
 import org.apache.paimon.table.source.ScanMode
-import org.apache.paimon.types.{DataTypeChecks, RowType}
+import org.apache.paimon.types.{DataTypeChecks, DataTypeRoot, RowType}
 import org.apache.paimon.utils.{DateTimeUtils, InternalRowPartitionComputer, TypeUtils}
 
 import org.apache.spark.internal.Logging
@@ -41,6 +41,7 @@ import java.nio.charset.StandardCharsets
 import java.util.{Arrays, LinkedHashMap => JLinkedHashMap, Map => JMap, Objects}
 
 import scala.collection.JavaConverters._
+import scala.util.Try
 
 trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with Logging {
 
@@ -101,18 +102,25 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
   }
 
   /**
-   * The first partition column whose value in `spec` does not parse back to its value in `row`. A
-   * spec holds each value as a string, and a blank one is written as the default partition name,
-   * which parses back as NULL.
+   * The first partition column whose value in `spec` does not parse back to its value in `row`,
+   * among those `skip` does not name. A spec holds each value as a string, and a blank one is
+   * written as the default partition name, which parses back as NULL.
    */
-  private def columnNotParsedBack(row: InternalRow, spec: JMap[String, String]): Option[String] = {
-    val names = table.partitionKeys().asScala.toSeq.take(row.numFields)
-    val specRowType = TypeUtils.project(table.rowType, names.asJava)
+  private def columnNotParsedBack(
+      row: InternalRow,
+      spec: JMap[String, String],
+      skip: String => Boolean = _ => false): Option[String] = {
+    val names = table.partitionKeys().asScala.toSeq.take(row.numFields).zipWithIndex.filterNot {
+      case (name, _) => skip(name)
+    }
+    val checkedSpec = new JLinkedHashMap[String, String]()
+    names.foreach { case (name, _) => checkedSpec.put(name, spec.get(name)) }
+    val specRowType = TypeUtils.project(table.rowType, names.map(_._1).asJava)
     val parsed = InternalRowPartitionComputer.convertSpecToInternal(
-      spec,
+      checkedSpec,
       specRowType,
       CoreOptions.fromMap(table.options()).partitionDefaultName())
-    names.zipWithIndex
+    names
       .find {
         case (name, index) =>
           val parsedValue =
@@ -139,9 +147,11 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
 
   /**
    * The Paimon values of the partition columns each row holds, the first ones of the table, with
-   * timestamps at the column's precision.
+   * timestamps at the column's precision unless `truncateTimestamps` is false.
    */
-  private def toPaimonPartitionValues(rows: Seq[InternalRow]): Seq[Array[AnyRef]] = {
+  private def toPaimonPartitionValues(
+      rows: Seq[InternalRow],
+      truncateTimestamps: Boolean = true): Seq[Array[AnyRef]] = {
     val converters = rows
       .map(_.numFields)
       .distinct
@@ -162,7 +172,7 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
               getters.map {
                 case (dataType, getter) =>
                   getter.getFieldOrNull(paimonRow) match {
-                    case timestamp: Timestamp =>
+                    case timestamp: Timestamp if truncateTimestamps =>
                       DateTimeUtils.truncate(timestamp, DataTypeChecks.getPrecision(dataType))
                     case other => other
                   }
@@ -197,6 +207,61 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
 
   private def toPartitionPredicate(row: InternalRow): PartitionPredicate =
     toPartitionPredicate(toPaimonPartitionValues(Seq(row)))
+
+  /**
+   * The partitions holding the values of `ident`. A timestamp matches every stored value in the
+   * microsecond Spark names: a write can store one finer than its column's precision.
+   */
+  private def toLookupPredicate(ident: InternalRow): PartitionPredicate = {
+    val builder = new PredicateBuilder(partitionRowType)
+    val values = toPaimonPartitionValues(Seq(ident), truncateTimestamps = false).head
+    val predicates = values.toSeq.zipWithIndex.map {
+      case (null, i) => builder.isNull(i)
+      case (timestamp: Timestamp, i) =>
+        // The spec is microsecond-aligned. Stay within that microsecond at Spark's upper limit.
+        val lastNanosecond =
+          Timestamp.fromEpochMillis(timestamp.getMillisecond, timestamp.getNanoOfMillisecond + 999)
+        PredicateBuilder.and(
+          builder.greaterOrEqual(i, timestamp),
+          builder.lessOrEqual(i, lastNanosecond))
+      case (value, i) => builder.equal(i, value)
+    }
+    PartitionPredicate.fromPredicate(
+      partitionRowType,
+      predicates.reduceOption(PredicateBuilder.and(_, _)).getOrElse(PredicateBuilder.alwaysTrue()))
+  }
+
+  /** Whether the first partition values of `row` are those of `ident`. */
+  private def holdsValues(row: InternalRow, ident: InternalRow): Boolean =
+    partitionSchema.fields.take(ident.numFields).zipWithIndex.forall {
+      case (field, i) =>
+        val dataType = CharVarcharUtils.replaceCharVarcharWithString(field.dataType)
+        // `deepEquals`: a BINARY partition value is a `byte[]`.
+        Objects.deepEquals(row.get(i, dataType), ident.get(i, dataType))
+    }
+
+  /**
+   * The spec a catalog lists the partition holding `ident` under, if that spec parses back to
+   * `ident`. A blank string, for one, is listed under the default partition name, which parses back
+   * as NULL, and a value longer than its VARBINARY column does not parse back at all. A legacy name
+   * of a TIMESTAMP_LTZ value is not parsed back: it is the value's UTC local time at full
+   * precision, so it names that value only, but it parses back in the JVM's time zone.
+   */
+  def catalogPartitionSpec(ident: InternalRow): Option[JMap[String, String]] = {
+    val spec = toPaimonPartition(ident, table.partitionKeys().asScala.toSeq.take(ident.numFields))
+    val legacyName = CoreOptions.fromMap(table.options()).legacyPartitionName
+    val parsedBack = Try(
+      columnNotParsedBack(
+        ident,
+        spec,
+        name =>
+          legacyName && table.rowType
+            .getField(name)
+            .`type`()
+            .is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)).isEmpty)
+    parsedBack.failed.foreach(e => logDebug(s"Partition spec $spec does not parse back", e))
+    if (parsedBack.getOrElse(false)) Some(spec) else None
+  }
 
   /** The specs of the partitions to drop by name; each must address its own partition. */
   private def toRemovedPaimonPartitions(rows: Array[InternalRow]): Array[JMap[String, String]] = {
@@ -307,13 +372,24 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
   override def loadPartitionMetadata(ident: InternalRow): JMap[String, String] = {
     table match {
       case fileStoreTable: FileStoreTable =>
+        // The table's own scan, so a read's fallback branch, time travel and query auth apply.
+        // Reading only the partition columns keeps query auth from asking for every column.
+        // Level 0 is listed as in CatalogUtils.listPartitionsFromFileSystem, except by the branch
+        // scans of a fallback table.
         val partitionEntry = fileStoreTable
-          .newSnapshotReader()
-          .withMode(ScanMode.ALL)
-          .withPartitionFilter(toPartitionPredicate(ident))
-          .partitionEntries()
+          .newScan()
+          .withReadType(partitionRowType)
+          .withLevelFilter(_ => true)
+          .withPartitionFilter(toLookupPredicate(ident))
+          .listPartitionEntries()
           .asScala
-          .headOption
+          .iterator
+          // Distinct physical partitions can have the same Spark values.
+          .filter {
+            entry =>
+              holdsValues(DataConverter.fromPaimon(entry.partition(), partitionRowType), ident)
+          }
+          .reduceOption(_.merge(_))
 
         partitionEntry match {
           case Some(entry) =>
