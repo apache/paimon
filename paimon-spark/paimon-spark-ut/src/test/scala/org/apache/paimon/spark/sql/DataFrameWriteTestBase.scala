@@ -48,7 +48,7 @@ abstract class DataFrameWriteTestBase extends PaimonSparkTestBase {
             val error = intercept[Exception](sql(overflow))
             val overflowError =
               ExceptionUtils.findThrowable(error, classOf[ArithmeticException]).get()
-            if (gteqSpark3_4) {
+            if (gteqSpark3_3) {
               assert(
                 overflowError
                   .asInstanceOf[SparkThrowable]
@@ -76,6 +76,63 @@ abstract class DataFrameWriteTestBase extends PaimonSparkTestBase {
           checkAnswer(
             sql("SELECT CAST(amount AS STRING) FROM t"),
             Seq(Row("99999.99"), Row(null), Row("-1.00"), Row(null)))
+        }
+      }
+    }
+  }
+
+  for (policy <- Seq("STRICT", "LEGACY")) {
+    test(s"decimal assignments in aliased MERGE respect $policy") {
+      withTable("decimal_target") {
+        sql("""CREATE TABLE decimal_target (id INT, amount DECIMAL(7,2)) USING paimon
+              |TBLPROPERTIES ('primary-key'='id', 'bucket'='1')""".stripMargin)
+        sql("INSERT INTO decimal_target VALUES (1, 2.00)")
+
+        def merge(amount: String, assignment: String): Unit = {
+          sql(
+            s"""MERGE INTO decimal_target AS t
+               |USING (SELECT id, CAST($amount AS DECIMAL(17,2)) AS amount
+               |       FROM VALUES (1), (2) AS ids(id)) AS s ON t.id = s.id
+               |WHEN MATCHED THEN UPDATE SET amount = $assignment
+               |WHEN NOT MATCHED THEN INSERT (id, amount) VALUES (s.id, $assignment)""".stripMargin)
+        }
+
+        withSparkSQLConf(
+          "spark.sql.storeAssignmentPolicy" -> policy,
+          "spark.sql.ansi.enabled" -> "true") {
+          if (policy == "STRICT") {
+            val error = intercept[AnalysisException](merge("1.00", "s.amount"))
+            assert(error.getMessage.contains("decimal_target"))
+            merge("1.00", "CAST(s.amount AS DECIMAL(7,2))")
+            checkAnswer(
+              sql("SELECT id, CAST(amount AS STRING) FROM decimal_target"),
+              Seq(Row(1, "1.00"), Row(2, "1.00")))
+          } else {
+            merge("100000.00", "s.amount")
+            checkAnswer(sql("SELECT * FROM decimal_target"), Seq(Row(1, null), Row(2, null)))
+          }
+        }
+      }
+    }
+  }
+
+  test("STRICT decimal assignments in UPDATE and MERGE identify the target table") {
+    withTable("decimal_target") {
+      sql("""CREATE TABLE decimal_target (id INT, amount DECIMAL(7,2)) USING paimon
+            |TBLPROPERTIES ('primary-key'='id', 'bucket'='1')""".stripMargin)
+      withSparkSQLConf("spark.sql.storeAssignmentPolicy" -> "STRICT") {
+        val value = "CAST(1.00 AS DECIMAL(17,2))"
+        val merge =
+          "MERGE INTO decimal_target USING (SELECT 1 AS id) AS s ON decimal_target.id = s.id"
+        for (
+          statement <- Seq(
+            s"UPDATE decimal_target SET amount = $value",
+            s"$merge WHEN NOT MATCHED THEN INSERT (id, amount) VALUES (s.id, $value)")
+        ) {
+          val error = intercept[AnalysisException](sql(statement))
+          val table =
+            if (gteqSpark3_4) error.getMessageParameters.get("tableName") else error.getMessage
+          assert(table.contains("decimal_target"))
         }
       }
     }

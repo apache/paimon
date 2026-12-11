@@ -89,6 +89,7 @@ object PaimonOutputResolver extends SQLConfHelper {
    * `behavior = PreserveTarget`.
    */
   def resolveValue(
+      tableName: String,
       value: Expression,
       expected: Attribute,
       behavior: MissingFieldBehavior,
@@ -103,7 +104,7 @@ object PaimonOutputResolver extends SQLConfHelper {
     }
     stripOuterAlias(
       resolveField(
-        tableName = "",
+        tableName = tableName,
         input = named,
         expected = restoreActualType(expected),
         byName = true,

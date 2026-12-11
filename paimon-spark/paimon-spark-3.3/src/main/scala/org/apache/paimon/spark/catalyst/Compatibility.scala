@@ -20,7 +20,7 @@ package org.apache.paimon.spark.catalyst
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.TableOutputResolver
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, Expression}
+import org.apache.spark.sql.catalyst.expressions.{AnsiCast, Attribute, Cast, CheckOverflowInTableInsert, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, RepartitionByExpression, V2WriteCommand}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.ui.SQLPlanMetric
@@ -61,8 +61,10 @@ object Compatibility {
     Cast(child, dataType, timeZoneId, ansiEnabled)
   }
 
-  def checkCastOverflowInTableInsert(cast: Cast, column: String): Expression =
-    cast
+  def checkCastOverflowInTableInsert(cast: Cast, column: String): Expression = {
+    if (Cast.canUpCast(cast.child.dataType, cast.dataType)) cast
+    else CheckOverflowInTableInsert(AnsiCast(cast.child, cast.dataType, cast.timeZoneId), column)
+  }
 
   def cannotSafelyCast(table: String, column: String, from: String, to: String): Throwable =
     PaimonUtils.compilationErrors.cannotWriteIncompatibleDataToTableError(
