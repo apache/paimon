@@ -18,7 +18,7 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
-import org.apache.paimon.spark.SparkTable
+import org.apache.paimon.spark.{PostponeMergeOnRead, SparkTable}
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.catalyst.optimizer.OptimizeMetadataOnlyDeleteFromPaimonTable
 import org.apache.paimon.spark.commands.StoredKeyBucket
@@ -446,9 +446,17 @@ trait RowLevelHelper extends SQLConfHelper {
     }
   }
 
-  protected def parquetKeyCheck(
+}
+
+object RowLevelHelper {
+
+  private[spark] def charKeyCheck(
       relation: DataSourceV2Relation,
       table: FileStoreTable): (DataSourceV2Relation, Expression) = {
+    // This reader cannot expose the split metadata needed to verify a data key.
+    if (PostponeMergeOnRead.usesCustomSource(table)) {
+      return (relation, Literal.FalseLiteral)
+    }
     val name = charKeyBucketColumn(table).name
     val (scan, bucketInfo) = relation.output.find(_.name == name) match {
       case Some(existing) => (relation, existing)
@@ -495,7 +503,7 @@ trait RowLevelHelper extends SQLConfHelper {
     (scan, check)
   }
 
-  protected def requireCharKey(
+  private[spark] def requireCharKey(
       check: Expression,
       value: Expression,
       message: String =

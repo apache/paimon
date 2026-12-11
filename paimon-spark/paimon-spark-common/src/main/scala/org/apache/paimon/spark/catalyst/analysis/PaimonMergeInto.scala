@@ -19,9 +19,10 @@
 package org.apache.paimon.spark.catalyst.analysis
 
 import org.apache.paimon.spark.SparkTable
+import org.apache.paimon.spark.catalyst.analysis.RowLevelHelper.{charKeyCheck, requireCharKey}
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.{MergeIntoPaimonDataEvolutionTable, MergeIntoPaimonTable}
-import org.apache.paimon.spark.schema.PaimonMetadataColumn.parquetCharPrimaryKeys
+import org.apache.paimon.spark.schema.PaimonMetadataColumn.charPrimaryKeysForWriteback
 import org.apache.paimon.table.{FileStoreTable, Table}
 import org.apache.paimon.table.PrimaryKeyTableUtils.validatePKUpsertDeletable
 
@@ -55,11 +56,7 @@ case class PaimonMergeInto(spark: SparkSession)
               !PaimonMergeActionTags.isAligned(input) =>
           val inputRelation = PaimonRelation.getPaimonRelation(input.targetTable)
           var v2Table = inputRelation.table.asInstanceOf[SparkTable]
-          val unwrapped = v2Table.getTable match {
-            case table: FileStoreTable if parquetCharPrimaryKeys(table).nonEmpty =>
-              unwrapReadSidePadding(input, inputRelation)
-            case _ => None
-          }
+          val unwrapped = unwrapReadSidePadding(input, inputRelation)
           val (merge, relation) = unwrapped.getOrElse((input, inputRelation))
 
           checkPaimonTable(v2Table.getTable)
@@ -95,7 +92,7 @@ case class PaimonMergeInto(spark: SparkSession)
               .getOrElse((reads, relation))
 
           val targetOutput = v2Table.getTable match {
-            case table: FileStoreTable if parquetCharPrimaryKeys(table).nonEmpty =>
+            case table: FileStoreTable if charPrimaryKeysForWriteback(table).nonEmpty =>
               targetRelation.output.filterNot(_.isMetadataCol)
             case _ => targetRelation.output
           }
@@ -106,12 +103,7 @@ case class PaimonMergeInto(spark: SparkSession)
             // node type and doesn't need the tag).
             PaimonMergeActionTags.markAligned(aligned)
           } else {
-            val commandMerge = if (unwrapped.isDefined) {
-              withCleanedRelation(aligned, targetRelation)
-            } else {
-              aligned
-            }
-            buildV1Command(v2Table, commandMerge)
+            buildV1Command(v2Table, withCleanedRelation(aligned, targetRelation))
           }
       }
     }
@@ -187,6 +179,9 @@ case class PaimonMergeInto(spark: SparkSession)
   private def withCleanedRelation(
       aligned: MergeIntoTable,
       relation: DataSourceV2Relation): MergeIntoTable = {
+    if (!relation.output.exists(a => CharVarcharUtils.getRawType(a.metadata).isDefined)) {
+      return aligned
+    }
     val cleaned = SparkShimLoader.shim.copyDataSourceV2Relation(
       relation,
       relation.table,
@@ -214,7 +209,7 @@ case class PaimonMergeInto(spark: SparkSession)
         notMatchedBySource
       )
     } else {
-      val (target, rewriteUpdate, targetValues) = preserveParquetKeys(aligned, v2Table)
+      val (target, rewriteUpdate, targetValues) = preserveCharKeys(aligned, v2Table)
       MergeIntoPaimonTable(
         v2Table,
         target,
@@ -228,11 +223,11 @@ case class PaimonMergeInto(spark: SparkSession)
     }
   }
 
-  private def preserveParquetKeys(
+  private def preserveCharKeys(
       merge: MergeIntoTable,
       table: SparkTable): (LogicalPlan, MergeAction => MergeAction, Seq[Expression]) = {
     val storeTable = table.getTable.asInstanceOf[FileStoreTable]
-    val charKeys = parquetCharPrimaryKeys(storeTable)
+    val charKeys = charPrimaryKeysForWriteback(storeTable)
     if (charKeys.isEmpty) {
       return (merge.targetTable, identity, Nil)
     }
@@ -240,7 +235,7 @@ case class PaimonMergeInto(spark: SparkSession)
     val relation = PaimonRelation.getPaimonRelation(merge.targetTable)
     val dataKeys = charKeys -- storeTable.partitionKeys().asScala
     val (scan, keyCheck) =
-      if (dataKeys.nonEmpty) parquetKeyCheck(relation, storeTable)
+      if (dataKeys.nonEmpty) charKeyCheck(relation, storeTable)
       else (relation, TrueLiteral)
     def guard(key: Attribute, value: Expression): Expression = {
       if (dataKeys.contains(key.name)) requireCharKey(keyCheck, value)

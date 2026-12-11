@@ -18,9 +18,10 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
+import org.apache.paimon.spark.catalyst.analysis.RowLevelHelper.{charKeyCheck, requireCharKey}
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.{UpdatePaimonDataEvolutionTableCommand, UpdatePaimonTableCommand}
-import org.apache.paimon.spark.schema.PaimonMetadataColumn.parquetCharPrimaryKeys
+import org.apache.paimon.spark.schema.PaimonMetadataColumn.charPrimaryKeysForWriteback
 import org.apache.paimon.table.FileStoreTable
 
 import org.apache.spark.sql.catalyst.expressions.Expression
@@ -103,13 +104,24 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
                   relationAttributeRewriter(u.table.output, relation.output)
                 val charKeys =
                   if (dataEvolutionEnabled) Set.empty[String]
-                  else parquetCharPrimaryKeys(paimonTable)
+                  else charPrimaryKeysForWriteback(paimonTable)
                 if (charKeys.nonEmpty) {
-                  preserveParquetKeys(u, relation, paimonTable, charKeys, toRelationAttributes)
+                  preserveCharKeys(u, relation, paimonTable, charKeys, toRelationAttributes)
                 } else {
+                  val padded = readSidePaddedColumns(u.table, relation)
+                  val pad = padReads(padded) _
+                  val v1Assignments = if (padded.isEmpty) {
+                    alignedAssignments
+                  } else {
+                    PaimonAssignmentUtils.alignUpdateAssignments(
+                      u.table.output,
+                      assignments.map(a => a.copy(value = pad(a.value))),
+                      fromStar = false,
+                      mergeSchemaEnabled = false)
+                  }
                   val expressions =
-                    alignedAssignments.map(a => toRelationAttributes(a.value)).zip(relation.output)
-                  val v1Condition = toRelationAttributes(condition.getOrElse(TrueLiteral))
+                    v1Assignments.map(a => toRelationAttributes(a.value)).zip(relation.output)
+                  val v1Condition = toRelationAttributes(pad(condition.getOrElse(TrueLiteral)))
                   if (dataEvolutionEnabled) {
                     UpdatePaimonDataEvolutionTableCommand(relation, table, v1Condition, expressions)
                   } else {
@@ -125,7 +137,7 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
     }
   }
 
-  private def preserveParquetKeys(
+  private def preserveCharKeys(
       update: UpdateTable,
       relation: DataSourceV2Relation,
       table: FileStoreTable,
@@ -135,7 +147,7 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
     val partitions = table.partitionKeys().asScala.toSet
     val dataKeys = charKeys -- partitions
     val (scan, keyCheck) =
-      if (dataKeys.nonEmpty) parquetKeyCheck(relation, table)
+      if (dataKeys.nonEmpty) charKeyCheck(relation, table)
       else (relation, TrueLiteral)
     val pad = padReads(padded) _
     val assignments = update.assignments.map(a => a.copy(value = pad(a.value)))

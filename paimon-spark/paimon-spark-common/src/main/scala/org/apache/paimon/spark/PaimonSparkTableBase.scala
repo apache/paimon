@@ -30,6 +30,7 @@ import org.apache.paimon.spark.write.{PaimonV2WriteBuilder, PaimonWriteBuilder}
 import org.apache.paimon.table.{CatalogTableType, Table, _}
 import org.apache.paimon.table.BucketMode.{BUCKET_UNAWARE, HASH_FIXED, POSTPONE_MODE}
 
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{Table => SparkCatalogTable, _}
 import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, WriteBuilder}
@@ -138,12 +139,15 @@ abstract class PaimonSparkTableBase(val table: Table)
   }
 
   override def metadataColumns: Array[MetadataColumn] = {
-    val rawPartitionType = SparkTypeUtils.toSparkPartitionType(table)
+    // Spark resolves the partition metadata struct as an output column, which cannot expose
+    // raw CHAR/VARCHAR types even when a command only requests a different metadata column.
+    val partitionSchema = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+      SparkTypeUtils.toSparkPartitionType(table))
     val partitionType =
       if (coreOptions.queryAuthEnabled()) {
-        StructType(rawPartitionType.fields.map(_.copy(nullable = true)))
+        StructType(partitionSchema.fields.map(_.copy(nullable = true)))
       } else {
-        rawPartitionType
+        partitionSchema
       }
 
     val _metadataColumns = ArrayBuffer[MetadataColumn]()
@@ -184,7 +188,8 @@ abstract class PaimonSparkTableBase(val table: Table)
       ))
     table match {
       case storeTable: FileStoreTable
-          if PaimonMetadataColumn.parquetCharPrimaryKeys(storeTable).nonEmpty =>
+          if !PostponeMergeOnRead.usesCustomSource(storeTable) &&
+            PaimonMetadataColumn.charPrimaryKeysForWriteback(storeTable).nonEmpty =>
         _metadataColumns.append(PaimonMetadataColumn.charKeyBucketColumn(storeTable))
       case _ =>
     }

@@ -144,23 +144,22 @@ object PaimonMetadataColumn {
     CHAR_KEY_BUCKET.copy(name = name, allowMixedCharKeyRows = canVerifyBucket)
   }
 
-  def parquetCharPrimaryKeys(table: FileStoreTable): Set[String] = {
+  def charPrimaryKeysForWriteback(table: FileStoreTable): Set[String] = {
     val options = table.coreOptions()
-    if (
+    val charKeys = table
+      .schema()
+      .logicalPrimaryKeysType()
+      .getFields
+      .asScala
+      .filter(_.`type`().getTypeRoot == CHAR)
+      .map(_.name())
+      .toSet
+    val usesParquet = !PostponeMergeOnRead.usesCustomSource(table) &&
       options.formatType() == "parquet" &&
-      options.fileFormatPerLevel().values().asScala.forall(_ == "parquet") &&
-      !PostponeMergeOnRead.usesCustomSource(table)
-    ) {
-      table
-        .schema()
-        .logicalPrimaryKeysType()
-        .getFields
-        .asScala
-        .filter(_.`type`().getTypeRoot == CHAR)
-        .map(_.name())
-        .toSet
-    } else {
-      Set.empty
-    }
+      options.fileFormatPerLevel().values().asScala.forall(_ == "parquet")
+    // Partition values retain their exact spelling in metadata. A padded partition predicate can
+    // also reach rows with CHAR data keys, which must pass the per-split check before writeback.
+    if (usesParquet || table.partitionKeys().asScala.exists(charKeys.contains)) charKeys
+    else Set.empty
   }
 }

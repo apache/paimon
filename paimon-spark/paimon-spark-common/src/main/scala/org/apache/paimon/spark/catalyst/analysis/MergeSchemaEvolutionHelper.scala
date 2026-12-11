@@ -21,7 +21,7 @@ package org.apache.paimon.spark.catalyst.analysis
 import org.apache.paimon.spark.{SparkTable, SparkTypeUtils}
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.SchemaEvolutionHelper
-import org.apache.paimon.spark.schema.PaimonMetadataColumn.{charKeyBucketColumn, parquetCharPrimaryKeys}
+import org.apache.paimon.spark.schema.PaimonMetadataColumn.{charKeyBucketColumn, charPrimaryKeysForWriteback}
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.FileStoreTable
 
@@ -78,12 +78,20 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
     }
 
     val fileStoreTable = v2Table.getTable.asInstanceOf[FileStoreTable]
-    // Pass raw source types: the core merge decides whether to keep or widen the target type, and
-    // the action alignment layer casts incoming values to the result.
+    // Keep declared types for new fields, including CHAR/VARCHAR types exposed as STRING by
+    // Spark. The core merge decides whether to keep or widen the types of existing fields.
     val sourceSchema = StructType(
       merge.sourceTable.output
         .filter(a => scopedNames.exists(n => resolver(n, a.name)))
-        .map(a => StructField(a.name, a.dataType, a.nullable)))
+        .map {
+          a =>
+            val dataType = if (relation.output.exists(t => resolver(t.name, a.name))) {
+              a.dataType
+            } else {
+              CharVarcharUtils.getRawType(a.metadata).getOrElse(a.dataType)
+            }
+            StructField(a.name, dataType, a.nullable)
+        })
     // Compute the evolved schema in memory only; the actual schema commit is deferred to execution
     // (the merge command's run / the V2 write's toBatch) so analysis stays side-effect-free. The
     // evolved relation presents the new columns to the plan; existing rows read them as NULL.
@@ -92,7 +100,7 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
       .getOrElse(return None)
 
     val updatedV2Table = v2Table.copy(table = updatedFileStoreTable)
-    val (oldData, oldMetadata) = if (parquetCharPrimaryKeys(fileStoreTable).nonEmpty) {
+    val (oldData, oldMetadata) = if (charPrimaryKeysForWriteback(fileStoreTable).nonEmpty) {
       val referencedIds =
         (merge.mergeCondition.references ++ allActions.flatMap(_.references)).map(_.exprId).toSet
       val (metadata, data) = relation.output.partition(_.isMetadataCol)

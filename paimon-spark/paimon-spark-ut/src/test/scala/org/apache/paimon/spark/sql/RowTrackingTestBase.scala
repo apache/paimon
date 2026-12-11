@@ -2409,6 +2409,30 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
     }
   }
 
+  test("Data Evolution: merge-schema MERGE adds a column") {
+    Seq("STRING" -> "", "VARCHAR(4)" -> "", "CHAR(4)" -> "  ").foreach {
+      case (bType, pad) =>
+        withTable("source", "target") {
+          sql(
+            s"CREATE TABLE target (a INT, b $bType) TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')")
+          sql("INSERT INTO target VALUES (1, 'v1'), (2, 'v2')")
+          sql("CREATE TABLE source (a INT, b STRING, c INT)")
+          sql("INSERT INTO source VALUES (1, 'u1', 10), (3, 'u3', 30)")
+
+          withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+            sql("""
+                  |MERGE INTO target USING source ON target.a = source.a
+                  |WHEN MATCHED THEN UPDATE SET *
+                  |WHEN NOT MATCHED THEN INSERT *
+                  |""".stripMargin)
+          }
+          checkAnswer(
+            sql("SELECT * FROM target ORDER BY a"),
+            Seq(Row(1, s"u1$pad", 10), Row(2, s"v2$pad", null), Row(3, s"u3$pad", 30)))
+        }
+    }
+  }
+
   test("Data Evolution: V1 update with subquery condition keeps the source filter") {
     withSparkSQLConf("spark.paimon.write.use-v2-write" -> "false") {
       withTable("t", "s") {

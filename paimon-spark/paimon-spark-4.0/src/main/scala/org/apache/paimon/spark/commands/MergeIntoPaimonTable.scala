@@ -103,18 +103,17 @@ case class MergeIntoPaimonTable(
       createDataset(sparkSession, filteredTargetPlan),
       remainDeletedRow = true,
       pruneJoinColumns = true)
-    val bucketColumn = charKeyBucketColumn(table).name
-    val bucketGuard = targetDeleteOutput.exists(_.references.exists(_.name == bucketColumn))
     val charKeys =
-      if (targetDeleteOutput.isEmpty) Set.empty[String] else parquetCharPrimaryKeys(table)
+      if (targetDeleteOutput.isEmpty) Set.empty[String] else charPrimaryKeysForWriteback(table)
+    val dataKeyGuard = charKeys.exists(key => !table.partitionKeys().contains(key))
     val needsCharKeyCheck = (matchedActions ++ notMatchedBySourceActions).exists {
       case PaimonUpdateAction(_, assignments) =>
-        bucketGuard || assignments.exists {
+        dataKeyGuard || assignments.exists {
           case Assignment(key: Attribute, value) =>
             charKeys.contains(key.name) && !key.semanticEquals(value)
           case _ => false
         }
-      case _: DeleteAction => bucketGuard
+      case _: DeleteAction => dataKeyGuard
       case _ => false
     }
     val guardBeforeEvolution =
