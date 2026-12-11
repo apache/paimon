@@ -864,89 +864,141 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
     }
   }
 
-  test("sub-microsecond timestamp predicates are evaluated by Spark") {
+  test("sub-microsecond timestamp predicates match Spark's microsecond values") {
     withTable("range_ts") {
-      val schema = Schema
-        .newBuilder()
-        .column("id", DataTypes.INT())
-        .column("ts", DataTypes.TIMESTAMP(9))
-        .column("v", DataTypes.ARRAY(DataTypes.FLOAT()))
-        .option("bucket", "-1")
-        .option("row-tracking.enabled", "true")
-        .option("data-evolution.enabled", "true")
-        .build()
-      paimonCatalog.createTable(Identifier.create(dbName0, "range_ts"), schema, false)
-      // Write with the Paimon API so that the stored value keeps nanosecond precision. Each row
-      // gets its own file, so file statistics alone could prune the high-precision row.
-      Seq(
-        GenericRow.of(
-          Int.box(1),
-          Timestamp.fromEpochMillis(123, 456789),
-          new GenericArray(Array(0.0f, 0.0f))),
-        GenericRow.of(Int.box(2), Timestamp.fromEpochMillis(0), new GenericArray(Array(0.5f, 0.0f)))
-      ).foreach {
-        row =>
-          val builder = loadTable("range_ts").newBatchWriteBuilder()
-          val write = builder.newWrite()
-          val commit = builder.newCommit()
-          try {
-            write.write(row)
-            commit.commit(write.prepareCommit())
-          } finally {
-            write.close()
-            commit.close()
-          }
-      }
-
-      // Spark reads the value truncated to microseconds, so build the literal from that view.
-      val Array(probe) =
-        spark.sql("SELECT CAST(ts AS STRING), typeof(ts) FROM range_ts WHERE id = 1").collect()
-      assert(probe.getString(0).endsWith(".123456"))
-      val literal = s"CAST('${probe.getString(0)}' AS ${probe.getString(1)})"
+      createTimestampTable("range_ts", partitioned = false)
+      // Unbounded vector_search needs a vector index.
+      spark
+        .sql("""
+               |CALL sys.create_global_index(
+               |  table => 'range_ts', index_column => 'v', index_type => 'ivf-flat',
+               |  options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=1')
+               |""".stripMargin)
+        .collect()
+      val literal = truncatedTimestampLiteral("range_ts")
       val bounds = "map('min_distance', '0.0', 'max_distance', '1.0')"
       val rangeBounds = "map('min_distance', 0.0D, 'max_distance', 1.0D)"
 
-      Seq(
-        s"SELECT id FROM range_ts WHERE ts = $literal",
-        s"SELECT id FROM range_ts WHERE ts <= $literal AND id = 1",
-        s"""
-           |SELECT id FROM vector_range_search(
-           |  'range_ts', 'v', array(0.0F, 0.0F), $rangeBounds)
-           |WHERE ts = $literal
-           |""".stripMargin,
+      def ids(query: String): List[Int] =
+        spark.sql(query).collect().map(_.getInt(0)).toList.sorted
+
+      def lateral(search: String): String =
         s"""
            |SELECT r.id
            |FROM VALUES (1, array(0.0F, 0.0F)) AS q(qid, qv),
-           |LATERAL (
-           |  SELECT id FROM vector_range_search('range_ts', 'v', q.qv, $rangeBounds)
-           |  WHERE ts = $literal
-           |) r
-           |""".stripMargin,
+           |LATERAL (SELECT id FROM $search) r
+           |""".stripMargin
+
+      // Spark reads id 1 as the literal and id 2 as the epoch.
+      Seq(
+        s"ts = $literal" -> List(1),
+        s"ts <=> $literal" -> List(1),
+        s"ts IN ($literal)" -> List(1),
+        s"ts <> $literal" -> List(2),
+        s"NOT (ts = $literal)" -> List(2),
+        s"ts < $literal" -> List(2),
+        s"ts <= $literal" -> List(1, 2),
+        s"ts > $literal" -> Nil,
+        s"ts >= $literal" -> List(1)
+      ).foreach {
+        case (filter, expected) =>
+          assert(ids(s"SELECT id FROM range_ts WHERE $filter") == expected, filter)
+          val rangeSearch = s"vector_range_search('range_ts', 'v', array(0.0F, 0.0F), $rangeBounds)"
+          assert(ids(s"SELECT id FROM $rangeSearch WHERE $filter") == expected, filter)
+          assert(
+            ids(
+              lateral(s"vector_range_search('range_ts', 'v', q.qv, $rangeBounds) WHERE $filter")) ==
+              expected,
+            filter)
+          // The filter applies before ranking, so the nearer id 1 cannot crowd out id 2 at k = 1.
+          val top1 = expected.take(1)
+          Seq(
+            s"vector_search('range_ts', 'v', array(0.0F, 0.0F), 1)",
+            s"vector_search('range_ts', 'v', array(0.0F, 0.0F), 1, $bounds)"
+          ).foreach {
+            search =>
+              assert(ids(s"SELECT id FROM $search WHERE $filter") == top1, s"$search $filter")
+          }
+          Seq(
+            s"vector_search('range_ts', 'v', q.qv, 1)",
+            s"vector_search('range_ts', 'v', q.qv, 1, $bounds)"
+          ).foreach {
+            search => assert(ids(lateral(s"$search WHERE $filter")) == top1, s"$search $filter")
+          }
+      }
+    }
+  }
+
+  test("sub-microsecond timestamp partition filters keep the matching partition") {
+    withTable("range_ts_part") {
+      createTimestampTable("range_ts_part", partitioned = true)
+      val literal = truncatedTimestampLiteral("range_ts_part")
+      Seq(
+        s"SELECT id FROM range_ts_part WHERE ts = $literal",
         s"""
            |SELECT id FROM vector_search(
-           |  'range_ts', 'v', array(0.0F, 0.0F), 2, $bounds)
+           |  'range_ts_part', 'v', array(0.0F, 0.0F), 2,
+           |  map('min_distance', '0.0', 'max_distance', '1.0'))
+           |WHERE ts = $literal
+           |""".stripMargin,
+        s"""
+           |SELECT id FROM vector_range_search(
+           |  'range_ts_part', 'v', array(0.0F, 0.0F), map('min_distance', 0.0D, 'max_distance', 1.0D))
            |WHERE ts = $literal
            |""".stripMargin
       ).foreach {
         query => assert(spark.sql(query).collect().map(_.getInt(0)).toList == List(1), query)
       }
-
-      // LATERAL Top-K needs every subquery predicate to reach storage, so it rejects the filter
-      // instead of returning a wrong result.
-      val error = intercept[Exception] {
-        spark
-          .sql(s"""
-                  |SELECT r.id
-                  |FROM VALUES (1, array(0.0F, 0.0F)) AS q(qid, qv),
-                  |LATERAL (
-                  |  SELECT id FROM vector_search('range_ts', 'v', q.qv, 2, $bounds)
-                  |  WHERE ts = $literal
-                  |) r
-                  |""".stripMargin)
-          .collect()
-      }
-      assert(messages(error).exists(_.contains("convertible to Paimon predicates")))
     }
+  }
+
+  /**
+   * Creates a table whose row 1 stores 00:00:00.123456789 and row 2 the epoch, with row 1 nearer to
+   * the origin. The rows are written with the Paimon API to keep nanosecond precision, each in its
+   * own file so that file statistics alone could prune either row.
+   */
+  private def createTimestampTable(name: String, partitioned: Boolean): Unit = {
+    val builder = Schema
+      .newBuilder()
+      .column("id", DataTypes.INT())
+      .column("ts", DataTypes.TIMESTAMP(9))
+      .column("v", DataTypes.ARRAY(DataTypes.FLOAT()))
+      .option("bucket", "-1")
+      .option("row-tracking.enabled", "true")
+      .option("data-evolution.enabled", "true")
+      .option("ivf-flat.metric", "l2")
+    if (partitioned) {
+      builder.partitionKeys("ts")
+    }
+    paimonCatalog.createTable(Identifier.create(dbName0, name), builder.build(), false)
+    Seq(
+      GenericRow.of(
+        Int.box(1),
+        Timestamp.fromEpochMillis(123, 456789),
+        new GenericArray(Array(0.0f, 0.0f))),
+      GenericRow.of(Int.box(2), Timestamp.fromEpochMillis(0), new GenericArray(Array(0.5f, 0.0f)))
+    ).foreach {
+      row =>
+        val writeBuilder = loadTable(name).newBatchWriteBuilder()
+        val write = writeBuilder.newWrite()
+        val commit = writeBuilder.newCommit()
+        try {
+          write.write(row)
+          commit.commit(write.prepareCommit())
+        } finally {
+          write.close()
+          commit.close()
+        }
+    }
+  }
+
+  /** Returns a SQL literal for row 1's timestamp as Spark reads it, truncated to microseconds. */
+  private def truncatedTimestampLiteral(table: String): String = {
+    val Array(probe) =
+      spark.sql(s"SELECT CAST(ts AS STRING), typeof(ts) FROM $table WHERE id = 1").collect()
+    assert(probe.getString(0).endsWith(".123456"))
+    // A typed literal stays a literal during analysis, where LATERAL predicates are converted.
+    s"${probe.getString(1).toUpperCase(java.util.Locale.ROOT)} '${probe.getString(0)}'"
   }
 
   private def messages(error: Throwable): Seq[String] =

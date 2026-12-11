@@ -280,12 +280,8 @@ object PaimonBaseScan {
     if (pushedPartitionFilters.nonEmpty) {
       vectorBuilder.withPartitionFilter(PartitionPredicate.and(pushedPartitionFilters.asJava))
     }
-    // Spark re-evaluates pushed data filters after the scan. A comparison that Spark sees at
-    // microsecond precision cannot pre-filter the exact search, so leave it to that pass.
-    val searchDataFilters =
-      pushedDataFilters.filterNot(SparkV2FilterConverter.comparesSubMicrosecondTimestamp)
-    if (searchDataFilters.nonEmpty) {
-      vectorBuilder.withFilter(PredicateBuilder.and(searchDataFilters.asJava))
+    if (pushedDataFilters.nonEmpty) {
+      vectorBuilder.withFilter(PredicateBuilder.and(pushedDataFilters.asJava))
     }
     if (vectorSearch.distanceRange() != null) {
       requireFullScanForDistanceRange(table, "vector_search with distance bounds")
