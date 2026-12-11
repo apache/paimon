@@ -21,6 +21,7 @@ package org.apache.paimon.spark.commands
 import org.apache.paimon.options.Options
 import org.apache.paimon.schema.{SchemaMergingUtils, TableSchema}
 import org.apache.paimon.spark.{SparkConnectorOptions, SparkTable, SparkTypeUtils}
+import org.apache.paimon.spark.catalog.SparkBaseCatalog
 import org.apache.paimon.spark.catalyst.analysis.PaimonOutputResolver
 import org.apache.paimon.spark.schema.SparkSystemColumns
 import org.apache.paimon.spark.util.OptionUtils
@@ -79,6 +80,7 @@ private[spark] trait SchemaEvolutionHelper extends WithFileStoreTable {
     if (SchemaEvolutionHelper.commitSchemaEvolution(table, dataSchema, sparkSession, options)) {
       val evolved = table.copyWithLatestSchema()
       newTable = Some(evolved)
+      SparkBaseCatalog.invalidateCachedTable(sparkSession, evolved)
       Some(evolved)
     } else {
       None
@@ -199,13 +201,71 @@ private[spark] object SchemaEvolutionHelper {
       relation: DataSourceV2Relation,
       sparkSession: SparkSession): Unit = {
     if (!OptionUtils.writeMergeSchemaEnabled()) return
-    val evolved = SparkTypeUtils.fromPaimonRowType(table.schema().logicalRowType())
-    if (commitSchemaEvolution(table, evolved, sparkSession)) {
-      // Refresh the catalog cache so later queries see the new schema.
-      for (catalog <- relation.catalog; ident <- relation.identifier) {
-        catalog.asInstanceOf[TableCatalog].invalidateTable(ident)
-      }
+    val schemaManager = table.schemaManager()
+    val targetSchema = table.schema()
+    val latestOpt = schemaManager.latest()
+    if (!latestOpt.isPresent) {
+      throw new IllegalStateException(
+        s"Cannot find latest schema for table ${table.fullName()} during MERGE INTO.")
     }
+    val latest = latestOpt.get()
+
+    if (latest.id() == targetSchema.id()) {
+      if (!latest.fields().equals(targetSchema.fields())) {
+        invalidateCatalogCache(table, relation, sparkSession)
+        throw new IllegalStateException(
+          s"The schema of table ${table.fullName()} changed concurrently during MERGE INTO " +
+            s"(expected schema id=${targetSchema.id()} with fields ${targetSchema.fields()}, " +
+            s"but found ${latest.fields()}). Please retry the query.")
+      }
+      SparkBaseCatalog.invalidateStaleCachedTable(sparkSession, table, latest.id())
+      return
+    }
+
+    if (latest.id() != targetSchema.id() - 1) {
+      invalidateCatalogCache(table, relation, sparkSession)
+      throw new IllegalStateException(
+        s"The schema of table ${table.fullName()} changed concurrently during MERGE INTO " +
+          s"(expected base schema id=${targetSchema.id() - 1} for target schema id=${targetSchema.id()}, " +
+          s"but latest schema is id=${latest.id()} with fields ${latest.fields()}). Please retry the query.")
+    }
+
+    val flags = readFlags(sparkSession, new Options())
+    val committed = table
+      .store()
+      .mergeSchema(
+        targetSchema.logicalRowType(),
+        flags.typeWidening,
+        flags.allowExplicitCast,
+        flags.caseSensitive)
+    invalidateCatalogCache(table, relation, sparkSession)
+    val latestAfter = schemaManager.latest()
+    if (
+      !latestAfter.isPresent ||
+      latestAfter.get().id() != targetSchema.id() ||
+      !latestAfter.get().fields().equals(targetSchema.fields())
+    ) {
+      val latestDesc =
+        if (latestAfter.isPresent) {
+          s"id=${latestAfter.get().id()}, fields=${latestAfter.get().fields()}"
+        } else {
+          "empty"
+        }
+      throw new IllegalStateException(
+        s"The schema of table ${table.fullName()} changed concurrently during MERGE INTO " +
+          s"(expected schema id=${targetSchema.id()} with fields ${targetSchema.fields()}, " +
+          s"committed=$committed, latest=($latestDesc)). Please retry the query.")
+    }
+  }
+
+  private def invalidateCatalogCache(
+      table: FileStoreTable,
+      relation: DataSourceV2Relation,
+      sparkSession: SparkSession): Unit = {
+    for (catalog <- relation.catalog; ident <- relation.identifier) {
+      catalog.asInstanceOf[TableCatalog].invalidateTable(ident)
+    }
+    SparkBaseCatalog.invalidateCachedTable(sparkSession, table)
   }
 
   /**

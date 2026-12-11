@@ -20,6 +20,7 @@ package org.apache.paimon.spark.catalyst.analysis
 
 import org.apache.paimon.options.Options
 import org.apache.paimon.spark.{PaimonSparkTableBase, SparkSource, SparkTable}
+import org.apache.paimon.spark.catalog.SparkBaseCatalog
 import org.apache.paimon.spark.catalyst.Compatibility
 import org.apache.paimon.spark.catalyst.analysis.PaimonRelation.isPaimonTable
 import org.apache.paimon.spark.catalyst.plans.logical.{PaimonDropPartitions, PaimonHiveDynamicPartitionQuery}
@@ -28,16 +29,17 @@ import org.apache.paimon.spark.format.PaimonFormatTable
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.spark.write.PaimonWriteRequirement
 import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil
 import org.apache.paimon.utils.GeneratedColumn
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
-import org.apache.spark.sql.catalyst.analysis.ResolvedTable
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute}
+import org.apache.spark.sql.catalyst.analysis.{ResolvedTable, UnresolvedAttribute}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Expression, ExprId, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, _}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
-import org.apache.spark.sql.connector.catalog.TableCapability
+import org.apache.spark.sql.connector.catalog.{TableCapability, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Implicits, DataSourceV2Relation}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 
@@ -54,8 +56,15 @@ class PaimonAnalysis(session: SparkSession) extends Rule[LogicalPlan] {
 
     withPaimonWrites.resolveOperatorsDown {
       case merge: MergeIntoTable
-          if !merge.resolved && isPaimonTable(merge.targetTable) && merge.childrenResolved =>
-        PaimonMergeIntoResolver(merge, session)
+          if isPaimonTable(merge.targetTable) && merge.childrenResolved &&
+            !PaimonMergeActionTags.isAligned(merge) =>
+        val currentMerge = refreshStaleMergeTargetIfNeeded(merge).getOrElse(merge)
+        val resolvedMerge = if (!currentMerge.resolved) {
+          PaimonMergeIntoResolver(currentMerge, session)
+        } else {
+          currentMerge
+        }
+        PaimonMergeIntoResolver.ensureSkipSchemaResolution(resolvedMerge)
 
       case s @ ShowColumns(PaimonRelation(table), _, _) if s.resolved =>
         PaimonShowColumnsCommand(table)
@@ -352,7 +361,7 @@ class PaimonAnalysis(session: SparkSession) extends Rule[LogicalPlan] {
     }
   }
 
-  private def sameOutputNames(left: Seq[Attribute], right: Seq[Attribute]): Boolean = {
+  private def sameOutputNames(left: Seq[NamedExpression], right: Seq[NamedExpression]): Boolean = {
     left.length == right.length &&
     left.zip(right).forall { case (l, r) => conf.resolver(l.name, r.name) }
   }
@@ -370,6 +379,136 @@ class PaimonAnalysis(session: SparkSession) extends Rule[LogicalPlan] {
         PaimonUtils.equalsIgnoreCompatibleNullability(inType, outType) &&
         (outAttr.nullable || !inAttr.nullable)
     }
+  }
+
+  /**
+   * When `write.merge-schema` is enabled, `MERGE INTO` computes an evolved `TableSchema` in memory
+   * assuming the target relation holds the latest persisted schema id and field ids. If an earlier
+   * or out-of-band write evolved the schema while the target relation was cached, refresh it to the
+   * latest schema before resolving `*` actions and computing the in-memory evolution.
+   */
+  private def refreshStaleMergeTargetIfNeeded(merge: MergeIntoTable): Option[MergeIntoTable] = {
+    if (!OptionUtils.writeMergeSchemaEnabled()) {
+      return None
+    }
+    val relation = PaimonRelation.getPaimonRelation(merge.targetTable)
+    val fileStoreTable = relation.table match {
+      case sparkTable: SparkTable =>
+        sparkTable.getTable match {
+          case fst: FileStoreTable => fst
+          case _ => return None
+        }
+      case _ => return None
+    }
+    if (TimeTravelUtil.hasTimeTravelOptions(Options.fromMap(fileStoreTable.options()))) {
+      return None
+    }
+    val latestOpt = fileStoreTable.schemaManager().latest()
+    if (!latestOpt.isPresent) {
+      return None
+    }
+    val latest = latestOpt.get()
+    if (latest.id() == fileStoreTable.schema().id()) {
+      return None
+    }
+
+    for (catalog <- relation.catalog; ident <- relation.identifier) {
+      catalog.asInstanceOf[TableCatalog].invalidateTable(ident)
+    }
+    SparkBaseCatalog.invalidateCachedTable(session, fileStoreTable)
+
+    val refreshedSparkTable = (relation.catalog, relation.identifier) match {
+      case (Some(catalog: TableCatalog), Some(ident)) if relation.options.isEmpty =>
+        catalog.loadTable(ident) match {
+          case st: SparkTable
+              if st.getTable.isInstanceOf[FileStoreTable] &&
+                st.getTable.asInstanceOf[FileStoreTable].schema().id() >= latest.id() =>
+            st
+          case _ => SparkTable.of(fileStoreTable.copyWithLatestSchema())
+        }
+      case _ =>
+        SparkTable.of(fileStoreTable.copyWithLatestSchema())
+    }
+
+    val shim = SparkShimLoader.shim
+    val freshRelation = shim.createDataSourceV2Relation(
+      refreshedSparkTable,
+      relation.catalog,
+      relation.identifier,
+      relation.options)
+    val newOutput = freshRelation.output.map {
+      freshAttr =>
+        relation.output
+          .find(old => conf.resolver(old.name, freshAttr.name))
+          .map(old => freshAttr.copy()(exprId = old.exprId, qualifier = old.qualifier))
+          .getOrElse(freshAttr)
+    }
+    val refreshedRelation = shim.copyDataSourceV2Relation(relation, refreshedSparkTable, newOutput)
+
+    // Collect pre-existing target exprIds from both the base relation and any 1:1 readSidePadding
+    // Project above it so pre-resolved refs can be rebound (or unresolved if the column was dropped).
+    val oldTargetExprIdToName = scala.collection.mutable.Map.empty[ExprId, String]
+    relation.output.foreach(a => oldTargetExprIdToName.put(a.exprId, a.name))
+    merge.targetTable.foreach {
+      case Project(projectList, r: DataSourceV2Relation)
+          if (r eq relation) && sameOutputNames(projectList, relation.output) =>
+        projectList.foreach(ne => oldTargetExprIdToName.put(ne.exprId, ne.name))
+      case _ =>
+    }
+
+    val replacementAttrById = scala.collection.mutable.Map.empty[ExprId, AttributeReference]
+    val droppedTargetExprIds = scala.collection.mutable.Set.empty[ExprId]
+    oldTargetExprIdToName.foreach {
+      case (oldExprId, oldName) =>
+        newOutput.find(a => conf.resolver(a.name, oldName)) match {
+          case Some(newAttr) => replacementAttrById.put(oldExprId, newAttr)
+          case None => droppedTargetExprIds.add(oldExprId)
+        }
+    }
+
+    def refreshExpr(expr: Expression): Expression = expr.transformUp {
+      case ar: AttributeReference if replacementAttrById.contains(ar.exprId) =>
+        replacementAttrById(ar.exprId).withQualifier(ar.qualifier)
+      case ar: AttributeReference if droppedTargetExprIds.contains(ar.exprId) =>
+        UnresolvedAttribute(ar.qualifier :+ ar.name)
+    }
+    def refreshAction(action: MergeAction): MergeAction = action match {
+      case DeleteAction(condition) => DeleteAction(condition.map(refreshExpr))
+      case UpdateStarAction(condition) => UpdateStarAction(condition.map(refreshExpr))
+      case InsertStarAction(condition) => InsertStarAction(condition.map(refreshExpr))
+      case PaimonUpdateAction(condition, assignments) =>
+        val updated = shim.createUpdateAction(
+          condition.map(refreshExpr),
+          assignments.map(a => Assignment(refreshExpr(a.key), refreshExpr(a.value))))
+        PaimonMergeActionTags.carryFromStar(action, updated)
+      case InsertAction(condition, assignments) =>
+        val updated = shim.createInsertAction(
+          condition.map(refreshExpr),
+          assignments.map(a => Assignment(refreshExpr(a.key), refreshExpr(a.value))))
+        PaimonMergeActionTags.carryFromStar(action, updated)
+      case other => other
+    }
+
+    // Unwrap any 1:1 readSidePadding Project around the stale relation so the next Analyzer pass
+    // re-applies fresh CHAR/VARCHAR padding in the updated schema order.
+    val refreshedTarget = merge.targetTable.transformDown {
+      case Project(projectList, r: DataSourceV2Relation)
+          if (r eq relation) && sameOutputNames(projectList, relation.output) =>
+        refreshedRelation
+      case r: DataSourceV2Relation if r eq relation =>
+        refreshedRelation
+    }
+
+    Some(
+      shim.createMergeIntoTable(
+        refreshedTarget,
+        merge.sourceTable,
+        refreshExpr(merge.mergeCondition),
+        merge.matchedActions.map(refreshAction),
+        merge.notMatchedActions.map(refreshAction),
+        shim.notMatchedBySourceActions(merge).map(refreshAction),
+        withSchemaEvolution = false
+      ))
   }
 
 }

@@ -20,16 +20,11 @@ package org.apache.paimon.spark.sql
 
 import org.apache.paimon.spark.PaimonSparkTestWithRestCatalogBase
 
-import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
 
 class WriteMergeSchemaWithRestCatalogTest extends PaimonSparkTestWithRestCatalogBase {
 
   import testImplicits._
-
-  override protected def sparkConf: SparkConf = {
-    super.sparkConf.set("spark.sql.catalog.paimon.cache-enabled", "false")
-  }
 
   test("Write merge schema with REST catalog: dataframe write") {
     withTable("t") {

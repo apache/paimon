@@ -18,18 +18,17 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.catalog.{CachingCatalog, Identifier}
+import org.apache.paimon.schema.SchemaChange
 import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.spark.catalyst.analysis.PaimonRelation
+import org.apache.paimon.spark.commands.SchemaEvolutionHelper
+import org.apache.paimon.types.DataTypes
 
-import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.types.{ArrayType, LongType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, IntegerType, LongType, StringType, StructField, StructType}
 
 class WriteMergeSchemaTest extends PaimonSparkTestBase {
-
-  // todo: fix this
-  override protected def sparkConf: SparkConf = {
-    super.sparkConf.set("spark.sql.catalog.paimon.cache-enabled", "false")
-  }
 
   import testImplicits._
 
@@ -1156,6 +1155,265 @@ class WriteMergeSchemaTest extends PaimonSparkTestBase {
               |WHEN MATCHED THEN UPDATE SET *""".stripMargin)
       }
       checkAnswer(sql("SELECT * FROM t"), Row(1, Row(null, 10)))
+    }
+  }
+
+  for (withPk <- Seq(false, true); useV2Write <- Seq(true, false)) {
+    test(
+      s"MERGE INTO with merge-schema after earlier write evolved schema: withPk=$withPk, useV2Write=$useV2Write") {
+      withSparkSQLConf("spark.paimon.write.use-v2-write" -> useV2Write.toString) {
+        withTable("t", "merge_src") {
+          val tblProps =
+            if (withPk) "TBLPROPERTIES ('primary-key' = 'a', 'bucket' = '1')" else ""
+          sql(s"CREATE TABLE t (a INT, b INT) $tblProps")
+          sql("INSERT INTO t VALUES (1, 1), (2, 2)")
+          checkAnswer(sql("SELECT * FROM t ORDER BY a"), Seq(Row(1, 1), Row(2, 2)))
+
+          Seq((4, 4, 4), (5, 5, 5))
+            .toDF("a", "b", "d")
+            .writeTo("t")
+            .option("write.merge-schema", "true")
+            .append()
+
+          sql("CREATE TABLE merge_src (a INT, b INT, c INT)")
+          sql("INSERT INTO merge_src VALUES (1, 10, 100), (3, 30, 300), (4, 40, 400)")
+
+          withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+            sql("""MERGE INTO t AS target
+                  |USING merge_src AS source
+                  |ON target.a = source.a
+                  |WHEN MATCHED THEN UPDATE SET *
+                  |WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+
+            // Also verify unaliased MERGE INTO after further schema evolution
+            sql("""MERGE INTO t
+                  |USING (SELECT 2 AS a, 20 AS b, 2000 AS e) s
+                  |ON t.a = s.a
+                  |WHEN MATCHED THEN UPDATE SET *
+                  |WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+          }
+
+          checkAnswer(
+            sql("SELECT * FROM t ORDER BY a"),
+            Seq(
+              Row(1, 10, null, 100, null),
+              Row(2, 20, null, null, 2000),
+              Row(3, 30, null, 300, null),
+              Row(4, 40, 4, 400, null),
+              Row(5, 5, 5, null, null))
+          )
+          checkAnswer(sql("SELECT MAX(schema_id) FROM `t$files`"), Seq(Row(3L)))
+        }
+      }
+    }
+  }
+
+  test("MERGE INTO with merge-schema after SQL type widening and path-based schema evolution") {
+    withTable("t", "merge_src") {
+      sql("CREATE TABLE t (a INT, b VARCHAR(5))")
+      sql("INSERT INTO t VALUES (1, 'aa'), (2, 'bb')")
+      checkAnswer(sql("SELECT * FROM t ORDER BY a"), Seq(Row(1, "aa"), Row(2, "bb")))
+
+      withSparkSQLConf(
+        "spark.paimon.write.merge-schema" -> "true",
+        "spark.paimon.write.merge-schema.type-widening" -> "true") {
+        sql("INSERT INTO t BY NAME SELECT 4 AS a, 'longer_than_five' AS b")
+      }
+
+      val location = loadTable("t").location().toString
+      Seq((5, "ee", 50))
+        .toDF("a", "b", "d")
+        .write
+        .format("paimon")
+        .mode("append")
+        .option("write.merge-schema", "true")
+        .save(location)
+
+      sql("CREATE TABLE merge_src (a INT, b STRING, c INT)")
+      sql("INSERT INTO merge_src VALUES (1, 'updated_1', 100), (3, 'inserted_3', 300)")
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        sql("""MERGE INTO t
+              |USING merge_src s
+              |ON t.a = s.a
+              |WHEN MATCHED THEN UPDATE SET *
+              |WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+      }
+
+      assert(spark.table("t").schema("b").dataType == StringType)
+      checkAnswer(
+        sql("SELECT * FROM t ORDER BY a"),
+        Seq(
+          Row(1, "updated_1", null, 100),
+          Row(2, "bb", null, null),
+          Row(3, "inserted_3", null, 300),
+          Row(4, "longer_than_five", null, null),
+          Row(5, "ee", 50, null))
+      )
+      checkAnswer(sql("SELECT MAX(schema_id) FROM `t$files`"), Seq(Row(3L)))
+    }
+  }
+
+  test("MERGE INTO with merge-schema refreshes stale cached target after external schema change") {
+    withTable("t", "merge_src") {
+      sql("CREATE TABLE t (a INT, b INT)")
+      sql("INSERT INTO t VALUES (1, 1), (2, 2)")
+      checkAnswer(sql("SELECT * FROM t ORDER BY a"), Seq(Row(1, 1), Row(2, 2)))
+
+      val cachingCatalog = paimonCatalog.asInstanceOf[CachingCatalog]
+      val identifier = Identifier.create(dbName0, "t")
+      assert(cachingCatalog.tableCache().asMap().containsKey(identifier))
+
+      cachingCatalog
+        .wrapped()
+        .alterTable(
+          identifier,
+          java.util.Arrays.asList(
+            SchemaChange.updateColumnType("a", DataTypes.BIGINT()),
+            SchemaChange.addColumn("d", DataTypes.INT())),
+          false)
+      assert(cachingCatalog.tableCache().asMap().containsKey(identifier))
+
+      sql("CREATE TABLE merge_src (a INT, b INT, c INT)")
+      sql("INSERT INTO merge_src VALUES (1, 10, 100), (3, 30, 300)")
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        sql("""MERGE INTO t
+              |USING merge_src s
+              |ON t.a = s.a
+              |WHEN MATCHED THEN UPDATE SET *
+              |WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+      }
+
+      checkAnswer(
+        sql("SELECT * FROM t ORDER BY a"),
+        Seq(Row(1L, 10, null, 100), Row(2L, 2, null, null), Row(3L, 30, null, 300))
+      )
+      checkAnswer(sql("SELECT MAX(schema_id) FROM `t$files`"), Seq(Row(2L)))
+    }
+  }
+
+  test(
+    "MERGE INTO with merge-schema refreshes stale CHAR target, reordered/dropped columns, and branch") {
+    withTable("t", "t_branch", "merge_src") {
+      sql(
+        "CREATE TABLE t (a INT, b CHAR(4), dropped INT) TBLPROPERTIES ('primary-key' = 'a', 'bucket' = '1')")
+      sql("INSERT INTO t VALUES (1, 'abcd', 9), (2, 'efgh', 8)")
+      checkAnswer(sql("SELECT * FROM t ORDER BY a"), Seq(Row(1, "abcd", 9), Row(2, "efgh", 8)))
+
+      val cachingCatalog = paimonCatalog.asInstanceOf[CachingCatalog]
+      val identifier = Identifier.create(dbName0, "t")
+      cachingCatalog
+        .wrapped()
+        .alterTable(
+          identifier,
+          java.util.Arrays.asList(
+            SchemaChange.dropColumn("dropped"),
+            SchemaChange.updateColumnType("b", DataTypes.STRING()),
+            SchemaChange
+              .addColumn("first_col", DataTypes.INT(), null, SchemaChange.Move.first("first_col"))
+          ),
+          false
+        )
+
+      sql("CREATE TABLE merge_src (a INT, b STRING, c INT)")
+      sql("INSERT INTO merge_src VALUES (1, 'longer_xy', 100), (3, 'longer_zz', 300)")
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        sql("""MERGE INTO t AS target
+              |USING merge_src s
+              |ON target.a = s.a AND target.b = 'abcd'
+              |WHEN MATCHED THEN UPDATE SET *
+              |WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+      }
+
+      checkAnswer(
+        sql("SELECT * FROM t ORDER BY a"),
+        Seq(
+          Row(null, 1, "longer_xy", 100),
+          Row(null, 2, "efgh", null),
+          Row(null, 3, "longer_zz", 300))
+      )
+
+      sql("CREATE TABLE t_branch (a INT, b INT)")
+      sql("INSERT INTO t_branch VALUES (1, 1)")
+      sql(s"CALL paimon.sys.create_branch('$dbName0.t_branch', 'dev')")
+      sql("INSERT INTO `t_branch$branch_dev` VALUES (2, 2), (3, 3)")
+      checkAnswer(sql("SELECT * FROM `t_branch$branch_dev` ORDER BY a"), Seq(Row(2, 2), Row(3, 3)))
+
+      val branchIdentifier = new Identifier(dbName0, "t_branch", "dev")
+      assert(cachingCatalog.tableCache().asMap().containsKey(branchIdentifier))
+      cachingCatalog
+        .wrapped()
+        .alterTable(
+          branchIdentifier,
+          java.util.Collections.singletonList(SchemaChange.addColumn("d", DataTypes.INT())),
+          false)
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        sql("""MERGE INTO `t_branch$branch_dev` AS target
+              |USING (SELECT 2 AS a, 20 AS b, 200 AS c) s
+              |ON target.a = s.a
+              |WHEN MATCHED THEN UPDATE SET *""".stripMargin)
+      }
+
+      checkAnswer(
+        sql("SELECT * FROM `t_branch$branch_dev` ORDER BY a"),
+        Seq(Row(2, 20, null, 200), Row(3, 3, null, null)))
+      checkAnswer(sql("SELECT * FROM t_branch ORDER BY a"), Seq(Row(1, 1)))
+    }
+  }
+
+  test("MERGE INTO commitEvolvedSchemaAtExecution rejects concurrent conflict without orphan") {
+    withTable("t") {
+      sql("CREATE TABLE t (a INT, b INT)")
+      sql("INSERT INTO t VALUES (1, 1)")
+      checkAnswer(sql("SELECT * FROM t"), Seq(Row(1, 1)))
+
+      val cachingCatalog = paimonCatalog.asInstanceOf[CachingCatalog]
+      val identifier = Identifier.create(dbName0, "t")
+      val baseTable = loadTable("t")
+      val relation = PaimonRelation.getPaimonRelation(spark.table("t").queryExecution.analyzed)
+      val evolvedTable = SchemaEvolutionHelper
+        .evolvedTableInMemory(
+          baseTable,
+          StructType(Seq(StructField("c", IntegerType, nullable = true))),
+          spark)
+        .get
+
+      // Case 1: Another writer concurrently committed a different schema-1 (`other` instead of `c`).
+      cachingCatalog
+        .wrapped()
+        .alterTable(
+          identifier,
+          java.util.Collections.singletonList(SchemaChange.addColumn("other", DataTypes.STRING())),
+          false)
+      assert(cachingCatalog.tableCache().asMap().containsKey(identifier))
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        val ex = intercept[IllegalStateException] {
+          SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(evolvedTable, relation, spark)
+        }
+        assert(ex.getMessage.contains("changed concurrently"))
+      }
+      assert(baseTable.schemaManager().latest().get().id() == 1L)
+      assert(!cachingCatalog.tableCache().asMap().containsKey(identifier))
+
+      // Case 2: Another writer committed schema-2 (`latest.id() > targetSchema.id()`), ensure no
+      // orphaned schema-3 is persisted before rejecting.
+      cachingCatalog
+        .wrapped()
+        .alterTable(
+          identifier,
+          java.util.Collections.singletonList(SchemaChange.addColumn("other2", DataTypes.INT())),
+          false)
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        val ex = intercept[IllegalStateException] {
+          SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(evolvedTable, relation, spark)
+        }
+        assert(ex.getMessage.contains("changed concurrently"))
+      }
+      assert(baseTable.schemaManager().latest().get().id() == 2L)
     }
   }
 }

@@ -337,6 +337,7 @@ public class SparkGenericCatalog extends SparkBaseCatalog implements CatalogExte
                     PaimonCatalogUtils.buildExternalCatalog(sparkConf, hadoopConf);
             this.sessionCatalog = new V2SessionCatalog(new SessionCatalog(externalCatalog));
         }
+        replaceCatalog(sessionState.catalogManager(), sparkCatalog);
     }
 
     private CaseInsensitiveStringMap autoFillConfigurations(
