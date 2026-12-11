@@ -23,7 +23,6 @@ import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.leafnode.PaimonLeafRunnableCommand
 import org.apache.paimon.stats.{ColStats, Statistics}
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.table.source.snapshot.TimeTravelUtil
 import org.apache.paimon.utils.Preconditions.checkState
 
 import org.apache.spark.sql.{PaimonStatsUtils, Row, SparkSession}
@@ -54,11 +53,7 @@ case class PaimonAnalyzeTableColumnCommand(
     val relation = DataSourceV2Relation.create(v2Table, Some(catalog), Some(identifier))
     val attributes = getColumnsToAnalyze(relation)
 
-    // Resolve the snapshot the way the analysis scan does, by startup mode: explicit latest modes
-    // read the head even with travel options set, and the stamp must follow what is analyzed.
-    // Coverage is recorded so a narrowed analysis (for example a single bucket) cannot pose as
-    // whole-snapshot statistics later.
-    val currentSnapshot = TimeTravelUtil.batchScanSnapshot(table)
+    val currentSnapshot = table.snapshotManager().latestSnapshot()
     if (currentSnapshot == null) {
       return Seq.empty[Row]
     }
@@ -90,8 +85,7 @@ case class PaimonAnalyzeTableColumnCommand(
       currentSnapshot.schemaId(),
       mergedRecordCount,
       mergedRecordSize,
-      colStatsMap,
-      table.coreOptions().scanBucket() == null)
+      colStatsMap)
 
     // commit stats
     val commit = table.newBatchWriteBuilder().newCommit()

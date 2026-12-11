@@ -192,11 +192,6 @@ public abstract class DelegatedFileStoreTable implements FileStoreTable {
     }
 
     @Override
-    public Optional<Statistics> statistics(@Nullable Snapshot snapshot) {
-        return wrapped.statistics(snapshot);
-    }
-
-    @Override
     public Optional<Snapshot> latestSnapshot() {
         return wrapped.latestSnapshot();
     }

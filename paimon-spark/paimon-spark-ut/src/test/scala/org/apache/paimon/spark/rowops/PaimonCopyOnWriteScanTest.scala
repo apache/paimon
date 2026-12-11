@@ -202,24 +202,6 @@ class PaimonCopyOnWriteScanTest extends PaimonSparkTestBase {
     }
   }
 
-  test("copy-on-write statistics keep the runtime file filter row count") {
-    withTable("T") {
-      val table = createAppendTableWithFourFiles()
-      sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
-      val groupFilterScan = loadedScan(table)
-      val oneFile = groupFilterScan.scannedFiles.take(1)
-
-      val cowScan = PaimonCopyOnWriteScan(table, spark.table("T").schema)
-      cowScan.filter(filePathIn(oneFile))
-
-      val statistics = cowScan.estimateStatistics
-      assert(statistics.numRows().isPresent)
-      // The runtime file filter selected one single-row file; the analyzed whole-table row
-      // count (4) must not leak into the filtered scan.
-      assert(statistics.numRows().getAsLong == 1L)
-    }
-  }
-
   test("copy-on-write scan rejects a runtime filter on files of a newer snapshot") {
     withTable("T") {
       val table = createAppendTableWithFourFiles()

@@ -60,9 +60,12 @@ import java.util.Optional;
  */
 public interface FileStoreTable extends DataTable {
 
-    /** Statistics attached to the given snapshot; the default resolves the latest snapshot. */
+    /** Reads statistics attached to an already resolved snapshot. */
     default Optional<Statistics> statistics(@Nullable Snapshot snapshot) {
-        return statistics();
+        if (snapshot == null || snapshot.statistics() == null) {
+            return Optional.empty();
+        }
+        return Optional.of(store().newStatsFileHandler().readStats(snapshot.statistics()));
     }
 
     /** Factory to create a snapshot reader for the actual table scanned. */

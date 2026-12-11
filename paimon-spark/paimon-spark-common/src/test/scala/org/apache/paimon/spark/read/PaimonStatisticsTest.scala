@@ -58,64 +58,6 @@ class PaimonStatisticsTest extends AnyFunSuite {
     assert(!statistics(Long.MaxValue, 1L).numRows.isPresent)
   }
 
-  test("table row count answers without planning splits") {
-    val statistics = PaimonStatistics(
-      () => throw new AssertionError("splits must not be planned"),
-      rowType,
-      rowType,
-      Optional.empty(),
-      tableRowCount = OptionalLong.of(5L))
-
-    assert(statistics.numRows.getAsLong == 5L)
-    assert(statistics.sizeInBytes.getAsLong == 5L * rowType.getFields.get(0).`type`().defaultSize())
-  }
-
-  test("a zero table row count is an exact empty scan") {
-    val statistics = PaimonStatistics(
-      () => throw new AssertionError("splits must not be planned"),
-      rowType,
-      rowType,
-      Optional.empty(),
-      tableRowCount = OptionalLong.of(0L))
-
-    assert(statistics.numRows.getAsLong == 0L)
-    assert(statistics.sizeInBytes.getAsLong == 0L)
-  }
-
-  test("scan row count takes priority over the table row count") {
-    val statistics = PaimonStatistics(
-      () => Array.empty,
-      rowType,
-      rowType,
-      Optional.empty(),
-      scanRowCount = OptionalLong.of(4L),
-      tableRowCount = OptionalLong.of(9L))
-
-    assert(statistics.numRows.getAsLong == 4L)
-  }
-
-  test("a negative table row count is unknown") {
-    val statistics = PaimonStatistics(
-      () => splits(5L),
-      rowType,
-      rowType,
-      Optional.empty(),
-      tableRowCount = OptionalLong.of(-1L))
-
-    assert(statistics.numRows.getAsLong == 5L)
-  }
-
-  private def splits(rowCounts: Long*): Array[Split] = {
-    rowCounts.map {
-      count =>
-        new Split {
-          override def rowCount(): Long = count
-
-          override def mergedRowCount(): OptionalLong = OptionalLong.empty()
-        }
-    }.toArray
-  }
-
   private def statistics(rowCounts: Long*): PaimonStatistics =
     statistics(OptionalLong.empty(), rowCounts: _*)
 
@@ -128,6 +70,6 @@ class PaimonStatisticsTest extends AnyFunSuite {
           override def mergedRowCount(): OptionalLong = OptionalLong.empty()
         }
     }.toArray
-    PaimonStatistics(() => splits, rowType, rowType, Optional.empty(), scanRowCount)
+    PaimonStatistics(splits, rowType, rowType, Optional.empty(), scanRowCount)
   }
 }

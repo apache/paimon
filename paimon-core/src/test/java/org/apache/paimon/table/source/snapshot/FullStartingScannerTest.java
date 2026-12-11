@@ -18,7 +18,6 @@
 
 package org.apache.paimon.table.source.snapshot;
 
-import org.apache.paimon.Snapshot;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.types.RowKind;
@@ -57,29 +56,6 @@ public class FullStartingScannerTest extends ScannerTestBase {
         assertThat(result.currentSnapshotId()).isEqualTo(2);
         assertThat(getResult(table.newRead(), result.splits()))
                 .hasSameElementsAs(Arrays.asList("+I 1|10|101", "+I 1|20|200", "+I 1|30|300"));
-
-        write.close();
-        commit.close();
-    }
-
-    @Test
-    public void testScanFromGivenSnapshot() throws Exception {
-        SnapshotManager snapshotManager = table.snapshotManager();
-        StreamTableWrite write = table.newWrite(commitUser);
-        StreamTableCommit commit = table.newCommit(commitUser);
-
-        write.write(rowData(1, 10, 100L));
-        commit.commit(0, write.prepareCommit(true, 0));
-        Snapshot first = snapshotManager.latestSnapshot();
-
-        write.write(rowData(1, 20, 200L));
-        commit.commit(1, write.prepareCommit(true, 1));
-        assertThat(snapshotManager.latestSnapshotId()).isEqualTo(2);
-
-        assertThat(getResult(table.newRead(), table.newScan().withSnapshot(first).plan().splits()))
-                .containsExactly("+I 1|10|100");
-        assertThat(getResult(table.newRead(), table.newScan().plan().splits()))
-                .hasSameElementsAs(Arrays.asList("+I 1|10|100", "+I 1|20|200"));
 
         write.close();
         commit.close();

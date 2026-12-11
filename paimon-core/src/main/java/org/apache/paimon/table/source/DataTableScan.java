@@ -18,10 +18,6 @@
 
 package org.apache.paimon.table.source;
 
-import org.apache.paimon.Snapshot;
-
-import javax.annotation.Nullable;
-
 /** Table scan for data table. */
 public interface DataTableScan extends InnerTableScan {
 
@@ -37,13 +33,6 @@ public interface DataTableScan extends InnerTableScan {
      * #listPartitionEntries} answers the caller directly and must keep the pruning.
      */
     default DataTableScan withoutAuthPartitionPushdown() {
-        return this;
-    }
-
-    /**
-     * Plans from a snapshot the caller already resolved, instead of asking for the latest again.
-     */
-    default DataTableScan withSnapshot(@Nullable Snapshot snapshot) {
         return this;
     }
 }

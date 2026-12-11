@@ -320,10 +320,6 @@ case class PaimonCopyOnWriteScan(
       .toSeq
   }
 
-  // This scan pins its read snapshot at build time and narrows data files at runtime, so table
-  // statistics describe neither reliably; the row count stays split-based.
-  override protected def canUseTableRowCount: Boolean = false
-
   override def filterAttributes(): Array[NamedReference] = {
     Array(Expressions.column(FILE_PATH_COLUMN))
   }

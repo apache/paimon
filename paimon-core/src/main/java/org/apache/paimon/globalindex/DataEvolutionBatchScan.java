@@ -106,14 +106,6 @@ public class DataEvolutionBatchScan implements DataTableScan {
     }
 
     @Override
-    public DataTableScan withSnapshot(Snapshot snapshot) {
-        // Keep the wrapped scan on the caller-resolved snapshot, so statistics and splits do not
-        // straddle a commit landing between planning and execution.
-        batchScan.withSnapshot(snapshot);
-        return this;
-    }
-
-    @Override
     public InnerTableScan withFilter(Predicate predicate) {
         if (predicate == null) {
             return this;

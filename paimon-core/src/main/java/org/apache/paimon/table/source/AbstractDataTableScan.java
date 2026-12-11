@@ -98,8 +98,6 @@ abstract class AbstractDataTableScan implements DataTableScan {
     private final TableQueryAuth queryAuth;
 
     @Nullable private RowType readType;
-    // A snapshot the caller already resolved, used instead of asking the catalog for the latest.
-    @Nullable private Snapshot specifiedSnapshot;
     // Last applied auth predicate; guards redundant re-application across plan()s.
     @Nullable private Predicate appliedAuthPredicate;
     // Whether the auth predicate has a non-partition part (enforced only at read time). Used by
@@ -457,12 +455,6 @@ abstract class AbstractDataTableScan implements DataTableScan {
         }
     }
 
-    @Override
-    public AbstractDataTableScan withSnapshot(@Nullable Snapshot snapshot) {
-        this.specifiedSnapshot = snapshot;
-        return this;
-    }
-
     public SnapshotReader snapshotReader() {
         return snapshotReader;
     }
@@ -473,12 +465,6 @@ abstract class AbstractDataTableScan implements DataTableScan {
 
     protected boolean readRetainedChangelog() {
         return options.changelogLifecycleDecoupled();
-    }
-
-    private StartingScanner fullStartingScanner(SnapshotManager snapshotManager) {
-        return specifiedSnapshot == null
-                ? new FullStartingScanner(snapshotManager)
-                : new FullStartingScanner(snapshotManager, specifiedSnapshot);
     }
 
     protected StartingScanner createStartingScanner(boolean isStreaming) {
@@ -515,11 +501,11 @@ abstract class AbstractDataTableScan implements DataTableScan {
         CoreOptions.StartupMode startupMode = options.startupMode();
         switch (startupMode) {
             case LATEST_FULL:
-                return fullStartingScanner(snapshotManager);
+                return new FullStartingScanner(snapshotManager);
             case LATEST:
                 return isStreaming
                         ? new ContinuousLatestStartingScanner(snapshotManager)
-                        : fullStartingScanner(snapshotManager);
+                        : new FullStartingScanner(snapshotManager);
             case LATEST_DELTA:
                 checkArgument(
                         !isStreaming,
