@@ -41,6 +41,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.Triple;
 
 import javax.annotation.Nullable;
@@ -118,18 +119,38 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
             return Collections.emptyList();
         }
 
+        Set<BinaryRow> groupPartitions = new HashSet<>();
+        List<Range> indexedRanges = new ArrayList<>();
+        for (Map.Entry<Pair<BinaryRow, Integer>, RefreshGroup> entry : groups.entrySet()) {
+            groupPartitions.add(entry.getKey().getLeft());
+            entry.getValue().appendIndexedRanges(indexedRanges);
+        }
+
+        PartitionPredicate groupPartitionFilter =
+                PartitionPredicate.fromMultiple(
+                        table.schema().logicalPartitionType(), groupPartitions);
+        PartitionPredicate effectivePartitionFilter;
+        if (partitionPredicate == null) {
+            effectivePartitionFilter = groupPartitionFilter;
+        } else if (groupPartitionFilter == null) {
+            effectivePartitionFilter = partitionPredicate;
+        } else {
+            effectivePartitionFilter =
+                    PartitionPredicate.and(Arrays.asList(partitionPredicate, groupPartitionFilter));
+        }
+
         List<ManifestFileMeta> manifests =
                 table.store()
                         .newScan()
-                        .withPartitionFilter(partitionPredicate)
+                        .withPartitionFilter(effectivePartitionFilter)
                         .manifestsReader()
+                        .withRowRangeIndex(RowRangeIndex.create(indexedRanges))
                         .read(snapshot, ScanMode.ALL)
                         .filteredManifests;
-        ManifestFile manifestFile = table.store().manifestFileFactory().create();
-        Set<BinaryRow> groupPartitions = new HashSet<>();
-        for (Pair<BinaryRow, Integer> key : groups.keySet()) {
-            groupPartitions.add(key.getLeft());
+        if (manifests.isEmpty()) {
+            return Collections.emptyList();
         }
+        ManifestFile manifestFile = table.store().manifestFileFactory().create();
 
         CompactFileIdentifierSet deleted = new CompactFileIdentifierSet();
         try {
@@ -415,6 +436,12 @@ public final class DataEvolutionGlobalIndexRefreshPlanner {
             indexes.add(new IndexQuery(ordinal, rowRange, scanSnapshotId));
             indexedRanges.add(rowRange);
             minScanSnapshotId = Math.min(minScanSnapshotId, scanSnapshotId);
+        }
+
+        private void appendIndexedRanges(List<Range> target) {
+            for (Map.Entry<Long, Long> entry : indexedRanges.ranges.entrySet()) {
+                target.add(new Range(entry.getKey(), entry.getValue()));
+            }
         }
 
         private void finishAddingIndexes() {
