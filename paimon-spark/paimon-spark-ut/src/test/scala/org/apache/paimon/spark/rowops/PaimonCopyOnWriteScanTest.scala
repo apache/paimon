@@ -671,6 +671,20 @@ class PaimonCopyOnWriteScanTest extends PaimonSparkTestBase {
     }
   }
 
+  test("copy-on-write DML commits still expire snapshots") {
+    withTable("T") {
+      sql(
+        "CREATE TABLE T (id INT, name STRING) TBLPROPERTIES ('bucket' = '1', 'bucket-key' = 'id', " +
+          "'snapshot.num-retained.min' = '1', 'snapshot.num-retained.max' = '1')")
+      sql("INSERT INTO T VALUES (1, 'a'), (2, 'b')")
+      sql("DELETE FROM T WHERE id = 1")
+
+      val ids = loadTable("T").snapshotManager().snapshots().asScala.map(_.id()).toList
+      assert(ids == Seq(2L), s"snapshots=$ids")
+      checkAnswer(sql("SELECT id, name FROM T"), Row(2, "b"))
+    }
+  }
+
   /** The copy-on-write plan of Spark 3.5+ runs the group filter as a dynamic pruning subquery. */
   private def assertGroupFilterPlanned(statement: String): String = {
     val plan = sql(s"EXPLAIN $statement").collect().head.getString(0)

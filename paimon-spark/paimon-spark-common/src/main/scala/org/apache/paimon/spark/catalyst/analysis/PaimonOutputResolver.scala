@@ -24,7 +24,7 @@ import org.apache.spark.sql.PaimonUtils
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.types._
 
@@ -88,6 +88,7 @@ object PaimonOutputResolver extends SQLConfHelper {
    * `behavior = PreserveTarget`.
    */
   def resolveValue(
+      tableName: String,
       value: Expression,
       expected: Attribute,
       behavior: MissingFieldBehavior,
@@ -102,7 +103,7 @@ object PaimonOutputResolver extends SQLConfHelper {
     }
     stripOuterAlias(
       resolveField(
-        tableName = "",
+        tableName = tableName,
         input = named,
         expected = restoreActualType(expected),
         byName = true,
@@ -256,7 +257,7 @@ object PaimonOutputResolver extends SQLConfHelper {
           behavior,
           colPath)
       case _ =>
-        checkField(input, expected, colPath)
+        checkField(tableName, input, expected, colPath)
     }
   }
 
@@ -421,6 +422,7 @@ object PaimonOutputResolver extends SQLConfHelper {
   }
 
   private def checkField(
+      tableName: String,
       input: NamedExpression,
       expected: Attribute,
       colPath: Seq[String]): NamedExpression = {
@@ -430,10 +432,11 @@ object PaimonOutputResolver extends SQLConfHelper {
     } else {
       expected.dataType
     }
-    val casted = if (input.dataType == attrTypeWithoutCharVarchar) {
-      input
-    } else {
-      addCast(input, attrTypeWithoutCharVarchar)
+    val casted = (input.dataType, attrTypeWithoutCharVarchar) match {
+      case (from, to) if from == to => input
+      case (_: DecimalType, targetType: DecimalType) =>
+        resolveDecimalAssignment(tableName, input, targetType, colPath.mkString("."))
+      case _ => addCast(input, attrTypeWithoutCharVarchar)
     }
     val withStrLenCheck = if (conf.charVarcharAsString || !attrTypeHasCharVarchar) {
       casted
@@ -442,6 +445,25 @@ object PaimonOutputResolver extends SQLConfHelper {
     }
     val nullChecked = checkNullability(withStrLenCheck, expected, colPath)
     applyColumnMetadata(nullChecked, expected)
+  }
+
+  private def resolveDecimalAssignment(
+      tableName: String,
+      input: NamedExpression,
+      targetType: DecimalType,
+      columnName: String): Expression = {
+    val source = input.toAttribute
+    // Resolve the cast using a nullable target. Paimon checks the actual column's nullability.
+    val target = AttributeReference(columnName, targetType)()
+    val Project(Seq(assignment), _) = Compatibility.resolveTableOutputColumns(
+      tableName,
+      Seq(target),
+      LocalRelation(Seq(source)),
+      byName = false,
+      conf)
+    stripOuterAlias(assignment).transformUp {
+      case attr: Attribute if attr.exprId == source.exprId => stripOuterAlias(input)
+    }
   }
 
   private def checkNullability(

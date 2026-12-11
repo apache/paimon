@@ -40,13 +40,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.stream.Collectors;
 
 import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.assertSchemaCompatible;
 import static org.apache.paimon.flink.action.cdc.ComputedColumnUtils.buildComputedColumns;
 import static org.apache.paimon.utils.Preconditions.checkState;
-import static org.apache.paimon.utils.StringUtils.toLowerCaseIfNeed;
 
 /** Base {@link Action} for synchronizing into one Paimon table. */
 public abstract class SyncTableActionBase extends SynchronizationActionBase {
@@ -171,29 +168,12 @@ public abstract class SyncTableActionBase extends SynchronizationActionBase {
 
     private void validateMetadataComputedColumns(
             List<String> targetPrimaryKeys, List<DataField> sourceFields) {
-        if (targetPrimaryKeys.isEmpty()) {
-            return;
-        }
-
-        Set<String> metadataNames =
-                Arrays.stream(metadataConverters)
-                        .map(converter -> toLowerCaseIfNeed(converter.columnName(), caseSensitive))
-                        .collect(Collectors.toSet());
-        Set<String> availableFields =
-                sourceFields.stream()
-                        .map(field -> toLowerCaseIfNeed(field.name(), caseSensitive))
-                        .collect(Collectors.toSet());
-        for (ComputedColumn column : computedColumns) {
-            column.disallowMetadataReferences();
-            String reference = column.fieldReference();
-            if (reference != null) {
-                String name = toLowerCaseIfNeed(reference, caseSensitive);
-                if (metadataNames.contains(name) && !availableFields.contains(name)) {
-                    column.checkMetadataReferenceAllowed();
-                }
-            }
-            availableFields.add(toLowerCaseIfNeed(column.columnName(), caseSensitive));
-        }
+        ComputedColumnUtils.validateMetadataComputedColumns(
+                computedColumns,
+                targetPrimaryKeys,
+                sourceFields,
+                metadataConverters,
+                caseSensitive);
     }
 
     @Override

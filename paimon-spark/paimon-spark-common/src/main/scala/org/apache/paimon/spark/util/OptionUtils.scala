@@ -114,7 +114,9 @@ object OptionUtils extends SQLConfHelper with Logging {
   }
 
   def v1FunctionEnabled(): Boolean = {
-    getOptionString(SparkCatalogOptions.V1FUNCTION_ENABLED).toBoolean
+    // Aligned with the Spark version gate in SparkCatalog#initialize.
+    getOptionString(SparkCatalogOptions.V1FUNCTION_ENABLED).toBoolean &&
+    org.apache.spark.SPARK_VERSION >= "3.4"
   }
 
   def readAllowFullScan(): Boolean = {

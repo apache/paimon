@@ -18,6 +18,8 @@
 
 package org.apache.paimon.flink.procedure;
 
+import org.apache.paimon.consumer.Consumer;
+import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.CatalogITCaseBase;
@@ -281,6 +283,68 @@ public class ExpireSnapshotsProcedureITCase extends CatalogITCaseBase {
         }
         assertThat(readIds(table, table.newReadBuilder().newScan().plan().splits()))
                 .containsExactlyInAnyOrder(1, 2, 3, 4);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testConsumerFenceWithCoupledChangelogLifecycle(boolean useOptions)
+            throws Exception {
+        sql(
+                "CREATE TABLE consumer_fence (id INT, v INT)"
+                        + " WITH ('write-only' = 'true', 'snapshot.num-retained.min' = '1',"
+                        + "'snapshot.num-retained.max' = '4', 'changelog.num-retained.max' = '4',"
+                        + "'consumer.changelog-only' = 'true')");
+        for (int i = 1; i <= 6; i++) {
+            sql("INSERT INTO consumer_fence VALUES (" + i + ", " + i * 10 + ")");
+        }
+        FileStoreTable table = paimonTable("consumer_fence");
+        checkSnapshots(table.snapshotManager(), 1, 6);
+        new ConsumerManager(table.fileIO(), table.location())
+                .resetConsumer("my_consumer", new Consumer(2));
+
+        // Both forms decouple changelogs only for this expiration. The stored lifecycle is
+        // coupled, so readers cannot fall back to changelogs and the consumer must still fence.
+        if (useOptions) {
+            sql(
+                    "CALL sys.expire_snapshots(`table` => 'default.consumer_fence',"
+                            + " options => 'snapshot.num-retained.max=1')");
+        } else {
+            sql(
+                    "CALL sys.expire_snapshots(`table` => 'default.consumer_fence',"
+                            + " retain_max => 1)");
+        }
+
+        table = paimonTable("consumer_fence");
+        checkSnapshots(table.snapshotManager(), 2, 6);
+        StreamTableScan scan = table.newReadBuilder().newStreamScan();
+        scan.restore(2L);
+        assertThat(readIds(table, scan.plan().splits())).containsExactly(2);
+    }
+
+    @Test
+    public void testConsumerFenceWithCoupledBranchLifecycle() throws Exception {
+        sql(
+                "CREATE TABLE branch_fence (id INT, v INT)"
+                        + " WITH ('write-only' = 'true', 'snapshot.num-retained.min' = '1',"
+                        + "'snapshot.num-retained.max' = '4', 'changelog.num-retained.max' = '4',"
+                        + "'consumer.changelog-only' = 'true')");
+        sql("CALL sys.create_branch('default.branch_fence', 'dev')");
+        for (int i = 1; i <= 6; i++) {
+            sql("INSERT INTO `branch_fence$branch_dev` VALUES (" + i + ", " + i * 10 + ")");
+        }
+        // only the main branch decouples changelogs, the dev branch keeps the coupled lifecycle
+        sql("ALTER TABLE branch_fence SET ('snapshot.num-retained.max' = '1')");
+        FileStoreTable dev = paimonTable("branch_fence$branch_dev");
+        checkSnapshots(dev.snapshotManager(), 1, 6);
+        new ConsumerManager(dev.fileIO(), dev.location(), "dev")
+                .resetConsumer("my_consumer", new Consumer(2));
+
+        sql(
+                "CALL sys.expire_snapshots(`table` => 'default.branch_fence',"
+                        + " options => 'branch=dev,snapshot.num-retained.max=1')");
+
+        dev = paimonTable("branch_fence$branch_dev");
+        checkSnapshots(dev.snapshotManager(), 2, 6);
     }
 
     private List<Integer> readIds(FileStoreTable table, List<Split> splits) throws IOException {

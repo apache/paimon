@@ -30,6 +30,40 @@ from datetime import datetime, timedelta, timezone
 from pypaimon.common.json_util import JSON
 
 
+def _parse_table_identifier(table_identifier: str, label: str = 'table identifier') -> str:
+    """Validate a ``database.table`` identifier, including decoded components."""
+    from pypaimon.common.identifier import Identifier
+
+    if '`' in table_identifier:
+        is_well_formed = not table_identifier.endswith('.')
+    else:
+        is_well_formed = len(table_identifier.split('.')) == 2
+
+    if is_well_formed:
+        try:
+            identifier = Identifier.from_string(table_identifier)
+            table_name = identifier.get_table_name()
+            branch_name = identifier.get_branch_name()
+            system_table_name = identifier.get_system_table_name()
+            if (
+                identifier.database
+                and identifier.database.strip()
+                and identifier.object
+                and identifier.object.strip()
+                and table_name
+                and table_name.strip()
+                and (branch_name is None or branch_name.strip())
+                and (system_table_name is None or system_table_name.strip())
+            ):
+                return table_identifier
+        except ValueError:
+            pass
+
+    print(f"Error: Invalid {label} '{table_identifier}'. "
+          f"Expected format: 'database.table'", file=sys.stderr)
+    sys.exit(1)
+
+
 def cmd_table_read(args):
     """
     Execute the 'table read' command.
@@ -49,20 +83,13 @@ def cmd_table_read(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
     
     # Get table
     snapshot_id = args.snapshot_id
     target = f"table '{table_identifier}'"
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
         if snapshot_id is not None:
             target += f" at snapshot {snapshot_id}"
             _, table = _resolve_snapshot_view(table, snapshot_id)
@@ -179,18 +206,11 @@ def cmd_table_explain(args):
     config = load_catalog_config(args.config)
     catalog = create_catalog(config)
 
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    database_name, table_name = parts
-
+    table_identifier = _parse_table_identifier(args.table)
     snapshot_id = args.snapshot_id
     target = f"table '{table_identifier}'"
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
         if snapshot_id is not None:
             target += f" at snapshot {snapshot_id}"
             _, table = _resolve_snapshot_view(table, snapshot_id)
@@ -280,17 +300,10 @@ def cmd_table_full_text_search(args):
     config = load_catalog_config(config_path)
     catalog = create_catalog(config)
 
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
 
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
         sys.exit(1)
@@ -764,6 +777,89 @@ def cmd_table_file(args):
         sys.exit(1)
 
 
+def cmd_table_list_indexes(args):
+    """
+    Execute the 'table list-indexes' command.
+
+    Lists the index files referenced by a snapshot's index manifest.
+
+    Args:
+        args: Parsed command line arguments.
+    """
+    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.system.table_indexes_table import TableIndexesTable
+
+    table = _open_schema_table(args)
+    try:
+        if not isinstance(table, FileStoreTable):
+            raise ValueError('Cannot list indexes for this table type (expected a FileStoreTable).')
+        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id)
+        indexes = TableIndexesTable(view)._build_arrow_table()
+        if indexes.num_rows == 0 and snapshot is not None and snapshot.index_manifest:
+            # The system table also returns no rows when its referenced manifest is missing.
+            view.file_io.get_file_status(f"{view.path_factory().manifest_path()}/{snapshot.index_manifest}")
+        if args.limit is not None:
+            indexes = indexes.slice(0, args.limit)
+        snapshot_id = snapshot.id if snapshot is not None else None
+        # Column conversion preserves nullable integers and nested deletion-vector ranges on PyArrow 6.
+        columns = indexes.to_pydict()
+        rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
+        if args.format == 'json':
+            print(json.dumps({'table': args.table, 'snapshot_id': snapshot_id, 'indexes': rows},
+                             ensure_ascii=False, indent=2, allow_nan=False))
+        elif not rows:
+            print(f"No indexes found for table '{args.table}' (snapshot {_snapshot_display_value(snapshot_id)}).")
+        else:
+            import pandas as pd
+            values = [[_snapshot_display_value(value) for value in row.values()] for row in rows]
+            print(pd.DataFrame(values, columns=['snapshot_id'] + indexes.column_names).to_string(index=False))
+    except Exception as e:
+        print(f"Error: Failed to list indexes for table '{args.table}': {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_table_list_file_key_ranges(args):
+    """
+    Execute the 'table list-file-key-ranges' command.
+
+    Lists live data files and their recorded key bounds and first row IDs.
+
+    Args:
+        args: Parsed command line arguments.
+    """
+    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.system.file_key_ranges_table import FileKeyRangesTable
+
+    table = _open_schema_table(args)
+    try:
+        if not isinstance(table, FileStoreTable):
+            raise ValueError('Cannot list file key ranges for this table type (expected a FileStoreTable).')
+        if table.options.query_auth_enabled:
+            raise NotImplementedError(
+                "System table 'file_key_ranges' is not supported on a query-auth table: it reports "
+                "raw file statistics, which column masking cannot be applied to.")
+        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id)
+        ranges = FileKeyRangesTable(view)._build_arrow_table()
+        if args.limit is not None:
+            ranges = ranges.slice(0, args.limit)
+        snapshot_id = snapshot.id if snapshot is not None else None
+        columns = ranges.to_pydict()
+        rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
+        if args.format == 'json':
+            print(json.dumps({'table': args.table, 'snapshot_id': snapshot_id, 'file_key_ranges': rows},
+                             ensure_ascii=False, indent=2, allow_nan=False))
+        elif not rows:
+            print(f"No file key ranges found for table '{args.table}' "
+                  f"(snapshot {_snapshot_display_value(snapshot_id)}).")
+        else:
+            import pandas as pd
+            values = [[_snapshot_display_value(value) for value in row.values()] for row in rows]
+            print(pd.DataFrame(values, columns=['snapshot_id'] + ranges.column_names).to_string(index=False))
+    except Exception as e:
+        print(f"Error: Failed to list file key ranges for table '{args.table}': {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def cmd_table_rollback(args):
     """
     Execute the 'table rollback' command.
@@ -781,16 +877,9 @@ def cmd_table_rollback(args):
     config = load_catalog_config(args.config)
     catalog = create_catalog(config)
 
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
         sys.exit(1)
@@ -838,14 +927,7 @@ def cmd_table_create(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
     
     # Load schema from JSON file
     schema_file = args.schema
@@ -871,9 +953,9 @@ def cmd_table_create(args):
     # Create table
     try:
         ignore_if_exists = args.ignore_if_exists
-        catalog.create_table(f"{database_name}.{table_name}", paimon_schema, ignore_if_exists)
+        catalog.create_table(table_identifier, paimon_schema, ignore_if_exists)
         
-        print(f"Table '{database_name}.{table_name}' created successfully.")
+        print(f"Table '{table_identifier}' created successfully.")
         
     except Exception as e:
         print(f"Error: Failed to create table: {e}", file=sys.stderr)
@@ -900,18 +982,11 @@ def cmd_table_import(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
     
     # Get table
     try:
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
         sys.exit(1)
@@ -968,7 +1043,7 @@ def cmd_table_import(args):
         # Commit write
         table_commit.commit(table_write.prepare_commit())
         
-        print(f"Successfully imported {len(df)} rows into '{database_name}.{table_name}'.")
+        print(f"Successfully imported {len(df)} rows into '{table_identifier}'.")
         
     except Exception as e:
         print(f"Error: Failed to import data: {e}", file=sys.stderr)
@@ -999,21 +1074,14 @@ def cmd_table_drop(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
     
     # Drop table
     try:
         ignore_if_not_exists = args.ignore_if_not_exists
-        catalog.drop_table(f"{database_name}.{table_name}", ignore_if_not_exists)
+        catalog.drop_table(table_identifier, ignore_if_not_exists)
         
-        print(f"Table '{database_name}.{table_name}' dropped successfully.")
+        print(f"Table '{table_identifier}' dropped successfully.")
         
     except Exception as e:
         print(f"Error: Failed to drop table: {e}", file=sys.stderr)
@@ -1038,17 +1106,8 @@ def cmd_table_rename(args):
     source_table = args.table
     target_table = args.target
 
-    source_parts = source_table.split('.')
-    if len(source_parts) != 2:
-        print(f"Error: Invalid source table identifier '{source_table}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-
-    target_parts = target_table.split('.')
-    if len(target_parts) != 2:
-        print(f"Error: Invalid target table identifier '{target_table}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
+    _parse_table_identifier(source_table, label='source table identifier')
+    _parse_table_identifier(target_table, label='target table identifier')
 
     try:
         catalog.rename_table(source_table, target_table)
@@ -1082,14 +1141,7 @@ def cmd_table_alter(args):
     catalog = create_catalog(config)
 
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
 
     # Build schema change based on alter subcommand
     alter_command = args.alter_command
@@ -1142,8 +1194,8 @@ def cmd_table_alter(args):
     # Apply schema changes
     try:
         ignore_if_not_exists = args.ignore_if_not_exists
-        catalog.alter_table(f"{database_name}.{table_name}", changes, ignore_if_not_exists)
-        print(f"Table '{database_name}.{table_name}' altered successfully.")
+        catalog.alter_table(table_identifier, changes, ignore_if_not_exists)
+        print(f"Table '{table_identifier}' altered successfully.")
     except Exception as e:
         print(f"Error: Failed to alter table: {e}", file=sys.stderr)
         sys.exit(1)
@@ -1168,12 +1220,7 @@ def cmd_table_list_partitions(args):
     catalog = create_catalog(config)
 
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
+    table_identifier = _parse_table_identifier(args.table)
 
     # List partitions with pagination
     pattern = getattr(args, 'pattern', None)
@@ -1237,12 +1284,7 @@ def cmd_table_drop_partition(args):
     catalog = create_catalog(config)
 
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2:
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
+    table_identifier = _parse_table_identifier(args.table)
 
     # Parse partition specs
     partition_strings = args.partition
@@ -1284,14 +1326,7 @@ def _open_schema_table(args):
     from pypaimon.cli.cli import load_catalog_config, create_catalog
     
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2 or not all(parts):
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
-    
-    database_name, table_name = parts
+    table_identifier = _parse_table_identifier(args.table)
     
     try:
         # Load catalog configuration
@@ -1302,7 +1337,7 @@ def _open_schema_table(args):
         catalog = create_catalog(config)
         
         # Get table
-        table = catalog.get_table(f"{database_name}.{table_name}")
+        table = catalog.get_table(table_identifier)
         return table
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
@@ -1310,7 +1345,7 @@ def _open_schema_table(args):
 
 
 def _resolve_snapshot_view(table, snapshot_id, *, for_query=True):
-    """Pin a file-store scan to one snapshot, using its schema when an ID was requested."""
+    """Pin a file-store scan to one snapshot and resolve its read schema and layout."""
     from pypaimon.table.file_store_table import FileStoreTable
 
     if not isinstance(table, FileStoreTable):
@@ -1318,11 +1353,13 @@ def _resolve_snapshot_view(table, snapshot_id, *, for_query=True):
     manager = table.snapshot_manager()
     if snapshot_id is None:
         snapshot = manager.get_latest_snapshot()
-        return snapshot, table._copy_with_snapshot(snapshot)
-
-    snapshot = manager.get_snapshot_by_id(snapshot_id)
-    if snapshot is None:
-        raise ValueError(f"Snapshot {snapshot_id} not found for table '{table.identifier.get_full_name()}'.")
+        # list-files displays the current schema's column statistics when no ID is specified.
+        if snapshot is None or not for_query:
+            return snapshot, table._copy_with_snapshot(snapshot)
+    else:
+        snapshot = manager.get_snapshot_by_id(snapshot_id)
+        if snapshot is None:
+            raise ValueError(f"Snapshot {snapshot_id} not found for table '{table.identifier.get_full_name()}'.")
     dynamic_options = getattr(table, '_applied_dynamic_options', {})
     layout_keys = {'partition.default-name', 'partition.legacy-name', 'data-file.path-directory'}
     if snapshot.schema_id == table.table_schema.id and (not for_query or layout_keys.isdisjoint(dynamic_options)):
@@ -1358,12 +1395,7 @@ def _open_snapshot_manager(args):
     from pypaimon.table.file_store_table import FileStoreTable
     
     # Parse table identifier
-    table_identifier = args.table
-    parts = table_identifier.split('.')
-    if len(parts) != 2 or not all(parts):
-        print(f"Error: Invalid table identifier '{table_identifier}'. "
-              f"Expected format: 'database.table'", file=sys.stderr)
-        sys.exit(1)
+    table_identifier = _parse_table_identifier(args.table)
     
     try:
         # Load catalog configuration
@@ -1713,6 +1745,42 @@ def add_table_subcommands(table_parser):
         help='Output format: json (default) or table'
     )
     file_parser.set_defaults(func=cmd_table_file)
+
+    # table list-indexes command
+    list_indexes_parser = table_subparsers.add_parser('list-indexes', help='List the index files of a snapshot')
+    list_indexes_parser.add_argument('table', help='Table identifier in format: database.table')
+    list_indexes_parser.add_argument(
+        '--snapshot-id', type=_positive_int, default=None,
+        help='Snapshot ID to inspect (default: the latest snapshot)'
+    )
+    list_indexes_parser.add_argument(
+        '--limit', '-l', type=_positive_int, default=None,
+        help='Maximum number of index files to display (default: all)'
+    )
+    list_indexes_parser.add_argument(
+        '--format', '-f', choices=['table', 'json'], default='table',
+        help='Output format: table (default) or json'
+    )
+    list_indexes_parser.set_defaults(func=cmd_table_list_indexes)
+
+    # table list-file-key-ranges command
+    list_file_key_ranges_parser = table_subparsers.add_parser(
+        'list-file-key-ranges', help='List data-file key bounds and first row IDs'
+    )
+    list_file_key_ranges_parser.add_argument('table', help='Table identifier in format: database.table')
+    list_file_key_ranges_parser.add_argument(
+        '--snapshot-id', type=_positive_int, default=None,
+        help='Snapshot ID to inspect (default: the latest snapshot)'
+    )
+    list_file_key_ranges_parser.add_argument(
+        '--limit', '-l', type=_positive_int, default=None,
+        help='Maximum number of data files to display (default: all)'
+    )
+    list_file_key_ranges_parser.add_argument(
+        '--format', '-f', choices=['table', 'json'], default='table',
+        help='Output format: table (default) or json'
+    )
+    list_file_key_ranges_parser.set_defaults(func=cmd_table_list_file_key_ranges)
 
     # table rollback command
     rollback_parser = table_subparsers.add_parser(

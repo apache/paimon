@@ -30,6 +30,7 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
 import org.apache.paimon.operation.FileStoreWrite;
+import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
@@ -41,6 +42,7 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataTypes;
 
 import org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors;
@@ -156,6 +158,84 @@ class PrimaryKeySortedIndexReadTest extends TableTestBase {
             reader.forEachRemaining(row -> historicIds.add(row.getInt(0)));
         }
         assertThat(historicIds).containsExactlyInAnyOrder(1, 3);
+    }
+
+    @Test
+    void testTaggedSortedIndexReadAfterSnapshotExpiration() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        BinaryString data = BinaryString.fromString("data");
+        write(table, ioManager, GenericRow.of(1, 10, data));
+        write(table, ioManager, GenericRow.of(2, 20, data));
+        compact(table, BinaryRow.EMPTY_ROW, 0, ioManager, true);
+
+        Snapshot original = table.snapshotManager().latestSnapshot();
+        assertThat(original.indexManifest()).isNotNull();
+        table.createTag("indexed", original.id());
+
+        write(table, ioManager, GenericRow.of(3, 10, BinaryString.fromString("later")));
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(original.id())).isFalse();
+
+        FileStoreTable taggedTable =
+                table.copy(Collections.singletonMap(CoreOptions.SCAN_TAG_NAME.key(), "indexed"));
+        Predicate predicate = new PredicateBuilder(taggedTable.rowType()).equal(1, 10);
+        ReadBuilder readBuilder = taggedTable.newReadBuilder().withFilter(predicate);
+        TableScan.Plan plan = readBuilder.newScan().plan();
+
+        assertThat(((SnapshotReader.Plan) plan).snapshot()).isEqualTo(original);
+        assertThat(plan.splits()).anyMatch(IndexedSplit.class::isInstance);
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().executeFilter().createReader(plan)) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        assertThat(ids).containsExactly(1);
+    }
+
+    @Test
+    void testSortedIndexPostProcessingAfterSnapshotIdReuse() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        BinaryString data = BinaryString.fromString("data");
+        write(table, ioManager, GenericRow.of(1, 10, data));
+        write(table, ioManager, GenericRow.of(2, 20, data));
+        compact(table, BinaryRow.EMPTY_ROW, 0, ioManager, true);
+
+        Snapshot original = table.snapshotManager().latestSnapshot();
+        assertThat(original.indexManifest()).isNotNull();
+        SnapshotReader.Plan originalPlan =
+                table.newSnapshotReader().withMode(ScanMode.ALL).withSnapshot(original).read();
+        assertThat(originalPlan.snapshot()).isEqualTo(original);
+
+        Predicate predicate = new PredicateBuilder(table.rowType()).equal(1, 10);
+        PrimaryKeyBatchScan scan = (PrimaryKeyBatchScan) table.newScan();
+        scan.withFilter(predicate);
+        TableScan.Plan indexedPlan = scan.postProcessPlan(originalPlan);
+        assertThat(indexedPlan.splits()).anyMatch(IndexedSplit.class::isInstance);
+
+        table.rollbackTo(original.id() - 1);
+        FileStoreTable writeOnlyTable =
+                table.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"));
+        write(writeOnlyTable, ioManager, GenericRow.of(3, 10, BinaryString.fromString("later")));
+        Snapshot replacement = table.snapshotManager().latestSnapshot();
+        assertThat(replacement.id()).isEqualTo(original.id());
+        assertThat(replacement.indexManifest()).isNotEqualTo(original.indexManifest());
+
+        SnapshotReader.Plan processed = (SnapshotReader.Plan) scan.postProcessPlan(originalPlan);
+
+        assertThat(processed.snapshot()).isSameAs(originalPlan.snapshot());
+        assertThat(processed.snapshotId()).isEqualTo(original.id());
+        assertThat(processed.splits()).containsExactlyElementsOf(indexedPlan.splits());
+        List<Integer> ids = new ArrayList<>();
+        ReadBuilder readBuilder = table.newReadBuilder().withFilter(predicate);
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().executeFilter().createReader(processed)) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        assertThat(ids).containsExactly(1);
     }
 
     @Test

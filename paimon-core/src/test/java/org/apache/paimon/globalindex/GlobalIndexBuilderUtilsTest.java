@@ -35,6 +35,7 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
@@ -311,12 +312,15 @@ class GlobalIndexBuilderUtilsTest {
         assertThat(splits.get(0).dataSplit()).isEqualTo(splits.get(1).dataSplit());
     }
 
-    @Test
-    void testSplitByContiguousRowRangeFromDataFiles() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSplitByContiguousRowRangeFromDataFiles(boolean withDeletionFiles) {
         DataFileMeta file1 = createDataFileMeta(0L, 100L);
         DataFileMeta file2 = createDataFileMeta(300L, 100L);
         DataFileMeta file3 = createDataFileMeta(100L, 100L);
-        DataSplit split =
+        DeletionFile firstDeletion = new DeletionFile("dv", 0, 10, 1L);
+        DeletionFile secondDeletion = new DeletionFile("dv", 10, 10, null);
+        DataSplit.Builder builder =
                 DataSplit.builder()
                         .withSnapshot(1L)
                         .withPartition(BinaryRow.EMPTY_ROW)
@@ -324,15 +328,26 @@ class GlobalIndexBuilderUtilsTest {
                         .withBucketPath("bucket-0")
                         .withDataFiles(Arrays.asList(file1, file2, file3))
                         .isStreaming(false)
-                        .rawConvertible(false)
-                        .build();
+                        .rawConvertible(false);
+        if (withDeletionFiles) {
+            builder.withDataDeletionFiles(Arrays.asList(firstDeletion, secondDeletion, null));
+        }
 
         List<DataSplit> rebuilt =
-                GlobalIndexBuilderUtils.splitByContiguousRowRange(Collections.singletonList(split));
+                GlobalIndexBuilderUtils.splitByContiguousRowRange(
+                        Collections.singletonList(builder.build()));
 
         assertThat(rebuilt).hasSize(2);
         assertThat(rebuilt.get(0).dataFiles()).containsExactly(file1, file3);
         assertThat(rebuilt.get(1).dataFiles()).containsExactly(file2);
+        if (withDeletionFiles) {
+            assertThat(rebuilt.get(0).deletionFiles()).hasValue(Arrays.asList(firstDeletion, null));
+            assertThat(rebuilt.get(1).deletionFiles())
+                    .hasValue(Collections.singletonList(secondDeletion));
+        } else {
+            assertThat(rebuilt.get(0).deletionFiles()).isEmpty();
+            assertThat(rebuilt.get(1).deletionFiles()).isEmpty();
+        }
         assertThat(GlobalIndexBuilderUtils.calcRowRange(rebuilt.get(0)))
                 .isEqualTo(new Range(0, 199));
         assertThat(GlobalIndexBuilderUtils.calcRowRange(rebuilt.get(1)))

@@ -28,7 +28,7 @@ import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, Paim
 import org.apache.paimon.spark.sources.PaimonMicroBatchStream
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.{DataTable, FileStoreTable, InnerTable}
-import org.apache.paimon.table.source.{FullTextSearchBuilder, InnerTableScan, Split, VectorSearchBuilder}
+import org.apache.paimon.table.source.{AbstractBatchTableScan, FullTextSearchBuilder, InnerTableScan, Split, VectorSearchBuilder}
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.SQLConfHelper
@@ -37,6 +37,8 @@ import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Batch, Statistics}
 import org.apache.spark.sql.connector.read.streaming.MicroBatchStream
 import org.apache.spark.sql.execution.SQLExecution
+
+import java.util.OptionalLong
 
 import scala.collection.JavaConverters._
 
@@ -167,10 +169,48 @@ abstract class PaimonBaseScan(table: InnerTable)
         planPostponeMerge()
           .map(_.corePlan.splits().asScala.toArray)
           .getOrElse(Array.empty[Split])
-      PaimonStatistics(splits, readTableRowType, table.rowType(), table.statistics())
-    } else {
-      super.estimateStatistics
+      return PaimonStatistics(splits, readTableRowType, table.rowType(), table.statistics())
     }
+    if (!canEstimateFromSnapshot) {
+      return super.estimateStatistics
+    }
+    snapshotStatistics.getOrElse(super.estimateStatistics)
+  }
+
+  @transient private lazy val snapshotStatistics: Option[PaimonStatistics] = table match {
+    case fileStore: FileStoreTable =>
+      fileStore.newScan() match {
+        case scan: AbstractBatchTableScan =>
+          Option(scan.prepareSnapshot()).filter(_.totalRecordCount() > 0).map {
+            snapshot =>
+              PaimonStatistics(
+                Array.empty[Split],
+                SparkTypeUtils.toPaimonRowType(readSchema()),
+                fileStore.rowType(),
+                fileStore.statistics(snapshot),
+                OptionalLong.of(snapshot.totalRecordCount())
+              )
+          }
+        case _ => None
+      }
+    case _ => None
+  }
+
+  private def canEstimateFromSnapshot: Boolean = {
+    // Split planning applies query authorization before returning statistics.
+    if (
+      coreOptions.queryAuthEnabled() || coreOptions.scanBucket() != null ||
+      !OptionUtils.readAllowFullScan()
+    ) {
+      return false
+    }
+    Seq(
+      pushedPartitionFilters,
+      pushedBucketFilters,
+      pushedDataFilters,
+      pushedRuntimePartitionFilters).forall(_.isEmpty) &&
+    Seq(pushedLimit, pushedTopN, pushedVectorSearch, pushedHybridSearch, pushedFullTextSearch)
+      .forall(_.isEmpty)
   }
 
   final private[spark] def planPostponeMerge(): Option[MergePlan] = {

@@ -128,6 +128,21 @@ class AbstractVectorSearchReadImpl:
                 % (self._index_metric, metric, self._vector_column.name))
         self._index_metric = metric
 
+    def _load_index_metric(self, split, metric_lock=None):
+        if split.vector_index_files:
+            _, offset_reader = self._open_offset_reader(
+                split.vector_index_files, split.row_range_start, split.row_range_end, metric_lock)
+            offset_reader.close()
+
+    def _load_raw_search_metrics(self, splits):
+        metric_lock = Lock()
+
+        def load(i):
+            self._load_index_metric(splits[i], metric_lock)
+
+        for _ in self._map_index_splits(len(splits), load):
+            pass
+
     def _prepare_search_splits(self, splits, snapshot):
         """Route unevaluable scalar filters through raw scoring, as in Java."""
         index_splits, raw_splits = _split_search_splits(splits)
@@ -142,12 +157,9 @@ class AbstractVectorSearchReadImpl:
         from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
         index_type = _vector_index_type(index_splits)
         # Preserve the persisted metric even when these ANN segments are
-        # replaced by exact raw reads. Closing the wrapper closes its reader.
+        # replaced by exact raw reads.
         for split in index_splits:
-            if split.vector_index_files:
-                _, offset_reader = self._open_offset_reader(
-                    split.vector_index_files, split.row_range_start, split.row_range_end)
-                offset_reader.close()
+            self._load_index_metric(split)
         raw_splits.append(RawVectorSearchSplit(
             [Range(split.row_range_start, split.row_range_end) for split in index_splits],
             [index_file for split in index_splits for index_file in split.scalar_index_files],
@@ -317,6 +329,15 @@ class AbstractVectorSearchReadImpl:
             )
         finally:
             scanner.close()
+
+    def _prepare_raw_search(self, index_splits, raw_splits, snapshot):
+        raw_ranges = _raw_row_ranges(raw_splits)
+        pre_filter = self._raw_pre_filter(raw_splits, snapshot)
+        if (index_splits and self._index_metric is None and raw_ranges
+                and (pre_filter is None or pre_filter)):
+            # Raw rows still need the persisted metric after all ANN ranges were skipped.
+            self._load_raw_search_metrics(index_splits)
+        return raw_ranges, pre_filter
 
     def _open_offset_reader(self, vector_index_files, row_range_start, row_range_end,
                             metric_lock=None):
@@ -512,6 +533,22 @@ class AbstractVectorSearchReadImpl:
         pre_filters = self._pre_filters(splits, snapshot)
         # Native readers finish their search before returning a completed Future.
         # Schedule the entire open/search/close operation, not just Future.result().
+        metric_lock = Lock()
+        evaluate = self._eval_batch if batch else self._eval
+
+        def search(i):
+            include = pre_filters[i] if pre_filters else None
+            if include is not None and include.is_empty():
+                return [None] * len(query) if batch else None
+            split = splits[i]
+            return evaluate(
+                split.row_range_start, split.row_range_end, split.vector_index_files,
+                query, search_limit, include, metric_lock,
+            ).result()
+
+        yield from self._map_index_splits(len(splits), search)
+
+    def _map_index_splits(self, split_count, operation):
         option = CoreOptions.GLOBAL_INDEX_THREAD_NUM
         key = option.key()
         value = _table_options_map(self._table).get(key, option.default_value())
@@ -522,35 +559,24 @@ class AbstractVectorSearchReadImpl:
         if parallelism < 1:
             raise ValueError("'%s' must be a positive integer, got: %s" % (key, value))
 
-        metric_lock = Lock()
-        evaluate = self._eval_batch if batch else self._eval
-
-        def search(i):
-            split = splits[i]
-            return evaluate(
-                split.row_range_start, split.row_range_end, split.vector_index_files,
-                query, search_limit, None if not pre_filters else pre_filters[i],
-                metric_lock,
-            ).result()
-
-        workers = min(parallelism, len(splits))
+        workers = min(parallelism, split_count)
         if workers <= 1:
-            for i in range(len(splits)):
-                yield search(i)
+            for i in range(split_count):
+                yield operation(i)
             return
         with ThreadPoolExecutor(max_workers=workers) as executor:
             pending = deque()
             try:
                 for i in range(workers):
-                    pending.append(executor.submit(search, i))
-                remaining = iter(range(workers, len(splits)))
+                    pending.append(executor.submit(operation, i))
+                remaining = iter(range(workers, split_count))
                 while pending:
                     # Consume in plan order to retain duplicate-row precedence.
                     # Bound completed results as well as running searches.
                     yield pending.popleft().result()
                     i = next(remaining, None)
                     if i is not None:
-                        pending.append(executor.submit(search, i))
+                        pending.append(executor.submit(operation, i))
             finally:
                 for future in pending:
                     future.cancel()
@@ -706,9 +732,10 @@ class DataEvolutionVectorRead(AbstractVectorSearchReadImpl, VectorSearchRead):
             indexed = self._read_indexed(index_splits, self._query_vector, snapshot)
             if not raw_splits:
                 return indexed
+        raw_ranges, raw_pre_filter = self._prepare_raw_search(index_splits, raw_splits, snapshot)
         raw_result = self._read_raw_search(
-            _raw_row_ranges(raw_splits),
-            self._raw_pre_filter(raw_splits, snapshot),
+            raw_ranges,
+            raw_pre_filter,
             self._query_vector,
             _raw_search_index_type(raw_splits),
             snapshot=snapshot,
@@ -786,8 +813,7 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
             indexed_results, index_type, self._query_vectors, snapshot)
 
         # Each query: merge indexed results with the raw (brute-force) fallback.
-        raw_pre_filter = self._raw_pre_filter(raw_splits, snapshot)
-        raw_ranges = _raw_row_ranges(raw_splits)
+        raw_ranges, raw_pre_filter = self._prepare_raw_search(index_splits, raw_splits, snapshot)
         raw_index_type = _raw_search_index_type(raw_splits)
         raw_results = self._read_raw_batch_search(
             raw_ranges, raw_pre_filter, raw_index_type, snapshot)

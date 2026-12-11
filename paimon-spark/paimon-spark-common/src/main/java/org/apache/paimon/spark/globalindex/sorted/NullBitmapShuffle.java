@@ -68,6 +68,35 @@ final class NullBitmapShuffle {
         return sort(input, plan.partitioner, plan.compress);
     }
 
+    static Dataset<Row> sortByTaskId(Dataset<Row> input, int partitions, boolean compress) {
+        return sort(input, new TaskIdPartitioner(partitions), compress);
+    }
+
+    static boolean shouldCompress(Dataset<Row> keys) {
+        JavaRDD<InternalRow> source =
+                JavaRDD.fromRDD(
+                        keys.queryExecution().toRdd(), ClassTag$.MODULE$.apply(InternalRow.class));
+        long[] counts =
+                source.mapPartitions(
+                                rows -> {
+                                    long total = 0;
+                                    long nulls = 0;
+                                    while (rows.hasNext()) {
+                                        total++;
+                                        if (rows.next().isNullAt(0)) {
+                                            nulls++;
+                                        }
+                                    }
+                                    return Collections.singletonList(new long[] {total, nulls})
+                                            .iterator();
+                                })
+                        .fold(
+                                new long[2],
+                                (left, right) ->
+                                        new long[] {left[0] + right[0], left[1] + right[1]});
+        return shouldCompress(counts[0], counts[1]);
+    }
+
     static BuildPlan plan(Dataset<Row> input, int partitions, boolean candidate) {
         CollectionAccumulator<long[]> counts =
                 input.sparkSession().sparkContext().collectionAccumulator();
@@ -287,6 +316,29 @@ final class NullBitmapShuffle {
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException(
                     "Cannot create a DataFrame from index shuffle rows.", e);
+        }
+    }
+
+    private static final class TaskIdPartitioner extends Partitioner {
+        private static final long serialVersionUID = 1L;
+        private final int partitions;
+
+        private TaskIdPartitioner(int partitions) {
+            this.partitions = partitions;
+        }
+
+        @Override
+        public int numPartitions() {
+            return partitions;
+        }
+
+        @Override
+        public int getPartition(Object key) {
+            long taskId =
+                    key instanceof InternalRow
+                            ? ((InternalRow) key).getLong(0)
+                            : ((Row) key).getLong(0);
+            return (int) (taskId % partitions);
         }
     }
 

@@ -23,9 +23,9 @@ from pypaimon.execution.python.read.search.full_text_read import (
 from pypaimon.execution.python.read.search.primary_key_full_text_scan import PrimaryKeyFullTextScanPlan
 from pypaimon.table.source.primary_key_scored_result import (
     PrimaryKeyScoredResult, PrimaryKeySearchPosition, _partition_bytes)
-from pypaimon.execution.python.read.search.primary_key_vector_read import _localize
 from pypaimon.execution.python.read.search.primary_key_vector_read import (
-    _allowed, _deleted_positions, _live_positions)
+    _active_file_names, _allowed, _deleted_positions, _live_positions,
+    _localize, _position_allowed)
 from pypaimon.read.split import DataSplit
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.common.options.core_options import (
@@ -57,11 +57,12 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
         futures = []
         contexts = []
         for split in plan.splits():
+            active_files = _active_file_names(split)
             for payload in split.payloads:
                 source_meta = PrimaryKeyIndexSourceMeta.from_index_file(payload)
                 row_count = sum(source.row_count for source in source_meta.source_files)
                 futures.append(self._eval(0, row_count - 1, [payload], None))
-                contexts.append((split, source_meta))
+                contexts.append((split, source_meta, active_files))
         wait(futures)
 
         candidates = []
@@ -77,7 +78,8 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
                 if row_position in deleted_positions.get(
                         (id(context[0]), source.file_name), set()):
                     continue
-                if not _allowed(context[0], source.file_name, row_position):
+                if not _allowed(context[0], source.file_name, row_position,
+                                active_files=context[2]):
                     continue
                 candidates.append(PrimaryKeySearchPosition(
                     _partition_bytes(context[0].data_split.partition),
@@ -119,7 +121,7 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
                 positions = _live_positions(self._table, data_file.row_count,
                                             deletion_file)
                 positions = [position for position in positions
-                             if _allowed(split, data_file.file_name, position)]
+                             if _position_allowed(split, data_file.file_name, position)]
                 if len(texts) != len(positions):
                     raise ValueError("Raw full-text row count does not match physical positions.")
                 index_bytes = self._build_raw_index(positions, texts, 0)

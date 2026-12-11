@@ -34,9 +34,9 @@ To reset or delete consumer. Arguments:
 
 - `table`: the target table identifier. Cannot be empty.
 
-- `consumerId`: consumer to be reset or deleted.
+- `consumer_id`: consumer to be reset or deleted.
 
-- nextSnapshotId (Long): the new next snapshot id of the consumer.
+- `next_snapshot_id` (Long): the new next snapshot id of the consumer.
 
 **Syntax**
 
@@ -45,7 +45,7 @@ To reset or delete consumer. Arguments:
 CALL [catalog.]sys.reset_consumer(
     `table` => 'identifier',
     consumer_id => 'consumerId',
-    next_snapshot_id => 'nextSnapshotId'
+    next_snapshot_id => nextSnapshotId
 );
 
 -- Use indexed argument
@@ -72,9 +72,9 @@ To reset or delete consumer. Arguments:
 
 - `table`: the target table identifier. Cannot be empty.
 
-- `includingConsumers`: consumers to be cleared.
+- `including_consumers`: consumers to be cleared.
 
-- `excludingConsumers`: consumers which not to be cleared.
+- `excluding_consumers`: consumers which not to be cleared.
 
 **Syntax**
 

@@ -24,12 +24,17 @@ import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourcePolicy;
 import org.apache.paimon.io.DataFileMeta;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -48,8 +53,23 @@ public final class PkVectorBucketIndexState {
             String indexType,
             List<DataFileMeta> activeDataFiles,
             List<IndexFileMeta> activePayloads) {
+        return fromActiveDataFiles(
+                vectorFieldId, indexType, activeDataFiles, activePayloads, false);
+    }
+
+    public static PkVectorBucketIndexState fromActiveDataFiles(
+            int vectorFieldId,
+            String indexType,
+            List<DataFileMeta> activeDataFiles,
+            List<IndexFileMeta> activePayloads,
+            boolean allowPrunedSources) {
         Map<Integer, List<PrimaryKeyIndexSourceFile>> sourcesByLevel = new TreeMap<>();
+        Map<String, Integer> activeLevelByFile =
+                allowPrunedSources ? new HashMap<>(activeDataFiles.size()) : Collections.emptyMap();
         for (DataFileMeta dataFile : activeDataFiles) {
+            if (allowPrunedSources) {
+                activeLevelByFile.put(dataFile.fileName(), dataFile.level());
+            }
             if (PrimaryKeyIndexSourcePolicy.shouldRead(dataFile)) {
                 sourcesByLevel
                         .computeIfAbsent(dataFile.level(), ignored -> new ArrayList<>())
@@ -62,7 +82,7 @@ public final class PkVectorBucketIndexState {
             sources.sort(Comparator.comparing(PrimaryKeyIndexSourceFile::fileName));
         }
 
-        Map<Integer, List<IndexFileMeta>> segmentsByLevel = new TreeMap<>();
+        Map<Integer, List<SelectedSegment>> segmentsByLevel = new TreeMap<>();
         List<IndexFileMeta> stale = new ArrayList<>();
         for (IndexFileMeta segment : activePayloads) {
             try {
@@ -71,34 +91,157 @@ public final class PkVectorBucketIndexState {
                                 vectorFieldId, indexType, Collections.singletonList(segment));
                 PrimaryKeyIndexSourceMeta sourceMeta =
                         PrimaryKeyIndexSourceMeta.fromIndexFile(segment);
-                List<PrimaryKeyIndexSourceFile> desired =
-                        sourcesByLevel.get(sourceMeta.dataLevel());
-                if (singleton.annSegments().size() != 1
-                        || desired == null
-                        || !desired.equals(sourceMeta.sourceFiles())) {
+                int dataLevel = sourceMeta.dataLevel();
+                List<PrimaryKeyIndexSourceFile> desired = sourcesByLevel.get(dataLevel);
+                if (singleton.annSegments().size() != 1 || desired == null || desired.isEmpty()) {
+                    stale.add(segment);
+                    continue;
+                }
+                boolean exactMatch = desired.equals(sourceMeta.sourceFiles());
+                boolean subsetMatch =
+                        !exactMatch
+                                && allowPrunedSources
+                                && !hasActiveFileInOtherLevel(
+                                        sourceMeta.sourceFiles(), dataLevel, activeLevelByFile)
+                                && containsAll(sourceMeta.sourceFiles(), desired);
+                if (!exactMatch && !subsetMatch) {
                     stale.add(segment);
                 } else {
                     segmentsByLevel
-                            .computeIfAbsent(sourceMeta.dataLevel(), ignored -> new ArrayList<>())
-                            .add(segment);
+                            .computeIfAbsent(dataLevel, ignored -> new ArrayList<>())
+                            .add(new SelectedSegment(segment, sourceMeta, exactMatch));
                 }
             } catch (RuntimeException ignored) {
                 stale.add(segment);
             }
         }
 
-        List<IndexFileMeta> current = new ArrayList<>();
-        for (List<IndexFileMeta> levelSegments : segmentsByLevel.values()) {
-            if (levelSegments.size() == 1) {
-                current.add(levelSegments.get(0));
-            } else {
-                stale.addAll(levelSegments);
+        List<SelectedSegment> selected = new ArrayList<>(segmentsByLevel.size());
+        boolean hasSubsetSelected = false;
+        for (List<SelectedSegment> levelSegments : segmentsByLevel.values()) {
+            SelectedSegment winner =
+                    levelSegments.size() == 1
+                            ? levelSegments.get(0)
+                            : (allowPrunedSources ? uniqueExactWinner(levelSegments) : null);
+            if (winner != null) {
+                selected.add(winner);
+                if (!winner.exactMatch) {
+                    hasSubsetSelected = true;
+                }
+            }
+            for (SelectedSegment candidate : levelSegments) {
+                if (candidate != winner) {
+                    stale.add(candidate.segment);
+                }
+            }
+        }
+
+        List<IndexFileMeta> current;
+        if (hasSubsetSelected) {
+            current = resolveCrossLevelOverlaps(selected, stale);
+        } else {
+            current = new ArrayList<>(selected.size());
+            for (SelectedSegment candidate : selected) {
+                current.add(candidate.segment);
             }
         }
         PkVectorBucketIndexState state =
                 new PkVectorBucketIndexState(vectorFieldId, indexType, current);
         return new PkVectorBucketIndexState(
                 vectorFieldId, indexType, state.annSegments, stale, state.sourceFileToAnnSegment);
+    }
+
+    @Nullable
+    private static SelectedSegment uniqueExactWinner(List<SelectedSegment> candidates) {
+        SelectedSegment winner = null;
+        for (SelectedSegment candidate : candidates) {
+            if (!candidate.exactMatch) {
+                continue;
+            }
+            if (winner != null) {
+                return null;
+            }
+            winner = candidate;
+        }
+        return winner;
+    }
+
+    private static boolean hasActiveFileInOtherLevel(
+            List<PrimaryKeyIndexSourceFile> sourceFiles,
+            int dataLevel,
+            Map<String, Integer> activeLevelByFile) {
+        for (PrimaryKeyIndexSourceFile sourceFile : sourceFiles) {
+            Integer activeLevel = activeLevelByFile.get(sourceFile.fileName());
+            if (activeLevel != null && activeLevel != dataLevel) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<IndexFileMeta> resolveCrossLevelOverlaps(
+            List<SelectedSegment> selected, List<IndexFileMeta> stale) {
+        Map<String, List<SelectedSegment>> selectedBySourceFile = new LinkedHashMap<>();
+        for (SelectedSegment candidate : selected) {
+            for (PrimaryKeyIndexSourceFile sourceFile : candidate.sourceMeta.sourceFiles()) {
+                selectedBySourceFile
+                        .computeIfAbsent(sourceFile.fileName(), ignored -> new ArrayList<>())
+                        .add(candidate);
+            }
+        }
+        Set<SelectedSegment> conflicted = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (List<SelectedSegment> group : selectedBySourceFile.values()) {
+            if (group.size() <= 1) {
+                continue;
+            }
+            SelectedSegment winner = uniqueExactWinner(group);
+            for (SelectedSegment candidate : group) {
+                if (candidate != winner) {
+                    conflicted.add(candidate);
+                }
+            }
+        }
+        List<IndexFileMeta> current = new ArrayList<>(selected.size());
+        for (SelectedSegment candidate : selected) {
+            if (conflicted.contains(candidate)) {
+                stale.add(candidate.segment);
+            } else {
+                current.add(candidate.segment);
+            }
+        }
+        return current;
+    }
+
+    private static final class SelectedSegment {
+
+        private final IndexFileMeta segment;
+        private final PrimaryKeyIndexSourceMeta sourceMeta;
+        private final boolean exactMatch;
+
+        private SelectedSegment(
+                IndexFileMeta segment, PrimaryKeyIndexSourceMeta sourceMeta, boolean exactMatch) {
+            this.segment = segment;
+            this.sourceMeta = sourceMeta;
+            this.exactMatch = exactMatch;
+        }
+    }
+
+    private static boolean containsAll(
+            List<PrimaryKeyIndexSourceFile> sourceFiles, List<PrimaryKeyIndexSourceFile> desired) {
+        if (sourceFiles.size() <= desired.size()) {
+            return false;
+        }
+        int desiredIndex = 0;
+        for (int i = 0; i < sourceFiles.size(); i++) {
+            PrimaryKeyIndexSourceFile source = sourceFiles.get(i);
+            if (i > 0 && sourceFiles.get(i - 1).fileName().compareTo(source.fileName()) >= 0) {
+                return false;
+            }
+            if (desiredIndex < desired.size() && desired.get(desiredIndex).equals(source)) {
+                desiredIndex++;
+            }
+        }
+        return desiredIndex == desired.size();
     }
 
     public PkVectorBucketIndexState(

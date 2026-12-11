@@ -187,6 +187,21 @@ public class DeletionVectorTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    public void testRangeDeletionAcrossBitmapBoundary(boolean bitmap64) {
+        DeletionVector vector =
+                bitmap64 ? new Bitmap64DeletionVector() : new BitmapDeletionVector();
+        long boundary = bitmap64 ? 1L << Integer.SIZE : 1L << Short.SIZE;
+        vector.delete(boundary - 1);
+        vector.delete(boundary);
+        vector.delete(boundary + 2);
+
+        assertThat(vector.isRangeDeleted(boundary - 1, boundary + 1)).isTrue();
+        assertThat(vector.isRangeDeleted(boundary - 1, boundary + 3)).isFalse();
+        assertThat(vector.isRangeDeleted(boundary + 2, boundary + 3)).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     public void testRejectCorruptedChecksum(boolean bitmap64) {
         byte[] serialized = serializeDeletionVector(bitmap64);
         serialized[serialized.length - 1] ^= 1;

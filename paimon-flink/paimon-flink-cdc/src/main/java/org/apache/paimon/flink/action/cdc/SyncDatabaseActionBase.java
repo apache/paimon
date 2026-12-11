@@ -61,6 +61,7 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
     protected List<String> partitionKeys = new ArrayList<>();
     protected List<String> primaryKeys = new ArrayList<>();
     protected List<ComputedColumn> computedColumns = new ArrayList<>();
+    protected List<String> computedColumnArgs = new ArrayList<>();
     @Nullable protected String excludingTables;
     protected String includingDbs = ".*";
     @Nullable protected String excludingDbs;
@@ -180,12 +181,32 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
     }
 
     public SyncDatabaseActionBase withComputedColumnArgs(List<String> computedColumnArgs) {
-        this.computedColumns = buildComputedColumns(computedColumnArgs, Collections.emptyList());
+        // Defer building the computed columns: when synchronizing a whole database the physical
+        // fields are unknown at configuration time. They are built by resolveComputedColumns(),
+        // where the metadata converters are available.
+        this.computedColumnArgs = new ArrayList<>(computedColumnArgs);
         return this;
+    }
+
+    /**
+     * Builds the computed columns from metadata columns and computed columns defined earlier. No
+     * source table is known yet, so physical fields cannot be referenced. Record-driven sources
+     * such as Kafka expose a table's physical fields only when a record arrives, so a referenced
+     * field that is absent from a record evaluates to null.
+     */
+    protected void resolveComputedColumns() {
+        this.computedColumns =
+                buildComputedColumns(
+                        computedColumnArgs,
+                        Collections.emptyList(),
+                        metadataConverters,
+                        caseSensitive);
     }
 
     @Override
     protected FlatMapFunction<CdcSourceRecord, RichCdcMultiplexRecord> recordParse() {
+        // Resolve here again: callers may configure the action and ask for the parser directly.
+        resolveComputedColumns();
         return syncJobHandler.provideRecordParser(
                 this.computedColumns, typeMapping, metadataConverters);
     }
@@ -200,6 +221,8 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
 
     @Override
     protected EventParser.Factory<RichCdcMultiplexRecord> buildEventParserFactory() {
+        // The schema builder validates the computed columns of each discovered table.
+        resolveComputedColumns();
         NewTableSchemaBuilder schemaBuilder =
                 new NewTableSchemaBuilder(
                         tableConfig,
@@ -207,10 +230,12 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
                         caseSensitive,
                         partitionKeys,
                         primaryKeys,
+                        computedColumns,
                         requirePrimaryKeys(),
                         syncPKeysFromSourceSchema,
                         partitionKeyMultiple,
-                        metadataConverters);
+                        metadataConverters,
+                        recordSchemaIsEnriched());
         Pattern tblIncludingPattern = Pattern.compile(includingTables);
         Pattern tblExcludingPattern =
                 excludingTables == null ? null : Pattern.compile(excludingTables);
@@ -240,6 +265,15 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
     }
 
     protected abstract boolean requirePrimaryKeys();
+
+    /**
+     * Whether the record parsers of this action emit schemas that already contain the configured
+     * metadata columns and computed columns. MySQL history records contain the raw DDL schema and
+     * its DML records carry no schema, so late table discovery must treat them as raw schemas.
+     */
+    protected boolean recordSchemaIsEnriched() {
+        return true;
+    }
 
     @Override
     protected void buildSink(
