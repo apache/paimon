@@ -20,6 +20,7 @@ package org.apache.paimon.flink;
 
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.globalindex.SortedIndexTopoBuilder;
@@ -75,7 +76,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /** Test case for sorted global indexes. */
 public class SortedGlobalIndexITCase extends CatalogITCaseBase {
@@ -678,6 +681,55 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
 
         assertThat(sql("SELECT * FROM T_BITMAP WHERE id = 100"))
                 .containsOnly(Row.of(100, "name_100"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testMultiValueIndexRefreshSkipsFullyDeletedShard(boolean bitmap64)
+            throws Exception {
+        tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        sql(
+                "CREATE TABLE T_DV_SHARD (id INT, tags ARRAY<STRING>) WITH ("
+                        + "'bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true', "
+                        + "'sorted-index.records-per-file' = '2', 'write-only' = 'true', "
+                        + "'deletion-vectors.bitmap64' = '"
+                        + bitmap64
+                        + "')");
+        sql("INSERT INTO T_DV_SHARD VALUES (0, ARRAY['tag'])");
+        FileStoreTable table = paimonTable("T_DV_SHARD");
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        GenericArray tags = new GenericArray(new Object[] {BinaryString.fromString("tag")});
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int id = 1; id <= 4; id++) {
+                write.write(GenericRow.of(id, tags));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        sql("DELETE FROM T_DV_SHARD WHERE id BETWEEN 2 AND 3");
+        assertThat(table.newSnapshotReader().read().dataSplits())
+                .flatExtracting(split -> split.dataFiles())
+                .extracting(DataFileMeta::nonNullRowIdRange)
+                .containsExactlyInAnyOrder(new Range(0, 0), new Range(1, 4));
+
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.T_DV_SHARD', "
+                        + "index_column => 'tags', index_type => 'multivalue')");
+        assertThat(indexEntries(table, "multivalue"))
+                .extracting(entry -> entry.indexFile().globalIndexMeta().rowRange())
+                .containsExactlyInAnyOrder(new Range(0, 1), new Range(4, 4));
+
+        StreamExecutionEnvironment env =
+                spy(streamExecutionEnvironmentBuilder().batchMode().parallelism(2).build());
+        SortedIndexTopoBuilder.buildIndexAndExecute(
+                env,
+                table,
+                Collections.singletonList(Collections.singletonList("tags")),
+                "multivalue",
+                null,
+                new Options(table.options()));
+        verify(env, never()).execute(anyString());
     }
 
     @Test
