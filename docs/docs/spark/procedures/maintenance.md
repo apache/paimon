@@ -325,6 +325,11 @@ tags, changelogs and branches are still checked across the table. Table-wide orp
 files are not removed by a partition-filtered invocation. Omitting `where` keeps the existing
 table-wide cleanup behavior.
 
+Unparseable partition directories are skipped. Blank string literals in `where` are rejected
+because null, empty and whitespace-only values share the default partition directory. Use
+`IS NULL` to select that shared physical partition. In local mode, matching empty partition
+directories are also eligible for cleanup, subject to `older_than` and `dry_run`.
+
 This procedure does not delete primary-key `.managed.blob` packs. Use [`remove_orphan_blobs`](#remove_orphan_blobs).
 
 ```sql

@@ -27,6 +27,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.DataFormatTestUtil;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.Path;
@@ -56,8 +57,10 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FileStorePathFactory;
+import org.apache.paimon.utils.InternalRowPartitionComputer;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.PartitionPathUtils;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.StringUtils;
@@ -85,6 +88,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -94,6 +98,7 @@ import java.util.stream.Collectors;
 import static org.apache.paimon.utils.BranchManager.branchPath;
 import static org.apache.paimon.utils.FileStorePathFactory.BUCKET_PATH_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link LocalOrphanFilesClean}. */
 public class LocalOrphanFilesCleanTest {
@@ -277,6 +282,12 @@ public class LocalOrphanFilesCleanTest {
         fileIO.writeFile(selected, "a", true);
         fileIO.writeFile(unselected, "a", true);
         fileIO.writeFile(unknownFile, "a", true);
+        List<Path> invalidFiles = new ArrayList<>();
+        for (String value : Arrays.asList("bad-int", "", "2147483648")) {
+            Path file = new Path(tablePath, "part1=" + value + "/part2=A/bucket-0/orphan");
+            fileIO.writeFile(file, "a", true);
+            invalidFiles.add(file);
+        }
         List<Path> listed = Collections.synchronizedList(new ArrayList<>());
         LocalOrphanFilesClean clean =
                 new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000) {
@@ -293,6 +304,9 @@ public class LocalOrphanFilesCleanTest {
                 .containsExactly(selected.toUri().getPath());
         assertThat(fileIO.exists(unselected)).isTrue();
         assertThat(fileIO.exists(unknownFile)).isTrue();
+        for (Path file : invalidFiles) {
+            assertThat(fileIO.exists(file)).isTrue();
+        }
         assertThat(listed).noneMatch(path -> path.toString().contains("part1=2"));
     }
 
@@ -348,7 +362,9 @@ public class LocalOrphanFilesCleanTest {
                 legacy ? "20001" : java.time.LocalDate.ofEpochDay(day + 1).toString();
         Path selected = new Path(path, "dt=" + selectedValue + "/bucket-0/orphan");
         Path unselected = new Path(path, "dt=" + unselectedValue + "/bucket-0/orphan");
+        Path invalid = new Path(path, "dt=bad-date/bucket-0/orphan");
         fileIO.writeFile(unselected, "a", true);
+        fileIO.writeFile(invalid, "a", true);
         PredicateBuilder builder = new PredicateBuilder(dateTable.schema().logicalPartitionType());
         for (org.apache.paimon.predicate.Predicate filter :
                 Arrays.asList(builder.equal(0, day), builder.lessThan(0, day + 1))) {
@@ -359,7 +375,154 @@ public class LocalOrphanFilesCleanTest {
             assertThat(clean.clean().getDeletedFileCount()).isEqualTo(1);
             assertThat(fileIO.exists(selected)).isFalse();
             assertThat(fileIO.exists(unselected)).isTrue();
+            assertThat(fileIO.exists(invalid)).isTrue();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Asia/Shanghai", "America/Los_Angeles"})
+    public void testPartitionFilterWithLocalZonedTimestamps(String zone) throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone(zone));
+            for (boolean legacy : new boolean[] {true, false}) {
+                Path path = new Path(tablePath, "timestamps-" + legacy);
+                RowType type =
+                        RowType.of(
+                                new DataType[] {DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6)},
+                                new String[] {"ts"});
+                Map<String, String> options =
+                        Collections.singletonMap(
+                                CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key(),
+                                Boolean.toString(legacy));
+                TableSchema schema =
+                        SchemaUtils.forceCommit(
+                                new FileSystemSchemaManager(fileIO, path),
+                                new Schema(
+                                        type.getFields(),
+                                        Collections.singletonList("ts"),
+                                        Collections.emptyList(),
+                                        options,
+                                        ""));
+                FileStoreTable timestampTable = FileStoreTableFactory.create(fileIO, path, schema);
+                InternalRowPartitionComputer computer =
+                        new InternalRowPartitionComputer(
+                                timestampTable.coreOptions().partitionDefaultName(),
+                                type,
+                                new String[] {"ts"},
+                                legacy);
+                Timestamp value =
+                        Timestamp.fromInstant(
+                                java.time.Instant.parse("2026-12-10T00:00:00.123456Z"));
+                List<Path> files = new ArrayList<>();
+                for (long offset : new long[] {-3_600_000, 0, 3_600_000}) {
+                    Timestamp timestamp =
+                            Timestamp.fromEpochMillis(
+                                    value.getMillisecond() + offset, value.getNanoOfMillisecond());
+                    files.add(
+                            new Path(
+                                    new Path(
+                                            path,
+                                            PartitionPathUtils.generatePartitionPath(
+                                                    computer.generatePartValues(
+                                                            GenericRow.of(timestamp)))),
+                                    "bucket-0/orphan-" + offset));
+                }
+                PredicateBuilder builder = new PredicateBuilder(type);
+                for (org.apache.paimon.predicate.Predicate filter :
+                        Arrays.asList(builder.equal(0, value), builder.lessOrEqual(0, value))) {
+                    for (Path file : files) {
+                        fileIO.writeFile(file, "a", true);
+                    }
+                    LocalOrphanFilesClean clean =
+                            new LocalOrphanFilesClean(
+                                    timestampTable, System.currentTimeMillis() + 2000);
+                    clean.withPartitionFilter(filter);
+                    assertThat(clean.clean().getDeletedFilesPath())
+                            .extracting(file -> file.toUri().getPath())
+                            .containsExactlyInAnyOrderElementsOf(
+                                    (filter.equals(builder.equal(0, value))
+                                                    ? Collections.singletonList(files.get(1))
+                                                    : files.subList(0, 2))
+                                            .stream()
+                                                    .map(file -> file.toUri().getPath())
+                                                    .collect(Collectors.toList()));
+                    assertThat(fileIO.exists(files.get(2))).isTrue();
+                }
+            }
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    public void testPartitionFilterRejectsBlankLiterals() throws Exception {
+        Path file = new Path(tablePath, "part1=1/part2=__DEFAULT_PARTITION__/bucket-0/orphan");
+        fileIO.writeFile(file, "a", true);
+        PredicateBuilder builder = new PredicateBuilder(table.schema().logicalPartitionType());
+        for (String blank : Arrays.asList("", " ", "\t")) {
+            org.apache.paimon.predicate.Predicate equal =
+                    builder.equal(1, BinaryString.fromString(blank));
+            for (org.apache.paimon.predicate.Predicate filter :
+                    Arrays.asList(
+                            equal,
+                            PredicateBuilder.or(builder.equal(0, 1), equal),
+                            PredicateBuilder.and(builder.equal(0, 1), equal),
+                            builder.in(
+                                    1,
+                                    Arrays.asList(
+                                            BinaryString.fromString("A"),
+                                            BinaryString.fromString(blank))))) {
+                LocalOrphanFilesClean clean =
+                        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000);
+                assertThatThrownBy(() -> clean.withPartitionFilter(filter))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("Blank string partition literals");
+                assertThat(fileIO.exists(file)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    public void testPartitionFilterEmptyDirectories() throws Exception {
+        Path selected = new Path(tablePath, "part1=1/part2=A");
+        Path unselected = new Path(tablePath, "part1=2/part2=A");
+        Path recent = new Path(tablePath, "part1=1/part2=B");
+        for (Path dir : Arrays.asList(selected, unselected, recent)) {
+            fileIO.mkdirs(dir);
+        }
+        long cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1);
+        for (Path dir : Arrays.asList(selected, unselected)) {
+            Files.setLastModifiedTime(
+                    java.nio.file.Paths.get(dir.toUri().getPath()),
+                    FileTime.fromMillis(cutoff - 1000));
+        }
+        PredicateBuilder builder = new PredicateBuilder(table.schema().logicalPartitionType());
+        for (org.apache.paimon.predicate.Predicate filter :
+                Arrays.asList(
+                        builder.equal(0, 1),
+                        PredicateBuilder.and(
+                                builder.equal(0, 1),
+                                builder.equal(1, BinaryString.fromString("A"))))) {
+            fileIO.mkdirs(selected);
+            Files.setLastModifiedTime(
+                    java.nio.file.Paths.get(selected.toUri().getPath()),
+                    FileTime.fromMillis(cutoff - 1000));
+            for (boolean dryRun : new boolean[] {true, false}) {
+                LocalOrphanFilesClean clean = new LocalOrphanFilesClean(table, cutoff, dryRun);
+                clean.withPartitionFilter(filter);
+                assertThat(clean.clean().getDeletedFileCount()).isZero();
+                assertThat(fileIO.exists(selected)).isEqualTo(dryRun);
+                assertThat(fileIO.exists(unselected)).isTrue();
+                assertThat(fileIO.exists(recent)).isTrue();
+            }
+        }
+        LocalOrphanFilesClean absent = new LocalOrphanFilesClean(table, cutoff);
+        absent.withPartitionFilter(
+                PredicateBuilder.and(
+                        builder.equal(0, 99), builder.equal(1, BinaryString.fromString("A"))));
+        assertThat(absent.clean().getDeletedFileCount()).isZero();
+        assertThat(fileIO.exists(tablePath)).isTrue();
     }
 
     public void normallyRemoving(Path dataPath) throws Throwable {

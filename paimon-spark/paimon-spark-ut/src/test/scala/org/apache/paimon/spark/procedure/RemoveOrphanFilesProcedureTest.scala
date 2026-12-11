@@ -18,9 +18,11 @@
 
 package org.apache.paimon.spark.procedure
 
+import org.apache.paimon.data.{GenericRow, Timestamp}
 import org.apache.paimon.fs.Path
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.utils.DateTimeUtils
+import org.apache.paimon.types.DataTypeRoot
+import org.apache.paimon.utils.{DateTimeUtils, InternalRowPartitionComputer, PartitionPathUtils}
 
 import org.apache.spark.sql.Row
 
@@ -382,6 +384,15 @@ class RemoveOrphanFilesProcedureTest extends PaimonSparkTestBase {
         Thread.sleep(20)
         val olderThan = new java.sql.Timestamp(System.currentTimeMillis())
         val arguments = s"table => 'T', older_than => '$olderThan', mode => '$mode'"
+        Seq("dt = ''", "dt = ' '", "dt IN ('20261101', '')", "dt = '20261101' OR dt = ''")
+          .foreach {
+            predicate =>
+              val error = intercept[Exception] {
+                sql(s"""CALL sys.remove_orphan_files($arguments, where => "$predicate")""")
+              }
+              assert(error.getMessage.contains("Blank string partition literals"))
+              assert(Seq(selected, unselected, nullPartition).forall(fileIO.exists))
+          }
         checkAnswer(
           sql(
             s"""CALL sys.remove_orphan_files($arguments, where => "dt < '20261201' AND p = 1")"""),
@@ -395,6 +406,65 @@ class RemoveOrphanFilesProcedureTest extends PaimonSparkTestBase {
         assert(!fileIO.exists(nullPartition))
         assert(fileIO.exists(unselected))
         checkAnswer(sql("SELECT * FROM T"), Row(1, "20261201", 0) :: Nil)
+      }
+
+      test(s"Paimon procedure: legacy timestamp partition predicates in $mode mode") {
+        withTimeZone("Asia/Shanghai") {
+          withSparkSQLConf(
+            "spark.sql.session.timeZone" -> "Asia/Shanghai",
+            "spark.paimon.legacy-timestamp-mapping.enabled" -> "false") {
+            sql("""CREATE TABLE T (id INT, ts TIMESTAMP) USING PAIMON
+                  |PARTITIONED BY (ts)
+                  |TBLPROPERTIES ('bucket'='-1', 'partition.legacy-name'='true')""".stripMargin)
+            sql("INSERT INTO T VALUES (1, TIMESTAMP '2026-12-10 08:00:00.123456')")
+            val table = loadTable("T")
+            val partitionType = table.schema().logicalPartitionType()
+            assert(
+              partitionType.getTypeAt(0).getTypeRoot == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)
+            val computer = new InternalRowPartitionComputer(
+              table.coreOptions().partitionDefaultName(),
+              partitionType,
+              Array("ts"),
+              true)
+            val timestamp =
+              Timestamp.fromInstant(java.time.Instant.parse("2026-12-10T00:00:00.123456Z"))
+            val files = Seq(-3600000L, 0L, 3600000L).map {
+              offset =>
+                val value = Timestamp.fromEpochMillis(
+                  timestamp.getMillisecond + offset,
+                  timestamp.getNanoOfMillisecond)
+                val partition = PartitionPathUtils.generatePartitionPath(
+                  computer.generatePartValues(GenericRow.of(value)))
+                val file =
+                  new Path(new Path(table.location(), partition), s"bucket-0/orphan-$offset")
+                table.fileIO().writeFile(file, "a", true)
+                file
+            }
+            Thread.sleep(20)
+            val olderThan = new java.sql.Timestamp(System.currentTimeMillis())
+            val arguments = s"table => 'T', older_than => '$olderThan', mode => '$mode'"
+            val equal = "ts = TIMESTAMP '2026-12-10 08:00:00.123456'"
+            checkAnswer(
+              sql(
+                s"""CALL sys.remove_orphan_files($arguments, where => "$equal", dry_run => true)"""),
+              Row(1, 1) :: Nil)
+            assert(files.forall(table.fileIO().exists))
+            checkAnswer(
+              sql(s"""CALL sys.remove_orphan_files($arguments, where => "$equal")"""),
+              Row(1, 1) :: Nil)
+            assert(!table.fileIO().exists(files(1)))
+            assert(table.fileIO().exists(files.head))
+            assert(table.fileIO().exists(files.last))
+            checkAnswer(
+              sql(s"""CALL sys.remove_orphan_files($arguments,
+                     |where => "ts <= TIMESTAMP '2026-12-10 08:00:00.123456'")""".stripMargin),
+              Row(1, 1) :: Nil
+            )
+            assert(!table.fileIO().exists(files.head))
+            assert(table.fileIO().exists(files.last))
+            checkAnswer(sql("SELECT id FROM T"), Row(1) :: Nil)
+          }
+        }
       }
   }
 
