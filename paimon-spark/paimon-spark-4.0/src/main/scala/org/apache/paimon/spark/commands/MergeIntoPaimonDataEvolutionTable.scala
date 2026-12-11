@@ -51,7 +51,7 @@ import org.apache.spark.sql.{Column, Dataset, Row, SparkSession}
 import org.apache.spark.sql.PaimonUtils._
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.analysis.SimpleAnalyzer.resolver
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, CreateNamedStruct, EqualNullSafe, EqualTo, Expression, ExprId, GetStructField, If, IsNotNull, IsNull, Literal, Or, PythonUDF, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, CreateNamedStruct, EqualNullSafe, EqualTo, Expression, ExprId, GetStructField, If, IsNotNull, IsNull, Literal, Or, PythonUDF, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -333,23 +333,52 @@ case class MergeIntoPaimonDataEvolutionTable(
     val command = pinnedSource.map(source => copy(sourceTable = source)).getOrElse(this)
     // Persist the schema that the analyzer evolved in memory (commit deferred to execution).
     SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(table, targetRelation, sparkSession)
-    command.invokeMergeInto(sparkSession, pinnedSource.isDefined)
+    command.invokeMergeWithPartitionPruning(sparkSession, pinnedSource.isDefined)
     Seq.empty[Row]
   }
 
-  private def invokeMergeInto(sparkSession: SparkSession, narrowSource: Boolean): Unit = {
+  private def invokeMergeWithPartitionPruning(
+      sparkSession: SparkSession,
+      narrowSource: Boolean): Unit = {
     val readSnapshot = TimeTravelUtil.tryTravelOrLatest(table)
+    if (
+      readSnapshot != null && !narrowSource &&
+      sparkSession.conf.getOption(MergeRuntimePartitions.Enabled).exists(_.toBoolean) &&
+      notMatchedBySourceActions.isEmpty &&
+      !useSelfMergeShortcut && mergePartitionPredicate.isEmpty
+    ) {
+      MergeRuntimePartitions.withPrunedSource(
+        sparkSession,
+        table,
+        targetRelation,
+        sourceTable,
+        matchedCondition,
+        AttributeSet(mergeReadExpressions.flatMap(_.references))) {
+        (partitions, source) =>
+          invokeMergeInto(sparkSession, readSnapshot, partitions, source, narrowSource)
+      }
+    } else {
+      invokeMergeInto(sparkSession, readSnapshot, None, None, narrowSource)
+    }
+  }
+
+  private def invokeMergeInto(
+      sparkSession: SparkSession,
+      readSnapshot: Snapshot,
+      runtimePartitions: Option[Seq[BinaryRow]],
+      checkpointedSource: Option[Dataset[Row]],
+      narrowSource: Boolean): Unit = {
     val snapshotReader = table.newSnapshotReader()
     if (readSnapshot != null) {
       snapshotReader.withSnapshot(readSnapshot)
     }
     pushDownMergeFilters(snapshotReader)
-    val plan = snapshotReader.read()
-    val tableSplits: Seq[DataSplit] = plan
-      .splits()
-      .asScala
-      .map(_.asInstanceOf[DataSplit])
-      .toSeq
+    val tableSplits: Seq[DataSplit] = runtimePartitions match {
+      case Some(partitions) if partitions.isEmpty => Seq.empty
+      case partitions =>
+        partitions.foreach(values => snapshotReader.withPartitionFilter(values.asJava))
+        snapshotReader.read().splits().asScala.map(_.asInstanceOf[DataSplit]).toSeq
+    }
 
     val normalDataFiles: Seq[DataFileMeta] = tableSplits
       .flatMap(_.dataFiles().asScala)
@@ -391,7 +420,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       map.toMap
     }
 
-    val persistSourceDss: Option[Dataset[Row]] =
+    val persistSourceDss: Option[Dataset[Row]] = checkpointedSource.orElse {
       if (
         table.coreOptions().dataEvolutionMergeIntoSourcePersist()
         && (matchedActions.nonEmpty || notMatchedActions.nonEmpty || notMatchedBySourceActions.nonEmpty)
@@ -402,6 +431,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       } else {
         None
       }
+    }
 
     var targetActionCleanup = () => ()
     var sharedMatches: Option[SharedMergeJoin] = None
@@ -413,7 +443,8 @@ case class MergeIntoPaimonDataEvolutionTable(
         firstRowIds,
         rowIdRangeEnds,
         firstRowIdToBlobFirstRowIds,
-        persistSourceDss)
+        persistSourceDss,
+        runtimePartitions.isDefined)
       lazy val touchedFileTargetRelation =
         createNewScanPlan(matchedOrInsertDataSplits, targetRelation)
 
@@ -479,7 +510,9 @@ case class MergeIntoPaimonDataEvolutionTable(
         try {
           sharedMatches.foreach(_.cleanup())
         } finally {
-          persistSourceDss.foreach(_.unpersist(blocking = false))
+          if (checkpointedSource.isEmpty) {
+            persistSourceDss.foreach(_.unpersist(blocking = false))
+          }
         }
       }
     }
@@ -671,11 +704,12 @@ case class MergeIntoPaimonDataEvolutionTable(
       firstRowIds: immutable.IndexedSeq[Long],
       rowIdRangeEnds: immutable.IndexedSeq[Long],
       firstRowIdToBlobFirstRowIds: Map[Long, List[Long]],
-      persistSourceDss: Option[Dataset[Row]]): Seq[DataSplit] = {
+      persistSourceDss: Option[Dataset[Row]],
+      runtimePruned: Boolean): Seq[DataSplit] = {
     // Self-Merge shortcut:
     // Snapshot-level merge filters have already removed unrelated splits. MergeRows preserves
     // rows in the remaining splits which do not satisfy any matched action condition.
-    if (useSelfMergeShortcut) {
+    if (useSelfMergeShortcut || (runtimePruned && tableSplits.isEmpty)) {
       return tableSplits
     }
 
@@ -701,7 +735,10 @@ case class MergeIntoPaimonDataEvolutionTable(
 
       case None =>
         // Perform the full join to find related _FIRST_ROW_IDs.
-        val targetDss = createDataset(sparkSession, targetRelation)
+        val targetPlan =
+          if (runtimePruned) createNewScanPlan(tableSplits, targetRelation)
+          else targetRelation
+        val targetDss = createDataset(sparkSession, targetPlan)
         findRelatedFirstRowIds(
           targetDss.alias("_left").join(sourceDss, toColumn(matchedCondition), "inner"),
           sparkSession,
