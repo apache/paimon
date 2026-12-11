@@ -92,11 +92,41 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
     val scan = buildScan(table.copy(Map(CoreOptions.SCAN_SNAPSHOT_ID.key -> "1").asJava))
 
     assert(scan.estimateStatistics().numRows().getAsLong == 1L)
-    assert(scan.reportDriverMetrics().nonEmpty)
+    assert(scan.reportDriverMetrics().isEmpty)
 
     val latest = buildScan(table.copy(Map(CoreOptions.SCAN_MODE.key -> "latest").asJava))
     assert(latest.estimateStatistics().numRows().getAsLong == 2L)
     assert(latest.reportDriverMetrics().isEmpty)
+
+    val delta = buildScan(table.copy(Map(CoreOptions.SCAN_MODE.key -> "latest-delta").asJava))
+    assert(delta.estimateStatistics().numRows().getAsLong == 1L)
+    assert(delta.reportDriverMetrics().nonEmpty)
+  }
+
+  test("snapshot statistics can include level-zero files skipped by the scan") {
+    sql("""
+          |CREATE TABLE T (a INT, b STRING) USING PAIMON
+          |TBLPROPERTIES ('primary-key' = 'a', 'bucket' = '1',
+          |'merge-engine' = 'first-row', 'write-only' = 'true')
+          |""".stripMargin)
+    sql("INSERT INTO T VALUES (1, 'v1'), (2, 'v2')")
+    val scan = buildScan(loadTable("T"))
+
+    assert(scan.estimateStatistics().numRows().getAsLong == 2L)
+    assert(scan.reportDriverMetrics().isEmpty)
+    assert(scan.inputSplits.isEmpty)
+  }
+
+  test("scan statistics respect query authorization") {
+    sql("CREATE TABLE T (a INT) USING PAIMON")
+    sql("INSERT INTO T VALUES (1)")
+    val table = loadTable("T").copy(Map(CoreOptions.QUERY_AUTH_ENABLED.key -> "true").asJava)
+    val scan = buildScan(table)
+
+    val error = intercept[RuntimeException] {
+      scan.estimateStatistics()
+    }
+    assert(error.getCause.isInstanceOf[UnsupportedOperationException])
   }
 
   test("statistics for Data Evolution scans use the planned splits") {
@@ -111,7 +141,7 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
     assert(scan.reportDriverMetrics().nonEmpty)
   }
 
-  test("a read-protected scan creates its tag before returning statistics") {
+  test("a read-protected scan creates its tag when planning splits") {
     sql("""
           |CREATE TABLE T (a INT, b STRING) USING PAIMON
           |TBLPROPERTIES ('scan.plan-auto-tag-for-read.time-retained' = '1 h')
@@ -121,6 +151,8 @@ class ScanStatisticsPlanningTest extends PaimonSparkTestBase {
     val scan = buildScan(table)
 
     assert(scan.estimateStatistics().numRows().getAsLong == 2L)
+    assert(scan.reportDriverMetrics().isEmpty)
+    assert(scan.inputSplits.map(_.rowCount()).sum == 2L)
     assert(table.tagManager().allTagNames().asScala.exists(BatchReadTagCreator.isBatchReadTag))
   }
 

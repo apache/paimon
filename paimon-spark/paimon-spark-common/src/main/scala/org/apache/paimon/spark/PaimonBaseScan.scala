@@ -27,7 +27,7 @@ import org.apache.paimon.spark.metric.SparkMetricRegistry
 import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, PaimonStatistics, PaimonSupportsRuntimeFiltering, SparkHybridSearchBuilderImpl, SparkVectorSearchBuilderImpl}
 import org.apache.paimon.spark.sources.PaimonMicroBatchStream
 import org.apache.paimon.spark.util.OptionUtils
-import org.apache.paimon.table.{BucketMode, DataTable, FileStoreTable, InnerTable}
+import org.apache.paimon.table.{DataTable, FileStoreTable, InnerTable}
 import org.apache.paimon.table.source.{AbstractBatchTableScan, FullTextSearchBuilder, InnerTableScan, Split, VectorSearchBuilder}
 
 import org.apache.spark.sql.SparkSession
@@ -169,16 +169,16 @@ abstract class PaimonBaseScan(table: InnerTable)
         planPostponeMerge()
           .map(_.corePlan.splits().asScala.toArray)
           .getOrElse(Array.empty[Split])
-      PaimonStatistics(splits, readTableRowType, table.rowType(), table.statistics())
-    } else if (pushedRuntimePartitionFilters.isEmpty && OptionUtils.readAllowFullScan()) {
-      snapshotStatistics.getOrElse(super.estimateStatistics)
-    } else {
-      super.estimateStatistics
+      return PaimonStatistics(splits, readTableRowType, table.rowType(), table.statistics())
     }
+    if (!canEstimateFromSnapshot) {
+      return super.estimateStatistics
+    }
+    snapshotStatistics.getOrElse(super.estimateStatistics)
   }
 
   @transient private lazy val snapshotStatistics: Option[PaimonStatistics] = table match {
-    case fileStore: FileStoreTable if canEstimateFromSnapshot =>
+    case fileStore: FileStoreTable =>
       fileStore.newScan() match {
         case scan: AbstractBatchTableScan =>
           Option(scan.prepareSnapshot()).filter(_.totalRecordCount() > 0).map {
@@ -197,20 +197,20 @@ abstract class PaimonBaseScan(table: InnerTable)
   }
 
   private def canEstimateFromSnapshot: Boolean = {
-    val mode = coreOptions.startupMode()
-    val hasFilters =
-      Seq(pushedPartitionFilters, pushedDataFilters, pushedBucketFilters).exists(_.nonEmpty)
-    val hasLimitOrSearch =
-      Seq(pushedLimit, pushedTopN, pushedVectorSearch, pushedHybridSearch, pushedFullTextSearch)
-        .exists(_.isDefined)
-    // The snapshot count describes all data files, so use it only for an unpruned latest scan.
-    (mode == CoreOptions.StartupMode.LATEST || mode == CoreOptions.StartupMode.LATEST_FULL) &&
-    !hasFilters && !hasLimitOrSearch &&
-    coreOptions.scanBucket() == null &&
-    coreOptions.bucket() != BucketMode.POSTPONE_BUCKET &&
-    !coreOptions.batchScanSkipLevel0() &&
-    !coreOptions.queryAuthEnabled() &&
-    coreOptions.scanPlanAutoTagTimeRetained() == null
+    // Split planning applies query authorization before returning statistics.
+    if (
+      coreOptions.queryAuthEnabled() || coreOptions.scanBucket() != null ||
+      !OptionUtils.readAllowFullScan()
+    ) {
+      return false
+    }
+    Seq(
+      pushedPartitionFilters,
+      pushedBucketFilters,
+      pushedDataFilters,
+      pushedRuntimePartitionFilters).forall(_.isEmpty) &&
+    Seq(pushedLimit, pushedTopN, pushedVectorSearch, pushedHybridSearch, pushedFullTextSearch)
+      .forall(_.isEmpty)
   }
 
   final private[spark] def planPostponeMerge(): Option[MergePlan] = {
