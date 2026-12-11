@@ -28,7 +28,6 @@ import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitCallback;
-import org.apache.paimon.utils.SnapshotManager;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -112,18 +111,13 @@ public class VisibilityWaitCallback implements CommitCallback {
         boolean checkDataEvolutionIndexes =
                 waitForGlobalIndex && table.coreOptions().dataEvolutionEnabled();
         boolean checkTogether = waitForCompaction && checkDataEvolutionIndexes;
-        SnapshotManager snapshotManager = table.snapshotManager();
-        if (checkDataEvolutionIndexes) {
-            // An independent writer can replace a snapshot file after rolling back.
-            snapshotManager = snapshotManager.withoutCache();
-        }
         boolean compactionDone = !waitForCompaction;
         boolean globalIndexDone = !waitForGlobalIndex;
         Snapshot checkedSnapshot = fromSnapshot;
         while (System.currentTimeMillis() - startTime < timeout.toMillis()) {
             Snapshot latest;
             try {
-                latest = snapshotManager.latestSnapshot();
+                latest = table.snapshotManager().latestSnapshot();
             } catch (RuntimeException e) {
                 if (!checkDataEvolutionIndexes
                         || Thread.currentThread().isInterrupted()

@@ -178,7 +178,7 @@ class GlobalIndexVisibilityChecker {
             return trackedRanges;
         }
 
-        SnapshotManager snapshots = table.snapshotManager().withoutCache();
+        SnapshotManager snapshots = table.snapshotManager();
         boolean resume =
                 trackedSnapshot != null
                         && trackedSnapshot.id() < latest.id()

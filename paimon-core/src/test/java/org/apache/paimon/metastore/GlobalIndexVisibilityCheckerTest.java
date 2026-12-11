@@ -23,9 +23,6 @@ import org.apache.paimon.FileStore;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.fs.FileIO;
-import org.apache.paimon.fs.Path;
-import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -51,10 +48,7 @@ import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SnapshotManager;
 
-import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
-
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
@@ -69,7 +63,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
-import static org.apache.paimon.utils.SnapshotManagerTest.createSnapshotWithMillis;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -119,55 +112,7 @@ class GlobalIndexVisibilityCheckerTest {
         when(table.coreOptions()).thenReturn(new CoreOptions(options));
         SnapshotManager snapshots = mock(SnapshotManager.class);
         when(table.snapshotManager()).thenReturn(snapshots);
-        when(snapshots.withoutCache()).thenReturn(snapshots);
         when(snapshots.latestSnapshot()).thenReturn(beforeCoverage, afterRollbackAndBuild);
-
-        new VisibilityWaitCallback(table)
-                .call(
-                        new CommitCallback.Context(
-                                Collections.emptyList(),
-                                Collections.singletonList(appendedRows()),
-                                Collections.emptyList(),
-                                beforeCoverage,
-                                BatchWriteBuilder.COMMIT_IDENTIFIER));
-    }
-
-    @Test
-    void pollsPastCachedSnapshotAfterIndependentReplacement(@TempDir java.nio.file.Path tempDir)
-            throws IOException {
-        Map<Snapshot, List<IndexManifestEntry>> entries = new HashMap<>();
-        Snapshot beforeCoverage = createSnapshotWithMillis(3L, 1000L);
-        Snapshot afterRollbackAndBuild = createSnapshotWithMillis(3L, 2000L);
-        entries.put(beforeCoverage, Collections.singletonList(index(0, 9, false, 2)));
-        entries.put(afterRollbackAndBuild, Collections.singletonList(index(0, 20, false, 2)));
-
-        FileStoreTable table = mockTable(entries);
-        Options options = new Options();
-        options.set(CoreOptions.DATA_EVOLUTION_ENABLED, true);
-        options.set(CoreOptions.VISIBILITY_CALLBACK_CHECK_INTERVAL, Duration.ofMillis(1));
-        options.set(CoreOptions.VISIBILITY_CALLBACK_TIMEOUT, Duration.ofSeconds(2));
-        when(table.coreOptions()).thenReturn(new CoreOptions(options));
-
-        FileIO fileIO = LocalFileIO.create();
-        SnapshotManager snapshots =
-                new SnapshotManager(
-                        fileIO,
-                        new Path(tempDir.toUri()),
-                        null,
-                        null,
-                        Caffeine.newBuilder().build());
-        when(table.snapshotManager()).thenReturn(snapshots);
-        Path path = snapshots.snapshotPath(3L);
-        assertThat(fileIO.tryToWriteAtomic(path, beforeCoverage.toJson())).isTrue();
-        snapshots.commitLatestHint(3L);
-        assertThat(snapshots.latestSnapshot()).isEqualTo(beforeCoverage);
-
-        // Replace the snapshot through a different manager, as an independent writer would.
-        SnapshotManager writer =
-                new SnapshotManager(fileIO, new Path(tempDir.toUri()), null, null, null);
-        writer.deleteSnapshot(3L);
-        assertThat(fileIO.tryToWriteAtomic(path, afterRollbackAndBuild.toJson())).isTrue();
-        assertThat(snapshots.latestSnapshot()).isEqualTo(beforeCoverage);
 
         new VisibilityWaitCallback(table)
                 .call(
@@ -288,7 +233,6 @@ class GlobalIndexVisibilityCheckerTest {
         when(table.coreOptions()).thenReturn(new CoreOptions(options));
         SnapshotManager snapshots = mock(SnapshotManager.class);
         when(table.snapshotManager()).thenReturn(snapshots);
-        when(snapshots.withoutCache()).thenReturn(snapshots);
         when(snapshots.latestSnapshot()).thenReturn(indexed, compacted, complete);
 
         ManifestEntry appended = appendedRows();

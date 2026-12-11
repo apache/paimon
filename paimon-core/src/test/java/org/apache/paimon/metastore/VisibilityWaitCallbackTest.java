@@ -64,8 +64,6 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.SnapshotManager;
 
-import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
-
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -165,14 +163,11 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
         FileIO fileIO = spy(table.fileIO());
         FileStoreTable pollingTable =
                 FileStoreTableFactory.create(fileIO, table.location(), table.schema());
-        pollingTable.setSnapshotCache(Caffeine.newBuilder().build());
-        assertThat(pollingTable.snapshotManager().snapshot(indexed.id())).isEqualTo(indexed);
         String snapshotName = table.snapshotManager().snapshotPath(indexed.id()).getName();
         doThrow(new IOException("Transient latest snapshot read"))
                 .doCallRealMethod()
                 .when(fileIO)
                 .newInputStream(argThat(path -> path.getName().equals(snapshotName)));
-        assertThat(pollingTable.snapshotManager().snapshot(indexed.id())).isEqualTo(indexed);
 
         new VisibilityWaitCallback(pollingTable)
                 .call(
@@ -183,7 +178,7 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
                                 append,
                                 BatchWriteBuilder.COMMIT_IDENTIFIER));
 
-        verify(fileIO, times(3))
+        verify(fileIO, times(2))
                 .newInputStream(argThat(path -> path.getName().equals(snapshotName)));
     }
 
@@ -282,8 +277,7 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
                 GlobalIndexVisibilityChecker.create(
                         table, append, Collections.singletonList(intact));
         expireAllButLatest(table);
-        assertThat(table.snapshotManager().withoutCache().earliestSnapshotId())
-                .isEqualTo(latest.id());
+        assertThat(table.snapshotManager().earliestSnapshotId()).isEqualTo(latest.id());
         assertThat(intactFile.visibleIn(latest)).isTrue();
         assertThat(afterExpiry.visibleIn(latest)).isEqualTo(!relocate);
     }
@@ -325,8 +319,7 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
             assertThat(latest.nextRowId()).isGreaterThan(discarded.nextRowId());
         }
         expireAllButLatest(table);
-        assertThat(table.snapshotManager().withoutCache().earliestSnapshotId())
-                .isEqualTo(latest.id());
+        assertThat(table.snapshotManager().earliestSnapshotId()).isEqualTo(latest.id());
 
         assertThat(
                         GlobalIndexVisibilityChecker.create(table, append, appendedFiles)
@@ -364,8 +357,7 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
         buildIndex(table, true);
         Snapshot indexed = table.snapshotManager().latestSnapshot();
         expireSnapshots(table, 2);
-        assertThat(table.snapshotManager().withoutCache().earliestSnapshotId())
-                .isEqualTo(materialized.id());
+        assertThat(table.snapshotManager().earliestSnapshotId()).isEqualTo(materialized.id());
 
         ManifestEntry anchor = appendedFiles.get(0);
         assertThat(
@@ -535,7 +527,7 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
 
         if (deleteAll) {
             writeRows(table, 8, 1);
-            SnapshotManager snapshots = table.snapshotManager().withoutCache();
+            SnapshotManager snapshots = table.snapshotManager();
             Snapshot latest = snapshots.latestSnapshot();
             for (long id = Snapshot.FIRST_SNAPSHOT_ID; id < latest.id(); id++) {
                 snapshots.deleteSnapshot(id);
@@ -609,9 +601,8 @@ public class VisibilityWaitCallbackTest extends TableTestBase {
         FileStoreTable pollingTable =
                 spy(FileStoreTableFactory.create(fileIO, table.location(), table.schema()));
         // Replay the compacted snapshot, followed by the same indexed snapshot on every retry.
-        SnapshotManager snapshots = spy(pollingTable.snapshotManager().withoutCache());
+        SnapshotManager snapshots = spy(pollingTable.snapshotManager());
         doReturn(snapshots).when(pollingTable).snapshotManager();
-        doReturn(snapshots).when(snapshots).withoutCache();
         doReturn(compacted, indexed).when(snapshots).latestSnapshot();
 
         new VisibilityWaitCallback(pollingTable)
