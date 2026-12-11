@@ -395,9 +395,13 @@ object PaimonTableValuedFunctions {
         .flatMap(splitConjunctivePredicatesForFilter)
         .foreach {
           filter =>
+            // Callers apply these predicates instead of Spark, so they must agree with Spark's
+            // evaluation. Spark sees sub-microsecond timestamps truncated to microseconds.
             translateFilterV2(filter).flatMap(converter.convert(_)) match {
-              case Some(predicate) => predicates += predicate
-              case None => return None
+              case Some(predicate)
+                  if !SparkV2FilterConverter.comparesSubMicrosecondTimestamp(predicate) =>
+                predicates += predicate
+              case _ => return None
             }
         }
       Some(

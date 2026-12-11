@@ -526,9 +526,10 @@ ORDER BY __paimon_search_score DESC;
 ```
 
 Pushed `WHERE` predicates apply before the `k` matches are selected. With
-`vector-search.distribute.enabled=true`, standalone searches run each planned task on a Spark
-executor and merge the per-task matches on the driver. `LATERAL` queries search each input
-partition in parallel.
+`vector-search.distribute.enabled=true`, a standalone search whose plan has more than one task runs
+each task on a Spark executor and merges the per-task matches on the driver. A single-task plan is
+searched on the driver. `LATERAL` queries search each input partition in parallel. Distance-bounded
+searches on partitioned tables require `spark.paimon.read.allow.fullScan=true`.
 
 ## Choose an Index Type
 

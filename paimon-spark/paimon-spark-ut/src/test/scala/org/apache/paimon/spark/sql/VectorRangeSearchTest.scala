@@ -18,10 +18,14 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.data.{GenericArray, GenericRow, Timestamp}
 import org.apache.paimon.predicate.VectorDistanceRange
+import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.catalyst.plans.logical.LateralVectorSearch
 import org.apache.paimon.spark.execution.LateralVectorSearchExec
+import org.apache.paimon.types.DataTypes
 
 import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted, StageInfo}
@@ -764,26 +768,6 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
           .map(row => (row.getInt(0), row.getLong(1), row.getFloat(2)))
           .toSeq
 
-      def runAndCollectStages(
-          f: => Seq[Seq[(Int, Long, Float)]]): (Seq[Seq[(Int, Long, Float)]], Seq[StageInfo]) = {
-        val stages = mutable.ArrayBuffer.empty[StageInfo]
-        val listener = new SparkListener {
-          override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit =
-            stages.synchronized(stages += event.stageInfo)
-        }
-        spark.sparkContext.addSparkListener(listener)
-        try {
-          val results = f
-          Utils.waitUntilEventEmpty(spark)
-          (results, stages.synchronized(stages.toList))
-        } finally {
-          spark.sparkContext.removeSparkListener(listener)
-        }
-      }
-
-      def rangeSearchStages(stages: Seq[StageInfo]): Seq[StageInfo] =
-        stages.filter(_.rddInfos.exists(_.name == "ParallelCollectionRDD"))
-
       val (local, localStages) = runAndCollectStages(cases.map { case (k, w, _) => search(k, w) })
       assert(rangeSearchStages(localStages).isEmpty)
       cases.zip(local).foreach {
@@ -801,4 +785,194 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
       assert(distributed == local)
     }
   }
+
+  test("distributed standalone range-constrained top-k searches a single-task plan locally") {
+    withTable("range_topk_single") {
+      spark.sql("""
+                  |CREATE TABLE range_topk_single (id INT, v ARRAY<FLOAT>)
+                  |TBLPROPERTIES (
+                  |  'bucket' = '-1',
+                  |  'row-tracking.enabled' = 'true',
+                  |  'data-evolution.enabled' = 'true',
+                  |  'vector-search.distribute.enabled' = 'true')
+                  |""".stripMargin)
+      spark.sql("""
+                  |INSERT INTO range_topk_single VALUES
+                  |  (1, array(0.0F, 0.0F)), (2, array(0.5F, 0.0F)), (3, array(1.0F, 0.0F))
+                  |""".stripMargin)
+      assert(
+        loadTable("range_topk_single")
+          .newVectorSearchBuilder()
+          .withVectorColumn("v")
+          .newVectorRangeRead(VectorDistanceRange.closed(0.25, 1.0))
+          .plan()
+          .size() == 1)
+
+      val (rows, stages) = runAndCollectStages {
+        spark
+          .sql("""
+                 |SELECT id FROM vector_search(
+                 |  'range_topk_single', 'v', array(0.0F, 0.0F), 5,
+                 |  map('min_distance', '0.25', 'max_distance', '1.0'))
+                 |ORDER BY __paimon_search_score DESC, _ROW_ID ASC
+                 |""".stripMargin)
+          .collect()
+          .map(_.getInt(0))
+          .toList
+      }
+      assert(rows == List(2, 3))
+      assert(rangeSearchStages(stages).isEmpty)
+    }
+  }
+
+  test("distance-range searches obey the full-scan restriction for every projection") {
+    withTable("range_partitioned") {
+      spark.sql("""
+                  |CREATE TABLE range_partitioned (id INT, v ARRAY<FLOAT>, pt INT)
+                  |PARTITIONED BY (pt)
+                  |TBLPROPERTIES (
+                  |  'bucket' = '-1',
+                  |  'row-tracking.enabled' = 'true',
+                  |  'data-evolution.enabled' = 'true')
+                  |""".stripMargin)
+      spark.sql("""
+                  |INSERT INTO range_partitioned VALUES
+                  |  (1, array(0.5F, 0.0F), 1), (2, array(0.0F, 0.5F), 2)
+                  |""".stripMargin)
+      val bounds = "map('min_distance', '0.0', 'max_distance', '1.0')"
+      val queries = Seq(
+        s"SELECT id FROM vector_search('range_partitioned', 'v', array(0.0F, 0.0F), 2, $bounds)",
+        s"SELECT _ROW_ID FROM vector_search('range_partitioned', 'v', array(0.0F, 0.0F), 2, $bounds)",
+        s"""
+           |SELECT q.qid, r.id
+           |FROM VALUES (1, array(0.0F, 0.0F)) AS q(qid, qv),
+           |LATERAL (
+           |  SELECT id FROM vector_search('range_partitioned', 'v', q.qv, 2, $bounds)
+           |) r
+           |""".stripMargin
+      )
+      queries.foreach(query => assert(spark.sql(query).collect().length == 2, query))
+      withSparkSQLConf("spark.paimon.read.allow.fullScan" -> "false") {
+        queries.foreach {
+          query =>
+            val error = intercept[Exception](spark.sql(query).collect())
+            assert(
+              messages(error).exists(_.contains("spark.paimon.read.allow.fullScan=true")),
+              query)
+        }
+      }
+    }
+  }
+
+  test("sub-microsecond timestamp predicates are evaluated by Spark") {
+    withTable("range_ts") {
+      val schema = Schema
+        .newBuilder()
+        .column("id", DataTypes.INT())
+        .column("ts", DataTypes.TIMESTAMP(9))
+        .column("v", DataTypes.ARRAY(DataTypes.FLOAT()))
+        .option("bucket", "-1")
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .build()
+      paimonCatalog.createTable(Identifier.create(dbName0, "range_ts"), schema, false)
+      // Write with the Paimon API so that the stored value keeps nanosecond precision. Each row
+      // gets its own file, so file statistics alone could prune the high-precision row.
+      Seq(
+        GenericRow.of(
+          Int.box(1),
+          Timestamp.fromEpochMillis(123, 456789),
+          new GenericArray(Array(0.0f, 0.0f))),
+        GenericRow.of(Int.box(2), Timestamp.fromEpochMillis(0), new GenericArray(Array(0.5f, 0.0f)))
+      ).foreach {
+        row =>
+          val builder = loadTable("range_ts").newBatchWriteBuilder()
+          val write = builder.newWrite()
+          val commit = builder.newCommit()
+          try {
+            write.write(row)
+            commit.commit(write.prepareCommit())
+          } finally {
+            write.close()
+            commit.close()
+          }
+      }
+
+      // Spark reads the value truncated to microseconds, so build the literal from that view.
+      val Array(probe) =
+        spark.sql("SELECT CAST(ts AS STRING), typeof(ts) FROM range_ts WHERE id = 1").collect()
+      assert(probe.getString(0).endsWith(".123456"))
+      val literal = s"CAST('${probe.getString(0)}' AS ${probe.getString(1)})"
+      val bounds = "map('min_distance', '0.0', 'max_distance', '1.0')"
+      val rangeBounds = "map('min_distance', 0.0D, 'max_distance', 1.0D)"
+
+      Seq(
+        s"SELECT id FROM range_ts WHERE ts = $literal",
+        s"SELECT id FROM range_ts WHERE ts <= $literal AND id = 1",
+        s"""
+           |SELECT id FROM vector_range_search(
+           |  'range_ts', 'v', array(0.0F, 0.0F), $rangeBounds)
+           |WHERE ts = $literal
+           |""".stripMargin,
+        s"""
+           |SELECT r.id
+           |FROM VALUES (1, array(0.0F, 0.0F)) AS q(qid, qv),
+           |LATERAL (
+           |  SELECT id FROM vector_range_search('range_ts', 'v', q.qv, $rangeBounds)
+           |  WHERE ts = $literal
+           |) r
+           |""".stripMargin,
+        s"""
+           |SELECT id FROM vector_search(
+           |  'range_ts', 'v', array(0.0F, 0.0F), 2, $bounds)
+           |WHERE ts = $literal
+           |""".stripMargin
+      ).foreach {
+        query => assert(spark.sql(query).collect().map(_.getInt(0)).toList == List(1), query)
+      }
+
+      // LATERAL Top-K needs every subquery predicate to reach storage, so it rejects the filter
+      // instead of returning a wrong result.
+      val error = intercept[Exception] {
+        spark
+          .sql(s"""
+                  |SELECT r.id
+                  |FROM VALUES (1, array(0.0F, 0.0F)) AS q(qid, qv),
+                  |LATERAL (
+                  |  SELECT id FROM vector_search('range_ts', 'v', q.qv, 2, $bounds)
+                  |  WHERE ts = $literal
+                  |) r
+                  |""".stripMargin)
+          .collect()
+      }
+      assert(messages(error).exists(_.contains("convertible to Paimon predicates")))
+    }
+  }
+
+  private def messages(error: Throwable): Seq[String] =
+    Iterator
+      .iterate(error)(_.getCause)
+      .takeWhile(_ != null)
+      .flatMap(e => Option(e.getMessage))
+      .toSeq
+
+  private def runAndCollectStages[T](f: => T): (T, Seq[StageInfo]) = {
+    val stages = mutable.ArrayBuffer.empty[StageInfo]
+    val listener = new SparkListener {
+      override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit =
+        stages.synchronized(stages += event.stageInfo)
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      val results = f
+      Utils.waitUntilEventEmpty(spark)
+      (results, stages.synchronized(stages.toList))
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+  }
+
+  // Only the distributed range Top-K path parallelizes planned tasks in these queries.
+  private def rangeSearchStages(stages: Seq[StageInfo]): Seq[StageInfo] =
+    stages.filter(_.rddInfos.exists(_.name == "ParallelCollectionRDD"))
 }

@@ -18,9 +18,9 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.predicate.{Predicate, PredicateBuilder, Transform}
+import org.apache.paimon.predicate.{CompoundPredicate, LeafPredicate, Predicate, PredicateBuilder, Transform}
 import org.apache.paimon.spark.util.SparkExpressionConverter.{toPaimonArrayLiteral, toPaimonLiteral, toPaimonTransform}
-import org.apache.paimon.types.{ArrayType, RowType}
+import org.apache.paimon.types.{ArrayType, DataTypeChecks, DataTypeFamily, RowType}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.connector.expressions.{Expression, Literal}
@@ -266,6 +266,27 @@ object SparkV2FilterConverter extends Logging {
   private val STRING_CONTAINS = "CONTAINS"
   private val ALWAYS_TRUE = "ALWAYS_TRUE"
   private val ALWAYS_FALSE = "ALWAYS_FALSE"
+
+  /**
+   * Whether the predicate compares a timestamp with sub-microsecond precision against a literal.
+   * Spark sees such values truncated to microseconds, so the storage result can differ from Spark's
+   * own evaluation of the same filter.
+   */
+  def comparesSubMicrosecondTimestamp(predicate: Predicate): Boolean = predicate match {
+    case leaf: LeafPredicate =>
+      Option(leaf.literals()).exists(!_.isEmpty) && exceedsSparkTimestampPrecision(leaf.transform())
+    case compound: CompoundPredicate =>
+      compound.children().asScala.exists(comparesSubMicrosecondTimestamp)
+    case _ => false
+  }
+
+  private def exceedsSparkTimestampPrecision(transform: Transform): Boolean = {
+    val outputType = transform.outputType()
+    outputType != null && outputType.is(DataTypeFamily.TIMESTAMP) &&
+    DataTypeChecks.getPrecision(outputType) > SPARK_TIMESTAMP_PRECISION
+  }
+
+  private val SPARK_TIMESTAMP_PRECISION = 6
 
   private def isNaN(value: Object): Boolean = value match {
     case f: java.lang.Float => f.isNaN

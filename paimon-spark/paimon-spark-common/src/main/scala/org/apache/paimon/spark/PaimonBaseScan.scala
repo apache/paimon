@@ -237,6 +237,17 @@ object PaimonBaseScan {
     )
   }
 
+  /**
+   * Distance-range searches scan every partition the filters admit, and their projections may be
+   * served without a regular table scan. Check the full-scan setting up front so that every entry
+   * point and projection obeys it.
+   */
+  private[spark] def requireFullScanForDistanceRange(table: InnerTable, entry: String): Unit = {
+    require(
+      table.partitionKeys().isEmpty || OptionUtils.readAllowFullScan(),
+      s"$entry on partitioned tables requires spark.paimon.read.allow.fullScan=true.")
+  }
+
   private[spark] def evalVectorSearch(
       table: InnerTable,
       vectorSearch: VectorSearch,
@@ -269,10 +280,15 @@ object PaimonBaseScan {
     if (pushedPartitionFilters.nonEmpty) {
       vectorBuilder.withPartitionFilter(PartitionPredicate.and(pushedPartitionFilters.asJava))
     }
-    if (pushedDataFilters.nonEmpty) {
-      vectorBuilder.withFilter(PredicateBuilder.and(pushedDataFilters.asJava))
+    // Spark re-evaluates pushed data filters after the scan. A comparison that Spark sees at
+    // microsecond precision cannot pre-filter the exact search, so leave it to that pass.
+    val searchDataFilters =
+      pushedDataFilters.filterNot(SparkV2FilterConverter.comparesSubMicrosecondTimestamp)
+    if (searchDataFilters.nonEmpty) {
+      vectorBuilder.withFilter(PredicateBuilder.and(searchDataFilters.asJava))
     }
     if (vectorSearch.distanceRange() != null) {
+      requireFullScanForDistanceRange(table, "vector_search with distance bounds")
       val rangeRead = vectorBuilder.newVectorRangeRead(vectorSearch.distanceRange())
       val query = vectorSearch.vector()
       return if (distributed) {
