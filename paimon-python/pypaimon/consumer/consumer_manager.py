@@ -160,20 +160,24 @@ class ConsumerManager:
             self, including_pattern: str, excluding_pattern: Optional[str] = None
     ) -> None:
         """
-        Clear consumers matching inclusion pattern but not exclusion pattern.
+        Clear consumers fully matching inclusion pattern but not exclusion pattern.
+
+        Inclusion patterns match the entire consumer ID. Use ``job.*`` to match a prefix.
+        Exclusion patterns retain prefix matching for compatibility. Use ``job$`` to
+        exclude only the exact ID.
 
         Args:
-            including_pattern: Regex pattern for consumers to delete
-            excluding_pattern: Optional regex pattern for consumers to keep
+            including_pattern: Regex pattern fully matching consumers to delete
+            excluding_pattern: Optional regex pattern matching prefixes of consumers to keep
         """
-        consumer_ids = self._list_consumer_ids()
         including_re = re.compile(including_pattern)
         excluding_re = (
             re.compile(excluding_pattern) if excluding_pattern else None
         )
+        consumer_ids = self._list_consumer_ids()
 
         for consumer_id in consumer_ids:
-            should_delete = including_re.match(consumer_id)
+            should_delete = bool(including_re.fullmatch(consumer_id))
             if excluding_re:
                 should_delete = should_delete and not excluding_re.match(
                     consumer_id

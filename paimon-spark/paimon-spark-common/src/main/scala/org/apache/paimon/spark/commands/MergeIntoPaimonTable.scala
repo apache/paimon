@@ -23,7 +23,7 @@ import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalyst.analysis.{PaimonRelation, PaimonUpdateAction}
 import org.apache.paimon.spark.schema.{PaimonMetadataColumn, SparkSystemColumns}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn._
-import org.apache.paimon.spark.util.{EncoderUtils, SparkRowUtils}
+import org.apache.paimon.spark.util.{EncoderUtils, OptionUtils, SparkRowUtils}
 import org.apache.paimon.table.{FileStoreTable, SpecialFields}
 import org.apache.paimon.table.sink.CommitMessage
 import org.apache.paimon.types.RowKind
@@ -51,7 +51,8 @@ case class MergeIntoPaimonTable(
     mergeCondition: Expression,
     matchedActions: Seq[MergeAction],
     notMatchedActions: Seq[MergeAction],
-    notMatchedBySourceActions: Seq[MergeAction])
+    notMatchedBySourceActions: Seq[MergeAction],
+    targetDeleteOutput: Seq[Expression] = Nil)
   extends PaimonRowLevelCommand {
 
   import MergeIntoPaimonTable._
@@ -86,11 +87,10 @@ case class MergeIntoPaimonTable(
   override def run(sparkSession: SparkSession): Seq[Row] = {
     // Avoid that more than one source rows match the same target row.
     checkMatchRationality(sparkSession)
-    // Persist the schema that the analyzer evolved in memory (commit deferred to execution).
-    SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(table, relation, sparkSession)
     val commitMessages = if (withPrimaryKeys) {
       performMergeForPkTable(sparkSession)
     } else {
+      SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(table, relation, sparkSession)
       performMergeForNonPkTable(sparkSession)
     }
     writer.commit(commitMessages, Snapshot.Operation.MERGE)
@@ -98,12 +98,51 @@ case class MergeIntoPaimonTable(
   }
 
   private def performMergeForPkTable(sparkSession: SparkSession): Seq[CommitMessage] = {
-    writer.write(
-      constructChangedRows(
-        sparkSession,
-        createDataset(sparkSession, filteredTargetPlan),
-        remainDeletedRow = true,
-        pruneJoinColumns = true))
+    val rows = constructChangedRows(
+      sparkSession,
+      createDataset(sparkSession, filteredTargetPlan),
+      remainDeletedRow = true,
+      pruneJoinColumns = true)
+    val charKeys =
+      if (targetDeleteOutput.isEmpty) Set.empty[String] else charPrimaryKeysForWriteback(table)
+    val dataKeyGuard = charKeys.exists(key => !table.partitionKeys().contains(key))
+    val needsCharKeyCheck = (matchedActions ++ notMatchedBySourceActions).exists {
+      case PaimonUpdateAction(_, assignments) =>
+        dataKeyGuard || assignments.exists {
+          case Assignment(key: Attribute, value) =>
+            charKeys.contains(key.name) && !key.semanticEquals(value)
+          case _ => false
+        }
+      case _: DeleteAction => dataKeyGuard
+      case _ => false
+    }
+    val guardBeforeEvolution =
+      needsCharKeyCheck &&
+        OptionUtils.writeMergeSchemaEnabled() &&
+        table.schema() != table.schemaManager().latestOrThrow("Missing MERGE target schema.")
+    if (guardBeforeEvolution) {
+      // Evaluating the action projection can reject a row whose stored key cannot be preserved.
+      // Materialize this exact write input before publishing the evolved schema.
+      rows.persist()
+    }
+    try {
+      if (guardBeforeEvolution) {
+        rows.count()
+      }
+      SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(table, relation, sparkSession)
+      writer.write(rows)
+    } finally {
+      if (guardBeforeEvolution) {
+        rows.unpersist()
+      }
+    }
+  }
+
+  private def hasTargetWrite(actions: Seq[MergeAction]): Boolean = {
+    actions.exists {
+      case _: UpdateAction | _: DeleteAction => true
+      case _ => false
+    }
   }
 
   private def performMergeForNonPkTable(sparkSession: SparkSession): Seq[CommitMessage] = {
@@ -161,13 +200,6 @@ case class MergeIntoPaimonTable(
       // Files need to be read, but not rewritten
       val filePathsToRead = mutable.Set.empty[String]
 
-      def hasUpdate(actions: Seq[MergeAction]): Boolean = {
-        actions.exists {
-          case _: UpdateAction | _: DeleteAction => true
-          case _ => false
-        }
-      }
-
       // If there is filter, we need to output the __paimon__file_path metadata column explicitly.
       val targetDSWithFilePathCol = targetOnlyCondition.fold(targetDS) {
         condition =>
@@ -181,13 +213,13 @@ case class MergeIntoPaimonTable(
           "_left." + FILE_PATH_COLUMN)
       }
 
-      if (hasUpdate(matchedActions)) {
+      if (hasTargetWrite(matchedActions)) {
         filePathsToRewritten ++= findTouchedFiles0("inner")
       } else if (notMatchedActions.nonEmpty) {
         filePathsToRead ++= findTouchedFiles0("inner")
       }
 
-      if (hasUpdate(notMatchedBySourceActions)) {
+      if (hasTargetWrite(notMatchedBySourceActions)) {
         val noMatchedBySourceFilePaths = findTouchedFiles0("left_anti")
         filePathsToRewritten ++= noMatchedBySourceFilePaths
         filePathsToRead --= noMatchedBySourceFilePaths
@@ -293,13 +325,15 @@ case class MergeIntoPaimonTable(
       (null, null)
     }
 
+    val writeColumnCount =
+      if (targetDeleteOutput.nonEmpty) targetDeleteOutput.size else targetTable.output.size
     val targetOutput: Seq[Expression] = if (writeRowTracking) {
       filteredTargetPlan.output ++ Seq(rowIdAttr, sequenceNumberAttr)
     } else if (pruneJoinColumns) {
       // Templates span the full output schema; NULL-filled slots belong only to rows the processor
       // drops, or to DELETE rows, which force unpruned columns.
       val keptExprIds = targetJoinOutput.map(_.exprId).toSet
-      targetPlan.output.map {
+      targetPlan.output.take(writeColumnCount).map {
         attr => if (keptExprIds.contains(attr.exprId)) attr else Literal(null, attr.dataType)
       }
     } else {
@@ -318,7 +352,9 @@ case class MergeIntoPaimonTable(
           exprs :+ Literal(RowKind.UPDATE_AFTER.toByteValue)
         case DeleteAction(_) =>
           if (remainDeletedRow || deletionVectorEnabled) {
-            targetOutput :+ Literal(RowKind.DELETE.toByteValue)
+            val deleteOutput =
+              if (targetDeleteOutput.nonEmpty) targetDeleteOutput else targetOutput
+            deleteOutput :+ Literal(RowKind.DELETE.toByteValue)
           } else {
             // If RowKind = NOOP_ROW_KIND_VALUE, then these rows will be dropped in MergeIntoProcessor.processPartition by default.
             // If these rows still need to be remained, set MergeIntoProcessor.remainNoopRow true.
@@ -338,7 +374,7 @@ case class MergeIntoPaimonTable(
     val matchedOutputs = processMergeActions(matchedActions)
     val notMatchedBySourceOutputs = processMergeActions(notMatchedBySourceActions)
     val notMatchedOutputs = processMergeActions(notMatchedActions)
-    val outputFields = mutable.ArrayBuffer(targetTable.schema.fields: _*)
+    val outputFields = mutable.ArrayBuffer(targetTable.schema.fields.take(writeColumnCount): _*)
     if (writeRowTracking) {
       outputFields += PaimonMetadataColumn.ROW_ID.toStructField
       outputFields += PaimonMetadataColumn.SEQUENCE_NUMBER.toStructField

@@ -27,6 +27,7 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
+import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
@@ -36,6 +37,7 @@ import org.apache.paimon.index.vector.VectorIndexReader;
 import org.apache.paimon.index.vector.VectorSearchParams;
 import org.apache.paimon.index.vector.VectorSearchResult;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.types.ArrayType;
@@ -50,6 +52,8 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -65,6 +69,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.apache.paimon.predicate.VectorDistanceRange.atLeast;
+import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
+import static org.apache.paimon.predicate.VectorDistanceRange.closed;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -102,6 +109,161 @@ public class NativeVectorGlobalIndexTest {
         }
     }
 
+    @Test
+    public void testDistanceRangeUsesInclusiveBoundaryOffsetsAndAllowList() throws IOException {
+        Assumptions.assumeTrue(isNativeAvailable());
+        Options options = new Options();
+        options.setInteger("ivf-flat.dimension", 2);
+        options.setInteger("ivf-flat.nlist", 1);
+        options.setString("ivf-flat.metric", "l2");
+        Map<String, String> nativeOptions =
+                NativeVectorGlobalIndexerFactory.nativeOptions(
+                        vectorType, options, "ivf-flat", fieldName);
+        List<ResultEntry> files;
+        try (NativeVectorGlobalIndexWriter writer =
+                new NativeVectorGlobalIndexWriter(
+                        createFileWriter(indexPath), vectorType, nativeOptions, "ivf-flat")) {
+            writeVectors(writer, new float[][] {{0, 0}, {0.5f, 0}, {1, 0}, {0, 0}});
+            files = writer.finish();
+        }
+        try (GlobalIndexReader reader =
+                new OffsetGlobalIndexReader(
+                        new NativeVectorGlobalIndexReader(
+                                createFileReader(), toIOMetas(files), vectorType, executor),
+                        10,
+                        13)) {
+            RoaringNavigableMap64 allow = new RoaringNavigableMap64();
+            allow.add(9);
+            allow.add(10);
+            allow.add(11);
+            allow.add(12);
+            allow.add(14);
+            float[][] queries = {{0, 0}};
+            Map<Long, Float> hits = new HashMap<>();
+            BatchVectorRangeSearch.Consumer collect =
+                    (query, labels, scores) -> {
+                        assertThat(query).isZero();
+                        for (int i = 0; i < labels.length; i++) {
+                            assertThat(hits.put(labels[i], scores[i])).isNull();
+                        }
+                    };
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            queries, atMost(0.25), Collections.emptyMap(), allow),
+                                    collect))
+                    .isTrue();
+            assertThat(hits)
+                    .containsOnlyKeys(10L, 11L)
+                    .containsEntry(10L, 1F)
+                    .containsEntry(11L, 0.8F);
+            hits.clear();
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            queries,
+                                            atMost(Math.nextDown(0.25)),
+                                            Collections.emptyMap(),
+                                            allow),
+                                    collect))
+                    .isTrue();
+            assertThat(hits).containsOnlyKeys(10L);
+            hits.clear();
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            queries,
+                                            closed(0.25, 0.25),
+                                            Collections.emptyMap(),
+                                            allow),
+                                    collect))
+                    .isTrue();
+            assertThat(hits).containsOnlyKeys(11L);
+            hits.clear();
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            queries,
+                                            atLeast(Math.nextUp(0.25)),
+                                            Collections.emptyMap(),
+                                            allow),
+                                    collect))
+                    .isTrue();
+            assertThat(hits).containsOnlyKeys(12L);
+        }
+    }
+
+    @Test
+    public void testRawDistanceBandKeepsClampedEndpointsAndNegativeInnerProduct() {
+        assertThat(NativeVectorGlobalIndexReader.rawDistanceBand("l2", closed(0, 0)).rawLower())
+                .isNull();
+        assertThat(NativeVectorGlobalIndexReader.rawDistanceBand("l2", closed(0, 0)).rawUpper())
+                .isEqualTo(Float.MIN_VALUE);
+        assertThat(NativeVectorGlobalIndexReader.rawDistanceBand("cosine", closed(2, 2)).rawLower())
+                .isEqualTo(2F);
+        assertThat(NativeVectorGlobalIndexReader.rawDistanceBand("cosine", closed(2, 2)).rawUpper())
+                .isNull();
+        assertThat(
+                        NativeVectorGlobalIndexReader.rawDistanceBand(
+                                        "inner_product", atLeast(-0.25))
+                                .rawLower())
+                .isEqualTo(-0.25F);
+        assertThat(
+                        NativeVectorGlobalIndexReader.rawDistanceBand(
+                                "inner_product",
+                                closed(Math.nextDown(-0.25), Math.nextDown(-0.25))))
+                .isNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -10, 10})
+    public void testCosineRangeIncludesZeroDistanceForIdenticalDirection(int exponent)
+            throws IOException {
+        Assumptions.assumeTrue(isNativeAvailable());
+        float[] indexed = {1, 0, 4, 6};
+        List<ResultEntry> files = writeCosineIvfFlatIndex(new float[][] {indexed});
+        float[] query = new float[indexed.length];
+        for (int i = 0; i < indexed.length; i++) {
+            query[i] = Math.scalb(indexed[i], exponent);
+        }
+        List<Long> hits = new ArrayList<>();
+        try (GlobalIndexReader reader =
+                new NativeVectorGlobalIndexReader(
+                        createFileReader(), toIOMetas(files), vectorType, executor)) {
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            new float[][] {query},
+                                            closed(0, 0),
+                                            Collections.emptyMap(),
+                                            null),
+                                    (ordinal, rowIds, scores) -> {
+                                        assertThat(ordinal).isZero();
+                                        assertThat(rowIds).containsExactly(0L);
+                                        assertThat(scores).containsExactly(1.0F);
+                                        hits.add(rowIds[0]);
+                                    }))
+                    .isTrue();
+        }
+        assertThat(hits).containsExactly(0L);
+    }
+
+    private List<ResultEntry> writeCosineIvfFlatIndex(float[][] vectors) throws IOException {
+        Options options = new Options();
+        options.setInteger("ivf-flat.dimension", vectors[0].length);
+        options.setInteger("ivf-flat.nlist", 1);
+        options.setString("ivf-flat.metric", "cosine");
+        Map<String, String> nativeOptions =
+                NativeVectorGlobalIndexerFactory.nativeOptions(
+                        vectorType, options, "ivf-flat", fieldName);
+        try (NativeVectorGlobalIndexWriter writer =
+                new NativeVectorGlobalIndexWriter(
+                        createFileWriter(indexPath), vectorType, nativeOptions, "ivf-flat")) {
+            writeVectors(writer, vectors);
+            return writer.finish();
+        }
+    }
+
     @BeforeEach
     public void setup() {
         fileIO = new LocalFileIO();
@@ -121,6 +283,40 @@ public class NativeVectorGlobalIndexTest {
     }
 
     // =================== Tests that do NOT need native library =====================
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testEmptyRowIdFilterSkipsVectorIndexFile(boolean batch) throws IOException {
+        // Fail if the reader submits a search task for the excluded shard.
+        executor.shutdown();
+        GlobalIndexIOMeta meta =
+                new GlobalIndexIOMeta(new Path(indexPath, "index"), 100L, 1L, null);
+        GlobalIndexFileReader fileReader =
+                ignored -> {
+                    throw new AssertionError("The index file should not be opened");
+                };
+        RoaringNavigableMap64 filter = new RoaringNavigableMap64();
+        filter.add(0L);
+        try (GlobalIndexReader reader =
+                new OffsetGlobalIndexReader(
+                        new NativeVectorGlobalIndexReader(
+                                fileReader, Collections.singletonList(meta), vectorType, executor),
+                        2L,
+                        2L)) {
+            float[] vector = {1.0f, 0.0f};
+            if (batch) {
+                BatchVectorSearch search =
+                        new BatchVectorSearch(new float[][] {vector, vector}, 1, fieldName)
+                                .withIncludeRowIds(filter);
+                assertThat(reader.visitBatchVectorSearch(search).join())
+                        .containsExactly(Optional.empty(), Optional.empty());
+            } else {
+                VectorSearch search =
+                        new VectorSearch(vector, 1, fieldName).withIncludeRowIds(filter);
+                assertThat(reader.visitVectorSearch(search).join()).isEmpty();
+            }
+        }
+    }
 
     @Test
     public void testMultiVectorArrayRequiresExplicitBuildDimension() {

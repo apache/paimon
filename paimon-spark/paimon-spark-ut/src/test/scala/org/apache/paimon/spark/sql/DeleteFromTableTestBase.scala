@@ -20,7 +20,7 @@ package org.apache.paimon.spark.sql
 
 import org.apache.paimon.{CoreOptions, Snapshot}
 import org.apache.paimon.CoreOptions.MergeEngine
-import org.apache.paimon.data.GenericRow
+import org.apache.paimon.data.{BinaryString, GenericRow}
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.catalyst.analysis.Delete
 import org.apache.paimon.types.RowKind
@@ -106,6 +106,127 @@ abstract class DeleteFromTableTestBase extends PaimonSparkTestBase {
           sql("DELETE FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.c)")
           checkAnswer(sql("SELECT id, c, b FROM t ORDER BY id"), Seq(Row(3, "c  ", 30)))
         }
+    }
+  }
+
+  for (format <- Seq("orc", "parquet")) {
+    test(s"Paimon Delete: file rewrite verifies the original CHAR key in $format") {
+      assume(gteqSpark3_4)
+      withTable("char_target") {
+        withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+          sql(s"""
+                 |CREATE TABLE char_target (k CHAR(3), p CHAR(3), v INT) PARTITIONED BY (p)
+                 |TBLPROPERTIES ('primary-key' = 'p,k', 'bucket' = '1', 'file.format' = '$format',
+                 |'merge-engine' = 'partial-update')
+                 |""".stripMargin)
+          writeWithJavaApi(
+            "char_target",
+            GenericRow.of(
+              BinaryString.fromString("a  "),
+              BinaryString.fromString("x"),
+              Int.box(10)),
+            GenericRow.of(BinaryString.fromString("b  "), BinaryString.fromString("x"), Int.box(20))
+          )
+
+          val delete = "DELETE FROM char_target WHERE p = 'x' AND v = 10"
+          if (format == "orc") {
+            val snapshotId = loadTable("char_target").snapshotManager().latestSnapshotId()
+            assertThatThrownBy(() => sql(delete).collect())
+              .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+            assertThat(loadTable("char_target").snapshotManager().latestSnapshotId())
+              .isEqualTo(snapshotId)
+            checkAnswer(
+              sql("SELECT k, p, v FROM char_target"),
+              Seq(Row("a  ", "x  ", 10), Row("b  ", "x  ", 20)))
+          } else {
+            sql(delete)
+            withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+              checkAnswer(sql("SELECT k, p, v FROM char_target"), Row("b  ", "x", 20))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("Paimon Delete: row-level CHAR partition predicates match SELECT") {
+    assume(gteqSpark3_4)
+    withTable("t") {
+      withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+        sql("""
+              |CREATE TABLE t (id INT, p CHAR(3), v INT) PARTITIONED BY (p)
+              |TBLPROPERTIES ('primary-key' = 'id,p', 'bucket' = '1', 'file.format' = 'parquet')
+              |""".stripMargin)
+        writeWithJavaApi(
+          "t",
+          GenericRow.of(1, BinaryString.fromString("x"), 10),
+          GenericRow.of(2, BinaryString.fromString("y"), 20))
+
+        val nonMatching = "id = 1 AND length(p) = 1"
+        checkAnswer(sql(s"SELECT id FROM t WHERE $nonMatching"), Seq.empty)
+        sql(s"DELETE FROM t WHERE $nonMatching")
+        checkAnswer(sql("SELECT id FROM t"), Seq(Row(1), Row(2)))
+
+        val matching = "id = 1 AND length(p) = 3"
+        checkAnswer(sql(s"SELECT id FROM t WHERE $matching"), Row(1))
+        sql(s"DELETE FROM t WHERE $matching")
+        checkAnswer(sql("SELECT id FROM t"), Row(2))
+      }
+    }
+  }
+
+  test("Paimon Delete: CHAR partition value stored without padding is read padded") {
+    // Paimon's Java API stores a CHAR value as given; Spark pads it on read since 3.4, and the
+    // DELETE must see the same value as a SELECT.
+    assume(gteqSpark3_4)
+    Seq(
+      "'primary-key' = 'id,p', 'bucket' = '1'",
+      "'bucket' = '-1'",
+      "'bucket' = '-1', 'deletion-vectors.enabled' = 'true'"
+    ).foreach {
+      props =>
+        withTable("t") {
+          sql(
+            s"CREATE TABLE t (id INT, p CHAR(3), v INT) PARTITIONED BY (p) TBLPROPERTIES ($props)")
+          writeWithJavaApi(
+            "t",
+            GenericRow.of(1, BinaryString.fromString("x"), 10),
+            GenericRow.of(2, BinaryString.fromString("y"), 20))
+          checkAnswer(sql("SELECT id FROM t WHERE length(p) = 3"), Seq(Row(1), Row(2)))
+
+          // Only partition columns: truncates the partitions whose padded value matches.
+          val delete = "DELETE FROM t WHERE length(p) = 1 OR p = 'x'"
+          val plan = sql(s"EXPLAIN $delete").collect().map(_.getString(0)).mkString("\n")
+          assert(plan.contains("TruncatePaimonTableWithFilter"), plan)
+          sql(delete)
+          checkAnswer(sql("SELECT id, p, v FROM t"), Seq(Row(2, "y  ", 20)))
+        }
+    }
+  }
+
+  test("Paimon Delete: ANSI partition conditions read only visible rows when conversion fails") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+      withTable("t") {
+        sql("""CREATE TABLE t (id INT, p CHAR(3), q STRING) PARTITIONED BY (p, q)
+              |TBLPROPERTIES ('primary-key' = 'id,p,q', 'bucket' = '1',
+              |'manifest.merge-min-count' = '1000')""".stripMargin)
+        sql("INSERT INTO t VALUES (1, 'x', 'bad'), (2, 'x', '12')")
+        sql("DELETE FROM t WHERE q = 'bad'")
+
+        val stringCondition = "CAST(regexp_extract(q, '(.*)', 1) AS INT) = 12"
+        checkAnswer(sql(s"SELECT id FROM t WHERE $stringCondition"), Seq(Row(2)))
+        sql(s"DELETE FROM t WHERE $stringCondition")
+        checkAnswer(sql("SELECT id FROM t"), Seq.empty)
+
+        // A row-level delete can leave files in a partition with no visible rows.
+        sql("INSERT INTO t VALUES (3, 'bad', 'q'), (4, '12', 'q')")
+        sql("DELETE FROM t WHERE id = 3")
+        val charCondition = "CAST(p AS INT) = 12"
+        checkAnswer(sql(s"SELECT id FROM t WHERE $charCondition"), Seq(Row(4)))
+        sql(s"DELETE FROM t WHERE $charCondition")
+        checkAnswer(sql("SELECT id FROM t"), Seq.empty)
+      }
     }
   }
 

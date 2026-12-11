@@ -131,6 +131,8 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     TypeUtils.withMissingFields(tableRowType, readTableRowType, partitionFields.asJava)
   }
 
+  private lazy val charKeyBucketColumn = PaimonMetadataColumn.charKeyBucketColumn(table)
+
   lazy val readBuilder: ReadBuilder = {
     val _readBuilder = table.newReadBuilder().withReadType(readRowTypeWithPartitions)
     if (pushedPartitionFilters.nonEmpty) {
@@ -154,7 +156,13 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     val dataFields = SparkTypeUtils.fromPaimonRowType(readTableRowType).fields.map {
       field => field.copy(nullable = requiredSchema(field.name).nullable)
     }
-    val _readSchema = StructType(dataFields ++ metadataFields)
+    val actualMetadata = metadataFields.map {
+      // The reader emits both split values even when Spark requests one struct field.
+      case field if field.name == charKeyBucketColumn.name =>
+        field.copy(dataType = charKeyBucketColumn.dataType)
+      case field => field
+    }
+    val _readSchema = StructType(dataFields ++ actualMetadata)
     if (!_readSchema.equals(requiredSchema)) {
       logInfo(
         s"Actual readSchema: ${_readSchema} is not equal to spark pushed requiredSchema: $requiredSchema")
@@ -164,6 +172,7 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
 
   override def toBatch: Batch = {
     val metadataColumns = metadataFields.map {
+      case field if field.name == charKeyBucketColumn.name => charKeyBucketColumn
       case field if field.name == PARTITION_COLUMN =>
         // Preserve nested column pruning in both the output struct and its read dependencies.
         PaimonMetadataColumn.PARTITION(field.dataType)

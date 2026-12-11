@@ -80,15 +80,14 @@ trait PaimonRowLevelCommand
 
   protected def findCandidateDataSplits(
       condition: Expression,
-      relation: DataSourceV2Relation,
-      useRowLevelOnly: Boolean = false): Seq[DataSplit] = {
+      relation: DataSourceV2Relation): Seq[DataSplit] = {
     // low level snapshot reader, it can not be affected by 'scan.mode'
     val snapshotReader = table.newSnapshotReader()
     // dropStats after filter push down
     if (table.coreOptions().manifestDeleteFileDropStats()) {
       snapshotReader.dropStats()
     }
-    if (condition != TrueLiteral && !useRowLevelOnly) {
+    if (condition != TrueLiteral) {
       val filter =
         convertConditionToPaimonPredicate(
           condition,

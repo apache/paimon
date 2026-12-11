@@ -19,24 +19,30 @@
 package org.apache.paimon.spark.catalyst.optimizer
 
 import org.apache.paimon.partition.PartitionPredicate
+import org.apache.paimon.spark.SparkTypeUtils
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.catalyst.plans.logical.TruncatePaimonTableWithFilter
 import org.apache.paimon.spark.commands.DeleteFromPaimonTableCommand
 import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.types.RowType
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{execution, PaimonSparkSession, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.Resolver
-import org.apache.spark.sql.catalyst.expressions.{Expression, In, InSubquery, Literal, ScalarSubquery, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Expression, In, InSubquery, Literal, PythonUDF, ScalarSubquery, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
+import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
+import org.apache.spark.sql.catalyst.filter.SparkCatalystPartitionPredicate
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.util.CharVarcharCodegenUtils
 import org.apache.spark.sql.execution.ExecSubqueryExpression
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.types.BooleanType
 
 import scala.collection.JavaConverters._
+import scala.util.control.NonFatal
 
 /**
  * Similar to spark `OptimizeMetadataOnlyDeleteFromTable`. The reasons why Paimon Table does not
@@ -58,7 +64,7 @@ case class OptimizeMetadataOnlyDeleteFromPaimonTable(spark: SparkSession)
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
     plan.transform {
-      case d @ DeleteFromPaimonTableCommand(r: DataSourceV2Relation, table, condition, _) =>
+      case d @ DeleteFromPaimonTableCommand(r: DataSourceV2Relation, table, condition) =>
         if (isTruncateTable(table, condition)) {
           TruncatePaimonTableWithFilter(table, None)
         } else if (isTruncatePartition(table, condition)) {
@@ -96,17 +102,54 @@ case class OptimizeMetadataOnlyDeleteFromPaimonTable(spark: SparkSession)
     try {
       val partitionRowType = table.schema().logicalPartitionType()
       // For those delete conditions with subqueries that only contain partition columns, we can eval them in advance.
-      val finalCondiction = if (SubqueryExpression.hasSubquery(condition)) {
+      val finalCondition = if (SubqueryExpression.hasSubquery(condition)) {
         evalSubquery(condition)
       } else {
         condition
       }
-      convertConditionToPaimonPredicate(finalCondiction, relation.output, partitionRowType) match {
-        case Some(p) => Some(PartitionPredicate.fromPredicate(partitionRowType, p))
-        case None => None
+      def nativePredicate(expr: Expression): Option[PartitionPredicate] = {
+        try {
+          convertConditionToPaimonPredicate(expr, relation.output, partitionRowType)
+            .map(PartitionPredicate.fromPredicate(partitionRowType, _))
+        } catch {
+          case NonFatal(_) => None
+        }
       }
+      nativePredicate(finalCondition).orElse(
+        catalystPartitionPredicate(finalCondition, partitionRowType, nativePredicate))
     } catch {
       case _: Throwable => None
+    }
+  }
+
+  /**
+   * Since Spark 3.4 a condition on a CHAR partition column reads it through `readSidePadding`,
+   * which has no Paimon predicate. Recover the truncate path only when padding prevented native
+   * translation. Evaluate the original padded expression when matching partition values.
+   */
+  private def catalystPartitionPredicate(
+      condition: Expression,
+      partitionRowType: RowType,
+      nativePredicate: Expression => Option[PartitionPredicate]): Option[PartitionPredicate] = {
+    if (
+      SparkTypeUtils.containsCharType(partitionRowType) && condition.deterministic &&
+      !SubqueryExpression.hasSubquery(condition) && !condition.exists(_.isInstanceOf[PythonUDF])
+    ) {
+      val withoutPadding = condition.transformDown {
+        case padding: StaticInvoke
+            if padding.staticObject == classOf[CharVarcharCodegenUtils] &&
+              padding.functionName == "readSidePadding" =>
+          padding.arguments.head
+      }
+      if (withoutPadding.fastEquals(condition)) {
+        None
+      } else {
+        nativePredicate(withoutPadding).map {
+          _ => SparkCatalystPartitionPredicate(Seq(condition), partitionRowType)
+        }
+      }
+    } else {
+      None
     }
   }
 

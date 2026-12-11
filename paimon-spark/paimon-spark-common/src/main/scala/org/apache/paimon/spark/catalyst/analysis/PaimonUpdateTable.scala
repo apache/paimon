@@ -18,14 +18,18 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
+import org.apache.paimon.spark.catalyst.analysis.RowLevelHelper.{charKeyCheck, requireCharKey}
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.{UpdatePaimonDataEvolutionTableCommand, UpdatePaimonTableCommand}
+import org.apache.paimon.spark.schema.PaimonMetadataColumn.charPrimaryKeysForWriteback
 import org.apache.paimon.table.FileStoreTable
 
+import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, LogicalPlan, UpdateTable}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 
 import scala.collection.JavaConverters._
@@ -54,39 +58,16 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
                 throw new RuntimeException("Can't update the primary key column.")
               }
 
-              // Align against `u.table.output`: for a CHAR column the analyzer adds a
+              // Align against `u.table.output`: for CHAR/VARCHAR columns the analyzer adds a
               // `readSidePadding` Project whose output has different exprIds than `relation`, and
               // the parsed assignment keys reference the Project's attributes. Order matches
               // `relation.output` 1:1, so the subsequent zip stays correct.
-              val alignedAssignments = PaimonAssignmentUtils.alignUpdateAssignments(
+              lazy val alignedAssignments = PaimonAssignmentUtils.alignUpdateAssignments(
                 u.table.output,
                 assignments,
                 fromStar = false,
                 mergeSchemaEnabled = false)
-              val alignedUpdateTable = u.copy(assignments = alignedAssignments)
-
-              // The V1 commands plan on `relation` directly, without that Project, so the aligned
-              // values and the condition must reference `relation.output`: an attribute of the
-              // padding Project (an untouched CHAR column, or a CHAR column read by the condition
-              // or an assignment value) would otherwise be unresolvable there. What the statement
-              // reads is padded as a SELECT pads it; unassigned columns keep their stored values.
-              val padded =
-                readSidePaddedColumns(u.table, relation, paimonTable.partitionKeys().asScala.toSeq)
-              val v1Assignments =
-                if (padded.isEmpty) {
-                  alignedAssignments
-                } else {
-                  PaimonAssignmentUtils.alignUpdateAssignments(
-                    u.table.output,
-                    assignments.map(a => a.copy(value = padReads(padded)(a.value))),
-                    fromStar = false,
-                    mergeSchemaEnabled = false)
-                }
-              val toRelationAttributes = relationAttributeRewriter(u.table.output, relation.output)
-              val alignedExpressions =
-                v1Assignments.map(a => toRelationAttributes(a.value)).zip(relation.output)
-              val v1Condition =
-                toRelationAttributes(padReads(padded)(condition.getOrElse(TrueLiteral)))
+              lazy val alignedUpdateTable = u.copy(assignments = alignedAssignments)
               val dataEvolutionEnabled = paimonTable.coreOptions().dataEvolutionEnabled()
 
               if (dataEvolutionEnabled) {
@@ -117,14 +98,35 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
                 v2UpdateTable.setTagValue(ALIGNED, true)
                 v2UpdateTable
               } else {
-                if (dataEvolutionEnabled) {
-                  UpdatePaimonDataEvolutionTableCommand(
-                    relation,
-                    table,
-                    v1Condition,
-                    alignedExpressions)
+                // V1 commands plan on the relation below the padding Project, so their
+                // expressions must reference the relation's attributes.
+                val toRelationAttributes =
+                  relationAttributeRewriter(u.table.output, relation.output)
+                val charKeys =
+                  if (dataEvolutionEnabled) Set.empty[String]
+                  else charPrimaryKeysForWriteback(paimonTable)
+                if (charKeys.nonEmpty) {
+                  preserveCharKeys(u, relation, paimonTable, charKeys, toRelationAttributes)
                 } else {
-                  UpdatePaimonTableCommand(relation, paimonTable, v1Condition, alignedExpressions)
+                  val padded = readSidePaddedColumns(u.table, relation)
+                  val pad = padReads(padded) _
+                  val v1Assignments = if (padded.isEmpty) {
+                    alignedAssignments
+                  } else {
+                    PaimonAssignmentUtils.alignUpdateAssignments(
+                      u.table.output,
+                      assignments.map(a => a.copy(value = pad(a.value))),
+                      fromStar = false,
+                      mergeSchemaEnabled = false)
+                  }
+                  val expressions =
+                    v1Assignments.map(a => toRelationAttributes(a.value)).zip(relation.output)
+                  val v1Condition = toRelationAttributes(pad(condition.getOrElse(TrueLiteral)))
+                  if (dataEvolutionEnabled) {
+                    UpdatePaimonDataEvolutionTableCommand(relation, table, v1Condition, expressions)
+                  } else {
+                    UpdatePaimonTableCommand(relation, paimonTable, v1Condition, expressions)
+                  }
                 }
               }
 
@@ -133,5 +135,46 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
           }
       }
     }
+  }
+
+  private def preserveCharKeys(
+      update: UpdateTable,
+      relation: DataSourceV2Relation,
+      table: FileStoreTable,
+      charKeys: Set[String],
+      toRelation: Expression => Expression): UpdatePaimonTableCommand = {
+    val padded = readSidePaddedColumns(update.table, relation)
+    val partitions = table.partitionKeys().asScala.toSet
+    val dataKeys = charKeys -- partitions
+    val (scan, keyCheck) =
+      if (dataKeys.nonEmpty) charKeyCheck(relation, table)
+      else (relation, TrueLiteral)
+    val pad = padReads(padded) _
+    val assignments = update.assignments.map(a => a.copy(value = pad(a.value)))
+    val aligned = PaimonAssignmentUtils.alignUpdateAssignments(
+      update.table.output,
+      assignments,
+      fromStar = false,
+      mergeSchemaEnabled = false)
+    val expressions = aligned.zip(relation.output).map {
+      case (assignment, attr) =>
+        val value = if (dataKeys.contains(attr.name)) {
+          // UPDATE validation has already ruled out changing primary keys. Read the key as
+          // stored so both the write key and its bucket match the row read by the scan.
+          requireCharKey(keyCheck, attr)
+        } else if (
+          charKeys.contains(attr.name) || assignment.key.semanticEquals(assignment.value)
+        ) {
+          attr
+        } else {
+          toRelation(assignment.value)
+        }
+        (value, attr)
+    }
+    UpdatePaimonTableCommand(
+      scan,
+      table,
+      toRelation(padScanCondition(update.condition.getOrElse(TrueLiteral), padded, partitions)),
+      expressions)
   }
 }

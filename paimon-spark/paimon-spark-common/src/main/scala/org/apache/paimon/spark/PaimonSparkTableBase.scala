@@ -30,6 +30,7 @@ import org.apache.paimon.spark.write.{PaimonV2WriteBuilder, PaimonWriteBuilder}
 import org.apache.paimon.table.{CatalogTableType, Table, _}
 import org.apache.paimon.table.BucketMode.{BUCKET_UNAWARE, HASH_FIXED, POSTPONE_MODE}
 
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{Table => SparkCatalogTable, _}
 import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, WriteBuilder}
@@ -138,12 +139,15 @@ abstract class PaimonSparkTableBase(val table: Table)
   }
 
   override def metadataColumns: Array[MetadataColumn] = {
-    val rawPartitionType = SparkTypeUtils.toSparkPartitionType(table)
+    // Spark resolves the partition metadata struct as an output column, which cannot expose
+    // raw CHAR/VARCHAR types even when a command only requests a different metadata column.
+    val partitionSchema = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+      SparkTypeUtils.toSparkPartitionType(table))
     val partitionType =
       if (coreOptions.queryAuthEnabled()) {
-        StructType(rawPartitionType.fields.map(_.copy(nullable = true)))
+        StructType(partitionSchema.fields.map(_.copy(nullable = true)))
       } else {
-        rawPartitionType
+        partitionSchema
       }
 
     val _metadataColumns = ArrayBuffer[MetadataColumn]()
@@ -182,6 +186,13 @@ abstract class PaimonSparkTableBase(val table: Table)
         PaimonMetadataColumn.PARTITION(partitionType),
         PaimonMetadataColumn.BUCKET
       ))
+    table match {
+      case storeTable: FileStoreTable
+          if !PostponeMergeOnRead.usesCustomSource(storeTable) &&
+            PaimonMetadataColumn.charPrimaryKeysForWriteback(storeTable).nonEmpty =>
+        _metadataColumns.append(PaimonMetadataColumn.charKeyBucketColumn(storeTable))
+      case _ =>
+    }
 
     _metadataColumns.toArray
   }
@@ -224,25 +235,34 @@ abstract class PaimonSparkTableBase(val table: Table)
 
 object PaimonSparkTableBase {
 
-  /** Bind the operation's switch before Spark selects write capabilities and a writer. */
+  /** Bind the operation's write options before Spark plans the write. */
   def withWriteOptions(
       table: SparkCatalogTable,
       options: JMap[String, String]): SparkCatalogTable = {
-    val key = SparkConnectorOptions.USE_V2_WRITE.key()
-    Option(new CaseInsensitiveStringMap(options).get(key)) match {
-      case Some(value) =>
-        table match {
-          case target: SparkTable if target.getTable.options().get(key) != value =>
-            SparkTable.of(target.getTable.copy(Collections.singletonMap(key, value)))
-          case staged: RollbackStagedTable =>
-            val updated = withWriteOptions(staged.wrappedTable(), options)
-            if (updated ne staged.wrappedTable()) {
-              staged.replaceWrappedTable(updated)
-            }
-            staged
-          case _ => table
+    if (options.isEmpty) return table
+
+    table match {
+      case target: SparkTable =>
+        val writeOptions = new CaseInsensitiveStringMap(options)
+        val overrides = new JHashMap[String, String]()
+        val keys =
+          Seq(
+            SparkConnectorOptions.USE_V2_WRITE.key(),
+            SparkConnectorOptions.SINK_PARALLELISM.key())
+        for (key <- keys) {
+          val value = writeOptions.get(key)
+          if (value != null && value != target.getTable.options().get(key)) {
+            overrides.put(key, value)
+          }
         }
-      case None => table
+        if (overrides.isEmpty) target else SparkTable.of(target.getTable.copy(overrides))
+      case staged: RollbackStagedTable =>
+        val updated = withWriteOptions(staged.wrappedTable(), options)
+        if (updated ne staged.wrappedTable()) {
+          staged.replaceWrappedTable(updated)
+        }
+        staged
+      case _ => table
     }
   }
 }

@@ -18,13 +18,16 @@
 
 package org.apache.paimon.spark.schema
 
-import org.apache.paimon.spark.SparkTypeUtils
-import org.apache.paimon.table.SpecialFields
+import org.apache.paimon.spark.{PostponeMergeOnRead, SparkTypeUtils}
+import org.apache.paimon.table.{BucketMode, FileStoreTable, SpecialFields, Table}
 import org.apache.paimon.types.DataField
+import org.apache.paimon.types.DataTypeRoot.CHAR
 
 import org.apache.spark.sql.Column
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.types.{DataType, FloatType, IntegerType, LongType, StringType, StructField, StructType}
+
+import scala.collection.JavaConverters._
 
 case class PaimonMetadataColumn(
     id: Int,
@@ -33,7 +36,8 @@ case class PaimonMetadataColumn(
     preserveOnDelete: Boolean = true,
     preserveOnUpdate: Boolean = true,
     preserveOnReinsert: Boolean = false,
-    nullable: Boolean = true)
+    nullable: Boolean = true,
+    allowMixedCharKeyRows: Boolean = false)
   extends PaimonMetadataColumnBase {
 
   // Only affects the Spark `MetadataColumn` capability (thus the relation's metadata output and
@@ -61,6 +65,7 @@ object PaimonMetadataColumn {
   val FILE_PATH_COLUMN = "__paimon_file_path"
   val PARTITION_COLUMN = "__paimon_partition"
   val BUCKET_COLUMN = "__paimon_bucket"
+  val CHAR_KEY_BUCKET_COLUMN = "__paimon_char_key_bucket"
   val ROW_ID_COLUMN: String = SpecialFields.ROW_ID.name()
   val SEQUENCE_NUMBER_COLUMN: String = SpecialFields.SEQUENCE_NUMBER.name()
   val SEARCH_SCORE_COLUMN: String = "__paimon_search_score"
@@ -75,6 +80,7 @@ object PaimonMetadataColumn {
     FILE_PATH_COLUMN,
     PARTITION_COLUMN,
     BUCKET_COLUMN,
+    CHAR_KEY_BUCKET_COLUMN,
     ROW_ID_COLUMN,
     SEQUENCE_NUMBER_COLUMN,
     SEARCH_SCORE_COLUMN
@@ -89,6 +95,11 @@ object PaimonMetadataColumn {
   }
   val BUCKET: PaimonMetadataColumn =
     PaimonMetadataColumn(Int.MaxValue - 103, BUCKET_COLUMN, IntegerType)
+  val CHAR_KEY_BUCKET: PaimonMetadataColumn =
+    PaimonMetadataColumn(
+      Int.MaxValue - 107,
+      CHAR_KEY_BUCKET_COLUMN,
+      new StructType().add("bucket", IntegerType).add("totalBuckets", IntegerType))
   val ROW_ID: PaimonMetadataColumn =
     PaimonMetadataColumn(Int.MaxValue - 104, ROW_ID_COLUMN, LongType)
   val SEQUENCE_NUMBER: PaimonMetadataColumn =
@@ -116,5 +127,39 @@ object PaimonMetadataColumn {
       case _ =>
         throw new IllegalArgumentException(s"$metadataColumn metadata column is not supported.")
     }
+  }
+
+  private[spark] def charKeyBucketColumn(table: Table): PaimonMetadataColumn = {
+    val fields = table.rowType().getFieldNames.asScala
+    val name = Iterator
+      .iterate(CHAR_KEY_BUCKET_COLUMN)(_ + "_")
+      .find(candidate => !fields.exists(_.equalsIgnoreCase(candidate)))
+      .get
+    val canVerifyBucket = table match {
+      case fileStore: FileStoreTable =>
+        fileStore.bucketMode() == BucketMode.HASH_FIXED ||
+        fileStore.bucketMode() == BucketMode.POSTPONE_MODE
+      case _ => false
+    }
+    CHAR_KEY_BUCKET.copy(name = name, allowMixedCharKeyRows = canVerifyBucket)
+  }
+
+  def charPrimaryKeysForWriteback(table: FileStoreTable): Set[String] = {
+    val options = table.coreOptions()
+    val charKeys = table
+      .schema()
+      .logicalPrimaryKeysType()
+      .getFields
+      .asScala
+      .filter(_.`type`().getTypeRoot == CHAR)
+      .map(_.name())
+      .toSet
+    val usesParquet = !PostponeMergeOnRead.usesCustomSource(table) &&
+      options.formatType() == "parquet" &&
+      options.fileFormatPerLevel().values().asScala.forall(_ == "parquet")
+    // Partition values retain their exact spelling in metadata. A padded partition predicate can
+    // also reach rows with CHAR data keys, which must pass the per-split check before writeback.
+    if (usesParquet || table.partitionKeys().asScala.exists(charKeys.contains)) charKeys
+    else Set.empty
   }
 }

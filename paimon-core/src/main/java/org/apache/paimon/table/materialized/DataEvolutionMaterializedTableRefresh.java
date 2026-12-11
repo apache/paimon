@@ -674,11 +674,11 @@ public final class DataEvolutionMaterializedTableRefresh {
     }
 
     static void validateReadScope(FileStoreTable table, String role) {
+        validateReadOptions(table.coreOptions(), role);
         checkArgument(
                 table instanceof AppendOnlyFileStoreTable,
-                "The materialized table %s must read a single branch.",
+                "The materialized table %s must be an append-only table.",
                 role);
-        validateReadOptions(table.coreOptions(), role);
     }
 
     static void validateSource(FileStoreTable source, FileStoreTable target) {
@@ -762,8 +762,10 @@ public final class DataEvolutionMaterializedTableRefresh {
 
     static FileStoreTable atSnapshot(FileStoreTable table, Snapshot snapshot) {
         // Pin the data, keeping the schema that the current table exposes to its readers.
+        // Internal streaming scanners otherwise take precedence over the pinned snapshot.
         return table.copyWithoutTimeTravel(
                 new Options()
+                        .set(CoreOptions.STREAM_SCAN_MODE, CoreOptions.StreamScanMode.NONE)
                         .set(CoreOptions.SCAN_MODE, CoreOptions.StartupMode.FROM_SNAPSHOT)
                         .set(CoreOptions.SCAN_SNAPSHOT_ID, snapshot.id())
                         .set(

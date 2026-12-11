@@ -34,14 +34,30 @@ public interface GlobalIndexKeyExtractor extends Serializable {
     /** Emits normalized keys. Implementations may ignore null source values and null elements. */
     void extract(@Nullable Object sourceValue, KeyConsumer consumer) throws IOException;
 
+    /** Converts a sorted key to the input accepted by the index file writer. */
+    @Nullable
+    default Object toWriterKey(@Nullable Object sortedKey) {
+        return sortedKey;
+    }
+
     /** Whether extraction emits exactly the source value, including null. */
     default boolean isIdentity() {
         return false;
     }
 
+    /** Whether to sort the keys within row-ID shards. */
+    default boolean localSort() {
+        return false;
+    }
+
     /** Creates an extractor which emits exactly one key for every source value, including null. */
     static GlobalIndexKeyExtractor identity(DataType keyType) {
-        return new IdentityKeyExtractor(keyType);
+        return identity(keyType, false);
+    }
+
+    /** Creates an identity extractor with the specified sort mode. */
+    static GlobalIndexKeyExtractor identity(DataType keyType, boolean localSort) {
+        return new IdentityKeyExtractor(keyType, localSort);
     }
 
     /** Identity extraction for scalar sorted indexes. */
@@ -50,9 +66,11 @@ public interface GlobalIndexKeyExtractor extends Serializable {
         private static final long serialVersionUID = 1L;
 
         private final DataType keyType;
+        private final boolean localSort;
 
-        private IdentityKeyExtractor(DataType keyType) {
+        private IdentityKeyExtractor(DataType keyType, boolean localSort) {
             this.keyType = keyType;
+            this.localSort = localSort;
         }
 
         @Override
@@ -68,6 +86,11 @@ public interface GlobalIndexKeyExtractor extends Serializable {
         @Override
         public boolean isIdentity() {
             return true;
+        }
+
+        @Override
+        public boolean localSort() {
+            return localSort;
         }
     }
 

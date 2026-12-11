@@ -21,12 +21,8 @@ package org.apache.paimon.spark.catalyst.analysis
 import org.apache.paimon.spark.commands.DeleteFromPaimonTableCommand
 import org.apache.paimon.table.FileStoreTable
 
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, DeleteFromTable, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.types.CharType
-
-import scala.collection.JavaConverters._
 
 object PaimonDeleteTable extends Rule[LogicalPlan] with RowLevelHelper {
 
@@ -58,17 +54,10 @@ object PaimonDeleteTable extends Rule[LogicalPlan] with RowLevelHelper {
               }
               // The command plans on `relation`; for a CHAR column the condition references the
               // `readSidePadding` Project over it. The column is read padded, as a SELECT reads it.
-              // But when a non-partition condition triggers the row-level path, the partition filter
-              // pushdown uses the stored (unpadded) value, which differs from SELECT's padded read.
-              // Skip partition filter pushdown to keep them consistent.
-              val partitionKeys = paimonTable.partitionKeys().asScala.toSeq
-              val padded =
-                readSidePaddedColumns(d.table, relation, partitionKeys)
+              val padded = readSidePaddedColumns(d.table, relation)
               val v1Condition = relationAttributeRewriter(d.table.output, relation.output)(
                 padReads(padded)(condition))
-              val useRowLevelOnly =
-                hasCharVarcharPartitionCondition(d.table, relation, partitionKeys, condition)
-              DeleteFromPaimonTableCommand(relation, paimonTable, v1Condition, useRowLevelOnly)
+              DeleteFromPaimonTableCommand(relation, paimonTable, v1Condition)
 
             case _ =>
               throw new RuntimeException("Delete Operation is only supported for FileStoreTable.")
