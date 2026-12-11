@@ -26,7 +26,7 @@ from typing import Callable, Dict, List, Optional, Set, Union, TYPE_CHECKING
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.read_builder import ReadBuilder, _normalize_filter
+from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import DataField
 
@@ -67,8 +67,8 @@ class StreamReadBuilder:
         Strings are parsed against the table schema, as in
         :meth:`pypaimon.read.read_builder.ReadBuilder.with_filter`.
         """
-        self._predicate = _normalize_filter(predicate, self.table.fields)
-        self._read_builder.with_filter(self._predicate)
+        self._read_builder.with_filter(predicate)
+        self._predicate = self._read_builder._predicate
         return self
 
     def with_projection(

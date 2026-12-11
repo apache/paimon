@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Sequence, Union, TYPE_CHECKING
 
 import pyarrow
 
-from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimestampLiterals, _unwrap_encoded_scalar
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.read.explain import ExplainResult
@@ -84,11 +84,30 @@ def _normalize_sql_literals(expression: str) -> str:
     return ''.join(normalized)
 
 
-def _normalize_filter(predicate: Union[str, Predicate], fields: List[DataField]) -> Optional[Predicate]:
-    """Parse a SQL-like WHERE string into a Predicate; pass a Predicate through."""
-    if isinstance(predicate, str):
-        return parse_where_clause(predicate, fields)
-    return predicate
+def _normalize_scalar_literals(predicate: Optional[Predicate]) -> Optional[Predicate]:
+    """Prepare Arrow literals once for both scan planning and row filtering."""
+    if predicate is None or not predicate.literals or isinstance(predicate.literals, TimestampLiterals):
+        return predicate
+    literals = predicate.literals
+    if predicate.method in ('and', 'or'):
+        values = [_normalize_scalar_literals(child) for child in literals]
+    else:
+        # Keep valid timestamps in Arrow units; as_py() can lose precision
+        # or turn the earliest valid nanosecond timestamp into pandas.NaT.
+        if not any(isinstance(value, pyarrow.Scalar) for value in literals):
+            return predicate
+        values = []
+        for value in literals:
+            value = _unwrap_encoded_scalar(value)
+            if isinstance(value, pyarrow.Scalar) and (not value.is_valid or not isinstance(
+                    value, pyarrow.TimestampScalar)):
+                value = value.as_py()
+            values.append(value)
+        if predicate.method not in ARRAY_METHODS and any(isinstance(v, pyarrow.TimestampScalar) for v in values):
+            return predicate.new_literals(TimestampLiterals(values, predicate.method))
+    if all(value is original for value, original in zip(values, literals)):
+        return predicate
+    return predicate.new_literals(values)
 
 
 class _ReadPredicateBuilder(PredicateBuilder):
@@ -132,7 +151,8 @@ class ReadBuilder:
         LIKE`` combined with ``AND``/``OR`` and parentheses; see
         :mod:`pypaimon.common.where_parser`. An empty string clears the filter.
         """
-        self._predicate = _normalize_filter(predicate, self.table.fields)
+        self._predicate = (parse_where_clause(predicate, self.table.fields) if isinstance(predicate, str)
+                           else _normalize_scalar_literals(predicate))
         return self
 
     def with_partition_filter(self, partition_filter: Optional[Predicate]) -> 'ReadBuilder':
@@ -146,7 +166,7 @@ class ReadBuilder:
                 or not predicate_matches_physical_names(partition_filter)
                 or not predicate_field_names(partition_filter).issubset(self.table.partition_keys)):
             raise ValueError('Partition filter must reference only partition keys of a partitioned table')
-        self._partition_filter = partition_filter
+        self._partition_filter = _normalize_scalar_literals(partition_filter)
         return self
 
     def with_projection(
