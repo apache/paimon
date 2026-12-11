@@ -1351,6 +1351,12 @@ For an internal format table in a REST catalog, it also makes the catalog own th
             <td>Turn off the dictionary encoding for all fields in parquet.</td>
         </tr>
         <tr>
+            <td><h5>parquet.footer.selective-parser.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether to enable selective footer parsing for Parquet files. When enabled, only the metadata for requested columns is parsed, which can significantly improve read performance for wide tables. This feature is experimental and disabled by default.</td>
+        </tr>
+        <tr>
             <td><h5>partial-update.remove-record-on-delete</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
