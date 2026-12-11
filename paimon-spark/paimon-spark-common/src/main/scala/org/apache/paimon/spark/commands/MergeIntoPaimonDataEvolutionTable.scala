@@ -1472,6 +1472,7 @@ case class MergeIntoPaimonDataEvolutionTable(
 
   private def checkUpdateResult(updateCommit: Seq[CommitMessage]): Seq[CommitMessage] = {
     if (
+      updateCommit.isEmpty ||
       table.coreOptions().globalIndexColumnUpdateAction() == GlobalIndexColumnUpdateAction.IGNORE
     ) {
       return updateCommit
@@ -1479,6 +1480,13 @@ case class MergeIntoPaimonDataEvolutionTable(
 
     val affectedParts: Set[BinaryRow] = updateCommit.map(_.partition()).toSet
     val rowType = table.rowType()
+    val updatedFieldIds: Set[Int] = rowType.getFields.asScala
+      .filter(field => updateColumns.exists(col => resolver(field.name(), col.name)))
+      .map(_.id())
+      .toSet
+    if (updatedFieldIds.isEmpty) {
+      return updateCommit
+    }
 
     // find all global index files of affected partitions and updated columns
     val latestSnapshot = table.latestSnapshot()
@@ -1489,13 +1497,10 @@ case class MergeIntoPaimonDataEvolutionTable(
     val filter: org.apache.paimon.utils.Filter[IndexManifestEntry] =
       (entry: IndexManifestEntry) => {
         val globalIndexMeta = entry.indexFile().globalIndexMeta()
-        if (globalIndexMeta == null) {
-          false
-        } else {
-          val indexedNames = globalIndexMeta.getIndexedFieldNames(rowType).asScala
-          affectedParts.contains(entry.partition()) && updateColumns.exists(
-            col => indexedNames.contains(col.name))
-        }
+        globalIndexMeta != null &&
+        affectedParts.contains(entry.partition()) &&
+        globalIndexMeta.getIndexedFieldIds.asScala.exists(
+          id => updatedFieldIds.contains(id.intValue()))
       }
 
     val affectedIndexEntries = table
@@ -1511,7 +1516,10 @@ case class MergeIntoPaimonDataEvolutionTable(
         case GlobalIndexColumnUpdateAction.THROW_ERROR =>
           val updatedColNames = updateColumns.map(_.name)
           val conflicted = affectedIndexEntries
-            .flatMap(e => e.indexFile().globalIndexMeta().getIndexedFieldNames(rowType).asScala)
+            .flatMap(e => e.indexFile().globalIndexMeta().getIndexedFieldIds.asScala)
+            .map(_.intValue())
+            .filter(updatedFieldIds.contains)
+            .map(id => rowType.getField(id).name())
             .toSet
           throw new RuntimeException(
             s"""MergeInto: update columns contain globally indexed columns, not supported now.
