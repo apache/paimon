@@ -37,6 +37,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.HashMap;
 
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.spark.sql.types.DataTypes.BooleanType;
 import static org.apache.spark.sql.types.DataTypes.StringType;
 
@@ -94,6 +95,10 @@ public class CompactManifestProcedure extends BaseProcedure {
         String manifestSortMaxRewriteSize = args.isNullAt(5) ? null : args.getString(5);
 
         Table table = loadSparkTable(tableIdent).getTable();
+        checkArgument(
+                table instanceof FileStoreTable,
+                "Only FileStoreTable supports compact_manifest procedure, but got %s.",
+                table.getClass().getName());
         HashMap<String, String> dynamicOptions = new HashMap<>();
         ProcedureUtils.putAllOptions(dynamicOptions, options);
         if (manifestSortEnabled != null) {
@@ -109,19 +114,7 @@ public class CompactManifestProcedure extends BaseProcedure {
                     CoreOptions.MANIFEST_SORT_MAX_REWRITE_SIZE.key(), manifestSortMaxRewriteSize);
         }
         boolean distributed = !args.isNullAt(6) && args.getBoolean(6);
-        String parallelismOption = dynamicOptions.remove("parallelism");
-        int parallelism =
-                parallelismOption == null
-                        ? spark().sparkContext().defaultParallelism()
-                        : Integer.parseInt(parallelismOption);
-        if (distributed && parallelism <= 0) {
-            throw new IllegalArgumentException("Manifest merge parallelism must be positive");
-        }
         table = table.copy(dynamicOptions);
-        if (distributed && ((FileStoreTable) table).coreOptions().manifestSortEnabled()) {
-            throw new IllegalArgumentException(
-                    "Distributed manifest compaction does not support manifest sort");
-        }
 
         if (dryRun) {
             String message = ManifestCompactDryRun.execute((FileStoreTable) table);
@@ -129,13 +122,24 @@ public class CompactManifestProcedure extends BaseProcedure {
             return new InternalRow[] {newInternalRow(true)};
         }
 
+        int parallelism = spark().sparkContext().defaultParallelism();
+        if (distributed) {
+            DistributedManifestMerger.validateTable((FileStoreTable) table);
+            String parallelismOption = dynamicOptions.get("parallelism");
+            if (parallelismOption != null) {
+                parallelism = Integer.parseInt(parallelismOption);
+            }
+            checkArgument(parallelism > 0, "Manifest merge parallelism must be positive");
+        }
+        final int mergeParallelism = parallelism;
+
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
             if (distributed) {
                 FileStoreTable fileTable = (FileStoreTable) table;
                 commit.compactManifests(
                         inputs ->
                                 DistributedManifestMerger.merge(
-                                        spark(), fileTable, inputs, parallelism));
+                                        spark(), fileTable, inputs, mergeParallelism));
             } else {
                 commit.compactManifests();
             }

@@ -18,17 +18,21 @@
 
 package org.apache.paimon.spark.procedure;
 
+import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.data.serializer.InternalSerializers;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestAvroWriter;
 import org.apache.paimon.manifest.ManifestEntry;
-import org.apache.paimon.manifest.ManifestEntrySerializer;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestFileMetaSerializer;
 import org.apache.paimon.manifest.ProjectedManifestEntry;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.SerializationUtils;
 
+import org.apache.spark.TaskContext;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.Dataset;
@@ -37,6 +41,7 @@ import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.util.TaskCompletionListener;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -46,6 +51,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
+
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Spillable Spark shuffle for full manifest compaction. Only descriptions return to the driver. */
 public final class DistributedManifestMerger {
@@ -59,80 +67,40 @@ public final class DistributedManifestMerger {
         if (parallelism <= 0) {
             throw new IllegalArgumentException("Manifest merge parallelism must be positive");
         }
+        validateTable(table);
+        // A single ADD-only manifest cannot be consolidated. Preserve its identity so the
+        // normal commit path can detect the no-op without launching a Spark job.
+        if (inputs.size() <= 1 && inputs.stream().allMatch(meta -> meta.numDeletedFiles() == 0)) {
+            return inputs;
+        }
         try {
             ManifestFileMetaSerializer metaSerializer = new ManifestFileMetaSerializer();
             List<byte[]> descriptions = new ArrayList<>();
             for (ManifestFileMeta meta : inputs) {
                 descriptions.add(metaSerializer.serializeToBytes(meta));
             }
-            if (descriptions.isEmpty()) {
-                return new ArrayList<>();
-            }
             JavaRDD<Row> rows =
                     JavaSparkContext.fromSparkContext(spark.sparkContext())
                             .parallelize(descriptions, Math.min(parallelism, descriptions.size()))
-                            .flatMap(
-                                    bytes -> {
-                                        ManifestFileMeta meta =
-                                                new ManifestFileMetaSerializer()
-                                                        .deserializeFromBytes(bytes);
-                                        ManifestFile file =
-                                                table.store().manifestFileFactory().create();
-                                        org.apache.paimon.utils.CloseableIterator<
-                                                        ProjectedManifestEntry>
-                                                entries =
-                                                        file.scan(
-                                                                meta.fileName(),
-                                                                ProjectedManifestEntry
-                                                                        .fullProjection());
-                                        org.apache.spark.TaskContext.get()
+                            .mapPartitions(
+                                    descriptionsIterator -> {
+                                        ManifestReadIterator iterator =
+                                                new ManifestReadIterator(
+                                                        descriptionsIterator,
+                                                        table.store()
+                                                                .manifestFileFactory()
+                                                                .create());
+                                        TaskContext.get()
                                                 .addTaskCompletionListener(
-                                                        (org.apache.spark.util
-                                                                        .TaskCompletionListener)
-                                                                context -> {
-                                                                    try {
-                                                                        entries.close();
-                                                                    } catch (Exception e) {
-                                                                        throw new RuntimeException(
-                                                                                e);
-                                                                    }
-                                                                });
-                                        ManifestEntrySerializer serializer =
-                                                new ManifestEntrySerializer();
-                                        return new Iterator<Row>() {
-                                            public boolean hasNext() {
-                                                boolean hasNext = entries.hasNext();
-                                                if (!hasNext) {
-                                                    try {
-                                                        entries.close();
-                                                    } catch (Exception e) {
-                                                        throw new RuntimeException(e);
-                                                    }
-                                                }
-                                                return hasNext;
-                                            }
-
-                                            public Row next() {
-                                                ManifestEntry entry = entries.next();
-                                                try {
-                                                    return RowFactory.create(
-                                                            identifierBytes(entry),
-                                                            entry.kind() == FileKind.DELETE ? 0 : 1,
-                                                            serializer.serializeToBytes(entry),
-                                                            SerializationUtils.serializeBinaryRow(
-                                                                    entry.partition()),
-                                                            entry.bucket());
-                                                } catch (IOException e) {
-                                                    throw new RuntimeException(e);
-                                                }
-                                            }
-                                        };
+                                                        (TaskCompletionListener)
+                                                                context -> iterator.close());
+                                        return iterator;
                                     });
             StructType schema =
                     new StructType()
                             .add("identifier", DataTypes.BinaryType, false)
                             .add("kind", DataTypes.IntegerType, false)
-                            .add("entry", DataTypes.BinaryType, false)
+                            .add("entry", DataTypes.BinaryType, true)
                             .add("partition", DataTypes.BinaryType, false)
                             .add("bucket", DataTypes.IntegerType, false);
             // Keep a table partition together. Without partition columns, distribute buckets
@@ -150,38 +118,7 @@ public final class DistributedManifestMerger {
                                         ManifestFile file =
                                                 table.store().manifestFileFactory().create();
                                         ManifestAvroWriter writer = file.createAvroWriter();
-                                        ManifestEntrySerializer serializer =
-                                                new ManifestEntrySerializer();
-                                        byte[] previous = null;
-                                        boolean deleted = false;
-                                        try {
-                                            while (records.hasNext()) {
-                                                Row record = records.next();
-                                                byte[] key = (byte[]) record.get(0);
-                                                if (!Arrays.equals(previous, key)) {
-                                                    previous = key;
-                                                    deleted = false;
-                                                }
-                                                if (record.getInt(1) == 0) {
-                                                    deleted = true;
-                                                } else if (!deleted) {
-                                                    writer.write(
-                                                            serializer.deserializeFromBytes(
-                                                                    (byte[]) record.get(2)));
-                                                }
-                                            }
-                                            writer.close();
-                                            List<byte[]> result = new ArrayList<>();
-                                            ManifestFileMetaSerializer serializerMeta =
-                                                    new ManifestFileMetaSerializer();
-                                            for (ManifestFileMeta meta : writer.result()) {
-                                                result.add(serializerMeta.serializeToBytes(meta));
-                                            }
-                                            return result.iterator();
-                                        } catch (Exception e) {
-                                            writer.abort();
-                                            throw e;
-                                        }
+                                        return mergeEntries(records, writer).iterator();
                                     })
                             .collect();
             List<ManifestFileMeta> result = new ArrayList<>();
@@ -194,11 +131,139 @@ public final class DistributedManifestMerger {
         }
     }
 
+    static void validateTable(FileStoreTable table) {
+        checkArgument(
+                table.bucketMode() != BucketMode.POSTPONE_MODE,
+                "Distributed manifest compaction does not support postpone-bucket tables");
+        checkArgument(
+                !table.coreOptions().manifestSortEnabled(),
+                "Distributed manifest compaction does not support manifest sort");
+    }
+
+    static List<byte[]> mergeEntries(Iterator<Row> records, ManifestAvroWriter writer)
+            throws IOException {
+        InternalRowSerializer serializer =
+                InternalSerializers.create(ManifestEntry.MANIFEST_ROW_TYPE);
+        ProjectedManifestEntry entry = ProjectedManifestEntry.fullProjection().createEntry();
+        byte[] previous = null;
+        boolean deleted = false;
+        try {
+            while (records.hasNext()) {
+                Row record = records.next();
+                byte[] key = (byte[]) record.get(0);
+                if (!Arrays.equals(previous, key)) {
+                    previous = key;
+                    deleted = false;
+                }
+                if (record.getInt(1) == 0) {
+                    deleted = true;
+                } else if (!deleted) {
+                    writer.write(
+                            entry.replace(serializer.deserializeFromBytes((byte[]) record.get(2))));
+                }
+            }
+            writer.close();
+            List<byte[]> result = new ArrayList<>();
+            ManifestFileMetaSerializer serializerMeta = new ManifestFileMetaSerializer();
+            for (ManifestFileMeta meta : writer.result()) {
+                result.add(serializerMeta.serializeToBytes(meta));
+            }
+            return result;
+        } catch (Throwable failure) {
+            writer.abort(failure);
+            throw failure;
+        }
+    }
+
+    static Row toShuffleRow(ProjectedManifestEntry entry, InternalRowSerializer serializer)
+            throws IOException {
+        byte[] partition = SerializationUtils.serializeBinaryRow(entry.partition());
+        boolean deleted = entry.kind() == FileKind.DELETE;
+        return RowFactory.create(
+                identifierBytes(entry, partition),
+                deleted ? 0 : 1,
+                deleted ? null : serializer.serializeToBytes(entry.fullRow()),
+                partition,
+                entry.bucket());
+    }
+
+    /** One task listener owns only the current reader, never all previously consumed readers. */
+    static class ManifestReadIterator implements Iterator<Row>, AutoCloseable {
+        private final Iterator<byte[]> descriptions;
+        private final ManifestFile file;
+        private final ManifestFileMetaSerializer metaSerializer = new ManifestFileMetaSerializer();
+        private final InternalRowSerializer rowSerializer =
+                InternalSerializers.create(ManifestEntry.MANIFEST_ROW_TYPE);
+        private CloseableIterator<ProjectedManifestEntry> entries;
+        private boolean closed;
+
+        ManifestReadIterator(Iterator<byte[]> descriptions, ManifestFile file) {
+            this.descriptions = descriptions;
+            this.file = file;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (closed) {
+                return false;
+            }
+            while (entries == null || !entries.hasNext()) {
+                closeCurrent();
+                if (!descriptions.hasNext()) {
+                    return false;
+                }
+                try {
+                    ManifestFileMeta meta =
+                            metaSerializer.deserializeFromBytes(descriptions.next());
+                    entries = file.scan(meta.fileName(), ProjectedManifestEntry.fullProjection());
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public Row next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+            try {
+                return toShuffleRow(entries.next(), rowSerializer);
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        }
+
+        private void closeCurrent() {
+            CloseableIterator<ProjectedManifestEntry> current = entries;
+            entries = null;
+            if (current != null) {
+                try {
+                    current.close();
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            closeCurrent();
+        }
+    }
+
     // Length framing avoids collisions between names, nulls, extra files and embedded indexes.
     static byte[] identifierBytes(ManifestEntry entry) throws IOException {
+        return identifierBytes(entry, SerializationUtils.serializeBinaryRow(entry.partition()));
+    }
+
+    private static byte[] identifierBytes(ManifestEntry entry, byte[] partition)
+            throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(buffer);
-        writeBytes(out, SerializationUtils.serializeBinaryRow(entry.partition()));
+        writeBytes(out, partition);
         out.writeInt(entry.bucket());
         out.writeInt(entry.level());
         writeBytes(out, entry.fileName().getBytes(StandardCharsets.UTF_8));

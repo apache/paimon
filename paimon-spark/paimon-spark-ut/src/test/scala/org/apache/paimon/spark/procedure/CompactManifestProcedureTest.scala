@@ -21,11 +21,16 @@ package org.apache.paimon.spark.procedure
 import org.apache.paimon.data.{BinaryRow, BinaryRowWriter}
 import org.apache.paimon.io.DataFileMeta
 import org.apache.paimon.manifest.{FileKind, ManifestEntry}
-import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.spark.{PaimonSparkTestBase, SparkTable}
 import org.apache.paimon.stats.SimpleStats
+import org.apache.paimon.table.FormatTable
 
+import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
+import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.streaming.StreamTest
+import org.apache.spark.unsafe.types.UTF8String
 import org.assertj.core.api.Assertions
+import org.mockito.Mockito.{mock, when}
 
 import scala.collection.JavaConverters._
 
@@ -124,8 +129,6 @@ class CompactManifestProcedureTest extends PaimonSparkTestBase with StreamTest {
       spark.sql(s"INSERT OVERWRITE T VALUES (5, '5', '2024-01-02', 0), (6, '6', '2024-01-02', 1)")
       spark.sql(s"INSERT OVERWRITE T VALUES (5, '5', '2024-01-02', 0), (6, '6', '2024-01-02', 1)")
 
-      Thread.sleep(10000);
-
       var rows = spark.sql("SELECT sum(num_deleted_files) FROM `T$manifests`").collectAsList()
       Assertions.assertThat(rows.get(0).getLong(0)).isEqualTo(6L)
       val before = spark.sql("SELECT * FROM T").collect().toSeq
@@ -153,6 +156,62 @@ class CompactManifestProcedureTest extends PaimonSparkTestBase with StreamTest {
     assert(spark.sql("SELECT sum(num_deleted_files) FROM `T$manifests`").head().getLong(0) == 0)
     // With a large manifest target size, multiple tiny outputs mean multiple nonempty merge tasks.
     assert(spark.sql("SELECT * FROM `T$manifests`").collect().length > 1)
+  }
+
+  test("Paimon Procedure: reject postpone compaction without changing its snapshot or data") {
+    spark.sql("""
+                |CREATE TABLE T (id INT, value STRING) USING paimon
+                |TBLPROPERTIES ('primary-key'='id', 'bucket'='-2', 'file.format'='avro')
+                |""".stripMargin)
+    spark.sql("INSERT INTO T VALUES (1, 'old')")
+    spark.sql("INSERT INTO T VALUES (1, 'new')")
+    withSQLConf("spark.paimon.postpone.merge-on-read" -> "true") {
+      val before = spark.sql("SELECT * FROM T").collect().toSeq
+      val snapshot = loadTable("T").snapshotManager().latestSnapshotId()
+      val failure = intercept[Exception] {
+        spark.sql("CALL sys.compact_manifest(table => 'T', distributed => true)")
+      }
+      assert(failure.getMessage.contains("does not support postpone-bucket"))
+      assert(loadTable("T").snapshotManager().latestSnapshotId() == snapshot)
+      checkAnswer(spark.sql("SELECT * FROM T"), before)
+    }
+  }
+
+  test("Paimon Procedure: no-op distributed compaction leaves snapshot and manifests unchanged") {
+    spark.sql("CREATE TABLE T (id INT) USING paimon TBLPROPERTIES ('bucket'='-1')")
+    spark.sql("INSERT INTO T VALUES (1)")
+    val table = loadTable("T")
+    val snapshot = table.snapshotManager().latestSnapshotId()
+    val manifests = spark.sql("SELECT * FROM `T$manifests`").collect().toSeq
+    for (_ <- 0 until 2) {
+      spark.sql("CALL sys.compact_manifest(table => 'T', distributed => true)")
+      assert(table.snapshotManager().latestSnapshotId() == snapshot)
+      checkAnswer(spark.sql("SELECT * FROM `T$manifests`"), manifests)
+      checkAnswer(spark.sql("SELECT * FROM T"), Seq(org.apache.spark.sql.Row(1)))
+    }
+    // Non-distributed calls and dry runs must not parse an unused Spark parallelism option.
+    spark.sql("CALL sys.compact_manifest(table => 'T', options => 'parallelism=unused')")
+    spark.sql(
+      "CALL sys.compact_manifest(table => 'T', distributed => true, dry_run => true, options => 'parallelism=unused')")
+    assert(table.snapshotManager().latestSnapshotId() == snapshot)
+  }
+
+  test("Paimon Procedure: format tables report an explicit unsupported table type") {
+    // The filesystem test catalog cannot create FormatTables. Exercise the procedure with
+    // the same loaded table type a supporting catalog would return.
+    val sparkTable = mock(classOf[SparkTable])
+    when(sparkTable.getTable).thenReturn(mock(classOf[FormatTable]))
+    val procedure = new CompactManifestProcedure(null) {
+      override protected def toIdentifier(value: String, argName: String): Identifier =
+        Identifier.of(Array("default"), value)
+      override protected def loadSparkTable(identifier: Identifier): SparkTable = sparkTable
+    }
+    val arguments = new GenericInternalRow(
+      Array[Any](UTF8String.fromString("T"), null, null, null, null, null, true))
+    val failure = intercept[IllegalArgumentException] {
+      procedure.call(arguments)
+    }
+    assert(failure.getMessage.contains("Only FileStoreTable supports compact_manifest"))
   }
 
   test("Paimon Procedure: distributed manifest argument validation") {

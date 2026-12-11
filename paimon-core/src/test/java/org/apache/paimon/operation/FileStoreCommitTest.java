@@ -3296,6 +3296,113 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
                 .containsExactlyInAnyOrder("b", "c");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"rejected", "unknown", "prepare-base", "prepare-delta"})
+    public void testManifestCompactionCleanupBoundaries(String failureMode) throws Exception {
+        TestFileStore original =
+                createStore(
+                        false,
+                        Collections.singletonMap(
+                                CoreOptions.MANIFEST_SIDECAR_ENABLED.key(), "true"));
+        original.commitData(
+                Collections.singletonList(gen.nextInsert("20211110", 8, 1L, null, "value")),
+                gen::getPartition,
+                value -> 0);
+        Snapshot before = original.snapshotManager().latestSnapshot();
+        TestFileStore store = org.mockito.Mockito.spy(original);
+        ManifestFile manifest = original.manifestFileFactory().create();
+        ManifestList lists = org.mockito.Mockito.spy(original.manifestListFactory().create());
+        ManifestList.Factory factory = mock(ManifestList.Factory.class);
+        when(factory.create()).thenReturn(lists);
+        org.mockito.Mockito.doReturn(factory).when(store).manifestListFactory();
+        List<String> newLists = new ArrayList<>();
+        AtomicInteger writes = new AtomicInteger();
+        doAnswer(
+                        invocation -> {
+                            int write = writes.incrementAndGet();
+                            if (("prepare-base".equals(failureMode) && write == 1)
+                                    || ("prepare-delta".equals(failureMode) && write == 2)) {
+                                throw new IllegalStateException("Injected manifest list failure");
+                            }
+                            Pair<String, Long> result =
+                                    (Pair<String, Long>) invocation.callRealMethod();
+                            newLists.add(result.getKey());
+                            return result;
+                        })
+                .when(lists)
+                .write(any());
+        TestingSnapshotCommit publisher =
+                mock(
+                        TestingSnapshotCommit.class,
+                        withSettings()
+                                .useConstructor(Lock.empty())
+                                .defaultAnswer(CALLS_REAL_METHODS));
+        when(publisher.commitImpl(any(), any(), any(), any()))
+                .thenAnswer(
+                        invocation -> {
+                            if ("unknown".equals(failureMode)) {
+                                // Publish successfully, then lose the response. Cleanup must keep
+                                // referenced files.
+                                new RenamingSnapshotCommit(original.snapshotManager(), Lock.empty())
+                                        .commit(
+                                                invocation.getArgument(0),
+                                                        invocation.getArgument(1),
+                                                invocation.getArgument(2),
+                                                        invocation.getArgument(3));
+                                throw new IOException("Injected publication response loss");
+                            }
+                            return false;
+                        });
+        Options options = Options.fromMap(store.options().toMap());
+        options.set(CoreOptions.COMMIT_MAX_RETRIES, 0);
+        List<ManifestFileMeta> outputs = new ArrayList<>();
+        List<ManifestFileMeta> inputs =
+                original.manifestListFactory().create().readDataManifests(before);
+        try (FileStoreCommitImpl commit =
+                newCommitWithSnapshotCommit(
+                        store, "manifest-cleanup", publisher, new CoreOptions(options), false)) {
+            assertThatThrownBy(
+                            () ->
+                                    commit.compactManifest(
+                                            metas -> {
+                                                List<ManifestEntry> entries =
+                                                        metas.stream()
+                                                                .flatMap(
+                                                                        meta ->
+                                                                                manifest
+                                                                                        .read(
+                                                                                                meta
+                                                                                                        .fileName())
+                                                                                        .stream())
+                                                                .collect(Collectors.toList());
+                                                outputs.addAll(manifest.write(entries));
+                                                return outputs;
+                                            }))
+                    .isInstanceOf(RuntimeException.class);
+        }
+        boolean unknown = "unknown".equals(failureMode);
+        assertThat(outputs).isNotEmpty();
+        for (ManifestFileMeta meta : outputs) {
+            assertThat(manifest.exists(meta.fileName())).isEqualTo(unknown);
+            assertThat(meta.extraFiles()).isNotEmpty();
+            for (String sidecar : meta.extraFiles()) {
+                assertThat(store.fileIO().exists(store.pathFactory().toManifestFilePath(sidecar)))
+                        .isEqualTo(unknown);
+            }
+        }
+        for (String name : newLists) {
+            assertThat(lists.exists(name)).isEqualTo(unknown);
+        }
+        for (ManifestFileMeta meta : inputs) {
+            assertThat(manifest.exists(meta.fileName())).isTrue();
+        }
+        if (unknown) {
+            assertThat(original.readKvsFromSnapshot(before.id() + 1)).hasSize(1);
+        } else {
+            assertThat(original.snapshotManager().latestSnapshot().id()).isEqualTo(before.id());
+        }
+    }
+
     private FileStoreCommitImpl newCommitWithSnapshotCommit(
             TestFileStore store, String commitUser, SnapshotCommit snapshotCommit) {
         return newCommitWithSnapshotCommit(

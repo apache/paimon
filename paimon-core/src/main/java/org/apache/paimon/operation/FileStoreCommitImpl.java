@@ -2221,37 +2221,88 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             return true;
         }
 
-        Pair<String, Long> baseManifestList = manifestList.write(mergeAfterManifests);
-        Pair<String, Long> deltaManifestList = manifestList.write(emptyList());
+        Pair<String, Long> baseManifestList = null;
+        Pair<String, Long> deltaManifestList = null;
+        Snapshot newSnapshot;
+        try {
+            baseManifestList = manifestList.write(mergeAfterManifests);
+            deltaManifestList = manifestList.write(emptyList());
+            newSnapshot =
+                    new Snapshot(
+                            latestSnapshot.id() + 1,
+                            latestSnapshot.schemaId(),
+                            baseManifestList.getLeft(),
+                            baseManifestList.getRight(),
+                            deltaManifestList.getLeft(),
+                            deltaManifestList.getRight(),
+                            null,
+                            null,
+                            latestSnapshot.indexManifest(),
+                            commitUser,
+                            CoreFullVersion.get(),
+                            Long.MAX_VALUE,
+                            CommitKind.COMPACT,
+                            System.currentTimeMillis(),
+                            latestSnapshot.totalRecordCount(),
+                            0L,
+                            null,
+                            latestSnapshot.watermark(),
+                            latestSnapshot.statistics(),
+                            latestSnapshot.properties(),
+                            latestSnapshot.nextRowId(),
+                            null,
+                            latestSnapshot.refreshState());
 
-        // prepare snapshot file
-        Snapshot newSnapshot =
-                new Snapshot(
-                        latestSnapshot.id() + 1,
-                        latestSnapshot.schemaId(),
-                        baseManifestList.getLeft(),
-                        baseManifestList.getRight(),
-                        deltaManifestList.getLeft(),
-                        deltaManifestList.getRight(),
-                        null,
-                        null,
-                        latestSnapshot.indexManifest(),
-                        commitUser,
-                        CoreFullVersion.get(),
-                        Long.MAX_VALUE,
-                        CommitKind.COMPACT,
-                        System.currentTimeMillis(),
-                        latestSnapshot.totalRecordCount(),
-                        0L,
-                        null,
-                        latestSnapshot.watermark(),
-                        latestSnapshot.statistics(),
-                        latestSnapshot.properties(),
-                        latestSnapshot.nextRowId(),
-                        null,
-                        latestSnapshot.refreshState());
+        } catch (Throwable failure) {
+            cleanUpManifestCompaction(
+                    baseManifestList,
+                    deltaManifestList,
+                    mergeBeforeManifests,
+                    mergeAfterManifests,
+                    failure);
+            throw failure;
+        }
 
-        return commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
+        // Exceptions from publication have an unknown outcome. Only a definitive rejection
+        // permits deleting this attempt's files.
+        boolean committed = commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
+        if (!committed) {
+            cleanUpManifestCompaction(
+                    baseManifestList,
+                    deltaManifestList,
+                    mergeBeforeManifests,
+                    mergeAfterManifests,
+                    null);
+        }
+        return committed;
+    }
+
+    private void cleanUpManifestCompaction(
+            Pair<String, Long> baseManifestList,
+            Pair<String, Long> deltaManifestList,
+            List<ManifestFileMeta> before,
+            List<ManifestFileMeta> after,
+            @Nullable Throwable primaryFailure) {
+        Throwable cleanupFailure = null;
+        try {
+            commitCleaner.cleanUpNoReuseTmpManifests(baseManifestList, before, after);
+        } catch (Throwable failure) {
+            cleanupFailure = failure;
+        }
+        try {
+            if (deltaManifestList != null) {
+                manifestList.delete(deltaManifestList.getKey());
+            }
+        } catch (Throwable failure) {
+            cleanupFailure = ExceptionUtils.firstOrSuppressed(failure, cleanupFailure);
+        }
+        if (cleanupFailure != null) {
+            if (primaryFailure == null) {
+                ExceptionUtils.rethrow(cleanupFailure);
+            } else {
+                primaryFailure.addSuppressed(cleanupFailure);
+            }
+        }
     }
 
     static CoreOptions manifestCompactionOptions(CoreOptions options) {
