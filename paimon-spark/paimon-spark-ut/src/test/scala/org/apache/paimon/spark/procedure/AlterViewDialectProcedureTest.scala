@@ -127,7 +127,7 @@ class AlterViewDialectProcedureTest extends PaimonSparkTestWithRestCatalogBase {
     }
   }
 
-  test("dropping the Spark query restores the catalogs of the default query") {
+  test("changing or dropping the Spark query preserves the catalogs of the default query") {
     withView("v") {
       withTempDir {
         dir =>
@@ -138,13 +138,28 @@ class AlterViewDialectProcedureTest extends PaimonSparkTestWithRestCatalogBase {
           creator.sql("CREATE TABLE extra.default.orders (id INT)")
           creator.sql("INSERT INTO extra.default.orders VALUES (7)")
           creator.sql("USE paimon.test")
-          creator.sql("CREATE VIEW v AS SELECT * FROM extra.default.orders")
+          val defaultQuery = "SELECT * FROM extra.default.orders"
+          creator.sql(s"CREATE VIEW v AS $defaultQuery")
           checkAnswer(creator.sql("SELECT * FROM v"), Row(7))
 
-          // A session without extra replaces the Spark query, and then drops it.
+          // An identical update from a session without extra still reads the original catalog.
           checkAnswer(
-            spark.sql("CALL sys.alter_view_dialect('v', 'update', 'spark', 'SELECT 42 AS id')"),
+            spark.sql(s"CALL sys.alter_view_dialect('v', 'update', 'spark', '$defaultQuery')"),
             Row(true))
+          checkAnswer(creator.sql("SELECT * FROM v"), Row(7))
+
+          // Returning to the default SQL also brings its catalog binding back.
+          val overrideQuery =
+            "CALL sys.alter_view_dialect('v', 'update', 'spark', 'SELECT 42 AS id')"
+          checkAnswer(spark.sql(overrideQuery), Row(true))
+          checkAnswer(spark.sql("SELECT * FROM v"), Row(42))
+          checkAnswer(
+            spark.sql(s"CALL sys.alter_view_dialect('v', 'update', 'spark', '$defaultQuery')"),
+            Row(true))
+          checkAnswer(creator.sql("SELECT * FROM v"), Row(7))
+
+          // Dropping an override from that session also brings the original binding back.
+          checkAnswer(spark.sql(overrideQuery), Row(true))
           checkAnswer(spark.sql("SELECT * FROM v"), Row(42))
           checkAnswer(creator.sql("SELECT * FROM v"), Row(42))
           checkAnswer(spark.sql("CALL sys.alter_view_dialect('v', 'drop', 'spark')"), Row(true))

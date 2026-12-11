@@ -113,7 +113,8 @@ public class AlterViewDialectProcedure extends ProcedureBase {
         List<ViewChange> changes = new ArrayList<>();
         changes.add(viewChange);
         if (SPARK_DIALECT.equals(dialect)) {
-            changes.addAll(sparkReferredCatalogsChanges(catalog.getView(identifier), action));
+            changes.addAll(
+                    sparkReferredCatalogsChanges(catalog.getView(identifier), action, query));
         }
         catalog.alterView(identifier, changes, false);
         return new String[] {"Success"};
@@ -122,17 +123,23 @@ public class AlterViewDialectProcedure extends ProcedureBase {
     /**
      * Spark records the catalogs its query names, which this procedure cannot parse. A new Spark
      * query removes the record, so that Spark takes the catalogs registered when the view is read,
-     * and keeps that of the default query apart, as Spark's procedure does. Dropping the Spark
-     * query brings back the record of the default query, or removes the record without one.
+     * and keeps that of the default query apart. Identical SQL keeps its binding. Dropping the
+     * Spark override or returning to the default SQL restores the default query's record.
      */
-    private static List<ViewChange> sparkReferredCatalogsChanges(View view, String action) {
+    private static List<ViewChange> sparkReferredCatalogsChanges(
+            View view, String action, String query) {
         Map<String, String> options =
                 view.options() == null ? Collections.emptyMap() : view.options();
         String recorded = options.get(SPARK_REFERRED_CATALOGS);
         String saved = options.get(SPARK_DEFAULT_REFERRED_CATALOGS);
-        boolean defaultApplies = view.query(SPARK_DIALECT).equals(view.query());
+        String currentQuery = view.query(SPARK_DIALECT);
+        boolean dropping = "drop".equals(action);
+        if (!dropping && query.equals(currentQuery)) {
+            return Collections.emptyList();
+        }
+        boolean defaultApplies = currentQuery.equals(view.query());
         List<ViewChange> changes = new ArrayList<>();
-        if ("drop".equals(action)) {
+        if (dropping || query.equals(view.query())) {
             if (saved != null) {
                 changes.add(ViewChange.setOption(SPARK_REFERRED_CATALOGS, saved));
                 changes.add(ViewChange.removeOption(SPARK_DEFAULT_REFERRED_CATALOGS));

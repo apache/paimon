@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedRelation, UnresolvedTableValuedFunction}
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, UnresolvedWith}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
-import org.apache.spark.sql.execution.datasources.{DataSource, FileFormat, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.{DataSource, FileFormat, HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
@@ -107,6 +107,19 @@ object PaimonViewRelations {
       }
     }
 
+  // A registered catalog may have the same name as a file source. Spark can successfully
+  // resolve a direct file read after finding no table in that catalog.
+  private def resolvesAsFile(spark: SparkSession, relation: UnresolvedRelation): Boolean = {
+    val parts = relation.multipartIdentifier
+    val conf = spark.sessionState.conf
+    parts.length == 2 && conf.runSQLonFile && isFileSource(parts.head, conf) &&
+    Try(spark.sessionState.analyzer.execute(relation)).toOption.exists {
+      case file: LogicalRelation =>
+        file.catalogTable.isEmpty && file.relation.isInstanceOf[HadoopFsRelation]
+      case _ => false
+    }
+  }
+
   // Any failed lookup in the view's catalog means that it has no such relation, as in
   // SparkCatalog.loadSparkTable for a file source namespace.
   private def hasRelation(catalog: SupportView, relation: Identifier): Boolean =
@@ -120,12 +133,9 @@ object PaimonViewRelations {
   private def readFile(spark: SparkSession, u: UnresolvedRelation): Option[LogicalPlan] = {
     val nameParts = u.multipartIdentifier
     try {
-      val source = DataSource(
-        spark,
-        className = nameParts.head,
-        paths = Seq(nameParts.last),
-        options = u.options.asScala.toMap)
-      Some(LogicalRelation(source.resolveRelation()))
+      Some(
+        SparkShimLoader.shim
+          .resolveFileRelation(spark, nameParts.head, nameParts.last, u.options.asScala.toMap))
     } catch {
       case e: AnalysisException if e.getMessage.contains("Path does not exist") => None
       case _: ClassNotFoundException => None
@@ -289,7 +299,8 @@ object PaimonViewRelations {
       .collectWithSubqueries {
         case u: UnresolvedRelation
             if u.multipartIdentifier.length > 1 &&
-              catalogManager.isCatalogRegistered(u.multipartIdentifier.head) =>
+              catalogManager.isCatalogRegistered(u.multipartIdentifier.head) &&
+              !resolvesAsFile(spark, u) =>
           u.multipartIdentifier.head
       }
       .distinct

@@ -57,6 +57,13 @@ trait SparkShim {
 
   def classicApi: ClassicApi
 
+  /** Resolves SQL-on-file through the DataSource API for this Spark version. */
+  def resolveFileRelation(
+      spark: SparkSession,
+      provider: String,
+      path: String,
+      options: Map[String, String]): LogicalPlan
+
   def injectSpatialFunctions(extensions: SparkSessionExtensions): Unit = {}
 
   def spatialCandidate(

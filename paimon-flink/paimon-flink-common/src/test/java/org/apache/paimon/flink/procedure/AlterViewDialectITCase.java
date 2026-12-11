@@ -125,6 +125,14 @@ public class AlterViewDialectITCase extends RESTCatalogITCaseBase {
         assertThat(catalog.getView(identifier).options())
                 .containsEntry("spark.view.referred-catalogs", "[]");
 
+        sql(
+                String.format(
+                        "CALL sys.alter_view_dialect('%s.spark_view', 'update', 'spark', '%s')",
+                        DATABASE_NAME, query));
+        assertThat(catalog.getView(identifier).options())
+                .containsEntry("spark.view.referred-catalogs", "[]")
+                .doesNotContainKey("spark.view.default-referred-catalogs");
+
         // A new Spark query drops it, as this procedure cannot parse Spark SQL, and keeps that
         // of the default query apart.
         sql(
@@ -135,6 +143,19 @@ public class AlterViewDialectITCase extends RESTCatalogITCaseBase {
                 .doesNotContainKey("spark.view.referred-catalogs")
                 .containsEntry("spark.view.default-referred-catalogs", "[]")
                 .containsEntry("spark.view.resolve-in-view-namespace", "true");
+
+        // Updating back to the default SQL restores its recorded catalog binding.
+        sql(
+                String.format(
+                        "CALL sys.alter_view_dialect('%s.spark_view', 'update', 'spark', '%s')",
+                        DATABASE_NAME, query));
+        assertThat(catalog.getView(identifier).options())
+                .containsEntry("spark.view.referred-catalogs", "[]")
+                .doesNotContainKey("spark.view.default-referred-catalogs");
+        sql(
+                String.format(
+                        "CALL sys.alter_view_dialect('%s.spark_view', 'update', 'spark', '%s')",
+                        DATABASE_NAME, query + " WHERE a IS NOT NULL"));
 
         // Dropping the Spark query brings back the record of the default query.
         sql(

@@ -455,6 +455,31 @@ abstract class PaimonViewTestBase extends PaimonHiveTestBase {
     }
   }
 
+  test("Paimon View: a direct file read does not record a same-named catalog") {
+    sql(s"USE $paimonHiveCatalogName")
+    withDatabase("view_db1") {
+      sql("CREATE DATABASE view_db1")
+      val view = s"$paimonHiveCatalogName.view_db1.v_file"
+      withView(view) {
+        withTempDir {
+          dir =>
+            val path = s"${dir.getCanonicalPath}/data"
+            sql("SELECT 17 AS id").write.parquet(path)
+            val creator = spark.newSession()
+            creator.conf.set(
+              "spark.sql.catalog.parquet",
+              "org.apache.spark.sql.connector.catalog.InMemoryTableCatalog")
+            val query = s"SELECT id FROM parquet.`$path`"
+            checkAnswer(creator.sql(query), Row(17))
+            creator.sql(s"CREATE VIEW $view AS $query")
+
+            checkAnswer(creator.sql(s"SELECT * FROM $view"), Row(17))
+            checkAnswer(sql(s"SELECT * FROM $view"), Row(17))
+        }
+      }
+    }
+  }
+
   test("Paimon View: reject recursive replacement") {
     sql(s"USE $paimonHiveCatalogName")
     withDatabase("test_db") {

@@ -150,10 +150,9 @@ public class AlterViewDialectProcedure extends BaseProcedure {
 
     /**
      * A view resolving in its namespace records the catalogs its Spark query names, so a new Spark
-     * query records them again, from the catalogs of this session as in {@code CREATE VIEW}. The
-     * record of the default query is kept apart while another Spark query applies, because dropping
-     * the Spark dialect makes the default query apply again, and this session may lack its
-     * catalogs. Without such a record, dropping the Spark query removes the record of the view.
+     * query records them again from this session, as in {@code CREATE VIEW}. Identical SQL keeps
+     * its binding. Dropping the Spark override or returning to the default SQL restores the default
+     * query's record, even if this session lacks those catalogs.
      */
     private List<ViewChange> referredCatalogsChanges(
             Catalog paimonCatalog,
@@ -174,11 +173,16 @@ public class AlterViewDialectProcedure extends BaseProcedure {
         Map<String, String> options =
                 current.options() == null ? Collections.emptyMap() : current.options();
         String saved = options.get(relations.DEFAULT_REFERRED_CATALOGS());
+        String currentQuery = current.query(SupportView.DIALECT);
+        boolean dropping = "drop".equals(action);
+        if (!dropping && query.equals(currentQuery)) {
+            return Collections.emptyList();
+        }
         // The record of the view is that of its default query if the Spark query is the same.
-        boolean defaultApplies = current.query(SupportView.DIALECT).equals(current.query());
+        boolean defaultApplies = currentQuery.equals(current.query());
         String viewName = paimonCatalogName + "." + view.getFullName();
         List<ViewChange> changes = new ArrayList<>();
-        if ("drop".equals(action)) {
+        if (dropping || query.equals(current.query())) {
             if (saved != null) {
                 changes.add(ViewChange.setOption(relations.REFERRED_CATALOGS(), saved));
                 changes.add(ViewChange.removeOption(relations.DEFAULT_REFERRED_CATALOGS()));
