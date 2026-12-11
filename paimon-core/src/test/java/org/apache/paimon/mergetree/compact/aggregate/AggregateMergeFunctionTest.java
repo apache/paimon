@@ -20,9 +20,15 @@ package org.apache.paimon.mergetree.compact.aggregate;
 
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalArray;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.mergetree.compact.MergeFunction;
+import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -30,7 +36,10 @@ import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 import static org.apache.paimon.CoreOptions.FIELDS_DEFAULT_AGG_FUNC;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -234,6 +243,142 @@ class AggregateMergeFunctionTest {
         KeyValue result = aggregateFunction.getResult();
         assertThat(result.valueKind()).isEqualTo(RowKind.INSERT);
         assertThat(result.value()).isEqualTo(GenericRow.of(1, 7, 5, 7));
+    }
+
+    @Test
+    void testKeyedNestedUpdateSplitMergePreservesDelete() {
+        RowType itemType =
+                RowType.of(
+                        new DataField(2, "item_id", DataTypes.INT()),
+                        new DataField(3, "tag", DataTypes.STRING()));
+        RowType valueType =
+                RowType.of(
+                        new DataField(0, "parent_id", DataTypes.INT().notNull()),
+                        new DataField(1, "items", DataTypes.ARRAY(itemType)));
+
+        Options options = new Options();
+        options.set("merge-engine", "aggregation");
+        options.set("fields.items.aggregate-function", "nested_update");
+        options.set("fields.items.nested-key", "item_id");
+
+        MergeFunctionFactory<KeyValue> factory =
+                AggregateMergeFunction.factory(
+                        options, valueType, Collections.singletonList("parent_id"));
+
+        // 1. Delete before insert in the newer run: merge(+I 10, merge(-D 10, +I 20)) -> [20]
+        KeyValue singleMerge =
+                mergeNested(
+                        factory,
+                        nestedKv(1L, RowKind.INSERT, 10, "a"),
+                        nestedKv(2L, RowKind.DELETE, 10, "a"),
+                        nestedKv(3L, RowKind.INSERT, 20, "b"));
+        KeyValue compactedNewerRun =
+                mergeNested(
+                        factory,
+                        nestedKv(2L, RowKind.DELETE, 10, "a"),
+                        nestedKv(3L, RowKind.INSERT, 20, "b"));
+        KeyValue splitMerge =
+                mergeNested(factory, nestedKv(1L, RowKind.INSERT, 10, "a"), compactedNewerRun);
+        assertThat(readNestedItems(singleMerge)).containsExactly("20:b");
+        assertThat(readNestedItems(splitMerge)).containsExactly("20:b");
+
+        // 2. Insert before delete in the newer run: merge(+I 10, merge(+I 20, -U 10)) -> [20]
+        KeyValue compactedInsertThenRetract =
+                mergeNested(
+                        factory,
+                        nestedKv(2L, RowKind.INSERT, 20, "b"),
+                        nestedKv(3L, RowKind.UPDATE_BEFORE, 10, "a"));
+        assertThat(
+                        readNestedItems(
+                                mergeNested(
+                                        factory,
+                                        nestedKv(1L, RowKind.INSERT, 10, "a"),
+                                        compactedInsertThenRetract)))
+                .containsExactly("20:b");
+
+        // 3. Multi-level split associativity with delete-then-reinsert and insert-then-delete.
+        KeyValue s1 =
+                mergeNested(
+                        factory,
+                        nestedKv(1L, RowKind.INSERT, 10, "v1"),
+                        nestedKv(2L, RowKind.INSERT, 30, "v1"));
+        KeyValue s2 =
+                mergeNested(
+                        factory,
+                        nestedKv(3L, RowKind.DELETE, 10, "v1"),
+                        nestedKv(4L, RowKind.INSERT, 10, "v2"),
+                        nestedKv(5L, RowKind.INSERT, 40, "v1"));
+        KeyValue s3 =
+                mergeNested(
+                        factory,
+                        nestedKv(6L, RowKind.DELETE, 30, "v1"),
+                        nestedKv(7L, RowKind.DELETE, 40, "v1"),
+                        nestedKv(8L, RowKind.INSERT, 50, "v1"));
+
+        List<String> expected = Arrays.asList("10:v2", "50:v1");
+        assertThat(readNestedItems(mergeNested(factory, mergeNested(factory, s1, s2), s3)))
+                .isEqualTo(expected);
+        assertThat(readNestedItems(mergeNested(factory, s1, mergeNested(factory, s2, s3))))
+                .isEqualTo(expected);
+
+        // 4. Single MergeFunction instance with KeyValue.copy(keySer, valSer) preserves tombstones.
+        MergeFunction<KeyValue> singleFn = factory.create();
+        InternalRowSerializer keySer = new InternalRowSerializer(DataTypes.ROW(DataTypes.INT()));
+        InternalRowSerializer valSer = new InternalRowSerializer(valueType);
+        KeyValue copiedNewerRun =
+                mergeNestedWithCopy(
+                        singleFn,
+                        keySer,
+                        valSer,
+                        nestedKv(2L, RowKind.DELETE, 10, "a"),
+                        nestedKv(3L, RowKind.INSERT, 20, "b"));
+        KeyValue copiedSplitMerge =
+                mergeNestedWithCopy(
+                        singleFn,
+                        keySer,
+                        valSer,
+                        nestedKv(1L, RowKind.INSERT, 10, "a"),
+                        copiedNewerRun);
+        assertThat(readNestedItems(copiedSplitMerge)).containsExactly("20:b");
+    }
+
+    private KeyValue mergeNestedWithCopy(
+            MergeFunction<KeyValue> fn,
+            InternalRowSerializer keySer,
+            InternalRowSerializer valSer,
+            KeyValue... kvs) {
+        fn.reset();
+        for (KeyValue kv : kvs) {
+            fn.add(kv);
+        }
+        return fn.getResult().copy(keySer, valSer);
+    }
+
+    private KeyValue mergeNested(MergeFunctionFactory<KeyValue> factory, KeyValue... kvs) {
+        MergeFunction<KeyValue> fn = factory.create();
+        fn.reset();
+        for (KeyValue kv : kvs) {
+            fn.add(kv);
+        }
+        return fn.getResult();
+    }
+
+    private KeyValue nestedKv(long seq, RowKind kind, int itemId, String tag) {
+        InternalArray items =
+                new GenericArray(
+                        new Object[] {GenericRow.of(itemId, BinaryString.fromString(tag))});
+        return new KeyValue().replace(GenericRow.of(1), seq, kind, GenericRow.of(1, items));
+    }
+
+    private List<String> readNestedItems(KeyValue kv) {
+        InternalArray items = kv.value().getArray(1);
+        List<String> result = new ArrayList<>(items.size());
+        for (int i = 0; i < items.size(); i++) {
+            InternalRow item = items.getRow(i, 2);
+            result.add(item.getInt(0) + ":" + item.getString(1));
+        }
+        Collections.sort(result);
+        return result;
     }
 
     private KeyValue value(Integer... values) {
