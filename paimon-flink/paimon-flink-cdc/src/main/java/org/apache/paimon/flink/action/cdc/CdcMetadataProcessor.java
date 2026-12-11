@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /**
@@ -86,7 +87,13 @@ public enum CdcMetadataProcessor {
 
     public static CdcMetadataConverter converter(
             SyncJobHandler.SourceType sourceType, String column) {
-        return checkNotNull(checkNotNull(METADATA_CONVERTERS.get(sourceType)).get(column));
+        Map<String, CdcMetadataConverter> converters = METADATA_CONVERTERS.get(sourceType);
+        checkArgument(
+                converters != null,
+                "Source type '%s' does not support metadata columns. Supported source types: %s.",
+                sourceType,
+                METADATA_CONVERTERS.keySet());
+        return checkNotNull(converters.get(column));
     }
 
     private CdcMetadataConverter[] cdcMetadataConverters() {
