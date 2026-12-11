@@ -35,6 +35,8 @@ import com.jayway.jsonpath.spi.json.JsonProvider;
 import com.jayway.jsonpath.spi.mapper.MappingProvider;
 import org.apache.flink.configuration.Configuration;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -51,6 +53,7 @@ import static org.apache.paimon.flink.action.cdc.mongodb.MongoDBActionUtils.FIEL
 import static org.apache.paimon.flink.action.cdc.mongodb.MongoDBActionUtils.PARSER_PATH;
 import static org.apache.paimon.flink.action.cdc.mongodb.MongoDBActionUtils.START_MODE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 
 /** Test for {@link Mongo4VersionStrategy}. */
 class Mongo4VersionStrategyTest {
@@ -83,6 +86,32 @@ class Mongo4VersionStrategyTest {
         assertThat(records.get(1).data())
                 .containsEntry("_id", "507f1f77bcf86cd799439011")
                 .containsEntry("name", "scooter");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"update", "replace"})
+    void testSpecifiedModeRejectsRetractionWithoutPostImage(String operation) {
+        ObjectNode event = changeEvent(operation, null, ID);
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> extract(event))
+                .withMessageContaining(operation)
+                .withMessageContaining("fullDocument");
+
+        event.putNull("fullDocument");
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> extract(event))
+                .withMessageContaining(operation)
+                .withMessageContaining("fullDocument");
+    }
+
+    @Test
+    void testDynamicModeUpdateWithoutPostImage() throws Exception {
+        ObjectNode event = changeEvent("update", null, ID);
+        event.putNull("fullDocument");
+
+        assertThat(extract(event, new Configuration(), Collections.emptyList()))
+                .extracting(CdcRecord::kind)
+                .containsExactly(RowKind.DELETE);
     }
 
     @Test
@@ -140,6 +169,80 @@ class Mongo4VersionStrategyTest {
         // Computed columns are evaluated from the source fields: name from _id, region and prefix
         // from the source field name, which the document key lacks. region replaces the key field.
         assertThat(records.get(0).knownFields()).containsExactlyInAnyOrder("_id", "name");
+    }
+
+    @Test
+    void testCaseInsensitiveComputedColumnReplacesDocumentKeyField() throws Exception {
+        String document = "{\"_id\": \"1\", \"Region\": \"east\", \"name\": \"north\"}";
+        String key = "{\"_id\": \"1\", \"Region\": \"east\"}";
+        List<CdcRecord> records =
+                extract(
+                        changeEvent("update", document, key),
+                        false,
+                        "_id,Region,name",
+                        "$._id,$.Region,$.name",
+                        "region=upper(name)",
+                        "region_copy=upper(Region)");
+
+        assertThat(records)
+                .extracting(CdcRecord::kind)
+                .containsExactly(RowKind.DELETE, RowKind.INSERT);
+        assertThat(records.get(0).data())
+                .doesNotContainKey("Region")
+                .containsEntry("region", null)
+                .containsEntry("region_copy", "EAST");
+        assertThat(records.get(0).knownFields()).containsExactlyInAnyOrder("_id", "region_copy");
+        assertThat(records.get(1).data())
+                .doesNotContainKey("Region")
+                .containsEntry("region", "NORTH");
+    }
+
+    @Test
+    void testComputedColumnReplacementUsesCatalogCaseFolding() throws Exception {
+        String key = "{\"_id\": \"1\", \"\u0131\": \"east\"}";
+        CdcRecord delete =
+                extract(
+                                changeEvent("delete", null, key),
+                                false,
+                                "_id,\u0131,name",
+                                "$._id,$['\u0131'],$.name",
+                                "i=upper(name)")
+                        .get(0)
+                        .fieldNameLowerCase();
+
+        assertThat(delete.data()).containsEntry("\u0131", "east").containsEntry("i", null);
+        assertThat(delete.knownFields()).containsExactlyInAnyOrder("_id", "\u0131");
+    }
+
+    @Test
+    void testComputedRetractionChecksTheFieldUsedForEvaluation() throws Exception {
+        String document = "{\"_id\": \"1\", \"i\": \"east\", \"\u0131\": \"west\"}";
+        String key = "{\"_id\": \"1\", \"\u0131\": \"west\"}";
+        List<CdcRecord> records =
+                extract(
+                        changeEvent("update", document, key),
+                        false,
+                        "_id,i,\u0131",
+                        "$._id,$.i,$['\u0131']",
+                        "pt=upper(i)");
+
+        assertThat(records.get(0).data()).containsEntry("pt", null);
+        assertThat(records.get(0).knownFields()).containsExactlyInAnyOrder("_id", "\u0131");
+        assertThat(records.get(1).data()).containsEntry("pt", "EAST");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"delete", "update", "replace"})
+    void testRejectsRetractionWithoutDocumentKey(String operation) {
+        ObjectNode event = changeEvent(operation, FULL_DOCUMENT, null);
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> extract(event))
+                .withMessageContaining("MongoDB " + operation + " event is missing documentKey");
+
+        event.remove("documentKey");
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> extract(event))
+                .withMessageContaining("MongoDB " + operation + " event is missing documentKey");
     }
 
     @Test
@@ -225,6 +328,16 @@ class Mongo4VersionStrategyTest {
     private static List<CdcRecord> extract(
             JsonNode root, String fieldNames, String fieldPaths, String... computedColumns)
             throws Exception {
+        return extract(root, true, fieldNames, fieldPaths, computedColumns);
+    }
+
+    private static List<CdcRecord> extract(
+            JsonNode root,
+            boolean caseSensitive,
+            String fieldNames,
+            String fieldPaths,
+            String... computedColumns)
+            throws Exception {
         Configuration config = new Configuration();
         config.set(START_MODE, "specified");
         config.set(FIELD_NAME, fieldNames);
@@ -234,7 +347,10 @@ class Mongo4VersionStrategyTest {
                 IntStream.range(0, names.size())
                         .mapToObj(i -> new DataField(i, names.get(i), DataTypes.STRING()))
                         .collect(Collectors.toList());
-        return extract(root, config, buildComputedColumns(Arrays.asList(computedColumns), fields));
+        return extract(
+                root,
+                config,
+                buildComputedColumns(Arrays.asList(computedColumns), fields, caseSensitive));
     }
 
     private static List<CdcRecord> extract(
@@ -247,7 +363,7 @@ class Mongo4VersionStrategyTest {
                         .collect(Collectors.toList());
     }
 
-    private static JsonNode changeEvent(String op, String fullDocument, String documentKey) {
+    private static ObjectNode changeEvent(String op, String fullDocument, String documentKey) {
         ObjectNode root = JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.createObjectNode();
         root.put("operationType", op);
         if (fullDocument != null) {

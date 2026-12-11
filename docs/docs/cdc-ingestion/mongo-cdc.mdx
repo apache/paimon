@@ -64,10 +64,14 @@ table needs another field to apply it:
   write;
 - the `aggregation` merge engine without `aggregation.remove-record-on-delete`, unless every
   non-key field sets `fields.<field>.ignore-retract`;
-- the `partial-update` merge engine with a `sequence-group`.
+- the `partial-update` merge engine without `partial-update.remove-record-on-delete = true`,
+  or with a `sequence-group`.
+- the `first-row` merge engine, which requires `ignore-delete = true` to accept these events.
 
 With `schema.start.mode=specified`, such a table fails the job at the first delete, update or
-replace. The action reads a document key field only through a path of plain property names, such as
+replace. The parser requires a `fullDocument` for updates and replacements before it emits
+their retraction. Standalone deletes use `documentKey`. The action reads a document key field
+only through a path of plain property names, such as
 `$.region`. The document key holds a nested shard key field under its dotted name, such as
 `"location.region"`, so a table partitioned by a nested shard key fails too. A document without its
 shard key field has no such field in the document key either, so a table partitioned by the shard

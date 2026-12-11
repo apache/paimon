@@ -60,6 +60,7 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
     private final TableWriteFactory tableWriteFactory;
 
     @Nullable private UriReaderFactory blobDescriptorReaderFactory;
+    @Nullable private ExecutorService compactExecutor;
 
     protected TableWriteImpl<?> write;
 
@@ -120,10 +121,14 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
         if (metricGroup != null) {
             tableWrite.withMetricRegistry(new FlinkMetricRegistry(metricGroup));
         }
+        if (compactExecutor != null) {
+            tableWrite.withCompactExecutor(compactExecutor);
+        }
         return tableWrite;
     }
 
     public void withCompactExecutor(ExecutorService compactExecutor) {
+        this.compactExecutor = compactExecutor;
         write.withCompactExecutor(compactExecutor);
     }
 

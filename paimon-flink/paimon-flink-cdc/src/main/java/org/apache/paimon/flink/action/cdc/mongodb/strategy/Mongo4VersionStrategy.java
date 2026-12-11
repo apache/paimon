@@ -42,6 +42,7 @@ import static org.apache.paimon.flink.action.cdc.mongodb.strategy.MongoVersionSt
 import static org.apache.paimon.flink.action.cdc.mongodb.strategy.MongoVersionStrategy.processParsedData;
 import static org.apache.paimon.flink.action.cdc.mongodb.strategy.MongoVersionStrategy.schemaAcquisitionMode;
 import static org.apache.paimon.flink.action.cdc.mongodb.strategy.MongoVersionStrategy.toDocument;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
  * Implementation class for extracting records from MongoDB versions greater than 4.x and less than
@@ -110,10 +111,19 @@ public class Mongo4VersionStrategy implements MongoVersionStrategy {
                 break;
             case OP_REPLACE:
             case OP_UPDATE:
+                if ((fullDocument == null || fullDocument.isNull())
+                        && schemaAcquisitionMode(mongodbConfig)
+                                == SchemaAcquisitionMode.SPECIFIED) {
+                    throw new IllegalArgumentException(
+                            "MongoDB "
+                                    + op
+                                    + " event is missing fullDocument. Cannot retract the old row"
+                                    + " without a replacement in specified mode.");
+                }
                 // Before version 6.0 of MongoDB, it was not possible to obtain 'Update Before'
                 // information. Therefore, data is first deleted using the primary key '_id', and
                 // then inserted.
-                records.add(processRecord(documentKey, RowKind.DELETE, true));
+                records.add(processRetraction(op, documentKey));
                 RichCdcMultiplexRecord updateRecord =
                         processRecord(fullDocument, RowKind.INSERT, false);
                 if (updateRecord != null) {
@@ -121,12 +131,21 @@ public class Mongo4VersionStrategy implements MongoVersionStrategy {
                 }
                 break;
             case OP_DELETE:
-                records.add(processRecord(documentKey, RowKind.DELETE, true));
+                records.add(processRetraction(op, documentKey));
                 break;
             default:
                 throw new UnsupportedOperationException("Unknown record type: " + op);
         }
         return records;
+    }
+
+    private RichCdcMultiplexRecord processRetraction(String operation, JsonNode documentKey)
+            throws JsonProcessingException {
+        checkArgument(
+                documentKey != null && !documentKey.isNull(),
+                "MongoDB %s event is missing documentKey.",
+                operation);
+        return processRecord(documentKey, RowKind.DELETE, true);
     }
 
     /**
@@ -161,9 +180,6 @@ public class Mongo4VersionStrategy implements MongoVersionStrategy {
 
     private RichCdcMultiplexRecord processDocumentKey(JsonNode documentKey, RowKind rowKind)
             throws JsonProcessingException {
-        if (documentKey == null || documentKey.isNull()) {
-            return null;
-        }
         Map<String, String> parsedRow =
                 parseFields(
                         toDocument(documentKey, mongodbConfig),
@@ -194,10 +210,10 @@ public class Mongo4VersionStrategy implements MongoVersionStrategy {
                 });
         Set<String> knownFields = new HashSet<>(keyFields);
         for (ComputedColumn column : computedColumns) {
-            knownFields.remove(column.columnName());
+            knownFields.removeIf(column::matchesColumnName);
         }
         for (ComputedColumn column : computedColumns) {
-            if (column.isComputedFrom(keyFields)) {
+            if (column.isComputedFrom(parsedRow.keySet(), keyFields)) {
                 knownFields.add(column.columnName());
             }
         }

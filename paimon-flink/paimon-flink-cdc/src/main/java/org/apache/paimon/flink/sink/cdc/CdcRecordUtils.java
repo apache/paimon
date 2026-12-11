@@ -196,6 +196,18 @@ public class CdcRecordUtils {
                                 : ""));
     }
 
+    /** Retries a rejected retraction against the latest table schema and write policy. */
+    static FileStoreTable refreshTableForPartialRetraction(CdcRecord record, FileStoreTable table) {
+        try {
+            checkPartialRetraction(record, table);
+            return table;
+        } catch (IllegalStateException rejected) {
+            FileStoreTable latest = table.copyWithLatestSchema(true);
+            checkPartialRetraction(record, latest);
+            return latest;
+        }
+    }
+
     /**
      * Whether a retraction gets the same value of the field as the row it retracts. A field that
      * the record does not carry at all is filled the same way for the row.
@@ -233,6 +245,9 @@ public class CdcRecordUtils {
                     "the aggregation merge engine retracts the values of the other fields. A "
                             + "table created with '%s' = 'true' removes the row instead",
                     CoreOptions.AGGREGATION_REMOVE_RECORD_ON_DELETE.key());
+        }
+        if (options.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW) {
+            return "the first-row merge engine does not accept retractions";
         }
         boolean hasSequenceGroup =
                 table.options().keySet().stream()

@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
+import static org.apache.paimon.utils.StringUtils.toLowerCaseIfNeed;
 
 /**
  * A Computed column's value is computed from input columns. Only expression with at most two inputs
@@ -52,6 +53,12 @@ public class ComputedColumn implements Serializable {
 
     public String columnName() {
         return columnName;
+    }
+
+    /** Whether this column replaces a source field with the given name. */
+    public boolean matchesColumnName(String field) {
+        return toLowerCaseIfNeed(columnName, caseSensitive)
+                .equals(toLowerCaseIfNeed(field, caseSensitive));
     }
 
     public DataType columnType() {
@@ -112,11 +119,12 @@ public class ComputedColumn implements Serializable {
      * Whether this column is computed from the given fields alone: it is a constant, or it
      * references one of them. A column such as {@code now()} is not.
      */
-    public boolean isComputedFrom(Set<String> fields) {
+    public boolean isComputedFrom(Set<String> inputFields, Set<String> knownFields) {
         if (fieldReference() == null) {
             return expression instanceof Expression.CastExpression;
         }
-        return referencedField(fields) != null;
+        String field = referencedField(inputFields);
+        return field != null && knownFields.contains(field);
     }
 
     void disallowMetadataReferences() {

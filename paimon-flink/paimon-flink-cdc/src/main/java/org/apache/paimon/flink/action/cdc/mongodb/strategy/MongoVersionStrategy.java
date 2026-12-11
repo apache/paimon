@@ -217,8 +217,14 @@ public interface MongoVersionStrategy {
 
         parsedRow.forEach(
                 (column, value) -> {
-                    schemaBuilder.column(column, DataTypes.STRING());
-                    resultMap.put(column, value);
+                    if (computedColumns.stream()
+                            .noneMatch(
+                                    c ->
+                                            !c.columnName().equals(column)
+                                                    && c.matchesColumnName(column))) {
+                        schemaBuilder.column(column, DataTypes.STRING());
+                        resultMap.put(column, value);
+                    }
                 });
         computedColumns.forEach(
                 computedColumn -> {

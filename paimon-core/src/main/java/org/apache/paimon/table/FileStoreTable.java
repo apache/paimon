@@ -142,6 +142,11 @@ public interface FileStoreTable extends DataTable {
     /** TODO: this method is weird, old options will overwrite new options. */
     FileStoreTable copyWithLatestSchema();
 
+    /** Refreshes the schema and optionally the persisted options, retaining runtime overrides. */
+    default FileStoreTable copyWithLatestSchema(boolean refreshOptions) {
+        return copyWithLatestSchema();
+    }
+
     @Override
     TableWriteImpl<?> newWrite(String commitUser);
 

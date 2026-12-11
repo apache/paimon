@@ -489,11 +489,34 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     @Override
     public FileStoreTable copyWithLatestSchema() {
+        return copyWithLatestSchema(false);
+    }
+
+    @Override
+    public FileStoreTable copyWithLatestSchema(boolean refreshOptions) {
         Optional<TableSchema> optionalLatestSchema = schemaManager().latest();
         if (optionalLatestSchema.isPresent()) {
             TableSchema latestSchema = optionalLatestSchema.get();
             Map<String, String> mergedOptions = new HashMap<>(latestSchema.options());
-            mergedOptions.putAll(tableSchema.options());
+            if (refreshOptions) {
+                if (appliedDynamicOptionKeys != null) {
+                    for (String key : appliedDynamicOptionKeys) {
+                        String value = tableSchema.options().get(key);
+                        if (value == null) {
+                            mergedOptions.remove(key);
+                        } else {
+                            mergedOptions.put(key, value);
+                        }
+                    }
+                }
+                mergedOptions.put(PATH.key(), path.toString());
+                mergedOptions.put(CoreOptions.BRANCH.key(), currentBranch());
+                Options refreshedOptions = Options.fromMap(mergedOptions);
+                CoreOptions.setDefaultValues(refreshedOptions);
+                mergedOptions = refreshedOptions.toMap();
+            } else {
+                mergedOptions.putAll(tableSchema.options());
+            }
             TableSchema newTableSchema = latestSchema.copy(mergedOptions);
             return copy(newTableSchema);
         } else {

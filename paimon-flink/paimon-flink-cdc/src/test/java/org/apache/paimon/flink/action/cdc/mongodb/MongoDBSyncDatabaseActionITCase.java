@@ -244,6 +244,40 @@ public class MongoDBSyncDatabaseActionITCase extends MongoDBActionITCaseBase {
 
     @Test
     @Timeout(60)
+    public void testSpecifiedModeReplacesCaseInsensitiveFieldWithComputedColumn() throws Exception {
+        String dbName = database + UUID.randomUUID();
+        writeRecordsToMongoDB("test-data-1", dbName, "database");
+        Map<String, String> mongodbConfig = getBasicMongoDBConfig();
+        mongodbConfig.put("database", dbName);
+        mongodbConfig.put("schema.start.mode", "specified");
+        mongodbConfig.put("field.name", "_id,Name");
+        mongodbConfig.put("parser.path", "$._id,$.name");
+        MongoDBSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mongodbConfig)
+                        .withCatalogConfig(
+                                Collections.singletonMap(
+                                        CatalogOptions.CASE_SENSITIVE.key(), "false"))
+                        .withTableConfig(getBasicTableConfig())
+                        .withComputedColumnArgs(Collections.singletonList("name=cast(computed)"))
+                        .includingTables("t1")
+                        .build();
+        runActionWithDefaultEnv(action);
+
+        waitingTables("t1");
+        FileStoreTable table = getFileStoreTable("t1");
+        assertThat(table.rowType().getFieldNames()).containsExactly("_id", "name");
+        waitForResult(
+                Arrays.asList(
+                        "+I[100000000000000000000101, computed]",
+                        "+I[100000000000000000000102, computed]",
+                        "+I[100000000000000000000103, computed]"),
+                table,
+                table.rowType(),
+                Collections.singletonList("_id"));
+    }
+
+    @Test
+    @Timeout(60)
     public void testTableAffix() throws Exception {
         // create table t1
         createFileStoreTable(

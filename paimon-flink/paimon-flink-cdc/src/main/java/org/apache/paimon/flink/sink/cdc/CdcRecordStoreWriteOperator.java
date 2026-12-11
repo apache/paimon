@@ -37,7 +37,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Optional;
 
-import static org.apache.paimon.flink.sink.cdc.CdcRecordUtils.checkPartialRetraction;
+import static org.apache.paimon.flink.sink.cdc.CdcRecordUtils.refreshTableForPartialRetraction;
 import static org.apache.paimon.flink.sink.cdc.CdcRecordUtils.toGenericRow;
 
 /**
@@ -105,18 +105,21 @@ public class CdcRecordStoreWriteOperator extends TableWriteOperator<CdcRecord> {
     @Override
     public void processElement(StreamRecord<CdcRecord> element) throws Exception {
         CdcRecord record = element.getValue();
-        checkPartialRetraction(record, table);
+        FileStoreTable previousTable = table;
+        table = refreshTableForPartialRetraction(record, table);
         Optional<GenericRow> optionalConverted =
                 toGenericRow(record, table.schema().fields(), logCorruptRecord);
         if (!optionalConverted.isPresent()) {
             for (int retry = 0; retry < maxRetryNumTimes; ++retry) {
-                table = table.copyWithLatestSchema();
+                table = refreshTableForPartialRetraction(record, table.copyWithLatestSchema());
                 optionalConverted = toGenericRow(record, table.schema().fields(), logCorruptRecord);
                 if (optionalConverted.isPresent()) {
                     break;
                 }
                 Thread.sleep(retrySleepMillis);
             }
+            write.replace(table);
+        } else if (table != previousTable) {
             write.replace(table);
         }
 

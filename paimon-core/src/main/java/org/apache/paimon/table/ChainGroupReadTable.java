@@ -190,8 +190,14 @@ public class ChainGroupReadTable extends FallbackReadFileStoreTable {
 
     @Override
     public FileStoreTable copyWithLatestSchema() {
+        return copyWithLatestSchema(false);
+    }
+
+    @Override
+    public FileStoreTable copyWithLatestSchema(boolean refreshOptions) {
         return new ChainGroupReadTable(
-                wrapped.copyWithLatestSchema(), other().copyWithLatestSchema());
+                wrapped.copyWithLatestSchema(refreshOptions),
+                other().copyWithLatestSchema(refreshOptions));
     }
 
     /**

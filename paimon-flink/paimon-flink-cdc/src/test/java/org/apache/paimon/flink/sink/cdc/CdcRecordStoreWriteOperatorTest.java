@@ -282,6 +282,10 @@ public class CdcRecordStoreWriteOperatorTest {
                 options("merge-engine", "partial-update", "fields.ts.sequence-group", "v"),
                 "sequence group",
                 true);
+        assertRejected(
+                options("merge-engine", "first-row"),
+                "first-row merge engine does not accept retractions",
+                true);
         // The NOT NULL check rejects the NULL partition value even with ignore-delete.
         assertRejected(
                 createTable(DataTypes.STRING().notNull(), true, new Options()),
@@ -316,6 +320,50 @@ public class CdcRecordStoreWriteOperatorTest {
         // generated partition value misses the row even if the column is computed from the key.
         assertRejected(
                 createGeneratedRegionTable("CAST(k AS STRING)"), "partition key 'region'", true);
+    }
+
+    @Test
+    @Timeout(30)
+    public void testRefreshesTableOptionsBeforeRejectingPartialRetraction() throws Exception {
+        FileStoreTable table = createRegionTable(options("ignore-delete", "false"));
+        FileStoreTable withOverride =
+                table.copy(Collections.singletonMap("ignore-delete", "false"));
+        try (OneInputStreamOperatorTestHarness<CdcRecord, Committable> harness =
+                createTestHarness(table)) {
+            harness.open();
+            table.schemaManager().commitChanges(SchemaChange.setOption("ignore-delete", "true"));
+
+            CdcRecord delete = keyOnlyDelete("k");
+            harness.processElement(delete, 1);
+            harness.prepareSnapshotPreBarrier(1);
+            assertThat(harness.extractOutputValues()).isEmpty();
+
+            assertThatThrownBy(
+                            () ->
+                                    CdcRecordUtils.refreshTableForPartialRetraction(
+                                            delete, withOverride))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("partition key 'region'");
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testRefreshesTableOptionsOnTheCurrentBranch() throws Exception {
+        FileStoreTable main = createRegionTable(options("ignore-delete", "false"));
+        main.createBranch("cdc");
+        FileStoreTable branch = main.switchToBranch("cdc");
+        branch.schemaManager().commitChanges(SchemaChange.setOption("ignore-delete", "true"));
+
+        FileStoreTable refreshed =
+                CdcRecordUtils.refreshTableForPartialRetraction(keyOnlyDelete("k"), branch);
+
+        assertThat(CoreOptions.branch(refreshed.options())).isEqualTo("cdc");
+        assertThat(refreshed.coreOptions().ignoreDelete()).isTrue();
+        assertThat(refreshed.schema().id())
+                .isEqualTo(refreshed.schemaManager().latest().get().id());
+        assertThat(main.schemaManager().latest().get().options())
+                .containsEntry("ignore-delete", "false");
     }
 
     @Test
@@ -403,19 +451,42 @@ public class CdcRecordStoreWriteOperatorTest {
         Options options = options("sequence.field", "ts");
         options.set(CoreOptions.BUCKET, -1);
         FileStoreTable table = createTable(options);
+        try (OneInputStreamOperatorTestHarness<Tuple2<CdcRecord, Integer>, Committable> harness =
+                createDynamicBucketTestHarness(table)) {
+            harness.open();
+            assertThatThrownBy(() -> harness.processElement(Tuple2.of(keyOnlyDelete("k"), 0), 1))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("sequence field 'ts'");
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testDynamicBucketRefreshesTableOptionsBeforeRejectingPartialRetraction()
+            throws Exception {
+        FileStoreTable table =
+                createTable(
+                        options("bucket", "-1", "sequence.field", "ts", "ignore-delete", "false"));
+        try (OneInputStreamOperatorTestHarness<Tuple2<CdcRecord, Integer>, Committable> harness =
+                createDynamicBucketTestHarness(table)) {
+            harness.open();
+            table.schemaManager().commitChanges(SchemaChange.setOption("ignore-delete", "true"));
+
+            harness.processElement(Tuple2.of(keyOnlyDelete("k"), 0), 1);
+            harness.prepareSnapshotPreBarrier(1);
+            assertThat(harness.extractOutputValues()).isEmpty();
+        }
+    }
+
+    private OneInputStreamOperatorTestHarness<Tuple2<CdcRecord, Integer>, Committable>
+            createDynamicBucketTestHarness(FileStoreTable table) throws Exception {
         CdcDynamicBucketWriteOperator.Factory factory =
                 new CdcDynamicBucketWriteOperator.Factory(
                         table, storeSinkWriteProvider(), commitUser);
         OneInputStreamOperatorTestHarness<Tuple2<CdcRecord, Integer>, Committable> harness =
                 new OneInputStreamOperatorTestHarness<>(factory, new JavaSerializer<>());
         harness.setup(new CommittableTypeInfo().createSerializer(new ExecutionConfig()));
-        harness.open();
-
-        assertThatThrownBy(() -> harness.processElement(Tuple2.of(keyOnlyDelete("k"), 0), 1))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("sequence field 'ts'");
-
-        harness.close();
+        return harness;
     }
 
     private void assertRejected(Options options, String reason, boolean ignoreDeleteHelps)
