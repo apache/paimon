@@ -701,6 +701,12 @@ class TableValuedFunctionsTest extends PaimonHiveTestBase with AdaptiveSparkPlan
         "REPLACE TABLE t USING paimon TBLPROPERTIES ('primary-key' = 'a', 'bucket' = '1') " +
           "AS SELECT * FROM paimon_incremental_to_auto_tag('t', '2024-12-02')")
       checkAnswer(sql("SELECT * FROM t"), Seq(Row(2, "b")))
+
+      // A missing auto tag remains an empty input after truncation.
+      sql(
+        "REPLACE TABLE t USING paimon TBLPROPERTIES ('primary-key' = 'a', 'bucket' = '1') " +
+          "AS SELECT * FROM paimon_incremental_to_auto_tag('t', '2024-12-03')")
+      checkAnswer(sql("SELECT * FROM t"), Seq.empty)
     }
   }
 

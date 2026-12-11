@@ -153,7 +153,11 @@ object PaimonTableAsSelectHelper {
           // A missing explicit snapshot could be created by the truncate itself.
           resolveSnapshot(effective)
           None
-        case StartupMode.INCREMENTAL if effective.contains(CoreOptions.INCREMENTAL_BETWEEN) =>
+        case StartupMode.INCREMENTAL
+            if effective.contains(CoreOptions.INCREMENTAL_BETWEEN) ||
+              (effective.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG) &&
+                !effective.contains(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP)) =>
+          // Match the batch scanner's precedence. Truncation does not maintain auto tags.
           checkIncrementalBounds(table, readOptions)
           None
         case _ =>
