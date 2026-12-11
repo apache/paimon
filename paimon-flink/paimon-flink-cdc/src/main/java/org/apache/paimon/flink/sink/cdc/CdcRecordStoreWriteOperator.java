@@ -37,6 +37,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Optional;
 
+import static org.apache.paimon.flink.sink.cdc.CdcRecordUtils.checkPartialRetraction;
 import static org.apache.paimon.flink.sink.cdc.CdcRecordUtils.toGenericRow;
 
 /**
@@ -104,6 +105,7 @@ public class CdcRecordStoreWriteOperator extends TableWriteOperator<CdcRecord> {
     @Override
     public void processElement(StreamRecord<CdcRecord> element) throws Exception {
         CdcRecord record = element.getValue();
+        checkPartialRetraction(record, table);
         Optional<GenericRow> optionalConverted =
                 toGenericRow(record, table.schema().fields(), logCorruptRecord);
         if (!optionalConverted.isPresent()) {

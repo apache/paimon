@@ -94,18 +94,29 @@ public class ComputedColumn implements Serializable {
             Map<String, String> rowData,
             Set<String> base64EncodedFields,
             Map<String, String> metadataValues) {
-        String field = referencedField(rowData);
+        String field = referencedField(rowData.keySet());
         if (field != null) {
             return eval(
                     decodeBase64IfNeeded(rowData.get(field), base64EncodedFields.contains(field)));
         }
 
-        field = referencedField(metadataValues);
+        field = referencedField(metadataValues.keySet());
         if (field != null) {
             checkMetadataReferenceAllowed();
             return eval(metadataValues.get(field));
         }
         return eval(null);
+    }
+
+    /**
+     * Whether this column is computed from the given fields alone: it is a constant, or it
+     * references one of them. A column such as {@code now()} is not.
+     */
+    public boolean isComputedFrom(Set<String> fields) {
+        if (fieldReference() == null) {
+            return expression instanceof Expression.CastExpression;
+        }
+        return referencedField(fields) != null;
     }
 
     void disallowMetadataReferences() {
@@ -122,16 +133,16 @@ public class ComputedColumn implements Serializable {
     }
 
     @Nullable
-    private String referencedField(Map<String, String> values) {
+    private String referencedField(Set<String> fields) {
         String reference = fieldReference();
         if (reference == null) {
             return null;
         }
-        if (values.containsKey(reference)) {
+        if (fields.contains(reference)) {
             return reference;
         }
         if (!caseSensitive) {
-            for (String field : values.keySet()) {
+            for (String field : fields) {
                 if (reference.equalsIgnoreCase(field)) {
                     return field;
                 }
