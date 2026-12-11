@@ -32,6 +32,7 @@ _EXPECTED_SYSTEM_TABLES = (
     "tags",
     "branches",
     "file_key_ranges",
+    "file_indexes",
     "table_indexes",
     "consumers",
 )

@@ -112,7 +112,7 @@ class FilesystemCatalogSystemTableDispatchTest(unittest.TestCase):
         fields = self.catalog.get_table("db.t").fields
         self.catalog.create_table(
             "db.auth", Schema(fields=fields, options={"query-auth.enabled": "true"}), False)
-        for name in ("files", "file_key_ranges", "binlog", "statistics", "FILES"):
+        for name in ("files", "file_key_ranges", "file_indexes", "binlog", "statistics", "FILES"):
             with self.subTest(name=name):
                 with self.assertRaises(NotImplementedError) as cm:
                     self.catalog.get_table("db.auth$" + name)
@@ -208,7 +208,7 @@ class RestCatalogSystemTableDispatchTest(unittest.TestCase):
 
     def test_query_auth_rejects_physical_metadata_tables(self):
         catalog, _ = self._build_catalog({"query-auth.enabled": "true"})
-        for name in ("files", "file_key_ranges", "binlog", "statistics"):
+        for name in ("files", "file_key_ranges", "file_indexes", "binlog", "statistics"):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(NotImplementedError, "not supported on a query-auth table"):
                     catalog.get_table("db.t$" + name)
