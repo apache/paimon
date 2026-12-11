@@ -20,7 +20,8 @@ package org.apache.paimon.data;
 
 /**
  * An {@link InternalArray} wrapper backed by a {@link GenericArray} of live elements that preserves
- * wrapper metadata across in-memory copies.
+ * wrapper metadata across in-memory copies while delegating logical {@link Object#equals(Object)}
+ * and {@link Object#hashCode()} to {@link #wrappedArray()}.
  */
 public interface WrappedGenericArray extends InternalArray {
 

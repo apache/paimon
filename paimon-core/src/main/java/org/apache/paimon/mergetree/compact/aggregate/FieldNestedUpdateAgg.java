@@ -208,6 +208,73 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
     }
 
     @Override
+    public Object aggReversed(Object accumulator, Object inputField) {
+        if (inputField == null) {
+            return accumulator;
+        }
+        if (keyProjection == null) {
+            return super.aggReversed(accumulator, inputField);
+        }
+        if (accumulator == null) {
+            return agg(null, inputField);
+        }
+
+        InternalArray acc = (InternalArray) accumulator;
+        InternalArray input = (InternalArray) inputField;
+        boolean accIsKeyed = acc instanceof KeyedNestedUpdateArray;
+        boolean inputIsKeyed = input instanceof KeyedNestedUpdateArray;
+        Map<BinaryRow, InternalRow> map = new HashMap<>();
+
+        if (!accIsKeyed && !inputIsKeyed) {
+            releaseActiveTombstones();
+            addNestedRows(input, map, false);
+            addNestedRows(acc, map, true);
+            return new GenericArray(map.values().toArray());
+        }
+
+        if (accIsKeyed && !inputIsKeyed) {
+            KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) acc;
+            if (canReuseTombstonesDirectly(accArray)) {
+                addNestedRows(input, map, false);
+                addNestedRows(accArray, map, true);
+                return shareTombstones(new GenericArray(map.values().toArray()), accArray);
+            }
+        }
+
+        if (!accIsKeyed) {
+            KeyedNestedUpdateArray inputArray = (KeyedNestedUpdateArray) input;
+            if (canReuseTombstonesDirectly(inputArray)) {
+                addNestedRows(inputArray, map, false);
+                addNestedRows(acc, map, true, inputArray.tombstones(), inputArray.tombstoneLimit());
+                return shareTombstones(new GenericArray(map.values().toArray()), inputArray);
+            }
+        }
+
+        if (accIsKeyed && inputIsKeyed) {
+            KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) acc;
+            KeyedNestedUpdateArray inputArray = (KeyedNestedUpdateArray) input;
+            if (canReuseTombstonesDirectly(accArray) && canReuseTombstonesDirectly(inputArray)) {
+                addNestedRows(inputArray, map, false);
+                addNestedRows(
+                        accArray, map, true, inputArray.tombstones(), inputArray.tombstoneLimit());
+                return unionTombstones(
+                        new GenericArray(map.values().toArray()), accArray, inputArray);
+            }
+        }
+
+        TombstoneLog retractedKeys = newActiveTombstones();
+        TombstoneLog inputTombstones = new TombstoneLog(null);
+        boolean hasNullKey = addValidatedRetractedKeys(acc, retractedKeys, null);
+        hasNullKey |= addValidatedRetractedKeys(input, inputTombstones, null);
+        for (int i = 0; i < inputTombstones.size(); i++) {
+            retractedKeys.add(inputTombstones.get(i));
+        }
+        addNestedRows(input, map, false);
+        addNestedRows(acc, map, true, inputTombstones, inputTombstones.size());
+        return toKeyedResultArray(map, retractedKeys, hasNullKey);
+    }
+
+    @Override
     public void reset() {
         releaseActiveTombstones();
     }
@@ -328,6 +395,9 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
                 retractedKeys.add(key);
             }
 
+            if (accumulator == null && (retractedKeys == null || retractedKeys.size() == 0)) {
+                return null;
+            }
             return toKeyedResultArray(map, retractedKeys, hasNullKey);
         }
     }
@@ -373,6 +443,15 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
 
     private void addNestedRows(
             InternalArray array, Map<BinaryRow, InternalRow> rows, boolean limitNewKeys) {
+        addNestedRows(array, rows, limitNewKeys, null, 0);
+    }
+
+    private void addNestedRows(
+            InternalArray array,
+            Map<BinaryRow, InternalRow> rows,
+            boolean limitNewKeys,
+            @Nullable TombstoneLog excludedTombstones,
+            int excludedLimit) {
         checkNotNull(keyProjection);
 
         for (int i = 0; i < array.size(); i++) {
@@ -384,6 +463,9 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             BinaryRow key = keyProjection.apply(row).copy();
 
             if (!applyNestedKeyNullStrategy(key)) {
+                continue;
+            }
+            if (excludedTombstones != null && excludedTombstones.contains(key, excludedLimit)) {
                 continue;
             }
 
@@ -799,31 +881,15 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             if (this == o) {
                 return true;
             }
-            if (o == null || getClass() != o.getClass()) {
-                return false;
+            if (o instanceof GenericArray || o instanceof WrappedGenericArray) {
+                return liveValues.equals(o);
             }
-            KeyedNestedUpdateArray that = (KeyedNestedUpdateArray) o;
-            if (tombstoneLimit != that.tombstoneLimit || !liveValues.equals(that.liveValues)) {
-                return false;
-            }
-            if (tombstones == that.tombstones) {
-                return true;
-            }
-            for (int i = 0; i < tombstoneLimit; i++) {
-                if (!that.containsTombstone(tombstones.get(i))) {
-                    return false;
-                }
-            }
-            return true;
+            return false;
         }
 
         @Override
         public int hashCode() {
-            int tombstoneHash = 0;
-            for (int i = 0; i < tombstoneLimit; i++) {
-                tombstoneHash += tombstones.get(i).hashCode();
-            }
-            return 31 * liveValues.hashCode() + tombstoneHash;
+            return liveValues.hashCode();
         }
     }
 }

@@ -2260,10 +2260,16 @@ public class FieldAggregatorTest {
         assertThat(unnest(merged, elementGetter))
                 .containsExactlyInAnyOrder(row(0, 2, "new", 1), row(0, 3, "keep", 5));
 
-        // 2. aggReversed (used by PartialUpdateMergeFunction sequence groups) preserves tombstones.
-        InternalArray mergedReversed = (InternalArray) agg.aggReversed(newer, older);
+        // 2. aggReversed(higherSeqOlderAcc, lowerSeqNewerSummary) applies newer tombstones to the
+        // older accumulator while ignoring older tombstones when a plain record arrives later.
+        InternalArray mergedReversed = (InternalArray) agg.aggReversed(older, newer);
         assertThat(unnest(mergedReversed, elementGetter))
                 .containsExactlyInAnyOrder(row(0, 2, "new", 1), row(0, 3, "keep", 5));
+        InternalArray laterPlainRecord =
+                (InternalArray)
+                        agg.aggReversed(newer, singletonArray(row(0, 1, "reinserted_later", 1)));
+        assertThat(unnest(laterPlainRecord, elementGetter))
+                .containsExactlyInAnyOrder(row(0, 1, "reinserted_later", 1), row(0, 2, "new", 1));
 
         // 3. Delete-then-reinsert with a smaller sequence still replaces the retracted older row,
         // while a subsequent stale insert without retraction is ignored by sequence comparison.
@@ -2420,6 +2426,25 @@ public class FieldAggregatorTest {
         InternalArray finalMerged = (InternalArray) consumerAgg.agg(realBucketOlder, acc);
         assertThat(unnest(finalMerged, elementGetter))
                 .containsExactlyInAnyOrder(row(0, 0, "live", 2), row(0, 9_999, "survivor", 5));
+
+        // 3. Retracting against a null accumulator with zero retracted keys preserves null.
+        assertThat(producerAgg.retract(null, new GenericArray(new Object[0]))).isNull();
+        assertThat(producerAgg.retract(null, new GenericArray(new InternalRow[] {null}))).isNull();
+        FieldNestedUpdateAgg ignoreAgg =
+                new FieldNestedUpdateAgg(
+                        FieldNestedUpdateAggFactory.NAME,
+                        DataTypes.ARRAY(elementRowType),
+                        Arrays.asList("k0", "k1"),
+                        CoreOptions.NestedKeyNullStrategy.IGNORE,
+                        Collections.singletonList("seq"),
+                        32);
+        assertThat(ignoreAgg.retract(null, singletonArray(row(0, null, "ignored", 1)))).isNull();
+
+        // 4. Symmetric live-element equality and hashCode between GenericArray and wrapper.
+        GenericArray plainExpected = singletonArray(row(0, 0, "live", 2));
+        assertThat(acc).isEqualTo(plainExpected);
+        assertThat(plainExpected).isEqualTo(acc);
+        assertThat(acc.hashCode()).isEqualTo(plainExpected.hashCode());
     }
 
     private List<Object> unnest(InternalArray array, InternalArray.ElementGetter elementGetter) {

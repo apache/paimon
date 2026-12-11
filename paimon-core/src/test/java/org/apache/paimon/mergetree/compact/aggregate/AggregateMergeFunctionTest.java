@@ -340,6 +340,44 @@ class AggregateMergeFunctionTest {
                         nestedKv(1L, RowKind.INSERT, 10, "a"),
                         copiedNewerRun);
         assertThat(readNestedItems(copiedSplitMerge)).containsExactly("20:b");
+
+        // 5. GenericRow/GenericArray equality and hashCode match live elements after retraction.
+        GenericRow expectedMergedRow =
+                GenericRow.of(
+                        1,
+                        new GenericArray(
+                                new Object[] {GenericRow.of(20, BinaryString.fromString("b"))}));
+        assertThat(singleMerge.value()).isEqualTo(expectedMergedRow);
+        assertThat(expectedMergedRow).isEqualTo(singleMerge.value());
+        assertThat(singleMerge.value().hashCode()).isEqualTo(expectedMergedRow.hashCode());
+        assertThat(splitMerge.value()).isEqualTo(expectedMergedRow);
+        assertThat(expectedMergedRow).isEqualTo(splitMerge.value());
+
+        // 6. Empty retraction against null accumulator preserves NULL across un-split and split.
+        KeyValue nullInsert1 =
+                new KeyValue()
+                        .replace(GenericRow.of(1), 1L, RowKind.INSERT, GenericRow.of(1, null));
+        KeyValue emptyRetract =
+                new KeyValue()
+                        .replace(
+                                GenericRow.of(1),
+                                2L,
+                                RowKind.UPDATE_BEFORE,
+                                GenericRow.of(1, new GenericArray(new Object[0])));
+        KeyValue nullUpdate =
+                new KeyValue()
+                        .replace(
+                                GenericRow.of(1), 3L, RowKind.UPDATE_AFTER, GenericRow.of(1, null));
+        assertThat(mergeNested(factory, nullInsert1, emptyRetract, nullUpdate).value().isNullAt(1))
+                .isTrue();
+        assertThat(
+                        mergeNested(
+                                        factory,
+                                        nullInsert1,
+                                        mergeNested(factory, emptyRetract, nullUpdate))
+                                .value()
+                                .isNullAt(1))
+                .isTrue();
     }
 
     private KeyValue mergeNestedWithCopy(

@@ -145,10 +145,14 @@ public final class GenericArray implements InternalArray, Serializable {
         if (this == o) {
             return true;
         }
-        if (o == null || getClass() != o.getClass()) {
+        final GenericArray that;
+        if (o instanceof GenericArray) {
+            that = (GenericArray) o;
+        } else if (o instanceof WrappedGenericArray) {
+            that = ((WrappedGenericArray) o).wrappedArray();
+        } else {
             return false;
         }
-        GenericArray that = (GenericArray) o;
         return size == that.size
                 && isPrimitiveArray == that.isPrimitiveArray
                 && Objects.deepEquals(array, that.array);

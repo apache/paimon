@@ -1709,7 +1709,7 @@ public class PartialUpdateMergeFunctionTest {
         assertThat(fn.getResult().valueKind()).isEqualTo(RowKind.INSERT);
         assertThat(readPartialNestedItems(fn.getResult())).containsExactly("30:c");
 
-        // Merging delete-only summary first + older insert (aggReversed path) also retracts both.
+        // Later insert after delete-only summary matches un-split execution.
         fn.reset();
         fn.add(deleteSummary);
         fn.add(
@@ -1720,7 +1720,7 @@ public class PartialUpdateMergeFunctionTest {
                         nestedItem(20, "b"),
                         nestedItem(30, "c")));
         assertThat(fn.getResult().valueKind()).isEqualTo(RowKind.INSERT);
-        assertThat(readPartialNestedItems(fn.getResult())).containsExactly("30:c");
+        assertThat(readPartialNestedItems(fn.getResult())).containsExactly("10:a", "20:b", "30:c");
 
         // 2. Delete + insert newer split copied via InternalRowUtils preserves tombstones.
         fn.reset();
@@ -1732,6 +1732,55 @@ public class PartialUpdateMergeFunctionTest {
         fn.add(nestedSeqKv(RowKind.INSERT, 1, nestedItem(10, "a")));
         fn.add(retractAndInsertSummary);
         assertThat(readPartialNestedItems(fn.getResult())).containsExactly("20:b");
+
+        // 3. Lower-sequence newer split summary (aggReversed) retracts keys from higher-sequence
+        // older record while keeping higher-sequence surviving values, matching un-split merge.
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "v1"), nestedItem(99, "keep4")));
+        fn.add(nestedSeqKv(RowKind.UPDATE_BEFORE, 1, nestedItem(20, "v2")));
+        fn.add(nestedSeqKv(RowKind.INSERT, 2, nestedItem(30, "v3"), nestedItem(99, "stale2")));
+        java.util.List<String> expectedUnsplit = readPartialNestedItems(fn.getResult());
+        assertThat(expectedUnsplit).containsExactly("30:v3", "99:keep4");
+
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.UPDATE_BEFORE, 1, nestedItem(20, "v2")));
+        fn.add(nestedSeqKv(RowKind.INSERT, 2, nestedItem(30, "v3"), nestedItem(99, "stale2")));
+        KeyValue lowerSeqSplitSummary = copyNestedSeqKv(fn.getResult(), rowType);
+
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "v1"), nestedItem(99, "keep4")));
+        fn.add(lowerSeqSplitSummary);
+        assertThat(readPartialNestedItems(fn.getResult())).isEqualTo(expectedUnsplit);
+
+        // Retract-then-reinsert in lower-sequence newer split summary also matches un-split merge.
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "v1"), nestedItem(99, "keep4")));
+        fn.add(nestedSeqKv(RowKind.UPDATE_BEFORE, 1, nestedItem(20, "v1")));
+        fn.add(
+                nestedSeqKv(
+                        RowKind.INSERT,
+                        2,
+                        nestedItem(20, "reborn2"),
+                        nestedItem(30, "v3"),
+                        nestedItem(99, "stale2")));
+        java.util.List<String> expectedReinsertUnsplit = readPartialNestedItems(fn.getResult());
+        assertThat(expectedReinsertUnsplit).containsExactly("20:reborn2", "30:v3", "99:keep4");
+
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.UPDATE_BEFORE, 1, nestedItem(20, "v1")));
+        fn.add(
+                nestedSeqKv(
+                        RowKind.INSERT,
+                        2,
+                        nestedItem(20, "reborn2"),
+                        nestedItem(30, "v3"),
+                        nestedItem(99, "stale2")));
+        KeyValue lowerSeqReinsertSummary = copyNestedSeqKv(fn.getResult(), rowType);
+
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "v1"), nestedItem(99, "keep4")));
+        fn.add(lowerSeqReinsertSummary);
+        assertThat(readPartialNestedItems(fn.getResult())).isEqualTo(expectedReinsertUnsplit);
     }
 
     private KeyValue nestedSeqKv(RowKind kind, int seq, InternalRow... items) {
