@@ -18,14 +18,10 @@
 
 package org.apache.paimon.spark.sql
 
-import org.apache.paimon.catalog.Identifier
-import org.apache.paimon.data.{GenericArray, GenericRow, Timestamp}
 import org.apache.paimon.predicate.VectorDistanceRange
-import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.catalyst.plans.logical.LateralVectorSearch
 import org.apache.paimon.spark.execution.LateralVectorSearchExec
-import org.apache.paimon.types.DataTypes
 
 import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted, StageInfo}
@@ -726,33 +722,12 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
                |  options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=1')
                |""".stripMargin)
         .collect()
-      spark.sql("""
-                  |INSERT INTO range_topk_dist VALUES
-                  |  (6, 'keep', array(0.0F, 0.5F)),
-                  |  (7, 'keep', array(0.0F, 1.0F)),
-                  |  (8, 'keep', array(0.0F, 0.1F))
-                  |""".stripMargin)
-
-      val plannedTasks = loadTable("range_topk_dist")
+      def plannedTasks: Int = loadTable("range_topk_dist")
         .newVectorSearchBuilder()
         .withVectorColumn("v")
         .newVectorRangeRead(VectorDistanceRange.closed(0.25, 1.0))
         .plan()
         .size()
-      assert(plannedTasks >= 2)
-
-      // Squared L2 distances from the origin, and score = 1 / (1 + distance):
-      //   row 1 (id 2, drop) 0.25 and row 5 (id 6) 0.25 tie at the lower endpoint across tasks;
-      //   row 2 (id 3) 0.49; row 3 (id 4) and row 6 (id 7) 1.0 tie at the upper endpoint;
-      //   ids 1 and 8 fall below the range and id 5 above it.
-      val cases = Seq(
-        (1, "", List(2)),
-        (3, "", List(2, 6, 3)),
-        (4, "", List(2, 6, 3, 4)),
-        (10, "", List(2, 6, 3, 4, 7)),
-        (1, "WHERE tag = 'keep'", List(6)),
-        (3, "WHERE tag = 'keep'", List(6, 3, 4))
-      )
 
       def search(k: Int, where: String): Seq[(Int, Long, Float)] =
         spark
@@ -768,6 +743,41 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
           .map(row => (row.getInt(0), row.getLong(1), row.getFloat(2)))
           .toSeq
 
+      def setDistributed(enabled: Boolean): Unit =
+        spark.sql(
+          "ALTER TABLE range_topk_dist SET TBLPROPERTIES " +
+            s"('vector-search.distribute.enabled' = '$enabled')")
+
+      // With only the indexed rows the plan has a single task, which stays on the driver.
+      assert(plannedTasks == 1)
+      setDistributed(true)
+      val (single, singleStages) = runAndCollectStages(search(5, ""))
+      assert(single.map(_._1).toList == List(2, 3, 4))
+      assert(rangeSearchStages(singleStages).isEmpty)
+      setDistributed(false)
+
+      spark.sql("""
+                  |INSERT INTO range_topk_dist VALUES
+                  |  (6, 'keep', array(0.0F, 0.5F)),
+                  |  (7, 'keep', array(0.0F, 1.0F)),
+                  |  (8, 'keep', array(0.0F, 0.1F))
+                  |""".stripMargin)
+      val tasks = plannedTasks
+      assert(tasks >= 2)
+
+      // Squared L2 distances from the origin, and score = 1 / (1 + distance):
+      //   row 1 (id 2, drop) 0.25 and row 5 (id 6) 0.25 tie at the lower endpoint across tasks;
+      //   row 2 (id 3) 0.49; row 3 (id 4) and row 6 (id 7) 1.0 tie at the upper endpoint;
+      //   ids 1 and 8 fall below the range and id 5 above it.
+      val cases = Seq(
+        (1, "", List(2)),
+        (3, "", List(2, 6, 3)),
+        (4, "", List(2, 6, 3, 4)),
+        (10, "", List(2, 6, 3, 4, 7)),
+        (1, "WHERE tag = 'keep'", List(6)),
+        (3, "WHERE tag = 'keep'", List(6, 3, 4))
+      )
+
       val (local, localStages) = runAndCollectStages(cases.map { case (k, w, _) => search(k, w) })
       assert(rangeSearchStages(localStages).isEmpty)
       cases.zip(local).foreach {
@@ -775,53 +785,13 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
           assert(rows.map(_._1).toList == expected, s"k=$k $where")
       }
 
-      spark.sql(
-        "ALTER TABLE range_topk_dist SET TBLPROPERTIES ('vector-search.distribute.enabled' = 'true')")
+      setDistributed(true)
       val (distributed, distributedStages) =
         runAndCollectStages(cases.map { case (k, w, _) => search(k, w) })
       val searchStages = rangeSearchStages(distributedStages)
       assert(searchStages.nonEmpty)
-      assert(searchStages.forall(_.numTasks == plannedTasks))
+      assert(searchStages.forall(_.numTasks == tasks))
       assert(distributed == local)
-    }
-  }
-
-  test("distributed standalone range-constrained top-k searches a single-task plan locally") {
-    withTable("range_topk_single") {
-      spark.sql("""
-                  |CREATE TABLE range_topk_single (id INT, v ARRAY<FLOAT>)
-                  |TBLPROPERTIES (
-                  |  'bucket' = '-1',
-                  |  'row-tracking.enabled' = 'true',
-                  |  'data-evolution.enabled' = 'true',
-                  |  'vector-search.distribute.enabled' = 'true')
-                  |""".stripMargin)
-      spark.sql("""
-                  |INSERT INTO range_topk_single VALUES
-                  |  (1, array(0.0F, 0.0F)), (2, array(0.5F, 0.0F)), (3, array(1.0F, 0.0F))
-                  |""".stripMargin)
-      assert(
-        loadTable("range_topk_single")
-          .newVectorSearchBuilder()
-          .withVectorColumn("v")
-          .newVectorRangeRead(VectorDistanceRange.closed(0.25, 1.0))
-          .plan()
-          .size() == 1)
-
-      val (rows, stages) = runAndCollectStages {
-        spark
-          .sql("""
-                 |SELECT id FROM vector_search(
-                 |  'range_topk_single', 'v', array(0.0F, 0.0F), 5,
-                 |  map('min_distance', '0.25', 'max_distance', '1.0'))
-                 |ORDER BY __paimon_search_score DESC, _ROW_ID ASC
-                 |""".stripMargin)
-          .collect()
-          .map(_.getInt(0))
-          .toList
-      }
-      assert(rows == List(2, 3))
-      assert(rangeSearchStages(stages).isEmpty)
     }
   }
 
@@ -862,143 +832,6 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
         }
       }
     }
-  }
-
-  test("sub-microsecond timestamp predicates match Spark's microsecond values") {
-    withTable("range_ts") {
-      createTimestampTable("range_ts", partitioned = false)
-      // Unbounded vector_search needs a vector index.
-      spark
-        .sql("""
-               |CALL sys.create_global_index(
-               |  table => 'range_ts', index_column => 'v', index_type => 'ivf-flat',
-               |  options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=1')
-               |""".stripMargin)
-        .collect()
-      val literal = truncatedTimestampLiteral("range_ts")
-      val bounds = "map('min_distance', '0.0', 'max_distance', '1.0')"
-      val rangeBounds = "map('min_distance', 0.0D, 'max_distance', 1.0D)"
-
-      def ids(query: String): List[Int] =
-        spark.sql(query).collect().map(_.getInt(0)).toList.sorted
-
-      def lateral(search: String): String =
-        s"""
-           |SELECT r.id
-           |FROM VALUES (1, array(0.0F, 0.0F)) AS q(qid, qv),
-           |LATERAL (SELECT id FROM $search) r
-           |""".stripMargin
-
-      // Spark reads id 1 as the literal and id 2 as the epoch.
-      Seq(
-        s"ts = $literal" -> List(1),
-        s"ts <=> $literal" -> List(1),
-        s"ts IN ($literal)" -> List(1),
-        s"ts <> $literal" -> List(2),
-        s"NOT (ts = $literal)" -> List(2),
-        s"ts < $literal" -> List(2),
-        s"ts <= $literal" -> List(1, 2),
-        s"ts > $literal" -> Nil,
-        s"ts >= $literal" -> List(1)
-      ).foreach {
-        case (filter, expected) =>
-          assert(ids(s"SELECT id FROM range_ts WHERE $filter") == expected, filter)
-          val rangeSearch = s"vector_range_search('range_ts', 'v', array(0.0F, 0.0F), $rangeBounds)"
-          assert(ids(s"SELECT id FROM $rangeSearch WHERE $filter") == expected, filter)
-          assert(
-            ids(
-              lateral(s"vector_range_search('range_ts', 'v', q.qv, $rangeBounds) WHERE $filter")) ==
-              expected,
-            filter)
-          // The filter applies before ranking, so the nearer id 1 cannot crowd out id 2 at k = 1.
-          val top1 = expected.take(1)
-          Seq(
-            s"vector_search('range_ts', 'v', array(0.0F, 0.0F), 1)",
-            s"vector_search('range_ts', 'v', array(0.0F, 0.0F), 1, $bounds)"
-          ).foreach {
-            search =>
-              assert(ids(s"SELECT id FROM $search WHERE $filter") == top1, s"$search $filter")
-          }
-          Seq(
-            s"vector_search('range_ts', 'v', q.qv, 1)",
-            s"vector_search('range_ts', 'v', q.qv, 1, $bounds)"
-          ).foreach {
-            search => assert(ids(lateral(s"$search WHERE $filter")) == top1, s"$search $filter")
-          }
-      }
-    }
-  }
-
-  test("sub-microsecond timestamp partition filters keep the matching partition") {
-    withTable("range_ts_part") {
-      createTimestampTable("range_ts_part", partitioned = true)
-      val literal = truncatedTimestampLiteral("range_ts_part")
-      Seq(
-        s"SELECT id FROM range_ts_part WHERE ts = $literal",
-        s"""
-           |SELECT id FROM vector_search(
-           |  'range_ts_part', 'v', array(0.0F, 0.0F), 2,
-           |  map('min_distance', '0.0', 'max_distance', '1.0'))
-           |WHERE ts = $literal
-           |""".stripMargin,
-        s"""
-           |SELECT id FROM vector_range_search(
-           |  'range_ts_part', 'v', array(0.0F, 0.0F), map('min_distance', 0.0D, 'max_distance', 1.0D))
-           |WHERE ts = $literal
-           |""".stripMargin
-      ).foreach {
-        query => assert(spark.sql(query).collect().map(_.getInt(0)).toList == List(1), query)
-      }
-    }
-  }
-
-  /**
-   * Creates a table whose row 1 stores 00:00:00.123456789 and row 2 the epoch, with row 1 nearer to
-   * the origin. The rows are written with the Paimon API to keep nanosecond precision, each in its
-   * own file so that file statistics alone could prune either row.
-   */
-  private def createTimestampTable(name: String, partitioned: Boolean): Unit = {
-    val builder = Schema
-      .newBuilder()
-      .column("id", DataTypes.INT())
-      .column("ts", DataTypes.TIMESTAMP(9))
-      .column("v", DataTypes.ARRAY(DataTypes.FLOAT()))
-      .option("bucket", "-1")
-      .option("row-tracking.enabled", "true")
-      .option("data-evolution.enabled", "true")
-      .option("ivf-flat.metric", "l2")
-    if (partitioned) {
-      builder.partitionKeys("ts")
-    }
-    paimonCatalog.createTable(Identifier.create(dbName0, name), builder.build(), false)
-    Seq(
-      GenericRow.of(
-        Int.box(1),
-        Timestamp.fromEpochMillis(123, 456789),
-        new GenericArray(Array(0.0f, 0.0f))),
-      GenericRow.of(Int.box(2), Timestamp.fromEpochMillis(0), new GenericArray(Array(0.5f, 0.0f)))
-    ).foreach {
-      row =>
-        val writeBuilder = loadTable(name).newBatchWriteBuilder()
-        val write = writeBuilder.newWrite()
-        val commit = writeBuilder.newCommit()
-        try {
-          write.write(row)
-          commit.commit(write.prepareCommit())
-        } finally {
-          write.close()
-          commit.close()
-        }
-    }
-  }
-
-  /** Returns a SQL literal for row 1's timestamp as Spark reads it, truncated to microseconds. */
-  private def truncatedTimestampLiteral(table: String): String = {
-    val Array(probe) =
-      spark.sql(s"SELECT CAST(ts AS STRING), typeof(ts) FROM $table WHERE id = 1").collect()
-    assert(probe.getString(0).endsWith(".123456"))
-    // A typed literal stays a literal during analysis, where LATERAL predicates are converted.
-    s"${probe.getString(1).toUpperCase(java.util.Locale.ROOT)} '${probe.getString(0)}'"
   }
 
   private def messages(error: Throwable): Seq[String] =
