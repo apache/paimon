@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.schema
 
 import org.apache.paimon.spark.{PostponeMergeOnRead, SparkTypeUtils}
-import org.apache.paimon.table.{FileStoreTable, SpecialFields, Table}
+import org.apache.paimon.table.{BucketMode, FileStoreTable, SpecialFields, Table}
 import org.apache.paimon.types.DataField
 import org.apache.paimon.types.DataTypeRoot.CHAR
 
@@ -36,7 +36,8 @@ case class PaimonMetadataColumn(
     preserveOnDelete: Boolean = true,
     preserveOnUpdate: Boolean = true,
     preserveOnReinsert: Boolean = false,
-    nullable: Boolean = true)
+    nullable: Boolean = true,
+    allowMixedCharKeyRows: Boolean = false)
   extends PaimonMetadataColumnBase {
 
   // Only affects the Spark `MetadataColumn` capability (thus the relation's metadata output and
@@ -134,7 +135,13 @@ object PaimonMetadataColumn {
       .iterate(CHAR_KEY_BUCKET_COLUMN)(_ + "_")
       .find(candidate => !fields.exists(_.equalsIgnoreCase(candidate)))
       .get
-    CHAR_KEY_BUCKET.copy(name = name)
+    val canVerifyBucket = table match {
+      case fileStore: FileStoreTable =>
+        fileStore.bucketMode() == BucketMode.HASH_FIXED ||
+        fileStore.bucketMode() == BucketMode.POSTPONE_MODE
+      case _ => false
+    }
+    CHAR_KEY_BUCKET.copy(name = name, allowMixedCharKeyRows = canVerifyBucket)
   }
 
   def parquetCharPrimaryKeys(table: FileStoreTable): Set[String] = {

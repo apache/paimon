@@ -265,9 +265,16 @@ final class ClusteringMergeReader implements RecordReader<KeyValue> {
         // Deduplicate and first-row return the chosen input, or null for ignored deletes.
         KeyValue merged = mergeFunction.getResult();
         if (merged == pending) {
+            if (pending.charKeyBytesPreserved() && !clustered.charKeyBytesPreserved()) {
+                pending.setCharKeyBytesPreserved(false);
+                pendingUpdates.put(key, recordSerializer.serializeToBytes(pending));
+            }
             return false;
         }
         pendingUpdates.delete(key);
+        if (!pending.charKeyBytesPreserved()) {
+            clustered.setCharKeyBytesPreserved(false);
+        }
         return merged != null;
     }
 

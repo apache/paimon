@@ -20,10 +20,12 @@ package org.apache.paimon.spark.sql
 
 import org.apache.paimon.{CoreOptions, Snapshot}
 import org.apache.paimon.data.{BinaryString, GenericRow}
+import org.apache.paimon.io.DataFilePathFactory
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.catalyst.analysis.Update
 import org.apache.paimon.spark.commands.UpdatePaimonTableCommand
 import org.apache.paimon.spark.execution.PostponeMergeOnReadExec
+import org.apache.paimon.table.source.DataSplit
 
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.PaimonUtils.createDataset
@@ -31,6 +33,7 @@ import org.apache.spark.sql.catalyst.expressions.Alias
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Project}
 import org.assertj.core.api.Assertions.{assertThat, assertThatThrownBy}
 
+import scala.collection.JavaConverters._
 import scala.concurrent.{Await, Future}
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration.DurationInt
@@ -95,6 +98,41 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon Update: ordered and negated predicates prune padded CHAR partitions") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (p CHAR(3), k INT, v INT)
+                  |PARTITIONED BY (p)
+                  |TBLPROPERTIES ('primary-key'='p,k', 'bucket'='8', 'file.format'='parquet')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES ('b', 1, 10), ('c', 1, 10)")
+      writeWithJavaApi("T", GenericRow.of(BinaryString.fromString("b"), Int.box(2), Int.box(10)))
+      withSparkSQLConf("spark.paimon.read.allow.fullScan" -> "false") {
+        Seq(
+          "p > 'b'",
+          "'b' < p",
+          "p >= 'c'",
+          "p <> 'b'",
+          "p NOT IN ('b')",
+          "NOT (p BETWEEN 'a  ' AND 'b  ')",
+          "NOT (p = 'a' OR p = 'b')",
+          "p IS DISTINCT FROM 'b'",
+          "NOT (p <=> 'b')"
+        ).foreach(predicate => spark.sql(s"UPDATE T SET v = v + 1 WHERE $predicate"))
+        Seq("p < 'c'", "p <= 'b'", "p BETWEEN 'b  ' AND 'b  '", "NOT (p > 'b')").foreach {
+          predicate => spark.sql(s"UPDATE T SET v = v + 10 WHERE $predicate")
+        }
+        withSparkSQLConf("spark.sql.alwaysInlineCommonExpr" -> "true") {
+          spark.sql("UPDATE T SET v = v + 1 WHERE p BETWEEN 'b' AND 'b'")
+        }
+      }
+      checkAnswer(
+        spark.sql("SELECT rtrim(p), k, v FROM T"),
+        Seq(Row("b", 1, 51), Row("b", 2, 51), Row("c", 1, 19)))
+    }
+  }
+
   test("Paimon Update: Parquet writes cannot reconstruct CHAR keys from an older ORC split") {
     assume(gteqSpark3_4)
     withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
@@ -115,6 +153,87 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
         .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
       assertThat(loadTable("T").snapshotManager().latestSnapshotId()).isEqualTo(snapshot)
       checkAnswer(spark.sql("SELECT k, v FROM T"), Row("a  ", 10))
+    }
+  }
+
+  test("Paimon Update: Parquet keys remain writable in a mixed-format merge split") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql(
+        """
+          |CREATE TABLE T (BYTES_PRESERVED CHAR(3), v INT)
+          |TBLPROPERTIES ('primary-key'='BYTES_PRESERVED', 'bucket'='1', 'file.format'='orc',
+          |  'compaction.min.file-num'='100', 'sort-spill-threshold'='2')
+          |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES ('a', 10), ('c', 10), ('e', 10)")
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('file.format' = 'parquet')")
+      spark.sql("INSERT INTO T VALUES ('b', 10), ('d', 10)")
+      // ORC decodes c as a short key. The matching Parquet record cannot prove that the older
+      // version of this physical key was also stored without padding.
+      writeWithJavaApi(
+        "T",
+        GenericRow.of(BinaryString.fromString("b  "), Int.box(11)),
+        GenericRow.of(BinaryString.fromString("c"), Int.box(11)))
+
+      val splits = loadTable("T").newReadBuilder().newScan().plan().splits().asScala
+      assert(splits.size == 1)
+      val files = splits.head.asInstanceOf[DataSplit].dataFiles().asScala
+      assert(files.size == 3)
+      assert(
+        files.map(f => DataFilePathFactory.formatIdentifier(f.fileName())).toSet ==
+          Set("orc", "parquet"))
+
+      spark.sql("UPDATE T SET v = 20 WHERE substring(BYTES_PRESERVED, 1, 1) = 'b'")
+      val snapshot = loadTable("T").snapshotManager().latestSnapshotId()
+      for (key <- Seq("a", "c")) {
+        assertThatThrownBy(
+          () =>
+            spark
+              .sql(s"UPDATE T SET v = 30 WHERE substring(BYTES_PRESERVED, 1, 1) = '$key'")
+              .collect())
+          .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+      }
+      assertThat(loadTable("T").snapshotManager().latestSnapshotId()).isEqualTo(snapshot)
+      checkAnswer(
+        spark.sql("SELECT rtrim(BYTES_PRESERVED), v FROM T"),
+        Seq(Row("a", 10), Row("b", 20), Row("c", 11), Row("d", 10), Row("e", 10)))
+    }
+  }
+
+  test("Paimon Update: mixed files cannot prove a compacted CHAR key's dynamic bucket") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (k CHAR(3), v INT)
+                  |TBLPROPERTIES ('primary-key'='k', 'bucket'='-1', 'file.format'='orc',
+                  |  'dynamic-bucket.target-row-num'='3',
+                  |  'dynamic-bucket.assigner-parallelism'='1', 'write-only'='true',
+                  |  'num-levels'='2')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES ('a', 10), ('b', 10), ('c', 10)")
+      spark.sql("INSERT INTO T VALUES ('a', 11), ('b', 11), ('c', 11)")
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('file.format' = 'parquet')")
+      spark.sql(s"CALL paimon.sys.compact(table => '$dbName0.T')")
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('file.format' = 'orc')")
+      spark.sql("INSERT INTO T VALUES ('b', 12)")
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('file.format' = 'parquet')")
+
+      val splits = loadTable("T").newReadBuilder().newScan().plan().splits().asScala
+      assert(splits.size == 1)
+      val files = splits.head.asInstanceOf[DataSplit].dataFiles().asScala
+      assert(files.exists(_.fileName().endsWith(".orc")))
+      assert(
+        files.exists(
+          f => f.fileName().endsWith(".parquet") && f.minKey().getString(0).toString == "a"))
+
+      val snapshot = loadTable("T").snapshotManager().latestSnapshotId()
+      assertThatThrownBy(
+        () => spark.sql("UPDATE T SET v = 20 WHERE substring(k, 1, 1) = 'a'").collect())
+        .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+      assertThat(loadTable("T").snapshotManager().latestSnapshotId()).isEqualTo(snapshot)
+      checkAnswer(
+        spark.sql("SELECT v, __paimon_bucket FROM T WHERE substring(k, 1, 1) = 'a'"),
+        Row(11, 0))
     }
   }
 

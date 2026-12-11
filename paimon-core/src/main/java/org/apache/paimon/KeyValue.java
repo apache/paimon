@@ -59,6 +59,7 @@ public class KeyValue {
     private InternalRow value;
     // determined after read from file
     private int level;
+    private boolean charKeyBytesPreserved;
 
     public KeyValue replace(InternalRow key, RowKind valueKind, InternalRow value) {
         return replace(key, UNKNOWN_SEQUENCE, valueKind, value);
@@ -71,6 +72,7 @@ public class KeyValue {
         this.valueKind = valueKind;
         this.value = value;
         this.level = UNKNOWN_LEVEL;
+        this.charKeyBytesPreserved = false;
         return this;
     }
 
@@ -120,6 +122,15 @@ public class KeyValue {
 
     public KeyValue setLevel(int level) {
         this.level = level;
+        return this;
+    }
+
+    public boolean charKeyBytesPreserved() {
+        return charKeyBytesPreserved;
+    }
+
+    public KeyValue setCharKeyBytesPreserved(boolean preserved) {
+        this.charKeyBytesPreserved = preserved;
         return this;
     }
 
@@ -186,7 +197,8 @@ public class KeyValue {
                         sequenceNumber,
                         valueKind,
                         valueSerializer.copy(value))
-                .setLevel(level);
+                .setLevel(level)
+                .setCharKeyBytesPreserved(charKeyBytesPreserved);
     }
 
     @VisibleForTesting
