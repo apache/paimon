@@ -54,7 +54,7 @@ public abstract class TableWriteOperator<IN> extends PrepareCommitOperator<IN, C
 
     private static final long serialVersionUID = 1L;
 
-    private static final Logger LOG = LoggerFactory.getLogger(TableWriteOperator.class);
+    private static final Logger COMPACTION_LOG = LoggerFactory.getLogger(TableWriteOperator.class);
 
     protected FileStoreTable table;
 
@@ -149,7 +149,7 @@ public abstract class TableWriteOperator<IN> extends PrepareCommitOperator<IN, C
                     throw e;
                 }
                 // Flink treats exceptions during failed-task cleanup as fatal to the TaskExecutor.
-                LOG.warn(
+                COMPACTION_LOG.warn(
                         "Compaction failed while closing the writer of a failing or canceled task.",
                         e);
             }
