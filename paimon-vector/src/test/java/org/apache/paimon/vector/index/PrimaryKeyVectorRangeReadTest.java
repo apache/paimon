@@ -26,12 +26,14 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourcePolicy;
 import org.apache.paimon.predicate.BatchVectorRangeSearch;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.ScoreRecordIterator;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.table.ExpireSnapshotsImpl;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.source.BucketVectorSearchSplit;
@@ -49,6 +51,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -183,6 +186,70 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
                         .newPrimaryKeyVectorRangeRead(atLeast(1));
         assertThat(rows(table, historical, historical.searchTopK(ORIGIN).get(0)))
                 .containsOnlyKeys(1);
+    }
+
+    @Test
+    void historicalFiltersUseTheQuerySchema() throws Exception {
+        FileStoreTable original =
+                create(
+                        schema("ivf-flat", "l2", 2)
+                                .column("category", DataTypes.INT())
+                                .column("region", DataTypes.INT())
+                                .build());
+        write(
+                original,
+                ioManager,
+                GenericRow.of(1, vector(1, 0), 7, 9),
+                GenericRow.of(2, vector(2, 0), 7, 9));
+        long snapshot = original.latestSnapshot().get().id();
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.updateColumnPosition(SchemaChange.Move.last("category")),
+                        SchemaChange.addColumn("extra", DataTypes.INT())),
+                false);
+        FileStoreTable table = getTableDefault();
+        write(table, ioManager, GenericRow.of(3, vector(1, 0), 9, 7, 1));
+
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        for (Predicate filter :
+                Arrays.asList(
+                        predicates.equal(table.rowType().getFieldIndex("category"), 7),
+                        predicates.isNull(table.rowType().getFieldIndex("extra")))) {
+            PrimaryKeyVectorRangeRead read =
+                    search(table)
+                            .withOption("scan.snapshot-id", String.valueOf(snapshot))
+                            .withFilter(filter)
+                            .withLimit(3)
+                            .newPrimaryKeyVectorRangeRead(atMost(4));
+            PrimaryKeyVectorResult result = read.searchTopK(ORIGIN).get(0);
+            assertThat(result.snapshotId()).isEqualTo(snapshot);
+            assertThat(rows(table, read, result)).containsOnlyKeys(1, 2);
+        }
+    }
+
+    @Test
+    void retainedTagSurvivesSnapshotExpiration() throws Exception {
+        FileStoreTable table = create(schema("ivf-flat", "l2", 2).build());
+        write(table, ioManager, row(1, 1, 0), row(2, 2, 0));
+        long snapshot = table.latestSnapshot().get().id();
+        table.createTag("keep", snapshot);
+        write(table, ioManager, row(1, 10, 0), row(3, 1, 0));
+        ((ExpireSnapshotsImpl) table.newExpireSnapshots()).expireUntil(1, snapshot + 1);
+        assertThat(table.snapshotManager().earliestSnapshotId()).isGreaterThan(snapshot);
+
+        Map<String, String> tag = Collections.singletonMap("scan.tag-name", "keep");
+        FileStoreTable tagged = (FileStoreTable) table.copy(tag);
+        for (VectorSearchBuilder builder :
+                Arrays.asList(search(table).withOptions(tag), search(tagged))) {
+            PrimaryKeyVectorRangeRead read =
+                    builder.withOption("vector-index.search-mode", "fast")
+                            .withLimit(2)
+                            .newPrimaryKeyVectorRangeRead(atMost(4));
+            PrimaryKeyVectorResult result = read.searchTopK(ORIGIN).get(0);
+            assertThat(result.snapshotId()).isEqualTo(snapshot);
+            assertThat(rows(table, read, result)).containsOnlyKeys(1, 2).containsEntry(1, 0.5F);
+        }
     }
 
     @ParameterizedTest
