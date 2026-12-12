@@ -584,6 +584,9 @@ try (RecordReader<InternalRow> rows = limited.createReader(first, projection)) {
   and NEON platforms. CPU-specific rounding can still affect a hit at a boundary, for example
   when the native library uses a scalar kernel on an x86 CPU without AVX2. Bounds are never
   widened by a tolerance.
+- For cosine search, IVF-Flat and uncovered files treat a finite stored vector whose squared
+  norm overflows Float32 as a zero vector (distance 1, score 0). A query vector with the same
+  overflow is rejected.
 
 ### Exact Rerank
 
