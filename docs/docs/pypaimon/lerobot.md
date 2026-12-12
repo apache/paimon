@@ -373,10 +373,11 @@ numeric widening. Reopen existing table handles before scanning newly written
 files with widened columns. A handle opened before widening can still read
 the original snapshot or a Tag created before the append.
 
-Recovery rolls unfinished Frame and Episode commits back to the Dataset metadata
-boundary. For an empty group, only the recorded initial import can be rolled back.
-Recovery blocks delayed Dataset commits before rolling back a first import.
-If recovery fails, keep writes paused and rerun it after resolving the error.
+For nonempty groups, append records the original snapshots in an empty
+`_datasets` commit and protects them with temporary tags. An interrupted append
+blocks retries. Stop writers and confirm all outstanding catalog commits have
+finished before recovery. Recovery can resume after a partial rollback.
+Empty groups retain first-import recovery.
 A Dataset commit can succeed even if its response is lost; recovery returning
 `[]` does not mean the import failed. Record Dataset IDs before appending and
 compare them after recovery, with group writes paused:
@@ -393,7 +394,7 @@ def dataset_ids():
 before = dataset_ids()
 
 # After an append error, reopen the Dataset table after recovery.
-conn.recover_lerobot_append("robot_merged")
+conn.recover_lerobot_append("robot_merged", commits_resolved=True)
 published_ids = dataset_ids() - before
 ```
 

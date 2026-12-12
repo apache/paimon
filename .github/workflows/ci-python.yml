@@ -418,6 +418,7 @@ jobs:
           python -m pytest -q \
             pypaimon/tests/multimodal_lerobot_test.py \
             pypaimon/tests/lerobot_aggregate_test.py \
+            pypaimon/tests/lerobot_append_recovery_test.py \
             pypaimon/tests/lerobot_precreated_test.py \
             pypaimon/tests/lerobot_export_test.py \
             pypaimon/tests/lerobot_merge_test.py \

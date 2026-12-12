@@ -237,10 +237,10 @@ class MultimodalConnection:
             dataset_name=dataset_name, batch_size=batch_size, options=options,
             source_tag=source_tag, tag_name=tag_name)
 
-    def recover_lerobot_append(self, table_name: str):
+    def recover_lerobot_append(self, table_name: str, *, commits_resolved=False):
         """Recover a three-table group after an interrupted append."""
         from pypaimon.multimodal.lerobot.aggregate import _recover_incomplete_append
-        return _recover_incomplete_append(self, table_name)
+        return _recover_incomplete_append(self, table_name, commits_resolved=commits_resolved)
 
     def create_lerobot_tag(self, table_name: str, tag_name: str):
         """Pin a LeRobot group by prefix or frame table name.
