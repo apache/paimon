@@ -116,7 +116,7 @@ def _encode_variant(value):
 
 
 def _append_stats(parts):
-    # LeRobot aggregates quantile summaries with sample-count weights.
+    # Match LeRobot 0.7 bounds; summaries cannot recover exact global quantiles.
     quantiles = {key for part in parts for key in part if _is_quantile(key)}
     if any(any(part.get(key) is None for key in quantiles) for part in parts):
         raise ValueError("Episode append requires matching quantile statistics in every source.")
@@ -125,10 +125,8 @@ def _append_stats(parts):
     for key in sorted(quantiles):
         if any(np.asarray(part[key]).shape != np.asarray(part["mean"]).shape for part in parts):
             raise ValueError("Episode append quantile shapes must match the mean.")
-        if all(part.get(key) is not None for part in parts):
-            result[key] = sum(
-                np.asarray(part[key], dtype=np.float64) * (part["count"][0] / result["count"][0])
-                for part in parts).tolist()
+        reduction = np.minimum.reduce if int(key[1:]) <= 50 else np.maximum.reduce
+        result[key] = reduction([np.asarray(part[key], dtype=np.float64) for part in parts]).tolist()
     return result
 
 

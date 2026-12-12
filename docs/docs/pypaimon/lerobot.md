@@ -399,8 +399,8 @@ leaves them untouched because their ownership is unknown.
 
 Upgrade all writers before the first Episode append; downgrading afterward is
 unsupported because Dataset metadata is overwritten. Incomplete feature statistics
-or quantile sets are rejected before writing. Quantiles use count-weighted summaries,
-not exact recomputation from frames.
+or quantile sets are rejected before writing. Quantiles follow LeRobot 0.7: take the minimum for q ≤ 50 and maximum for q > 50.
+These are bounds across input summaries, not exact global quantiles.
 
 For FileIO URIs, pass credentials through `source_options`:
 

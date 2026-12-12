@@ -608,7 +608,8 @@ def test_episode_append_preserves_empty_subtask_vocabulary(tmp_path, global_stat
 
 @pytest.mark.parametrize("normalize", [False, True])
 def test_episode_append_preserves_normalization_quantiles(tmp_path, normalize):
-    pytest.importorskip("lerobot")
+    lerobot = pytest.importorskip("lerobot")
+    from packaging.version import Version
     from lerobot.datasets.compute_stats import aggregate_feature_stats
     if normalize:
         normalizer_module = pytest.importorskip("lerobot.processor.normalize_processor")
@@ -639,8 +640,12 @@ def test_episode_append_preserves_normalization_quantiles(tmp_path, normalize):
                 expected = aggregate_feature_stats([
                     {k: np.asarray(v) for k, v in part[name].items()} for part in parts[:n]])
                 for key in ("q01", "q10", "q50", "q90", "q99"):
-                    np.testing.assert_allclose(stored[name][key], expected[key])
-                    np.testing.assert_allclose(dataset.meta.stats[name][key], expected[key])
+                    reduction = np.min if int(key[1:]) <= 50 else np.max
+                    bound = reduction([part[name][key] for part in parts[:n]], axis=0)
+                    if Version(lerobot.__version__) >= Version("0.7.0"):
+                        np.testing.assert_allclose(bound, expected[key])
+                    np.testing.assert_allclose(stored[name][key], bound)
+                    np.testing.assert_allclose(dataset.meta.stats[name][key], bound)
             if normalize:
                 normalizer = normalizer_module.NormalizerProcessorStep.from_lerobot_dataset(
                     dataset, features={"action": PolicyFeature(type=FeatureType.ACTION, shape=(2,))},
@@ -674,7 +679,7 @@ def test_episode_append_preserves_missing_file_coordinates(tmp_path, missing):
 
 
 @pytest.mark.parametrize("value", [2**62, -(2**62), 2**64 - 1])
-def test_episode_append_quantile_weights_do_not_overflow(tmp_path, value):
+def test_episode_append_quantile_bounds_do_not_overflow(tmp_path, value):
     sources = [source(tmp_path / name, frames=count) for name, count in (("old", 5), ("incoming", 7))]
     for uri in sources:
         path = Path(uri[7:]) / "meta/stats.json"
@@ -804,8 +809,8 @@ def test_episode_append_aggregates_custom_quantiles(tmp_path):
     target = _rows(conn, "datasets")["id"][0].as_py()
     conn.append_to_lerobot("robot", inputs[1], dataset_id=target)
     stats = json.loads(_rows(conn, "datasets")["stats"][0].as_py())["action"]
-    assert stats["q25"] == [6., 2.]
-    assert stats["q75"] == [8., 4.]
+    assert stats["q25"] == [1., 2.]
+    assert stats["q75"] == [13., 4.]
 
 
 def test_episode_append_validates_episode_range_capacity(tmp_path):
@@ -1083,7 +1088,8 @@ def test_legacy_dataset_append_call(tmp_path, via_function, parallelism, ray_clu
     assert conn.get_table("robot_frames").raw_table.tag_manager().get("after") is not None
 
 
-def test_episode_append_accepts_endpoint_quantiles(tmp_path):
+@pytest.mark.parametrize("parallelism", [1, 2])
+def test_episode_append_accepts_endpoint_quantiles(tmp_path, parallelism, ray_cluster):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     inputs = [source(tmp_path / name, value=value) for name, value in (("a", 0), ("b", 20))]
     summaries = []
@@ -1092,16 +1098,17 @@ def test_episode_append_accepts_endpoint_quantiles(tmp_path):
         values = np.asarray(pq.read_table(root / "data/chunk-000/file-000.parquet")["action"].to_pylist())
         stats_path = root / "meta/stats.json"
         stats = json.loads(stats_path.read_text())
-        for quantile in (0, 25, 75, 100):
+        for quantile in (0, 25, 50, 51, 75, 100):
             stats["action"]["q%02d" % quantile] = np.quantile(values, quantile / 100, axis=0).tolist()
         stats_path.write_text(json.dumps(stats))
         summaries.append(stats["action"])
     conn.load_from_lerobot("robot", inputs[0])
     target = _rows(conn, "datasets")["id"][0].as_py()
-    conn.append_to_lerobot("robot", inputs[1], dataset_id=target)
+    conn.append_to_lerobot("robot", inputs[1], dataset_id=target, parallelism=parallelism)
     merged = json.loads(_rows(conn, "datasets")["stats"][0].as_py())["action"]
-    for key in ("q00", "q25", "q75", "q100"):
-        np.testing.assert_allclose(merged[key], (np.asarray(summaries[0][key]) + summaries[1][key]) / 2)
+    for key in ("q00", "q25", "q50", "q51", "q75", "q100"):
+        reduction = np.minimum if int(key[1:]) <= 50 else np.maximum
+        np.testing.assert_allclose(merged[key], reduction(summaries[0][key], summaries[1][key]))
     assert merged["count"] == [10]
 
 
