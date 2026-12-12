@@ -26,6 +26,7 @@ import org.apache.paimon.table.source.Split
 import org.apache.paimon.types.{DataField, DataType, RowType}
 
 import org.apache.spark.sql.PaimonUtils
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap}
 import org.apache.spark.sql.catalyst.plans.logical.ColumnStat
 import org.apache.spark.sql.connector.expressions.NamedReference
 import org.apache.spark.sql.connector.read.Statistics
@@ -103,7 +104,7 @@ case class PaimonStatistics(
   }
 
   private def estimateFieldSize(field: DataField): Long = {
-    if (paimonStats.isPresent) {
+    if (paimonStats.isPresent && paimonStats.get.colStats() != null) {
       val colStat = paimonStats.get.colStats().get(field.name())
       if (colStat != null && colStat.avgLen().isPresent) {
         colStat.avgLen().getAsLong
@@ -115,24 +116,98 @@ case class PaimonStatistics(
     }
   }
 
+  private lazy val catalystColumnStatsByName: Map[String, ColumnStat] = {
+    if (!paimonStats.isPresent || (numRows.isPresent && numRows.getAsLong == 0L)) {
+      Map.empty
+    } else {
+      val tableStats = paimonStats.get
+      val paimonColStats = tableStats.colStats()
+      if (paimonColStats == null || paimonColStats.isEmpty) {
+        Map.empty
+      } else {
+        val requiredFields = readRowType.getFieldNames.asScala.toSet
+        val tableRows = tableStats.mergedRecordCount()
+        tableRowType.getFields.asScala.collect {
+          case field
+              if requiredFields.contains(field.name()) && paimonColStats.containsKey(
+                field.name()) =>
+            field.name() -> toCatalystColumnStat(
+              field.`type`(),
+              paimonColStats.get(field.name()),
+              tableRows)
+        }.toMap
+      }
+    }
+  }
+
+  // Build Catalyst ColumnStat directly so Spark 3.2/3.3 avoid loading 3.4+ V2 ColumnStatistics.
+  private[spark] def catalystColumnStats(output: Seq[Attribute]): AttributeMap[ColumnStat] = {
+    if (catalystColumnStatsByName.isEmpty) {
+      AttributeMap(Nil)
+    } else {
+      AttributeMap(output.flatMap(attr => catalystColumnStatsByName.get(attr.name).map(attr -> _)))
+    }
+  }
+
   override lazy val columnStats: java.util.Map[NamedReference, ColumnStatistics] = {
-    val requiredFields = readRowType.getFieldNames.asScala
     val resultMap = new java.util.HashMap[NamedReference, ColumnStatistics]()
-    if (paimonStats.isPresent) {
-      val paimonColStats = paimonStats.get.colStats()
-      tableRowType.getFields.asScala
-        .filter {
-          field => requiredFields.contains(field.name) && paimonColStats.containsKey(field.name())
-        }
-        .foreach {
-          field =>
-            resultMap.put(
-              PaimonUtils.fieldReference(field.name()),
-              PaimonColumnStats(field.`type`(), paimonColStats.get(field.name()))
-            )
-        }
+    catalystColumnStatsByName.foreach {
+      case (name, colStat) =>
+        resultMap.put(PaimonUtils.fieldReference(name), PaimonColumnStats(colStat))
     }
     resultMap
+  }
+
+  private def toCatalystColumnStat(
+      dataType: DataType,
+      paimonColStats: ColStats[_],
+      tableRows: OptionalLong): ColumnStat = {
+    ColumnStat(
+      distinctCount = toOptionBigInt(adjustedDistinctCount(paimonColStats.distinctCount())),
+      min = Option(DataConverter.fromPaimon(paimonColStats.min().orElse(null), dataType)),
+      max = Option(DataConverter.fromPaimon(paimonColStats.max().orElse(null), dataType)),
+      nullCount = toOptionBigInt(adjustedNullCount(paimonColStats.nullCount(), tableRows)),
+      avgLen = toOptionLong(paimonColStats.avgLen()),
+      maxLen = toOptionLong(paimonColStats.maxLen())
+    )
+  }
+
+  private def adjustedNullCount(
+      rawNullCount: OptionalLong,
+      tableRows: OptionalLong): OptionalLong = {
+    if (!rawNullCount.isPresent || !numRows.isPresent) {
+      return rawNullCount
+    }
+    val scanRows = numRows.getAsLong
+    val nulls = rawNullCount.getAsLong
+    if (nulls <= 0L) {
+      OptionalLong.of(0L)
+    } else if (tableRows.isPresent && tableRows.getAsLong > scanRows) {
+      val total = tableRows.getAsLong
+      if (nulls >= total) {
+        OptionalLong.of(scanRows)
+      } else {
+        OptionalLong.of(Math.min((nulls.toDouble * scanRows / total).toLong, scanRows - 1L))
+      }
+    } else {
+      OptionalLong.of(Math.min(nulls, scanRows))
+    }
+  }
+
+  private def adjustedDistinctCount(rawDistinctCount: OptionalLong): OptionalLong = {
+    if (!rawDistinctCount.isPresent || !numRows.isPresent) {
+      rawDistinctCount
+    } else {
+      OptionalLong.of(Math.min(rawDistinctCount.getAsLong, numRows.getAsLong))
+    }
+  }
+
+  private def toOptionBigInt(value: OptionalLong): Option[BigInt] = {
+    if (value.isPresent) Some(BigInt(value.getAsLong)) else None
+  }
+
+  private def toOptionLong(value: OptionalLong): Option[Long] = {
+    if (value.isPresent) Some(value.getAsLong) else None
   }
 }
 

@@ -18,12 +18,16 @@
 
 package org.apache.paimon.spark.read
 
+import org.apache.paimon.stats
+import org.apache.paimon.stats.ColStats
 import org.apache.paimon.table.source.Split
 import org.apache.paimon.types.{DataTypes, RowType}
 
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.types.{IntegerType, StringType}
 import org.scalatest.funsuite.AnyFunSuite
 
-import java.util.{Optional, OptionalLong}
+import java.util.{Collections, HashMap => JHashMap, Optional, OptionalLong}
 
 class PaimonStatisticsTest extends AnyFunSuite {
 
@@ -58,18 +62,76 @@ class PaimonStatisticsTest extends AnyFunSuite {
     assert(!statistics(Long.MaxValue, 1L).numRows.isPresent)
   }
 
+  test("pruned scans scale nullCount and cap distinctCount without collapsing non-null columns") {
+    val fullType = RowType
+      .builder()
+      .field("a", DataTypes.INT())
+      .field("b", DataTypes.STRING())
+      .field("c", DataTypes.STRING())
+      .build()
+    val projectedType = RowType
+      .builder()
+      .field("a", DataTypes.INT())
+      .field("b", DataTypes.STRING())
+      .build()
+    val colStatsMap = new JHashMap[String, ColStats[_]]()
+    colStatsMap.put("a", ColStats.newColStats(0, 1500L, 1, 1500, 1000L, 4L, 4L))
+    colStatsMap.put("b", ColStats.newColStats(1, 5L, null, null, 1500L, 1L, 1L))
+    colStatsMap.put("c", ColStats.newColStats(2, 10L, null, null, 0L, 8L, 8L))
+    val tableStats = Optional.of(new stats.Statistics(1L, 0L, 1500L, 10000L, colStatsMap))
+
+    val aAttr = AttributeReference("a", IntegerType)()
+    val bAttr = AttributeReference("b", StringType)()
+    val cAttr = AttributeReference("c", StringType)()
+
+    val pruned = PaimonStatistics(Array(splitWithRows(500L)), projectedType, fullType, tableStats)
+    val attrs = pruned.catalystColumnStats(Seq(aAttr, bAttr, cAttr))
+    assert(attrs.size == 2)
+    assert(!attrs.contains(cAttr))
+    assert(attrs(aAttr).distinctCount.contains(BigInt(500L)))
+    assert(attrs(aAttr).nullCount.contains(BigInt(333L)))
+    assert(attrs(bAttr).distinctCount.contains(BigInt(5L)))
+    assert(attrs(bAttr).nullCount.contains(BigInt(500L)))
+
+    // Non-all-null column with a single remaining row stays strictly below rowCount.
+    val singleRow = PaimonStatistics(Array(splitWithRows(1L)), projectedType, fullType, tableStats)
+    assert(singleRow.catalystColumnStats(Seq(aAttr))(aAttr).nullCount.contains(BigInt(0L)))
+
+    // Empty scan drops column stats; unknown row count keeps raw column stats.
+    val emptyScan = PaimonStatistics(Array.empty, projectedType, fullType, tableStats)
+    assert(emptyScan.catalystColumnStats(Seq(aAttr, bAttr)).isEmpty)
+    assert(emptyScan.columnStats.isEmpty)
+
+    val unknownRows =
+      PaimonStatistics(Array(splitWithRows(-1L)), projectedType, fullType, tableStats)
+    assert(unknownRows.catalystColumnStats(Seq(aAttr))(aAttr).nullCount.contains(BigInt(1000L)))
+
+    // Null colStats map is handled safely.
+    val nullCols = Optional.of(new stats.Statistics(1L, 0L, 10L, 100L, null))
+    val withNullCols =
+      PaimonStatistics(Array(splitWithRows(10L)), projectedType, fullType, nullCols)
+    assert(withNullCols.catalystColumnStats(Seq(aAttr)).isEmpty)
+    assert(withNullCols.sizeInBytes.getAsLong == 10L * (4L + 20L))
+
+    val emptyCols = Optional.of(
+      new stats.Statistics(1L, 0L, 10L, 100L, Collections.emptyMap[String, ColStats[_]]()))
+    assert(
+      PaimonStatistics(Array(splitWithRows(10L)), projectedType, fullType, emptyCols)
+        .catalystColumnStats(Seq(aAttr))
+        .isEmpty)
+  }
+
+  private def splitWithRows(count: Long): Split = new Split {
+    override def rowCount(): Long = count
+
+    override def mergedRowCount(): OptionalLong = OptionalLong.empty()
+  }
+
   private def statistics(rowCounts: Long*): PaimonStatistics =
     statistics(OptionalLong.empty(), rowCounts: _*)
 
   private def statistics(scanRowCount: OptionalLong, rowCounts: Long*): PaimonStatistics = {
-    val splits = rowCounts.map {
-      count =>
-        new Split {
-          override def rowCount(): Long = count
-
-          override def mergedRowCount(): OptionalLong = OptionalLong.empty()
-        }
-    }.toArray
+    val splits = rowCounts.map(splitWithRows).toArray
     PaimonStatistics(splits, rowType, rowType, Optional.empty(), scanRowCount)
   }
 }
