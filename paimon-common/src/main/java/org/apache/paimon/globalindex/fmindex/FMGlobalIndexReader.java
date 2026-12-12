@@ -20,7 +20,6 @@ package org.apache.paimon.globalindex.fmindex;
 
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.fs.SeekableInputStream;
-import org.apache.paimon.fs.cache.CachingSeekableInputStream;
 import org.apache.paimon.globalindex.ContainsRefiningGlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -29,9 +28,6 @@ import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
-import org.apache.paimon.shade.guava30.com.google.common.hash.HashCode;
-import org.apache.paimon.shade.guava30.com.google.common.hash.Hashing;
-
 import javax.annotation.Nullable;
 
 import java.io.IOException;
@@ -39,7 +35,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -59,9 +54,6 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
     private final int demandPageSize;
     private final double locateCostRatio;
 
-    // Published with metadata. BlockInfo objects belong to the validated directory, so a
-    // block lookup needs neither a new key nor a hash of the file's entire manifest.
-    private FMIndexReadContext.DecodedCache blockCache;
     @Nullable private volatile Metadata metadata;
 
     FMGlobalIndexReader(
@@ -286,7 +278,7 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             SeekableInputStream input, Metadata metadata, SearchInterval interval)
             throws IOException {
         RoaringNavigableMap64 result = new RoaringNavigableMap64();
-        FMIndexReadContext.LocateBlocks hits = new FMIndexReadContext.LocateBlocks(blockCache);
+        FMIndexReadContext.LocateBlocks hits = readContext.new LocateBlocks(file);
         for (int bwtRow = interval.lower; bwtRow < interval.upper; bwtRow++) {
             int textPosition = locate(input, metadata.directory, bwtRow, hits);
             Preconditions.checkState(
@@ -471,7 +463,7 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             throws IOException {
         Preconditions.checkState(file != null, "Missing FM index file.");
         FMIndexFile.BlockInfo key = info.apply(blocks.get(requested));
-        B hit = blockCache.get(key, type);
+        B hit = readContext.get(file, key, type);
         if (hit != null) {
             return hit;
         }
@@ -490,17 +482,19 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             }
         }
 
-        // The validated directory is shared. Use its first block as the page lock so
-        // concurrent misses for different blocks in the same page share one read.
+        // Lock the first block of the original page so concurrent lookups on this reader
+        // share the same read even when they request different blocks.
         synchronized (info.apply(blocks.get(start))) {
-            hit = blockCache.get(key, type);
+            hit = readContext.get(file, key, type);
             if (hit != null) {
                 return hit;
             }
-            while (start < requested && blockCache.contains(info.apply(blocks.get(start)))) {
+            while (start < requested
+                    && readContext.contains(file, info.apply(blocks.get(start)), type)) {
                 start++;
             }
-            while (end > requested + 1 && blockCache.contains(info.apply(blocks.get(end - 1)))) {
+            while (end > requested + 1
+                    && readContext.contains(file, info.apply(blocks.get(end - 1)), type)) {
                 end--;
             }
             List<FMIndexFile.BlockInfo> infos = new ArrayList<>(end - start);
@@ -510,10 +504,10 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             List<byte[]> bytes = FMIndexFile.readBlocks(input, infos, file.fileSize());
             for (int i = start; i < end; i++) {
                 FMIndexFile.BlockInfo block = infos.get(i - start);
-                B value = blockCache.get(block, type);
+                B value = readContext.get(file, block, type);
                 if (value == null) {
                     value = decoder.decode(bytes.get(i - start), blocks.get(i));
-                    value = blockCache.putIfAbsent(block, type, value, weight.applyAsInt(value));
+                    readContext.put(file, block, type, value, weight.applyAsInt(value));
                 }
                 if (i == requested) {
                     hit = value;
@@ -586,15 +580,6 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
     }
 
     private Metadata metadata(SeekableInputStream input) throws IOException {
-        Preconditions.checkState(
-                file != null && containerLoader != null && partition != null,
-                "Missing FM index container metadata.");
-        // Each query opens a new stream. Check its identity before the reader-local fast path.
-        String cacheKey =
-                input instanceof CachingSeekableInputStream
-                        ? ((CachingSeekableInputStream) input).cacheKey()
-                        : null;
-        containerLoader.checkVersion(cacheKey);
         Metadata current = metadata;
         if (current != null) {
             return current;
@@ -602,36 +587,23 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
         synchronized (this) {
             current = metadata;
             if (current == null) {
-                blockCache = readContext.cache(input);
-                if (cacheKey != null && blockCache != readContext.localCache) {
-                    PartitionKey key =
-                            new PartitionKey(
-                                    cacheKey,
-                                    file.fileSize(),
-                                    containerLoader.manifestHash,
-                                    partition.startOffset);
-                    current =
-                            blockCache.getOrLoad(
-                                    key,
-                                    Metadata.class,
-                                    () -> loadMetadata(input),
-                                    value -> key.retainedBytes() + value.directory.retainedBytes());
-                } else {
-                    current = loadMetadata(input);
-                }
+                Preconditions.checkState(file != null, "Missing FM index file.");
+                Preconditions.checkState(
+                        containerLoader != null && partition != null,
+                        "Missing FM index container metadata.");
+                FMIndexFile.ContainerFooter containerFooter = containerLoader.validate(input);
+                FMIndexFile.Footer footer =
+                        FMIndexFile.readFooter(input, partition, file.fileSize());
+                Preconditions.checkState(
+                        footer.featureFlags == containerFooter.featureFlags,
+                        "FM index partition and container feature flags do not match.");
+                FMIndexFile.Directory directory =
+                        FMIndexFile.readDirectory(input, footer, file.fileSize());
+                current = new Metadata(footer, directory);
                 metadata = current;
             }
         }
         return current;
-    }
-
-    private Metadata loadMetadata(SeekableInputStream input) throws IOException {
-        FMIndexFile.ContainerFooter containerFooter = containerLoader.validate(input);
-        FMIndexFile.Footer footer = FMIndexFile.readFooter(input, partition, file.fileSize());
-        Preconditions.checkState(
-                footer.featureFlags == containerFooter.featureFlags,
-                "FM index partition and container feature flags do not match.");
-        return new Metadata(footer, FMIndexFile.readDirectory(input, footer, file.fileSize()));
     }
 
     private SeekableInputStream inputStream() throws IOException {
@@ -760,41 +732,6 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
         }
     }
 
-    private static final class PartitionKey {
-        private final String cacheKey;
-        private final long fileSize;
-        private final HashCode manifestHash;
-        private final long offset;
-
-        private PartitionKey(String cacheKey, long fileSize, HashCode manifestHash, long offset) {
-            this.cacheKey = cacheKey;
-            this.fileSize = fileSize;
-            this.manifestHash = manifestHash;
-            this.offset = offset;
-        }
-
-        long retainedBytes() {
-            return 192L + 2L * cacheKey.length();
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(cacheKey, fileSize, manifestHash, offset);
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            if (!(other instanceof PartitionKey)) {
-                return false;
-            }
-            PartitionKey that = (PartitionKey) other;
-            return offset == that.offset
-                    && fileSize == that.fileSize
-                    && cacheKey.equals(that.cacheKey)
-                    && manifestHash.equals(that.manifestHash);
-        }
-    }
-
     private static final class Metadata {
         private final FMIndexFile.Footer footer;
         private final FMIndexFile.Directory directory;
@@ -808,26 +745,11 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
     static final class ContainerMetadataLoader {
         private final GlobalIndexIOMeta file;
         private final FMIndexFile.IndexMeta expected;
-        private final HashCode manifestHash;
         @Nullable private FMIndexFile.ContainerFooter footer;
-        @Nullable private String version;
-        private boolean versionSet;
 
         ContainerMetadataLoader(GlobalIndexIOMeta file, FMIndexFile.IndexMeta expected) {
             this.file = file;
             this.expected = expected;
-            this.manifestHash = Hashing.sha256().hashBytes(file.metadata());
-        }
-
-        synchronized void checkVersion(@Nullable String cacheKey) {
-            if (!versionSet) {
-                version = cacheKey;
-                versionSet = true;
-            } else {
-                Preconditions.checkState(
-                        Objects.equals(version, cacheKey),
-                        "FM index file version changed while reading.");
-            }
         }
 
         synchronized FMIndexFile.ContainerFooter validate(SeekableInputStream input)

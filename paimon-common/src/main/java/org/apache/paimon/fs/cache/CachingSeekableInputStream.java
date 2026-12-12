@@ -25,10 +25,7 @@ import org.apache.paimon.fs.VectoredReadable;
 import org.apache.paimon.utils.IOUtils;
 
 import java.io.IOException;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Supplier;
 
 /**
  * A {@link SeekableInputStream} that caches reads at block granularity on local disk.
@@ -45,7 +42,6 @@ public class CachingSeekableInputStream extends SeekableInputStream implements V
     private final Path path;
     private final LocalCacheManager cache;
     private final String cacheKey;
-    private final Map<Class<?>, Object> readerCaches;
     private final AtomicReference<SeekableInputStream> remoteStream = new AtomicReference<>();
     // private, so no caller can stall a lazy init by locking the stream itself
     private final Object lock = new Object();
@@ -59,33 +55,12 @@ public class CachingSeekableInputStream extends SeekableInputStream implements V
 
     CachingSeekableInputStream(
             FileIO fileIO, Path path, LocalCacheManager cache, String cacheKey, long fileSize) {
-        this(fileIO, path, cache, cacheKey, fileSize, new ConcurrentHashMap<>());
-    }
-
-    CachingSeekableInputStream(
-            FileIO fileIO,
-            Path path,
-            LocalCacheManager cache,
-            String cacheKey,
-            long fileSize,
-            Map<Class<?>, Object> readerCaches) {
         this.fileIO = fileIO;
         this.path = path;
         this.cache = cache;
         this.cacheKey = cacheKey;
-        this.readerCaches = readerCaches;
         this.fileSize = fileSize;
         this.pos = 0;
-    }
-
-    /** Identity of the immutable file in this local cache, including its version on disk. */
-    public String cacheKey() {
-        return cacheKey;
-    }
-
-    /** Reuse a bounded reader cache for the lifetime of the owning caching FileIO. */
-    public <T> T readerCache(Class<T> type, Supplier<T> factory) {
-        return type.cast(readerCaches.computeIfAbsent(type, ignored -> factory.get()));
     }
 
     private long fileSize() throws IOException {

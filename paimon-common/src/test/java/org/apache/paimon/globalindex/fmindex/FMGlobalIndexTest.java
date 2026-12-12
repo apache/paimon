@@ -26,8 +26,6 @@ import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.VectoredReadable;
-import org.apache.paimon.fs.cache.CachingFileIO;
-import org.apache.paimon.fs.cache.LocalDiskCacheManager;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -41,7 +39,6 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.VarCharType;
-import org.apache.paimon.utils.FileType;
 import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -55,12 +52,10 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
-import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -659,122 +654,29 @@ public class FMGlobalIndexTest {
     }
 
     @Test
-    public void testCachedFileIOReusesDecodedPartitionsAcrossIndexers() throws Exception {
-        List<GlobalIndexIOMeta> files =
-                writeData(Arrays.asList(str("banana"), null, str("pear"), str("cabana")), 0);
-        AtomicInteger reads = new AtomicInteger();
-        LocalDiskCacheManager disk =
-                new LocalDiskCacheManager(tempPath.resolve("cache").toString(), 1 << 20, 4096) {
-                    @Override
-                    public byte[] getBlock(String path, int index) {
-                        reads.incrementAndGet();
-                        return super.getBlock(path, index);
-                    }
-                };
-        // The test writer uses simple .index file names.
-        fileIO = new CachingFileIO(fileIO, disk, EnumSet.of(FileType.FILE_INDEX));
+    public void testConcurrentQueriesShareReadsWithinOneReader() throws Exception {
         Options options = new Options();
+        options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 2);
         options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
-        for (int i = 0; i < 2; i++) {
-            indexer = new FMGlobalIndexer(dataField, options);
-            try (GlobalIndexReader reader = createReader(files, 4)) {
-                assertRows(reader.visitContains(fieldRef, str("ana")).join(), 0L, 3L);
-                assertRows(reader.visitIsNull(fieldRef).join(), 1L);
-            }
-            assertThat(reads.getAndSet(0) > 0).isEqualTo(i == 0);
-        }
-        indexer = new FMGlobalIndexer(dataField, new Options());
-        try (GlobalIndexReader reader = createReader(files, 4)) {
-            assertThat(reader.visitContains(fieldRef, str("ana")).join()).isEmpty();
-        }
-        assertThat(reads).hasValue(0);
-
-        List<GlobalIndexIOMeta> other =
-                writeData(Arrays.asList(str("different"), null, str("layout"), str("here")), 0);
-        GlobalIndexIOMeta wrongLayout =
-                new GlobalIndexIOMeta(
-                        files.get(0).filePath(), files.get(0).fileSize(), other.get(0).metadata());
-        try (GlobalIndexReader reader = createReader(Collections.singletonList(wrongLayout), 4)) {
-            assertThatThrownBy(() -> reader.visitIsNull(fieldRef).join())
-                    .isInstanceOf(CompletionException.class)
-                    .hasMessageContaining("manifest metadata does not match");
-        }
-        assertThat(reads.getAndSet(0)).isPositive();
-
-        java.nio.file.Path path = java.nio.file.Paths.get(files.get(0).filePath().toUri());
-        Files.setLastModifiedTime(
-                path, FileTime.fromMillis(Files.getLastModifiedTime(path).toMillis() + 5000));
-        try (GlobalIndexReader reader = createReader(files, 4)) {
-            assertRows(reader.visitIsNull(fieldRef).join(), 1L);
-        }
-        assertThat(reads.getAndSet(0)).isPositive();
-
-        options.set(FMGlobalIndexOptions.READ_CACHE_SIZE, MemorySize.ofBytes(0));
         indexer = new FMGlobalIndexer(dataField, options);
-        try (GlobalIndexReader reader = createReader(files, 4)) {
-            assertRows(reader.visitIsNull(fieldRef).join(), 1L);
-            assertThat(reader.visitContains(fieldRef, str("ana")).join()).isEmpty();
-        }
-        assertThat(reads.get()).isPositive();
-    }
-
-    @Test
-    public void testOpenReaderRejectsChangedDiskVersion() throws Exception {
-        List<GlobalIndexIOMeta> files = writeData(Collections.singletonList(str("banana")), 0);
-        GlobalIndexIOMeta file = files.get(0);
-        fileIO =
-                new CachingFileIO(
-                        fileIO,
-                        new LocalDiskCacheManager(
-                                tempPath.resolve("cache").toString(), 1 << 20, 4096),
-                        EnumSet.of(FileType.FILE_INDEX));
-        try (GlobalIndexReader reader = createReader(files, 1)) {
-            assertRows(reader.visitContains(fieldRef, str("ana")).join(), 0L);
-            java.nio.file.Path path = java.nio.file.Paths.get(file.filePath().toUri());
-            long version = Files.getLastModifiedTime(path).toMillis();
-            corruptByte(file, file.fileSize() - 1);
-            Files.setLastModifiedTime(path, FileTime.fromMillis(version + 5000));
-            assertThatThrownBy(() -> reader.visitContains(fieldRef, str("ana")).join())
-                    .isInstanceOf(CompletionException.class)
-                    .hasMessageContaining("changed");
-        }
-    }
-
-    @Test
-    public void testConcurrentIndexersShareColdReads() throws Exception {
         List<GlobalIndexIOMeta> files =
                 writeData(Arrays.asList(str("banana"), null, str("cabana")), 0);
         AtomicInteger reads = new AtomicInteger();
-        LocalDiskCacheManager disk =
-                new LocalDiskCacheManager(tempPath.resolve("cache").toString(), 1 << 20, 4096) {
-                    @Override
-                    public byte[] getBlock(String path, int index) {
-                        reads.incrementAndGet();
-                        return super.getBlock(path, index);
-                    }
-                };
-        Options options = new Options();
-        options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
+        fileReader =
+                meta -> new CountingVectoredInput(fileIO.newInputStream(meta.filePath()), reads);
+
         ExecutorService workers = Executors.newFixedThreadPool(8);
         List<Integer> counts = new ArrayList<>();
         try {
-            for (int scans : new int[] {1, 8}) {
-                FileIO io = new CachingFileIO(fileIO, disk, EnumSet.of(FileType.FILE_INDEX));
-                CyclicBarrier start = new CyclicBarrier(scans);
-                List<Future<Void>> tasks = new ArrayList<>();
-                for (int i = 0; i < scans; i++) {
-                    tasks.add(
-                            workers.submit(
-                                    () -> {
-                                        FMGlobalIndexer fm =
-                                                new FMGlobalIndexer(dataField, options);
-                                        try (GlobalIndexReader reader =
-                                                fm.createReader(
-                                                        meta -> io.newInputStream(meta.filePath()),
-                                                        files,
-                                                        3,
-                                                        null,
-                                                        newDirectExecutorService())) {
+            for (int queries : new int[] {1, 8}) {
+                indexer = new FMGlobalIndexer(dataField, options);
+                try (GlobalIndexReader reader = createReader(files, 3)) {
+                    CyclicBarrier start = new CyclicBarrier(queries);
+                    List<Future<Void>> tasks = new ArrayList<>();
+                    for (int i = 0; i < queries; i++) {
+                        tasks.add(
+                                workers.submit(
+                                        () -> {
                                             start.await(10, TimeUnit.SECONDS);
                                             assertRows(
                                                     reader.visitContains(fieldRef, str("ana"))
@@ -782,55 +684,46 @@ public class FMGlobalIndexTest {
                                                     0L,
                                                     2L);
                                             assertRows(reader.visitIsNull(fieldRef).join(), 1L);
-                                        }
-                                        return null;
-                                    }));
+                                            return null;
+                                        }));
+                    }
+                    for (Future<Void> task : tasks) {
+                        task.get(15, TimeUnit.SECONDS);
+                    }
+                    counts.add(reads.getAndSet(0));
+                    assertRows(reader.visitContains(fieldRef, str("ana")).join(), 0L, 2L);
+                    assertThat(reads).hasValue(0);
                 }
-                for (Future<Void> task : tasks) {
-                    task.get(15, TimeUnit.SECONDS);
+                // Reopening on the same indexer validates the directory again and reuses blocks.
+                try (GlobalIndexReader reopened = createReader(files, 3)) {
+                    assertRows(reopened.visitContains(fieldRef, str("ana")).join(), 0L, 2L);
+                    assertRows(reopened.visitIsNull(fieldRef).join(), 1L);
+                    assertThat(reads.getAndSet(0)).isPositive().isLessThan(counts.get(0));
                 }
-                counts.add(reads.getAndSet(0));
             }
         } finally {
             workers.shutdownNow();
         }
+        // A fresh indexer loads its own blocks once, regardless of query count.
         assertThat(counts.get(0)).isPositive();
         assertThat(counts.get(1)).isEqualTo(counts.get(0));
     }
 
     @Test
     public void testLocateHintsReleaseEvictedBlocks() {
-        FMIndexReadContext.DecodedCache cache = new FMIndexReadContext(4).localCache;
-        FMIndexReadContext.LocateBlocks hits = new FMIndexReadContext.LocateBlocks(cache);
+        FMIndexReadContext context = new FMIndexReadContext(4);
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(new Path(basePath, "fm.index"), 8, new byte[0]);
+        FMIndexReadContext.LocateBlocks hits = context.new LocateBlocks(file);
         FMIndexFile.BlockInfo first = new FMIndexFile.BlockInfo(0, 4, 4, 0, 1);
         FMIndexFile.BlockInfo second = new FMIndexFile.BlockInfo(4, 4, 4, 0, 2);
         int[] values = {1};
-        cache.putIfAbsent(first, int[].class, values, 4);
+        context.put(file, first, int[].class, values, 4);
         assertThat(hits.get(first, int[].class)).isSameAs(values);
-        cache.putIfAbsent(second, int[].class, new int[] {2}, 4);
+        context.put(file, second, int[].class, new int[] {2}, 4);
         assertThat(hits.get(first, int[].class)).isNull();
-        cache.putIfAbsent(first, int[].class, new int[] {1}, 4);
+        context.put(file, first, int[].class, new int[] {1}, 4);
         assertThat(hits.get(first, int[].class)).isNotSameAs(values).containsExactly(1);
-    }
-
-    @Test
-    public void testDecodedCacheScopeAndActiveReaderBudget() throws Exception {
-        Path path = writeData(Collections.singletonList(str("abc")), 0).get(0).filePath();
-        LocalDiskCacheManager disk =
-                new LocalDiskCacheManager(tempPath.resolve("cache").toString(), 1 << 20, 4096);
-        FileIO first = new CachingFileIO(fileIO, disk, EnumSet.of(FileType.FILE_INDEX));
-        FileIO other = new CachingFileIO(fileIO, disk, EnumSet.of(FileType.FILE_INDEX));
-        try (SeekableInputStream a = first.newInputStream(path);
-                SeekableInputStream b = first.newInputStream(path);
-                SeekableInputStream c = other.newInputStream(path)) {
-            FMIndexReadContext active = new FMIndexReadContext(1024);
-            FMIndexReadContext.DecodedCache cache = active.cache(a);
-            assertThat(new FMIndexReadContext(1024).cache(b)).isSameAs(cache);
-            assertThat(new FMIndexReadContext(1024).cache(c)).isNotSameAs(cache);
-            assertThat(new FMIndexReadContext(2048).cache(a)).isNotSameAs(cache);
-            assertThat(active.cache(b)).isSameAs(cache);
-            assertThat(new FMIndexReadContext(1024).cache(a)).isNotSameAs(cache);
-        }
     }
 
     @Test

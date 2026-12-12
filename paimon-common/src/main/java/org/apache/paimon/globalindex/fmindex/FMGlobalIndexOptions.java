@@ -62,8 +62,7 @@ public final class FMGlobalIndexOptions {
                     .memoryType()
                     .defaultValue(MemorySize.ofMebiBytes(64))
                     .withDescription(
-                            "Cache budget for FM partition metadata and decoded blocks. "
-                                    + "Readers using the same caching FileIO can reuse this cache.");
+                            "Maximum decoded FM rank and sample block cache size per indexer.");
 
     public static final ConfigOption<MemorySize> DEMAND_PAGE_SIZE =
             ConfigOptions.key("fm-index.demand-page-size")

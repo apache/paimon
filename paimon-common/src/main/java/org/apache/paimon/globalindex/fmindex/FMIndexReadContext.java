@@ -18,19 +18,16 @@
 
 package org.apache.paimon.globalindex.fmindex;
 
-import org.apache.paimon.fs.SeekableInputStream;
-import org.apache.paimon.fs.cache.CachingSeekableInputStream;
+import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 
 import javax.annotation.Nullable;
 
-import java.io.IOException;
-import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
-import java.util.function.ToLongFunction;
 
 /** Shared bounded LRU and read-concurrency guard for FM blocks. */
 final class FMIndexReadContext {
@@ -48,27 +45,11 @@ final class FMIndexReadContext {
 
     private final long cacheBudget;
     private final Semaphore fileReadPermits = new Semaphore(DEFAULT_MAX_CONCURRENT_FILE_READS);
-    final DecodedCache localCache;
-    @Nullable private CacheSlot owner;
-    @Nullable private DecodedCache sharedCache;
+    private final LinkedHashMap<BlockKey, CacheEntry> cache = new LinkedHashMap<>(32, 0.75f, true);
+    private long cachedBytes;
 
     FMIndexReadContext(long cacheBudget) {
         this.cacheBudget = cacheBudget;
-        this.localCache = new DecodedCache(cacheBudget);
-    }
-
-    synchronized DecodedCache cache(SeekableInputStream input) {
-        if (cacheBudget == 0 || !(input instanceof CachingSeekableInputStream)) {
-            return localCache;
-        }
-        CacheSlot slot =
-                ((CachingSeekableInputStream) input).readerCache(CacheSlot.class, CacheSlot::new);
-        // Pin the budget once per indexer, including when other scans change the active budget.
-        if (owner == null) {
-            sharedCache = slot.acquire(cacheBudget);
-            owner = slot;
-        }
-        return slot == owner ? sharedCache : localCache;
     }
 
     int effectiveDemandPageSize(int configuredPageSize) {
@@ -77,6 +58,41 @@ final class FMIndexReadContext {
 
     boolean supportsLocate() {
         return cacheBudget >= MIN_LOCATE_CACHE_BYTES;
+    }
+
+    synchronized boolean contains(
+            GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<?> type) {
+        return cache.containsKey(new BlockKey(file, block, type));
+    }
+
+    @Nullable
+    synchronized <T> T get(GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<T> type) {
+        CacheEntry entry = cache.get(new BlockKey(file, block, type));
+        return entry == null ? null : type.cast(entry.value);
+    }
+
+    synchronized void put(
+            GlobalIndexIOMeta file,
+            FMIndexFile.BlockInfo block,
+            Class<?> type,
+            Object value,
+            int retainedBytes) {
+        if (retainedBytes > cacheBudget) {
+            return;
+        }
+        BlockKey key = new BlockKey(file, block, type);
+        CacheEntry previous = cache.put(key, new CacheEntry(value, retainedBytes));
+        if (previous != null) {
+            cachedBytes -= previous.retainedBytes;
+            previous.value = null;
+        }
+        cachedBytes += retainedBytes;
+        while (cachedBytes > cacheBudget) {
+            Map.Entry<BlockKey, CacheEntry> eldest = cache.entrySet().iterator().next();
+            cachedBytes -= eldest.getValue().retainedBytes;
+            eldest.getValue().value = null;
+            cache.remove(eldest.getKey());
+        }
     }
 
     <T> T withFileReadPermit(Supplier<T> supplier) {
@@ -95,118 +111,26 @@ final class FMIndexReadContext {
         }
     }
 
-    // Retain only one budget per caching FileIO. Existing readers keep their original cache.
-    private static final class CacheSlot {
-        @Nullable private DecodedCache current;
-
-        synchronized DecodedCache acquire(long budget) {
-            if (current == null || current.budget != budget) {
-                current = new DecodedCache(budget);
-            }
-            return current;
-        }
-    }
-
-    interface Loader<T> {
-        T load() throws IOException;
-    }
-
-    static final class DecodedCache {
-        private final long budget;
-        private final LinkedHashMap<Object, CacheEntry> entries =
-                new LinkedHashMap<>(32, 0.75f, true);
-        private final Map<Object, LoadGate> pending = new HashMap<>();
-        private long cachedBytes;
-
-        private DecodedCache(long budget) {
-            this.budget = budget;
-        }
-
-        synchronized boolean contains(FMIndexFile.BlockInfo block) {
-            return entries.containsKey(block);
-        }
-
-        @Nullable
-        synchronized <T> T get(Object key, Class<T> type) {
-            CacheEntry entry = entries.get(key);
-            return entry == null ? null : type.cast(entry.value);
-        }
-
-        private static final class LoadGate {
-            int users;
-        }
-
-        // Share cold initialization by partition. Never hold the LRU monitor during I/O.
-        <T> T getOrLoad(Object key, Class<T> type, Loader<T> loader, ToLongFunction<T> weight)
-                throws IOException {
-            LoadGate gate;
-            synchronized (this) {
-                T hit = get(key, type);
-                if (hit != null) {
-                    return hit;
-                }
-                gate = pending.computeIfAbsent(key, ignored -> new LoadGate());
-                gate.users++;
-            }
-            try {
-                synchronized (gate) {
-                    T hit = get(key, type);
-                    if (hit != null) {
-                        return hit;
-                    }
-                    T value = loader.load();
-                    return putIfAbsent(key, type, value, weight.applyAsLong(value));
-                }
-            } finally {
-                synchronized (this) {
-                    if (--gate.users == 0) {
-                        pending.remove(key);
-                    }
-                }
-            }
-        }
-
-        synchronized <T> T putIfAbsent(Object key, Class<T> type, T value, long retainedBytes) {
-            if (retainedBytes > budget) {
-                return value;
-            }
-            CacheEntry previous = entries.putIfAbsent(key, new CacheEntry(value, retainedBytes));
-            if (previous != null) {
-                return type.cast(previous.value);
-            }
-            cachedBytes += retainedBytes;
-            while (cachedBytes > budget) {
-                CacheEntry eldest = entries.remove(entries.keySet().iterator().next());
-                cachedBytes -= eldest.retainedBytes;
-                eldest.value = null;
-            }
-            return value;
-        }
-    }
-
-    /**
-     * Per-locate hints avoid locking the shared LRU on each LF step. Eviction clears the payload
-     * even if a reader still holds the entry.
-     */
-    static final class LocateBlocks {
-        private final DecodedCache cache;
+    /** Reuse rank blocks during a locate without locking the LRU on every LF step. */
+    final class LocateBlocks {
+        private final GlobalIndexIOMeta file;
         private final Map<FMIndexFile.BlockInfo, CacheEntry> seen = new IdentityHashMap<>();
 
-        LocateBlocks(DecodedCache cache) {
-            this.cache = cache;
+        LocateBlocks(GlobalIndexIOMeta file) {
+            this.file = file;
         }
 
         @Nullable
-        <T> T get(FMIndexFile.BlockInfo key, Class<T> type) {
-            CacheEntry entry = seen.get(key);
+        <T> T get(FMIndexFile.BlockInfo block, Class<T> type) {
+            CacheEntry entry = seen.get(block);
             Object value = entry == null ? null : entry.value;
             if (value == null) {
-                synchronized (cache) {
-                    entry = cache.entries.get(key);
+                synchronized (FMIndexReadContext.this) {
+                    entry = cache.get(new BlockKey(file, block, type));
                     if (entry == null) {
                         return null;
                     }
-                    seen.put(key, entry);
+                    seen.put(block, entry);
                     value = entry.value;
                 }
             }
@@ -215,12 +139,59 @@ final class FMIndexReadContext {
     }
 
     private static final class CacheEntry {
+        // Eviction releases the block even when a locate still holds this entry.
         @Nullable private volatile Object value;
-        private final long retainedBytes;
+        private final int retainedBytes;
 
-        private CacheEntry(Object value, long retainedBytes) {
+        private CacheEntry(Object value, int retainedBytes) {
             this.value = value;
             this.retainedBytes = retainedBytes;
+        }
+    }
+
+    private static final class BlockKey {
+        private final GlobalIndexIOMeta file;
+        private final long offset;
+        private final int storedLength;
+        private final int uncompressedLength;
+        private final int compressionId;
+        private final int checksum;
+        private final Class<?> type;
+
+        private BlockKey(GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<?> type) {
+            this.file = file;
+            this.offset = block.offset;
+            this.storedLength = block.storedLength;
+            this.uncompressedLength = block.uncompressedLength;
+            this.compressionId = block.compressionId;
+            this.checksum = block.checksum;
+            this.type = type;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof BlockKey)) {
+                return false;
+            }
+            BlockKey that = (BlockKey) o;
+            return offset == that.offset
+                    && storedLength == that.storedLength
+                    && uncompressedLength == that.uncompressedLength
+                    && compressionId == that.compressionId
+                    && checksum == that.checksum
+                    && Objects.equals(file, that.file)
+                    && Objects.equals(type, that.type);
+        }
+
+        @Override
+        public int hashCode() {
+            // GlobalIndexIOMeta.hashCode scans the full manifest. Keep the full equality check
+            // for collisions, but use only cheap fields on the lookup path.
+            int hash = 31 * Objects.hashCode(file.filePath()) + Long.hashCode(offset);
+            return 31 * hash + checksum;
         }
     }
 }

@@ -1438,26 +1438,6 @@ final class FMIndexFile {
             this.nullRows = nullRows;
             this.rowBoundaries = rowBoundaries;
         }
-
-        /** Estimate retained arrays, vector descriptors, block metadata and partition footer. */
-        long retainedBytes() {
-            long bytes =
-                    1024L
-                            + 4L
-                                    * (byteToSymbol.length
-                                            + cumulativeCounts.length
-                                            + waveletStarts.length);
-            for (QuadVectorMeta wavelet : wavelets) {
-                // Includes the two four-element prefix and count arrays for each rank block.
-                bytes += 256L + 192L * wavelet.blocks.size();
-            }
-            return bytes
-                    + 128L
-                            * (sampledRows.blocks.size()
-                                    + (long) nullRows.blocks.size()
-                                    + rowBoundaries.blocks.size()
-                                    + sampleValues.blocks.size());
-        }
     }
 
     static final class Footer {
