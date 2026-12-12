@@ -36,6 +36,7 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -56,10 +57,13 @@ public class PartitionRefresher implements Closeable {
     private volatile File path;
     private ExecutorService partitionRefreshExecutor;
     private AtomicReference<RefreshResult> pendingRefresh;
-    private AtomicReference<Exception> partitionRefreshException;
+    private AtomicReference<RefreshFailure> partitionRefreshException;
 
     /** Current partitions being used for lookup. Updated when partition refresh completes. */
     private List<BinaryRow> currentPartitions;
+
+    /** Incremented when partitions are cleared, so async refreshes started earlier are dropped. */
+    private long generation;
 
     public PartitionRefresher(
             boolean partitionRefreshAsync,
@@ -86,6 +90,15 @@ public class PartitionRefresher implements Closeable {
     /** Get the current partitions being used for lookup. */
     public List<BinaryRow> currentPartitions() {
         return currentPartitions;
+    }
+
+    /**
+     * Stop serving the current partitions because the partition selection became empty. Async
+     * refreshes started before this call are dropped when they complete.
+     */
+    public void clearPartitions() {
+        this.currentPartitions = Collections.emptyList();
+        this.generation++;
     }
 
     /**
@@ -138,6 +151,7 @@ public class PartitionRefresher implements Closeable {
                 "Starting async partition refresh for table {}, new partitions detected.",
                 tableName);
 
+        long refreshGeneration = generation;
         partitionRefreshExecutor.submit(
                 () -> {
                     File newPath = new File(tmpDirectory, "lookup-" + UUID.randomUUID());
@@ -158,31 +172,37 @@ public class PartitionRefresher implements Closeable {
                         newTable.open();
                     } catch (Exception e) {
                         LOG.error("Async partition refresh failed for table {}.", tableName, e);
-                        partitionRefreshException.set(e);
+                        partitionRefreshException.set(new RefreshFailure(e, refreshGeneration));
                         FileIOUtils.deleteDirectoryQuietly(newPath);
                         return;
                     }
 
-                    try {
-                        publishRefreshResult(newTable, newPartitions, newPath);
-                        LOG.info("Async partition refresh completed for table {}.", tableName);
-                    } catch (IOException e) {
-                        LOG.error(
-                                "Failed to close superseded async partition refresh for table {}.",
-                                tableName,
-                                e);
-                        partitionRefreshException.set(e);
-                    }
+                    publishRefreshResult(newTable, newPartitions, newPath, refreshGeneration);
+                    LOG.info("Async partition refresh completed for table {}.", tableName);
                 });
     }
 
     @VisibleForTesting
-    void publishRefreshResult(LookupTable lookupTable, List<BinaryRow> partitions, File refreshPath)
-            throws IOException {
+    void publishRefreshResult(
+            LookupTable lookupTable,
+            List<BinaryRow> partitions,
+            File refreshPath,
+            long generation) {
         RefreshResult previous =
-                pendingRefresh.getAndSet(new RefreshResult(lookupTable, partitions, refreshPath));
+                pendingRefresh.getAndSet(
+                        new RefreshResult(lookupTable, partitions, refreshPath, generation));
         if (previous != null) {
-            previous.lookupTable.close();
+            try {
+                previous.lookupTable.close();
+            } catch (IOException e) {
+                LOG.error(
+                        "Failed to close superseded async partition refresh for table {}.",
+                        tableName,
+                        e);
+                // tag it with the closed result's generation, so failing to dispose of an
+                // obsolete cache does not fail the lookup
+                partitionRefreshException.set(new RefreshFailure(e, previous.generation));
+            }
         }
     }
 
@@ -197,17 +217,30 @@ public class PartitionRefresher implements Closeable {
             return null;
         }
 
-        Exception asyncException = partitionRefreshException.getAndSet(null);
-        if (asyncException != null) {
+        RefreshFailure failure = partitionRefreshException.getAndSet(null);
+        if (failure != null && failure.generation == generation) {
             LOG.error(
                     "Async partition refresh failed for table {}, will stop running.",
                     tableName,
-                    asyncException);
-            throw asyncException;
+                    failure.exception);
+            throw failure.exception;
         }
 
         RefreshResult refreshResult = pendingRefresh.getAndSet(null);
         if (refreshResult == null) {
+            return null;
+        }
+        if (refreshResult.generation != generation) {
+            // Built for a selection that was cleared afterwards, failing to dispose of it must not
+            // fail the lookup.
+            try {
+                refreshResult.lookupTable.close();
+            } catch (IOException e) {
+                LOG.warn(
+                        "Failed to close obsolete async partition refresh for table {}.",
+                        tableName,
+                        e);
+            }
             return null;
         }
 
@@ -239,16 +272,30 @@ public class PartitionRefresher implements Closeable {
         return path;
     }
 
+    private static final class RefreshFailure {
+
+        private final Exception exception;
+        private final long generation;
+
+        private RefreshFailure(Exception exception, long generation) {
+            this.exception = exception;
+            this.generation = generation;
+        }
+    }
+
     private static final class RefreshResult {
 
         private final LookupTable lookupTable;
         private final List<BinaryRow> partitions;
         private final File path;
+        private final long generation;
 
-        private RefreshResult(LookupTable lookupTable, List<BinaryRow> partitions, File path) {
+        private RefreshResult(
+                LookupTable lookupTable, List<BinaryRow> partitions, File path, long generation) {
             this.lookupTable = lookupTable;
             this.partitions = partitions;
             this.path = path;
+            this.generation = generation;
         }
     }
 }

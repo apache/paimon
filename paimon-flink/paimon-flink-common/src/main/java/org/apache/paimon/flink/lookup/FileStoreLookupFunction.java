@@ -416,9 +416,17 @@ public class FileStoreLookupFunction implements Serializable, Closeable {
         if (partitionRefresher != null && partitionRefresher.isPartitionRefreshAsync()) {
             LookupTable newLookupTable = partitionRefresher.getNewLookupTable();
             if (newLookupTable != null) {
-                lookupTable.close();
+                // The refresher already serves the new partitions, so install their cache before
+                // disposing of the previous one, whose close failure must not lose the new cache.
+                LookupTable previous = lookupTable;
                 lookupTable = newLookupTable;
                 path = partitionRefresher.path();
+                try {
+                    previous.close();
+                } catch (IOException e) {
+                    LOG.warn(
+                            "Failed to close previous lookup table for table {}.", table.name(), e);
+                }
             }
         }
 
@@ -427,6 +435,10 @@ public class FileStoreLookupFunction implements Serializable, Closeable {
             boolean partitionChanged = partitionLoader.checkRefresh();
             List<BinaryRow> partitions = partitionLoader.partitions();
             if (partitions.isEmpty()) {
+                if (partitionChanged) {
+                    // Stop serving the previous selection until a new non-empty one is loaded.
+                    partitionRefresher.clearPartitions();
+                }
                 // no data to be load, fast exit
                 return;
             }
