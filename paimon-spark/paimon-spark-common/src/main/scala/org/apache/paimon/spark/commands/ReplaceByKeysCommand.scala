@@ -27,7 +27,7 @@ import org.apache.paimon.table.source.DataSplit
 
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.PaimonUtils.createDataset
-import org.apache.spark.sql.catalyst.expressions.{Attribute, InSubquery, ListQuery, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, ListQuery, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -149,8 +149,14 @@ case class ReplaceByKeysCommand(
       }
       .getOrElse(TrueLiteral)
     // Analyze IN against the schema before either empty-target shortcut can bypass its checks.
-    val values = keys.map(key => relation.output.find(_.name == key).get)
-    val matches = InSubquery(values, ListQuery(sourceKeys.queryExecution.analyzed))
+    val lhs =
+      if (keys.size == 1) quoted(keys.head) else keys.map(quoted).mkString("(", ", ", ")")
+    val parsed =
+      spark.sessionState.sqlParser.parseExpression(s"$lhs IN (SELECT * FROM __paimon_replace_keys)")
+    val matches = parsed.transformDown {
+      case listQuery: ListQuery =>
+        listQuery.withNewPlan(sourceKeys.queryExecution.analyzed)
+    }
     val membership =
       createDataset(spark, Filter(matches, LocalRelation(relation.output))).queryExecution.analyzed
         .asInstanceOf[Filter]

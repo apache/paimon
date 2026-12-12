@@ -592,7 +592,10 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
                 "Next row id cannot be null for snapshot %s.",
                 rowIdCheckFromSnapshot);
         for (long i = rowIdCheckFromSnapshot + 1; i <= latestSnapshot.id(); i++) {
-            Snapshot snapshot = i == latestSnapshot.id() ? latestSnapshot : rowIdCheckSnapshot(i);
+            Snapshot snapshot =
+                    useUncachedSnapshotHistory && i == latestSnapshot.id()
+                            ? latestSnapshot
+                            : rowIdCheckSnapshot(i);
             if (snapshot.commitKind() == CommitKind.COMPACT) {
                 continue;
             }

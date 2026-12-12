@@ -27,6 +27,7 @@ import org.apache.paimon.utils.SnapshotManager;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -55,10 +56,11 @@ public class RenamingSnapshotCommit extends SnapshotCommit {
             String branch,
             List<PartitionStatistics> statistics)
             throws Exception {
-        Path newSnapshotPath =
+        SnapshotManager targetSnapshotManager =
                 snapshotManager.branch().equals(branch)
-                        ? snapshotManager.snapshotPath(snapshot.id())
-                        : snapshotManager.copyWithBranch(branch).snapshotPath(snapshot.id());
+                        ? snapshotManager
+                        : snapshotManager.copyWithBranch(branch);
+        Path newSnapshotPath = targetSnapshotManager.snapshotPath(snapshot.id());
 
         Callable<Boolean> callable =
                 () -> {
@@ -96,6 +98,23 @@ public class RenamingSnapshotCommit extends SnapshotCommit {
         // The bound lock lets us check existence before publishing.
         if (fileIO.exists(newSnapshotPath)) {
             return false;
+        }
+        if (baseSnapshotUuid != null) {
+            if (snapshot.id() <= Snapshot.FIRST_SNAPSHOT_ID) {
+                return false;
+            }
+            Path baseSnapshotPath = targetSnapshotManager.snapshotPath(snapshot.id() - 1);
+            try {
+                if (!fileIO.exists(baseSnapshotPath)) {
+                    return false;
+                }
+                Snapshot currentBase = Snapshot.fromJson(fileIO.readFileUtf8(baseSnapshotPath));
+                if (!baseSnapshotUuid.equals(currentBase.uuid())) {
+                    return false;
+                }
+            } catch (FileNotFoundException e) {
+                return false;
+            }
         }
         // Checking existence may outlast the lease, so check it again before writing.
         ensureValid();

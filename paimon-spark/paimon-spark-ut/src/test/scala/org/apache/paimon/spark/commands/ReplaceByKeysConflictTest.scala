@@ -162,7 +162,7 @@ class ReplaceByKeysConflictTest extends PaimonSparkTestBase {
               assert(baseSnapshotUuid == firstHead.uuid())
               table.rollbackTo(baseline.id())
               sql("UPDATE target SET id=8, value='concurrent' WHERE id=1")
-              false
+              super.commitImpl(baseSnapshotUuid, candidate, branch, statistics)
             }
           }
         }
