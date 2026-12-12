@@ -19,6 +19,7 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.ArrayFieldTransform;
 import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Equal;
@@ -184,6 +185,18 @@ public class GlobalIndexEvaluator implements Closeable {
 
     private CompletableFuture<Optional<Evaluation>> visitLeafAsync(LeafPredicate predicate) {
         LeafPredicate lookup = indexLookup(predicate);
+        if (lookup.transform() instanceof ArrayFieldTransform) {
+            ArrayFieldTransform transform = (ArrayFieldTransform) lookup.transform();
+            return visitFieldAsync(
+                    predicate,
+                    transform.fieldRef(),
+                    reader ->
+                            reader.visitArrayField(
+                                    transform.fieldRef(),
+                                    transform.fieldId(),
+                                    lookup.function(),
+                                    lookup.literals()));
+        }
         Optional<FieldRef> fieldRefOptional = lookup.fieldRefOptional();
         if (!fieldRefOptional.isPresent()) {
             return CompletableFuture.completedFuture(Optional.empty());

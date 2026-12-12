@@ -236,6 +236,20 @@ public class DataEvolutionFullTextRead implements FullTextRead {
                     evaluateWithIndexes(
                             scalarIndexFiles, planSnapshot, prefilterMode, schema, decidedByIndex);
             if (evaluation.isPresent()) {
+                // An OR arm can prove a match outside the common coverage. Only exclude
+                // uncovered rows when another path will read them from the data.
+                if (prefilterMode != GlobalIndexSearchMode.FAST
+                        && evaluation.get().coveredRanges() != null) {
+                    RoaringNavigableMap64 actualCoverage = new RoaringNavigableMap64();
+                    for (Range range : evaluation.get().coveredRanges()) {
+                        actualCoverage.addRange(range);
+                    }
+                    RoaringNavigableMap64 missing =
+                            RoaringNavigableMap64.or(new RoaringNavigableMap64(), decidedByIndex);
+                    missing.andNot(actualCoverage);
+                    unindexed.or(missing);
+                    decidedByIndex.and(actualCoverage);
+                }
                 RoaringNavigableMap64 fromIndex =
                         RoaringNavigableMap64.and(
                                 evaluation.get().result().results(), decidedByIndex);

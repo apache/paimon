@@ -380,6 +380,14 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 return null;
             }
             RoaringNavigableMap64 matched = evaluation.get().result().results();
+            // FULL and DETAIL schedule uncovered ranges as raw splits. FAST must retain
+            // matches proved by a single OR arm even outside the common coverage.
+            if (scalarPrefilterMode != GlobalIndexSearchMode.FAST
+                    && evaluation.get().coveredRanges() != null) {
+                matched =
+                        RoaringNavigableMap64.and(
+                                matched, bitmapOf(evaluation.get().coveredRanges()));
+            }
             if (FilteredRowIdReader.isExact(
                     table.rowType(), filter, evaluation.get(), scalarIndexFiles)) {
                 return matched;
@@ -430,9 +438,18 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 return null;
             }
             include.or(result.get().result().results());
-            include.or(
-                    scanner.unindexedRowsForContributingFields(result.get().contributingFieldIds())
-                            .results());
+            if (result.get().coveredRanges() != null) {
+                if (scalarPrefilterMode != GlobalIndexSearchMode.FAST) {
+                    RoaringNavigableMap64 missing = bitmapOf(rawRowRanges(splits));
+                    missing.andNot(bitmapOf(result.get().coveredRanges()));
+                    include.or(missing);
+                }
+            } else {
+                include.or(
+                        scanner.unindexedRowsForContributingFields(
+                                        result.get().contributingFieldIds())
+                                .results());
+            }
         } catch (IOException e) {
             throw new RuntimeException(e);
         }

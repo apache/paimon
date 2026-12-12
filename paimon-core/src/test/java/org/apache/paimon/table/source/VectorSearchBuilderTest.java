@@ -34,6 +34,7 @@ import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
+import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexer;
 import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testvector.TestVectorGlobalIndexer;
@@ -77,6 +78,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+import org.apache.paimon.utils.SortUtil;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -88,6 +90,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -1322,6 +1325,308 @@ public class VectorSearchBuilderTest extends TableTestBase {
 
         assertThat(result.results()).containsExactly(1L, 2L);
         assertThat(readIds(table, result)).containsExactly(1, 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testMixedArrayChildCoverage(String mode) throws Exception {
+        Identifier identifier = identifier("mixed_array_coverage");
+        catalog.createTable(
+                identifier,
+                withVectorSchemaOptions(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column(
+                                                VECTOR_FIELD_NAME,
+                                                DataTypes.ARRAY(DataTypes.FLOAT()))
+                                        .column(
+                                                "tags",
+                                                DataTypes.ARRAY(
+                                                        RowType.of(
+                                                                new DataField(
+                                                                        10, "key", DataTypes.INT()),
+                                                                new DataField(
+                                                                        11,
+                                                                        "value",
+                                                                        DataTypes.INT())))))
+                        .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode)
+                        .option(CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(), "false")
+                        .build(),
+                false);
+        FileStoreTable table = getTable(identifier);
+        float[][] vectors = {{0.0f, 1.0f}, {1.0f, 0.0f}};
+        GenericArray tags = new GenericArray(new Object[] {GenericRow.of(1, 7)});
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int i = 0; i < vectors.length; i++) {
+                write.write(GenericRow.of(i, new GenericArray(vectors[i]), tags));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        buildAndCommitIndex(table, vectors);
+        buildArrayIndex(table, new GenericArray[] {tags}, "key", 0);
+        buildArrayIndex(table, new GenericArray[] {tags}, "key,value", 1);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate value = builder.arrayContains("tags.value", 7);
+        for (Predicate filter :
+                new Predicate[] {
+                    value, PredicateBuilder.and(builder.arrayContains("tags.key", 1), value)
+                }) {
+            if (mode.equals("fast")) {
+                assertThat(
+                                table.newVectorSearchBuilder()
+                                        .withVector(new float[] {1.0f, 0.0f})
+                                        .withLimit(10)
+                                        .withVectorColumn(VECTOR_FIELD_NAME)
+                                        .withFilter(filter)
+                                        .executeLocal()
+                                        .results())
+                        .containsExactly(1L);
+            } else {
+                assertThat(
+                                table.newVectorSearchBuilder()
+                                        .withVector(new float[] {1.0f, 0.0f})
+                                        .withLimit(10)
+                                        .withVectorColumn(VECTOR_FIELD_NAME)
+                                        .withFilter(filter)
+                                        .executeLocal()
+                                        .results())
+                        .containsExactly(0L, 1L);
+            }
+        }
+
+        Predicate key = builder.arrayContains("tags.key", 1);
+        Predicate missingKey = builder.arrayContains("tags.key", 99);
+        Predicate missingValue = builder.arrayContains("tags.value", 99);
+        for (Predicate filter :
+                new Predicate[] {
+                    PredicateBuilder.or(key, missingValue),
+                    PredicateBuilder.or(missingValue, key),
+                    PredicateBuilder.or(key, PredicateBuilder.and(missingKey, missingValue)),
+                    PredicateBuilder.or(key, PredicateBuilder.and(missingValue, missingKey))
+                }) {
+            assertThat(
+                            table.newVectorSearchBuilder()
+                                    .withVector(new float[] {1.0f, 0.0f})
+                                    .withLimit(10)
+                                    .withVectorColumn(VECTOR_FIELD_NAME)
+                                    .withFilter(filter)
+                                    .executeLocal()
+                                    .results())
+                    .containsExactly(0L, 1L);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "fast,false,false",
+        "full,false,false",
+        "detail,false,false",
+        "fast,true,false",
+        "full,true,false",
+        "detail,true,false",
+        "fast,false,true",
+        "full,false,true",
+        "detail,false,true",
+        "fast,true,true",
+        "full,true,true",
+        "detail,true,true"
+    })
+    void testEmptyAndPreservesOrMatches(String mode, boolean partial, boolean crossColumn)
+            throws Exception {
+        Identifier identifier = identifier("empty_and_or");
+        catalog.createTable(
+                identifier,
+                withVectorSchemaOptions(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column(
+                                                VECTOR_FIELD_NAME,
+                                                DataTypes.ARRAY(DataTypes.FLOAT()))
+                                        .column(
+                                                "tags",
+                                                DataTypes.ARRAY(
+                                                        RowType.of(
+                                                                new DataField(
+                                                                        10, "key", DataTypes.INT()),
+                                                                new DataField(
+                                                                        11,
+                                                                        "value",
+                                                                        DataTypes.INT())))))
+                        .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode)
+                        .option(CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(), "false")
+                        .build(),
+                false);
+        FileStoreTable table = getTable(identifier);
+        float[][] vectors = {{0.0f, 1.0f}, {1.0f, 0.0f}};
+        GenericArray tags = new GenericArray(new Object[] {GenericRow.of(1, 7)});
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int i = 0; i < vectors.length; i++) {
+                write.write(GenericRow.of(i, new GenericArray(vectors[i]), tags));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        buildAndCommitIndex(table, vectors);
+        buildArrayIndex(table, new GenericArray[] {tags}, partial ? "key" : "value", 0);
+        buildArrayIndex(table, new GenericArray[] {tags}, "value", 1);
+        if (crossColumn) {
+            buildAndCommitBTreeIndex(table, new int[] {0, 1}, new Range(0, 1));
+        }
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate value = builder.arrayContains("tags.value", 7);
+        Predicate empty = builder.arrayContains("tags.value", 8);
+        Predicate sibling =
+                crossColumn ? builder.equal(0, 0) : builder.arrayContains("tags.key", 1);
+        for (Predicate left :
+                new Predicate[] {
+                    PredicateBuilder.and(empty, sibling), PredicateBuilder.and(sibling, empty)
+                }) {
+            for (Predicate filter :
+                    new Predicate[] {
+                        PredicateBuilder.or(left, value), PredicateBuilder.or(value, left)
+                    }) {
+                assertThat(
+                                table.newVectorSearchBuilder()
+                                        .withVector(new float[] {1.0f, 0.0f})
+                                        .withLimit(10)
+                                        .withVectorColumn(VECTOR_FIELD_NAME)
+                                        .withFilter(filter)
+                                        .executeLocal()
+                                        .results())
+                        .containsExactly(
+                                partial && mode.equals("fast")
+                                        ? new Long[] {1L}
+                                        : new Long[] {0L, 1L});
+                assertThat(
+                                table.newVectorSearchBuilder()
+                                        .withVector(new float[] {1.0f, 0.0f})
+                                        .withLimit(1)
+                                        .withVectorColumn(VECTOR_FIELD_NAME)
+                                        .withFilter(filter)
+                                        .executeLocal()
+                                        .results())
+                        .isEqualTo(
+                                table.newVectorSearchBuilder()
+                                        .withVector(new float[] {1.0f, 0.0f})
+                                        .withLimit(1)
+                                        .withVectorColumn(VECTOR_FIELD_NAME)
+                                        .withFilter(value)
+                                        .executeLocal()
+                                        .results());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testRawArrayChildPreFilterRespectsSearchMode(String mode) throws Exception {
+        Identifier identifier = identifier("raw_array_child_coverage");
+        catalog.createTable(
+                identifier,
+                withVectorSchemaOptions(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column(
+                                                VECTOR_FIELD_NAME,
+                                                DataTypes.ARRAY(DataTypes.FLOAT()))
+                                        .column(
+                                                "tags",
+                                                DataTypes.ARRAY(
+                                                        RowType.of(
+                                                                new DataField(
+                                                                        10, "key", DataTypes.INT()),
+                                                                new DataField(
+                                                                        11,
+                                                                        "value",
+                                                                        DataTypes.INT())))))
+                        .option(CoreOptions.GLOBAL_INDEX_SEARCH_MODE.key(), "full")
+                        .option(CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(), mode)
+                        .build(),
+                false);
+        FileStoreTable table = getTable(identifier);
+        GenericArray tags = new GenericArray(new Object[] {GenericRow.of(1, 7)});
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(0, new GenericArray(new float[] {0, 0}), tags));
+            write.write(GenericRow.of(1, new GenericArray(new float[] {1, 0}), tags));
+            commit.commit(write.prepareCommit());
+        }
+        buildArrayIndex(table, new GenericArray[] {tags}, "key", 0);
+        buildArrayIndex(table, new GenericArray[] {tags}, "value", 1);
+        Predicate filter = new PredicateBuilder(table.rowType()).arrayContains("tags.value", 7);
+        VectorScan.Plan plan =
+                table.newVectorSearchBuilder()
+                        .withVector(new float[] {0, 0})
+                        .withVectorColumn(VECTOR_FIELD_NAME)
+                        .withLimit(1)
+                        .withFilter(filter)
+                        .newVectorScan()
+                        .scan();
+        List<RawVectorSearchSplit> planned = rawVectorSearchSplits(plan.splits());
+        assertThat(planned).isNotEmpty();
+        RawVectorSearchSplit raw =
+                new RawVectorSearchSplit(
+                        Collections.singletonList(new Range(0, 1)),
+                        planned.get(0).scalarIndexFiles(),
+                        planned.get(0).indexType());
+        DataEvolutionVectorRead read =
+                new DataEvolutionVectorRead(
+                        table,
+                        null,
+                        filter,
+                        1,
+                        table.rowType().getField(VECTOR_FIELD_NAME),
+                        new float[] {0, 0},
+                        null);
+        assertThat(read.rawPreFilter(Collections.singletonList(raw)))
+                .containsExactly(mode.equals("fast") ? new Long[] {1L} : new Long[] {0L, 1L});
+        assertThat(read.readSplits(Collections.singletonList(raw)).results())
+                .containsExactly(mode.equals("fast") ? 1L : 0L);
+    }
+
+    private void buildArrayIndex(
+            FileStoreTable table, GenericArray[] tags, String children, long firstRow)
+            throws Exception {
+        DataField tagsField = table.rowType().getField("tags");
+        Options options = table.coreOptions().toConfiguration();
+        options.setString("fields.tags.index-options", "{\"fields\":\"" + children + "\"}");
+        MultiValueGlobalIndexer indexer = new MultiValueGlobalIndexer(tagsField, options);
+        List<Map.Entry<Object, Long>> keys = new ArrayList<>();
+        for (int i = 0; i < tags.length; i++) {
+            final long rowId = i;
+            indexer.keyExtractor()
+                    .extract(tags[i], key -> keys.add(new AbstractMap.SimpleEntry<>(key, rowId)));
+        }
+        keys.sort((a, b) -> SortUtil.compareBinary((byte[]) a.getKey(), (byte[]) b.getKey()));
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter)
+                        GlobalIndexBuilderUtils.createIndexWriter(
+                                table, "multivalue", Collections.singletonList(tagsField), options);
+        for (Map.Entry<Object, Long> key : keys) {
+            writer.write(key.getKey(), key.getValue());
+        }
+        List<IndexFileMeta> indexFiles =
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                        table.fileIO(),
+                        table.coreOptions(),
+                        new Range(firstRow, firstRow + tags.length - 1),
+                        tagsField.id(),
+                        "multivalue",
+                        writer.finish(tags.length));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                    BinaryRow.EMPTY_ROW,
+                                    0,
+                                    null,
+                                    DataIncrement.indexIncrement(indexFiles),
+                                    CompactIncrement.emptyIncrement())));
+        }
     }
 
     private void writeVectorsWithTags(FileStoreTable table, float[][] vectors, int nullTagsRow)

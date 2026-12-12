@@ -65,13 +65,20 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
     @Nullable private final BlockCompressionFactory compressionFactory;
 
     public MultiValueGlobalIndexer(DataField dataField, Options options) {
+        this(dataField, options, false);
+    }
+
+    MultiValueGlobalIndexer(DataField dataField, Options options, boolean forRead) {
         Preconditions.checkArgument(
                 dataField.type() instanceof ArrayType,
                 "Multivalue index requires an ARRAY column, but column '%s' has type %s.",
                 dataField.name(),
                 dataField.type());
         this.elementType = ((ArrayType) dataField.type()).getElementType();
-        if (elementType instanceof RowType) {
+        if (forRead && elementType instanceof RowType) {
+            this.indexedChildFieldIds = null;
+            this.keyExtractor = null;
+        } else if (elementType instanceof RowType) {
             RowType row = (RowType) elementType;
             List<DataField> fields = selectedFields(dataField.name(), row, options);
             Preconditions.checkArgument(
@@ -121,12 +128,8 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
-        if (indexedChildFieldIds != null) {
-            throw new UnsupportedOperationException(
-                    "Reading ARRAY<ROW> multivalue indexes is not supported yet.");
-        }
         return new MultiValueBitmapIndexReader(
-                fileReader, files, keySerializer, totalRowCount, executor);
+                fileReader, files, keySerializer, totalRowCount, executor, elementType);
     }
 
     /** Resolves the column selector for schema validation and index builds. */
@@ -174,7 +177,7 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
         return fields;
     }
 
-    private static KeySerializer childSerializer(DataType type) {
+    static KeySerializer childSerializer(DataType type) {
         switch (type.getTypeRoot()) {
             case BINARY:
             case VARBINARY:

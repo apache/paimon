@@ -456,6 +456,13 @@ class GlobalIndexQueryTest {
                         .containsExactly(
                                 new Range(rowOffset, rowOffset + (upperInclusive ? 9 : 8)));
                 assertThat(partial.coveredRanges()).containsExactly(groupRange);
+                GlobalIndexEvaluator.Evaluation unrestricted =
+                        candidate
+                                .evaluateWithCoverage(mock(FileIO.class), options, null, null)
+                                .get();
+                assertThat(unrestricted.coveredRanges()).containsExactly(groupRange);
+                assertThat(unrestricted.result().results().toRangeList())
+                        .isEqualTo(partial.result().results().toRangeList());
                 GlobalIndexEvaluator.Evaluation scoped =
                         candidate.evaluateWithCoverage(mock(FileIO.class), options, scope).get();
                 assertThat(scoped.coveredRanges()).containsExactly(new Range(rowOffset, rowOffset));

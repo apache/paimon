@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
@@ -31,6 +32,7 @@ import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
+import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexer;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexReader;
@@ -59,6 +61,7 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+import org.apache.paimon.utils.SortUtil;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -71,10 +74,12 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -2351,6 +2356,291 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                         CompactIncrement.emptyIncrement());
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
             commit.commit(Collections.singletonList(message));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"key,true", "key,false", "'key,value',true", "'key,value',false"})
+    public void testArrayFieldPartialIndexFiltersBeforeRanking(String children, boolean refine)
+            throws Exception {
+        Identifier identifier = identifier("array_field_ranked");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(TEXT_FIELD_NAME, DataTypes.STRING())
+                        .column(
+                                "tags",
+                                DataTypes.ARRAY(
+                                        RowType.of(
+                                                new DataField(10, "key", DataTypes.INT()),
+                                                new DataField(11, "value", DataTypes.INT()))))
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "full")
+                        .option(
+                                CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(),
+                                Boolean.toString(refine))
+                        .option("fields.tags.index-options", "{\"fields\":\"" + children + "\"}")
+                        .build(),
+                false);
+        FileStoreTable table = getTable(identifier);
+        String[] documents = {"paimon alpha", "paimon beta"};
+        GenericArray[] tags = {
+            new GenericArray(new Object[] {GenericRow.of(1, 8)}),
+            new GenericArray(new Object[] {GenericRow.of(1, 7)})
+        };
+        write(
+                table,
+                GenericRow.of(0, BinaryString.fromString(documents[0]), tags[0]),
+                GenericRow.of(1, BinaryString.fromString(documents[1]), tags[1]));
+        buildAndCommitIndex(table, documents);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate filter =
+                PredicateBuilder.and(
+                        builder.arrayContains("tags.key", 1),
+                        builder.arrayContains("tags.value", 7));
+        for (int limit : new int[] {1, 10}) {
+            assertThat(searchWithFilter(table, filter, limit).results()).containsExactly(1L);
+        }
+        buildArrayIndex(table, tags, children, 0);
+        for (int limit : new int[] {1, 10}) {
+            RoaringNavigableMap64 rows = searchWithFilter(table, filter, limit).results();
+            if (refine || children.contains("value")) {
+                assertThat(rows).containsExactly(1L);
+            } else {
+                assertThat(rows).isEmpty();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testMixedArrayChildCoverage(String mode) throws Exception {
+        Identifier identifier = identifier("mixed_array_coverage");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(TEXT_FIELD_NAME, DataTypes.STRING())
+                        .column(
+                                "tags",
+                                DataTypes.ARRAY(
+                                        RowType.of(
+                                                new DataField(10, "key", DataTypes.INT()),
+                                                new DataField(11, "value", DataTypes.INT()))))
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode)
+                        .option(CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(), "false")
+                        .build(),
+                false);
+        FileStoreTable table = getTable(identifier);
+        String[] documents = {"paimon alpha", "paimon beta"};
+        GenericArray tags = new GenericArray(new Object[] {GenericRow.of(1, 7)});
+        write(
+                table,
+                GenericRow.of(0, BinaryString.fromString(documents[0]), tags),
+                GenericRow.of(1, BinaryString.fromString(documents[1]), tags));
+        buildAndCommitIndex(table, documents);
+        buildArrayIndex(table, new GenericArray[] {tags}, "key", 0);
+        buildArrayIndex(table, new GenericArray[] {tags}, "key,value", 1);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate value = builder.arrayContains("tags.value", 7);
+        for (Predicate filter :
+                new Predicate[] {
+                    value, PredicateBuilder.and(builder.arrayContains("tags.key", 1), value)
+                }) {
+            if (mode.equals("fast")) {
+                assertThat(searchWithFilter(table, filter, 10).results()).containsExactly(1L);
+            } else {
+                assertThat(searchWithFilter(table, filter, 10).results()).containsExactly(0L, 1L);
+            }
+        }
+
+        Predicate key = builder.arrayContains("tags.key", 1);
+        Predicate missingKey = builder.arrayContains("tags.key", 99);
+        Predicate missingValue = builder.arrayContains("tags.value", 99);
+        for (Predicate filter :
+                new Predicate[] {
+                    PredicateBuilder.or(key, missingValue),
+                    PredicateBuilder.or(missingValue, key),
+                    PredicateBuilder.or(key, PredicateBuilder.and(missingKey, missingValue)),
+                    PredicateBuilder.or(key, PredicateBuilder.and(missingValue, missingKey))
+                }) {
+            assertThat(searchWithFilter(table, filter, 10).results()).containsExactly(0L, 1L);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "fast,false,array",
+        "full,false,array",
+        "detail,false,array",
+        "fast,true,array",
+        "full,true,array",
+        "detail,true,array",
+        "fast,false,id",
+        "full,false,id",
+        "detail,false,id",
+        "fast,true,id",
+        "full,true,id",
+        "detail,true,id",
+        "fast,false,contains",
+        "full,false,contains",
+        "detail,false,contains",
+        "fast,true,contains",
+        "full,true,contains",
+        "detail,true,contains",
+        "fast,false,endsWith",
+        "full,false,endsWith",
+        "detail,false,endsWith",
+        "fast,true,endsWith",
+        "full,true,endsWith",
+        "detail,true,endsWith",
+        "fast,false,like",
+        "full,false,like",
+        "detail,false,like",
+        "fast,true,like",
+        "full,true,like",
+        "detail,true,like"
+    })
+    void testEmptyAndPreservesOrMatches(String mode, boolean partial, String siblingKind)
+            throws Exception {
+        Identifier identifier = identifier("empty_and_or");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(TEXT_FIELD_NAME, DataTypes.STRING())
+                        .column(
+                                "tags",
+                                DataTypes.ARRAY(
+                                        RowType.of(
+                                                new DataField(10, "key", DataTypes.INT()),
+                                                new DataField(11, "value", DataTypes.INT()))))
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode)
+                        .option(CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(), "false")
+                        .build(),
+                false);
+        FileStoreTable table = getTable(identifier);
+        String[] documents = {"paimon alpha", "paimon beta"};
+        GenericArray tags = new GenericArray(new Object[] {GenericRow.of(1, 7)});
+        write(
+                table,
+                GenericRow.of(0, BinaryString.fromString(documents[0]), tags),
+                GenericRow.of(1, BinaryString.fromString(documents[1]), tags));
+        buildAndCommitIndex(table, documents);
+        buildArrayIndex(table, new GenericArray[] {tags}, partial ? "key" : "value", 0);
+        buildArrayIndex(table, new GenericArray[] {tags}, "value", 1);
+        if (siblingKind.equals("id")) {
+            buildAndCommitIdBTreeIndex(table, 2);
+        }
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate value = builder.arrayContains("tags.value", 7);
+        Predicate empty = builder.arrayContains("tags.value", 8);
+        Predicate sibling;
+        switch (siblingKind) {
+            case "id":
+                sibling = builder.equal(0, 0);
+                break;
+            case "contains":
+                sibling = builder.contains(1, BinaryString.fromString("beta"));
+                break;
+            case "endsWith":
+                sibling = builder.endsWith(1, BinaryString.fromString("beta"));
+                break;
+            case "like":
+                sibling = builder.like(1, BinaryString.fromString("%beta"));
+                break;
+            default:
+                sibling = builder.arrayContains("tags.key", 1);
+        }
+        boolean candidateOnly = !siblingKind.equals("array") && !siblingKind.equals("id");
+        if (candidateOnly) {
+            buildAndCommitBTreeIndex(table, documents);
+        }
+        for (Predicate left :
+                new Predicate[] {
+                    PredicateBuilder.and(empty, sibling), PredicateBuilder.and(sibling, empty)
+                }) {
+            for (Predicate filter :
+                    new Predicate[] {
+                        PredicateBuilder.or(left, value), PredicateBuilder.or(value, left)
+                    }) {
+                assertThat(searchWithFilter(table, filter, 10).results())
+                        .containsExactly(
+                                partial && mode.equals("fast")
+                                        ? new Long[] {1L}
+                                        : new Long[] {0L, 1L});
+                assertThat(searchWithFilter(table, filter, 1).results())
+                        .isEqualTo(searchWithFilter(table, value, 1).results());
+            }
+        }
+        if (candidateOnly) {
+            Predicate liveBranch = PredicateBuilder.and(value, sibling);
+            Predicate filter = PredicateBuilder.or(liveBranch, empty);
+            assertThat(searchWithFilter(table, filter, 1).results()).isEmpty();
+            FileStoreTable refined =
+                    table.copy(
+                            Collections.singletonMap(
+                                    CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(),
+                                    "true"));
+            assertThat(searchWithFilter(refined, filter, 1).results()).containsExactly(1L);
+            if (!partial) {
+                Predicate exact = builder.equal(1, BinaryString.fromString(documents[0]));
+                Predicate deadBranch = PredicateBuilder.and(empty, sibling);
+                assertThat(
+                                searchWithFilter(table, PredicateBuilder.or(deadBranch, exact), 1)
+                                        .results())
+                        .containsExactly(0L);
+            }
+        }
+    }
+
+    private void buildArrayIndex(
+            FileStoreTable table, GenericArray[] tags, String children, long firstRow)
+            throws Exception {
+        DataField tagsField = table.rowType().getField("tags");
+        Options options = table.coreOptions().toConfiguration();
+        options.setString("fields.tags.index-options", "{\"fields\":\"" + children + "\"}");
+        MultiValueGlobalIndexer indexer = new MultiValueGlobalIndexer(tagsField, options);
+        List<Map.Entry<Object, Long>> keys = new ArrayList<>();
+        for (int i = 0; i < tags.length; i++) {
+            final long rowId = i;
+            indexer.keyExtractor()
+                    .extract(tags[i], key -> keys.add(new AbstractMap.SimpleEntry<>(key, rowId)));
+        }
+        keys.sort((a, b) -> SortUtil.compareBinary((byte[]) a.getKey(), (byte[]) b.getKey()));
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter)
+                        GlobalIndexBuilderUtils.createIndexWriter(
+                                table, "multivalue", Collections.singletonList(tagsField), options);
+        for (Map.Entry<Object, Long> key : keys) {
+            writer.write(key.getKey(), key.getValue());
+        }
+        List<IndexFileMeta> indexFiles =
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                        table.fileIO(),
+                        table.coreOptions(),
+                        new Range(firstRow, firstRow + tags.length - 1),
+                        tagsField.id(),
+                        "multivalue",
+                        writer.finish(tags.length));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                    BinaryRow.EMPTY_ROW,
+                                    0,
+                                    null,
+                                    DataIncrement.indexIncrement(indexFiles),
+                                    CompactIncrement.emptyIncrement())));
         }
     }
 }

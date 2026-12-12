@@ -54,15 +54,37 @@ public final class MultiValueIndexFileMeta {
         return buffer.put(bounds).array();
     }
 
-    public static MultiValueIndexFileMeta deserialize(byte[] data) {
+    /** Check coverage without copying sorted bounds during planning. */
+    public static boolean containsChild(byte[] data, int fieldId) {
+        ByteBuffer buffer = readHeader(data);
+        int count = readFieldCount(buffer);
+        for (int i = 0; i < count; i++) {
+            if (buffer.getInt() == fieldId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static ByteBuffer readHeader(byte[] data) {
         checkArgument(
                 data != null && data.length >= 2 * Integer.BYTES, "Truncated multivalue metadata");
         ByteBuffer buffer = ByteBuffer.wrap(data);
         checkArgument(buffer.getInt() == VERSION, "Unsupported multivalue metadata version");
+        return buffer;
+    }
+
+    private static int readFieldCount(ByteBuffer buffer) {
         int count = buffer.getInt();
         checkArgument(
                 count > 0 && (long) count * Integer.BYTES < buffer.remaining(),
                 "Invalid multivalue field count");
+        return count;
+    }
+
+    public static MultiValueIndexFileMeta deserialize(byte[] data) {
+        ByteBuffer buffer = readHeader(data);
+        int count = readFieldCount(buffer);
         int[] ids = new int[count];
         for (int i = 0; i < count; i++) {
             ids[i] = buffer.getInt();

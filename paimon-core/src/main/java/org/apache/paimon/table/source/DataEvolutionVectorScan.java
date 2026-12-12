@@ -274,7 +274,7 @@ public class DataEvolutionVectorScan implements VectorScan {
                 new DataEvolutionGlobalIndexCoverage(
                         table, snapshot, partitionFilter, scalarFiles, searchMode, schema);
         List<Range> dataRanges = coverage.unindexedRanges(Collections.emptySet(), null);
-        boolean possiblyPartial = false;
+        boolean possiblyPartial = DataEvolutionGlobalIndexScanner.hasArrayFieldPredicate(filter);
         for (int fieldId : filterFieldIds) {
             List<Range> missing =
                     coverage.unindexedRanges(Collections.singleton(fieldId), dataRanges);
