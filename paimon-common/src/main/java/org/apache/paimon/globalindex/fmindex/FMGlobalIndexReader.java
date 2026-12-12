@@ -39,6 +39,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Function;
 import java.util.function.ToIntFunction;
 
 /** Exact FM-index reader using blocked wavelet ranks and value-sampled suffix locations. */
@@ -277,8 +278,9 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             SeekableInputStream input, Metadata metadata, SearchInterval interval)
             throws IOException {
         RoaringNavigableMap64 result = new RoaringNavigableMap64();
+        FMIndexReadContext.LocateBlocks hits = readContext.new LocateBlocks(file);
         for (int bwtRow = interval.lower; bwtRow < interval.upper; bwtRow++) {
-            int textPosition = locate(input, metadata.directory, bwtRow);
+            int textPosition = locate(input, metadata.directory, bwtRow, hits);
             Preconditions.checkState(
                     textPosition >= 0 && textPosition < metadata.directory.textLength - 1,
                     "FM index located an invalid text position.");
@@ -295,18 +297,32 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
         return result;
     }
 
-    private int locate(SeekableInputStream input, FMIndexFile.Directory directory, int bwtRow)
+    private int locate(
+            SeekableInputStream input,
+            FMIndexFile.Directory directory,
+            int bwtRow,
+            FMIndexReadContext.LocateBlocks hits)
             throws IOException {
         int current = bwtRow;
         int steps = 0;
-        while (!bit(input, directory.sampledRows, current)) {
-            current = lf(input, directory, current);
+        int sampleOrdinal;
+        while (true) {
+            FMIndexFile.BitBlockMeta meta = directory.sampledRows.block(current);
+            FMIndexFile.BitBlock block = hits.get(meta.block, FMIndexFile.BitBlock.class);
+            if (block == null) {
+                block = bitBlock(input, directory.sampledRows, meta);
+            }
+            int local = current - meta.firstBit;
+            if (block.get(local)) {
+                sampleOrdinal = meta.prefixOnes + block.rankOnes(local);
+                break;
+            }
+            current = lf(input, directory, current, hits);
             steps++;
             Preconditions.checkState(
                     steps < directory.sampleRate,
                     "FM index SA locate exceeded its value-sampling bound.");
         }
-        int sampleOrdinal = rankOnes(input, directory.sampledRows, current);
         int sample = sampleValue(input, directory.sampleValues, sampleOrdinal);
         Preconditions.checkState(
                 sample >= 0 && sample < directory.textLength && sample % directory.sampleRate == 0,
@@ -314,13 +330,20 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
         return (int) (((long) sample + steps) % directory.textLength);
     }
 
-    private int lf(SeekableInputStream input, FMIndexFile.Directory directory, int position)
+    private int lf(
+            SeekableInputStream input,
+            FMIndexFile.Directory directory,
+            int position,
+            FMIndexReadContext.LocateBlocks hits)
             throws IOException {
         int current = position;
         int symbol = 0;
         for (int level = 0; level < directory.levelCount; level++) {
             FMIndexFile.QuadBlockMeta meta = directory.wavelets[level].block(current);
-            FMIndexFile.QuadBlock block = quadBlock(input, directory.wavelets[level], meta);
+            FMIndexFile.QuadBlock block = hits.get(meta.block, FMIndexFile.QuadBlock.class);
+            if (block == null) {
+                block = quadBlock(input, directory.wavelets[level], meta);
+            }
             int local = current - meta.firstValue;
             int digit = block.get(local);
             symbol = (symbol << 2) | digit;
@@ -415,76 +438,84 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             FMIndexFile.QuadVectorMeta vector,
             FMIndexFile.QuadBlockMeta meta)
             throws IOException {
-        Preconditions.checkState(file != null, "Missing FM index file.");
-        FMIndexFile.QuadBlock block =
-                readContext.get(file, meta.block, FMIndexFile.QuadBlock.class);
-        if (block != null) {
-            return block;
-        }
-        int blockIndex = meta.firstValue / FMIndexFile.QUAD_BLOCK_VALUES;
-        List<FMIndexFile.QuadBlockMeta> demandPage =
-                demandPage(
-                        vector.blocks,
-                        blockIndex,
-                        demandPageSize,
-                        blockMeta -> blockMeta.block.uncompressedLength);
-        List<FMIndexFile.BlockInfo> blockInfos = new ArrayList<>(demandPage.size());
-        for (FMIndexFile.QuadBlockMeta pageBlock : demandPage) {
-            blockInfos.add(pageBlock.block);
-        }
-        List<byte[]> pageBytes = FMIndexFile.readBlocks(input, blockInfos, file.fileSize());
-        FMIndexFile.QuadBlock requested = null;
-        for (int i = 0; i < demandPage.size(); i++) {
-            FMIndexFile.QuadBlockMeta pageMeta = demandPage.get(i);
-            FMIndexFile.QuadBlock decoded =
-                    readContext.get(file, pageMeta.block, FMIndexFile.QuadBlock.class);
-            if (decoded == null) {
-                decoded = FMIndexFile.decodeQuadBlock(pageBytes.get(i), pageMeta);
-                readContext.put(
-                        file,
-                        pageMeta.block,
-                        FMIndexFile.QuadBlock.class,
-                        decoded,
-                        decoded.retainedSizeInBytes());
-            }
-            if (pageMeta == meta) {
-                requested = decoded;
-            }
-        }
-        Preconditions.checkState(requested != null, "FM demand page missed its requested block.");
-        return requested;
+        return readBlock(
+                input,
+                vector.blocks,
+                meta.firstValue / FMIndexFile.QUAD_BLOCK_VALUES,
+                m -> m.block,
+                FMIndexFile.QuadBlock.class,
+                FMIndexFile::decodeQuadBlock,
+                FMIndexFile.QuadBlock::retainedSizeInBytes);
     }
 
-    private static <T> List<T> demandPage(
-            List<T> blocks,
-            int requestedBlock,
-            int targetBytes,
-            ToIntFunction<T> uncompressedSize) {
-        Preconditions.checkElementIndex(requestedBlock, blocks.size(), "FM wavelet block");
-        int start = 0;
-        while (start < blocks.size()) {
-            int end = start;
-            long bytes = 0;
-            while (end < blocks.size()) {
-                int blockBytes = uncompressedSize.applyAsInt(blocks.get(end));
-                if (end > start && bytes + blockBytes > targetBytes) {
-                    break;
-                }
-                bytes += blockBytes;
-                end++;
-            }
-            if (requestedBlock < end) {
-                return blocks.subList(start, end);
-            }
-            start = end;
-        }
-        throw new IllegalStateException("FM wavelet block is outside its demand pages.");
+    private interface Decoder<M, B> {
+        B decode(byte[] bytes, M meta) throws IOException;
     }
 
-    private boolean bit(SeekableInputStream input, FMIndexFile.BitVectorMeta vector, int position)
+    private <M, B> B readBlock(
+            SeekableInputStream input,
+            List<M> blocks,
+            int requested,
+            Function<M, FMIndexFile.BlockInfo> info,
+            Class<B> type,
+            Decoder<M, B> decoder,
+            ToIntFunction<B> weight)
             throws IOException {
-        FMIndexFile.BitBlockMeta meta = vector.block(position);
-        return bitBlock(input, vector, meta).get(position - meta.firstBit);
+        Preconditions.checkState(file != null, "Missing FM index file.");
+        FMIndexFile.BlockInfo key = info.apply(blocks.get(requested));
+        B hit = readContext.get(file, key, type);
+        if (hit != null) {
+            return hit;
+        }
+        // Validated vectors have fixed-width blocks, except for the last one. A short
+        // final block can still fit on the preceding demand page.
+        int full = info.apply(blocks.get(0)).uncompressedLength;
+        int width = Math.max(1, demandPageSize / full);
+        int last = blocks.size() - 1;
+        int start = requested / width * width;
+        int end = Math.min(blocks.size(), start + width);
+        if (width * full + info.apply(blocks.get(last)).uncompressedLength <= demandPageSize) {
+            if (end == last) {
+                end++;
+            } else if (start == last && last > 0) {
+                start -= width;
+            }
+        }
+
+        // Lock the first block of the original page so concurrent lookups on this reader
+        // share the same read even when they request different blocks.
+        synchronized (info.apply(blocks.get(start))) {
+            hit = readContext.get(file, key, type);
+            if (hit != null) {
+                return hit;
+            }
+            while (start < requested
+                    && readContext.contains(file, info.apply(blocks.get(start)), type)) {
+                start++;
+            }
+            while (end > requested + 1
+                    && readContext.contains(file, info.apply(blocks.get(end - 1)), type)) {
+                end--;
+            }
+            List<FMIndexFile.BlockInfo> infos = new ArrayList<>(end - start);
+            for (int i = start; i < end; i++) {
+                infos.add(info.apply(blocks.get(i)));
+            }
+            List<byte[]> bytes = FMIndexFile.readBlocks(input, infos, file.fileSize());
+            for (int i = start; i < end; i++) {
+                FMIndexFile.BlockInfo block = infos.get(i - start);
+                B value = readContext.get(file, block, type);
+                if (value == null) {
+                    value = decoder.decode(bytes.get(i - start), blocks.get(i));
+                    readContext.put(file, block, type, value, weight.applyAsInt(value));
+                }
+                if (i == requested) {
+                    hit = value;
+                }
+            }
+            Preconditions.checkState(hit != null, "FM demand page missed its requested block.");
+            return hit;
+        }
     }
 
     private int rankOnes(SeekableInputStream input, FMIndexFile.BitVectorMeta vector, int end)
@@ -507,83 +538,29 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             FMIndexFile.BitVectorMeta vector,
             FMIndexFile.BitBlockMeta meta)
             throws IOException {
-        Preconditions.checkState(file != null, "Missing FM index file.");
-        FMIndexFile.BitBlock block = readContext.get(file, meta.block, FMIndexFile.BitBlock.class);
-        if (block != null) {
-            return block;
-        }
-        int blockIndex = meta.firstBit / FMIndexFile.BLOCK_BITS;
-        List<FMIndexFile.BitBlockMeta> demandPage =
-                demandPage(
-                        vector.blocks,
-                        blockIndex,
-                        demandPageSize,
-                        blockMeta -> blockMeta.block.uncompressedLength);
-        List<FMIndexFile.BlockInfo> blockInfos = new ArrayList<>(demandPage.size());
-        for (FMIndexFile.BitBlockMeta pageBlock : demandPage) {
-            blockInfos.add(pageBlock.block);
-        }
-        List<byte[]> pageBytes = FMIndexFile.readBlocks(input, blockInfos, file.fileSize());
-        FMIndexFile.BitBlock requested = null;
-        for (int i = 0; i < demandPage.size(); i++) {
-            FMIndexFile.BitBlockMeta pageMeta = demandPage.get(i);
-            FMIndexFile.BitBlock decoded =
-                    readContext.get(file, pageMeta.block, FMIndexFile.BitBlock.class);
-            if (decoded == null) {
-                decoded = FMIndexFile.decodeBitBlock(pageBytes.get(i), pageMeta);
-                readContext.put(
-                        file,
-                        pageMeta.block,
-                        FMIndexFile.BitBlock.class,
-                        decoded,
-                        decoded.retainedSizeInBytes());
-            }
-            if (pageMeta == meta) {
-                requested = decoded;
-            }
-        }
-        Preconditions.checkState(requested != null, "FM demand page missed its requested block.");
-        return requested;
+        return readBlock(
+                input,
+                vector.blocks,
+                meta.firstBit / FMIndexFile.BLOCK_BITS,
+                m -> m.block,
+                FMIndexFile.BitBlock.class,
+                FMIndexFile::decodeBitBlock,
+                FMIndexFile.BitBlock::retainedSizeInBytes);
     }
 
     private int sampleValue(
             SeekableInputStream input, FMIndexFile.IntVectorMeta vector, int position)
             throws IOException {
-        Preconditions.checkState(file != null, "Missing FM index file.");
         FMIndexFile.IntBlockMeta meta = vector.block(position);
-        int[] values = readContext.get(file, meta.block, int[].class);
-        if (values == null) {
-            int blockIndex = meta.firstValue / FMIndexFile.VALUE_BLOCK_INTS;
-            List<FMIndexFile.IntBlockMeta> demandPage =
-                    demandPage(
-                            vector.blocks,
-                            blockIndex,
-                            demandPageSize,
-                            blockMeta -> blockMeta.block.uncompressedLength);
-            List<FMIndexFile.BlockInfo> blockInfos = new ArrayList<>(demandPage.size());
-            for (FMIndexFile.IntBlockMeta pageBlock : demandPage) {
-                blockInfos.add(pageBlock.block);
-            }
-            List<byte[]> pageBytes = FMIndexFile.readBlocks(input, blockInfos, file.fileSize());
-            for (int i = 0; i < demandPage.size(); i++) {
-                FMIndexFile.IntBlockMeta pageMeta = demandPage.get(i);
-                int[] decoded = readContext.get(file, pageMeta.block, int[].class);
-                if (decoded == null) {
-                    decoded = FMIndexFile.decodeIntBlock(pageBytes.get(i), pageMeta);
-                    readContext.put(
-                            file,
-                            pageMeta.block,
-                            int[].class,
-                            decoded,
-                            decoded.length * Integer.BYTES);
-                }
-                if (pageMeta == meta) {
-                    values = decoded;
-                }
-            }
-            Preconditions.checkState(
-                    values != null, "FM demand page missed its requested sample block.");
-        }
+        int[] values =
+                readBlock(
+                        input,
+                        vector.blocks,
+                        meta.firstValue / FMIndexFile.VALUE_BLOCK_INTS,
+                        m -> m.block,
+                        int[].class,
+                        FMIndexFile::decodeIntBlock,
+                        v -> v.length * Integer.BYTES);
         return values[position - meta.firstValue];
     }
 

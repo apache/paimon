@@ -22,6 +22,7 @@ import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 
 import javax.annotation.Nullable;
 
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -59,6 +60,11 @@ final class FMIndexReadContext {
         return cacheBudget >= MIN_LOCATE_CACHE_BYTES;
     }
 
+    synchronized boolean contains(
+            GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<?> type) {
+        return cache.containsKey(new BlockKey(file, block, type));
+    }
+
     @Nullable
     synchronized <T> T get(GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<T> type) {
         CacheEntry entry = cache.get(new BlockKey(file, block, type));
@@ -78,11 +84,13 @@ final class FMIndexReadContext {
         CacheEntry previous = cache.put(key, new CacheEntry(value, retainedBytes));
         if (previous != null) {
             cachedBytes -= previous.retainedBytes;
+            previous.value = null;
         }
         cachedBytes += retainedBytes;
         while (cachedBytes > cacheBudget) {
             Map.Entry<BlockKey, CacheEntry> eldest = cache.entrySet().iterator().next();
             cachedBytes -= eldest.getValue().retainedBytes;
+            eldest.getValue().value = null;
             cache.remove(eldest.getKey());
         }
     }
@@ -103,8 +111,36 @@ final class FMIndexReadContext {
         }
     }
 
+    /** Reuse rank blocks during a locate without locking the LRU on every LF step. */
+    final class LocateBlocks {
+        private final GlobalIndexIOMeta file;
+        private final Map<FMIndexFile.BlockInfo, CacheEntry> seen = new IdentityHashMap<>();
+
+        LocateBlocks(GlobalIndexIOMeta file) {
+            this.file = file;
+        }
+
+        @Nullable
+        <T> T get(FMIndexFile.BlockInfo block, Class<T> type) {
+            CacheEntry entry = seen.get(block);
+            Object value = entry == null ? null : entry.value;
+            if (value == null) {
+                synchronized (FMIndexReadContext.this) {
+                    entry = cache.get(new BlockKey(file, block, type));
+                    if (entry == null) {
+                        return null;
+                    }
+                    seen.put(block, entry);
+                    value = entry.value;
+                }
+            }
+            return type.cast(value);
+        }
+    }
+
     private static final class CacheEntry {
-        private final Object value;
+        // Eviction releases the block even when a locate still holds this entry.
+        @Nullable private volatile Object value;
         private final int retainedBytes;
 
         private CacheEntry(Object value, int retainedBytes) {
@@ -152,8 +188,10 @@ final class FMIndexReadContext {
 
         @Override
         public int hashCode() {
-            return Objects.hash(
-                    file, offset, storedLength, uncompressedLength, compressionId, checksum, type);
+            // GlobalIndexIOMeta.hashCode scans the full manifest. Keep the full equality check
+            // for collisions, but use only cheap fields on the lookup path.
+            int hash = 31 * Objects.hashCode(file.filePath()) + Long.hashCode(offset);
+            return 31 * hash + checksum;
         }
     }
 }
