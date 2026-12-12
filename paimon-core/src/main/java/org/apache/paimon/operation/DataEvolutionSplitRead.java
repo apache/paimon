@@ -24,6 +24,7 @@ import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.append.ForceSingleBatchReader;
 import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.casting.CastFieldGetter;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.PartitionInfo;
@@ -38,6 +39,8 @@ import org.apache.paimon.format.FileFormatDiscover;
 import org.apache.paimon.format.FileMetadataCache;
 import org.apache.paimon.format.FormatKey;
 import org.apache.paimon.format.FormatReaderContext;
+import org.apache.paimon.format.FormatReaderFactory;
+import org.apache.paimon.format.blob.BlobFileFormat;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.IndexedSplit;
@@ -149,6 +152,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
     private final boolean statsPushDownEnabled;
 
     protected RowType readRowType;
+    @Nullable private Identifier blobAccessTable;
     @Nullable private List<Predicate> filters;
     @Nullable private ReadBatchSizer readBatchSizer;
     private boolean keepBlobPlaceholders;
@@ -178,6 +182,11 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
 
     @Override
     public SplitRead<InternalRow> forceKeepDelete() {
+        return this;
+    }
+
+    public DataEvolutionSplitRead withBlobAccessLog(@Nullable Identifier sourceTable) {
+        this.blobAccessTable = sourceTable;
         return this;
     }
 
@@ -978,10 +987,15 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         if (file.firstRowId() != null) {
             formatReaderContext.withFallbackFields(SpecialFields.ROW_TRACKING_FIELD_NAMES);
         }
+        FormatReaderFactory readerFactory = formatReaderMapping.getReaderFactory();
+        if (blobAccessTable != null && file.firstRowId() != null) {
+            readerFactory =
+                    BlobFileFormat.withAccessLog(readerFactory, blobAccessTable, file.firstRowId());
+        }
         FileRecordReader<InternalRow> fileRecordReader =
                 new DataFileRecordReader(
                         readRowType,
-                        formatReaderMapping.getReaderFactory(),
+                        readerFactory,
                         formatReaderContext,
                         coreOptions.scanIgnoreCorruptFile(),
                         coreOptions.scanIgnoreLostFile(),

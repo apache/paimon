@@ -18,6 +18,8 @@
 
 package org.apache.paimon.format.blob;
 
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BlobViewStruct;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
@@ -40,6 +42,9 @@ public class BlobFormatReader implements FileRecordReader<InternalRow> {
     private final int blobIndex;
     private final BlobElementSerializer.Reader elementReader;
 
+    @Nullable private Identifier accessLogTable;
+    private int accessLogFieldId;
+    private long firstRowId;
     private boolean returned;
 
     public BlobFormatReader(
@@ -63,6 +68,12 @@ public class BlobFormatReader implements FileRecordReader<InternalRow> {
                         in,
                         blobAsDescriptor);
         this.returned = false;
+    }
+
+    void setAccessLog(Identifier sourceTable, int fieldId, long firstRowId) {
+        this.accessLogTable = sourceTable;
+        this.accessLogFieldId = fieldId;
+        this.firstRowId = firstRowId;
     }
 
     @Nullable
@@ -100,6 +111,13 @@ public class BlobFormatReader implements FileRecordReader<InternalRow> {
                 } else if (fileMeta.isPlaceHolder(currentPosition)) {
                     field = elementReader.placeholder();
                 } else {
+                    if (accessLogTable != null) {
+                        long rowId = firstRowId + fileMeta.returnedPosition(currentPosition + 1);
+                        ((AbstractBlobElementReader) elementReader)
+                                .setAccessLogReference(
+                                        new BlobViewStruct(
+                                                accessLogTable, accessLogFieldId, rowId));
+                    }
                     long payloadPosition = fileMeta.blobOffset(currentPosition) + 4;
                     long payloadLength = fileMeta.blobLength(currentPosition) - 16;
                     field = elementReader.read(payloadPosition, payloadLength);

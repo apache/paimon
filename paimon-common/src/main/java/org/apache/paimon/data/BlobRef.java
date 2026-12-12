@@ -24,6 +24,8 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.UriReader;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.Objects;
 
@@ -40,14 +42,24 @@ public class BlobRef implements Blob {
 
     private final UriReader uriReader;
     private final BlobDescriptor descriptor;
+    @Nullable private final BlobViewStruct accessLogReference;
 
     public BlobRef(UriReader uriReader, BlobDescriptor descriptor) {
+        this(uriReader, descriptor, null);
+    }
+
+    public BlobRef(
+            UriReader uriReader,
+            BlobDescriptor descriptor,
+            @Nullable BlobViewStruct accessLogReference) {
         this.uriReader = uriReader;
         this.descriptor = descriptor;
+        this.accessLogReference = accessLogReference;
     }
 
     @Override
     public byte[] toData() {
+        byte[] data;
         try {
             long length = descriptor.length();
             if (length > MAX_ARRAY_SIZE) {
@@ -56,26 +68,45 @@ public class BlobRef implements Blob {
                                 "Blob is too large to materialize as byte[]: %d, maximum is %d",
                                 length, MAX_ARRAY_SIZE));
             }
-            try (SeekableInputStream inputStream = newInputStream()) {
+            // An explicit stream open and a completed whole-object read are different events.
+            try (SeekableInputStream inputStream =
+                    accessLogReference != null ? openInputStream() : newInputStream()) {
                 if (length >= 0) {
-                    byte[] data = new byte[(int) length];
+                    data = new byte[(int) length];
                     IOUtils.readFully(inputStream, data);
-                    return data;
+                } else {
+                    data = IOUtils.readFully(inputStream, false);
                 }
-                return IOUtils.readFully(inputStream, false);
             }
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
+        logContentAccess();
+        return data;
     }
 
     @Override
     public BlobDescriptor toDescriptor() {
+        if (accessLogReference != null) {
+            BlobAccessLogger.logDescriptor(accessLogReference);
+        }
         return descriptor;
     }
 
     @Override
     public SeekableInputStream newInputStream() throws IOException {
+        SeekableInputStream stream = openInputStream();
+        logContentAccess();
+        return stream;
+    }
+
+    private void logContentAccess() {
+        if (accessLogReference != null) {
+            BlobAccessLogger.logContent(accessLogReference);
+        }
+    }
+
+    private SeekableInputStream openInputStream() throws IOException {
         return new OffsetSeekableInputStream(
                 uriReader.newInputStream(descriptor.uri()),
                 descriptor.offset(),
