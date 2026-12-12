@@ -29,19 +29,25 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateProjectionConverter;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Pair;
 
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 /** Batch scan for primary-key tables and indexes. */
 public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
@@ -51,6 +57,8 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
     private final Set<Integer> definitionFieldIds;
     private final PredicateProjectionConverter indexPredicateExtractor;
     private final @Nullable PrimaryKeySortedIndexScan.ReaderFactory readerFactory;
+    // non-null when rows are bucketed by one key column, the same case BucketSelector prunes
+    private final @Nullable RowType routableBucketKeyType;
 
     @Nullable private Predicate filter;
     @Nullable private GlobalIndexSplitResult globalIndexSplitResult;
@@ -88,6 +96,13 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
         }
         this.indexPredicateExtractor = PredicateProjectionConverter.fromMapping(indexFieldMapping);
         this.readerFactory = readerFactory;
+        BucketMode bucketMode = table.bucketMode();
+        RowType bucketKeyType = table.schema().logicalBucketKeyType();
+        this.routableBucketKeyType =
+                (bucketMode == BucketMode.HASH_FIXED || bucketMode == BucketMode.POSTPONE_MODE)
+                                && bucketKeyType.getFieldCount() == 1
+                        ? bucketKeyType
+                        : null;
     }
 
     @Override
@@ -147,11 +162,7 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
                 filter == null || authMaskedFields.isEmpty()
                         ? filter
                         : TableQueryAuthResult.excludeFields(filter, authMaskedFields);
-        Predicate indexFilter =
-                indexCandidate == null
-                        ? null
-                        : indexCandidate.visit(indexPredicateExtractor).orElse(null);
-        if (indexFilter == null) {
+        if (indexCandidate == null) {
             return dataPlan;
         }
 
@@ -161,6 +172,78 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
                 return dataPlan;
             }
             dataSplits.add((DataSplit) split);
+        }
+
+        Function<DataSplit, Predicate> predicateForSplit;
+        List<DataSplit> indexSplits = dataSplits;
+        List<Split> unindexedSplits = new ArrayList<>();
+        if (routableBucketKeyType == null) {
+            Predicate indexFilter = indexCandidate.visit(indexPredicateExtractor).orElse(null);
+            if (indexFilter == null) {
+                return dataPlan;
+            }
+            predicateForSplit = ignored -> indexFilter;
+        } else {
+            PrimaryKeySortedIndexBucketRouter bucketRouter =
+                    new PrimaryKeySortedIndexBucketRouter(
+                            options(), rowType, routableBucketKeyType);
+            Predicate unroutedIndexFilter =
+                    indexCandidate.visit(indexPredicateExtractor).orElse(null);
+            Map<Pair<Integer, Integer>, Optional<Predicate>> bucketPredicates = new HashMap<>();
+            boolean hasIndexedPredicate = false;
+            boolean hasAlwaysFalse = false;
+            for (DataSplit split : dataSplits) {
+                Predicate splitPredicate =
+                        resolveBucketPredicate(
+                                split,
+                                indexCandidate,
+                                unroutedIndexFilter,
+                                bucketRouter,
+                                bucketPredicates);
+                if (PrimaryKeySortedIndexBucketRouter.isAlwaysFalse(splitPredicate)) {
+                    hasAlwaysFalse = true;
+                } else if (splitPredicate != null) {
+                    hasIndexedPredicate = true;
+                }
+            }
+            if (!hasIndexedPredicate) {
+                if (!hasAlwaysFalse) {
+                    return dataPlan;
+                }
+                List<Split> surviving = new ArrayList<>();
+                for (DataSplit split : dataSplits) {
+                    Predicate splitPredicate =
+                            resolveBucketPredicate(
+                                    split,
+                                    indexCandidate,
+                                    unroutedIndexFilter,
+                                    bucketRouter,
+                                    bucketPredicates);
+                    if (!split.rawConvertible()
+                            || !PrimaryKeySortedIndexBucketRouter.isAlwaysFalse(splitPredicate)) {
+                        surviving.add(split);
+                    }
+                }
+                return new PlanImpl(snapshotPlan.watermark(), snapshot.id(), snapshot, surviving);
+            }
+            predicateForSplit =
+                    split ->
+                            resolveBucketPredicate(
+                                    split,
+                                    indexCandidate,
+                                    unroutedIndexFilter,
+                                    bucketRouter,
+                                    bucketPredicates);
+            // a bucket no index can serve is scanned whole: keep its split as planned, so it
+            // keeps its file packing and raw read path instead of becoming single-file splits
+            indexSplits = new ArrayList<>();
+            for (DataSplit split : dataSplits) {
+                if (predicateForSplit.apply(split) == null) {
+                    unindexedSplits.add(split);
+                } else {
+                    indexSplits.add(split);
+                }
+            }
         }
 
         IndexFileHandler indexFileHandler = snapshotReader.indexFileHandler();
@@ -179,7 +262,7 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
                         });
         PrimaryKeySortedIndexScan.Plan indexPlan =
                 PrimaryKeySortedIndexScan.plan(
-                        snapshot.id(), dataSplits, definitions, indexEntries);
+                        snapshot.id(), indexSplits, definitions, indexEntries);
         PrimaryKeySortedIndexScan.ReaderFactory factory =
                 readerFactory == null
                         ? PrimaryKeySortedIndexScan.readerFactory(
@@ -190,12 +273,36 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
                         : readerFactory;
         PrimaryKeySortedIndexScan.EvaluatedPlan evaluated =
                 PrimaryKeySortedIndexScan.evaluate(
-                        indexPlan, rowType, indexFilter, definitions, factory);
+                        indexPlan, rowType, predicateForSplit, definitions, factory);
         PrimaryKeySortedIndexResult result = new PrimaryKeySortedIndexResult(evaluated);
-        return new PlanImpl(
-                snapshotPlan.watermark(),
-                snapshot.id(),
-                snapshot,
-                new ArrayList<>(result.splits()));
+        List<Split> splits = new ArrayList<>(unindexedSplits);
+        splits.addAll(result.splits());
+        return new PlanImpl(snapshotPlan.watermark(), snapshot.id(), snapshot, splits);
+    }
+
+    @Nullable
+    private Predicate resolveBucketPredicate(
+            DataSplit split,
+            Predicate indexCandidate,
+            @Nullable Predicate unroutedIndexFilter,
+            PrimaryKeySortedIndexBucketRouter bucketRouter,
+            Map<Pair<Integer, Integer>, Optional<Predicate>> bucketPredicates) {
+        Integer totalBuckets = split.totalBuckets();
+        int bucket = split.bucket();
+        if (bucket < 0 || totalBuckets == null || totalBuckets <= 0) {
+            return unroutedIndexFilter;
+        }
+        return bucketPredicates
+                .computeIfAbsent(
+                        Pair.of(bucket, totalBuckets),
+                        key -> {
+                            Predicate routed =
+                                    bucketRouter.route(
+                                            indexCandidate, key.getLeft(), key.getRight());
+                            return PrimaryKeySortedIndexBucketRouter.isAlwaysFalse(routed)
+                                    ? Optional.of(routed)
+                                    : routed.visit(indexPredicateExtractor);
+                        })
+                .orElse(null);
     }
 }
