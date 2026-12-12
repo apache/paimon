@@ -92,7 +92,7 @@ def test_pack_matches_java_fixture_and_selection(tmp_path):
     a.write_bytes(b'abc')
     b.write_bytes(b'WXYZ')
     values = [frame(file_io, a, 2), frame(file_io, a, 3), None, Blob.PLACE_HOLDER,
-              frame(file_io, b, 480, 960, 1), frame(file_io, b, 1440, 960, 1), frame(file_io, a, 100, 4)]
+              frame(file_io, b, 480, 960, 1), frame(file_io, b, 960, 960, 1), frame(file_io, a, 100, 4)]
     write_pack(file_io, target, values)
     fixture = ROOT / 'paimon-format/src/test/resources/org/apache/paimon/format/blob/audio-v1.hex'
     assert target.read_bytes() == fixture_bytes(fixture)
@@ -106,7 +106,7 @@ def test_pack_matches_java_fixture_and_selection(tmp_path):
     try:
         rows = reader.read_arrow_batch().to_pylist()
         restored = [AudioFrameDescriptor.deserialize(row['audio']) for row in rows]
-        assert [d.start_sample for d in restored] == [3, 1440, 100]
+        assert [d.start_sample for d in restored] == [3, 960, 100]
         assert [d.sample_count for d in restored] == [1, 960, 4]
         assert [d.stream_index for d in restored] == [0, 1, 0]
     finally:
@@ -117,24 +117,58 @@ def test_pack_matches_java_fixture_and_selection(tmp_path):
         AudioFileMeta(io.BytesIO(raw), len(raw))
 
 
-@pytest.mark.parametrize('footer_offset,value', [(0, -1), (0, 65 * 1024 * 1024), (28, 0)])
+@pytest.mark.parametrize('step,stream_id,flags', [(4, 0, 0), (2, 0, 1), (4, 1, 2), (8, 1, 3)])
+def test_regular_windows_use_one_run(tmp_path, step, stream_id, flags):
+    file_io = LocalFileIO(str(tmp_path), Options({}))
+    source, target = tmp_path / 'source.wav', tmp_path / 'windows.audio'
+    source.write_bytes(b'abc')
+    write_pack(file_io, target, [frame(file_io, source, i * step, 4, stream_id) for i in range(5)])
+    raw = target.read_bytes()
+    assert struct.unpack_from('<I', raw, 3)[0] == flags
+    meta = AudioFileMeta(io.BytesIO(raw), len(raw))
+    assert meta.ends == [5]
+    assert meta.frame(4, target.as_uri()).start_sample == 4 * step
+    assert meta.frame(4, target.as_uri()).stream_index == stream_id
+
+
+def test_large_metadata_and_irregular_windows(tmp_path):
+    file_io = LocalFileIO(str(tmp_path), Options({}))
+    source, target = tmp_path / 'source.wav', tmp_path / 'windows.audio'
+    source.write_bytes(b'abc')
+    starts = [10, 12, 14, 1, 1, 7, 11] + [0] * 2000
+    write_pack(file_io, target, [frame(file_io, source, i, 4) for i in starts])
+    raw = target.read_bytes()
+    assert len(raw) > 8192
+    meta = AudioFileMeta(io.BytesIO(raw), len(raw))
+    assert [meta.frame(i, target.as_uri()).start_sample for i in range(len(starts))] == starts
+
+
+@pytest.mark.parametrize('metadata', [
+    bytes([4]) + bytes(8), bytes(4) + b'\x80', bytes(10), bytes([1]) + bytes(8),
+    bytes(4) + b'\x80\x00' + bytes(4),
+])
+def test_invalid_metadata_with_valid_checksum(metadata):
+    raw = metadata + struct.pack('<IIIB', len(metadata), zlib.crc32(metadata), 0x4F494455, 1)
+    with pytest.raises(IOError):
+        AudioFileMeta(io.BytesIO(raw), len(raw))
+
+
+@pytest.mark.parametrize('footer_offset,value', [(0, -1), (0, 65 * 1024 * 1024), (8, 0)])
 def test_corrupt_footer_rejected(tmp_path, footer_offset, value):
     file_io = LocalFileIO(str(tmp_path), Options({}))
     target = tmp_path / 'empty.audio'
     write_pack(file_io, target, [])
     raw = bytearray(target.read_bytes())
-    struct.pack_into('<i', raw, footer_offset, value)
+    struct.pack_into('<i', raw, len(raw) - 13 + footer_offset, value)
     with pytest.raises(IOError):
         AudioFileMeta(io.BytesIO(raw), len(raw))
 
 
 @pytest.mark.parametrize('index', [b'\x80', b'\x02\x80', b'\x80' * 10, b'\xff' * 9 + b'\x02'])
 def test_malformed_indexes_are_rejected_even_with_valid_checksum(tmp_path, index):
-    indexes = [DeltaVarintCompressor.compress([1])] + [index] * 5
-    lengths = struct.pack('<6i', *map(len, indexes))
-    metadata = b''.join(indexes)
-    raw = b'x' + metadata + lengths + struct.pack(
-        '<IIB', zlib.crc32(lengths, zlib.crc32(metadata)), 0x4F494455, 1)
+    indexes = [DeltaVarintCompressor.compress([1])] + [index] * 4
+    metadata = bytes(4) + b''.join(bytes([len(item)]) + item for item in indexes)
+    raw = b'x' + metadata + struct.pack('<IIIB', len(metadata), zlib.crc32(metadata), 0x4F494455, 1)
     target = tmp_path / 'invalid.audio'
     target.write_bytes(raw)
     file_io = LocalFileIO(str(tmp_path), Options({}))

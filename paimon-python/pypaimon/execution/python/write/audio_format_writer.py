@@ -15,10 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import struct
-import zlib
-
-from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
+from pypaimon.common.audio_metadata import write_metadata
 from pypaimon.common.uri_reader import FileUriReader
 from pypaimon.execution.python.write.blob_format_writer import BlobFormatWriter
 from pypaimon.schema.data_types import is_blob_type
@@ -26,11 +23,11 @@ from pypaimon.table.row.blob import AudioFrameDescriptor, Blob, BlobRef
 
 
 class AudioFormatWriter(BlobFormatWriter):
-    """Pack complete encoded payloads and contiguous decoded-sample runs."""
+    """Pack complete encoded payloads and regularly spaced decoded-sample runs."""
 
     def __init__(self, output_stream, file_path=None, copy_buffer_size=BlobFormatWriter.BUFFER_SIZE):
         super().__init__(output_stream, file_path=file_path, copy_buffer_size=copy_buffer_size)
-        self._indexes = [[] for _ in range(6)]
+        self._indexes = [[] for _ in range(7)]
         self._payloads = {}
         self._sources = {}
         self._run = None
@@ -69,14 +66,17 @@ class AudioFormatWriter(BlobFormatWriter):
                 self._payloads[key] = reference
             stream, start, count = frame.stream_index, frame.start_sample, frame.sample_count
         self._rows += 1
-        if (self._run is not None and self._run[1] == reference
-                and (reference < 0 or (
-                    self._run[2] == stream and self._run[4] == count
-                    and start == self._run[3] + self._run[0] * count))):
-            self._run[0] += 1
-        else:
+        if self._run is not None:
+            rows, ref, first, samples, stride, track = self._run
+            if (reference == ref and stream == track and samples == count
+                    and (ref < 0 or (rows == 1 and start > first)
+                         or (rows > 1 and start == first + rows * stride))):
+                if rows == 1:
+                    self._run[4] = start - first
+                self._run[0] += 1
+                return
             self._flush_run()
-            self._run = [1, reference, stream, start, count]
+        self._run = [1, reference, start, count, count, stream]
 
     def _flush_run(self):
         if self._run is not None:
@@ -89,16 +89,7 @@ class AudioFormatWriter(BlobFormatWriter):
             return
         try:
             self._flush_run()
-            indexes = [DeltaVarintCompressor.compress(index) for index in self._indexes]
-            if sum(map(len, indexes)) > 64 * 1024 * 1024:
-                raise ValueError("Audio pack indexes exceed 64 MiB.")
-            lengths = struct.pack('<6i', *map(len, indexes))
-            crc = 0
-            for index in indexes:
-                self.output_stream.write(index)
-                crc = zlib.crc32(index, crc)
-            self.output_stream.write(lengths)
-            self.output_stream.write(struct.pack('<IIB', zlib.crc32(lengths, crc), 0x4F494455, 1))
+            write_metadata(self.output_stream, self._indexes)
         finally:
             self._closed = True
             self.output_stream.close()

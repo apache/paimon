@@ -67,7 +67,7 @@ class AudioFileFormatTest {
                 null,
                 BlobPlaceholder.INSTANCE,
                 frame("b.flac", "WXYZ", 480, 960, 1),
-                frame("b.flac", "WXYZ", 1440, 960, 1),
+                frame("b.flac", "WXYZ", 960, 960, 1),
                 frame("a.wav", "abc", 100, 4, 0)
             };
             for (Object row : rows) {
@@ -95,7 +95,7 @@ class AudioFileFormatTest {
             assertThat(meta.runNumber()).isEqualTo(5);
             assertThat(meta.isNull(2)).isTrue();
             assertThat(meta.isPlaceHolder(3)).isTrue();
-            assertThat(meta.frame(5, pack.toString()).startSample()).isEqualTo(1440);
+            assertThat(meta.frame(5, pack.toString()).startSample()).isEqualTo(960);
             assertThat(meta.frame(5, pack.toString()).streamIndex()).isEqualTo(1);
         }
         RoaringBitmap32 selection = new RoaringBitmap32();
@@ -191,19 +191,21 @@ class AudioFileFormatTest {
         byte[] invalid = new byte[10];
         java.util.Arrays.fill(invalid, (byte) 0x80);
         invalid[9] = 2;
-        byte[][] indexes = {{2}, {2}, {0}, {0}, invalid, {2}};
+        byte[][] indexes = {{2}, {2}, {0}, invalid, {2}};
         CRC32 checksum = new CRC32();
         try (PositionOutputStream out = io.newOutputStream(pack, false)) {
             out.write('x');
+            byte[] flags = new byte[4];
+            out.write(flags);
+            checksum.update(flags);
             for (byte[] index : indexes) {
+                out.write(index.length);
+                checksum.update(index.length);
                 out.write(index);
                 checksum.update(index);
             }
-            for (byte[] index : indexes) {
-                byte[] length = org.apache.paimon.utils.StreamUtils.intToLittleEndian(index.length);
-                out.write(length);
-                checksum.update(length);
-            }
+            out.write(
+                    org.apache.paimon.utils.StreamUtils.intToLittleEndian((int) out.getPos() - 1));
             out.write(
                     org.apache.paimon.utils.StreamUtils.intToLittleEndian(
                             (int) checksum.getValue()));

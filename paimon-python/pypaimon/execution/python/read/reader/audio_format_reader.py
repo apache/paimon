@@ -16,10 +16,8 @@
 # under the License.
 
 import bisect
-import struct
-import zlib
 
-from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
+from pypaimon.common.audio_metadata import read_metadata
 from pypaimon.common.uri_reader import UriReader
 from pypaimon.table.row.blob import AudioFrameDescriptor, Blob
 from pypaimon.table.row.generic_row import GenericRow
@@ -30,39 +28,8 @@ class AudioFileMeta:
     """Validated v1 audio index; sample rows remain compressed as runs."""
 
     def __init__(self, stream, file_size):
-        def read_exact(size):
-            chunks = bytearray()
-            while len(chunks) < size:
-                part = stream.read(size - len(chunks))
-                if not part:
-                    raise IOError("Corrupt audio file: truncated index.")
-                chunks.extend(part)
-            return bytes(chunks)
-
-        if file_size < 33:
-            raise IOError("Corrupt audio file: missing footer.")
-        stream.seek(file_size - 33)
-        footer = read_exact(33)
-        sizes = struct.unpack('<6i', footer[:24])
-        crc, magic, version = struct.unpack('<IIB', footer[24:])
-        if magic != 0x4F494455 or version != 1:
-            raise IOError("Unsupported audio header or version.")
-        total = sum(sizes)
-        if any(size < 0 for size in sizes) or total > min(file_size - 33, 64 * 1024 * 1024):
-            raise IOError("Corrupt audio file: invalid index size.")
-        end = file_size - 33 - total
-        stream.seek(end)
-        raw = [read_exact(size) for size in sizes]
-        checksum = 0
-        for index in raw:
-            checksum = zlib.crc32(index, checksum)
-        if zlib.crc32(footer[:24], checksum) != crc:
-            raise IOError("Corrupt audio file: index checksum mismatch.")
-        try:
-            indexes = [DeltaVarintCompressor.decompress(index, strict=True) for index in raw]
-        except RuntimeError as error:
-            raise IOError("Corrupt audio file: invalid index encoding.") from error
-        self.lengths, runs, self.references, self.streams, self.starts, self.counts = indexes
+        end, indexes = read_metadata(stream, file_size)
+        self.lengths, runs, self.references, self.starts, self.counts, self.strides, self.streams = indexes
         self.offsets = []
         offset = 0
         for length in self.lengths:
@@ -74,13 +41,13 @@ class AudioFileMeta:
             raise IOError("Corrupt audio file: inconsistent indexes.")
         self.ends = []
         self.row_count = 0
-        for length, ref, stream_id, start, count in zip(runs, *indexes[2:]):
+        for length, ref, start, count, stride, stream_id in zip(runs, *indexes[2:]):
             if length <= 0 or self.row_count + length > 0x7fffffff:
                 raise IOError("Corrupt audio file: invalid row count.")
             if ref not in (-1, -2) and not 0 <= ref < len(self.lengths):
                 raise IOError("Corrupt audio file: invalid payload reference.")
             if ref >= 0 and (not 0 <= stream_id <= 0x7fffffff or start < 0 or count <= 0
-                             or length > ((1 << 63) - 1 - start) // count):
+                             or stride <= 0 or start + (length - 1) * stride + count >= 1 << 63):
                 raise IOError("Corrupt audio file: invalid sample range.")
             self.row_count += length
             self.ends.append(self.row_count)
@@ -108,7 +75,7 @@ class AudioFileMeta:
             return Blob.PLACE_HOLDER
         first_row = 0 if run == 0 else self.ends[run - 1]
         return AudioFrameDescriptor(uri, self.offsets[ref], self.lengths[ref],
-                                    self.starts[run] + (logical - first_row) * self.counts[run],
+                                    self.starts[run] + (logical - first_row) * self.strides[run],
                                     self.counts[run], self.streams[run])
 
 

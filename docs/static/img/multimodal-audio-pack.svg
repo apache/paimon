@@ -18,7 +18,7 @@ specific language governing permissions and limitations
 under the License.
 -->
 <title id="title">Logical sample rows, complete audio payloads</title>
-<desc id="desc">Rows 0 to 2 select one sample frame each from audio A. Rows 3 and 4 select adjacent 960-frame windows from audio B. Two run entries reference the complete encoded payloads in one self-contained audio file. File order is payloads, six compressed index arrays, then a 33-byte footer. Decoding seeks within each payload.</desc>
+<desc id="desc">Rows 0 to 2 select one sample frame each from audio A. Rows 3 and 4 select adjacent 960-frame windows from audio B. Two run entries reference the complete encoded payloads in one self-contained audio file. File order is payloads, run metadata, then a 13-byte footer. Decoding seeks within each payload.</desc>
 <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#526277"/></marker></defs>
 <g font-family="Arial, Helvetica, sans-serif" fill="#172b4d">
 <rect x="1" y="1" width="898" height="578" rx="12" fill="#fff" stroke="#d7dfeb"/>
@@ -56,7 +56,7 @@ under the License.
 <g font-size="20" font-weight="700" fill="#14766b"><text x="530" y="320">Audio A</text><text x="704" y="320">Audio B</text></g>
 <g font-size="16" fill="#526277"><text x="530" y="355">Complete</text><text x="530" y="381">encoded bytes</text><text x="704" y="355">Complete</text><text x="704" y="381">encoded bytes</text></g>
 <rect x="28" y="484" width="844" height="35" rx="6" fill="#eaf2ff"/>
-<text x="44" y="507" font-size="16">File order: payload A | payload B | six compressed indexes | footer (33 bytes)</text>
+<text x="44" y="507" font-size="16">File order: payload A | payload B | flags + run metadata | footer (13 bytes)</text>
 <text x="28" y="550" font-size="16" fill="#526277">Read: row → payload range + sample range → decoder seek → waveform.</text>
 </g>
 </svg>

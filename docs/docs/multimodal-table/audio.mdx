@@ -50,10 +50,10 @@ for one frame per row and `streamIndex=0` for the first audio stream. Keep sourc
 
 ## Descriptors and Physical Layout
 
-![Audio file byte layout: complete payloads, six compressed index arrays, and a 33-byte footer. The footer stores six index sizes, CRC32, magic, and version.](/img/multimodal-audio-layout.svg)
+![Audio layout with encoded payloads, run metadata and a 13-byte footer.](/img/multimodal-audio-layout.svg)
 
-The six arrays use Delta-Varint encoding. Consecutive rows share a run when they reference
-the same payload and stream, have equal sample counts, and select adjacent sample ranges.
+A run groups equal-sized windows from one payload and stream at a fixed stride.
+For example, 16,000-sample windows with stride 8,000 overlap by half.
 Payload reuse is local to each file and requires the same source reader/FileIO identity and
 `(uri, offset, length)`. Each pack owns its encoded bytes. See the
 [file format specification](../concepts/spec/fileformat#audio) for encodings and row mapping.

@@ -502,42 +502,37 @@ For usage details, configuration options, and examples, see [Blob Type](../../mu
 
 ### Audio
 
-`.audio` stores complete encoded audio payloads followed by six Delta-Varint arrays.
-A run maps consecutive table rows to adjacent, equal-sized decoded sample ranges in one audio stream.
+`.audio` v1 stores complete encoded payloads, a metadata block and a 13-byte footer.
+Fixed-width integers are little-endian.
 
 ```
 +------------------------------+
-| Encoded Audio Payload 1..N   | Complete encoded payloads, concatenated
+| Encoded Audio Payload 1..N   | Concatenated without transcoding
 +------------------------------+
-| Payload Length Index         | Payload byte lengths
-| Run Row Count Index          | Logical row counts
-| Run Payload Reference Index  | Payload ordinals; -1 NULL, -2 placeholder
-| Run Stream Index             | Zero-based ordinals among audio streams
-| Run First Sample Index       | Starting decoded sample positions
-| Run Sample Count Index       | Decoded sample frames per row
+| Flags                        | 4 bytes
+| Payload Lengths              | N byte lengths
+| Run Row Counts               | R logical row counts
+| Run Payload References       | Payload ordinals, -1 NULL, -2 placeholder
+| Run First Samples            | Starting sample positions
+| Run Sample Counts            | Sample frames per row
+| Run Strides                  | Bit 0 set, otherwise use sample counts
+| Run Stream Indexes           | Bit 1 set, otherwise use stream 0
 +------------------------------+
-| Six Index Sizes              | 6 x 4 bytes, little endian, in array order
-| Index CRC32                  | 4 bytes, little endian
-| Magic Number                 | 4 bytes, little endian; 0x4F494455
-| Version                      | 1 byte; 1
+| Metadata Length              | 4 bytes
+| Metadata CRC32               | 4 bytes, covers flags through the last array
+| Magic Number                 | 4 bytes, 0x4F494455
+| Version                      | 1 byte, 1
 +------------------------------+
 ```
 
-The 33-byte footer stores encoded array sizes. CRC32 covers the six encoded arrays and
-their 24 size bytes, excluding the audio payloads. Arrays use Delta, ZigZag, and Varint encoding.
-Payload lengths are positive and sum to the payload region size; prefix sums locate each payload.
-The five run arrays have equal entry counts. References are file-local; gaps or changes in
-payload, stream, or sample count start a new run. NULL and placeholder runs have no payload.
+Each array starts with its encoded byte length (unsigned varint), followed by
+Delta-ZigZag-Varint values. Each run array has R entries. Payload lengths sum
+to the data region size. Their prefix sums locate the payloads.
 
-Row `r` in a run beginning at row `s` selects
-`[first_sample + (r - s) * sample_count, first_sample + (r - s + 1) * sample_count)`.
-Positions count sample frames, each containing one value per channel.
-For example, `(rows=3, payload=0, stream=0, first_sample=10, sample_count=1)` maps
-three rows to sample frames 10, 11, and 12 of payload 0.
-
-Readers reject unknown versions, invalid references, inconsistent counts or lengths,
-CRC mismatches, and integer overflow. Encoded indexes are limited to 64 MiB and logical
-rows to `Integer.MAX_VALUE` per file.
+Row `i` within a run selects `sample_count` sample frames starting at
+`first_sample + i * stride` (zero-based). A sample frame contains one value per channel.
+Readers reject unknown flags and versions. Metadata is limited to 64 MiB and each
+file to `Integer.MAX_VALUE` rows.
 
 A little-endian `AudioFrameDescriptor` identifies one decoded sample range:
 

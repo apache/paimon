@@ -24,10 +24,12 @@ import org.apache.paimon.memory.BytesUtils;
 import org.apache.paimon.utils.DeltaVarintCompressor;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.RoaringBitmap32;
+import org.apache.paimon.utils.VarLengthIntUtils;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.zip.CRC32;
@@ -41,6 +43,7 @@ public class AudioFileMeta {
     private final long[] streamIndexes;
     private final long[] firstSamples;
     private final long[] sampleCounts;
+    private final long[] strides;
     private final int rowCount;
     private final @Nullable RoaringBitmap32 selection;
 
@@ -50,54 +53,55 @@ public class AudioFileMeta {
             throw corrupt("file is smaller than its footer");
         }
         long footerStart = fileSize - AudioFormatWriter.FILE_FOOTER_LENGTH;
-        byte[] footer = new byte[AudioFormatWriter.FILE_FOOTER_LENGTH];
-        in.seek(footerStart);
-        IOUtils.readFully(in, footer);
-        if (BytesUtils.getInt(footer, 28) != AudioFormatWriter.MAGIC_NUMBER) {
+        // Fetch the footer and small indexes in one tail read.
+        byte[] tail = new byte[(int) Math.min(fileSize, 8192)];
+        in.seek(fileSize - tail.length);
+        IOUtils.readFully(in, tail);
+        int footer = tail.length - AudioFormatWriter.FILE_FOOTER_LENGTH;
+        if (BytesUtils.getInt(tail, footer + 8) != AudioFormatWriter.MAGIC_NUMBER) {
             throw corrupt("invalid footer magic");
         }
-        if (footer[32] != AudioFormatWriter.VERSION) {
-            throw corrupt("unsupported version " + footer[32]);
+        if (tail[footer + 12] != AudioFormatWriter.VERSION) {
+            throw corrupt("unsupported version " + tail[footer + 12]);
         }
-        int[] sizes = new int[6];
-        long total = 0;
-        for (int i = 0; i < sizes.length; i++) {
-            sizes[i] = BytesUtils.getInt(footer, i * Integer.BYTES);
-            if (sizes[i] < 0) {
-                throw corrupt("negative index length");
-            }
-            total += sizes[i];
-        }
-        if (total > footerStart || total > AudioFormatWriter.MAX_INDEX_BYTES) {
-            throw corrupt("index lengths exceed the file or metadata limit");
+        int total = BytesUtils.getInt(tail, footer);
+        if (total < Integer.BYTES
+                || total > footerStart
+                || total > AudioFormatWriter.MAX_INDEX_BYTES) {
+            throw corrupt("invalid metadata length");
         }
         long indexStart = footerStart - total;
-        in.seek(indexStart);
-        byte[][] raw = new byte[6][];
-        CRC32 checksum = new CRC32();
-        for (int i = 0; i < raw.length; i++) {
-            raw[i] = new byte[sizes[i]];
-            IOUtils.readFully(in, raw[i]);
-            checksum.update(raw[i]);
+        byte[] bytes = new byte[total];
+        int missing = Math.max(0, total - footer);
+        if (missing > 0) {
+            in.seek(indexStart);
+            IOUtils.readFully(in, bytes, 0, missing);
         }
-        checksum.update(footer, 0, 24);
-        if (checksum.getValue() != (BytesUtils.getInt(footer, 24) & 0xffffffffL)) {
+        System.arraycopy(tail, footer - total + missing, bytes, missing, total - missing);
+        CRC32 checksum = new CRC32();
+        checksum.update(bytes);
+        if ((int) checksum.getValue() != BytesUtils.getInt(tail, footer + 4)) {
             throw corrupt("index checksum mismatch");
         }
-        long[][] indexes = new long[6][];
-        try {
-            for (int i = 0; i < indexes.length; i++) {
-                indexes[i] = DeltaVarintCompressor.decompress(raw[i], true);
-            }
-        } catch (RuntimeException e) {
-            throw new IOException("Corrupt audio file: invalid index encoding", e);
+        int flags = BytesUtils.getInt(bytes, 0);
+        if ((flags & ~(AudioFormatWriter.HAS_STRIDE | AudioFormatWriter.HAS_STREAM_INDEX)) != 0) {
+            throw corrupt("unknown metadata flags");
         }
-        lengths = indexes[0];
-        long[] runLengths = indexes[1];
-        references = indexes[2];
-        streamIndexes = indexes[3];
-        firstSamples = indexes[4];
-        sampleCounts = indexes[5];
+        ByteBuffer metadata = ByteBuffer.wrap(bytes);
+        metadata.position(Integer.BYTES);
+        lengths = readIndex(metadata);
+        long[] runLengths = readIndex(metadata);
+        references = readIndex(metadata);
+        firstSamples = readIndex(metadata);
+        sampleCounts = readIndex(metadata);
+        strides = (flags & AudioFormatWriter.HAS_STRIDE) != 0 ? readIndex(metadata) : sampleCounts;
+        streamIndexes =
+                (flags & AudioFormatWriter.HAS_STREAM_INDEX) != 0
+                        ? readIndex(metadata)
+                        : new long[runLengths.length];
+        if (metadata.hasRemaining()) {
+            throw corrupt("unexpected trailing metadata");
+        }
         offsets = new long[lengths.length];
         long payloadOffset = 0;
         for (int i = 0; i < lengths.length; i++) {
@@ -110,8 +114,9 @@ public class AudioFileMeta {
         if (payloadOffset != indexStart) {
             throw corrupt("payload lengths do not cover the data region");
         }
-        for (int i = 2; i < indexes.length; i++) {
-            if (indexes[i].length != runLengths.length) {
+        for (long[] index :
+                new long[][] {references, firstSamples, sampleCounts, strides, streamIndexes}) {
+            if (index.length != runLengths.length) {
                 throw corrupt("run indexes have different counts");
             }
         }
@@ -133,7 +138,11 @@ public class AudioFileMeta {
                             || streamIndexes[i] > Integer.MAX_VALUE
                             || firstSamples[i] < 0
                             || sampleCounts[i] <= 0
-                            || length > (Long.MAX_VALUE - firstSamples[i]) / sampleCounts[i])) {
+                            || strides[i] <= 0
+                            || firstSamples[i] > Long.MAX_VALUE - sampleCounts[i]
+                            || length - 1
+                                    > (Long.MAX_VALUE - firstSamples[i] - sampleCounts[i])
+                                            / strides[i])) {
                 throw corrupt("invalid decoded sample range");
             }
             rows += length;
@@ -146,6 +155,20 @@ public class AudioFileMeta {
             throw corrupt("selection is outside the logical row range");
         }
         this.selection = selection == null ? null : selection.clone();
+    }
+
+    private static long[] readIndex(ByteBuffer metadata) throws IOException {
+        try {
+            int size = VarLengthIntUtils.decodeInt(metadata);
+            if (size < 0 || size > metadata.remaining()) {
+                throw corrupt("invalid array length");
+            }
+            byte[] encoded = new byte[size];
+            metadata.get(encoded);
+            return DeltaVarintCompressor.decompress(encoded, true);
+        } catch (RuntimeException e) {
+            throw new IOException("Corrupt audio file: invalid index encoding", e);
+        }
     }
 
     public int rowCount() {
@@ -184,7 +207,7 @@ public class AudioFileMeta {
                 uri,
                 offsets[payload],
                 lengths[payload],
-                firstSamples[run] + (row - firstRow) * sampleCounts[run],
+                firstSamples[run] + (row - firstRow) * strides[run],
                 sampleCounts[run],
                 (int) streamIndexes[run]);
     }
