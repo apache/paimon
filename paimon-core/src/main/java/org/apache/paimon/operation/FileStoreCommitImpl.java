@@ -121,6 +121,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -2155,11 +2156,18 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     public void compactManifest() {
+        compactManifest(null);
+    }
+
+    @Override
+    public void compactManifest(
+            @Nullable Function<List<ManifestFileMeta>, List<ManifestFileMeta>> merger) {
         int retryCount = 0;
         long startMillis = System.currentTimeMillis();
         while (true) {
             boolean success =
                     compactManifestOnce(
+                            merger,
                             retryCount == 0
                                     ? AcquireMode.OPTIMISTIC_ALLOWED
                                     : AcquireMode.REQUIRED);
@@ -2180,11 +2188,13 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         }
     }
 
-    private boolean compactManifestOnce(AcquireMode mode) {
-        return runWithLock(this::compactManifestOnceWithoutLock, mode);
+    private boolean compactManifestOnce(
+            Function<List<ManifestFileMeta>, List<ManifestFileMeta>> merger, AcquireMode mode) {
+        return runWithLock(() -> compactManifestOnceWithoutLock(merger), mode);
     }
 
-    private boolean compactManifestOnceWithoutLock() {
+    private boolean compactManifestOnceWithoutLock(
+            Function<List<ManifestFileMeta>, List<ManifestFileMeta>> merger) {
         Snapshot latestSnapshot = snapshotManager.latestSnapshot();
 
         if (latestSnapshot == null) {
@@ -2196,50 +2206,103 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         List<ManifestFileMeta> mergeAfterManifests;
 
         mergeAfterManifests =
-                ManifestFileMerger.merge(
-                        mergeBeforeManifests,
-                        manifestFile,
-                        partitionType,
-                        manifestCompactionOptions(options),
-                        ioManager,
-                        true);
+                merger != null
+                        ? merger.apply(mergeBeforeManifests)
+                        : ManifestFileMerger.merge(
+                                mergeBeforeManifests,
+                                manifestFile,
+                                partitionType,
+                                manifestCompactionOptions(options),
+                                ioManager,
+                                true);
 
         if (new HashSet<>(mergeBeforeManifests).equals(new HashSet<>(mergeAfterManifests))) {
             // no need to commit this snapshot, because no compact were happened
             return true;
         }
 
-        Pair<String, Long> baseManifestList = manifestList.write(mergeAfterManifests);
-        Pair<String, Long> deltaManifestList = manifestList.write(emptyList());
+        Pair<String, Long> baseManifestList = null;
+        Pair<String, Long> deltaManifestList = null;
+        Snapshot newSnapshot;
+        try {
+            baseManifestList = manifestList.write(mergeAfterManifests);
+            deltaManifestList = manifestList.write(emptyList());
+            newSnapshot =
+                    new Snapshot(
+                            latestSnapshot.id() + 1,
+                            latestSnapshot.schemaId(),
+                            baseManifestList.getLeft(),
+                            baseManifestList.getRight(),
+                            deltaManifestList.getLeft(),
+                            deltaManifestList.getRight(),
+                            null,
+                            null,
+                            latestSnapshot.indexManifest(),
+                            commitUser,
+                            CoreFullVersion.get(),
+                            Long.MAX_VALUE,
+                            CommitKind.COMPACT,
+                            System.currentTimeMillis(),
+                            latestSnapshot.totalRecordCount(),
+                            0L,
+                            null,
+                            latestSnapshot.watermark(),
+                            latestSnapshot.statistics(),
+                            latestSnapshot.properties(),
+                            latestSnapshot.nextRowId(),
+                            null,
+                            latestSnapshot.refreshState());
 
-        // prepare snapshot file
-        Snapshot newSnapshot =
-                new Snapshot(
-                        latestSnapshot.id() + 1,
-                        latestSnapshot.schemaId(),
-                        baseManifestList.getLeft(),
-                        baseManifestList.getRight(),
-                        deltaManifestList.getLeft(),
-                        deltaManifestList.getRight(),
-                        null,
-                        null,
-                        latestSnapshot.indexManifest(),
-                        commitUser,
-                        CoreFullVersion.get(),
-                        Long.MAX_VALUE,
-                        CommitKind.COMPACT,
-                        System.currentTimeMillis(),
-                        latestSnapshot.totalRecordCount(),
-                        0L,
-                        null,
-                        latestSnapshot.watermark(),
-                        latestSnapshot.statistics(),
-                        latestSnapshot.properties(),
-                        latestSnapshot.nextRowId(),
-                        null,
-                        latestSnapshot.refreshState());
+        } catch (Throwable failure) {
+            cleanUpManifestCompaction(
+                    baseManifestList,
+                    deltaManifestList,
+                    mergeBeforeManifests,
+                    mergeAfterManifests,
+                    failure);
+            throw failure;
+        }
 
-        return commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
+        // Exceptions from publication have an unknown outcome. Only a definitive rejection
+        // permits deleting this attempt's files.
+        boolean committed = commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
+        if (!committed) {
+            cleanUpManifestCompaction(
+                    baseManifestList,
+                    deltaManifestList,
+                    mergeBeforeManifests,
+                    mergeAfterManifests,
+                    null);
+        }
+        return committed;
+    }
+
+    private void cleanUpManifestCompaction(
+            Pair<String, Long> baseManifestList,
+            Pair<String, Long> deltaManifestList,
+            List<ManifestFileMeta> before,
+            List<ManifestFileMeta> after,
+            @Nullable Throwable primaryFailure) {
+        Throwable cleanupFailure = null;
+        try {
+            commitCleaner.cleanUpNoReuseTmpManifests(baseManifestList, before, after);
+        } catch (Throwable failure) {
+            cleanupFailure = failure;
+        }
+        try {
+            if (deltaManifestList != null) {
+                manifestList.delete(deltaManifestList.getKey());
+            }
+        } catch (Throwable failure) {
+            cleanupFailure = ExceptionUtils.firstOrSuppressed(failure, cleanupFailure);
+        }
+        if (cleanupFailure != null) {
+            if (primaryFailure == null) {
+                ExceptionUtils.rethrow(cleanupFailure);
+            } else {
+                primaryFailure.addSuppressed(cleanupFailure);
+            }
+        }
     }
 
     static CoreOptions manifestCompactionOptions(CoreOptions options) {

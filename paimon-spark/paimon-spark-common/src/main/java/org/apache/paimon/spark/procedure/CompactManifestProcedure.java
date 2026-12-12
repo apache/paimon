@@ -37,6 +37,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.HashMap;
 
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.spark.sql.types.DataTypes.BooleanType;
 import static org.apache.spark.sql.types.DataTypes.StringType;
 
@@ -59,7 +60,8 @@ public class CompactManifestProcedure extends BaseProcedure {
                 ProcedureParameter.optional("dry_run", BooleanType),
                 ProcedureParameter.optional("manifest_sort_enabled", BooleanType),
                 ProcedureParameter.optional("manifest_sort_partition_field", StringType),
-                ProcedureParameter.optional("manifest_sort_max_rewrite_size", StringType)
+                ProcedureParameter.optional("manifest_sort_max_rewrite_size", StringType),
+                ProcedureParameter.optional("distributed", BooleanType)
             };
 
     private static final StructType OUTPUT_TYPE =
@@ -93,6 +95,10 @@ public class CompactManifestProcedure extends BaseProcedure {
         String manifestSortMaxRewriteSize = args.isNullAt(5) ? null : args.getString(5);
 
         Table table = loadSparkTable(tableIdent).getTable();
+        checkArgument(
+                table instanceof FileStoreTable,
+                "Only FileStoreTable supports compact_manifest procedure, but got %s.",
+                table.getClass().getName());
         HashMap<String, String> dynamicOptions = new HashMap<>();
         ProcedureUtils.putAllOptions(dynamicOptions, options);
         if (manifestSortEnabled != null) {
@@ -107,6 +113,7 @@ public class CompactManifestProcedure extends BaseProcedure {
             dynamicOptions.put(
                     CoreOptions.MANIFEST_SORT_MAX_REWRITE_SIZE.key(), manifestSortMaxRewriteSize);
         }
+        boolean distributed = !args.isNullAt(6) && args.getBoolean(6);
         table = table.copy(dynamicOptions);
 
         if (dryRun) {
@@ -115,8 +122,27 @@ public class CompactManifestProcedure extends BaseProcedure {
             return new InternalRow[] {newInternalRow(true)};
         }
 
+        int parallelism = spark().sparkContext().defaultParallelism();
+        if (distributed) {
+            DistributedManifestMerger.validateTable((FileStoreTable) table);
+            String parallelismOption = dynamicOptions.get("parallelism");
+            if (parallelismOption != null) {
+                parallelism = Integer.parseInt(parallelismOption);
+            }
+            checkArgument(parallelism > 0, "Manifest merge parallelism must be positive");
+        }
+        final int mergeParallelism = parallelism;
+
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
-            commit.compactManifests();
+            if (distributed) {
+                FileStoreTable fileTable = (FileStoreTable) table;
+                commit.compactManifests(
+                        inputs ->
+                                DistributedManifestMerger.merge(
+                                        spark(), fileTable, inputs, mergeParallelism));
+            } else {
+                commit.compactManifests();
+            }
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
