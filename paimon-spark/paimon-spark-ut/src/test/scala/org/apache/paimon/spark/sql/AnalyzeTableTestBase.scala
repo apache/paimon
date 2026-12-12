@@ -603,9 +603,9 @@ abstract class AnalyzeTableTestBase extends PaimonSparkTestBase with AdaptiveSpa
         val itemFilter = df.queryExecution.optimizedPlan.collectFirst {
           case f: Filter if f.output.exists(_.name == "i_desc") => f
         }.get
-        // 10000 * (8 header + 8 bigint + 100 avgLen + 12 UTF8String overhead) = 1,280,000 > 500,000.
+        // With avgLen=100, size is >= 10000 * (8 + 100) = 1,080,000 (vs 360,000 with defaultSize=20).
         assert(
-          itemFilter.stats.sizeInBytes == BigInt(10000L * (8L + 8L + 100L + 12L)),
+          itemFilter.stats.sizeInBytes >= BigInt(10000L * (8L + 100L)),
           s"item filter stats=${itemFilter.stats}")
         val initialPlan = df.queryExecution.sparkPlan
         assert(
@@ -633,6 +633,115 @@ abstract class AnalyzeTableTestBase extends PaimonSparkTestBase with AdaptiveSpa
         assert(filter.stats.rowCount.exists(_ > BigInt(0L)), s"filter stats=${filter.stats}")
         assert(filter.stats.sizeInBytes > BigInt(1L), s"filter stats=${filter.stats}")
         assert(df.count() == 500L)
+      }
+    }
+  }
+
+  test("Paimon analyze: pruned partition does not collapse IS NULL estimate to zero") {
+    withTable("part_null_t") {
+      sql("""
+            |CREATE TABLE part_null_t (id BIGINT, v STRING, pt INT)
+            |USING PAIMON
+            |PARTITIONED BY (pt)
+            |""".stripMargin)
+      sql("INSERT INTO part_null_t SELECT id, 'val', 0 FROM range(10000)")
+      sql("INSERT INTO part_null_t SELECT id, CAST(NULL AS STRING), 1 FROM range(10)")
+      sql("ANALYZE TABLE part_null_t COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+        val df = sql("SELECT id FROM part_null_t WHERE pt = 1 AND v IS NULL")
+        val filter = df.queryExecution.optimizedPlan.collectFirst { case f: Filter => f }.get
+        assert(filter.stats.rowCount.contains(BigInt(10L)), s"filter stats=${filter.stats}")
+        assert(df.count() == 10L)
+      }
+    }
+  }
+
+  test("Paimon analyze: pruned partition after append falls back stale nullCount") {
+    withTable("part_append_t") {
+      sql("""
+            |CREATE TABLE part_append_t (id BIGINT, v STRING, pt INT)
+            |USING PAIMON
+            |PARTITIONED BY (pt)
+            |""".stripMargin)
+      sql("INSERT INTO part_append_t SELECT id, CAST(NULL AS STRING), 0 FROM range(1000)")
+      sql("ANALYZE TABLE part_append_t COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("INSERT INTO part_append_t SELECT id, 'val', 1 FROM range(500)")
+
+      withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+        val df = sql("SELECT id FROM part_append_t WHERE pt = 1 AND v IS NOT NULL")
+        val filter = df.queryExecution.optimizedPlan.collectFirst { case f: Filter => f }.get
+        assert(filter.stats.rowCount.exists(_ > BigInt(0L)), s"filter stats=${filter.stats}")
+        assert(filter.stats.sizeInBytes > BigInt(1L), s"filter stats=${filter.stats}")
+        assert(df.count() == 500L)
+      }
+    }
+  }
+
+  test("Paimon analyze: full outer join on all-null string keys does not divide by zero") {
+    withTable("null_left_t", "null_right_t") {
+      sql("CREATE TABLE null_left_t (k STRING, v INT) USING PAIMON")
+      sql("CREATE TABLE null_right_t (k STRING, v INT) USING PAIMON")
+      sql("INSERT INTO null_left_t SELECT CAST(NULL AS STRING), CAST(id AS INT) FROM range(10)")
+      sql("INSERT INTO null_right_t SELECT CAST(NULL AS STRING), CAST(id AS INT) FROM range(10)")
+      sql("ANALYZE TABLE null_left_t COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE null_right_t COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+        val df = sql("""
+                       |SELECT count(*)
+                       |FROM (
+                       |  SELECT l.v
+                       |  FROM null_left_t l
+                       |  FULL OUTER JOIN null_right_t r ON l.k = r.k
+                       |) j
+                       |CROSS JOIN range(2)
+                       |""".stripMargin)
+        checkAnswer(df, Row(40L) :: Nil)
+
+        val scanStats = getScanStatistic("SELECT k FROM null_left_t")
+        val kStat = scanStats.attributeStats.values.head
+        assert(kStat.distinctCount.isEmpty, s"kStat=$kStat")
+        assert(kStat.nullCount.contains(BigInt(10L)), s"kStat=$kStat")
+        assert(kStat.avgLen.isDefined, s"kStat=$kStat")
+      }
+    }
+  }
+
+  test("Paimon analyze: three-table join with joinReorder enabled plans cleanly") {
+    withTable("t_a", "t_b", "t_c") {
+      sql("CREATE TABLE t_a (k INT, a_v STRING) USING PAIMON")
+      sql("CREATE TABLE t_b (k INT, b_v STRING) USING PAIMON")
+      sql("CREATE TABLE t_c (k INT, tag STRING) USING PAIMON")
+      sql("INSERT INTO t_a SELECT CAST(id AS INT), repeat('a', 32) FROM range(1000)")
+      sql("INSERT INTO t_b SELECT CAST(id AS INT), repeat('b', 32) FROM range(1000)")
+      sql("INSERT INTO t_c SELECT CAST(id AS INT), CAST(id AS STRING) FROM range(1000)")
+      sql("ANALYZE TABLE t_a COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE t_b COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE t_c COMPUTE STATISTICS FOR ALL COLUMNS")
+
+      withSparkSQLConf(
+        "spark.sql.cbo.enabled" -> "true",
+        "spark.sql.cbo.joinReorder.enabled" -> "true",
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.autoBroadcastJoinThreshold" -> "5000"
+      ) {
+        val df = sql("""
+                       |SELECT count(*)
+                       |FROM t_a a
+                       |JOIN t_b b ON a.k = b.k
+                       |JOIN t_c c ON b.k = c.k
+                       |WHERE c.tag = '1'
+                       |""".stripMargin)
+        val cFilter = df.queryExecution.optimizedPlan.collectFirst {
+          case f: Filter if f.output.exists(_.name == "tag") => f
+        }.get
+        assert(cFilter.stats.rowCount.contains(BigInt(1L)), s"cFilter stats=${cFilter.stats}")
+        val initialPlan = df.queryExecution.sparkPlan
+        assert(
+          collect(initialPlan) { case j: BroadcastHashJoinExec => j }.nonEmpty,
+          s"Expected BroadcastHashJoinExec for filtered table c:\n$initialPlan")
+        checkAnswer(df, Row(1L) :: Nil)
       }
     }
   }

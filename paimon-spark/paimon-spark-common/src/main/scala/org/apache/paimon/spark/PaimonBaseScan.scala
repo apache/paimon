@@ -169,7 +169,13 @@ abstract class PaimonBaseScan(table: InnerTable)
         planPostponeMerge()
           .map(_.corePlan.splits().asScala.toArray)
           .getOrElse(Array.empty[Split])
-      return PaimonStatistics(splits, readTableRowType, table.rowType(), table.statistics())
+      val (tableStats, statsMatchSnapshot) = tableStatisticsWithFreshness(splits)
+      return PaimonStatistics(
+        splits,
+        readTableRowType,
+        table.rowType(),
+        tableStats,
+        statsMatchSnapshot = statsMatchSnapshot)
     }
     if (!canEstimateFromSnapshot) {
       return super.estimateStatistics
@@ -183,12 +189,15 @@ abstract class PaimonBaseScan(table: InnerTable)
         case scan: AbstractBatchTableScan =>
           Option(scan.prepareSnapshot()).filter(_.totalRecordCount() > 0).map {
             snapshot =>
+              val tableStats = fileStore.statistics(snapshot)
               PaimonStatistics(
                 Array.empty[Split],
                 SparkTypeUtils.toPaimonRowType(readSchema()),
                 fileStore.rowType(),
-                fileStore.statistics(snapshot),
-                OptionalLong.of(snapshot.totalRecordCount())
+                tableStats,
+                OptionalLong.of(snapshot.totalRecordCount()),
+                statsMatchSnapshot =
+                  tableStats.isPresent && PaimonStatistics.matchesSnapshot(snapshot, tableStats.get)
               )
           }
         case _ => None

@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark.read
 
+import org.apache.paimon.Snapshot
 import org.apache.paimon.spark.DataConverter
 import org.apache.paimon.spark.util.SplitUtils
 import org.apache.paimon.stats
@@ -41,7 +42,8 @@ case class PaimonStatistics(
     readRowType: RowType,
     tableRowType: RowType,
     paimonStats: Optional[stats.Statistics],
-    scanRowCount: OptionalLong = OptionalLong.empty()
+    scanRowCount: OptionalLong = OptionalLong.empty(),
+    statsMatchSnapshot: Boolean = true
 ) extends Statistics {
 
   private lazy val fileTotalSize: Long = splits.map(SplitUtils.splitSize).sum
@@ -106,7 +108,10 @@ case class PaimonStatistics(
   private def estimateFieldSize(field: DataField): Long = {
     if (paimonStats.isPresent && paimonStats.get.colStats() != null) {
       val colStat = paimonStats.get.colStats().get(field.name())
-      if (colStat != null && colStat.avgLen().isPresent) {
+      if (
+        colStat != null && colStat.avgLen().isPresent &&
+        (statsMatchSnapshot || colStat.avgLen().getAsLong > 0L)
+      ) {
         colStat.avgLen().getAsLong
       } else {
         field.`type`().defaultSize().toLong
@@ -127,14 +132,13 @@ case class PaimonStatistics(
       } else {
         val requiredFields = readRowType.getFieldNames.asScala.toSet
         val tableRows = tableStats.mergedRecordCount()
-        tableRowType.getFields.asScala.collect {
+        tableRowType.getFields.asScala.flatMap {
           case field
               if requiredFields.contains(field.name()) && paimonColStats.containsKey(
                 field.name()) =>
-            field.name() -> toCatalystColumnStat(
-              field.`type`(),
-              paimonColStats.get(field.name()),
-              tableRows)
+            toCatalystColumnStat(field.`type`(), paimonColStats.get(field.name()), tableRows)
+              .map(field.name() -> _)
+          case _ => None
         }.toMap
       }
     }
@@ -161,15 +165,27 @@ case class PaimonStatistics(
   private def toCatalystColumnStat(
       dataType: DataType,
       paimonColStats: ColStats[_],
-      tableRows: OptionalLong): ColumnStat = {
-    ColumnStat(
-      distinctCount = toOptionBigInt(adjustedDistinctCount(paimonColStats.distinctCount())),
-      min = Option(DataConverter.fromPaimon(paimonColStats.min().orElse(null), dataType)),
-      max = Option(DataConverter.fromPaimon(paimonColStats.max().orElse(null), dataType)),
-      nullCount = toOptionBigInt(adjustedNullCount(paimonColStats.nullCount(), tableRows)),
-      avgLen = toOptionLong(paimonColStats.avgLen()),
-      maxLen = toOptionLong(paimonColStats.maxLen())
-    )
+      tableRows: OptionalLong): Option[ColumnStat] = {
+    if (!statsMatchSnapshot) {
+      val avgLen = positiveLong(paimonColStats.avgLen())
+      val maxLen = positiveLong(paimonColStats.maxLen())
+      if (avgLen.isDefined || maxLen.isDefined) {
+        Some(ColumnStat(avgLen = avgLen, maxLen = maxLen))
+      } else {
+        None
+      }
+    } else {
+      Some(
+        ColumnStat(
+          distinctCount = toOptionBigInt(adjustedDistinctCount(paimonColStats.distinctCount())),
+          min = Option(DataConverter.fromPaimon(paimonColStats.min().orElse(null), dataType)),
+          max = Option(DataConverter.fromPaimon(paimonColStats.max().orElse(null), dataType)),
+          nullCount = toOptionBigInt(adjustedNullCount(paimonColStats.nullCount(), tableRows)),
+          avgLen = toOptionLong(paimonColStats.avgLen()),
+          maxLen = toOptionLong(paimonColStats.maxLen())
+        )
+      )
+    }
   }
 
   private def adjustedNullCount(
@@ -187,19 +203,31 @@ case class PaimonStatistics(
       if (nulls >= total) {
         OptionalLong.of(scanRows)
       } else {
-        OptionalLong.of(Math.min((nulls.toDouble * scanRows / total).toLong, scanRows - 1L))
+        val scaled = (nulls.toDouble * scanRows / total).toLong
+        if (scaled <= 0L || scaled >= scanRows) {
+          OptionalLong.empty()
+        } else {
+          OptionalLong.of(scaled)
+        }
       }
     } else {
       OptionalLong.of(Math.min(nulls, scanRows))
     }
   }
 
+  // Omit non-positive NDV so Spark JoinEstimation.computeByNdv never divides by zero.
   private def adjustedDistinctCount(rawDistinctCount: OptionalLong): OptionalLong = {
-    if (!rawDistinctCount.isPresent || !numRows.isPresent) {
+    if (!rawDistinctCount.isPresent || rawDistinctCount.getAsLong <= 0L) {
+      OptionalLong.empty()
+    } else if (!numRows.isPresent) {
       rawDistinctCount
     } else {
       OptionalLong.of(Math.min(rawDistinctCount.getAsLong, numRows.getAsLong))
     }
+  }
+
+  private def positiveLong(value: OptionalLong): Option[Long] = {
+    if (value.isPresent && value.getAsLong > 0L) Some(value.getAsLong) else None
   }
 
   private def toOptionBigInt(value: OptionalLong): Option[BigInt] = {
@@ -208,6 +236,18 @@ case class PaimonStatistics(
 
   private def toOptionLong(value: OptionalLong): Option[Long] = {
     if (value.isPresent) Some(value.getAsLong) else None
+  }
+}
+
+object PaimonStatistics {
+
+  // ANALYZE records the pre-analyze snapshotId and commits one ANALYZE snapshot right after it.
+  private[spark] def matchesSnapshot(snapshot: Snapshot, tableStats: stats.Statistics): Boolean = {
+    snapshot != null && (
+      snapshot.id() == tableStats.snapshotId() ||
+        (snapshot.commitKind() == Snapshot.CommitKind.ANALYZE &&
+          snapshot.id() == tableStats.snapshotId() + 1L)
+    )
   }
 }
 

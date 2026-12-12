@@ -24,7 +24,10 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 
-/** Propagates Paimon column statistics on Spark versions before 3.4 (SPARK-38564). */
+/**
+ * Propagates Paimon column statistics in User Provided Optimizers on Spark < 3.4 (SPARK-38564) for
+ * join selection and AQE; CostBasedJoinReorder and UpdateCTERelationStats run earlier.
+ */
 case class PropagatePaimonColumnStats(wrap: DataSourceV2ScanRelation => DataSourceV2ScanRelation)
   extends Rule[LogicalPlan] {
 

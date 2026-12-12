@@ -93,9 +93,37 @@ class PaimonStatisticsTest extends AnyFunSuite {
     assert(attrs(bAttr).distinctCount.contains(BigInt(5L)))
     assert(attrs(bAttr).nullCount.contains(BigInt(500L)))
 
-    // Non-all-null column with a single remaining row stays strictly below rowCount.
+    // Boundary-rounded mixed null ratios become unknown instead of collapsing to 0 or scanRows.
     val singleRow = PaimonStatistics(Array(splitWithRows(1L)), projectedType, fullType, tableStats)
-    assert(singleRow.catalystColumnStats(Seq(aAttr))(aAttr).nullCount.contains(BigInt(0L)))
+    assert(singleRow.catalystColumnStats(Seq(aAttr))(aAttr).nullCount.isEmpty)
+
+    val sparseNullMap = new JHashMap[String, ColStats[_]]()
+    sparseNullMap.put("a", ColStats.newColStats(0, 10000L, 1, 10000, 10L, 4L, 4L))
+    sparseNullMap.put("b", ColStats.newColStats(1, 0L, null, null, 10010L, 20L, 20L))
+    val sparseNullStats = Optional.of(new stats.Statistics(1L, 0L, 10010L, 100000L, sparseNullMap))
+    val sparsePruned =
+      PaimonStatistics(Array(splitWithRows(10L)), projectedType, fullType, sparseNullStats)
+    val sparseAttrs = sparsePruned.catalystColumnStats(Seq(aAttr, bAttr))
+    assert(sparseAttrs(aAttr).nullCount.isEmpty)
+    assert(sparseAttrs(bAttr).distinctCount.isEmpty)
+    assert(sparseAttrs(bAttr).nullCount.contains(BigInt(10L)))
+    assert(sparseAttrs(bAttr).avgLen.contains(20L))
+
+    // Stale snapshot stats drop distribution stats while keeping positive length stats.
+    val stale = PaimonStatistics(
+      Array(splitWithRows(500L)),
+      projectedType,
+      fullType,
+      tableStats,
+      statsMatchSnapshot = false)
+    val staleAttrs = stale.catalystColumnStats(Seq(aAttr, bAttr))
+    assert(staleAttrs(aAttr).distinctCount.isEmpty)
+    assert(staleAttrs(aAttr).nullCount.isEmpty)
+    assert(staleAttrs(aAttr).min.isEmpty)
+    assert(staleAttrs(aAttr).max.isEmpty)
+    assert(staleAttrs(aAttr).avgLen.contains(4L))
+    assert(staleAttrs(bAttr).nullCount.isEmpty)
+    assert(staleAttrs(bAttr).avgLen.contains(1L))
 
     // Empty scan drops column stats; unknown row count keeps raw column stats.
     val emptyScan = PaimonStatistics(Array.empty, projectedType, fullType, tableStats)
