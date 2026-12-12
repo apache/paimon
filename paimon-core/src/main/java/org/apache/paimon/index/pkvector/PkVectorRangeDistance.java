@@ -43,14 +43,14 @@ final class PkVectorRangeDistance {
         if (cosine) {
             for (int i = 0; i < queries.length; i++) {
                 this.queries[i] = queries[i].clone();
-                queryNorms[i] = normalize(this.queries[i]);
+                queryNorms[i] = normalize(this.queries[i], true);
             }
         }
     }
 
     void prepare(float[] stored) throws IOException {
         if (cosine) {
-            storedNorm = normalize(stored);
+            storedNorm = normalize(stored, false);
         }
     }
 
@@ -67,9 +67,11 @@ final class PkVectorRangeDistance {
     // IVF-Flat normalizes in float before computing cosine, then measures the rounded
     // vectors' norms again. Dividing the original dot product by the norms can move a hit
     // across an inclusive endpoint.
-    private float normalize(float[] vector) throws IOException {
+    private float normalize(float[] vector, boolean query) throws IOException {
         float norm = (float) Math.sqrt(accumulate(vector, vector, false));
-        if (!Float.isFinite(norm)) {
+        // IVF-Flat rejects overflowing query norms. At index build time, finite stored
+        // components with an overflowing norm are scaled by 1 / +infinity and become zero.
+        if (!Float.isFinite(norm) && (query || !allFinite(vector))) {
             throw new IOException("Non-finite cosine vector norm in range search.");
         }
         if (norm > 0) {
@@ -79,6 +81,15 @@ final class PkVectorRangeDistance {
             }
         }
         return (float) Math.sqrt(accumulate(vector, vector, false));
+    }
+
+    private static boolean allFinite(float[] vector) {
+        for (float value : vector) {
+            if (!Float.isFinite(value)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // Match paimon-vector-index's eight independent float accumulators and scalar tail.

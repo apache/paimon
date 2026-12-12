@@ -521,6 +521,46 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
         return getTableDefault();
     }
 
+    private FileStoreTable createUnindexedPair(String metric, float[] first, float[] second)
+            throws Exception {
+        Schema schema = schema("ivf-flat", metric, first.length).build();
+        schema.options().remove(INDEX);
+        FileStoreTable original = create(schema);
+        write(original, ioManager, row(1, first));
+        write(original, ioManager, row(2, second));
+        compact(original, BinaryRow.EMPTY_ROW, 0, ioManager, true);
+        FileStoreTable table = enableIndex();
+        assertThat(buckets(table).get(0).payloadFiles()).isEmpty();
+        return table;
+    }
+
+    @Test
+    void finiteStoredCosineVectorWithOverflowingNormMatchesIvfFlat() throws Exception {
+        FileStoreTable table =
+                createUnindexedPair("cosine", new float[] {1E20F, 0}, new float[] {1, 0});
+        assertCosineOverflow(table, "detail");
+        compact(table, BinaryRow.EMPTY_ROW, 0, ioManager, true);
+        assertThat(buckets(table).get(0).payloadFiles()).hasSize(1);
+        assertCosineOverflow(table, "fast");
+    }
+
+    private static void assertCosineOverflow(FileStoreTable table, String mode) throws IOException {
+        float[][] query = {{1, 0}};
+        VectorSearchBuilder builder =
+                search(table).withOption("vector-index.search-mode", mode).withLimit(2);
+        PrimaryKeyVectorRangeRead exact = builder.newPrimaryKeyVectorRangeRead(closed(1, 1));
+        assertThat(rows(table, exact, exact.searchTopK(query).get(0)))
+                .containsOnlyKeys(1)
+                .containsEntry(1, 0F);
+        PrimaryKeyVectorRangeRead below =
+                builder.newPrimaryKeyVectorRangeRead(atMost(Math.nextDown(1.0)));
+        assertThat(rows(table, below, below.searchTopK(query).get(0)))
+                .containsOnlyKeys(2)
+                .containsEntry(2, 1F);
+        assertThatThrownBy(() -> exact.searchTopK(new float[][] {{1E20F, 0}}))
+                .isInstanceOf(IOException.class);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"l2", "inner_product", "cosine"})
     void rawAndIvfFlatAgreeAtFloatBoundaries(String metric) throws Exception {
@@ -542,14 +582,7 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
             // Dividing the original dot product by the norms gives 0.29289323.
             bound = 0.29289317F;
         }
-        Schema schema = schema("ivf-flat", metric, query.length).build();
-        schema.options().remove(INDEX);
-        FileStoreTable original = create(schema);
-        write(original, ioManager, row(1, stored));
-        write(original, ioManager, row(2, query));
-        compact(original, BinaryRow.EMPTY_ROW, 0, ioManager, true);
-        FileStoreTable table = enableIndex();
-        assertThat(buckets(table).get(0).payloadFiles()).isEmpty();
+        FileStoreTable table = createUnindexedPair(metric, stored, query);
         assertThat(buckets(table).get(0).dataSplit().dataFiles())
                 .allMatch(PrimaryKeyIndexSourcePolicy::shouldRead);
         float[][] queries = {query};
