@@ -272,6 +272,28 @@ public class RenamingSnapshotCommitTest {
         assertThat(fileIO.exists(snapshotManager.snapshotPath(3L))).isTrue();
     }
 
+    @Test
+    public void testBranchCommitAcceptsMainBaseSnapshotUuid(@TempDir java.nio.file.Path tmp)
+            throws Exception {
+        FileIO fileIO = new LocalFileIO();
+        Path tablePath = new Path(tmp.toUri());
+        SnapshotManager snapshotManager = new SnapshotManager(fileIO, tablePath, null, null, null);
+        SnapshotManager branchManager = snapshotManager.copyWithBranch("branch1");
+
+        Snapshot main1 = createSnapshot(1L);
+        fileIO.writeFile(snapshotManager.snapshotPath(1L), main1.toJson(), true);
+
+        RenamingSnapshotCommit commit = new RenamingSnapshotCommit(snapshotManager, Lock.empty());
+        Snapshot branch2 = createSnapshot(2L);
+        assertThat(commit.commit("stale-base-uuid", branch2, "branch1", Collections.emptyList()))
+                .isFalse();
+        assertThat(fileIO.exists(branchManager.snapshotPath(2L))).isFalse();
+
+        assertThat(commit.commit(main1.uuid(), branch2, "branch1", Collections.emptyList()))
+                .isTrue();
+        assertThat(fileIO.exists(branchManager.snapshotPath(2L))).isTrue();
+    }
+
     private static FileStoreTable createTable(
             FileIO fileIO, Path tablePath, CatalogLockFactory lockFactory) {
         CatalogEnvironment env =

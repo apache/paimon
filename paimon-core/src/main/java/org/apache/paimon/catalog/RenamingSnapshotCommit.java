@@ -23,6 +23,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.partition.PartitionStatistics;
+import org.apache.paimon.utils.BranchManager;
 import org.apache.paimon.utils.SnapshotManager;
 
 import javax.annotation.Nullable;
@@ -99,25 +100,48 @@ public class RenamingSnapshotCommit extends SnapshotCommit {
         if (fileIO.exists(newSnapshotPath)) {
             return false;
         }
-        if (baseSnapshotUuid != null) {
-            if (snapshot.id() <= Snapshot.FIRST_SNAPSHOT_ID) {
-                return false;
-            }
-            Path baseSnapshotPath = targetSnapshotManager.snapshotPath(snapshot.id() - 1);
-            try {
-                if (!fileIO.exists(baseSnapshotPath)) {
-                    return false;
-                }
-                Snapshot currentBase = Snapshot.fromJson(fileIO.readFileUtf8(baseSnapshotPath));
-                if (!baseSnapshotUuid.equals(currentBase.uuid())) {
-                    return false;
-                }
-            } catch (FileNotFoundException e) {
-                return false;
-            }
+        if (baseSnapshotUuid != null
+                && !matchesBaseSnapshot(
+                        targetSnapshotManager, branch, snapshot.id() - 1, baseSnapshotUuid)) {
+            return false;
         }
         // Checking existence may outlast the lease, so check it again before writing.
         ensureValid();
         return callable.call();
+    }
+
+    private boolean matchesBaseSnapshot(
+            SnapshotManager targetSnapshotManager,
+            String branch,
+            long baseSnapshotId,
+            String baseSnapshotUuid)
+            throws IOException {
+        if (baseSnapshotId < Snapshot.FIRST_SNAPSHOT_ID) {
+            return false;
+        }
+        Path baseSnapshotPath = targetSnapshotManager.snapshotPath(baseSnapshotId);
+        if (matchesSnapshotUuid(baseSnapshotPath, baseSnapshotUuid)) {
+            return true;
+        }
+        if (!BranchManager.isMainBranch(branch) && !fileIO.exists(baseSnapshotPath)) {
+            Path mainBaseSnapshotPath =
+                    targetSnapshotManager
+                            .copyWithBranch(Identifier.DEFAULT_MAIN_BRANCH)
+                            .snapshotPath(baseSnapshotId);
+            return matchesSnapshotUuid(mainBaseSnapshotPath, baseSnapshotUuid);
+        }
+        return false;
+    }
+
+    private boolean matchesSnapshotUuid(Path snapshotPath, String expectedUuid) throws IOException {
+        try {
+            if (!fileIO.exists(snapshotPath)) {
+                return false;
+            }
+            Snapshot currentBase = Snapshot.fromJson(fileIO.readFileUtf8(snapshotPath));
+            return expectedUuid.equals(currentBase.uuid());
+        } catch (FileNotFoundException e) {
+            return false;
+        }
     }
 }
