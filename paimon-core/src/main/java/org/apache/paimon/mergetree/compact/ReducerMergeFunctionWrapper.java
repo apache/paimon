@@ -35,6 +35,7 @@ public class ReducerMergeFunctionWrapper implements MergeFunctionWrapper<KeyValu
 
     private KeyValue initialKv;
     private boolean isInitialized;
+    private boolean charKeyBytesPreserved;
 
     public ReducerMergeFunctionWrapper(MergeFunction<KeyValue> mergeFunction) {
         this.mergeFunction = mergeFunction;
@@ -46,11 +47,13 @@ public class ReducerMergeFunctionWrapper implements MergeFunctionWrapper<KeyValu
         initialKv = null;
         mergeFunction.reset();
         isInitialized = false;
+        charKeyBytesPreserved = true;
     }
 
     /** Adds the given {@link KeyValue} to the {@link MergeFunction} helper. */
     @Override
     public void add(KeyValue kv) {
+        charKeyBytesPreserved &= kv.charKeyBytesPreserved();
         if (initialKv == null) {
             initialKv = kv;
         } else {
@@ -69,6 +72,10 @@ public class ReducerMergeFunctionWrapper implements MergeFunctionWrapper<KeyValu
     /** Get current value of the {@link MergeFunction} helper. */
     @Override
     public KeyValue getResult() {
-        return isInitialized ? mergeFunction.getResult() : initialKv;
+        if (!isInitialized) {
+            return initialKv;
+        }
+        KeyValue result = mergeFunction.getResult();
+        return result == null ? null : result.setCharKeyBytesPreserved(charKeyBytesPreserved);
     }
 }

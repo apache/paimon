@@ -20,6 +20,7 @@ package org.apache.paimon.spark
 
 import org.apache.paimon.data.{BinaryString, GenericRow, InternalRow => PaimonInternalRow, JoinedRow}
 import org.apache.paimon.fs.Path
+import org.apache.paimon.io.{DataFileMeta, DataFilePathFactory}
 import org.apache.paimon.reader.{FileRecordIterator, RecordReader, ScoreRecordIterator, ScoreRecordReader}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.{PATH_AND_INDEX_META_COLUMNS, VECTOR_SEARCH_META_COLUMN_NAMES}
@@ -31,6 +32,8 @@ import org.apache.spark.sql.PaimonUtils
 
 import java.io.IOException
 import java.util.concurrent.TimeUnit.NANOSECONDS
+
+import scala.collection.JavaConverters._
 
 case class PaimonRecordReaderIterator(
     reader: RecordReader[PaimonInternalRow],
@@ -64,6 +67,46 @@ case class PaimonRecordReaderIterator(
     }
 
   private val needMetadata = metadataColumns.nonEmpty
+  private val allowMixedCharKeyRows = metadataColumns.exists(
+    column => column.id == PaimonMetadataColumn.CHAR_KEY_BUCKET.id && column.allowMixedCharKeyRows)
+  private lazy val (charKeyFiles, charKeyBucket) = {
+    Splits.underlying(split) match {
+      case dataSplit: DataSplit =>
+        (
+          dataSplit.dataFiles().asScala,
+          GenericRow.of(Int.box(dataSplit.bucket()), dataSplit.totalBuckets()))
+      case chainSplit: ChainSplit =>
+        (chainSplit.dataFiles().asScala, GenericRow.of(Int.box(chainSplit.bucket()), null))
+      case _ => (Seq.empty[DataFileMeta], null)
+    }
+  }
+  private lazy val charKeyPreservingFiles =
+    charKeyFiles.iterator.map(_.fileName()).filter(DataFilePathFactory.preservesCharKeyBytes).toSet
+  private lazy val allCharKeysPreserved =
+    charKeyFiles.forall(file => charKeyPreservingFiles.contains(file.fileName()))
+  private lazy val rawPathsPreservingCharKeys: Set[Path] = Splits.underlying(split) match {
+    case dataSplit: DataSplit =>
+      dataSplit
+        .dataFiles()
+        .asScala
+        .groupBy {
+          file =>
+            if (file.externalPath().isPresent) new Path(file.externalPath().get())
+            else new Path(dataSplit.bucketPath(), file.fileName())
+        }
+        .iterator
+        .collect {
+          case (path, files) if files.forall(f => charKeyPreservingFiles.contains(f.fileName())) =>
+            path
+        }
+        .toSet
+    case _ => Set.empty
+  }
+  // Compaction may have moved a legacy ORC key to Parquet after dropping its trailing spaces.
+  // Require the caller to check that a preserved file key still maps to the original bucket.
+  private lazy val useRowKeyProvenance = allowMixedCharKeyRows && !allCharKeysPreserved &&
+    charKeyPreservingFiles.nonEmpty &&
+    Option(Splits.authResult(split)).forall(_.extractColumnMasking().isEmpty)
   private val needPathAndIndexMetadata =
     metadataColumns.exists(c => PATH_AND_INDEX_META_COLUMNS.contains(c.name))
   private val needVectorSearchMetadata = reader.isInstanceOf[ScoreRecordReader[_]] &&
@@ -78,6 +121,7 @@ case class PaimonRecordReaderIterator(
   private val joinedRow: JoinedRow = JoinedRow.join(null, metadataRow)
 
   private var lastFilePath: Path = _
+  private var batchPreservedCharKeys = false
   // Initialize before readBatch() so the first batch's elapsed time is not reset to zero.
   private var readBatchTimeNs: Long = 0L
   private var currentIterator: RecordReader.RecordIterator[PaimonInternalRow] = readBatch()
@@ -118,8 +162,11 @@ case class PaimonRecordReaderIterator(
     val startTimeNs = System.nanoTime()
 
     val iter = reader.readBatch()
+    batchPreservedCharKeys = false
     iter match {
       case fileRecordIterator: FileRecordIterator[_] =>
+        batchPreservedCharKeys = useRowKeyProvenance &&
+          rawPathsPreservingCharKeys.contains(fileRecordIterator.filePath())
         if (lastFilePath != fileRecordIterator.filePath()) {
           PaimonUtils.setInputFileName(fileRecordIterator.filePath().toString)
           lastFilePath = fileRecordIterator.filePath()
@@ -196,6 +243,10 @@ case class PaimonRecordReaderIterator(
             metadataRow.setField(index, partitionRow.get.replaceRow(dataRow))
           case PaimonMetadataColumn.BUCKET_COLUMN =>
             metadataRow.setField(index, bucketMetadata.get)
+          case _ if metadataColumn.id == PaimonMetadataColumn.CHAR_KEY_BUCKET.id =>
+            val preserved = allCharKeysPreserved || (useRowKeyProvenance &&
+              (batchPreservedCharKeys || iterator.lastRecordPreservedCharKeyBytes()))
+            metadataRow.setField(index, if (preserved) charKeyBucket else null)
         }
     }
   }

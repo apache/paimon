@@ -21,6 +21,7 @@ package org.apache.paimon.spark.catalyst.analysis
 import org.apache.paimon.spark.{SparkTable, SparkTypeUtils}
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.SchemaEvolutionHelper
+import org.apache.paimon.spark.schema.PaimonMetadataColumn.{charKeyBucketColumn, parquetCharPrimaryKeys}
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.FileStoreTable
 
@@ -28,9 +29,10 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, ExprId, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, InsertAction, MergeAction, MergeIntoTable}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{StructField, StructType}
+import org.apache.spark.sql.types.{CharType, DataType, MetadataBuilder, StringType, StructField, StructType, VarcharType}
 
 /**
  * MERGE INTO schema evolution (merge-schema=true). Computes the evolved schema in memory and
@@ -90,24 +92,63 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
       .getOrElse(return None)
 
     val updatedV2Table = v2Table.copy(table = updatedFileStoreTable)
-    val newOutput = buildEvolvedOutput(
+    val (oldData, oldMetadata) = if (parquetCharPrimaryKeys(fileStoreTable).nonEmpty) {
+      val referencedIds =
+        (merge.mergeCondition.references ++ allActions.flatMap(_.references)).map(_.exprId).toSet
+      val (metadata, data) = relation.output.partition(_.isMetadataCol)
+      (data, metadata.filter(attr => referencedIds.contains(attr.exprId)))
+    } else {
+      (relation.output, Nil)
+    }
+    val newData = buildEvolvedOutput(
       SparkTypeUtils.fromPaimonRowType(updatedFileStoreTable.schema().logicalRowType()),
-      relation.output,
+      oldData,
       resolver)
+    val oldBucketName = charKeyBucketColumn(fileStoreTable).name
+    val newBucketName = charKeyBucketColumn(updatedFileStoreTable).name
+    val dataRelation =
+      SparkShimLoader.shim.copyDataSourceV2Relation(relation, updatedV2Table, newData)
+    val newMetadata = oldMetadata.map {
+      case attr if attr.name == oldBucketName && oldBucketName != newBucketName =>
+        // The predicate still references this metadata by expression ID. Give it the name
+        // the evolved scan uses, freeing the old name for the new data column.
+        dataRelation.metadataOutput
+          .find(_.name == newBucketName)
+          .get
+          .withExprId(attr.exprId)
+      case attr if newData.exists(field => resolver(attr.name, field.name)) =>
+        throw new IllegalArgumentException(
+          s"MERGE schema evolution cannot add column '${attr.name}' while the statement reads it as metadata.")
+      case attr => attr
+    }
+    val newOutput = newData ++ newMetadata
     val updatedRelation =
-      SparkShimLoader.shim.copyDataSourceV2Relation(relation, updatedV2Table, newOutput)
+      if (newMetadata.isEmpty) dataRelation
+      else SparkShimLoader.shim.copyDataSourceV2Relation(dataRelation, updatedV2Table, newOutput)
     val updatedTargetTable = merge.targetTable.transform {
       case r: DataSourceV2Relation if r eq relation => updatedRelation
     }
 
     val newAttrs = {
-      val oldNames = relation.output.map(_.name).toSet
-      newOutput.filterNot(a => oldNames.exists(resolver(_, a.name)))
+      val oldNames = oldData.map(_.name).toSet
+      newData.filterNot(a => oldNames.exists(resolver(_, a.name)))
     }
     // Refresh target-side refs to the NEW dataType — `semanticEquals` checks dataType too.
     val newAttrById: Map[ExprId, AttributeReference] = newOutput.map(a => a.exprId -> a).toMap
+    val widenedStrings = oldData.flatMap {
+      attr =>
+        for {
+          originalType <- CharVarcharUtils.getRawType(attr.metadata).filter {
+            case _: CharType | _: VarcharType => true
+            case _ => false
+          }
+          evolved <- newAttrById.get(attr.exprId)
+          if evolved.dataType == StringType && CharVarcharUtils.getRawType(evolved.metadata).isEmpty
+        } yield attr.exprId -> originalType
+    }.toMap
     val refresh = refreshTargetRefs(newAttrById) _
-    val transformOne = transformAction(refresh, newAttrs, merge.sourceTable.output, resolver) _
+    val transformOne =
+      transformAction(refresh, newAttrs, merge.sourceTable.output, widenedStrings, resolver) _
 
     val updatedMerge = SparkShimLoader.shim.createMergeIntoTable(
       updatedTargetTable,
@@ -139,19 +180,31 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
     )
   }
 
-  /** Reuse existing attribute ids; fabricate ones for new fields. */
+  /**
+   * Reuse existing attribute ids; fabricate ones for new fields. As `DataSourceV2Relation.create`
+   * does, CHAR/VARCHAR become STRING with the declared type kept in the metadata, which replaces
+   * the one an existing attribute carries.
+   */
   private def buildEvolvedOutput(
       mergedSparkSchema: StructType,
       oldOutput: Seq[Attribute],
       resolver: Resolver): Seq[AttributeReference] = {
-    mergedSparkSchema.map {
+    CharVarcharUtils.replaceCharVarcharWithStringInSchema(mergedSparkSchema).map {
       field =>
         oldOutput.find(a => resolver(a.name, field.name)) match {
           case Some(existing: AttributeReference) =>
-            existing.copy(dataType = field.dataType, nullable = field.nullable)(
-              exprId = existing.exprId,
-              qualifier = existing.qualifier)
-          case _ => AttributeReference(field.name, field.dataType, field.nullable)()
+            val builder =
+              new MetadataBuilder().withMetadata(
+                CharVarcharUtils.cleanAttrMetadata(existing).metadata)
+            CharVarcharUtils
+              .getRawTypeString(field.metadata)
+              .foreach(builder.putString(PaimonOutputResolver.CHAR_VARCHAR_TYPE_STRING_KEY, _))
+            val metadata = builder.build()
+            existing.copy(
+              dataType = field.dataType,
+              nullable = field.nullable,
+              metadata = metadata)(exprId = existing.exprId, qualifier = existing.qualifier)
+          case _ => AttributeReference(field.name, field.dataType, field.nullable, field.metadata)()
         }
     }
   }
@@ -159,7 +212,10 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
   /** Rewrite target-side `AttributeReference`s to the NEW attribute; source-side refs untouched. */
   private def refreshTargetRefs(newAttrById: Map[ExprId, AttributeReference])(
       expr: Expression): Expression = expr.transformUp {
-    case ar: AttributeReference => newAttrById.getOrElse(ar.exprId, ar)
+    // Keep the reference's qualifier: the relation's attributes have none, and the commands match
+    // references against the qualified target output.
+    case ar: AttributeReference =>
+      newAttrById.get(ar.exprId).map(_.withQualifier(ar.qualifier)).getOrElse(ar)
   }
 
   /**
@@ -170,6 +226,7 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
       refresh: Expression => Expression,
       newAttrs: Seq[AttributeReference],
       sourceOutput: Seq[Attribute],
+      widenedStrings: Map[ExprId, DataType],
       resolver: Resolver)(action: MergeAction): MergeAction = {
     val fromStar = PaimonMergeActionTags.isFromStar(action)
     val sourceExprIds = sourceOutput.map(_.exprId).toSet
@@ -186,6 +243,14 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
                 Assignment(target, refresh(value))
             }
             .getOrElse(Assignment(refresh(key), refresh(value)))
+        case Assignment(key: Attribute, value) if widenedStrings.contains(key.exprId) =>
+          // Spark may have checked the assignment against the old width during resolution.
+          // Drop that outer check so alignment can apply the evolved type's write semantics.
+          val originalType = widenedStrings(key.exprId)
+          val unchecked = value.children.headOption
+            .filter(child => CharVarcharUtils.stringLengthCheck(child, originalType) == value)
+            .getOrElse(value)
+          Assignment(refresh(key), refresh(unchecked))
         case a => Assignment(refresh(a.key), refresh(a.value))
       }
       val fill = newAttrs.filterNot(a => covered.exists(resolver(_, a.name))).map {

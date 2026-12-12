@@ -198,6 +198,12 @@ public class DataFilePathFactory {
         return extension;
     }
 
+    /** Whether the file format stores CHAR key bytes without padding or trimming. */
+    public static boolean preservesCharKeyBytes(String fileName) {
+        String format = formatIdentifier(fileName);
+        return format.equals("parquet") || format.equals("avro");
+    }
+
     public boolean isExternalPath() {
         return externalPathProvider != null;
     }
