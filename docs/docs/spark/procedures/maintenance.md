@@ -63,14 +63,15 @@ detection rejects the stale result. Rerun the call to plan from the latest snaps
 
 Multi-batch compaction defers its automatic snapshot, partition, consumer, and tag time expiration
 until scanning and rewriting end. The call runs deferred expiration after at least one batch
-publishes a snapshot, unless a batch's commit did not return normally: the snapshot can be durable
-while a post-commit callback (for example external catalog publication) fails, and the publisher can
-fail after the snapshot file is already written, so neither a recorded snapshot id nor its absence
-proves the publication completed. In that case expiration is skipped entirely and files referenced
-by the last published version are retained. Snapshot expiration uses the latest snapshot and the
-table's retention settings. If a batch or final cleanup fails, the call reports the error and keeps
-previously committed batches. Automatic tag creation runs after each commit. Other writers or
-separate expiration jobs may still clean up input files or manifests and cause the call to fail.
+publishes a snapshot, unless a batch's commit or subsequent snapshot confirmation fails: the
+snapshot can be durable while a post-commit callback (for example external catalog publication)
+fails, and the publisher can fail after the snapshot file is already written, so neither finding
+our snapshot in the history nor failing to find it proves the publication completed. In that case
+expiration is skipped entirely and files referenced by the last published version are retained.
+Snapshot expiration uses the latest snapshot and the table's retention settings. If a batch or
+final cleanup fails, the call reports the error and keeps previously committed batches. Automatic
+tag creation runs after each commit. Other writers or separate expiration jobs may still clean up
+input files or manifests and cause the call to fail.
 
 ```sql
 SET spark.sql.shuffle.partitions=10; --set the compact parallelism
