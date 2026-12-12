@@ -627,6 +627,18 @@ class HttpClientTest(unittest.TestCase):
                     with self.assertRaises(exception_type):
                         client._execute_request("GET", response.url)
 
+    def test_deadline_post_preserves_timeout(self):
+        client = HttpClient('http://localhost')
+        try:
+            with mock.patch.object(client.session, 'request') as request:
+                with self.assertRaisesRegex(TimeoutError, 'deadline exceeded'):
+                    client.post_with_response_type(
+                        '/commit-lock/release', CommitLockRequest('uuid', 'writer'), None, lambda _: {},
+                        deadline=time.monotonic() - 1)
+                request.assert_not_called()
+        finally:
+            client.session.close()
+
     def test_deadline_post_preserves_truncated_forbidden_response(self):
         with flaky_server([(403, 'truncated', None)], {'x-request-id': 'lease-denied'}) as (uri, received):
             client = HttpClient(uri)

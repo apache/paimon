@@ -362,8 +362,8 @@ class HttpClient(RESTClient):
             if deadline is None or deadline - time.monotonic() > threading.TIMEOUT_MAX:
                 return send()
             return self._send_before_deadline(send, deadline)
-        except RESTException as e:
-            raise e
+        except (RESTException, TimeoutError):
+            raise
         except Exception as e:
             raise RESTException("build request failed.", cause=e)
 
@@ -504,7 +504,9 @@ class HttpClient(RESTClient):
                         # the caller has stopped waiting for this worker.
                         with response:
                             body = bytearray()
-                            for chunk in response.iter_content(chunk_size=1):
+                            # With no practical commit limit, read large grants in blocks.
+                            chunk_size = 8192 if remaining > threading.TIMEOUT_MAX else 1
+                            for chunk in response.iter_content(chunk_size=chunk_size):
                                 if time.monotonic() >= deadline:
                                     raise TimeoutError("REST response deadline exceeded")
                                 body.extend(chunk)
@@ -587,7 +589,7 @@ class HttpClient(RESTClient):
             else:
                 raise RESTException("response body is null.")
 
-        except RESTException as e:
-            raise e
+        except (RESTException, TimeoutError):
+            raise
         except Exception as e:
             raise RESTException("rest exception", cause=e)

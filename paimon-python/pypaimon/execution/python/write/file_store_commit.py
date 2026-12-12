@@ -711,7 +711,7 @@ class FileStoreCommit:
                 logger.warning(f"Failed to clean up temporary files: {cleanup_err}",
                                exc_info=True)
             logger.warning(f"Exception occurs when preparing snapshot: {e}", exc_info=True)
-            raise RuntimeError(f"Failed to prepare snapshot: {e}")
+            raise RuntimeError(f"Failed to prepare snapshot: {e}") from e
 
         # Use SnapshotCommit for atomic commit
         try:

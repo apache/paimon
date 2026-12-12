@@ -26,6 +26,8 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.api.api_response import CommitLockResponse
 from pypaimon.api.resource_paths import ResourcePaths
 from pypaimon.api.rest_api import RESTApi
+from pypaimon.api.rest_exception import (AlreadyExistsException, BadRequestException, ForbiddenException,
+                                         NoSuchResourceException, NotAuthorizedException)
 from pypaimon.catalog.rest.commit_lease import RESTCommitLease
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
@@ -154,6 +156,22 @@ def test_busy_does_not_publish_or_release_another_writers_lease(table):
     catalog.rest_api.release_commit_lock.assert_not_called()
 
 
+@pytest.mark.parametrize('error', [
+    BadRequestException('invalid'), NotAuthorizedException('unauthorized'), ForbiddenException('denied'),
+    NoSuchResourceException('table', 't', 'missing'), AlreadyExistsException('table', 't', 'conflict'),
+])
+def test_explicit_rejection_at_deadline_does_not_release(error):
+    api = Mock()
+    api.acquire_commit_lock.side_effect = error
+    lease = RESTCommitLease(api, 't', 'uuid', 'writer')
+    with patch('pypaimon.catalog.rest.commit_lease.time') as timer:
+        timer.monotonic.side_effect = [0.0, 1.0]
+        with pytest.raises(type(error)) as caught:
+            lease.acquire(deadline=1.0)
+    assert caught.value is error
+    api.release_commit_lock.assert_not_called()
+
+
 def test_renewal_and_release():
     api = Mock()
     renewed = threading.Event()
@@ -172,6 +190,8 @@ def test_renewal_and_release():
     finally:
         lease.close()
     api.release_commit_lock.assert_called_once_with('t', 'uuid', 'writer')
+    with pytest.raises(RuntimeError, match='lease is closed'):
+        lease.check_valid()
 
 
 def test_no_lease_without_opt_in(table):
@@ -498,7 +518,7 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
 def test_renewal_checks_new_deadline(received, valid):
     api = Mock()
     lease = RESTCommitLease(api, 't', 'uuid', 'writer')
-    lease._duration = 0.3
+    lease._lease_millis = 300
     lease._deadline = 0.3
     lease._stop = Mock()
     lease._stop.wait.side_effect = [False, True]
