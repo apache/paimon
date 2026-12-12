@@ -85,6 +85,7 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitPreCallback;
 import org.apache.paimon.tag.TagPeriodHandler;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.BranchManager;
 import org.apache.paimon.utils.DataFilePathFactories;
 import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.FileOperationThreadPool;
@@ -126,6 +127,7 @@ import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.emptyMap;
+import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.manifest.ManifestEntry.nullableRecordCount;
 import static org.apache.paimon.manifest.ManifestEntry.recordCountAdd;
@@ -1554,6 +1556,10 @@ public class FileStoreCommitImpl implements FileStoreCommit {
 
         TableSchema latestSchema =
                 schemaManager.latestOrThrow("Cannot get latest schema for table " + tableName);
+        // A writer opened before ALTER still names directories with the old partition layout.
+        // Reject that commit before a snapshot is published, so the table stays readable.
+        rejectStalePartitionLayout(latestSchema, deltaFiles);
+        rejectStalePartitionLayout(latestSchema, changelogFiles);
         Long currentWatermark = latestSnapshot == null ? null : latestSnapshot.watermark();
         if (watermark != null && (currentWatermark == null || watermark > currentWatermark)) {
             TagPeriodHandler.validateWatermark(options, watermark);
@@ -2302,6 +2308,77 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         IOUtils.closeAllQuietly(commitPreCallbacks);
         IOUtils.closeAllQuietly(commitCallbacks);
         IOUtils.closeQuietly(snapshotCommit);
+    }
+
+    /**
+     * ADD files record the schema id of the writer that produced them. Partition directories are
+     * named from that schema, while readers rebuild the path from the latest schema. Publishing the
+     * commit would make those files unreadable.
+     */
+    private void rejectStalePartitionLayout(TableSchema latestSchema, List<ManifestEntry> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return;
+        }
+        CoreOptions latestLayout = CoreOptions.fromMap(latestSchema.options());
+        Map<Long, TableSchema> schemas = new HashMap<>();
+        schemas.put(latestSchema.id(), latestSchema);
+        for (ManifestEntry entry : entries) {
+            if (entry.kind() != FileKind.ADD) {
+                continue;
+            }
+            long schemaId = entry.file().schemaId();
+            if (schemaId == latestSchema.id()) {
+                continue;
+            }
+            TableSchema fileSchema =
+                    resolveSchemaForPartitionLayout(schemaId, latestSchema, schemas);
+            if (fileSchema == null) {
+                continue;
+            }
+            CoreOptions writtenLayout = CoreOptions.fromMap(fileSchema.options());
+            if (!writtenLayout.partitionDefaultName().equals(latestLayout.partitionDefaultName())
+                    || writtenLayout.legacyPartitionName() != latestLayout.legacyPartitionName()) {
+                throw new IllegalStateException(
+                        String.format(
+                                "Cannot commit files written with partition layout partition.default-name=%s, partition.legacy-name=%s after it changed to partition.default-name=%s, partition.legacy-name=%s.",
+                                writtenLayout.partitionDefaultName(),
+                                writtenLayout.legacyPartitionName(),
+                                latestLayout.partitionDefaultName(),
+                                latestLayout.legacyPartitionName()));
+            }
+        }
+    }
+
+    /**
+     * Branch tables may reuse schema ids published on main; commits and tests may stamp a schema id
+     * before its schema file is visible. The fence applies only when the file schema can be
+     * resolved.
+     */
+    @Nullable
+    private TableSchema resolveSchemaForPartitionLayout(
+            long schemaId, TableSchema latestSchema, Map<Long, TableSchema> schemas) {
+        if (schemaId == latestSchema.id()) {
+            return latestSchema;
+        }
+        TableSchema cached = schemas.get(schemaId);
+        if (cached != null) {
+            return cached;
+        }
+        if (schemaManager.schemaExists(schemaId)) {
+            TableSchema fileSchema = schemaManager.schema(schemaId);
+            schemas.put(schemaId, fileSchema);
+            return fileSchema;
+        }
+        String branch = options.branch();
+        if (!BranchManager.isMainBranch(branch)) {
+            SchemaManager main = schemaManager.copyWithBranch(DEFAULT_MAIN_BRANCH);
+            if (main.schemaExists(schemaId)) {
+                TableSchema fileSchema = main.schema(schemaId);
+                schemas.put(schemaId, fileSchema);
+                return fileSchema;
+            }
+        }
+        return null;
     }
 
     /**

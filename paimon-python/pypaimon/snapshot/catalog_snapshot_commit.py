@@ -23,6 +23,7 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import (PartitionStatistics,
                                                SnapshotCommit)
+from pypaimon.snapshot.table_publication_lock import publication_lock
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,23 @@ class CatalogSnapshotCommit(SnapshotCommit):
         self.catalog = catalog
         self.identifier = identifier
         self.uuid = uuid
+        table_path = getattr(catalog, "get_table_path", lambda _id: None)(identifier)
+        file_io = getattr(catalog, "file_io", None)
+        if table_path is None or file_io is None:
+            self._lock = None
+        else:
+            self._lock = publication_lock(
+                file_io, table_path, identifier.get_branch_name_or_default())
+
+    def __enter__(self):
+        if self._lock is not None:
+            self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._lock is not None:
+            self._lock.release()
+        return False
 
     def commit(
             self,

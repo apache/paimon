@@ -26,6 +26,7 @@ from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import (PartitionStatistics,
                                                SnapshotCommit)
 from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.snapshot.table_publication_lock import publication_lock
 
 
 class RenamingSnapshotCommit(SnapshotCommit):
@@ -46,6 +47,16 @@ class RenamingSnapshotCommit(SnapshotCommit):
         """
         self.snapshot_manager = snapshot_manager
         self.file_io: FileIO = snapshot_manager.file_io
+        self._lock = publication_lock(
+            self.file_io, snapshot_manager.table_path, snapshot_manager.branch)
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._lock.release()
+        return False
 
     def commit(
             self,

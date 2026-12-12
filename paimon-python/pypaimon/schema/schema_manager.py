@@ -327,6 +327,155 @@ def _normalize_key_list(value: str) -> List[str]:
     return [s.strip() for s in value.split(',') if s.strip()]
 
 
+_PARTITION_LAYOUT_KEYS = ("partition.default-name", "partition.legacy-name")
+
+
+def _partition_option_value(key, stored):
+    """Effective value of one partition-layout option. An omitted value is the default.
+
+    Unparsable booleans are false, matching Boolean.parseBoolean, so a rejected
+    alter does not fail while the value is being compared.
+    """
+    if key == CoreOptions.PARTITION_DEFAULT_NAME.key():
+        if stored is None:
+            return CoreOptions.PARTITION_DEFAULT_NAME.default_value()
+        return _option_text(stored)
+    if key == CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key():
+        if stored is None:
+            return CoreOptions.PARTITION_GENERATE_LEGACY_NAME.default_value()
+        return _option_bool(stored)
+    return None
+
+
+def _legacy_name_token(stored):
+    """Declared default when omitted. Unrecognized text stays text, so it is not the default."""
+    if stored is None:
+        return CoreOptions.PARTITION_GENERATE_LEGACY_NAME.default_value()
+    try:
+        return OptionsUtils.convert_to_boolean(stored)
+    except ValueError:
+        return stored
+
+
+def _same_effective_partition_option(key, old_value, new_value) -> bool:
+    if key == CoreOptions.PARTITION_DEFAULT_NAME.key():
+        return _partition_option_value(key, old_value) == _partition_option_value(key, new_value)
+    if key == CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key():
+        return _legacy_name_token(old_value) == _legacy_name_token(new_value)
+    return False
+
+
+def _partition_layout_would_change(old_options, changes) -> bool:
+    """True when the batch would change effective partition directory layout."""
+    for change in changes:
+        if isinstance(change, SetOption) and change.key in _PARTITION_LAYOUT_KEYS:
+            old_value = old_options.get(change.key)
+            if (_option_text(old_value) == _option_text(change.value)
+                    or _same_effective_partition_option(
+                        change.key, old_value, change.value)):
+                continue
+            return True
+        if isinstance(change, RemoveOption) and change.key in _PARTITION_LAYOUT_KEYS:
+            if change.key not in old_options:
+                continue
+            old_value = old_options.get(change.key)
+            if _same_effective_partition_option(change.key, old_value, None):
+                continue
+            return True
+    return False
+
+
+def _guard_partition_layout_without_cross_process_lock(
+        file_io: FileIO, table_path: str, old_options, changes, has_snapshots) -> None:
+    if not _partition_layout_would_change(old_options, changes):
+        return
+    from pypaimon.snapshot.table_publication_lock import (
+        cross_process_publication_lock_available,
+    )
+
+    if cross_process_publication_lock_available(file_io, table_path):
+        return
+    if has_snapshots():
+        return
+    raise NotImplementedError(
+        "Cannot change partition layout options on a table without a published "
+        "snapshot when the table FileIO does not support a cross-process "
+        "publication lock (for example oss://, s3://, or hdfs://). Publish "
+        "data first, or use a catalog that provides distributed locking.")
+
+
+def _partition_layout(options) -> tuple:
+    options = options or {}
+    return (
+        _partition_option_value(
+            CoreOptions.PARTITION_DEFAULT_NAME.key(),
+            options.get(CoreOptions.PARTITION_DEFAULT_NAME.key())),
+        _partition_option_value(
+            CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key(),
+            options.get(CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key())),
+    )
+
+
+def _table_schema_from_options(base_schema: TableSchema, options) -> TableSchema:
+    return TableSchema(
+        base_schema.version,
+        base_schema.id,
+        base_schema.fields,
+        base_schema.highest_field_id,
+        base_schema.partition_keys,
+        base_schema.primary_keys,
+        dict(options),
+        base_schema.comment,
+        base_schema.time_millis,
+    )
+
+
+def _partition_directory_path(path_factory, partition_values) -> str:
+    relative = path_factory.relative_bucket_path(
+        tuple(partition_values), 0, canonical_partition=True)
+    bucket = "/" + path_factory.BUCKET_PATH_PREFIX
+    if bucket in relative:
+        relative = relative.rsplit(bucket, 1)[0]
+    elif relative.startswith(path_factory.BUCKET_PATH_PREFIX):
+        return ""
+    return relative.rstrip("/")
+
+
+def _legacy_affects_partition_paths(table_schema: TableSchema) -> bool:
+    from pypaimon.schema.data_types import AtomicType
+    for key in table_schema.partition_keys:
+        field = next((f for f in table_schema.fields if f.name == key), None)
+        if field is None:
+            continue
+        type_root = field.type.type if isinstance(field.type, AtomicType) else ""
+        if type_root in ("DATE", "TIME", "TIMESTAMP", "TIMESTAMP_LTZ", "TIMESTAMP_NTZ"):
+            return True
+    return False
+
+
+def _entry_matches_proposed_partition_layout(
+        scan_table, entry, file_schema, proposed_schema) -> bool:
+    written_layout = _partition_layout(file_schema.options)
+    proposed_layout = _partition_layout(proposed_schema.options)
+    if written_layout == proposed_layout:
+        return True
+    from pypaimon.table.file_store_table import FileStoreTable
+    partition = tuple(entry.partition.values)
+    written_table = FileStoreTable(
+        scan_table.file_io, scan_table.identifier, scan_table.table_path, file_schema)
+    proposed_table = FileStoreTable(
+        scan_table.file_io, scan_table.identifier, scan_table.table_path, proposed_schema)
+    written_path = _partition_directory_path(written_table.path_factory(), partition)
+    proposed_path = _partition_directory_path(proposed_table.path_factory(), partition)
+    if written_path != proposed_path:
+        return False
+    if written_layout[0] != proposed_layout[0]:
+        return True
+    if written_layout[1] != proposed_layout[1]:
+        return _legacy_affects_partition_paths(file_schema)
+    return False
+
+
 def _is_unchanged_normalized_key(key, old_value, new_value, old_table_schema) -> bool:
     """Values whose canonical home is outside the options map (or the implicit
     default) are not a change when replayed. Mirrors the Java SchemaManager's
@@ -336,6 +485,10 @@ def _is_unchanged_normalized_key(key, old_value, new_value, old_table_schema) ->
     if key == "type":
         effective_old = CoreOptions.TYPE.default_value() if old_value is None else old_value
         return new_value.lower() == effective_old.lower()
+    if key in _PARTITION_LAYOUT_KEYS:
+        # An omitted option is the declared default. Restating that default does
+        # not change the directory layout.
+        return _same_effective_partition_option(key, old_value, new_value)
     if old_value is not None:
         return False
     if key == "primary-key":
@@ -1230,6 +1383,87 @@ class SchemaManager:
             except Exception as e:
                 raise RuntimeError(f"Failed to commit schema changes: {e}") from e
 
+    def _allow_partition_layout_restore(self, old_options, changes, has_snapshots) -> bool:
+        """True when a layout change only restores the name every live file already uses."""
+        if not _partition_layout_would_change(old_options, changes) or not has_snapshots():
+            return False
+        proposed = dict(old_options)
+        for change in changes:
+            if isinstance(change, SetOption) and change.key in _PARTITION_LAYOUT_KEYS:
+                old_value = old_options.get(change.key)
+                if (_option_text(old_value) == _option_text(change.value)
+                        or _same_effective_partition_option(
+                            change.key, old_value, change.value)):
+                    continue
+                proposed[change.key] = change.value
+            elif isinstance(change, RemoveOption) and change.key in _PARTITION_LAYOUT_KEYS:
+                if change.key not in old_options:
+                    continue
+                old_value = old_options.get(change.key)
+                if _same_effective_partition_option(change.key, old_value, None):
+                    continue
+                proposed.pop(change.key, None)
+        return self._live_files_use_partition_layout(proposed)
+
+    def _live_files_use_partition_layout(self, proposed_options) -> bool:
+        """True when every retained data file is readable under ``proposed_options``.
+
+        Compares rendered partition directories, not only stored option values, and
+        walks every snapshot so tagged history stays readable after a repair.
+        """
+        from pypaimon.common.identifier import Identifier
+        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+        from pypaimon.manifest.manifest_list_manager import ManifestListManager
+        from pypaimon.manifest.schema.file_entry import FileEntry
+        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.table.file_store_table import FileStoreTable
+
+        from pypaimon.tag.tag_manager import TagManager
+
+        snapshot_manager = SnapshotManager(
+            self.file_io, self.table_path, self.branch)
+        tag_manager = TagManager(self.file_io, self.table_path, self.branch)
+        snapshots_by_id = {}
+        for snapshot in snapshot_manager.list_snapshots():
+            snapshots_by_id[snapshot.id] = snapshot
+        for tag_name in tag_manager.list_tags():
+            tag = tag_manager.get(tag_name)
+            if tag is not None:
+                snapshots_by_id.setdefault(tag.id, tag)
+        if not snapshots_by_id:
+            return False
+        current = self.latest()
+        if current is None:
+            return False
+        proposed_schema = _table_schema_from_options(current, proposed_options)
+        table = FileStoreTable(
+            self.file_io,
+            Identifier("unknown", "table", branch=self.branch),
+            self.table_path,
+            current)
+        schemas = {}
+        saw_file = False
+        for snapshot in snapshots_by_id.values():
+            manifests = ManifestListManager(table).read_all(snapshot)
+            entries = FileEntry.merge_entries(
+                ManifestFileManager(table).read_entries_parallel(
+                    manifests, drop_stats=True))
+            for entry in entries:
+                if entry.kind != 0:
+                    continue
+                saw_file = True
+                schema_id = entry.file.schema_id
+                file_schema = schemas.get(schema_id)
+                if file_schema is None:
+                    file_schema = self.get_schema(schema_id)
+                    if file_schema is None:
+                        return False
+                    schemas[schema_id] = file_schema
+                if not _entry_matches_proposed_partition_layout(
+                        table, entry, file_schema, proposed_schema):
+                    return False
+        return saw_file
+
     def _generate_table_schema(
         self, old_table_schema: TableSchema, changes: List[SchemaChange]
     ) -> TableSchema:
@@ -1274,6 +1508,10 @@ class SchemaManager:
                 ).get_latest_snapshot() is not None
             return has_snapshots
 
+        allow_layout = self._allow_partition_layout_restore(
+            old_options, changes, _has_snapshots)
+        _guard_partition_layout_without_cross_process_lock(
+            self.file_io, self.table_path, old_options, changes, _has_snapshots)
         for change in changes:
             if isinstance(change, SetOption):
                 # compare against the accumulated options so repeated changes to
@@ -1289,7 +1527,8 @@ class SchemaManager:
                 # data -- reject independently of the snapshot check
                 if change.key == "type":
                     raise NotImplementedError(f"Change '{change.key}' is not supported yet.")
-                if _has_snapshots():
+                if _has_snapshots() and not (
+                        allow_layout and change.key in _PARTITION_LAYOUT_KEYS):
                     # Like Java, checks compare with the table's options before the batch.
                     _check_alter_table_option(
                         old_options, change.key, old_options.get(change.key), change.value)
@@ -1300,7 +1539,15 @@ class SchemaManager:
             elif isinstance(change, RemoveOption):
                 if change.key == "type":
                     raise NotImplementedError(f"Change '{change.key}' is not supported yet.")
-                if _has_snapshots():
+                # Dropping a stored value that already equals the declared default does
+                # not rename directories. An unset key is still rejected once data exists.
+                reset_keeps_layout = (
+                    change.key in _PARTITION_LAYOUT_KEYS
+                    and change.key in old_options
+                    and _same_effective_partition_option(
+                        change.key, old_options.get(change.key), None))
+                if _has_snapshots() and not reset_keeps_layout and not (
+                        allow_layout and change.key in _PARTITION_LAYOUT_KEYS):
                     _check_reset_table_option(old_options, change.key)
                 new_options.pop(change.key, None)
             elif isinstance(change, UpdateComment):
