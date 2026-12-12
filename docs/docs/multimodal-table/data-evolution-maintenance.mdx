@@ -159,7 +159,14 @@ Selection uses these existing options:
 - `compaction.min.file-num` triggers selection when a group reaches that file
   count. Above the threshold, the planner selects enough newest files to reduce
   the count toward the threshold. A single selected file is left unchanged.
-  BLOB groups retain their existing two-file trigger.
+  Data Evolution normal-file batches can also trigger compaction below this
+  count when two or more files have a combined weighted size greater than
+  `target-file-size`. Each file contributes at least
+  `source.split.open-file-cost` to the weighted size. Such batches use a
+  two-file minimum for incremental selection and still apply the size-ratio and
+  amplification checks.
+  BLOB groups retain their existing two-file trigger, and VECTOR groups retain
+  the configured minimum count.
 - `compaction.size-ratio` is the percentage allowance when comparing the
   selected files' accumulated size with the next older version's size. A much
   larger older version stops size-based selection.
@@ -235,8 +242,33 @@ Every BLOB or VECTOR file must remain fully contained in a single normal file's
 row-ID range. An estimated cut inside a dedicated file moves to the end of its range,
 including any overlapping ranges from different columns or versions and ranges produced
 by dedicated compaction in the same batch. Output files may therefore exceed
-`target-file-size`. If these ranges prevent any split, file size alone does not trigger a compaction task. Normal
-merging based on `compaction.min.file-num` remains available.
+`target-file-size`. If these ranges prevent any split, a single large file is
+left unchanged. Multiple normal files can still merge when their count reaches
+`compaction.min.file-num` or their combined weighted size exceeds `target-file-size`.
+With splitting enabled, a size-triggered merge of distinct normal ranges without
+overlapping column versions must reduce the file count. The planner works at whole
+input-file (or column-version group) boundaries and bounds each merged output by the
+sum of the participating whole-file bytes instead of prorating bytes by row count.
+Merged outputs aim at `target-file-size` but may exceed it in order to reduce the file
+count. The planner places at most
+`min(2 × target-file-size, 0.8 × large-file-ratio × target-file-size)` of input file bytes
+into one planned output, and its ceiling is never below `target-file-size`. This leaves a
+20% gap below the large-file split threshold when the threshold is at least 1.25× the
+target (a smaller `large-file-ratio` leaves a smaller gap). The gap
+absorbs typical physical size changes from re-encoding merged rows, so merge and split
+normally do not alternate across invocations. This is a known limitation rather than a hard
+guarantee: the planner can only bound the input file bytes, while re-encoding may change
+the physical size of the merged file. An output that grows by more than about 25% can still
+be selected by the split trigger on a later run. A strict guarantee would require persisting
+the provenance of merged files so that the split trigger can skip them, which this change
+does not implement. Consolidating several column versions of the
+same row range is exempt from this size bound: it is planned even when the merged file
+exceeds the large-file split threshold, because it always reduces the file count. Such a
+file may still be split into row sub-ranges by the split trigger on a later run when its
+row range is splittable; when the range is protected by a BLOB or VECTOR file and cannot
+be split, it stays as a single large file. These merge checks only apply to
+batches selected by the size trigger below `compaction.min.file-num`; batches selected by
+file count or by large-file splitting keep their existing behavior.
 
 ### Materialize Deletion Vectors
 
