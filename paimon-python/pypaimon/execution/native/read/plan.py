@@ -187,6 +187,10 @@ class NativeTableScan:
 
     def plan_files(self, skip_level0, only_read_real_buckets):
         """Plan complete file metadata before query result transformations."""
+        # plan_files() skips the query-result transformations, but it must
+        # still honor scan selectors that change which files are visible.
+        if not self._native_plan_supported():
+            return None
         try:
             request = self._scan._scan_request()
             builder = native_builder._configure_native_read_builder(
@@ -266,9 +270,10 @@ class NativeTableScan:
                 and not scan.table.trimmed_primary_keys:
             return False
         options = scan.table.options.options
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        unsupported_scan_keys = set(SCAN_KEYS) - _NATIVE_TIME_TRAVEL_OPTIONS
-        # Snapshot/tag ranges and explicit incremental modes use the Python scanner.
+        from pypaimon.snapshot.time_travel_util import READ_VIEW_KEYS
+        unsupported_scan_keys = set(READ_VIEW_KEYS) - _NATIVE_TIME_TRAVEL_OPTIONS
+        # File-creation-time filtering and explicit incremental modes use the
+        # Python scanner.
         unsupported_scan_keys.update((
             CoreOptions.INCREMENTAL_BETWEEN.key(), CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE.key(),
             CoreOptions.INCREMENTAL_TO_AUTO_TAG.key(),

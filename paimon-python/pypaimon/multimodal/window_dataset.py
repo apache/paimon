@@ -45,7 +45,7 @@ from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.schema.data_types import (
     is_array_blob_type, is_blob_file_type, is_map_blob_type,
 )
-from pypaimon.snapshot.time_travel_util import SCAN_KEYS, TimeTravelUtil
+from pypaimon.snapshot.time_travel_util import READ_VIEW_KEYS, TimeTravelUtil
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
@@ -856,12 +856,8 @@ def _pin_table(table, snapshot_id):
     tag_name = table.options.scan_tag_name()
     if tag_name is not None:
         _require_tag_snapshot(table, tag_name, snapshot_id)
-    scan_keys = set(SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS)
-    scan_keys.update(option.key() for option in (
-        CoreOptions.SCAN_MODE,
-        CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS,
-        CoreOptions.SCAN_CREATION_TIME_MILLIS,
-    ))
+    scan_keys = set(READ_VIEW_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS)
+    scan_keys.add(CoreOptions.SCAN_MODE.key())
     if tag_name is not None:
         scan_keys.discard(CoreOptions.SCAN_TAG_NAME.key())
     options = {

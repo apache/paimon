@@ -34,6 +34,14 @@ SCAN_KEYS = [
     CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
 ]
 
+# Scan options that select a non-default read view but are not point-in-time
+# selectors: TimeTravelUtil cannot resolve them to a single snapshot. Callers
+# that only need to detect a selected read view should use this combined set.
+READ_VIEW_KEYS = SCAN_KEYS + [
+    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
+    CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
+]
+
 
 def _parse_timestamp_to_millis(timestamp_str: str) -> int:
     """Parse a timestamp string to milliseconds since epoch using local timezone.
