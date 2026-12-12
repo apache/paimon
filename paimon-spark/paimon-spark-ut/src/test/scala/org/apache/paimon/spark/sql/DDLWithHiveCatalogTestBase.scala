@@ -21,6 +21,7 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.fs.Path
 import org.apache.paimon.spark.PaimonHiveTestBase
 import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.utils.ExceptionUtils
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{AnalysisException, Row}
@@ -1063,6 +1064,88 @@ abstract class DDLWithHiveCatalogTestBase extends PaimonHiveTestBase {
           (key, value)
       }
       .toMap
+  }
+
+  test(
+    "Paimon DDL with hive catalog: RTAS reading a system table in another case keeps the table") {
+    spark.sql(s"USE $paimonHiveCatalogName")
+    withDatabase("paimon_db") {
+      spark.sql("CREATE DATABASE paimon_db")
+      withTable("paimon_db.q", "paimon_db.src") {
+        spark.sql("CREATE TABLE paimon_db.src (id INT, dt STRING) USING paimon")
+        spark.sql("INSERT INTO paimon_db.src VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        spark.sql("CREATE TABLE paimon_db.q (id INT, dt STRING) USING paimon PARTITIONED BY (dt)")
+        spark.sql("INSERT INTO paimon_db.q VALUES (1, 'a'), (2, 'b')")
+
+        // The Hive catalog is case-insensitive, so `Q$snapshots` is a system table of `q`.
+        val e = intercept[Exception] {
+          spark.sql(
+            "REPLACE TABLE paimon_db.q AS SELECT * FROM paimon_db.src " +
+              "WHERE id <= (SELECT count(*) FROM paimon_db.`Q$snapshots`)")
+        }
+        assert(
+          ExceptionUtils
+            .findThrowableWithMessage(e, "requires a non-atomic drop-and-create")
+            .isPresent,
+          ExceptionUtils.stringifyException(e))
+
+        checkAnswer(
+          spark.sql("SELECT * FROM paimon_db.q ORDER BY id"),
+          Row(1, "a") :: Row(2, "b") :: Nil)
+      }
+    }
+  }
+
+  test(
+    "Paimon DDL with hive catalog: RTAS reading a cached system table at another path keeps it") {
+    spark.sql(s"USE $paimonHiveCatalogName")
+    withTempDir {
+      dir =>
+        withDatabase("paimon_db") {
+          spark.sql("CREATE DATABASE paimon_db")
+          withTable("paimon_db.q", "paimon_db.src") {
+            spark.sql("CREATE TABLE paimon_db.src (id INT, dt STRING) USING paimon")
+            spark.sql("INSERT INTO paimon_db.src VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            // Its directory, which names system tables such as `q$snapshots`, is not `q`.
+            spark.sql(
+              "CREATE TABLE paimon_db.q (id INT, dt STRING) USING paimon PARTITIONED BY (dt) " +
+                s"LOCATION '${dir.getCanonicalPath}/q_dir'")
+            spark.sql("INSERT INTO paimon_db.q VALUES (7, 'a'), (8, 'b')")
+
+            withTempView("s") {
+              // A view of a cached DataFrame keeps its plan, so Spark 3.2 and 3.3 use the cache.
+              val cached =
+                spark.table("paimon_db.`q$snapshots`").select("snapshot_id").cache()
+              cached.createOrReplaceTempView("s")
+              try {
+                val inPlace =
+                  if (gteqSpark3_4) "through q$snapshots, which is read after"
+                  else "through a cached plan, which is read after"
+                for (
+                  (partitioning, reason) <- Seq(
+                    "" -> "requires a non-atomic drop-and-create",
+                    "PARTITIONED BY (dt)" -> inPlace)
+                ) {
+                  val e = intercept[Exception] {
+                    spark.sql(
+                      s"REPLACE TABLE paimon_db.q $partitioning AS SELECT * FROM paimon_db.src " +
+                        "WHERE id <= (SELECT count(*) FROM s)")
+                  }
+                  assert(
+                    ExceptionUtils.findThrowableWithMessage(e, reason).isPresent,
+                    ExceptionUtils.stringifyException(e))
+                }
+              } finally {
+                cached.unpersist()
+              }
+            }
+
+            checkAnswer(
+              spark.sql("SELECT * FROM paimon_db.q ORDER BY id"),
+              Row(7, "a") :: Row(8, "b") :: Nil)
+          }
+        }
+    }
   }
 
   def getTableLocation(tblName: String): String = {
