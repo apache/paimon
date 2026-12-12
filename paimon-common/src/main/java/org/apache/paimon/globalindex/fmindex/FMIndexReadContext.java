@@ -23,10 +23,14 @@ import org.apache.paimon.fs.cache.CachingSeekableInputStream;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 /** Shared bounded LRU and read-concurrency guard for FM blocks. */
 final class FMIndexReadContext {
@@ -103,10 +107,15 @@ final class FMIndexReadContext {
         }
     }
 
+    interface Loader<T> {
+        T load() throws IOException;
+    }
+
     static final class DecodedCache {
         private final long budget;
         private final LinkedHashMap<Object, CacheEntry> entries =
                 new LinkedHashMap<>(32, 0.75f, true);
+        private final Map<Object, LoadGate> pending = new HashMap<>();
         private long cachedBytes;
 
         private DecodedCache(long budget) {
@@ -123,8 +132,40 @@ final class FMIndexReadContext {
             return entry == null ? null : type.cast(entry.value);
         }
 
-        // Concurrent cold readers may finish validation at the same time. Use the first
-        // directory so all of them look up blocks with the same BlockInfo identities.
+        private static final class LoadGate {
+            int users;
+        }
+
+        // Share cold initialization by partition. Never hold the LRU monitor during I/O.
+        <T> T getOrLoad(Object key, Class<T> type, Loader<T> loader, ToLongFunction<T> weight)
+                throws IOException {
+            LoadGate gate;
+            synchronized (this) {
+                T hit = get(key, type);
+                if (hit != null) {
+                    return hit;
+                }
+                gate = pending.computeIfAbsent(key, ignored -> new LoadGate());
+                gate.users++;
+            }
+            try {
+                synchronized (gate) {
+                    T hit = get(key, type);
+                    if (hit != null) {
+                        return hit;
+                    }
+                    T value = loader.load();
+                    return putIfAbsent(key, type, value, weight.applyAsLong(value));
+                }
+            } finally {
+                synchronized (this) {
+                    if (--gate.users == 0) {
+                        pending.remove(key);
+                    }
+                }
+            }
+        }
+
         synchronized <T> T putIfAbsent(Object key, Class<T> type, T value, long retainedBytes) {
             if (retainedBytes > budget) {
                 return value;
@@ -135,16 +176,46 @@ final class FMIndexReadContext {
             }
             cachedBytes += retainedBytes;
             while (cachedBytes > budget) {
-                Map.Entry<Object, CacheEntry> eldest = entries.entrySet().iterator().next();
-                cachedBytes -= eldest.getValue().retainedBytes;
-                entries.remove(eldest.getKey());
+                CacheEntry eldest = entries.remove(entries.keySet().iterator().next());
+                cachedBytes -= eldest.retainedBytes;
+                eldest.value = null;
             }
             return value;
         }
     }
 
+    /**
+     * Per-locate hints avoid locking the shared LRU on each LF step. Eviction clears the payload
+     * even if a reader still holds the entry.
+     */
+    static final class LocateBlocks {
+        private final DecodedCache cache;
+        private final Map<FMIndexFile.BlockInfo, CacheEntry> seen = new IdentityHashMap<>();
+
+        LocateBlocks(DecodedCache cache) {
+            this.cache = cache;
+        }
+
+        @Nullable
+        <T> T get(FMIndexFile.BlockInfo key, Class<T> type) {
+            CacheEntry entry = seen.get(key);
+            Object value = entry == null ? null : entry.value;
+            if (value == null) {
+                synchronized (cache) {
+                    entry = cache.entries.get(key);
+                    if (entry == null) {
+                        return null;
+                    }
+                    seen.put(key, entry);
+                    value = entry.value;
+                }
+            }
+            return type.cast(value);
+        }
+    }
+
     private static final class CacheEntry {
-        private final Object value;
+        @Nullable private volatile Object value;
         private final long retainedBytes;
 
         private CacheEntry(Object value, long retainedBytes) {

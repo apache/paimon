@@ -68,6 +68,10 @@ import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -712,6 +716,101 @@ public class FMGlobalIndexTest {
             assertThat(reader.visitContains(fieldRef, str("ana")).join()).isEmpty();
         }
         assertThat(reads.get()).isPositive();
+    }
+
+    @Test
+    public void testOpenReaderRejectsChangedDiskVersion() throws Exception {
+        List<GlobalIndexIOMeta> files = writeData(Collections.singletonList(str("banana")), 0);
+        GlobalIndexIOMeta file = files.get(0);
+        fileIO =
+                new CachingFileIO(
+                        fileIO,
+                        new LocalDiskCacheManager(
+                                tempPath.resolve("cache").toString(), 1 << 20, 4096),
+                        EnumSet.of(FileType.FILE_INDEX));
+        try (GlobalIndexReader reader = createReader(files, 1)) {
+            assertRows(reader.visitContains(fieldRef, str("ana")).join(), 0L);
+            java.nio.file.Path path = java.nio.file.Paths.get(file.filePath().toUri());
+            long version = Files.getLastModifiedTime(path).toMillis();
+            corruptByte(file, file.fileSize() - 1);
+            Files.setLastModifiedTime(path, FileTime.fromMillis(version + 5000));
+            assertThatThrownBy(() -> reader.visitContains(fieldRef, str("ana")).join())
+                    .isInstanceOf(CompletionException.class)
+                    .hasMessageContaining("changed");
+        }
+    }
+
+    @Test
+    public void testConcurrentIndexersShareColdReads() throws Exception {
+        List<GlobalIndexIOMeta> files =
+                writeData(Arrays.asList(str("banana"), null, str("cabana")), 0);
+        AtomicInteger reads = new AtomicInteger();
+        LocalDiskCacheManager disk =
+                new LocalDiskCacheManager(tempPath.resolve("cache").toString(), 1 << 20, 4096) {
+                    @Override
+                    public byte[] getBlock(String path, int index) {
+                        reads.incrementAndGet();
+                        return super.getBlock(path, index);
+                    }
+                };
+        Options options = new Options();
+        options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
+        ExecutorService workers = Executors.newFixedThreadPool(8);
+        List<Integer> counts = new ArrayList<>();
+        try {
+            for (int scans : new int[] {1, 8}) {
+                FileIO io = new CachingFileIO(fileIO, disk, EnumSet.of(FileType.FILE_INDEX));
+                CyclicBarrier start = new CyclicBarrier(scans);
+                List<Future<Void>> tasks = new ArrayList<>();
+                for (int i = 0; i < scans; i++) {
+                    tasks.add(
+                            workers.submit(
+                                    () -> {
+                                        FMGlobalIndexer fm =
+                                                new FMGlobalIndexer(dataField, options);
+                                        try (GlobalIndexReader reader =
+                                                fm.createReader(
+                                                        meta -> io.newInputStream(meta.filePath()),
+                                                        files,
+                                                        3,
+                                                        null,
+                                                        newDirectExecutorService())) {
+                                            start.await(10, TimeUnit.SECONDS);
+                                            assertRows(
+                                                    reader.visitContains(fieldRef, str("ana"))
+                                                            .join(),
+                                                    0L,
+                                                    2L);
+                                            assertRows(reader.visitIsNull(fieldRef).join(), 1L);
+                                        }
+                                        return null;
+                                    }));
+                }
+                for (Future<Void> task : tasks) {
+                    task.get(15, TimeUnit.SECONDS);
+                }
+                counts.add(reads.getAndSet(0));
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+        assertThat(counts.get(0)).isPositive();
+        assertThat(counts.get(1)).isEqualTo(counts.get(0));
+    }
+
+    @Test
+    public void testLocateHintsReleaseEvictedBlocks() {
+        FMIndexReadContext.DecodedCache cache = new FMIndexReadContext(4).localCache;
+        FMIndexReadContext.LocateBlocks hits = new FMIndexReadContext.LocateBlocks(cache);
+        FMIndexFile.BlockInfo first = new FMIndexFile.BlockInfo(0, 4, 4, 0, 1);
+        FMIndexFile.BlockInfo second = new FMIndexFile.BlockInfo(4, 4, 4, 0, 2);
+        int[] values = {1};
+        cache.putIfAbsent(first, int[].class, values, 4);
+        assertThat(hits.get(first, int[].class)).isSameAs(values);
+        cache.putIfAbsent(second, int[].class, new int[] {2}, 4);
+        assertThat(hits.get(first, int[].class)).isNull();
+        cache.putIfAbsent(first, int[].class, new int[] {1}, 4);
+        assertThat(hits.get(first, int[].class)).isNotSameAs(values).containsExactly(1);
     }
 
     @Test
