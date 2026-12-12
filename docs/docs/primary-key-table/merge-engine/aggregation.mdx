@@ -735,3 +735,10 @@ guaranteed to be accurate. The following behaviors may occur when processing ret
    uses `merge_map`, and one upstream sends `+I[1->A]`, another upstream sends `+I[1->B]`, `-D[1->B]` later. The table will
    merge two insert values to `+I[1->B]` first, and then the `-D[1->B]` will retract the whole result, so the final result
    is an empty map instead of `+I[1->A]`
+
+3. Consecutive retractions can be merged before the writer reads the older value, even when
+   records arrive in order from a single upstream. For example, first commit
+   `+I {a:1, b:2}` to a `merge_map` field, then write `-D {a:1}` and `-D {b:2}` for the same
+   primary key in one batch. Both entries can remain in the map. In this case the writer merges
+   the two retractions against an empty accumulator and emits an empty map as an insert, which
+   removes neither key when merged with the earlier map.
