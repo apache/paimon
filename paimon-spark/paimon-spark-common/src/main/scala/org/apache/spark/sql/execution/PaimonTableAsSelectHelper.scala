@@ -25,21 +25,26 @@ import org.apache.paimon.fs.Path
 import org.apache.paimon.iceberg.IcebergOptions
 import org.apache.paimon.options.Options
 import org.apache.paimon.spark.{PaimonScan, SparkCatalog, SparkGenericCatalog, SparkSource, SparkTable}
-import org.apache.paimon.spark.catalog.SparkBaseCatalog
+import org.apache.paimon.spark.catalog.{SparkBaseCatalog, WithPaimonCatalog}
 import org.apache.paimon.table.{FileStoreTable, InnerTable}
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
-import org.apache.spark.sql.catalyst.catalog.CatalogUtils
-import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.catalyst.catalog.{CatalogUtils, HiveTableRelation}
+import org.apache.spark.sql.catalyst.expressions.{Literal, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, TableSpec}
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Identifier, TableCatalog}
 import org.apache.spark.sql.connector.expressions.{IdentityTransform, Transform}
+import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.PartitionOverwriteMode
 import org.apache.spark.sql.internal.StaticSQLConf.WAREHOUSE_PATH
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
+
+import java.util.Locale
 
 import scala.collection.JavaConverters._
 
@@ -110,8 +115,27 @@ object PaimonTableAsSelectHelper {
       }
     if (snapshotId == null) return query
 
-    query.transformDown {
-      case r: DataSourceV2Relation if r.catalog.contains(catalog) && r.identifier.contains(ident) =>
+    val caseSensitive: Option[Boolean] = catalog match {
+      case wp: WithPaimonCatalog => Some(wp.paimonCatalog().caseSensitive())
+      case _ => None
+    }
+    pinSnapshotInPlan(query, catalog, ident, caseSensitive, snapshotId.longValue())
+  }
+
+  private def pinSnapshotInPlan(
+      plan: LogicalPlan,
+      catalog: TableCatalog,
+      ident: Identifier,
+      caseSensitive: Option[Boolean],
+      snapshotId: Long): LogicalPlan = {
+    val withPinnedSubqueries = plan.transformAllExpressions {
+      case sub: SubqueryExpression =>
+        sub.withNewPlan(pinSnapshotInPlan(sub.plan, catalog, ident, caseSensitive, snapshotId))
+    }
+    withPinnedSubqueries.transformDown {
+      case r: DataSourceV2Relation
+          if r.catalog.contains(catalog) && r.identifier.exists(
+            sameIdentifier(caseSensitive, _, ident)) =>
         r.table match {
           case sparkTable: SparkTable
               if !TimeTravelUtil.hasTimeTravelOptions(
@@ -123,7 +147,8 @@ object PaimonTableAsSelectHelper {
           case _ => r
         }
       case s: DataSourceV2ScanRelation
-          if s.relation.catalog.contains(catalog) && s.relation.identifier.contains(ident) =>
+          if s.relation.catalog.contains(catalog) && s.relation.identifier.exists(
+            sameIdentifier(caseSensitive, _, ident)) =>
         s.scan match {
           case paimonScan: PaimonScan
               if !TimeTravelUtil.hasTimeTravelOptions(
@@ -144,20 +169,83 @@ object PaimonTableAsSelectHelper {
       catalog: TableCatalog,
       ident: Identifier,
       query: LogicalPlan): Unit = {
-    val referencesTarget = query.find {
-      case r: DataSourceV2Relation =>
-        r.catalog.contains(catalog) && r.identifier.contains(ident)
-      case s: DataSourceV2ScanRelation =>
-        s.relation.catalog.contains(catalog) && s.relation.identifier.contains(ident)
-      case _ => false
-    }.isDefined
-    if (referencesTarget) {
+    val caseSensitive = isTargetCatalogCaseSensitive(catalog, ident)
+    if (planReferencesTarget(query, catalog, ident, caseSensitive)) {
       throw new UnsupportedOperationException(
         s"Cannot replace table $ident because the replacement query reads from the same table " +
           "and the requested table definition requires a non-atomic drop-and-create. " +
           "Write the query result to a temporary table first, or keep the existing provider, " +
           "table type, and partitioning.")
     }
+  }
+
+  private def planReferencesTarget(
+      plan: LogicalPlan,
+      catalog: TableCatalog,
+      ident: Identifier,
+      caseSensitive: Option[Boolean]): Boolean = {
+    val isGenericCatalog = catalog.isInstanceOf[SparkGenericCatalog]
+    plan.find {
+      case r: DataSourceV2Relation =>
+        r.catalog.contains(catalog) && r.identifier.exists(sameIdentifier(caseSensitive, _, ident))
+      case s: DataSourceV2ScanRelation =>
+        s.relation.catalog.contains(catalog) && s.relation.identifier.exists(
+          sameIdentifier(caseSensitive, _, ident))
+      case lr: LogicalRelation if isGenericCatalog =>
+        lr.catalogTable.exists(ct => sameV1TableIdentifier(ct.identifier, ident))
+      case hr: HiveTableRelation if isGenericCatalog =>
+        sameV1TableIdentifier(hr.tableMeta.identifier, ident)
+      case other =>
+        other.expressions.exists(_.find {
+          case sub: SubqueryExpression =>
+            planReferencesTarget(sub.plan, catalog, ident, caseSensitive)
+          case _ => false
+        }.isDefined)
+    }.isDefined
+  }
+
+  private def isTargetCatalogCaseSensitive(
+      catalog: TableCatalog,
+      ident: Identifier): Option[Boolean] = {
+    catalog match {
+      case generic: SparkGenericCatalog =>
+        try {
+          if (generic.loadTable(ident).isInstanceOf[SparkTable]) {
+            Some(generic.paimonCatalog().caseSensitive())
+          } else {
+            None
+          }
+        } catch {
+          case _: Exception => None
+        }
+      case wp: WithPaimonCatalog =>
+        Some(wp.paimonCatalog().caseSensitive())
+      case _ =>
+        None
+    }
+  }
+
+  private def sameIdentifier(
+      caseSensitive: Option[Boolean],
+      left: Identifier,
+      right: Identifier): Boolean = {
+    if (left.namespace().length != right.namespace().length) {
+      return false
+    }
+    def samePart(a: String, b: String): Boolean = caseSensitive match {
+      case Some(true) => a == b
+      case Some(false) => a.toLowerCase(Locale.ROOT) == b.toLowerCase(Locale.ROOT)
+      case None => SQLConf.get.resolver(a, b)
+    }
+    samePart(left.name(), right.name()) &&
+    left.namespace().indices.forall(i => samePart(left.namespace()(i), right.namespace()(i)))
+  }
+
+  private def sameV1TableIdentifier(v1Ident: TableIdentifier, v2Ident: Identifier): Boolean = {
+    val resolver = SQLConf.get.resolver
+    v2Ident.namespace().length == 1 &&
+    v1Ident.database.exists(db => resolver(db, v2Ident.namespace()(0))) &&
+    resolver(v1Ident.table, v2Ident.name())
   }
 
   /**

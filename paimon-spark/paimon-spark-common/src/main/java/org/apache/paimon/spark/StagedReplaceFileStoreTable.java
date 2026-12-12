@@ -27,6 +27,8 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.RemoteIterator;
+import org.apache.paimon.fs.TemplateEntropyInjectExternalPathProvider;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.options.Options;
@@ -57,8 +59,10 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.Closeable;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -209,26 +213,173 @@ public final class StagedReplaceFileStoreTable extends DelegatedFileStoreTable {
         }
         FileIO io = wrapped.fileIO();
         for (Path root : roots) {
-            try {
-                if (!io.exists(root)) {
-                    continue;
-                }
-                FileStatus[] files = io.listFiles(root, true);
-                if (files != null) {
-                    for (FileStatus status : files) {
-                        Path candidate = status.getPath();
-                        if (candidate.getName().contains(marker)) {
-                            io.deleteQuietly(candidate);
-                        }
+            if (root.toString()
+                    .contains(TemplateEntropyInjectExternalPathProvider.HASH_PLACEHOLDER)) {
+                sweepTemplateEntropyRootQuietly(io, root, marker);
+            } else {
+                sweepDirectoryQuietly(io, root, marker);
+            }
+        }
+    }
+
+    private void sweepTemplateEntropyRootQuietly(FileIO io, Path templateRoot, String marker) {
+        try {
+            URI uri = templateRoot.toUri();
+            String uriPath = uri.getPath();
+            String placeholder = TemplateEntropyInjectExternalPathProvider.HASH_PLACEHOLDER;
+            if (uriPath == null || !uriPath.contains(placeholder)) {
+                sweepDirectoryQuietly(io, templateRoot, marker);
+                return;
+            }
+            int placeholderIdx = uriPath.indexOf(placeholder);
+            int prevSlash = uriPath.lastIndexOf('/', placeholderIdx);
+            String parentUriPath = prevSlash <= 0 ? "/" : uriPath.substring(0, prevSlash);
+            if (parentUriPath.length() == 3
+                    && parentUriPath.charAt(0) == '/'
+                    && parentUriPath.charAt(2) == ':') {
+                parentUriPath = parentUriPath + "/";
+            }
+            String segPrefix =
+                    prevSlash < 0
+                            ? uriPath.substring(0, placeholderIdx)
+                            : uriPath.substring(prevSlash + 1, placeholderIdx);
+            String tailUriTemplate = uriPath.substring(placeholderIdx + placeholder.length());
+            Path prefixRoot = new Path(uri.getScheme(), uri.getAuthority(), parentUriPath);
+            if (!io.exists(prefixRoot)) {
+                return;
+            }
+            sweepExpandedEntropyHashDirs(
+                    io,
+                    prefixRoot,
+                    0,
+                    segPrefix,
+                    tailUriTemplate,
+                    templateRoot.toString(),
+                    new String[3],
+                    marker);
+        } catch (Exception e) {
+            LOG.warn(
+                    "Failed to sweep template-entropy staged files under {} for stageId {}.",
+                    templateRoot,
+                    stageId,
+                    e);
+        }
+    }
+
+    private void sweepExpandedEntropyHashDirs(
+            FileIO io,
+            Path currentDir,
+            int depth,
+            String segPrefix,
+            String tailUriTemplate,
+            String fullTemplateStr,
+            String[] matchedLevels,
+            String marker)
+            throws IOException {
+        // EntropyInjectExternalPathProvider#computeHash always produces 4 binary hash directory
+        // levels (4 + 4 + 4 + 8 binary digits).
+        FileStatus[] statuses = io.listStatus(currentDir);
+        if (statuses == null) {
+            return;
+        }
+        String placeholder = TemplateEntropyInjectExternalPathProvider.HASH_PLACEHOLDER;
+        for (FileStatus status : statuses) {
+            if (!status.isDir()) {
+                continue;
+            }
+            String dirName = status.getPath().getName();
+            if (depth == 0) {
+                if (dirName.length() == segPrefix.length() + 4 && dirName.startsWith(segPrefix)) {
+                    String h0 = dirName.substring(segPrefix.length());
+                    if (isBinaryHashDirName(h0)) {
+                        matchedLevels[0] = h0;
+                        sweepExpandedEntropyHashDirs(
+                                io,
+                                status.getPath(),
+                                1,
+                                segPrefix,
+                                tailUriTemplate,
+                                fullTemplateStr,
+                                matchedLevels,
+                                marker);
                     }
                 }
-            } catch (Exception e) {
-                LOG.warn(
-                        "Failed to sweep uncommitted staged files under {} for stageId {}.",
-                        root,
-                        stageId,
-                        e);
+            } else if (depth < 3) {
+                if (dirName.length() == 4 && isBinaryHashDirName(dirName)) {
+                    matchedLevels[depth] = dirName;
+                    sweepExpandedEntropyHashDirs(
+                            io,
+                            status.getPath(),
+                            depth + 1,
+                            segPrefix,
+                            tailUriTemplate,
+                            fullTemplateStr,
+                            matchedLevels,
+                            marker);
+                }
+            } else if (dirName.length() >= 8) {
+                String h3 = dirName.substring(0, 8);
+                if (isBinaryHashDirName(h3)) {
+                    String matchedHash =
+                            matchedLevels[0]
+                                    + "/"
+                                    + matchedLevels[1]
+                                    + "/"
+                                    + matchedLevels[2]
+                                    + "/"
+                                    + h3;
+                    String expandedTail = tailUriTemplate.replace(placeholder, matchedHash);
+                    int nextSlash = expandedTail.indexOf('/');
+                    String expectedSegSuffix =
+                            nextSlash < 0 ? expandedTail : expandedTail.substring(0, nextSlash);
+                    if (dirName.equals(h3 + expectedSegSuffix)) {
+                        Path expandedRoot =
+                                new Path(fullTemplateStr.replace(placeholder, matchedHash));
+                        sweepDirectoryQuietly(io, expandedRoot, marker);
+                    }
+                }
             }
+        }
+    }
+
+    private static boolean isBinaryHashDirName(String name) {
+        if (name.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c != '0' && c != '1') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void sweepDirectoryQuietly(FileIO io, Path root, String marker) {
+        try {
+            if (!io.exists(root)) {
+                return;
+            }
+            RemoteIterator<FileStatus> iter = io.listFilesIterative(root, true);
+            try {
+                while (iter.hasNext()) {
+                    FileStatus status = iter.next();
+                    Path candidate = status.getPath();
+                    if (candidate.getName().contains(marker)) {
+                        io.deleteQuietly(candidate);
+                    }
+                }
+            } finally {
+                if (iter instanceof Closeable) {
+                    ((Closeable) iter).close();
+                }
+            }
+        } catch (Exception e) {
+            LOG.warn(
+                    "Failed to sweep uncommitted staged files under {} for stageId {}.",
+                    root,
+                    stageId,
+                    e);
         }
     }
 

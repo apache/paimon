@@ -922,14 +922,16 @@ public class RESTCatalog implements Catalog {
                         staged.existingTable().coreOptions().toConfiguration())) {
             lock.runWithLock(
                     () -> {
-                        commitStagedReplaceMetadata(identifier, staged);
                         Long expectedPostTruncateId =
                                 staged.expectedSnapshotId() == null
                                         ? null
                                         : staged.expectedSnapshotId() + 1;
+                        boolean metadataCommitted = false;
                         FileStoreTable replacedTable = null;
                         boolean dataPublishStarted = false;
                         try {
+                            commitStagedReplaceMetadata(identifier, staged);
+                            metadataCommitted = true;
                             Table reloaded = getTable(identifier);
                             if (!(reloaded instanceof FileStoreTable)) {
                                 throw new IllegalStateException(
@@ -962,15 +964,17 @@ public class RESTCatalog implements Catalog {
                             dataPublisher.publish(replacedTable, expectedPostTruncateId);
                             return null;
                         } catch (Throwable t) {
-                            boolean dataSnapshotPublished =
-                                    dataPublishStarted
-                                            && replacedTable != null
-                                            && org.apache.paimon.catalog.AbstractCatalog
-                                                    .hasPublishedDataSnapshotSafely(
-                                                            replacedTable,
-                                                            expectedPostTruncateId,
-                                                            dataPublisher.commitUser());
-                            if (!dataSnapshotPublished) {
+                            boolean shouldAttemptRollback =
+                                    metadataCommitted
+                                            ? !(dataPublishStarted
+                                                    && replacedTable != null
+                                                    && org.apache.paimon.catalog.AbstractCatalog
+                                                            .hasPublishedDataSnapshotSafely(
+                                                                    replacedTable,
+                                                                    expectedPostTruncateId,
+                                                                    dataPublisher.commitUser()))
+                                            : !isDefinitiveStagedMetadataRejection(t);
+                            if (shouldAttemptRollback) {
                                 rollbackStagedReplaceQuietly(identifier, staged, t);
                             }
                             if (t instanceof Error) {
@@ -1015,6 +1019,14 @@ public class RESTCatalog implements Catalog {
         } catch (BadRequestException e) {
             throw new IllegalArgumentException(e.getMessage(), e);
         }
+    }
+
+    private static boolean isDefinitiveStagedMetadataRejection(Throwable t) {
+        return t instanceof TableNotExistException
+                || t instanceof ConcurrentModificationException
+                || t instanceof UnsupportedOperationException
+                || t instanceof TableNoPermissionException
+                || t instanceof IllegalArgumentException;
     }
 
     private void rollbackStagedReplaceQuietly(

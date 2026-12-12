@@ -29,6 +29,8 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonPro
 
 import javax.annotation.Nullable;
 
+import java.beans.ConstructorProperties;
+
 /** Request for replacing table. */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class ReplaceTableRequest implements RESTRequest {
@@ -67,6 +69,13 @@ public class ReplaceTableRequest implements RESTRequest {
     }
 
     @JsonCreator
+    @ConstructorProperties({
+        FIELD_SCHEMA,
+        FIELD_EXPECTED_TABLE_UUID,
+        FIELD_EXPECTED_SCHEMA_ID,
+        FIELD_EXPECTED_SNAPSHOT_ID,
+        FIELD_CHECK_EXPECTED_SNAPSHOT
+    })
     public ReplaceTableRequest(
             @JsonProperty(FIELD_SCHEMA) Schema schema,
             @Nullable @JsonProperty(FIELD_EXPECTED_TABLE_UUID) String expectedTableUuid,
@@ -107,5 +116,12 @@ public class ReplaceTableRequest implements RESTRequest {
     @JsonGetter(FIELD_CHECK_EXPECTED_SNAPSHOT)
     public Boolean getCheckExpectedSnapshot() {
         return checkExpectedSnapshot;
+    }
+
+    @Override
+    public boolean isRetrySafe() {
+        return expectedTableUuid == null
+                && expectedSchemaId == null
+                && !Boolean.TRUE.equals(checkExpectedSnapshot);
     }
 }

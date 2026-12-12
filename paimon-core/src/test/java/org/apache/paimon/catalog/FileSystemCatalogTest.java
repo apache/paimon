@@ -33,6 +33,8 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.StreamTableCommit;
+import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TraceableFileIO;
@@ -694,6 +696,90 @@ public class FileSystemCatalogTest extends CatalogTestBase {
         assertThat(read(afterFailure, null, null, null, null))
                 .extracting(row -> row.getInt(0))
                 .containsExactly(42);
+    }
+
+    @Test
+    public void testHasPublishedDataSnapshotSafelyAndCatalogSyncRollback() throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean rollbackInvoked =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        Catalog failingSyncCatalog =
+                new FileSystemCatalog(
+                        fileIO, new Path(warehouse), CatalogContext.create(new Options())) {
+                    @Override
+                    protected void syncReplacedCatalogMetadataUnderLock(
+                            Identifier identifier,
+                            FileStoreTable currentTable,
+                            long newSchemaId,
+                            Object preReplaceCatalogState) {
+                        throw new RuntimeException("simulated remote catalog sync failure");
+                    }
+
+                    @Override
+                    protected void rollbackReplacedCatalogMetadataUnderLock(
+                            Identifier identifier,
+                            FileStoreTable currentTable,
+                            TableSchema preReplaceSchema,
+                            Object preReplaceCatalogState,
+                            Throwable primaryError) {
+                        rollbackInvoked.set(true);
+                    }
+                };
+        failingSyncCatalog.createDatabase("sync_rollback_db", true);
+        Identifier identifier = Identifier.create("sync_rollback_db", "t");
+        failingSyncCatalog.createTable(
+                identifier,
+                Schema.newBuilder().column("id", DataTypes.INT()).option("bucket", "-1").build(),
+                false);
+        FileStoreTable initialTable = (FileStoreTable) failingSyncCatalog.getTable(identifier);
+        try (StreamTableWrite write = initialTable.newWrite("writer-1");
+                StreamTableCommit commit = initialTable.newCommit("writer-1")) {
+            write.write(GenericRow.of(1));
+            commit.commit(1L, write.prepareCommit(true, 1L));
+        }
+
+        Schema newSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .option("bucket", "-1")
+                        .build();
+        StagedTableReplace staged =
+                failingSyncCatalog.prepareStagedReplace(identifier, newSchema).get();
+        assertThatThrownBy(() -> failingSyncCatalog.commitStagedReplace(identifier, staged))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("simulated remote catalog sync failure");
+        assertThat(rollbackInvoked.get()).isTrue();
+        FileStoreTable restored = (FileStoreTable) failingSyncCatalog.getTable(identifier);
+        assertThat(restored.schema().id()).isEqualTo(0L);
+        assertThat(restored.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+
+        // Append snapshots 2 ("staged-pub"), 3 ("other"), 4 ("other") and verify gap handling.
+        try (StreamTableWrite write = restored.newWrite("staged-pub");
+                StreamTableCommit commit = restored.newCommit("staged-pub")) {
+            write.write(GenericRow.of(2));
+            commit.commit(2L, write.prepareCommit(true, 2L));
+        }
+        for (int i = 3; i <= 4; i++) {
+            try (StreamTableWrite write = restored.newWrite("other-writer");
+                    StreamTableCommit commit = restored.newCommit("other-writer")) {
+                write.write(GenericRow.of(i));
+                commit.commit(i, write.prepareCommit(true, i));
+            }
+        }
+        assertThat(AbstractCatalog.hasPublishedDataSnapshotSafely(restored, 1L, "staged-pub"))
+                .isTrue();
+        assertThat(AbstractCatalog.hasPublishedDataSnapshotSafely(restored, 1L, "never-published"))
+                .isFalse();
+
+        // Simulate concurrent snapshot expiration deleting snapshot-3 (creating a gap before
+        // snapshot-2): scanning past the gap still finds "staged-pub" at snapshot-2, and for an
+        // unmatched user conservatively returns true rather than risking deletion of live files.
+        restored.snapshotManager().deleteSnapshot(3L);
+        restored.snapshotManager().invalidateCache();
+        assertThat(AbstractCatalog.hasPublishedDataSnapshotSafely(restored, 1L, "staged-pub"))
+                .isTrue();
+        assertThat(AbstractCatalog.hasPublishedDataSnapshotSafely(restored, 1L, "never-published"))
+                .isTrue();
     }
 
     private FileSystemSchemaManager createLegacyTable(Identifier identifier, boolean cacheEnabled)

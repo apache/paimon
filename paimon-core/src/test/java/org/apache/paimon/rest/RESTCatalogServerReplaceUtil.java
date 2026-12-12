@@ -48,7 +48,9 @@ import static org.apache.paimon.rest.RESTCatalogServerUtils.validatePermissionsF
 import static org.apache.paimon.rest.RESTCatalogServerUtils.validatePoliciesForSchema;
 
 /** Replace and staged-replace route helper for {@link RESTCatalogServer}. */
-final class RESTCatalogServerReplaceUtil {
+public final class RESTCatalogServerReplaceUtil {
+
+    public static volatile boolean stagedReplaceSuccessThrowException = false;
 
     private RESTCatalogServerReplaceUtil() {}
 
@@ -123,6 +125,17 @@ final class RESTCatalogServerReplaceUtil {
             } else {
                 server.previousReplacedPartitionsStore.remove(partitionBackupKey);
             }
+        }
+        if (Boolean.TRUE.equals(requestBody.getCheckExpectedSnapshot())
+                && stagedReplaceSuccessThrowException) {
+            stagedReplaceSuccessThrowException = false;
+            return server.mockResponse(
+                    new ErrorResponse(
+                            ErrorResponse.RESOURCE_TYPE_TABLE,
+                            identifier.getTableName(),
+                            "Service Failure",
+                            500),
+                    500);
         }
         return new MockResponse().setResponseCode(200);
     }
@@ -301,6 +314,11 @@ final class RESTCatalogServerReplaceUtil {
                         "Table snapshot advanced after staged replace; refusing rollback.");
             }
         } else {
+            if (!snapshotManager.snapshotExists(previousSnapshotId)) {
+                return conflict(
+                        identifier,
+                        "Pre-truncate snapshot expired before staged replace rollback; refusing rollback.");
+            }
             long truncatedId = previousSnapshotId + 1;
             Snapshot latest = snapshotManager.latestSnapshot();
             if (latest == null

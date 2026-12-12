@@ -79,7 +79,7 @@ object PaimonTableAsSelectWrite {
     }
   }
 
-  private def unwrapTable(table: Table): Table = table match {
+  private[spark] def unwrapTable(table: Table): Table = table match {
     case staged: RollbackStagedTable => unwrapTable(staged.wrappedTable())
     case _ => table
   }

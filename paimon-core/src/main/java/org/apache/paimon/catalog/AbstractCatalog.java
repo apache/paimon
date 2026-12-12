@@ -61,6 +61,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -831,7 +832,7 @@ public abstract class AbstractCatalog implements Catalog {
                         Long expectedPostTruncateSnapshotId =
                                 preTruncateSnapshot == null ? null : preTruncateSnapshot.id() + 1;
                         Long newSchemaId = null;
-                        boolean catalogSynced = false;
+                        boolean catalogSyncAttempted = false;
                         try {
                             if (preTruncateSnapshot != null) {
                                 truncateTableWithUser(
@@ -848,9 +849,9 @@ public abstract class AbstractCatalog implements Catalog {
                                     lockedTable,
                                     preTruncateSnapshot,
                                     truncateCommitUser);
+                            catalogSyncAttempted = true;
                             syncReplacedCatalogMetadataUnderLock(
                                     identifier, lockedTable, newSchemaId, preReplaceCatalogState);
-                            catalogSynced = true;
                         } catch (Throwable t) {
                             RuntimeException primary =
                                     t instanceof RuntimeException
@@ -859,7 +860,7 @@ public abstract class AbstractCatalog implements Catalog {
                                                     "Failed to replace table "
                                                             + identifier.getFullName(),
                                                     t);
-                            if (catalogSynced) {
+                            if (catalogSyncAttempted) {
                                 rollbackReplacedCatalogMetadataUnderLock(
                                         identifier,
                                         lockedTable,
@@ -904,7 +905,7 @@ public abstract class AbstractCatalog implements Catalog {
         Long expectedPostTruncateSnapshotId =
                 staged.expectedSnapshotId() == null ? null : staged.expectedSnapshotId() + 1;
         Long committedSchemaId = null;
-        boolean catalogSynced = false;
+        boolean catalogSyncAttempted = false;
         boolean dataPublishStarted = false;
         try {
             truncateTableAtExpectedSnapshot(identifier, lockedTable, staged, truncateCommitUser);
@@ -913,9 +914,9 @@ public abstract class AbstractCatalog implements Catalog {
             committedSchemaId = commitExpectedSchema(identifier, lockedTable, staged);
             verifyPostTruncateHead(
                     identifier, lockedTable, preTruncateSnapshot, truncateCommitUser);
+            catalogSyncAttempted = true;
             syncReplacedCatalogMetadataUnderLock(
                     identifier, lockedTable, committedSchemaId, preReplaceCatalogState);
-            catalogSynced = true;
 
             if (dataPublisher != null) {
                 Table reloaded = getTable(identifier);
@@ -956,7 +957,7 @@ public abstract class AbstractCatalog implements Catalog {
                                     expectedPostTruncateSnapshotId,
                                     dataPublisher.commitUser());
             if (!dataSnapshotPublished) {
-                if (catalogSynced) {
+                if (catalogSyncAttempted) {
                     rollbackReplacedCatalogMetadataUnderLock(
                             identifier, lockedTable, preReplaceSchema, preReplaceCatalogState, t);
                 }
@@ -1102,9 +1103,36 @@ public abstract class AbstractCatalog implements Catalog {
             if (commitUser == null) {
                 return true;
             }
-            return snapshotManager
-                    .latestSnapshotOfUser(commitUser, latestId, minDataSnapshotId)
-                    .isPresent();
+            boolean sawMissingSnapshot = false;
+            Long earliestId = snapshotManager.earliestSnapshotId();
+            if (earliestId != null && earliestId > minDataSnapshotId) {
+                sawMissingSnapshot = true;
+            }
+            long lowerBound =
+                    earliestId != null
+                            ? Math.max(minDataSnapshotId, earliestId)
+                            : minDataSnapshotId;
+            for (long id = latestId; id >= lowerBound; id--) {
+                Snapshot snapshot;
+                try {
+                    snapshot = snapshotManager.tryGetSnapshot(id);
+                } catch (FileNotFoundException missing) {
+                    sawMissingSnapshot = true;
+                    continue;
+                }
+                if (commitUser.equals(snapshot.commitUser())) {
+                    return true;
+                }
+            }
+            if (sawMissingSnapshot) {
+                LOG.warn(
+                        "Snapshots between {} and {} were concurrently expired while checking staged data publication for {}; assuming published to avoid deleting live files.",
+                        minDataSnapshotId,
+                        latestId,
+                        table.fullName());
+                return true;
+            }
+            return false;
         } catch (Exception checkError) {
             LOG.warn(
                     "Failed to inspect latest snapshot after staged data publish failure for {}; assuming published to avoid rolling back committed data.",
@@ -1137,6 +1165,13 @@ public abstract class AbstractCatalog implements Catalog {
                     || latest.id() != truncatedId
                     || latest.operation() != Snapshot.Operation.TRUNCATE
                     || !Objects.equals(latest.commitUser(), truncateCommitUser)) {
+                return;
+            }
+            if (!snapshotManager.snapshotExists(preTruncateSnapshot.id())) {
+                LOG.warn(
+                        "Skipping truncate rollback for {} because pre-truncate snapshot {} no longer exists.",
+                        table.fullName(),
+                        preTruncateSnapshot.id());
                 return;
             }
             IcebergCommitCallback.markRetirePendingForRollback(table);

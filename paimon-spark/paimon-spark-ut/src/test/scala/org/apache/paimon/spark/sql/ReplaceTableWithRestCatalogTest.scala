@@ -311,6 +311,32 @@ class ReplaceTableWithRestCatalogTest extends PaimonSparkTestWithRestCatalogBase
       Assertions.assertEquals("2", after.options().get("bucket"))
       Assertions.assertEquals(oldSnapshotId, after.snapshotManager().latestSnapshotId())
       checkAnswer(sql("SELECT * FROM t"), Seq((1L, "old")).toDF())
+
+      // Also verify that a transient 500 returned after server-side /staged-replace succeeds
+      // triggers /staged-replace-rollback and restores schema + snapshot cleanly.
+      val stagedForServer500 =
+        restSparkCatalog.paimonCatalog().prepareStagedReplace(paimonIdent, newSchema).get()
+      org.apache.paimon.rest.RESTCatalogServerReplaceUtil.stagedReplaceSuccessThrowException = true
+      try {
+        val server500Ex = intercept[RuntimeException] {
+          restSparkCatalog
+            .paimonCatalog()
+            .commitStagedReplace(
+              paimonIdent,
+              stagedForServer500,
+              (_, _) => Assertions.fail("dataPublisher must not run when metadata RPC throws"))
+        }
+        Assertions.assertTrue(server500Ex.getMessage.contains("Service Failure"))
+      } finally {
+        org.apache.paimon.rest.RESTCatalogServerReplaceUtil.stagedReplaceSuccessThrowException =
+          false
+      }
+
+      val afterServer500 = loadTable("t")
+      Assertions.assertEquals(0L, afterServer500.schema().id())
+      Assertions.assertEquals("2", afterServer500.options().get("bucket"))
+      Assertions.assertEquals(oldSnapshotId, afterServer500.snapshotManager().latestSnapshotId())
+      checkAnswer(sql("SELECT * FROM t"), Seq((1L, "old")).toDF())
     }
   }
 }

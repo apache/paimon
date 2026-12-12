@@ -140,6 +140,10 @@ final class StagedReplaceContext {
             boolean typeWidening,
             boolean allowExplicitCast,
             boolean caseSensitive) {
+        if (publicationState != PublicationState.STAGING || hasBufferedCommits()) {
+            throw new UnsupportedOperationException(
+                    "Cannot evolve staged replacement schema after staged data commits have been buffered.");
+        }
         TableSchema currentCandidate = stagedReplace.candidateTableSchema();
         TableSchema merged =
                 SchemaMergingUtils.mergeSchemas(

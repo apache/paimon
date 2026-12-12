@@ -23,8 +23,9 @@ import org.apache.paimon.catalog.{Catalog, CatalogLoader, DelegateCatalog, Ident
 import org.apache.paimon.data.{BinaryString, GenericRow}
 import org.apache.paimon.fs.local.LocalFileIO
 import org.apache.paimon.schema.SchemaChange
-import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog}
+import org.apache.paimon.spark.{PaimonSparkTestBase, PaimonTableAsSelectWrite, SparkCatalog, SparkTable, StagedReplaceFileStoreTable}
 import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.types.{DataField, DataTypes, RowType}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.{DataFrame, Row}
@@ -35,8 +36,8 @@ import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructT
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.junit.jupiter.api.Assertions
 
-import java.nio.file.{Files, Path, Paths}
-import java.util.Collections
+import java.nio.file.{Files, Path}
+import java.util.{Arrays, Collections}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -100,7 +101,7 @@ class CustomNonStagingSparkCatalog extends SparkCatalog {
 }
 
 /** End-to-end failure-safety and concurrency tests for staged REPLACE TABLE AS SELECT. */
-class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
+abstract class StagedReplaceTableAsSelectTestBase extends PaimonSparkTestBase {
 
   import testImplicits._
 
@@ -1071,6 +1072,252 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
         .saveAsTable("t")
       checkAnswer(sql("SELECT * FROM t"), Seq(Row(4, "p4")))
       checkAnswer(readVersionAsOf("t", oldSnapshotId), Seq(Row(1, "p1")))
+    }
+  }
+
+  test(
+    "Staged RTAS: subquery self-references are pinned for staged RTAS and rejected for drop-and-create") {
+    withTable("t", "src") {
+      sql("CREATE TABLE src (id INT, data STRING)")
+      sql("INSERT INTO src VALUES (1, 'keep1'), (2, 'drop2')")
+
+      sql("CREATE TABLE t (id INT, data STRING) TBLPROPERTIES ('bucket' = '-1')")
+      sql("INSERT INTO t VALUES (1, 'old1'), (10, 'old10')")
+      val oldSnapshotId = loadTable("t").snapshotManager().latestSnapshotId()
+
+      // Changing partitioning requires non-atomic drop-and-create; a self-reference nested inside
+      // an IN/scalar subquery must still fail fast before dropping `t`.
+      val subqSelfRefEx = intercept[UnsupportedOperationException] {
+        sql("""
+              |REPLACE TABLE t
+              |PARTITIONED BY (data)
+              |TBLPROPERTIES ('bucket' = '-1')
+              |AS SELECT id, data FROM src WHERE id IN (SELECT id FROM t)
+              |""".stripMargin)
+      }
+      Assertions.assertTrue(
+        subqSelfRefEx.getMessage.contains("requires a non-atomic drop-and-create"))
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(1, "old1"), Row(10, "old10")))
+
+      // Staged RTAS with scalar + IN subqueries reading `t` pins subqueries to snapshot 1 and succeeds.
+      sql("""
+            |REPLACE TABLE t
+            |TBLPROPERTIES ('bucket' = '-1')
+            |AS SELECT s.id + (SELECT MAX(id) FROM t) AS id, s.data
+            |FROM src s
+            |WHERE s.id IN (SELECT id FROM t WHERE id = 1)
+            |""".stripMargin)
+      checkAnswer(sql("SELECT * FROM t"), Seq(Row(11, "keep1")))
+      checkAnswer(
+        readVersionAsOf("t", oldSnapshotId).orderBy("id"),
+        Seq(Row(1, "old1"), Row(10, "old10")))
+    }
+
+    // Case-insensitive Paimon catalog (`case-sensitive = false`): mixed-case target/query
+    // references (`T` vs `t` and `DB` vs `db`) must still be detected and snapshot-pinned.
+    withTempDir {
+      ciWarehouse =>
+        val wh = ciWarehouse.getCanonicalPath.replace("\\", "/")
+        withSQLConf(
+          "spark.sql.catalog.ci_cat" -> classOf[SparkCatalog].getName,
+          "spark.sql.catalog.ci_cat.warehouse" -> wh,
+          "spark.sql.catalog.ci_cat.case-sensitive" -> "false"
+        ) {
+          sql("CREATE DATABASE ci_cat.db")
+          sql("CREATE TABLE ci_cat.db.t (id INT, data STRING) TBLPROPERTIES ('bucket' = '-1')")
+          sql("INSERT INTO ci_cat.db.t VALUES (1, 'ci1'), (2, 'ci2')")
+
+          val ciNonAtomicEx = intercept[UnsupportedOperationException] {
+            sql("""
+                  |REPLACE TABLE ci_cat.db.T
+                  |PARTITIONED BY (data)
+                  |TBLPROPERTIES ('bucket' = '-1')
+                  |AS SELECT id, data FROM ci_cat.DB.t
+                  |""".stripMargin)
+          }
+          Assertions.assertTrue(
+            ciNonAtomicEx.getMessage.contains("requires a non-atomic drop-and-create"))
+          checkAnswer(
+            sql("SELECT * FROM ci_cat.db.t ORDER BY id"),
+            Seq(Row(1, "ci1"), Row(2, "ci2")))
+
+          val ciCatalog =
+            spark.sessionState.catalogManager.catalog("ci_cat").asInstanceOf[SparkCatalog]
+          val mixedQueryPlan =
+            spark.sql("SELECT id + 100 AS id, data FROM ci_cat.DB.t").queryExecution.analyzed
+          val pinnedPlan = PaimonTableAsSelectHelper.pinSnapshotInQuery(
+            ciCatalog,
+            Identifier.of(Array("db"), "T"),
+            mixedQueryPlan)
+          val pinnedToSnapshot1 = pinnedPlan.find {
+            case r: org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation =>
+              r.table match {
+                case st: SparkTable => st.getTable.options().get("scan.snapshot-id") == "1"
+                case _ => false
+              }
+            case _ => false
+          }.isDefined
+          Assertions.assertTrue(
+            pinnedToSnapshot1,
+            "Expected mixed-case self-reference on case-insensitive catalog to pin scan.snapshot-id=1")
+        }
+    }
+  }
+
+  test(
+    "Staged RTAS: sweeps orphaned staged files under template-entropy external paths without touching sibling tables") {
+    withTempDir {
+      sharedExtDir =>
+        withTable("t1", "t2") {
+          val extUriPrefix = sharedExtDir.toURI.toString.stripSuffix("/")
+          val t1Props =
+            s"'bucket' = '-1', 'data-file.external-paths' = '$extUriPrefix/{hash}/t1', 'data-file.external-paths.strategy' = 'entropy-inject-template'"
+          val t2Props =
+            s"'bucket' = '-1', 'data-file.external-paths' = '$extUriPrefix/{hash}/t2', 'data-file.external-paths.strategy' = 'entropy-inject-template'"
+
+          sql(s"CREATE TABLE t1 (id INT, data STRING) TBLPROPERTIES ($t1Props)")
+          sql("INSERT INTO t1 VALUES (1, 't1_live')")
+          sql(s"CREATE TABLE t2 (id INT, data STRING) TBLPROPERTIES ($t2Props)")
+          sql("INSERT INTO t2 VALUES (2, 't2_live')")
+
+          val sharedExtRoot = sharedExtDir.toPath
+          val beforeSharedFiles = snapshotRelativeFiles(sharedExtRoot)
+          Assertions.assertTrue(
+            beforeSharedFiles.exists(_.contains("/t1/")) &&
+              beforeSharedFiles.exists(_.contains("/t2/")))
+
+          spark.udf.register(
+            "fail_template_ext_rtas",
+            (v: Int) => {
+              val tc = TaskContext.get()
+              if (tc != null && tc.partitionId() == 0) {
+                if (StagedReplaceTestHooks.task0ListenerRegistered.compareAndSet(false, true)) {
+                  tc.addTaskCompletionListener[Unit] {
+                    _ =>
+                      StagedReplaceTestHooks.recordStagedFilesIfPresent()
+                      StagedReplaceTestHooks.task0FinishedLatch.countDown()
+                  }
+                }
+                s"ext_$v"
+              } else {
+                StagedReplaceTestHooks.task0FinishedLatch.await(10, TimeUnit.SECONDS)
+                throw new RuntimeException("template external path task failure")
+              }
+            }
+          )
+
+          spark
+            .range(10, 20, 1, 2)
+            .selectExpr("CAST(id AS INT) AS id")
+            .repartitionByRange(2, $"id")
+            .createOrReplaceTempView("template_ext_src")
+
+          StagedReplaceTestHooks.resetLatch(sharedExtRoot)
+          val ex = intercept[Exception] {
+            sql(s"""
+                   |REPLACE TABLE t1
+                   |TBLPROPERTIES ($t1Props)
+                   |AS SELECT id, fail_template_ext_rtas(id) AS data FROM template_ext_src
+                   |""".stripMargin)
+          }
+          Assertions.assertTrue(hasExceptionContaining(ex, "template external path task failure"))
+          Assertions.assertTrue(
+            StagedReplaceTestHooks.observedStagedFilesBeforeFailure.get(),
+            "Expected partition 0 to write staged rtas-* file into {hash} external path before failure"
+          )
+
+          assertNoStagedArtifacts(localTableRoot(loadTable("t1")), 0L)
+          val afterSharedFiles = snapshotRelativeFiles(sharedExtRoot)
+          Assertions.assertEquals(beforeSharedFiles, afterSharedFiles)
+          checkAnswer(sql("SELECT * FROM t1"), Seq(Row(1, "t1_live")))
+          checkAnswer(sql("SELECT * FROM t2"), Seq(Row(2, "t2_live")))
+
+          // Also verify inline prefix/suffix and repeated `{hash}` placeholders in the same template.
+          withTable("t3") {
+            val t3Props =
+              s"'bucket' = '-1', 'data-file.external-paths' = '$extUriPrefix/pfx-{hash}-sfx/sub/{hash}/t3', 'data-file.external-paths.strategy' = 'entropy-inject-template'"
+            sql(s"CREATE TABLE t3 (id INT, data STRING) TBLPROPERTIES ($t3Props)")
+            sql("INSERT INTO t3 VALUES (3, 't3_live')")
+            val beforeT3Files = snapshotRelativeFiles(sharedExtRoot)
+
+            StagedReplaceTestHooks.resetLatch(sharedExtRoot)
+            val exInline = intercept[Exception] {
+              sql(s"""
+                     |REPLACE TABLE t3
+                     |TBLPROPERTIES ($t3Props)
+                     |AS SELECT id, fail_template_ext_rtas(id) AS data FROM template_ext_src
+                     |""".stripMargin)
+            }
+            Assertions.assertTrue(
+              hasExceptionContaining(exInline, "template external path task failure"))
+            Assertions.assertTrue(StagedReplaceTestHooks.observedStagedFilesBeforeFailure.get())
+
+            assertNoStagedArtifacts(localTableRoot(loadTable("t3")), 0L)
+            Assertions.assertEquals(beforeT3Files, snapshotRelativeFiles(sharedExtRoot))
+            checkAnswer(sql("SELECT * FROM t3"), Seq(Row(3, "t3_live")))
+            checkAnswer(sql("SELECT * FROM t2"), Seq(Row(2, "t2_live")))
+          }
+        }
+    }
+  }
+
+  test("Staged RTAS: mergeStagedSchema is rejected once staged commits have been buffered") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, data STRING) TBLPROPERTIES ('bucket' = '-1')")
+      sql("INSERT INTO t VALUES (1, 'live')")
+      val tableRoot = localTableRoot(loadTable("t"))
+      val beforeFiles = snapshotRelativeFiles(tableRoot)
+
+      val sparkCatalog =
+        spark.sessionState.catalogManager.currentCatalog.asInstanceOf[SparkCatalog]
+      val ident = Identifier.of(Array(dbName0), "t")
+      val sparkSchema = new StructType(
+        Array(
+          StructField("id", IntegerType, nullable = true),
+          StructField("data", StringType, nullable = true)
+        ))
+      val stagedTable =
+        sparkCatalog.stageReplace(
+          ident,
+          sparkSchema,
+          Array.empty[Transform],
+          Map("bucket" -> "-1").asJava)
+      try {
+        val stagedStoreTable = PaimonTableAsSelectWrite
+          .unwrapTable(stagedTable)
+          .asInstanceOf[SparkTable]
+          .getTable
+          .asInstanceOf[StagedReplaceFileStoreTable]
+        val wb = stagedStoreTable.newBatchWriteBuilder()
+        val write = wb.newWrite()
+        val commit = wb.newCommit()
+        try {
+          write.write(GenericRow.of(Integer.valueOf(10), BinaryString.fromString("staged_row")))
+          commit.commit(write.prepareCommit())
+        } finally {
+          write.close()
+          commit.close()
+        }
+
+        val widenedType = new RowType(
+          Arrays.asList(
+            new DataField(0, "id", DataTypes.INT()),
+            new DataField(1, "data", DataTypes.STRING()),
+            new DataField(2, "extra", DataTypes.INT())
+          ))
+        val ex = Assertions.assertThrows(
+          classOf[UnsupportedOperationException],
+          () => stagedStoreTable.mergeStagedSchema(widenedType, false, false, false)
+        )
+        Assertions.assertTrue(
+          ex.getMessage.contains(
+            "Cannot evolve staged replacement schema after staged data commits have been buffered"))
+      } finally {
+        stagedTable.abortStagedChanges()
+      }
+
+      assertNoStagedArtifacts(tableRoot, 0L, Some(beforeFiles))
+      checkAnswer(sql("SELECT * FROM t"), Seq(Row(1, "live")))
     }
   }
 }

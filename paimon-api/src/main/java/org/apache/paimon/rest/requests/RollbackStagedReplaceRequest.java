@@ -28,6 +28,8 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonPro
 
 import javax.annotation.Nullable;
 
+import java.beans.ConstructorProperties;
+
 /** Request for rolling back an unpublished staged table replacement. */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class RollbackStagedReplaceRequest implements RESTRequest {
@@ -52,6 +54,12 @@ public class RollbackStagedReplaceRequest implements RESTRequest {
     private final long replacedSchemaId;
 
     @JsonCreator
+    @ConstructorProperties({
+        FIELD_EXPECTED_TABLE_UUID,
+        FIELD_PREVIOUS_SCHEMA_ID,
+        FIELD_PREVIOUS_SNAPSHOT_ID,
+        FIELD_REPLACED_SCHEMA_ID
+    })
     public RollbackStagedReplaceRequest(
             @JsonProperty(FIELD_EXPECTED_TABLE_UUID) String expectedTableUuid,
             @JsonProperty(FIELD_PREVIOUS_SCHEMA_ID) long previousSchemaId,
