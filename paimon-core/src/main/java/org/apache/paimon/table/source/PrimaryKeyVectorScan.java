@@ -215,13 +215,21 @@ public class PrimaryKeyVectorScan implements VectorScan {
         private final long snapshotId;
         private final List<VectorSearchSplit> splits;
 
-        private Plan(long snapshotId, List<BucketVectorSearchSplit> splits) {
+        Plan(long snapshotId, List<BucketVectorSearchSplit> splits) {
             this.snapshotId = snapshotId;
             this.splits = Collections.unmodifiableList(new ArrayList<VectorSearchSplit>(splits));
         }
 
         public long snapshotId() {
             return snapshotId;
+        }
+
+        List<BucketVectorSearchSplit> bucketSplits() {
+            List<BucketVectorSearchSplit> buckets = new ArrayList<>(splits.size());
+            for (VectorSearchSplit split : splits) {
+                buckets.add((BucketVectorSearchSplit) split);
+            }
+            return buckets;
         }
 
         @Override

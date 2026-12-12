@@ -174,23 +174,10 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
 
     @Override
     public VectorRangeRead newVectorRangeRead(VectorDistanceRange distanceRange) {
-        validateSearch();
-        checkArgument(
-                !limitSet || limit > 0, "withLimit() must be positive for vector range search.");
-        checkArgument(
-                vector == null && multiVector == null,
-                "Pass query vectors to VectorRangeRead.searchBatch() or searchTopK(); do not set withVector() or withMultiVector().");
-        checkNotNull(distanceRange, "Vector distance range must be set.");
-        checkNotNull(vectorColumn, "Vector column must be set via withVectorColumn()");
-        checkArgument(
-                !VectorIndexUtils.isMultiVector(vectorColumn.type()),
-                "Vector range search requires a single-vector column.");
+        validateRangeSearch(distanceRange);
         checkArgument(
                 table.coreOptions().dataEvolutionEnabled(),
                 "Vector range search requires a Data Evolution table.");
-        checkArgument(
-                !(table instanceof FallbackReadFileStoreTable),
-                "Vector range search does not support branch fallback reads.");
         return new VectorRangeRead(
                 table,
                 vectorColumn,
@@ -200,6 +187,41 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
                 partitionFilter,
                 filter,
                 pinnedSnapshot);
+    }
+
+    @Override
+    public PrimaryKeyVectorRangeRead newPrimaryKeyVectorRangeRead(
+            VectorDistanceRange distanceRange) {
+        validateRangeSearch(distanceRange);
+        checkArgument(
+                isPrimaryKeyVectorSearch(),
+                "Primary-key vector range search requires a configured primary-key vector index.");
+        return new PrimaryKeyVectorRangeRead(
+                table,
+                vectorColumn,
+                distanceRange,
+                limit,
+                options,
+                partitionFilter,
+                filter,
+                pinnedSnapshot);
+    }
+
+    private void validateRangeSearch(VectorDistanceRange distanceRange) {
+        validateSearch();
+        checkArgument(
+                !limitSet || limit > 0, "withLimit() must be positive for vector range search.");
+        checkArgument(
+                vector == null && multiVector == null,
+                "Pass query vectors to searchBatch() or searchTopK(); do not set withVector() or withMultiVector().");
+        checkNotNull(distanceRange, "Vector distance range must be set.");
+        checkNotNull(vectorColumn, "Vector column must be set via withVectorColumn()");
+        checkArgument(
+                !VectorIndexUtils.isMultiVector(vectorColumn.type()),
+                "Vector range search requires a single-vector column.");
+        checkArgument(
+                !(table instanceof FallbackReadFileStoreTable),
+                "Vector range search does not support branch fallback reads.");
     }
 
     public VectorSearchBuilderImpl withSnapshot(Snapshot snapshot) {
