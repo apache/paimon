@@ -151,8 +151,8 @@ public class SparkWriteITCase {
         // Support both Spark 3.x (WrappedArray) and Spark 4.x (ArraySeq) formats
         assertThat(rows.toString())
                 .satisfiesAnyOf(
-                        s -> assertThat(s).contains("WrappedArray('tag1', 'tag2')"),
-                        s -> assertThat(s).contains("ArraySeq('tag1', 'tag2')"));
+                        s -> assertThat(s).contains("WrappedArray(tag1, tag2)"),
+                        s -> assertThat(s).contains("ArraySeq(tag1, tag2)"));
         assertThat(rows.toString())
                 .satisfiesAnyOf(
                         s -> assertThat(s).contains("WrappedArray(1, 2, 3)"),
@@ -164,8 +164,8 @@ public class SparkWriteITCase {
         rows = spark.sql("SELECT * FROM T").collectAsList();
         assertThat(rows.toString())
                 .satisfiesAnyOf(
-                        s -> assertThat(s).contains("WrappedArray('tag1', 'tag2')"),
-                        s -> assertThat(s).contains("ArraySeq('tag1', 'tag2')"));
+                        s -> assertThat(s).contains("WrappedArray(tag1, tag2)"),
+                        s -> assertThat(s).contains("ArraySeq(tag1, tag2)"));
         assertThat(rows.size()).isEqualTo(3);
 
         // test empty array default value
@@ -207,15 +207,15 @@ public class SparkWriteITCase {
         // test partial write with map defaults
         spark.sql("INSERT INTO T (id) VALUES (1), (2)").collectAsList();
         List<Row> rows = spark.sql("SELECT * FROM T").collectAsList();
-        assertThat(rows.toString()).contains("'key1' -> 'value1'");
-        assertThat(rows.toString()).contains("'key2' -> 'value2'");
+        assertThat(rows.toString()).contains("key1 -> value1");
+        assertThat(rows.toString()).contains("key2 -> value2");
         assertThat(rows.size()).isEqualTo(2);
 
         // test write with DEFAULT keyword for map
         spark.sql("INSERT INTO T VALUES (3, DEFAULT)").collectAsList();
         rows = spark.sql("SELECT * FROM T").collectAsList();
-        assertThat(rows.toString()).contains("'key1' -> 'value1'");
-        assertThat(rows.toString()).contains("'key2' -> 'value2'");
+        assertThat(rows.toString()).contains("key1 -> value1");
+        assertThat(rows.toString()).contains("key2 -> value2");
         assertThat(rows.size()).isEqualTo(3);
 
         // test empty map default value
@@ -250,13 +250,13 @@ public class SparkWriteITCase {
         // test partial write with struct defaults
         spark.sql("INSERT INTO T (id) VALUES (1), (2)").collectAsList();
         List<Row> rows = spark.sql("SELECT * FROM T").collectAsList();
-        assertThat(rows.toString()).contains("[42,'default_value']");
+        assertThat(rows.toString()).contains("[42,default_value]");
         assertThat(rows.size()).isEqualTo(2);
 
         // test write with DEFAULT keyword for struct
         spark.sql("INSERT INTO T VALUES (3, DEFAULT)").collectAsList();
         rows = spark.sql("SELECT * FROM T").collectAsList();
-        assertThat(rows.toString()).contains("[42,'default_value']");
+        assertThat(rows.toString()).contains("[42,default_value]");
         assertThat(rows.size()).isEqualTo(3);
 
         // test complex struct with multiple types
@@ -267,7 +267,7 @@ public class SparkWriteITCase {
 
         spark.sql("INSERT INTO T (id) VALUES (1)").collectAsList();
         rows = spark.sql("SELECT * FROM T").collectAsList();
-        assertThat(rows.toString()).contains("[true,30,'config_name']");
+        assertThat(rows.toString()).contains("[true,30,config_name]");
         assertThat(rows.size()).isEqualTo(1);
     }
 
@@ -315,9 +315,9 @@ public class SparkWriteITCase {
         assertThat(rows.toString()).contains("default_name");
         assertThat(rows.toString())
                 .satisfiesAnyOf(
-                        s -> assertThat(s).contains("WrappedArray('default_tag')"),
-                        s -> assertThat(s).contains("ArraySeq('default_tag')"));
-        assertThat(rows.toString()).contains("Map('created_by' -> 'system')");
+                        s -> assertThat(s).contains("WrappedArray(default_tag)"),
+                        s -> assertThat(s).contains("ArraySeq(default_tag)"));
+        assertThat(rows.toString()).contains("Map(created_by -> system)");
         assertThat(rows.toString()).contains("[true,30]");
 
         // test selective column insertion with mixed defaults
@@ -326,8 +326,8 @@ public class SparkWriteITCase {
         assertThat(rows.toString()).contains("custom_name");
         assertThat(rows.toString())
                 .satisfiesAnyOf(
-                        s -> assertThat(s).contains("WrappedArray('default_tag')"),
-                        s -> assertThat(s).contains("ArraySeq('default_tag')"));
+                        s -> assertThat(s).contains("WrappedArray(default_tag)"),
+                        s -> assertThat(s).contains("ArraySeq(default_tag)"));
         assertThat(rows.size()).isEqualTo(2);
 
         // test write with some DEFAULT keywords for mixed types

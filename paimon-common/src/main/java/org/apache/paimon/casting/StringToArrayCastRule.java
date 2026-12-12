@@ -38,11 +38,13 @@ class StringToArrayCastRule extends AbstractCastRule<BinaryString, InternalArray
     static final StringToArrayCastRule INSTANCE = new StringToArrayCastRule();
 
     // Pattern for bracket format: [element1, element2, element3]
-    private static final Pattern BRACKET_ARRAY_PATTERN = Pattern.compile("^\\s*\\[(.*)\\]\\s*$");
+    private static final Pattern BRACKET_ARRAY_PATTERN =
+            Pattern.compile("^\\s*\\[(.*)\\]\\s*$", Pattern.DOTALL);
 
     // Pattern for SQL function format: ARRAY(element1, element2, element3)
     private static final Pattern FUNCTION_ARRAY_PATTERN =
-            Pattern.compile("^\\s*ARRAY\\s*\\((.*)\\)\\s*$", Pattern.CASE_INSENSITIVE);
+            Pattern.compile(
+                    "^\\s*ARRAY\\s*\\((.*)\\)\\s*$", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
     private StringToArrayCastRule() {
         super(
@@ -71,6 +73,9 @@ class StringToArrayCastRule extends AbstractCastRule<BinaryString, InternalArray
             BinaryString value, CastExecutor<BinaryString, Object> elementCastExecutor) {
         try {
             String str = value.toString().trim();
+            if ("NULL".equalsIgnoreCase(str)) {
+                return null;
+            }
             if ("[]".equals(str) || "ARRAY()".equalsIgnoreCase(str)) {
                 return new GenericArray(new Object[0]);
             }

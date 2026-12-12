@@ -24,6 +24,75 @@ import org.apache.spark.sql.Row
 
 class DefaultValueTest extends PaimonSparkTestBase {
 
+  test("Default Value: NULL elements in an array") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, a ARRAY<INT> DEFAULT ARRAY(1, NULL))")
+      sql("INSERT INTO t (id) VALUES (1)")
+      checkAnswer(sql("SELECT a FROM t"), Seq(Row(Seq(1, null))))
+    }
+  }
+
+  test("Default Value: NULL map value") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, m MAP<INT, INT> DEFAULT MAP(1, NULL))")
+      sql("INSERT INTO t (id) VALUES (1)")
+      checkAnswer(sql("SELECT m FROM t"), Seq(Row(Map(1 -> null))))
+    }
+  }
+
+  test("Default Value: NULL field in a struct") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, r STRUCT<a: INT, b: INT> DEFAULT STRUCT(1, NULL))")
+      sql("INSERT INTO t (id) VALUES (1)")
+      checkAnswer(sql("SELECT r FROM t"), Seq(Row(Row(1, null))))
+    }
+  }
+
+  test("Default Value: NULL element set by ALTER COLUMN") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, a ARRAY<STRING>)")
+      sql("ALTER TABLE t ALTER COLUMN a SET DEFAULT ARRAY(\"x\", NULL)")
+      sql("INSERT INTO t (id) VALUES (1)")
+      checkAnswer(sql("SELECT a FROM t"), Seq(Row(Seq("x", null))))
+    }
+  }
+
+  test("Default Value: single-quoted strings in an array and a struct") {
+    withTable("t") {
+      sql(
+        "CREATE TABLE t (id INT, a ARRAY<STRING> DEFAULT ARRAY('NULL', NULL), " +
+          "r STRUCT<s: STRING> DEFAULT STRUCT('say \"hi\"'))")
+      sql("INSERT INTO t (id) VALUES (1)")
+      checkAnswer(sql("SELECT a, r FROM t"), Seq(Row(Seq("NULL", null), Row("say \"hi\""))))
+    }
+  }
+
+  test("Default Value: SQL strings in a complex default survive SHOW CREATE TABLE") {
+    withSparkSQLConf(
+      "spark.sql.ansi.enabled" -> "true",
+      "spark.sql.ansi.doubleQuotedIdentifiers" -> "true") {
+      withTable("t", "t2") {
+        sql("CREATE TABLE t (id INT, a ARRAY<STRING> DEFAULT ARRAY('a\\nb', 'it\\'s', NULL))")
+        val ddl = sql("SHOW CREATE TABLE t").head().getString(0)
+        val column = ddl.substring(ddl.indexOf("a ARRAY<STRING>"), ddl.indexOf(")\nUSING"))
+        sql(s"CREATE TABLE t2 (id INT, $column)")
+        sql("INSERT INTO t (id) VALUES (1)")
+        sql("INSERT INTO t2 (id) VALUES (1)")
+        val expected = Seq(Row(Seq("a\nb", "it's", null)))
+        checkAnswer(sql("SELECT a FROM t"), expected)
+        checkAnswer(sql("SELECT a FROM t2"), expected)
+      }
+    }
+  }
+
+  test("Default Value: NULL array and struct") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, a ARRAY<INT> DEFAULT NULL, r STRUCT<b: INT> DEFAULT NULL)")
+      sql("INSERT INTO t (id) VALUES (1)")
+      checkAnswer(sql("SELECT a, r FROM t"), Seq(Row(null, null)))
+    }
+  }
+
   test("Default Value: MAP TYPE") {
     withTable("t") {
       spark.sql("""CREATE TABLE IF NOT EXISTS t (
