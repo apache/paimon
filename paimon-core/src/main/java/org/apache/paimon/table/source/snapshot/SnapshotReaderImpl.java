@@ -19,6 +19,7 @@
 package org.apache.paimon.table.source.snapshot;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.codegen.CodeGenUtils;
@@ -37,6 +38,8 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.PartitionEntry;
+import org.apache.paimon.mergetree.SortedRun;
+import org.apache.paimon.mergetree.compact.IntervalPartition;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.DataEvolutionFileStoreScan;
 import org.apache.paimon.operation.FileStoreScan;
@@ -113,6 +116,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
     private boolean hasNonPartitionFilter;
     @Nullable private RowRangeIndex rowRangeIndex;
     private RecordComparator lazyPartitionComparator;
+    private RecordComparator lazyKeyComparator;
     private CacheMetrics dvMetaCacheMetrics;
 
     public SnapshotReaderImpl(
@@ -607,16 +611,20 @@ public class SnapshotReaderImpl implements SnapshotReader {
                                         Pair.of(part, bucket), Collections.emptyMap());
                 // A primary-key diff must read both versions of a shared file when its visible
                 // rows changed. Append diffs only read newly added files.
-                deduplicate(
-                        beforeEntries,
-                        dataEntries,
-                        file ->
-                                tableSchema.primaryKeys().isEmpty()
-                                        || sameDeletionVector(
-                                                part,
-                                                bucket,
-                                                beforeVectors.get(file),
-                                                afterVectors.get(file)));
+                Set<ManifestEntry> unchangedEntries =
+                        deduplicate(
+                                beforeEntries,
+                                dataEntries,
+                                file ->
+                                        tableSchema.primaryKeys().isEmpty()
+                                                || sameDeletionVector(
+                                                        part,
+                                                        bucket,
+                                                        beforeVectors.get(file),
+                                                        afterVectors.get(file)));
+                if (!isStreaming && diffMergesUnchangedFiles()) {
+                    keepOverlappingUnchangedFiles(unchangedEntries, beforeEntries, dataEntries);
+                }
 
                 List<DataFileMeta> before =
                         beforeEntries.stream()
@@ -911,10 +919,83 @@ public class SnapshotReaderImpl implements SnapshotReader {
     }
 
     /**
+     * Whether the value of a key in a diff also depends on the records in files which are unchanged
+     * between the two snapshots. With deletion vectors each file is already merged. Otherwise only
+     * a deduplicate table without sequence field can take the newest record as the value.
+     */
+    private boolean diffMergesUnchangedFiles() {
+        if (tableSchema.primaryKeys().isEmpty() || deletionVectors) {
+            return false;
+        }
+        MergeEngine mergeEngine = options.mergeEngine();
+        if (mergeEngine == MergeEngine.FIRST_ROW) {
+            return false;
+        }
+        return mergeEngine != MergeEngine.DEDUPLICATE || !options.sequenceField().isEmpty();
+    }
+
+    /**
+     * Add the unchanged entries whose key range overlaps with a changed file back to both sides of
+     * the diff, because their records have to be merged with the records of that file.
+     */
+    private void keepOverlappingUnchangedFiles(
+            Set<ManifestEntry> unchangedEntries,
+            List<ManifestEntry> beforeEntries,
+            List<ManifestEntry> dataEntries) {
+        if (unchangedEntries.isEmpty()) {
+            return;
+        }
+        Map<String, ManifestEntry> unchanged = new HashMap<>();
+        Map<String, DataFileMeta> files = new HashMap<>();
+        for (ManifestEntry entry : unchangedEntries) {
+            unchanged.put(entry.fileName(), entry);
+            files.put(entry.fileName(), entry.file());
+        }
+        beforeEntries.forEach(entry -> files.put(entry.fileName(), entry.file()));
+        dataEntries.forEach(entry -> files.put(entry.fileName(), entry.file()));
+
+        List<ManifestEntry> overlapping = new ArrayList<>();
+        for (List<SortedRun> section :
+                new IntervalPartition(new ArrayList<>(files.values()), keyComparator())
+                        .partition()) {
+            List<ManifestEntry> unchangedInSection = new ArrayList<>();
+            boolean hasChangedFile = false;
+            for (SortedRun run : section) {
+                for (DataFileMeta file : run.files()) {
+                    ManifestEntry entry = unchanged.get(file.fileName());
+                    if (entry == null) {
+                        hasChangedFile = true;
+                    } else {
+                        unchangedInSection.add(entry);
+                    }
+                }
+            }
+            if (hasChangedFile) {
+                overlapping.addAll(unchangedInSection);
+            }
+        }
+        if (!overlapping.isEmpty()) {
+            beforeEntries.addAll(overlapping);
+            dataEntries.addAll(overlapping);
+        }
+    }
+
+    private RecordComparator keyComparator() {
+        if (lazyKeyComparator == null) {
+            lazyKeyComparator =
+                    CodeGenUtils.newRecordComparator(
+                            tableSchema.logicalTrimmedPrimaryKeysType().getFieldTypes());
+        }
+        return lazyKeyComparator;
+    }
+
+    /**
      * Remove unchanged entries common to both lists using HashSet for O(n+m) complexity instead of
      * O(n*m) with List.remove().
+     *
+     * @return the removed entries
      */
-    private static void deduplicate(
+    private static Set<ManifestEntry> deduplicate(
             List<ManifestEntry> beforeEntries,
             List<ManifestEntry> dataEntries,
             Filter<String> unchangedFile) {
@@ -929,5 +1010,6 @@ public class SnapshotReaderImpl implements SnapshotReader {
                     return false;
                 });
         dataEntries.removeAll(commonEntries);
+        return commonEntries;
     }
 }
