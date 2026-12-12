@@ -18,9 +18,10 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.predicate.{Predicate, PredicateBuilder, Transform}
+import org.apache.paimon.data.Timestamp
+import org.apache.paimon.predicate.{FieldTransform, Predicate, PredicateBuilder, Transform}
 import org.apache.paimon.spark.util.SparkExpressionConverter.{toPaimonArrayLiteral, toPaimonLiteral, toPaimonTransform}
-import org.apache.paimon.types.{ArrayType, RowType}
+import org.apache.paimon.types.{ArrayType, DataTypeChecks, DataTypeFamily, RowType}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.connector.expressions.{Expression, Literal}
@@ -53,7 +54,7 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
             if (isNaN(literal)) {
               builder.isNaN(transform)
             } else {
-              builder.equal(transform, literal)
+              equal(transform, literal)
             }
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
@@ -67,7 +68,7 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
             } else if (isNaN(literal)) {
               builder.isNaN(transform)
             } else {
-              PredicateBuilder.and(builder.isNotNull(transform), builder.equal(transform, literal))
+              PredicateBuilder.and(builder.isNotNull(transform), equal(transform, literal))
             }
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
@@ -76,7 +77,13 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
       case NOT_EQUAL =>
         sparkPredicate match {
           case BinaryPredicate(transform, literal) =>
-            builder.notEqual(transform, literal)
+            nextMicro(transform, literal) match {
+              case Some(next) =>
+                PredicateBuilder.or(
+                  builder.lessThan(transform, literal),
+                  builder.greaterOrEqual(transform, next))
+              case None => builder.notEqual(transform, literal)
+            }
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
@@ -84,7 +91,10 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
       case GREATER_THAN =>
         sparkPredicate match {
           case BinaryPredicate(transform, literal) =>
-            builder.greaterThan(transform, literal)
+            nextMicro(transform, literal) match {
+              case Some(next) => builder.greaterOrEqual(transform, next)
+              case None => builder.greaterThan(transform, literal)
+            }
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
@@ -92,6 +102,7 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
       case GREATER_THAN_OR_EQUAL =>
         sparkPredicate match {
           case BinaryPredicate((transform, literal)) =>
+            nextMicro(transform, literal)
             builder.greaterOrEqual(transform, literal)
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
@@ -100,6 +111,7 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
       case LESS_THAN =>
         sparkPredicate match {
           case BinaryPredicate(transform, literal) =>
+            nextMicro(transform, literal)
             builder.lessThan(transform, literal)
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
@@ -108,7 +120,10 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
       case LESS_THAN_OR_EQUAL =>
         sparkPredicate match {
           case BinaryPredicate(transform, literal) =>
-            builder.lessOrEqual(transform, literal)
+            nextMicro(transform, literal) match {
+              case Some(next) => builder.lessThan(transform, next)
+              case None => builder.lessOrEqual(transform, literal)
+            }
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
@@ -116,7 +131,11 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
       case IN =>
         sparkPredicate match {
           case MultiPredicate(transform, literals) =>
-            builder.in(transform, literals.toList.asJava)
+            if (exceedsSparkTimestampPrecision(transform)) {
+              PredicateBuilder.or(literals.map(literal => equal(transform, literal)).asJava)
+            } else {
+              builder.in(transform, literals.toList.asJava)
+            }
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
@@ -193,6 +212,36 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
     }
   }
 
+  private def equal(transform: Transform, literal: Object): Predicate = {
+    nextMicro(transform, literal) match {
+      case Some(next) =>
+        PredicateBuilder.and(
+          builder.greaterOrEqual(transform, literal),
+          builder.lessThan(transform, next))
+      case None => builder.equal(transform, literal)
+    }
+  }
+
+  /**
+   * Spark reads a timestamp with sub-microsecond precision truncated to whole microseconds, so a
+   * comparison with a microsecond literal L holds for the stored values in [L, L + 1us). For such a
+   * column, returns L + 1us so callers can compare the stored values with the microsecond
+   * boundaries Spark sees. Returns None when the values Spark sees are the stored values.
+   */
+  private def nextMicro(transform: Transform, literal: Object): Option[Timestamp] = {
+    if (!exceedsSparkTimestampPrecision(transform)) {
+      None
+    } else {
+      (transform, literal) match {
+        case (_: FieldTransform, timestamp: Timestamp) =>
+          Some(Timestamp.fromMicros(Math.addExact(timestamp.toMicros, 1L)))
+        case _ =>
+          throw new UnsupportedOperationException(
+            s"Cannot align $transform with Spark's microsecond timestamps.")
+      }
+    }
+  }
+
   private object UnaryPredicate {
     def unapply(sparkPredicate: SparkPredicate): Option[Transform] = {
       sparkPredicate.children() match {
@@ -266,6 +315,14 @@ object SparkV2FilterConverter extends Logging {
   private val STRING_CONTAINS = "CONTAINS"
   private val ALWAYS_TRUE = "ALWAYS_TRUE"
   private val ALWAYS_FALSE = "ALWAYS_FALSE"
+
+  private def exceedsSparkTimestampPrecision(transform: Transform): Boolean = {
+    val outputType = transform.outputType()
+    outputType != null && outputType.is(DataTypeFamily.TIMESTAMP) &&
+    DataTypeChecks.getPrecision(outputType) > SPARK_TIMESTAMP_PRECISION
+  }
+
+  private val SPARK_TIMESTAMP_PRECISION = 6
 
   private def isNaN(value: Object): Boolean = value match {
     case f: java.lang.Float => f.isNaN
