@@ -34,6 +34,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.DataTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
@@ -61,6 +62,34 @@ import static org.mockito.Mockito.when;
 
 /** Unit tests for {@link BinlogTable}. */
 public class BinlogTableTest extends TableTestBase {
+
+    @Test
+    public void testSwitchToBranchPreservesBinlog() throws Exception {
+        String name = "events";
+        catalog.createTable(
+                identifier(name),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier(name));
+        table.createBranch("dev");
+        write(table, GenericRow.of(1));
+        write(table.switchToBranch("dev"), GenericRow.of(2));
+
+        DataTable main = (DataTable) catalog.getTable(identifier(name + "$binlog"));
+        DataTable dev =
+                (DataTable) catalog.getTable(new Identifier(database, name, "dev", "binlog"));
+        InternalRow expected =
+                GenericRow.of(BinaryString.fromString("+I"), new GenericArray(new Object[] {2}));
+        assertThat(read(dev)).containsExactly(expected);
+        DataTable switched = main.switchToBranch("dev");
+        assertThat(read(switched)).containsExactly(expected);
+        assertThat(switched.rowType()).isEqualTo(dev.rowType());
+        assertThat(switched.name()).isEqualTo(dev.name());
+    }
 
     @Test
     public void testReadBatchSizerPropagatesToDataRead() {

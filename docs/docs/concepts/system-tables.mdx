@@ -222,6 +222,10 @@ it packs an update-before and update-after pair into one row, with `[before, aft
 array. Insertions and deletions use single-element arrays. A batch read uses single-element
 arrays and does not perform this pairing.
 
+To read the binlog on a branch named `dev`, open `T$branch_dev$binlog` in the catalog.
+In Java, calling `switchToBranch("dev")` on `T$binlog` returns `T$branch_dev$binlog`.
+Reapply any dynamic options you need to the returned table.
+
 The following Flink example assumes that the underlying table produces update-before and
 update-after records; see [Changelog Producers](../primary-key-table/changelog-producer).
 

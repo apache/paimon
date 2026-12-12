@@ -23,6 +23,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.reader.PackChangelogReader;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.table.DataTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.Table;
@@ -74,6 +75,11 @@ public class BinlogTable extends AuditLogTable {
             fields.add(field.newType(new ArrayType(field.type().nullable())));
         }
         return new RowType(fields);
+    }
+
+    @Override
+    public DataTable switchToBranch(String branchName) {
+        return new BinlogTable(wrapped.switchToBranch(branchName));
     }
 
     @Override
