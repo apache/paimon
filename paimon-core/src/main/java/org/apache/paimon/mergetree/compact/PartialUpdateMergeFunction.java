@@ -67,6 +67,15 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
     public static final String SEQUENCE_GROUP = "sequence-group";
+
+    private static final String RETRACT_NOT_SUPPORTED =
+            String.join(
+                    "\n",
+                    "By default, Partial update can not accept delete records,"
+                            + " you can choose one of the following solutions:",
+                    "1. Configure 'ignore-delete' to ignore delete records.",
+                    "2. Configure 'partial-update.remove-record-on-delete' to remove the whole row when receiving delete records.",
+                    "3. Configure 'sequence-group's to retract partial columns. Also configure 'partial-update.remove-record-on-sequence-group' to remove the whole row when receiving deleted records of `specified sequence group`.");
     public static final String SEQUENCE_GROUP_SORT_ORDER = SEQUENCE_GROUP + ".sort-order";
     private static final String SEQUENCE_GROUP_PK_ERROR =
             "The sequence-group '%s' contains primary key field '%s', "
@@ -133,6 +142,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final List<WrapperWithFieldIndex<FieldsComparator>> fieldSeqComparators;
     private final boolean fieldSequenceEnabled;
     private final List<WrapperWithFieldIndex<FieldAggregator>> fieldAggregators;
+    private final Map<Integer, Object> emptyAccumulators;
+
     private final boolean removeRecordOnDelete;
     private final Map<Integer, FieldsComparator> deleteGroupComparators;
     private final boolean[] nullables;
@@ -165,6 +176,16 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         this.ignoreDelete = ignoreDelete;
         this.fieldSeqComparators = getKeySortedListFromMap(fieldSeqComparators);
         this.fieldAggregators = getKeySortedListFromMap(fieldAggregators);
+        // Aggregators that define an empty accumulator start from it, or from null for a nullable
+        // field, instead of from a leading retraction. Other fields are seeded as before.
+        this.emptyAccumulators = new HashMap<>();
+        fieldAggregators.forEach(
+                (i, aggregator) -> {
+                    Object emptyAccumulator = aggregator.emptyAccumulator();
+                    if (emptyAccumulator != null) {
+                        emptyAccumulators.put(i, nullables[i] ? null : emptyAccumulator);
+                    }
+                });
         this.fieldSequenceEnabled = fieldSequenceEnabled;
         this.removeRecordOnDelete = removeRecordOnDelete;
         this.deleteGroupComparators = new HashMap<>();
@@ -201,7 +222,11 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         if (kv.valueKind().isRetract()) {
 
             if (!notNullColumnFilled) {
-                initRow(row, kv.value());
+                if (fieldSequenceEnabled && !ignoreDelete) {
+                    initRetractRow(row, kv.value());
+                } else {
+                    initRow(row, kv.value());
+                }
                 notNullColumnFilled = true;
             }
 
@@ -227,18 +252,14 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                 return;
             }
 
-            String msg =
-                    String.join(
-                            "\n",
-                            "By default, Partial update can not accept delete records,"
-                                    + " you can choose one of the following solutions:",
-                            "1. Configure 'ignore-delete' to ignore delete records.",
-                            "2. Configure 'partial-update.remove-record-on-delete' to remove the whole row when receiving delete records.",
-                            "3. Configure 'sequence-group's to retract partial columns. Also configure 'partial-update.remove-record-on-sequence-group' to remove the whole row when receiving deleted records of `specified sequence group`.");
-
-            throw new IllegalArgumentException(msg);
+            throw new IllegalArgumentException(RETRACT_NOT_SUPPORTED);
         }
 
+        if (ignoreDelete && fieldSequenceEnabled && notNullColumnFilled && !meetInsert) {
+            // The first ignored retract seeded the row, which is kept for a possible DELETE
+            // result. Its values must not be aggregated, so empty those aggregators.
+            emptyAccumulators.forEach(row::setField);
+        }
         latestSequenceNumber = kv.sequenceNumber();
         if (fieldSeqComparators.isEmpty()) {
             if (currentDeleteRow) {
@@ -431,6 +452,21 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         }
     }
 
+    private void initRetractRow(GenericRow row, InternalRow value) {
+        // Seed the row as initRow does, but a retraction must not seed an aggregator with its own
+        // contribution, so those start empty, even if their sequence group skips every record.
+        initRow(row, value);
+        emptyAccumulators.forEach(row::setField);
+    }
+
+    private GenericRow copyRow(GenericRow row) {
+        GenericRow copy = new GenericRow(row.getRowKind(), row.getFieldCount());
+        for (int i = 0; i < row.getFieldCount(); i++) {
+            copy.setField(i, row.getField(i));
+        }
+        return copy;
+    }
+
     private void initRow(GenericRow row, InternalRow value) {
         for (int i = 0; i < getters.length; i++) {
             Object field = getters[i].getFieldOrNull(value);
@@ -441,6 +477,14 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         }
     }
 
+    private void checkNotNullFields(InternalRow value) {
+        for (int i = 0; i < getters.length; i++) {
+            if (!nullables[i] && getters[i].getFieldOrNull(value) == null) {
+                throw new IllegalArgumentException("Field " + i + " can not be null");
+            }
+        }
+    }
+
     @Override
     public KeyValue getResult() {
         if (reused == null) {
@@ -448,7 +492,89 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         }
 
         RowKind rowKind = currentDeleteRow || !meetInsert ? RowKind.DELETE : RowKind.INSERT;
-        return reused.replace(currentKey, latestSequenceNumber, rowKind, row);
+        GenericRow result = row;
+        if (fieldSequenceEnabled && !meetInsert && !currentDeleteRow && !ignoreDelete) {
+            // A later merge retracts the DELETE payload again. Let each aggregator convert its
+            // retraction-only accumulator, and keep the accumulator for subsequent calls to add().
+            for (WrapperWithFieldIndex<FieldAggregator> field : fieldAggregators) {
+                int i = field.fieldIndex;
+                Object accumulator = row.getField(i);
+                Object retraction = field.getValue().retractionResult(accumulator);
+                if (retraction != accumulator) {
+                    if (result == row) {
+                        result = copyRow(row);
+                    }
+                    result.setField(i, retraction);
+                }
+            }
+        }
+        return reused.replace(currentKey, latestSequenceNumber, rowKind, result);
+    }
+
+    @Override
+    public void validateRetract(KeyValue kv) {
+        // Mirrors the retract branches of add() for a single retraction, without computing a
+        // merged result. Like initRow, reject null values of non-nullable fields first.
+        checkNotNullFields(kv.value());
+        if (ignoreDelete) {
+            return;
+        }
+        if (fieldSequenceEnabled) {
+            boolean[] isProcessedSequenceField = new boolean[getters.length];
+            if (kv.valueKind() == RowKind.DELETE) {
+                // A DELETE that sets a removing sequence group re-initializes the row before any
+                // field is retracted. The retraction seeded the row, so its sequence is not older.
+                for (FieldsComparator comparator : deleteGroupComparators.values()) {
+                    if (!isEmptySequenceGroup(kv, comparator, isProcessedSequenceField)) {
+                        return;
+                    }
+                }
+            }
+            // Visit the fields as retractWithSequenceGroup does: it retracts the aggregators of
+            // the sequence groups that the record sets, and skips groups whose sequence fields
+            // are all null.
+            Iterator<WrapperWithFieldIndex<FieldsComparator>> comparatorIter =
+                    fieldSeqComparators.iterator();
+            WrapperWithFieldIndex<FieldsComparator> curComparator =
+                    comparatorIter.hasNext() ? comparatorIter.next() : null;
+            Iterator<WrapperWithFieldIndex<FieldAggregator>> aggIter = fieldAggregators.iterator();
+            WrapperWithFieldIndex<FieldAggregator> curAgg =
+                    aggIter.hasNext() ? aggIter.next() : null;
+            for (int i = 0; i < getters.length; i++) {
+                FieldsComparator seqComparator = null;
+                if (curComparator != null && curComparator.fieldIndex == i) {
+                    seqComparator = curComparator.getValue();
+                    curComparator = comparatorIter.hasNext() ? comparatorIter.next() : null;
+                }
+                FieldAggregator aggregator = null;
+                if (curAgg != null && curAgg.fieldIndex == i) {
+                    aggregator = curAgg.getValue();
+                    curAgg = aggIter.hasNext() ? aggIter.next() : null;
+                }
+                if (seqComparator == null
+                        || isProcessedSequenceField[i]
+                        || isEmptySequenceGroup(kv, seqComparator, isProcessedSequenceField)) {
+                    continue;
+                }
+                if (isSequenceField[i]) {
+                    for (int field : seqComparator.compareFields()) {
+                        isProcessedSequenceField[field] = true;
+                    }
+                } else if (aggregator != null) {
+                    // retractWithSequenceGroup retracts from the row that the retraction seeded,
+                    // after reset() has reset the aggregator
+                    Object field = getters[i].getFieldOrNull(kv.value());
+                    Object accumulator =
+                            emptyAccumulators.containsKey(i) ? emptyAccumulators.get(i) : field;
+                    aggregator.reset();
+                    aggregator.validateRetract(accumulator, field);
+                }
+            }
+            return;
+        }
+        if (!removeRecordOnDelete) {
+            throw new IllegalArgumentException(RETRACT_NOT_SUPPORTED);
+        }
     }
 
     @Override
