@@ -37,6 +37,8 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
+import static org.apache.paimon.format.orc.OrcTimestampUtil.SHIFTED_NEGATIVE_TIMESTAMP_WRITE_KEY;
+import static org.apache.paimon.format.orc.OrcTimestampUtil.SHIFTED_NEGATIVE_TIMESTAMP_WRITE_VALUE;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
@@ -106,6 +108,12 @@ public class OrcBulkWriter implements FormatWriter, SupportsWriterMetadata {
                     entry.getKey(),
                     ByteBuffer.wrap(entry.getValue().getBytes(StandardCharsets.UTF_8)));
         }
+        writer.addUserMetadata(
+                SHIFTED_NEGATIVE_TIMESTAMP_WRITE_KEY,
+                ByteBuffer.wrap(
+                        Arrays.copyOf(
+                                SHIFTED_NEGATIVE_TIMESTAMP_WRITE_VALUE,
+                                SHIFTED_NEGATIVE_TIMESTAMP_WRITE_VALUE.length)));
         writer.close();
     }
 

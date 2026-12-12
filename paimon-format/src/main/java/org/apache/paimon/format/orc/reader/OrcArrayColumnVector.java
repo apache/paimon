@@ -37,12 +37,17 @@ public class OrcArrayColumnVector extends AbstractOrcColumnVector
             ListColumnVector hiveVector,
             VectorizedRowBatch orcBatch,
             ArrayType type,
-            boolean legacyTimestampLtzType) {
+            boolean legacyTimestampLtzType,
+            boolean shiftedNegativeTimestampWrite) {
         super(hiveVector, orcBatch);
         this.hiveVector = hiveVector;
         this.paimonVector =
                 createPaimonVector(
-                        hiveVector.child, orcBatch, type.getElementType(), legacyTimestampLtzType);
+                        hiveVector.child,
+                        orcBatch,
+                        type.getElementType(),
+                        legacyTimestampLtzType,
+                        shiftedNegativeTimestampWrite);
     }
 
     @Override

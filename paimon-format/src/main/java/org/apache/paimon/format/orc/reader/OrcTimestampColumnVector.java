@@ -35,6 +35,7 @@ import org.apache.hadoop.hive.ql.exec.vector.VectorizedRowBatch;
 public class OrcTimestampColumnVector extends AbstractOrcColumnVector
         implements org.apache.paimon.data.columnar.TimestampColumnVector {
     private final Boolean legacyTimestampLtzType;
+    private final boolean shiftedNegativeTimestampWrite;
     private final DataType dataType;
     private final TimestampColumnVector vector;
 
@@ -42,11 +43,13 @@ public class OrcTimestampColumnVector extends AbstractOrcColumnVector
             ColumnVector vector,
             VectorizedRowBatch orcBatch,
             DataType dataType,
-            boolean legacyTimestampLtzType) {
+            boolean legacyTimestampLtzType,
+            boolean shiftedNegativeTimestampWrite) {
         super(vector, orcBatch);
         this.vector = (TimestampColumnVector) vector;
         this.dataType = dataType;
         this.legacyTimestampLtzType = legacyTimestampLtzType;
+        this.shiftedNegativeTimestampWrite = shiftedNegativeTimestampWrite;
     }
 
     @Override
@@ -59,7 +62,7 @@ public class OrcTimestampColumnVector extends AbstractOrcColumnVector
             return DateTimeUtils.toInternal(time, nanos % 1_000_000);
         }
         if (dataType instanceof TimestampType) {
-            return OrcTimestampUtil.fromOrcVector(time, nanos);
+            return OrcTimestampUtil.fromOrcVector(time, nanos, shiftedNegativeTimestampWrite);
         }
         return Timestamp.fromEpochMillis(time, nanos % 1_000_000);
     }

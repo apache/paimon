@@ -36,14 +36,29 @@ public class OrcTimestampUtilTest {
     }
 
     @Test
-    public void testFromOrcVectorMinusOneMillisecond() {
+    public void testFromOrcVectorLegacyMinusOneMillisecond() {
         Timestamp expected = Timestamp.fromEpochMillis(-1, 999_999);
-        Timestamp from999 = OrcTimestampUtil.fromOrcVector(999, 999_000_000);
-        assertThat(from999.getMillisecond()).isEqualTo(-1);
-        assertThat(from999.getNanoOfMillisecond()).isEqualTo(999_999);
+        Timestamp from999 = OrcTimestampUtil.fromOrcVector(999, 999_000_000, false);
         assertThat(from999).isEqualTo(expected);
-        assertThat(OrcTimestampUtil.fromOrcVector(-1, 999_999_000)).isEqualTo(expected);
-        assertThat(OrcTimestampUtil.fromOrcVector(-1, 999_999_999)).isEqualTo(expected);
-        assertThat(OrcTimestampUtil.fromOrcVector(-1000, 999_000_999)).isEqualTo(expected);
+        assertThat(OrcTimestampUtil.fromOrcVector(-1, 999_999_000, false)).isEqualTo(expected);
+        assertThat(OrcTimestampUtil.fromOrcVector(-1, 999_999_999, false)).isEqualTo(expected);
+        assertThat(OrcTimestampUtil.fromOrcVector(-1000, 999_000_999, false)).isEqualTo(expected);
+    }
+
+    @Test
+    public void testFromOrcVectorShiftedDistinguishesEpochNeighbors() {
+        Timestamp minusOne = Timestamp.fromEpochMillis(-1, 999_999);
+        Timestamp plus999 = Timestamp.fromEpochMillis(999, 0);
+        java.sql.Timestamp shiftedWrite = OrcTimestampUtil.toWriteSqlTimestamp(minusOne);
+        assertThat(shiftedWrite).isEqualTo(OrcTimestampUtil.toStatisticsTimestamp(minusOne));
+
+        assertThat(
+                        OrcTimestampUtil.fromOrcVector(
+                                shiftedWrite.getTime(), shiftedWrite.getNanos(), true))
+                .isEqualTo(minusOne);
+
+        java.sql.Timestamp plusSql = OrcTimestampUtil.toWriteSqlTimestamp(plus999);
+        assertThat(OrcTimestampUtil.fromOrcVector(plusSql.getTime(), plusSql.getNanos(), true))
+                .isEqualTo(plus999);
     }
 }

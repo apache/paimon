@@ -28,6 +28,8 @@ import org.apache.hadoop.hive.ql.exec.vector.StructColumnVector;
 import org.apache.hadoop.hive.ql.exec.vector.TimestampColumnVector;
 import org.apache.hadoop.hive.ql.exec.vector.VectorizedRowBatch;
 
+import java.nio.charset.StandardCharsets;
+
 /**
  * Converts a TIMESTAMP without time zone to the values ORC stores.
  *
@@ -42,12 +44,38 @@ import org.apache.hadoop.hive.ql.exec.vector.VectorizedRowBatch;
  * Timestamps are written with the same {@link java.sql.Timestamp} encoding stock ORC uses so
  * existing readers round-trip. On read, ORC may subtract one second and add {@code 10^9} to {@code
  * vec.nanos}; {@link #restoreWallClockMillis(long, int)} undoes only that decode path.
+ *
+ * <p>Stock encoding maps {@code 1970-01-01 00:00:00.999} and {@code 1969-12-31 23:59:59.999999999}
+ * to the same {@code (vec.time, vec.nanos)} pair. Files that record {@link
+ * #SHIFTED_NEGATIVE_TIMESTAMP_WRITE_KEY} shift negative wall clocks on write so the pair is unique;
+ * older files keep the stock layout and rely on legacy decode heuristics.
  */
 public final class OrcTimestampUtil {
+
+    /** ORC user metadata written by {@link org.apache.paimon.format.orc.writer.OrcBulkWriter}. */
+    public static final String SHIFTED_NEGATIVE_TIMESTAMP_WRITE_KEY =
+            "paimon.orc.timestamp-shifted-negative-write";
+
+    public static final byte[] SHIFTED_NEGATIVE_TIMESTAMP_WRITE_VALUE =
+            "true".getBytes(StandardCharsets.UTF_8);
 
     private static final int NANOS_PER_SECOND = 1_000_000_000;
 
     private OrcTimestampUtil() {}
+
+    public static boolean isShiftedNegativeTimestampWrite(org.apache.orc.Reader reader) {
+        if (!reader.getMetadataKeys().contains(SHIFTED_NEGATIVE_TIMESTAMP_WRITE_KEY)) {
+            return false;
+        }
+        java.nio.ByteBuffer value = reader.getMetadataValue(SHIFTED_NEGATIVE_TIMESTAMP_WRITE_KEY);
+        if (value == null || !value.hasRemaining()) {
+            return false;
+        }
+        java.nio.ByteBuffer copy = value.duplicate();
+        byte[] bytes = new byte[copy.remaining()];
+        copy.get(bytes);
+        return java.util.Arrays.equals(bytes, SHIFTED_NEGATIVE_TIMESTAMP_WRITE_VALUE);
+    }
 
     /**
      * Store the proleptic wall clock using stock ORC timestamp encoding. The vector is marked UTC
@@ -56,7 +84,7 @@ public final class OrcTimestampUtil {
      */
     public static void writeWallClock(
             TimestampColumnVector vector, int rowId, Timestamp timestamp) {
-        vector.set(rowId, toSqlTimestamp(timestamp));
+        vector.set(rowId, toWriteSqlTimestamp(timestamp));
         vector.setIsUTC(true);
         vector.setUsingProlepticCalendar(true);
     }
@@ -122,6 +150,17 @@ public final class OrcTimestampUtil {
     }
 
     /**
+     * The {@link java.sql.Timestamp} stored in the vector for a wall clock. Negative timestamps
+     * that collide with a later stock ORC decode path use the shifted statistics representation.
+     */
+    public static java.sql.Timestamp toWriteSqlTimestamp(Timestamp timestamp) {
+        if (hasStatisticsRepresentationShift(timestamp)) {
+            return toStatisticsTimestamp(timestamp);
+        }
+        return toSqlTimestamp(timestamp);
+    }
+
+    /**
      * True when ORC column statistics for the logical timestamp use a shifted second. Pushdown and
      * manifest bounds must not mix that representation with the wall-clock literal.
      */
@@ -153,16 +192,12 @@ public final class OrcTimestampUtil {
     }
 
     /**
-     * Decode a proleptic UTC wall clock from raw ORC vector fields. Toward-zero ORC encoding stores
-     * {@code -1 ms} as {@code vec.time = 0} with {@code vec.nanos = 999999000}.
-     */
-    /**
      * Decode a timestamp stripe through the same long encoding {@link
      * org.apache.paimon.format.orc.reader.OrcLegacyTimestampColumnVector} uses.
      */
     public static Timestamp fromLegacyLongEncoding(long timeInNanoSec) {
         java.sql.Timestamp sql = legacySqlTimestamp(timeInNanoSec);
-        return fromOrcVector(sql.getTime(), sql.getNanos());
+        return fromOrcVector(sql.getTime(), sql.getNanos(), false);
     }
 
     public static Timestamp fromHiveOrcTimestamp(long orcMillis, int orcNanos) {
@@ -182,25 +217,69 @@ public final class OrcTimestampUtil {
         return res;
     }
 
-    public static Timestamp fromOrcVector(long orcMillis, int nanos) {
-        long time = restoreWallClockMillis(orcMillis, nanos);
-        if (time == -1 && nanos >= 999_999_000) {
-            return Timestamp.fromEpochMillis(-1, 999_999);
+    public static Timestamp fromOrcVector(long orcMillis, int orcNanos) {
+        return fromOrcVector(orcMillis, orcNanos, false);
+    }
+
+    /**
+     * Decode column statistics for a proleptic TIMESTAMP without time zone. ORC records bounds in
+     * the same shifted representation {@link #toStatisticsTimestamp} uses.
+     */
+    public static Timestamp fromOrcStatistics(long orcMillis, int orcNanos) {
+        long time = undoWriteShiftAndRestore(orcMillis, orcNanos);
+        return Timestamp.fromEpochMillis(time, nanoOfMillisecond(time, orcNanos));
+    }
+
+    public static Timestamp fromOrcVector(
+            long orcMillis, int orcNanos, boolean shiftedNegativeTimestampWrite) {
+        long time = orcMillis;
+        if (shiftedNegativeTimestampWrite) {
+            time = undoWriteShiftAndRestore(orcMillis, orcNanos);
+        } else {
+            time = restoreWallClockMillis(orcMillis, orcNanos);
         }
-        if (time == -1000 && nanos >= 999_000_000) {
-            return Timestamp.fromEpochMillis(-1, 999_999);
+        if (!shiftedNegativeTimestampWrite) {
+            if (time == -1 && orcNanos >= 999_999_000) {
+                return Timestamp.fromEpochMillis(-1, 999_999);
+            }
+            if (time == -1000 && orcNanos >= 999_000_000) {
+                return Timestamp.fromEpochMillis(-1, 999_999);
+            }
+            if (time == 999
+                    && (orcNanos == 999_000_000
+                            || orcNanos == 999_999_000
+                            || orcNanos == 999_999_999)) {
+                return Timestamp.fromEpochMillis(-1, 999_999);
+            }
+            if (time == 0 && orcNanos == 999_999_000) {
+                return Timestamp.fromEpochMillis(-1, 999_999);
+            }
         }
-        if (time == 999 && (nanos == 999_000_000 || nanos == 999_999_000)) {
-            return Timestamp.fromEpochMillis(-1, 999_999);
-        }
-        if (time == 0 && nanos == 999_999_000) {
-            return Timestamp.fromEpochMillis(-1, 999_999);
-        }
-        int baseNanos = (int) (Math.floorMod(time, 1000L) * 1_000_000L);
-        int nanoOfMillisecond = nanos - baseNanos;
+        return Timestamp.fromEpochMillis(time, nanoOfMillisecond(time, orcNanos));
+    }
+
+    private static long undoWriteShiftAndRestore(long orcMillis, int orcNanos) {
+        return restoreWallClockMillis(undoWriteShift(orcMillis, orcNanos), orcNanos);
+    }
+
+    private static int nanoOfMillisecond(long epochMillis, int orcNanos) {
+        int baseNanos = (int) (Math.floorMod(epochMillis, 1000L) * 1_000_000L);
+        int nanoOfMillisecond = orcNanos - baseNanos;
         if (nanoOfMillisecond < 0 || nanoOfMillisecond >= 1_000_000) {
-            nanoOfMillisecond = nanos % 1_000_000;
+            nanoOfMillisecond = orcNanos % 1_000_000;
         }
-        return Timestamp.fromEpochMillis(time, nanoOfMillisecond);
+        return nanoOfMillisecond;
+    }
+
+    private static long undoWriteShift(long orcMillis, int orcNanos) {
+        if (orcMillis >= 0) {
+            return orcMillis;
+        }
+        int nanoOfMillisecond = nanoOfMillisecond(orcMillis, orcNanos);
+        int vecNanos = (int) (Math.floorMod(orcMillis, 1000L) * 1_000_000L + nanoOfMillisecond);
+        if (vecNanos > 999_999) {
+            return orcMillis + 1000L;
+        }
+        return orcMillis;
     }
 }

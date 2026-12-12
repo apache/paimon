@@ -94,6 +94,8 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
 
             SimpleColStatsCollector[] collectors = SimpleColStatsCollector.create(statsCollectors);
             boolean prolepticWallClock = reader.writerUsedProlepticGregorian();
+            boolean shiftedNegativeTimestampWrite =
+                    OrcTimestampUtil.isShiftedNegativeTimestampWrite(reader);
 
             return Pair.of(
                     IntStream.range(0, rowType.getFieldCount())
@@ -111,7 +113,8 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
                                                     columnStatistics[colId],
                                                     rowCount,
                                                     collectors[i],
-                                                    prolepticWallClock);
+                                                    prolepticWallClock,
+                                                    shiftedNegativeTimestampWrite);
                                         }
                                     })
                             .toArray(SimpleColStats[]::new),
@@ -124,7 +127,8 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
             ColumnStatistics stats,
             long rowCount,
             SimpleColStatsCollector collector,
-            boolean prolepticWallClock) {
+            boolean prolepticWallClock,
+            boolean shiftedNegativeTimestampWrite) {
         long nullCount = rowCount - stats.getNumberOfValues();
         if (nullCount == rowCount) {
             // all nulls
@@ -140,7 +144,13 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
 
         SimpleColStats fieldStats;
         try {
-            fieldStats = toFieldStats(field, stats, nullCount, prolepticWallClock);
+            fieldStats =
+                    toFieldStats(
+                            field,
+                            stats,
+                            nullCount,
+                            prolepticWallClock,
+                            shiftedNegativeTimestampWrite);
         } catch (Exception e) {
             LOG.warn("Failed to extract field stats for field {}", field, e);
             fieldStats = new SimpleColStats(null, null, nullCount);
@@ -150,7 +160,11 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
     }
 
     private SimpleColStats toFieldStats(
-            DataField field, ColumnStatistics stats, long nullCount, boolean prolepticWallClock) {
+            DataField field,
+            ColumnStatistics stats,
+            long nullCount,
+            boolean prolepticWallClock,
+            boolean shiftedNegativeTimestampWrite) {
         switch (field.type().getTypeRoot()) {
             case CHAR:
             case VARCHAR:
@@ -231,9 +245,20 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
                 assertStatsClass(field, stats, TimestampColumnStatistics.class);
                 TimestampColumnStatistics timestampStats = (TimestampColumnStatistics) stats;
                 Timestamp min =
-                        wallClockTimestamp(timestampStats.getMinimumUTC(), prolepticWallClock);
+                        wallClockTimestamp(
+                                timestampStats.getMinimumUTC(),
+                                prolepticWallClock,
+                                shiftedNegativeTimestampWrite);
                 Timestamp max =
-                        wallClockTimestamp(timestampStats.getMaximumUTC(), prolepticWallClock);
+                        wallClockTimestamp(
+                                timestampStats.getMaximumUTC(),
+                                prolepticWallClock,
+                                shiftedNegativeTimestampWrite);
+                if (min != null && max != null && min.compareTo(max) > 0) {
+                    Timestamp swap = min;
+                    min = max;
+                    max = swap;
+                }
                 if (min != null && max != null && min.compareTo(max) > 0) {
                     return new SimpleColStats(null, null, nullCount);
                 }
@@ -261,30 +286,18 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
      * millis in the JVM zone.
      */
     private static Timestamp wallClockTimestamp(
-            java.sql.Timestamp timestamp, boolean prolepticWallClock) {
+            java.sql.Timestamp timestamp,
+            boolean prolepticWallClock,
+            boolean shiftedNegativeTimestampWrite) {
         if (timestamp == null) {
             return null;
         }
         long time = timestamp.getTime();
         int nanos = timestamp.getNanos();
         if (prolepticWallClock) {
-            time = OrcTimestampUtil.restoreWallClockMillis(time, nanos);
-            if (time == -1 && nanos >= 999_999_000) {
-                return Timestamp.fromEpochMillis(-1, 999_999);
-            }
-            if (time == 999 && (nanos == 999_000_000 || nanos == 999_999_000)) {
-                return Timestamp.fromEpochMillis(-1, 999_999);
-            }
-            if (time == 0 && nanos == 999_999_000) {
-                return Timestamp.fromEpochMillis(-1, 999_999);
-            }
+            return OrcTimestampUtil.fromOrcStatistics(time, nanos);
         }
-        int baseNanos = (int) (Math.floorMod(time, 1000L) * 1_000_000L);
-        int nanoOfMillisecond = nanos - baseNanos;
-        if (nanoOfMillisecond < 0 || nanoOfMillisecond >= 1_000_000) {
-            nanoOfMillisecond = nanos % 1_000_000;
-        }
-        return OrcTimestampUtil.fromEpochMillis(time, nanoOfMillisecond);
+        return Timestamp.fromEpochMillis(time, nanos % 1_000_000);
     }
 
     /**

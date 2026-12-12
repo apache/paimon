@@ -128,6 +128,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
             ReadBatchSizer readBatchSizer = context.readBatchSizer();
             int defaultBatchSize = Math.max(1, batchSize / poolSize);
             final boolean prolepticWallClock = fileReader.writerUsedProlepticGregorian();
+            final boolean shiftedNegativeTimestampWrite =
+                    OrcTimestampUtil.isShiftedNegativeTimestampWrite(fileReader);
             Pool<OrcReaderBatch> poolOfBatches =
                     createPoolOfBatches(
                             context.filePath(),
@@ -136,7 +138,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
                             physicalReadSchema,
                             physicalReadType,
                             readBatchSizer,
-                            prolepticWallClock);
+                            prolepticWallClock,
+                            shiftedNegativeTimestampWrite);
             IntFunction<OrcReaderBatch> batchFactory =
                     size ->
                             createReaderBatch(
@@ -145,7 +148,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
                                     poolOfBatches.recycler(),
                                     context.fileIO(),
                                     physicalReadType,
-                                    prolepticWallClock);
+                                    prolepticWallClock,
+                                    shiftedNegativeTimestampWrite);
 
             OrcRecordReader orcReader =
                     createRecordReader(
@@ -183,7 +187,7 @@ public class OrcReaderFactory implements FormatReaderFactory {
             VectorizedRowBatch orcBatch,
             Pool.Recycler<OrcReaderBatch> recycler,
             FileIO fileIO) {
-        return createReaderBatch(filePath, orcBatch, recycler, fileIO, tableType, false);
+        return createReaderBatch(filePath, orcBatch, recycler, fileIO, tableType, false, false);
     }
 
     private OrcReaderBatch createReaderBatch(
@@ -192,7 +196,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
             Pool.Recycler<OrcReaderBatch> recycler,
             FileIO fileIO,
             RowType readType,
-            boolean prolepticWallClock) {
+            boolean prolepticWallClock,
+            boolean shiftedNegativeTimestampWrite) {
         List<String> tableFieldNames = readType.getFieldNames();
         List<DataType> tableFieldTypes = readType.getFieldTypes();
 
@@ -206,7 +211,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
                             orcBatch.cols[tableFieldNames.indexOf(name)],
                             orcBatch,
                             type,
-                            legacyTimestampLtzType);
+                            legacyTimestampLtzType,
+                            shiftedNegativeTimestampWrite);
         }
         return new OrcReaderBatch(
                 filePath,
@@ -227,7 +233,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
     // ------------------------------------------------------------------------
 
     private Pool<OrcReaderBatch> createPoolOfBatches(Path filePath, int numBatches, FileIO fileIO) {
-        return createPoolOfBatches(filePath, numBatches, fileIO, schema, tableType, null, false);
+        return createPoolOfBatches(
+                filePath, numBatches, fileIO, schema, tableType, null, false, false);
     }
 
     private Pool<OrcReaderBatch> createPoolOfBatches(
@@ -237,7 +244,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
             TypeDescription readSchema,
             RowType readType,
             @Nullable ReadBatchSizer readBatchSizer,
-            boolean prolepticWallClock) {
+            boolean prolepticWallClock,
+            boolean shiftedNegativeTimestampWrite) {
         final Pool<OrcReaderBatch> pool = new Pool<>(numBatches);
         int defaultBatchSize = Math.max(1, batchSize / numBatches);
         int allocatedBatchSize =
@@ -254,7 +262,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
                             pool.recycler(),
                             fileIO,
                             readType,
-                            prolepticWallClock);
+                            prolepticWallClock,
+                            shiftedNegativeTimestampWrite);
             pool.add(batch);
         }
 

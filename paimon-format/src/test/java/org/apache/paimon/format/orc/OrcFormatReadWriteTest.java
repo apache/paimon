@@ -428,6 +428,39 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
      * pruning must keep the original value on both sides of the epoch.
      */
     @Test
+    public void testEpochMillisecondNeighborsInSameFile() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            Timestamp minusOne = Timestamp.fromEpochMillis(-1, 999_999);
+            Timestamp plus999 = Timestamp.fromEpochMillis(999, 0);
+            List<Timestamp> values = Arrays.asList(minusOne, plus999);
+            Path path = new Path(parent, UUID.randomUUID() + ".orc");
+            writeTimestamps(path, values);
+            assertTimestamps(path, values);
+            assertTimestampStats(path, values);
+            assertEqualityKeeps(path, minusOne);
+            assertEqualityKeeps(path, plus999);
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    public void testLegacyStockTimestampEncodingAroundEpoch() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            Timestamp minusOne = Timestamp.fromEpochMillis(-1, 999_999);
+            Path path = new Path(parent, UUID.randomUUID() + ".orc");
+            writeStockEncodedTimestamps(path, Collections.singletonList(minusOne));
+            assertTimestamps(path, Collections.singletonList(minusOne));
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
     public void testTimestampAroundEpochRoundTripAndEqualityPruning() throws Exception {
         TimeZone original = TimeZone.getDefault();
         try {
@@ -530,16 +563,18 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
             Path beforePath = new Path(parent, UUID.randomUUID() + ".orc");
             writeTimestamps(beforePath, Collections.singletonList(beforeSecond));
             List<Long> stockMillis = readTimestampColumnWithStockOrc(beforePath);
-            assertThat(stockMillis).containsExactly(beforeSecond.getMillisecond());
+            assertThat(stockMillis)
+                    .containsExactly(OrcTimestampUtil.toWriteSqlTimestamp(beforeSecond).getTime());
             assertTimestamps(beforePath, Collections.singletonList(beforeSecond));
 
-            // ORC 1.9.8 maps -1 ms to epoch millis 999 in stock readers; Paimon restores wall
-            // clock.
+            // Shifted-negative files keep stock ORC millis; Paimon restores the wall clock on read.
             Timestamp minusOne = Timestamp.fromEpochMillis(-1, 999_999);
             Path minusOnePath = new Path(parent, UUID.randomUUID() + ".orc");
             writeTimestamps(minusOnePath, Collections.singletonList(minusOne));
-            assertThat(readTimestampColumnWithStockOrc(minusOnePath)).containsExactly(999L);
-            assertThat(readTimestampColumnWithStockOrc(minusOnePath)).doesNotContain(-1L);
+            long stockMinusOneMillis = OrcTimestampUtil.toWriteSqlTimestamp(minusOne).getTime();
+            assertThat(readTimestampColumnWithStockOrc(minusOnePath))
+                    .containsExactly(stockMinusOneMillis);
+            assertTimestamps(minusOnePath, Collections.singletonList(minusOne));
         } finally {
             TimeZone.setDefault(original);
         }
@@ -732,8 +767,39 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
                 Timestamp.fromLocalDateTime(LocalDateTime.of(1969, 12, 31, 23, 59, 59)),
                 Timestamp.fromLocalDateTime(
                         LocalDateTime.of(1969, 12, 31, 23, 59, 58, 500_000_000)),
+                Timestamp.fromEpochMillis(-1, 999_999),
+                Timestamp.fromEpochMillis(999, 0),
                 Timestamp.fromLocalDateTime(LocalDateTime.of(1970, 1, 1, 0, 0)),
                 Timestamp.fromLocalDateTime(LocalDateTime.of(1970, 1, 1, 0, 0, 0, 1_000)));
+    }
+
+    /**
+     * Files written before shifted-negative encoding stored stock {@link
+     * OrcTimestampUtil#toSqlTimestamp} values and omit {@link
+     * OrcTimestampUtil#SHIFTED_NEGATIVE_TIMESTAMP_WRITE_KEY}.
+     */
+    private void writeStockEncodedTimestamps(Path path, List<Timestamp> values) throws IOException {
+        TypeDescription schema =
+                TypeDescription.createStruct().addField("f0", TypeDescription.createTimestamp());
+        org.apache.hadoop.fs.Path hadoopPath =
+                new org.apache.hadoop.fs.Path(path.toUri().toString());
+        Writer writer =
+                OrcFile.createWriter(
+                        hadoopPath,
+                        OrcFile.writerOptions(new Configuration(false))
+                                .setSchema(schema)
+                                .useUTCTimestamp(true)
+                                .setProlepticGregorian(true));
+        VectorizedRowBatch batch = schema.createRowBatch();
+        TimestampColumnVector column = (TimestampColumnVector) batch.cols[0];
+        for (Timestamp value : values) {
+            column.set(batch.size, OrcTimestampUtil.toSqlTimestamp(value));
+            column.setIsUTC(true);
+            column.setUsingProlepticCalendar(true);
+            batch.size++;
+        }
+        writer.addRowBatch(batch);
+        writer.close();
     }
 
     private static List<Timestamp> wallClockTimestamps() {
