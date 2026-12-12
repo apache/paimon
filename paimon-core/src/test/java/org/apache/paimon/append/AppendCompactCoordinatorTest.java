@@ -37,12 +37,16 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.CoreOptions.COMPACTION_MIN_FILE_NUM;
 import static org.apache.paimon.CoreOptions.DELETION_VECTORS_ENABLED;
@@ -204,6 +208,68 @@ public class AppendCompactCoordinatorTest {
     }
 
     @Test
+    public void testBatchKeepsCandidateAcrossPartitionGaps() {
+        AppendCompactCoordinator batchCoordinator =
+                new AppendCompactCoordinator(appendOnlyFileStoreTable, false);
+        List<DataFileMeta> files = generateNewFiles(2, 0);
+        batchCoordinator.notifyNewFiles(partition, Collections.singletonList(files.get(0)));
+        assertThat(batchCoordinator.compactPlan()).isEmpty();
+
+        // Other partitions must not age out a candidate from this finite batch scan.
+        for (int i = 0; i < AppendCompactCoordinator.REMOVE_AGE + 2; i++) {
+            batchCoordinator.notifyNewFiles(row(i + 1), generateNewFiles(1, 0));
+            assertThat(batchCoordinator.compactPlan()).isEmpty();
+        }
+
+        batchCoordinator.notifyNewFiles(partition, Collections.singletonList(files.get(1)));
+        List<AppendCompactTask> tasks = batchCoordinator.compactPlan();
+        assertThat(tasks).hasSize(1);
+        assertThat(tasks.get(0).partition()).isEqualTo(partition);
+        assertThat(tasks.get(0).compactBefore()).containsExactlyInAnyOrderElementsOf(files);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testBatchPlansOnlyPartitionsWithNewCandidates(boolean deletionVectors)
+            throws Exception {
+        FileStoreTable table =
+                createTable(tempDir.resolve("batch-plan-" + deletionVectors), deletionVectors);
+        AppendCompactCoordinator batchCoordinator = new AppendCompactCoordinator(table, false);
+        AtomicInteger plans = new AtomicInteger();
+        batchCoordinator.subCoordinators.put(
+                partition,
+                batchCoordinator.new SubCoordinator(partition) {
+                    @Override
+                    public List<AppendCompactTask> plan() {
+                        plans.incrementAndGet();
+                        return super.plan();
+                    }
+                });
+
+        List<DataFileMeta> files = generateNewFiles(2, 0);
+        batchCoordinator.notifyNewFiles(partition, Collections.singletonList(files.get(0)));
+        assertThat(batchCoordinator.compactPlan()).isEmpty();
+
+        for (int i = 1; i <= 12; i++) {
+            batchCoordinator.notifyNewFiles(row(i), generateNewFiles(1, 0));
+            assertThat(batchCoordinator.compactPlan()).isEmpty();
+        }
+        assertThat(plans).hasValue(1);
+
+        batchCoordinator.notifyNewFiles(partition, Collections.singletonList(files.get(1)));
+        List<AppendCompactTask> tasks = batchCoordinator.compactPlan();
+        assertThat(tasks)
+                .singleElement()
+                .satisfies(
+                        task -> {
+                            assertThat(task.partition()).isEqualTo(partition);
+                            assertThat(task.compactBefore())
+                                    .containsExactlyInAnyOrderElementsOf(files);
+                        });
+        assertThat(plans).hasValue(2);
+    }
+
+    @Test
     public void testBatchScanEmptyTable() {
         compactionCoordinator = new AppendCompactCoordinator(appendOnlyFileStoreTable, false);
         assertThatThrownBy(() -> compactionCoordinator.scan())
@@ -249,27 +315,28 @@ public class AppendCompactCoordinatorTest {
         assertThat(tasks.size()).isEqualTo(taskNum);
     }
 
-    private static Schema schema() {
+    private static Schema schema(boolean deletionVectors) {
         Schema.Builder schemaBuilder = Schema.newBuilder();
         schemaBuilder.column("f0", DataTypes.INT());
         schemaBuilder.column("f1", DataTypes.STRING());
         schemaBuilder.column("f2", DataTypes.STRING());
         schemaBuilder.column("f3", DataTypes.STRING());
         schemaBuilder.option(COMPACTION_MIN_FILE_NUM.key(), "3");
-        schemaBuilder.option(DELETION_VECTORS_ENABLED.key(), "true");
+        schemaBuilder.option(DELETION_VECTORS_ENABLED.key(), Boolean.toString(deletionVectors));
         return schemaBuilder.build();
+    }
+
+    private FileStoreTable createTable(Path tableDir, boolean deletionVectors) throws Exception {
+        FileIO fileIO = new LocalFileIO();
+        org.apache.paimon.fs.Path path = new org.apache.paimon.fs.Path(tableDir.toString());
+        SchemaManager schemaManager = new FileSystemSchemaManager(fileIO, path);
+        TableSchema tableSchema = schemaManager.createTable(schema(deletionVectors));
+        return FileStoreTableFactory.create(fileIO, path, tableSchema);
     }
 
     @BeforeEach
     public void createCoordinator() throws Exception {
-        FileIO fileIO = new LocalFileIO();
-        org.apache.paimon.fs.Path path = new org.apache.paimon.fs.Path(tempDir.toString());
-        SchemaManager schemaManager = new FileSystemSchemaManager(fileIO, path);
-        TableSchema tableSchema = schemaManager.createTable(schema());
-
-        appendOnlyFileStoreTable =
-                FileStoreTableFactory.create(
-                        fileIO, new org.apache.paimon.fs.Path(tempDir.toString()), tableSchema);
+        appendOnlyFileStoreTable = createTable(tempDir, true);
         compactionCoordinator = new AppendCompactCoordinator(appendOnlyFileStoreTable, true);
         partition = BinaryRow.EMPTY_ROW;
     }
