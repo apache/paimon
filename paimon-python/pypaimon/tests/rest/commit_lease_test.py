@@ -254,13 +254,16 @@ def test_grant_after_commit_timeout_is_released(table):
         return CommitLockResponse(True, user, 60000)
 
     catalog.rest_api.acquire_commit_lock.side_effect = delayed_grant
-    with patch('pypaimon.execution.python.write.file_store_commit.time') as timer:
+    with patch('pypaimon.execution.python.write.file_store_commit.time') as timer, \
+            patch('pypaimon.catalog.rest.commit_lease.time') as lease_timer:
+        lease_timer.monotonic = clock
         timer.monotonic = clock
         timer.time.return_value = 100.0
         with pytest.raises(TimeoutError, match='Timed out acquiring'):
             publish(table.copy({'commit.timeout': '1 s'}), catalog)
     assert catalog.commit_snapshot.call_count == 1
     catalog.rest_api.release_commit_lock.assert_called_once()
+    assert catalog.rest_api.release_commit_lock.call_args[1]['deadline'] == pytest.approx(102.01)
 
 
 def test_close_does_not_wait_for_stalled_renewal():
@@ -396,23 +399,44 @@ def test_renewal_rejects_string_false():
         lease.close()
 
 
-def test_slow_acquire_respects_commit_timeout(table):
+@pytest.mark.parametrize('late_grant', [False, True])
+def test_slow_acquire_respects_commit_timeout(table, late_grant):
     import time
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from pypaimon.api.client import HttpClient
 
     requested = threading.Event()
+    releasing = threading.Event()
     resume = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            if self.path.endswith('/commit-lock'):
-                requested.set()
-                resume.wait(1.5)
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             try:
+                if self.path.endswith('/release'):
+                    releasing.set()
+                    resume.wait(1.5)
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+
+                requested.set()
+                if not late_grant:
+                    resume.wait(1.5)
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(b'{"acquired":false}')
+                if late_grant:
+                    # Each read finishes within the socket timeout, but the
+                    # complete grant arrives after the commit deadline.
+                    for _ in range(5):
+                        self.wfile.write(b' ')
+                        self.wfile.flush()
+                        time.sleep(0.03)
+                    self.wfile.write(json.dumps({
+                        'acquired': True, 'commitUser': body['commitUser'], 'leaseMillis': 60000,
+                    }).encode())
+                else:
+                    self.wfile.write(b'{"acquired":false}')
             except OSError:
                 pass  # The client timed out before the server responded.
 
@@ -431,6 +455,8 @@ def test_slow_acquire_respects_commit_timeout(table):
             with pytest.raises(TimeoutError, match='Timed out acquiring'):
                 publish(table.copy({'commit.timeout': '100 ms'}), catalog)
             assert requested.is_set()
+            if late_grant:
+                assert releasing.wait(0.5)
             assert time.monotonic() - start < 1
             assert catalog.commit_snapshot.call_count == 1
         finally:

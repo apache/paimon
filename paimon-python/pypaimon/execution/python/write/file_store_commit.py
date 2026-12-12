@@ -364,9 +364,10 @@ class FileStoreCommit:
         # failed publication still requires a lease for all subsequent attempts.
         lease_required = False
         started = time.monotonic()
+        lease_deadline = started + self.commit_timeout / 1000 if acquire_on_retry else None
 
         def remaining_lease_budget():
-            remaining = self.commit_timeout / 1000 - (time.monotonic() - started)
+            remaining = lease_deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Timed out acquiring REST commit lease for {}".format(
                     self.table.identifier)) from uncertain_commit_exception
@@ -386,7 +387,9 @@ class FileStoreCommit:
                         self._commit_retry_wait(retry_count, remaining_lease_budget())
                         retry_count += 1
                         continue
-                    attempt.callback(lease.close)
+                    # A streamed grant can outlive the budget even when each
+                    # socket read succeeds. Bound cleanup before checking it.
+                    attempt.callback(lease.close, deadline=lease_deadline)
                     remaining_lease_budget()
 
                 latest_snapshot = self.snapshot_manager.get_latest_snapshot()
