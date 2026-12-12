@@ -1270,6 +1270,12 @@ Mainly to resolve data skew on primary keys. We recommend starting with 64 mb wh
             <td>Specify the merge engine for table with primary key.<br /><br />Possible values:<ul><li>"deduplicate": De-duplicate and keep the last row.</li><li>"partial-update": Partial update non-null fields.</li><li>"sparse-update": Update supplied fields, including explicit nulls.</li><li>"aggregation": Aggregate fields with same primary key.</li><li>"first-row": De-duplicate and keep the first row.</li></ul></td>
         </tr>
         <tr>
+            <td><h5>metadata.stats-columns</h5></td>
+            <td style="word-wrap: break-word;">(none)</td>
+            <td>String</td>
+            <td>Comma-separated top-level columns for data file value statistics. When set, it takes precedence over metadata.stats-keep-first-n-columns. An empty list uses the existing column selection rules.</td>
+        </tr>
+        <tr>
             <td><h5>metadata.stats-dense-store</h5></td>
             <td style="word-wrap: break-word;">true</td>
             <td>Boolean</td>

@@ -29,6 +29,7 @@ import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.StatsCollectorFactories;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -43,6 +44,7 @@ import java.util.function.Function;
 public class KeyValueThinDataFileWriterImpl extends KeyValueDataFileWriter {
 
     private final int[] keyStatMapping;
+    private final CoreOptions options;
 
     public KeyValueThinDataFileWriterImpl(
             FileIO fileIO,
@@ -73,6 +75,7 @@ public class KeyValueThinDataFileWriterImpl extends KeyValueDataFileWriter {
                 fileIndexOptions,
                 isExternalPath,
                 managedBlobFields);
+        this.options = options;
         Map<Integer, Integer> idToIndex = new HashMap<>(valueType.getFieldCount());
         for (int i = 0; i < valueType.getFieldCount(); i++) {
             idToIndex.put(valueType.getFields().get(i).id(), i);
@@ -103,6 +106,7 @@ public class KeyValueThinDataFileWriterImpl extends KeyValueDataFileWriter {
             keyStats[i] = valFieldStats[keyStatMapping[i]];
         }
 
+        StatsCollectorFactories.filterValueStats(valFieldStats, options, valueType.getFieldNames());
         return Pair.of(keyStats, valFieldStats);
     }
 }

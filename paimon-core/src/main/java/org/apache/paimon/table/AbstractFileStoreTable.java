@@ -470,6 +470,15 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         TableSchema newTableSchema = tableSchema.copy(newOptions.toMap());
 
         Set<String> mergedDynamicOptionKeys = new HashSet<>(dynamicOptions.keySet());
+        String statsKey = CoreOptions.METADATA_STATS_COLUMNS.key();
+        if (dynamicOptions.get(statsKey) != null
+                && new CoreOptions(newOptions)
+                        .statsColumns()
+                        .equals(new CoreOptions(tableSchema.options()).statsColumns())) {
+            // Flink copies persisted options too. Restating the current selection is a no-op;
+            // keep any existing explicit override or removal when merging the tracked keys below.
+            mergedDynamicOptionKeys.remove(statsKey);
+        }
         if (appliedDynamicOptionKeys != null) {
             mergedDynamicOptionKeys.addAll(appliedDynamicOptionKeys);
         }
@@ -504,6 +513,16 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             TableSchema latestSchema = optionalLatestSchema.get();
             Map<String, String> mergedOptions = new HashMap<>(latestSchema.options());
             mergedOptions.putAll(tableSchema.options());
+            String statsKey = CoreOptions.METADATA_STATS_COLUMNS.key();
+            Map<String, String> statsOptions =
+                    appliedDynamicOptionKeys != null && appliedDynamicOptionKeys.contains(statsKey)
+                            ? tableSchema.options()
+                            : latestSchema.options();
+            if (statsOptions.containsKey(statsKey)) {
+                mergedOptions.put(statsKey, statsOptions.get(statsKey));
+            } else {
+                mergedOptions.remove(statsKey);
+            }
             TableSchema newTableSchema = latestSchema.copy(mergedOptions);
             return copy(newTableSchema);
         } else {
@@ -708,7 +727,8 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                         CoreOptions.BLOB_FIELD,
                         CoreOptions.BLOB_DESCRIPTOR_FIELD,
                         CoreOptions.BLOB_VIEW_FIELD,
-                        CoreOptions.VIDEO_FRAME_FIELD)) {
+                        CoreOptions.VIDEO_FRAME_FIELD,
+                        CoreOptions.METADATA_STATS_COLUMNS)) {
             // Restore the canonical key and aliases together, or a stale alias may take effect
             // when the historical schema has no canonical value.
             List<String> keys = new ArrayList<>();

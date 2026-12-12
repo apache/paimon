@@ -260,6 +260,19 @@ Paimon will automatically collect the statistics of the data file for speeding u
 The statistics collector mode can be configured by `'metadata.stats-mode'`, by default is `'truncate(16)'`.
 You can configure the field level by setting `'fields.{field_name}.stats-mode'`.
 
+Set `'metadata.stats-columns' = 'user_id,score,country'` to select the top-level columns for
+value statistics in newly written data files. A nonempty list takes precedence over
+`metadata.stats-keep-first-n-columns`. Column-specific modes apply only to selected columns,
+which otherwise use the applicable level or table statistics mode. For example, set
+`'fields.score.stats-mode' = 'full'` to keep full bounds for `score`. An unset or empty
+list uses the existing column selection rules. Key and partition statistics, changelog
+statistics, and the statistics used for record-level expiration follow their existing rules.
+Selected column names must exist in the table schema. Column renames update the list.
+Renaming a selected column to a name containing commas or leading or trailing whitespace
+requires removing it from the list in the same ALTER.
+Update field-level statistics modes explicitly in the same ALTER when renaming a column. Remove a column
+from the list before, or together with, dropping it.
+
 For the stats mode of `none`, by default `metadata.stats-dense-store` is `true`, which will significantly reduce the
 storage size of the manifest. But the Paimon sdk in reading engine requires at least version 0.9.1 or 1.0.0 or higher.
 
