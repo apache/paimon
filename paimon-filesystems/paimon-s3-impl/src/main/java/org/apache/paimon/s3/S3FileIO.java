@@ -23,19 +23,27 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.TwoPhaseOutputStream;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.Pair;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FSDataOutputStream;
+import org.apache.hadoop.fs.FSDataOutputStreamBuilder;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.s3a.S3AFileSystem;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
 
 import java.io.IOException;
 import java.net.URI;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+
+import static java.net.HttpURLConnection.HTTP_PRECON_FAILED;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.apache.hadoop.fs.Options.CreateFileOptionKeys.FS_OPTION_CREATE_CONDITIONAL_OVERWRITE;
 
 /** S3 {@link FileIO}. */
 public class S3FileIO extends HadoopCompliantFileIO {
@@ -84,6 +92,49 @@ public class S3FileIO extends HadoopCompliantFileIO {
     @Override
     public void configure(CatalogContext context) {
         this.hadoopOptions = mirrorCertainHadoopConfig(loadHadoopConfigFromContext(context));
+    }
+
+    @Override
+    public boolean tryToWriteAtomic(Path path, String content) throws IOException {
+        org.apache.hadoop.fs.Path target = path(path);
+        FileSystem fs = getFileSystem(target);
+        if (!fs.hasPathCapability(target, FS_OPTION_CREATE_CONDITIONAL_OVERWRITE)) {
+            return super.tryToWriteAtomic(path, content);
+        }
+
+        byte[] bytes = content.getBytes(UTF_8);
+        FSDataOutputStreamBuilder<?, ?> builder = fs.createFile(target);
+        FSDataOutputStream stream =
+                builder.create()
+                        .overwrite(false)
+                        .must(FS_OPTION_CREATE_CONDITIONAL_OVERWRITE, true)
+                        .build();
+        try {
+            stream.write(bytes);
+        } catch (IOException | RuntimeException writeFailure) {
+            // Closing a failed S3A stream can publish its buffered bytes.
+            try {
+                IOException cleanupFailure = stream.abort().anyCleanupException();
+                if (cleanupFailure != null) {
+                    ExceptionUtils.firstOrSuppressed(cleanupFailure, writeFailure);
+                }
+            } catch (RuntimeException cleanupFailure) {
+                ExceptionUtils.firstOrSuppressed(cleanupFailure, writeFailure);
+            }
+            throw writeFailure;
+        }
+
+        try {
+            stream.close();
+            return true;
+        } catch (IOException closeFailure) {
+            if (ExceptionUtils.findThrowable(closeFailure, AwsServiceException.class)
+                    .map(error -> error.statusCode() == HTTP_PRECON_FAILED)
+                    .orElse(false)) {
+                return false;
+            }
+            throw closeFailure;
+        }
     }
 
     @Override

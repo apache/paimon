@@ -63,11 +63,11 @@ The commit mechanism depends on the catalog and storage:
   commit API; the server must implement the corresponding contract.
 - **Filesystem-managed snapshots:** Paimon uses the atomic-write operation provided by its
   filesystem implementation. The default implementation writes a temporary file and renames it;
-  HDFS supports atomic rename. Some storage implementations provide atomic conditional creation
-  instead, such as Paimon's OSS implementation. If the selected implementation cannot publish
-  atomically without overwriting an existing snapshot, configure a suitable shared lock, such as
-  a Hive or JDBC catalog lock with `lock.enabled = true`. Do not assume an object store's rename
-  operation has HDFS semantics.
+  HDFS supports atomic rename. Paimon's OSS and S3 plugins support atomic conditional creation.
+  The S3 plugin uses it on compatible backends when `fs.s3a.create.conditional.enabled` is enabled.
+  If the selected implementation cannot publish atomically without overwriting an existing snapshot,
+  configure a suitable shared lock such as a Hive or JDBC catalog lock with `lock.enabled = true`.
+  Do not assume an object store's rename operation has HDFS semantics.
 
 All writers of the same table must use a compatible commit mechanism and shared locking
 configuration. See [Catalog](./catalog) when choosing the metadata backend.

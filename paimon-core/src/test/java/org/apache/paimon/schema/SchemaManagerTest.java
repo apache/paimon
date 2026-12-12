@@ -364,6 +364,98 @@ public class SchemaManagerTest {
                 .contains(original.id(), original.id() + 1);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCommitChangesAfterLostPublicationResponse(boolean throwAfterWrite)
+            throws Exception {
+        Path tableRoot = new Path(tempDir.toString());
+        LocalFileIO fileIO =
+                new LocalFileIO() {
+                    @Override
+                    public boolean tryToWriteAtomic(Path schemaPath, String content)
+                            throws IOException {
+                        boolean published = super.tryToWriteAtomic(schemaPath, content);
+                        if (published && schemaPath.getName().equals("schema-1")) {
+                            if (throwAfterWrite) {
+                                throw new IOException("Publication response lost");
+                            }
+                            return false;
+                        }
+                        return published;
+                    }
+                };
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(fileIO, tableRoot);
+        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT()).build());
+
+        TableSchema result =
+                manager.commitChanges(SchemaChange.addColumn("payload", DataTypes.STRING()));
+
+        assertThat(result.id()).isEqualTo(1);
+        assertThat(result.fieldNames()).containsExactly("id", "payload");
+        assertThat(manager.schema(1).toString()).isEqualTo(result.toString());
+        assertThat(manager.listAllIds()).containsExactlyInAnyOrder(0L, 1L);
+    }
+
+    @Test
+    public void testCommitChangesPropagatesUnpublishedWriteFailure() throws Exception {
+        Path tableRoot = new Path(tempDir.toString());
+        IOException failure = new IOException("Publication failed");
+        LocalFileIO fileIO =
+                new LocalFileIO() {
+                    @Override
+                    public boolean tryToWriteAtomic(Path schemaPath, String content)
+                            throws IOException {
+                        if (schemaPath.getName().equals("schema-1")) {
+                            throw failure;
+                        }
+                        return super.tryToWriteAtomic(schemaPath, content);
+                    }
+                };
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(fileIO, tableRoot);
+        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT()).build());
+
+        assertThatThrownBy(
+                        () ->
+                                manager.commitChanges(
+                                        SchemaChange.addColumn("payload", DataTypes.INT())))
+                .isInstanceOf(RuntimeException.class)
+                .hasCause(failure);
+        assertThat(manager.listAllIds()).containsExactly(0L);
+    }
+
+    @Test
+    public void testCommitChangesRetriesAfterAnotherWriterPublishesSchema() throws Exception {
+        Path tableRoot = new Path(tempDir.toString());
+        FileSystemSchemaManager otherManager =
+                new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
+        otherManager.createTable(Schema.newBuilder().column("id", DataTypes.INT()).build());
+        LocalFileIO fileIO =
+                new LocalFileIO() {
+                    @Override
+                    public boolean tryToWriteAtomic(Path schemaPath, String content)
+                            throws IOException {
+                        if (schemaPath.getName().equals("schema-1")) {
+                            try {
+                                otherManager.commitChanges(
+                                        SchemaChange.addColumn("other", DataTypes.INT()));
+                            } catch (Exception e) {
+                                throw new IOException(e);
+                            }
+                        }
+                        return super.tryToWriteAtomic(schemaPath, content);
+                    }
+                };
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(fileIO, tableRoot);
+
+        TableSchema result =
+                manager.commitChanges(SchemaChange.addColumn("payload", DataTypes.STRING()));
+
+        assertThat(manager.schema(1).fieldNames()).containsExactly("id", "other");
+        assertThat(result.id()).isEqualTo(2);
+        assertThat(result.fieldNames()).containsExactly("id", "other", "payload");
+        assertThat(manager.listAllIds()).containsExactlyInAnyOrder(0L, 1L, 2L);
+    }
+
     @Test
     public void testCommitTypeAndOptionChangesWithoutAllocatingFieldIds() throws Exception {
         SchemaManager manager =
