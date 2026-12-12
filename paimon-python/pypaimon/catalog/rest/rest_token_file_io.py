@@ -133,8 +133,8 @@ class RESTTokenFileIO(FileIO):
     def for_path(self, path: str, operation: str):
         return self.file_io().for_path(path, operation)
 
-    def execute_with_fallback(self, path: str, operation: str, action):
-        return self.file_io().execute_with_fallback(path, operation, action)
+    def execute_with_fallback(self, path: str, operation: str, action, retry: bool = True):
+        return self.file_io().execute_with_fallback(path, operation, action, retry=retry)
 
     def _file_io_with_token(self, minimum_validity_millis: int = 0):
         with self._token_lock:

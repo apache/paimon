@@ -180,14 +180,8 @@ def open_vortex_file(file_io: FileIO, file_path: str) -> Any:
         file_path, "read", lambda delegate: _open_vortex_file(delegate, file_path))
 
 
-def write_vortex_file(file_io: FileIO, path: str, data: Any, compact: bool = False,
-                      edition: Optional[str] = None) -> None:
-    """Write a pyarrow table as a Vortex file, through a shared store client when remote.
-
-    ``compact`` selects the compact encodings, which make files smaller and reads slower.
-    ``edition`` selects the Vortex edition, which sets the oldest Vortex version that can read
-    the file. Without it, the default edition of the installed Vortex version is used.
-    """
+def _write_vortex_file(file_io: FileIO, path: str, data: Any, compact: bool = False,
+                       edition: Optional[str] = None) -> None:
     import vortex
     from vortex.io import VortexWriteOptions
 
@@ -203,3 +197,19 @@ def write_vortex_file(file_io: FileIO, path: str, data: Any, compact: bool = Fal
         if not urlparse(file_path_for_vortex).scheme:
             os.makedirs(os.path.dirname(file_path_for_vortex), exist_ok=True)
         options.write(vortex.array(data), file_path_for_vortex)
+
+
+def write_vortex_file(file_io: FileIO, path: str, data: Any, compact: bool = False,
+                      edition: Optional[str] = None) -> None:
+    """Write a pyarrow table as a Vortex file, through a shared store client when remote.
+
+    ``compact`` selects the compact encodings, which make files smaller and reads slower.
+    ``edition`` selects the Vortex edition, which sets the oldest Vortex version that can read
+    the file. Without it, the default edition of the installed Vortex version is used.
+    """
+    file_io.execute_with_fallback(
+        path,
+        "write",
+        lambda delegate: _write_vortex_file(
+            delegate, path, data, compact=compact, edition=edition),
+        retry=False)

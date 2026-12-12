@@ -118,8 +118,8 @@ class ResolvingFileIO(FileIO):
     def for_path(self, path: str, operation: str):
         return self._get_fileio(path).for_path(path, operation)
 
-    def execute_with_fallback(self, path: str, operation: str, action):
-        return self._get_fileio(path).execute_with_fallback(path, operation, action)
+    def execute_with_fallback(self, path: str, operation: str, action, retry: bool = True):
+        return self._get_fileio(path).execute_with_fallback(path, operation, action, retry=retry)
 
     def write_parquet(self, path: str, data, compression: str = 'zstd',
                       zstd_level: int = 1, **kwargs):

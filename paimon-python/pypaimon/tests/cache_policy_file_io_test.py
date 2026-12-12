@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 
 import pyarrow.fs as pafs
 
-from pypaimon.common.file_io import FileIO
+from pypaimon.common.file_io import FileIO, pread, supports_pread
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions, OssOptions
 from pypaimon.filesystem.cache_policy_file_io import CachePolicyFileIO, _is_connection_failure
@@ -183,38 +183,6 @@ class _RecordingFactory:
         return file_io
 
 
-class _FailingInputStream:
-    def __init__(self):
-        self.closed = False
-        self._failed = False
-
-    def read(self, size=-1):
-        if not self._failed:
-            self._failed = True
-            raise ConnectionResetError("cache connection reset")
-        return b"cache"
-
-    def seek(self, offset, whence=0):
-        return offset
-
-    def tell(self):
-        return 0
-
-    def close(self):
-        self.closed = True
-
-
-class _FailingOutputStream:
-    def write(self, data):
-        return len(data)
-
-    def flush(self):
-        pass
-
-    def close(self):
-        raise ConnectionResetError("cache connection reset")
-
-
 class _LocalArrowFileIO(_RecordingFileIO):
     def __init__(self, name, options, root):
         super().__init__(name, options)
@@ -297,49 +265,52 @@ class CachePolicyFileIOTest(unittest.TestCase):
         for operation in ("read", "write"):
             self.assertIn("origin-endpoint", to_vortex_specified(io, path, operation)[1]["endpoint"])
 
-    def test_input_stream_failure_reopens_origin_and_disables_cache(self):
+    def test_streams_return_delegate_directly_and_preserve_pread_semantics(self):
+        class _ReadAtStream(io.BytesIO):
+            def read_at(self, nbytes, offset):
+                return self.getvalue()[offset:offset + nbytes]
+
         factory = _RecordingFactory()
         file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
         file_io._get_cache_file_io(DATA_PATH, "read")
         cache = factory.calls[1][2]
-        origin = file_io._origin_file_io
-        cache_stream = _FailingInputStream()
-        cache.input_stream_factory = lambda: cache_stream
-        origin.input_stream_factory = lambda: io.BytesIO(b"origin")
 
-        with file_io.new_input_stream(DATA_PATH) as stream:
-            self.assertEqual(b"origin", stream.read())
-        self.assertTrue(file_io._cache_unavailable)
-        self.assertTrue(cache_stream.closed)
-        self.assertEqual(b"origin", file_io.new_input_stream(DATA_PATH).read())
+        plain_stream = io.BytesIO(b"0123456789")
+        cache.input_stream_factory = lambda: plain_stream
+        returned_plain = file_io.new_input_stream(DATA_PATH)
+        self.assertIs(plain_stream, returned_plain)
+        self.assertFalse(supports_pread(returned_plain))
+        self.assertEqual(b"2345", file_io.read_file_range(DATA_PATH, 2, 4))
+
+        read_at_stream = _ReadAtStream(b"0123456789")
+        cache.input_stream_factory = lambda: read_at_stream
+        returned_read_at = file_io.new_input_stream(DATA_PATH)
+        self.assertIs(read_at_stream, returned_read_at)
+        self.assertTrue(supports_pread(returned_read_at))
+        self.assertEqual(b"2345", pread(returned_read_at, 4, 2))
+        self.assertEqual(b"2345", returned_read_at.read_at(nbytes=4, offset=2))
+
+        output_stream = io.BytesIO()
+        cache.output_stream_factory = lambda: output_stream
+        self.assertIs(output_stream, file_io.new_output_stream(DATA_PATH))
         file_io.close()
 
-    def test_output_stream_create_failure_falls_back_but_stream_failure_does_not_retry(self):
+    def test_output_stream_create_failure_falls_back_to_origin(self):
         factory = _RecordingFactory()
         file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
         file_io._get_cache_file_io(DATA_PATH, "write")
         cache = factory.calls[1][2]
         origin = file_io._origin_file_io
-        origin.output_stream_factory = lambda: io.BytesIO()
+        origin_stream = io.BytesIO()
+        origin.output_stream_factory = lambda: origin_stream
         cache.output_stream_failure = ConnectionRefusedError("cache unavailable")
 
-        output = file_io.new_output_stream(DATA_PATH)
+        with self.assertLogs("pypaimon.filesystem.cache_policy_file_io", level="WARNING"):
+            output = file_io.new_output_stream(DATA_PATH)
+        self.assertIs(origin_stream, output)
         output.write(b"origin")
         output.close()
         self.assertTrue(file_io._cache_unavailable)
-        file_io.close()
-
-        factory = _RecordingFactory()
-        file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
-        file_io._get_cache_file_io(DATA_PATH, "write")
-        cache = factory.calls[1][2]
-        origin = file_io._origin_file_io
-        cache.output_stream_factory = _FailingOutputStream
-        output = file_io.new_output_stream(DATA_PATH)
-        with self.assertRaises(ConnectionResetError):
-            output.close()
-        self.assertTrue(file_io._cache_unavailable)
-        self.assertFalse(any(call[0] == "write" for call in origin.calls))
         file_io.close()
 
     def test_vortex_open_failure_retries_origin_and_disables_cache(self):
@@ -442,6 +413,117 @@ class CachePolicyFileIOTest(unittest.TestCase):
                     options.with_edition.assert_called_once_with(edition)
                 else:
                     options.with_edition.assert_not_called()
+
+    def test_vortex_write_connection_failure_disables_cache_without_retrying(self):
+        from unittest.mock import MagicMock
+        from pypaimon.filesystem import vortex_utils
+
+        path = TABLE_ROOT + "/bucket-0/data-a.vortex"
+        written = []
+
+        def fail_write(array, key, store=None):
+            written.append(store)
+            if "cache-endpoint" in store:
+                raise ConnectionResetError("cache write reset")
+
+        fake = types.ModuleType("vortex")
+        fake.array = MagicMock(return_value="array")
+        fake.store = types.SimpleNamespace(
+            from_url=lambda root, **kwargs: kwargs["endpoint"])
+        fake_io = types.ModuleType("vortex.io")
+        write_options = MagicMock()
+        write_options.write.side_effect = fail_write
+        fake_io.VortexWriteOptions = MagicMock()
+        fake_io.VortexWriteOptions.default.return_value = write_options
+
+        io_under_test = CachePolicyFileIO.create(
+            TABLE_ROOT, _options(**{"io-cache.policy": "write"}), _RecordingFactory())
+        with patch.dict("sys.modules", {"vortex": fake, "vortex.io": fake_io}), \
+                patch.object(vortex_utils, "_store_cache", {}), \
+                self.assertLogs("pypaimon.filesystem.cache_policy_file_io", level="WARNING"):
+            with self.assertRaises(ConnectionResetError):
+                vortex_utils.write_vortex_file(io_under_test, path, [])
+            self.assertTrue(io_under_test._cache_unavailable)
+            self.assertEqual(["https://test-bucket.cache-endpoint"], written)
+            vortex_utils.write_vortex_file(io_under_test, path, [])
+        self.assertEqual(
+            ["https://test-bucket.cache-endpoint", "https://test-bucket.origin-endpoint"],
+            written)
+        io_under_test.close()
+
+    def test_vortex_write_logical_failure_does_not_disable_cache(self):
+        from unittest.mock import MagicMock
+        from pypaimon.filesystem import vortex_utils
+
+        path = TABLE_ROOT + "/bucket-0/data-a.vortex"
+        fake = types.ModuleType("vortex")
+        fake.array = MagicMock(return_value="array")
+        fake.store = types.SimpleNamespace(
+            from_url=lambda root, **kwargs: kwargs["endpoint"])
+        fake_io = types.ModuleType("vortex.io")
+        write_options = MagicMock()
+        write_options.write.side_effect = PermissionError("denied")
+        fake_io.VortexWriteOptions = MagicMock()
+        fake_io.VortexWriteOptions.default.return_value = write_options
+
+        io_under_test = CachePolicyFileIO.create(
+            TABLE_ROOT, _options(**{"io-cache.policy": "write"}), _RecordingFactory())
+        with patch.dict("sys.modules", {"vortex": fake, "vortex.io": fake_io}), \
+                patch.object(vortex_utils, "_store_cache", {}):
+            with self.assertRaises(PermissionError):
+                vortex_utils.write_vortex_file(io_under_test, path, [])
+        self.assertFalse(io_under_test._cache_unavailable)
+        io_under_test.close()
+
+    def test_selector_preserves_paths_for_jindo_full_uris_and_bucket_roots(self):
+        class _JindoLikeFileSystem:
+            def __init__(self, root_uri, entries):
+                self._root_uri = root_uri.rstrip("/")
+                self._entries = entries
+
+            def normalize_path(self, path):
+                if path.startswith("oss://"):
+                    return path
+                if not path or path == ".":
+                    return self._root_uri + "/"
+                return self._root_uri + "/" + path.lstrip("/")
+
+            def get_file_info(self, selector):
+                return list(self._entries)
+
+        for base_dir, backend_path, returned_path, expected in (
+                (TABLE_ROOT + "/bucket-0",
+                 "database/table/bucket-0",
+                 TABLE_ROOT + "/bucket-0/data-0.parquet",
+                 TABLE_ROOT + "/bucket-0/data-0.parquet"),
+                ("oss://test-bucket",
+                 ".",
+                 "oss://test-bucket/database/table/data-0.parquet",
+                 "oss://test-bucket/database/table/data-0.parquet"),
+                ("oss://test-bucket/",
+                 ".",
+                 "oss://test-bucket/database/table/data-0.parquet",
+                 "oss://test-bucket/database/table/data-0.parquet"),
+                ("oss://test-bucket/database/table",
+                 "test-bucket/database/table",
+                 "test-bucket/database/table/bucket-0/data-0.parquet",
+                 "oss://test-bucket/database/table/bucket-0/data-0.parquet"),
+                ("oss://test-bucket/",
+                 ".",
+                 "database/table/data-0.parquet",
+                 "oss://test-bucket/database/table/data-0.parquet")):
+            with self.subTest(base_dir=base_dir, returned_path=returned_path):
+                factory = _RecordingFactory()
+                file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+                origin = file_io._origin_file_io
+                origin.to_filesystem_path = lambda path, bp=backend_path: bp
+                origin.filesystem = _JindoLikeFileSystem(
+                    "oss://test-bucket",
+                    [pafs.FileInfo(returned_path, pafs.FileType.File, size=42)])
+                infos = file_io.filesystem.get_file_info(pafs.FileSelector(base_dir))
+                self.assertEqual([expected], [info.path for info in infos])
+                self.assertEqual([42], [info.size for info in infos])
+                file_io.close()
 
     def test_vortex_options_resolve_policy_inside_local_block_cache(self):
         from pypaimon.filesystem.caching_file_io import CachingFileIO
