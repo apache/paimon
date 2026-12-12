@@ -64,10 +64,12 @@ def table(tmp_path):
     return catalog.get_table('default.t')
 
 
-def publish(table, catalog):
+def publish(table, catalog, callback=None):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
+        if callback is not None:
+            commit.add_commit_callback(callback)
         writer.write_arrow(pa.table({'id': [1]}))
         messages = writer.prepare_commit()
         snapshot = CatalogSnapshotCommit(catalog, Identifier('default', 't'), 'uuid')
@@ -259,3 +261,106 @@ def test_grant_after_commit_timeout_is_released(table):
             publish(table.copy({'commit.timeout': '1 s'}), catalog)
     assert catalog.commit_snapshot.call_count == 1
     catalog.rest_api.release_commit_lock.assert_called_once()
+
+
+def test_close_does_not_wait_for_stalled_renewal():
+    api = Mock()
+    renewing = threading.Event()
+    resume = threading.Event()
+    released = threading.Event()
+
+    def acquire(*args, renew=False):
+        if renew:
+            renewing.set()
+            resume.wait(5)
+        return CommitLockResponse(True, 'writer', 300)
+
+    api.acquire_commit_lock.side_effect = acquire
+    api.release_commit_lock.side_effect = lambda *args: released.set()
+    lease = RESTCommitLease(api, 't', 'uuid', 'writer')
+    assert lease.acquire()
+    closer = threading.Thread(target=lease.close)
+    try:
+        assert renewing.wait(3)
+        closer.start()
+        assert released.wait(1)
+    finally:
+        resume.set()
+        lease._worker.join(timeout=3)
+        if closer.ident is not None:
+            closer.join(timeout=3)
+        lease.close()
+    api.release_commit_lock.assert_called_once()
+    assert api.acquire_commit_lock.call_count == 2
+
+
+@pytest.mark.parametrize('failed_cas', [False, True])
+def test_rewrite_preserves_lease_requirement(table, failed_cas):
+    from pypaimon.execution.python.write.file_store_commit import (
+        CommitFailRetryResult, FileStoreCommit, RewriteResult, RowIdRewriteResult, SuccessResult)
+
+    catalog = Mock()
+    catalog.rest_api.acquire_commit_lock.side_effect = (
+        lambda identifier, uuid, user: CommitLockResponse(True, user, 60000))
+    snapshot = CatalogSnapshotCommit(catalog, Identifier('default', 't'), 'uuid')
+    commit = FileStoreCommit(snapshot, table, 'writer')
+    latest = Mock(id=7)
+    commit.snapshot_manager = Mock()
+    commit.snapshot_manager.get_latest_snapshot.return_value = latest
+    results = [RewriteResult(RowIdRewriteResult([Mock()], 1)), SuccessResult()]
+    if failed_cas:
+        results.insert(0, CommitFailRetryResult(latest))
+    commit._try_commit_once = Mock(side_effect=results)
+    commit._try_commit('APPEND', 1, lambda snapshot: [Mock()])
+    held = [kwargs['lease'] is not None for _, kwargs in commit._try_commit_once.call_args_list]
+    assert held == ([False, True, True] if failed_cas else [False, False])
+    assert catalog.rest_api.release_commit_lock.call_count == sum(held)
+
+
+@pytest.mark.parametrize('response_lost', [True, False])
+def test_release_before_callback(table, response_lost):
+    local = table.new_snapshot_commit()
+    catalog = Mock()
+    events = []
+
+    def attempt(identifier, uuid, base, snapshot, stats):
+        if response_lost:
+            assert local.commit(base, snapshot, stats)
+            raise OSError('response lost')
+        return bool(events)
+
+    def acquire(identifier, uuid, user):
+        events.append('acquire')
+        return CommitLockResponse(True, user, 60000)
+
+    catalog.commit_snapshot.side_effect = attempt
+    catalog.rest_api.acquire_commit_lock.side_effect = acquire
+    catalog.rest_api.release_commit_lock.side_effect = lambda *args: events.append('release')
+    callback = Mock()
+    callback.call.side_effect = lambda context: events.append('callback')
+    publish(table, catalog, callback)
+    assert events == ['acquire', 'release', 'callback']
+
+
+@pytest.mark.parametrize('elapsed', [1.1, 0.9995])
+def test_busy_lease_limits_backoff_to_remaining_budget(table, elapsed):
+    catalog = Mock()
+    catalog.commit_snapshot.return_value = False
+    with patch('pypaimon.execution.python.write.file_store_commit.time') as timer:
+        timer.time.return_value = 100.0
+        timer.monotonic.return_value = 100.0
+
+        def busy(*args):
+            timer.monotonic.return_value = 100.0 + elapsed
+            return CommitLockResponse(False)
+
+        def sleep(seconds):
+            timer.monotonic.return_value += seconds
+
+        timer.sleep.side_effect = sleep
+        catalog.rest_api.acquire_commit_lock.side_effect = busy
+        with pytest.raises(TimeoutError):
+            publish(table.copy({'commit.timeout': '1 s'}), catalog)
+        waits = [args[0] for args, _ in timer.sleep.call_args_list][1:]
+        assert sum(waits) <= max(0, 1 - elapsed) + 1e-9
+        catalog.rest_api.acquire_commit_lock.assert_called_once()

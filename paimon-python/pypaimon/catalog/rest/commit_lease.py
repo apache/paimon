@@ -66,6 +66,8 @@ class RESTCommitLease:
                 self.check_valid()
                 started = time.monotonic()
                 grant = self.api.acquire_commit_lock(self.identifier, self.table_uuid, self.commit_user, renew=True)
+                if self._stop.is_set():
+                    return
                 self.check_valid()
                 self._validate(grant)
                 if grant.lease_millis / 1000 != self._duration:
@@ -84,8 +86,8 @@ class RESTCommitLease:
         if self._stop.is_set():
             return
         self._stop.set()
-        if self._worker is not None:
-            self._worker.join()
+        # Do not join a daemon blocked in a renewal RPC. Release immediately.
+        # Renewal only extends an existing lease and cannot acquire a new one.
         try:
             self.api.release_commit_lock(self.identifier, self.table_uuid, self.commit_user)
         except Exception:

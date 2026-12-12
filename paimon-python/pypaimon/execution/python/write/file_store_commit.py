@@ -360,30 +360,35 @@ class FileStoreCommit:
             if not hasattr(self.snapshot_commit, "new_commit_lease"):
                 raise ValueError("REST commit leases require a REST catalog.")
 
+        # Rewriting stale row IDs clears the cached retry result, but a prior
+        # failed publication still requires a lease for all subsequent attempts.
+        lease_required = False
         started = time.monotonic()
 
-        def check_lease_timeout():
-            if (time.monotonic() - started) * 1000 >= self.commit_timeout:
+        def remaining_lease_budget():
+            remaining = self.commit_timeout / 1000 - (time.monotonic() - started)
+            if remaining <= 0:
                 raise TimeoutError("Timed out acquiring REST commit lease for {}".format(
                     self.table.identifier)) from uncertain_commit_exception
+            return remaining
 
         while True:
             with ExitStack() as attempt:
                 lease = None
-                if acquire_on_retry and isinstance(retry_result, CommitFailRetryResult):
+                if lease_required:
                     lease = self.snapshot_commit.new_commit_lease(self.commit_user)
                     # A busy lease consumes the same retry budget as a failed CAS.
                     # Keep the previous result for duplicate detection after acquisition.
-                    check_lease_timeout()
+                    remaining_lease_budget()
                     if not lease.acquire():
                         if retry_count >= self.commit_max_retries:
                             raise TimeoutError("Retry limit reached acquiring REST commit lease for {}".format(
                                 self.table.identifier)) from uncertain_commit_exception
-                        self._commit_retry_wait(retry_count)
+                        self._commit_retry_wait(retry_count, remaining_lease_budget())
                         retry_count += 1
                         continue
                     attempt.callback(lease.close)
-                    check_lease_timeout()
+                    remaining_lease_budget()
 
                 latest_snapshot = self.snapshot_manager.get_latest_snapshot()
                 if retry_result is not None and self._is_duplicate_commit(
@@ -391,7 +396,7 @@ class FileStoreCommit:
                         latest_snapshot,
                         commit_identifier,
                         commit_kind,
-                        notify_callbacks=True):
+                        notify_callbacks=True, lease=lease):
                     break
                 changes = (
                     rewritten_commit_entries
@@ -459,6 +464,8 @@ class FileStoreCommit:
                 break
             else:
                 retry_result = result
+                if acquire_on_retry and isinstance(result, CommitFailRetryResult):
+                    lease_required = True
                 if result.commit_result_may_be_uncertain:
                     commit_result_may_be_uncertain = True
                     if uncertain_commit_exception is None:
@@ -490,7 +497,10 @@ class FileStoreCommit:
                 else:
                     raise RuntimeError(error_msg)
 
-            self._commit_retry_wait(retry_count)
+            if lease_required:
+                self._commit_retry_wait(retry_count, remaining_lease_budget())
+            else:
+                self._commit_retry_wait(retry_count)
             retry_count += 1
 
     def _try_commit_once(self, retry_result: Optional[RetryResult], commit_kind: str,
@@ -510,7 +520,7 @@ class FileStoreCommit:
                 latest_snapshot,
                 commit_identifier,
                 commit_kind,
-                notify_callbacks=True):
+                notify_callbacks=True, lease=lease):
             return SuccessResult()
 
         unique_id = uuid.uuid4()
@@ -808,7 +818,7 @@ class FileStoreCommit:
             latest_snapshot,
             commit_identifier,
             commit_kind,
-            notify_callbacks=False) -> bool:
+            notify_callbacks=False, lease=None) -> bool:
         if (isinstance(retry_result, CommitFailRetryResult)
                 and latest_snapshot is not None):
             start_check_snapshot_id = 1  # Snapshot.FIRST_SNAPSHOT_ID
@@ -834,6 +844,8 @@ class FileStoreCommit:
                         f"Commit already completed (snapshot {snapshot_id}), "
                         f"user: {self.commit_user}, identifier: {commit_identifier}"
                     )
+                    if lease is not None:
+                        lease.close()
                     if notify_callbacks and self.commit_callbacks:
                         entries = []
                         for manifest in self.manifest_list_manager.read_delta(
@@ -934,7 +946,7 @@ class FileStoreCommit:
             commit_messages,
         )
 
-    def _commit_retry_wait(self, retry_count: int):
+    def _commit_retry_wait(self, retry_count: int, max_wait_seconds: Optional[float] = None):
 
         retry_wait_ms = min(
             self.commit_min_retry_wait * (2 ** retry_count),
@@ -944,7 +956,10 @@ class FileStoreCommit:
         jitter_ms = random.randint(0, max(1, int(retry_wait_ms * 0.2)))
         total_wait_ms = retry_wait_ms + jitter_ms
 
-        time.sleep(total_wait_ms / 1000.0)
+        delay = total_wait_ms / 1000.0
+        if max_wait_seconds is not None:
+            delay = min(delay, max_wait_seconds)
+        time.sleep(delay)
 
     def _collect_changelog_entries(self, commit_messages: List[CommitMessage]) -> List[ManifestEntry]:
         changelog_entries = []
