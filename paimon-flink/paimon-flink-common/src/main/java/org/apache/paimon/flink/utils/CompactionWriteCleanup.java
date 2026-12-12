@@ -21,8 +21,6 @@ package org.apache.paimon.flink.utils;
 import org.apache.paimon.compact.CompactionExecutionException;
 
 import org.apache.flink.streaming.runtime.tasks.StreamTask;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
@@ -34,8 +32,6 @@ import java.util.Set;
 /** Closes Flink's table writers while preserving the outcome of a failing or canceled task. */
 public final class CompactionWriteCleanup {
 
-    private static final Logger LOG = LoggerFactory.getLogger(CompactionWriteCleanup.class);
-
     private CompactionWriteCleanup() {}
 
     public static void close(@Nullable StreamTask<?, ?> task, AutoCloseable write)
@@ -43,15 +39,13 @@ public final class CompactionWriteCleanup {
         try {
             write.close();
         } catch (CompactionExecutionException e) {
+            // Flink treats exceptions during failed-task cleanup as fatal to the TaskExecutor.
             if (task == null
                     || (!task.isFailing() && !task.isCanceled())
                     || containsError(e, newIdentitySet())
                     || !onlyCompactionIoFailures(e, newIdentitySet())) {
                 throw e;
             }
-            // Flink treats exceptions during failed-task cleanup as fatal to the TaskExecutor.
-            LOG.warn(
-                    "Compaction failed while closing the writer of a failing or canceled task.", e);
         }
     }
 
