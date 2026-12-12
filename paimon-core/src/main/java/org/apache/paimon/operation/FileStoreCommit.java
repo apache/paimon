@@ -81,14 +81,6 @@ public interface FileStoreCommit extends AutoCloseable {
             @Nullable RefreshState refreshState);
 
     /**
-     * Returns the most recent snapshot ID recorded by this committer, or {@code -1} if unknown.
-     * This remains available when a post-commit callback throws.
-     */
-    default long lastCommittedSnapshotId() {
-        return -1L;
-    }
-
-    /**
      * Overwrite from manifest committable and partition.
      *
      * @param partition A single partition maps each partition key to a partition value. Depending

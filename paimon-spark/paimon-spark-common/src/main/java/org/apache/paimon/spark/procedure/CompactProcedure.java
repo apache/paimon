@@ -601,9 +601,9 @@ public class CompactProcedure extends BaseProcedure {
             throw e;
         } finally {
             // Defer expiration until all scanning and rewriting in this invocation has ended.
-            // Skip it when any batch's commit did not return normally: the outcome is unknown in
-            // both directions, and the last published version may still reference the input files,
-            // so expiring them would corrupt external readers.
+            // Skip it when any batch's commit or snapshot confirmation fails: the last published
+            // version may still reference the input files, so expiring them could corrupt external
+            // readers.
             if (commitState.snapshotPublished && !commitState.publicationIncomplete) {
                 try (TableCommitImpl commit = table.newCommit(commitState.commitUser)) {
                     commit.expire(COMMIT_IDENTIFIER);
@@ -615,11 +615,10 @@ public class CompactProcedure extends BaseProcedure {
                     }
                 }
             } else if (commitState.publicationIncomplete) {
-                // Logged here rather than after the batch loop: publicationIncomplete is only set
-                // when a batch's commit throws, which always unwinds past the batch loop.
+                // A commit or confirmation failure always unwinds past the batch loop.
                 LOG.info(
-                        "Skipping deferred expiration for table {} because a batch commit did not "
-                                + "complete normally; files referenced by the last published version "
+                        "Skipping deferred expiration for table {} because a batch commit or snapshot "
+                                + "confirmation failed; files referenced by the last published version "
                                 + "are retained.",
                         table.fullName());
             }
@@ -700,24 +699,19 @@ public class CompactProcedure extends BaseProcedure {
             if (commitState == null) {
                 commit.commit(messages);
             } else {
-                boolean committed = false;
                 try {
                     commit.commitBatch(commitIdentifier, messages);
-                    committed = true;
-                } finally {
-                    // A batch that does not return normally leaves the outcome unknown in both
-                    // directions: the snapshot can be durable even when a post-commit callback
-                    // (e.g. external catalog publication) fails, and the publisher can fail after
-                    // the snapshot file is already written (RenamingSnapshotCommit updates the
-                    // LATEST hint only after writing the file) while lastCommittedSnapshotId()
-                    // still reports nothing. Neither a recorded id nor its absence proves the
-                    // external publication completed, so any failed batch must block expiration.
-                    boolean published =
-                            commit.lastCommittedSnapshotId() >= Snapshot.FIRST_SNAPSHOT_ID;
-                    commitState.snapshotPublished |= published;
-                    if (!committed) {
-                        commitState.publicationIncomplete = true;
-                    }
+                    // Confirm only after the commit and its callbacks return normally. This lookup
+                    // reads snapshot files, so multi-batch requires filesystem-managed snapshots.
+                    commitState.snapshotPublished |=
+                            table.snapshotManager()
+                                    .latestSnapshotOfUser(commitState.commitUser)
+                                    .isPresent();
+                } catch (RuntimeException | Error failure) {
+                    // Either operation can fail after publication. Block expiration before
+                    // propagating the original failure, without attempting another snapshot lookup.
+                    commitState.publicationIncomplete = true;
+                    throw failure;
                 }
             }
         } catch (Exception e) {

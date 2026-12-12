@@ -1361,34 +1361,9 @@ public class TableCommitTest {
             assertThatThrownBy(() -> commit.commitBatch(7L, messages)).isSameAs(maintenanceFailure);
             Snapshot snapshot = table.snapshotManager().latestSnapshot();
             assertThat(snapshot.commitIdentifier()).isEqualTo(7L);
-            assertThat(commit.lastCommittedSnapshotId()).isEqualTo(snapshot.id());
             assertThatThrownBy(() -> commit.commitBatch(8L, Collections.emptyList()))
                     .isInstanceOf(IllegalStateException.class);
             assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshot.id());
-        }
-    }
-
-    @Test
-    public void testBatchCommitRecordsPublishedSnapshot() throws Exception {
-        Path path = new Path(tempDir.toString());
-        TableSchema schema =
-                new FileSystemSchemaManager(LocalFileIO.create(), path)
-                        .createTable(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.INT())
-                                        .option("bucket", "-1")
-                                        .build());
-        FileStoreTable table =
-                FileStoreTableFactory.create(
-                        LocalFileIO.create(), path, schema, CatalogEnvironment.empty());
-        String commitUser = UUID.randomUUID().toString();
-        try (TableWriteImpl<?> write = table.newWrite(commitUser);
-                TableCommitImpl commit = table.newCommit(commitUser)) {
-            write.write(GenericRow.of(1));
-            List<CommitMessage> messages = write.prepareCommit(true, 7L);
-
-            commit.commitBatch(7L, messages);
-            assertThat(commit.lastCommittedSnapshotId()).isEqualTo(1L);
         }
     }
 
