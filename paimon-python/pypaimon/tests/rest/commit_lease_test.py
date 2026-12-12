@@ -401,7 +401,7 @@ def test_renewal_rejects_string_false():
         lease.close()
 
 
-@pytest.mark.parametrize('slow', ['acquire', 'stream', 'release'])
+@pytest.mark.parametrize('slow', ['acquire', 'stream', 'release', 'sign-acquire', 'sign-release'])
 def test_lease_rpc_respects_commit_timeout(table, slow):
     import time
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -411,6 +411,15 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
     releasing = threading.Event()
     returned = threading.Event()
     resume = threading.Event()
+
+    signers = []
+
+    def sign(params):
+        operation = 'release' if params.path.endswith('/release') else 'acquire'
+        if slow == 'sign-' + operation:
+            signers.append(threading.current_thread())
+            resume.wait(1.5)
+        return {}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -452,13 +461,13 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
         api.client = HttpClient('http://127.0.0.1:{}'.format(server.server_port))
         api.client.session.trust_env = False
         api.resource_paths = ResourcePaths('warehouse')
-        api.rest_auth_function = lambda params: {}
+        api.rest_auth_function = sign
         catalog = Mock(rest_api=api)
         catalog.commit_snapshot.side_effect = [False, True]
         try:
             target = table.copy({'commit.timeout': '100 ms'})
             start = time.monotonic()
-            if slow == 'release':
+            if slow in ('release', 'sign-release'):
                 callback = Mock()
                 publish(target, catalog, callback)
                 callback.call.assert_called_once()
@@ -467,10 +476,17 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
                     publish(target, catalog)
             returned.set()
             assert time.monotonic() - start < 0.6
-            assert requested.is_set()
-            if slow != 'acquire':
+            if slow.startswith('sign-'):
+                assert len(signers) == 1
+                resume.set()
+                signers[0].join(timeout=3)
+                assert not signers[0].is_alive()
+            assert requested.is_set() == (slow != 'sign-acquire')
+            if slow == 'sign-release':
+                assert not releasing.is_set()
+            elif slow != 'acquire':
                 assert releasing.wait(0.5)
-            assert catalog.commit_snapshot.call_count == (2 if slow == 'release' else 1)
+            assert catalog.commit_snapshot.call_count == (2 if slow in ('release', 'sign-release') else 1)
         finally:
             resume.set()
             server.shutdown()

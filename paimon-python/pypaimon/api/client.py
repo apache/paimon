@@ -345,19 +345,20 @@ class HttpClient(RESTClient):
                                 *, preserve_encoded_dots: bool = False,
                                 expected_status: Optional[int] = None,
                                 deadline: Optional[float] = None) -> T:
-        try:
+        def send():
+            # Signing may refresh credentials over the network. Include it in
+            # the caller's wait budget and recheck the deadline before I/O.
             body_str = JSON.to_json(body)
             auth_headers = _get_headers(path, "POST", None, body_str, rest_auth_function)
             if not any(key.lower() == "content-type" for key in auth_headers):
                 auth_headers["Content-Type"] = "application/json"
             url = self._get_request_url(path, None)
+            return self._execute_request("POST", url, data=body_str, headers=auth_headers,
+                                         response_type=response_type,
+                                         encoded_dot_path=path if preserve_encoded_dots else None,
+                                         expected_status=expected_status, deadline=deadline)
 
-            def send():
-                return self._execute_request("POST", url, data=body_str, headers=auth_headers,
-                                             response_type=response_type,
-                                             encoded_dot_path=path if preserve_encoded_dots else None,
-                                             expected_status=expected_status, deadline=deadline)
-
+        try:
             if deadline is None or deadline - time.monotonic() > threading.TIMEOUT_MAX:
                 return send()
             return self._send_before_deadline(send, deadline)
@@ -464,6 +465,7 @@ class HttpClient(RESTClient):
                 if headers_factory is not None:
                     headers = headers_factory()
                 response = None
+                response_body_str = None
                 response_body_complete = False
                 last_error = None
                 retry_count, retry_limit = attempt + 1, retries
@@ -494,6 +496,9 @@ class HttpClient(RESTClient):
                         response = self.session.request(method=method, url=url, data=payload, headers=headers,
                                                         timeout=timeout, allow_redirects=allow_redirects,
                                                         stream=stream)
+                    if stream and response.raw is not None:
+                        # urllib3 1.x otherwise accepts a truncated Content-Length body.
+                        response.raw.enforce_content_length = True
                     if deadline is not None:
                         # Stop draining a trickling lease response even after
                         # the caller has stopped waiting for this worker.
@@ -505,9 +510,6 @@ class HttpClient(RESTClient):
                                 body.extend(chunk)
                             response_body_str = body.decode("utf-8") if body else None
                     elif method == "GET":
-                        # urllib3 1.x otherwise accepts a truncated Content-Length body.
-                        if response.raw is not None:
-                            response.raw.enforce_content_length = True
                         _ = response.content
                     response_body_complete = True
                 except (requests.ConnectionError, requests.Timeout,

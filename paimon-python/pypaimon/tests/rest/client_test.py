@@ -31,6 +31,7 @@ from unittest import mock
 import requests
 from urllib3.exceptions import ProtocolError
 
+from pypaimon.api.api_request import CommitLockRequest
 from pypaimon.api.client import HttpClient, _parse_error_response
 from pypaimon.api.rest_exception import (
     AlreadyExistsException, BadRequestException, ForbiddenException, NoSuchResourceException,
@@ -625,6 +626,18 @@ class HttpClientTest(unittest.TestCase):
                 with mock.patch.object(client.session, 'request', return_value=response):
                     with self.assertRaises(exception_type):
                         client._execute_request("GET", response.url)
+
+    def test_deadline_post_preserves_truncated_forbidden_response(self):
+        with flaky_server([(403, 'truncated', None)], {'x-request-id': 'lease-denied'}) as (uri, received):
+            client = HttpClient(uri)
+            try:
+                with self.assertRaisesRegex(ForbiddenException, 'requestId:lease-denied'):
+                    client.post_with_response_type(
+                        '/commit-lock', CommitLockRequest('uuid', 'writer'), None, lambda _: {},
+                        deadline=time.monotonic() + 5)
+                self.assertEqual(len(received), 1)
+            finally:
+                client.session.close()
 
 
 class HttpClientTimeoutTest(unittest.TestCase):
