@@ -436,14 +436,29 @@ public class CachingCatalog extends DelegateCatalog {
         if (partitionCache != null) {
             partitionCache.invalidate(identifier);
         }
-        // clear all branches of this table
+        // clear all branches (and case-insensitive identifier variants) of this table
         for (Identifier i : tableCache.asMap().keySet()) {
-            if (identifier.getTableName().equals(i.getTableName())
-                    && identifier.getDatabaseName().equals(i.getDatabaseName())) {
+            if (sameTable(identifier, i)) {
                 tableCache.invalidate(i);
             }
         }
+        if (partitionCache != null) {
+            for (Identifier i : partitionCache.asMap().keySet()) {
+                if (sameTable(identifier, i)) {
+                    partitionCache.invalidate(i);
+                }
+            }
+        }
         super.invalidateTable(identifier);
+    }
+
+    private boolean sameTable(Identifier a, Identifier b) {
+        if (caseSensitive()) {
+            return a.getTableName().equals(b.getTableName())
+                    && a.getDatabaseName().equals(b.getDatabaseName());
+        }
+        return a.getTableName().equalsIgnoreCase(b.getTableName())
+                && a.getDatabaseName().equalsIgnoreCase(b.getDatabaseName());
     }
 
     // ================================== Cache Public API

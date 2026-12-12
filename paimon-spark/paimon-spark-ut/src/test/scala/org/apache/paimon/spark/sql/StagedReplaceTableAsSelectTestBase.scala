@@ -19,12 +19,15 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.Snapshot
-import org.apache.paimon.catalog.{Catalog, CatalogLoader, DelegateCatalog, Identifier => PaimonIdentifier}
+import org.apache.paimon.catalog.{CachingCatalog, Catalog, CatalogLoader, Database, DelegateCatalog, Identifier => PaimonIdentifier, PropertyChange, StagedTableReplace, TableQueryAuthResult}
 import org.apache.paimon.data.{BinaryString, GenericRow}
 import org.apache.paimon.fs.local.LocalFileIO
-import org.apache.paimon.schema.SchemaChange
+import org.apache.paimon.operation.Lock
+import org.apache.paimon.options.Options
+import org.apache.paimon.partition.Partition
+import org.apache.paimon.schema.{Schema, SchemaChange}
 import org.apache.paimon.spark.{PaimonSparkTestBase, PaimonTableAsSelectWrite, SparkCatalog, SparkTable, StagedReplaceFileStoreTable}
-import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.table.{FileStoreTable, Table}
 import org.apache.paimon.types.{DataField, DataTypes, RowType}
 
 import org.apache.spark.TaskContext
@@ -37,7 +40,7 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.junit.jupiter.api.Assertions
 
 import java.nio.file.{Files, Path}
-import java.util.{Arrays, Collections}
+import java.util.{Arrays, Collections, Locale}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -97,6 +100,206 @@ class CustomNonStagingSparkCatalog extends SparkCatalog {
   override def initialize(name: String, options: CaseInsensitiveStringMap): Unit = {
     super.initialize(name, options)
     this.catalog = new NonStagingDelegateCatalog(this.catalog)
+  }
+}
+
+/**
+ * Enforces Linux-like case-sensitive directory/table resolution even on case-insensitive OS
+ * filesystems (e.g. Windows NTFS / macOS APFS) by verifying exact case against `listDatabases` and
+ * `listTables`.
+ */
+class StrictCaseCheckingDelegateCatalog(wrapped: Catalog) extends DelegateCatalog(wrapped) {
+  private def ensureExactDatabaseCase(databaseName: String): Unit = {
+    if (!wrapped.listDatabases().contains(databaseName)) {
+      throw new Catalog.DatabaseNotExistException(databaseName)
+    }
+  }
+
+  private def ensureExactTableCase(identifier: PaimonIdentifier): Unit = {
+    if (
+      !wrapped.listDatabases().contains(identifier.getDatabaseName) ||
+      !wrapped.listTables(identifier.getDatabaseName).contains(identifier.getTableName)
+    ) {
+      throw new Catalog.TableNotExistException(identifier)
+    }
+  }
+
+  override def getDatabase(name: String): Database = {
+    ensureExactDatabaseCase(name)
+    super.getDatabase(name)
+  }
+
+  override def listTables(databaseName: String): java.util.List[String] = {
+    ensureExactDatabaseCase(databaseName)
+    super.listTables(databaseName)
+  }
+
+  override def getTable(identifier: PaimonIdentifier): Table = {
+    ensureExactTableCase(identifier)
+    super.getTable(identifier)
+  }
+
+  override def dropTable(identifier: PaimonIdentifier, ignoreIfNotExists: Boolean): Unit = {
+    if (!ignoreIfNotExists) {
+      ensureExactTableCase(identifier)
+    }
+    super.dropTable(identifier, ignoreIfNotExists)
+  }
+
+  override def alterTable(
+      identifier: PaimonIdentifier,
+      changes: java.util.List[SchemaChange],
+      ignoreIfNotExists: Boolean): Unit = {
+    if (!ignoreIfNotExists) {
+      ensureExactTableCase(identifier)
+    }
+    super.alterTable(identifier, changes, ignoreIfNotExists)
+  }
+
+  override def replaceTable(
+      identifier: PaimonIdentifier,
+      newSchema: Schema,
+      ignoreIfNotExists: Boolean): Unit = {
+    if (!ignoreIfNotExists) {
+      ensureExactTableCase(identifier)
+    }
+    super.replaceTable(identifier, newSchema, ignoreIfNotExists)
+  }
+
+  override def prepareStagedReplace(
+      identifier: PaimonIdentifier,
+      newSchema: Schema): java.util.Optional[StagedTableReplace] = {
+    ensureExactTableCase(identifier)
+    super.prepareStagedReplace(identifier, newSchema)
+  }
+
+  override def commitStagedReplace(
+      identifier: PaimonIdentifier,
+      staged: StagedTableReplace,
+      dataPublisher: Catalog.StagedDataPublisher): Unit = {
+    ensureExactTableCase(identifier)
+    super.commitStagedReplace(identifier, staged, dataPublisher)
+  }
+
+  override def catalogLoader(): CatalogLoader = {
+    val innerLoader = wrapped.catalogLoader()
+    () => new StrictCaseCheckingDelegateCatalog(innerLoader.load())
+  }
+}
+
+/**
+ * Simulates a case-insensitive metastore catalog (such as `HiveCatalog`) on any OS filesystem by
+ * normalizing database and table names to lowercase while advertising `caseSensitive() = false`.
+ */
+class CaseInsensitiveDelegateCatalog(wrapped: Catalog) extends DelegateCatalog(wrapped) {
+  private def normalizeDb(name: String): String = name.toLowerCase(Locale.ROOT)
+
+  private def normalizeIdent(ident: PaimonIdentifier): PaimonIdentifier = {
+    new PaimonIdentifier(
+      normalizeDb(ident.getDatabaseName),
+      ident.getTableName.toLowerCase(Locale.ROOT),
+      ident.getBranchName,
+      ident.getSystemTableName)
+  }
+
+  override def caseSensitive(): Boolean = false
+
+  override def catalogLoader(): CatalogLoader = {
+    val innerLoader = wrapped.catalogLoader()
+    () => new CaseInsensitiveDelegateCatalog(innerLoader.load())
+  }
+
+  override def createDatabase(
+      name: String,
+      ignoreIfExists: Boolean,
+      properties: java.util.Map[String, String]): Unit =
+    super.createDatabase(normalizeDb(name), ignoreIfExists, properties)
+
+  override def getDatabase(name: String): Database =
+    super.getDatabase(normalizeDb(name))
+
+  override def dropDatabase(name: String, ignoreIfNotExists: Boolean, cascade: Boolean): Unit =
+    super.dropDatabase(normalizeDb(name), ignoreIfNotExists, cascade)
+
+  override def alterDatabase(
+      name: String,
+      changes: java.util.List[PropertyChange],
+      ignoreIfNotExists: Boolean): Unit =
+    super.alterDatabase(normalizeDb(name), changes, ignoreIfNotExists)
+
+  override def listTables(databaseName: String): java.util.List[String] =
+    super.listTables(normalizeDb(databaseName))
+
+  override def createLock(
+      identifier: PaimonIdentifier,
+      tableUuid: String,
+      commitUser: String,
+      tableOptions: Options): Lock =
+    super.createLock(normalizeIdent(identifier), tableUuid, commitUser, tableOptions)
+
+  override def getTable(identifier: PaimonIdentifier): Table =
+    super.getTable(normalizeIdent(identifier))
+
+  override def createTable(
+      identifier: PaimonIdentifier,
+      schema: Schema,
+      ignoreIfExists: Boolean): Unit =
+    super.createTable(normalizeIdent(identifier), schema, ignoreIfExists)
+
+  override def dropTable(identifier: PaimonIdentifier, ignoreIfNotExists: Boolean): Unit =
+    super.dropTable(normalizeIdent(identifier), ignoreIfNotExists)
+
+  override def renameTable(
+      fromTable: PaimonIdentifier,
+      toTable: PaimonIdentifier,
+      ignoreIfNotExists: Boolean): Unit =
+    super.renameTable(normalizeIdent(fromTable), normalizeIdent(toTable), ignoreIfNotExists)
+
+  override def alterTable(
+      identifier: PaimonIdentifier,
+      changes: java.util.List[SchemaChange],
+      ignoreIfNotExists: Boolean): Unit =
+    super.alterTable(normalizeIdent(identifier), changes, ignoreIfNotExists)
+
+  override def replaceTable(
+      identifier: PaimonIdentifier,
+      newSchema: Schema,
+      ignoreIfNotExists: Boolean): Unit =
+    super.replaceTable(normalizeIdent(identifier), newSchema, ignoreIfNotExists)
+
+  override def prepareStagedReplace(
+      identifier: PaimonIdentifier,
+      newSchema: Schema): java.util.Optional[StagedTableReplace] =
+    super.prepareStagedReplace(normalizeIdent(identifier), newSchema)
+
+  override def commitStagedReplace(identifier: PaimonIdentifier, staged: StagedTableReplace): Unit =
+    super.commitStagedReplace(normalizeIdent(identifier), staged)
+
+  override def commitStagedReplace(
+      identifier: PaimonIdentifier,
+      staged: StagedTableReplace,
+      dataPublisher: Catalog.StagedDataPublisher): Unit =
+    super.commitStagedReplace(normalizeIdent(identifier), staged, dataPublisher)
+
+  override def invalidateTable(identifier: PaimonIdentifier): Unit =
+    super.invalidateTable(normalizeIdent(identifier))
+
+  override def listPartitions(identifier: PaimonIdentifier): java.util.List[Partition] =
+    super.listPartitions(normalizeIdent(identifier))
+
+  override def authTableQuery(
+      identifier: PaimonIdentifier,
+      select: java.util.List[String]): TableQueryAuthResult =
+    super.authTableQuery(normalizeIdent(identifier), select)
+}
+
+class CustomCaseInsensitiveSparkCatalog extends SparkCatalog {
+  override def initialize(name: String, options: CaseInsensitiveStringMap): Unit = {
+    super.initialize(name, options)
+    val root = DelegateCatalog.rootCatalog(this.catalog)
+    this.catalog = CachingCatalog.tryToCreate(
+      new CaseInsensitiveDelegateCatalog(new StrictCaseCheckingDelegateCatalog(root)),
+      Options.fromMap(options.asCaseSensitiveMap()))
   }
 }
 
@@ -1113,13 +1316,14 @@ abstract class StagedReplaceTableAsSelectTestBase extends PaimonSparkTestBase {
         Seq(Row(1, "old1"), Row(10, "old10")))
     }
 
-    // Case-insensitive Paimon catalog (`case-sensitive = false`): mixed-case target/query
-    // references (`T` vs `t` and `DB` vs `db`) must still be detected and snapshot-pinned.
+    // Case-insensitive Paimon catalog (`caseSensitive() == false`): mixed-case target/query
+    // references (`T` vs `t` and `DB` vs `db`) must still be detected, snapshot-pinned, and
+    // cache-invalidated across case variants on case-sensitive filesystems (e.g. Linux ext4).
     withTempDir {
       ciWarehouse =>
         val wh = ciWarehouse.getCanonicalPath.replace("\\", "/")
         withSQLConf(
-          "spark.sql.catalog.ci_cat" -> classOf[SparkCatalog].getName,
+          "spark.sql.catalog.ci_cat" -> classOf[CustomCaseInsensitiveSparkCatalog].getName,
           "spark.sql.catalog.ci_cat.warehouse" -> wh,
           "spark.sql.catalog.ci_cat.case-sensitive" -> "false"
         ) {
@@ -1160,6 +1364,31 @@ abstract class StagedReplaceTableAsSelectTestBase extends PaimonSparkTestBase {
           Assertions.assertTrue(
             pinnedToSnapshot1,
             "Expected mixed-case self-reference on case-insensitive catalog to pin scan.snapshot-id=1")
+
+          // End-to-end staged self-referencing RTAS with mixed-case target/source and added column:
+          // verifies both snapshot pinning and case-insensitive CachingCatalog invalidation when
+          // reading back via lowercase `ci_cat.db.t`.
+          sql("""
+                |REPLACE TABLE ci_cat.db.T
+                |TBLPROPERTIES ('bucket' = '-1')
+                |AS SELECT id + 100 AS id, data, 'new' AS extra FROM ci_cat.DB.t
+                |""".stripMargin)
+          checkAnswer(
+            sql("SELECT * FROM ci_cat.db.t ORDER BY id"),
+            Seq(Row(101, "ci1", "new"), Row(102, "ci2", "new")))
+          val ciSnap1Df = if (gteqSpark3_3) {
+            sql("SELECT * FROM ci_cat.DB.T VERSION AS OF 1")
+          } else {
+            val loc = ciCatalog
+              .loadTable(Identifier.of(Array("DB"), "T"))
+              .asInstanceOf[SparkTable]
+              .getTable
+              .asInstanceOf[FileStoreTable]
+              .location()
+              .toString
+            spark.read.format("paimon").option("scan.snapshot-id", "1").load(loc)
+          }
+          checkAnswer(ciSnap1Df.orderBy("id"), Seq(Row(1, "ci1"), Row(2, "ci2")))
         }
     }
   }
