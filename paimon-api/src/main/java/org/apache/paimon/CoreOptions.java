@@ -2971,7 +2971,17 @@ public class CoreOptions implements Serializable {
                             "Specifies column names that should be stored as blob type. "
                                     + "This is used when you want to treat a BYTES column as a BLOB. "
                                     + "Fields listed in blob-descriptor-field, blob-view-field, "
-                                    + "or video-frame-field are also treated as BLOB fields.");
+                                    + "video-frame-field, or audio-frame-field are also treated as BLOB fields.");
+
+    @Immutable
+    public static final ConfigOption<String> AUDIO_FRAME_FIELD =
+            key("audio-frame-field")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Comma-separated scalar BLOB columns stored as encoded audio with "
+                                    + "sample-range indexes in '.audio' files. Requires an append-only "
+                                    + "data-evolution table and AudioFrameDescriptor input.");
 
     @Immutable
     public static final ConfigOption<String> VIDEO_FRAME_FIELD =
@@ -3998,6 +4008,10 @@ public class CoreOptions implements Serializable {
         return parseCommaSeparatedSet(BLOB_DESCRIPTOR_FIELD);
     }
 
+    public Set<String> audioFrameFields() {
+        return parseCommaSeparatedSet(AUDIO_FRAME_FIELD);
+    }
+
     /** Resolve scalar BLOB fields stored as frame runs in video pack files. */
     public Set<String> videoFrameFields() {
         return parseCommaSeparatedSet(VIDEO_FRAME_FIELD);
@@ -4406,6 +4420,7 @@ public class CoreOptions implements Serializable {
         Set<String> fields = new LinkedHashSet<>();
         addCommaSeparatedFields(fields, options.get(BLOB_FIELD.key()));
         addCommaSeparatedFields(fields, options.get(VIDEO_FRAME_FIELD.key()));
+        addCommaSeparatedFields(fields, options.get(AUDIO_FRAME_FIELD.key()));
         return new ArrayList<>(fields);
     }
 

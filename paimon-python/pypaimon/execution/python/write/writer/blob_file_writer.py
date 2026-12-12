@@ -22,6 +22,7 @@ import pyarrow as pa
 
 from pypaimon.execution.python.write.blob_format_writer import BlobFormatWriter
 from pypaimon.execution.python.write.video_format_writer import VideoFormatWriter
+from pypaimon.execution.python.write.audio_format_writer import AudioFormatWriter
 from pypaimon.table.row.generic_row import GenericRow, RowKind
 from pypaimon.table.row.blob import (
     Blob,
@@ -45,17 +46,18 @@ class BlobFileWriter:
 
     def __init__(self, file_io, file_path: Path, blob_consumer: Optional[BlobConsumer] = None,
                  copy_buffer_size: int = BlobFormatWriter.BUFFER_SIZE,
-                 video: bool = False, uri_reader_factory=None):
+                 video: bool = False, uri_reader_factory=None, audio: bool = False):
         self.file_io = file_io
         self.file_path = file_path
         self._uri_reader_factory = uri_reader_factory
         self._blob_consumer = blob_consumer
-        if video:
+        if video or audio:
             if blob_consumer is not None:
                 raise ValueError("BlobConsumer is not supported for video frame fields.")
         self.output_stream = file_io.new_output_stream(file_path)
-        if video:
-            self.writer = VideoFormatWriter(
+        if video or audio:
+            writer_type = AudioFormatWriter if audio else VideoFormatWriter
+            self.writer = writer_type(
                 self.output_stream,
                 file_path=str(file_path),
                 copy_buffer_size=copy_buffer_size,

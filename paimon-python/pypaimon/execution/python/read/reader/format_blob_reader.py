@@ -32,6 +32,7 @@ from pypaimon.execution.python.read.reader.video_format_reader import (
     VideoFileMeta,
     VideoFrameRecordIterator,
 )
+from pypaimon.execution.python.read.reader.audio_format_reader import AudioFileMeta, AudioFrameRecordIterator
 from pypaimon.schema.data_types import (
     DataField,
     PyarrowFieldParser,
@@ -78,6 +79,7 @@ class FormatBlobReader(RecordBatchReader):
         self._batch_size = batch_size
         self._blob_parallelism = blob_parallelism
         self._is_video = file_path.endswith('.video')
+        self._is_audio = file_path.endswith('.audio')
         self._video_meta = None
 
         # Initialize the low-level blob format reader
@@ -122,7 +124,7 @@ class FormatBlobReader(RecordBatchReader):
                 not self._is_array_blob
                 and not self._is_map_blob
                 and (
-                    self._is_video
+                    self._is_video or self._is_audio
                     or self._blob_as_descriptor
                     or self._blob_parallelism > 1
                 )
@@ -146,8 +148,9 @@ class FormatBlobReader(RecordBatchReader):
             if self.returned:
                 return None
             self.returned = True
-            if self._is_video:
-                batch_iterator = VideoFrameRecordIterator(
+            if self._is_video or self._is_audio:
+                iterator_type = AudioFrameRecordIterator if self._is_audio else VideoFrameRecordIterator
+                batch_iterator = iterator_type(
                     self._file_io,
                     self.file_path,
                     self._video_meta,
@@ -207,7 +210,7 @@ class FormatBlobReader(RecordBatchReader):
                             # in this file. BlobFallbackBatchReader resolves an older
                             # version; this reader materializes the cell as NULL.
                             pydict_data[field_name].append(None)
-                        elif self._is_video or self._blob_as_descriptor:
+                        elif self._is_video or self._is_audio or self._blob_as_descriptor:
                             pydict_data[field_name].append(blob.to_descriptor().serialize())
                         elif self._blob_parallelism > 1:
                             idx = len(pydict_data[field_name])
@@ -327,14 +330,15 @@ class FormatBlobReader(RecordBatchReader):
 
     @property
     def record_count(self) -> int:
-        if self._is_video:
+        if self._is_video or self._is_audio:
             return self._video_meta.record_count
         return len(self.blob_lengths)
 
     def read_values_at(self, positions: List[int]) -> List[object]:
         """Read logical BLOB values by position without exposing format internals."""
-        if self._is_video:
-            iterator = VideoFrameRecordIterator(
+        if self._is_video or self._is_audio:
+            iterator_type = AudioFrameRecordIterator if self._is_audio else VideoFrameRecordIterator
+            iterator = iterator_type(
                 self._file_io,
                 self.file_path,
                 self._video_meta,
@@ -362,9 +366,10 @@ class FormatBlobReader(RecordBatchReader):
         return [row.values[0] for row in iterator]
 
     def _read_index(self) -> None:
-        if self._is_video:
+        if self._is_video or self._is_audio:
             self._input_stream = self._file_io.new_input_stream(self.file_path)
-            self._video_meta = VideoFileMeta(
+            meta_type = AudioFileMeta if self._is_audio else VideoFileMeta
+            self._video_meta = meta_type(
                 self._input_stream, self._file_size
             )
             return
@@ -415,7 +420,7 @@ class FormatBlobReader(RecordBatchReader):
         if row_indices is None:
             return
 
-        if self._is_video:
+        if self._is_video or self._is_audio:
             self._video_meta.select(row_indices)
             return
 

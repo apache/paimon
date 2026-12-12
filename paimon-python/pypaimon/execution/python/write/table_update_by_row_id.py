@@ -876,6 +876,7 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
                     column_name,
                     self.table.options,
                     video=column_name in self.table.options.video_frame_fields(),
+                    audio=column_name in self.table.options.audio_frame_fields(),
                 )
                 blob_writers.append(blob_writer)
                 arrow_type = original_data.schema.field(column_name).type

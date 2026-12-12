@@ -593,6 +593,34 @@ public class SchemaManagerTest {
     }
 
     @Test
+    public void testDropAudioColumnRemovesStorageOption() throws Exception {
+        Map<String, String> audioOptions = new HashMap<>();
+        audioOptions.put(CoreOptions.BUCKET.key(), "-1");
+        audioOptions.put(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
+        audioOptions.put(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
+        audioOptions.put(CoreOptions.AUDIO_FRAME_FIELD.key(), "audio,second");
+        Schema audioSchema =
+                new Schema(
+                        Arrays.asList(
+                                new DataField(0, "id", DataTypes.INT()),
+                                new DataField(1, "audio", DataTypes.BLOB()),
+                                new DataField(2, "second", DataTypes.BLOB())),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        audioOptions,
+                        "");
+        retryArtificialException(() -> manager.createTable(audioSchema));
+        retryArtificialException(() -> manager.commitChanges(SchemaChange.dropColumn("audio")));
+        TableSchema afterFirstDrop = retryArtificialException(() -> manager.latest()).get();
+        assertThat(afterFirstDrop.options())
+                .containsEntry(CoreOptions.AUDIO_FRAME_FIELD.key(), "second");
+        retryArtificialException(() -> manager.commitChanges(SchemaChange.dropColumn("second")));
+        TableSchema afterLastDrop = retryArtificialException(() -> manager.latest()).get();
+        assertThat(afterLastDrop.options()).doesNotContainKey(CoreOptions.AUDIO_FRAME_FIELD.key());
+        assertThat(afterLastDrop.fieldNames()).containsExactly("id");
+    }
+
+    @Test
     public void testIcebergMetadataAllowsMicrosecondTimestamps() throws Exception {
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.BUCKET.key(), "-1");

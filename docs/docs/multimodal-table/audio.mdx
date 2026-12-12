@@ -1,0 +1,81 @@
+---
+title: "Audio Sample Storage"
+---
+
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+
+# Audio Sample Storage
+
+Store one row per sample frame or window, sharing encoded audio in `.audio` files.
+A sample frame contains one value per channel. Store timestamps in ordinary columns.
+
+![Logical sample rows share complete encoded audio; the run index maps each row to a payload and sample range.](/img/multimodal-audio-pack.svg)
+
+## Create an Audio Table
+
+```sql
+CREATE TABLE audio_samples (
+    clip_id STRING,
+    sample_index BIGINT,
+    audio BYTES
+) WITH (
+    'bucket' = '-1',
+    'row-tracking.enabled' = 'true',
+    'data-evolution.enabled' = 'true',
+    'audio-frame-field' = 'audio'
+);
+```
+
+Write `BlobRef` values using `AudioFrameDescriptor(uri, offset, length,
+startSample, sampleCount, streamIndex)`: `offset/length` locate a complete encoded
+payload; `startSample/sampleCount` select decoded sample frames. Use `sampleCount=1`
+for one frame per row and `streamIndex=0` for the first audio stream. Keep sources immutable during writes.
+
+## Descriptors and Physical Layout
+
+![Audio layout with encoded payloads, run metadata and a 13-byte footer.](/img/multimodal-audio-layout.svg)
+
+A run groups equal-sized windows from one payload and stream at a fixed stride.
+For example, 16,000-sample windows with stride 8,000 overlap by half.
+Payload reuse is local to each file and requires the same source reader/FileIO identity and
+`(uri, offset, length)`. Each pack owns its encoded bytes. See the
+[file format specification](../concepts/spec/fileformat#audio) for encodings and row mapping.
+
+## Read Samples
+
+The run index resolves a row to a descriptor without decoding audio. The decoder opens a
+seekable stream restricted to that payload, seeks to `startSample`, and reads `sampleCount`
+frames. Adjacent or overlapping requests share a decode and return independently writable
+waveforms. Seeking uses the original audio
+format and decoder; `.audio` does not persist an additional codec seek-point index.
+
+Install `pypaimon[audio]` and declare Python audio columns as `BLOB`:
+
+```python
+from pypaimon.read.audio import decode_audio_frames
+
+read = table.new_read_builder()
+batch = read.new_read().to_arrow(read.new_scan().plan().splits())
+waveforms = decode_audio_frames(batch.column("audio"), file_io=table.file_io)
+# Each non-NULL item is (float32[sample_frames, channels], sample_rate).
+```
+
+Decoding supports WAV/FLAC, stream zero, and the original sample rate.
+Audio tables currently use Python planning, reading, and writing.

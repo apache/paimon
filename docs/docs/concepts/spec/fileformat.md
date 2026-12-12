@@ -499,3 +499,55 @@ A `.video` file serves one scalar BLOB field; references are file-local. `.blob`
 This layout replaces the previous v1 layout; existing `.video` files must be reimported.
 
 For usage details, configuration options, and examples, see [Blob Type](../../multimodal-table/blob).
+
+### Audio
+
+`.audio` v1 stores complete encoded payloads, a metadata block and a 13-byte footer.
+Fixed-width integers are little-endian.
+
+```
++------------------------------+
+| Encoded Audio Payload 1..N   | Concatenated without transcoding
++------------------------------+
+| Flags                        | 4 bytes
+| Payload Lengths              | N byte lengths
+| Run Row Counts               | R logical row counts
+| Run Payload References       | Payload ordinals, -1 NULL, -2 placeholder
+| Run First Samples            | Starting sample positions
+| Run Sample Counts            | Sample frames per row
+| Run Strides                  | Bit 0 set, otherwise use sample counts
+| Run Stream Indexes           | Bit 1 set, otherwise use stream 0
++------------------------------+
+| Metadata Length              | 4 bytes
+| Metadata CRC32               | 4 bytes, covers flags through the last array
+| Magic Number                 | 4 bytes, 0x4F494455
+| Version                      | 1 byte, 1
++------------------------------+
+```
+
+Each array starts with its encoded byte length (unsigned varint), followed by
+Delta-ZigZag-Varint values. Each run array has R entries. Payload lengths sum
+to the data region size. Their prefix sums locate the payloads.
+
+Row `i` within a run selects `sample_count` sample frames starting at
+`first_sample + i * stride` (zero-based). A sample frame contains one value per channel.
+Readers reject unknown flags and versions. Metadata is limited to 64 MiB and each
+file to `Integer.MAX_VALUE` rows.
+
+A little-endian `AudioFrameDescriptor` identifies one decoded sample range:
+
+| Field | Size | Description |
+| --- | ---: | --- |
+| Version | 1 byte | `1` |
+| Magic | 8 bytes | `0x415544494F46524D` (`AUDIOFRM`) |
+| URI length | 4 bytes | UTF-8 URI byte length |
+| URI | variable | Containing file |
+| Offset | 8 bytes | Complete encoded payload offset |
+| Length | 8 bytes | Complete encoded payload byte length |
+| Start sample | 8 bytes | Zero-based decoded sample position |
+| Sample count | 8 bytes | Positive decoded sample frame count |
+| Stream index | 8 bytes | Audio stream ordinal, limited to `Integer.MAX_VALUE` |
+
+A `.audio` file serves one scalar BLOB field. Payloads are copied without decoding or
+re-encoding; the decoder seeks within them without an additional codec seek-point index.
+Ordinary `.blob` storage is unchanged. See [Audio Sample Storage](../../multimodal-table/audio).
