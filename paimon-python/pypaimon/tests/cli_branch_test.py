@@ -173,9 +173,51 @@ class CliBranchTest(unittest.TestCase):
     # -- bad input -----------------------------------------------------------
 
     def test_invalid_identifier(self):
-        _, err, code = self._run('branch', 'create', 'nodot', 'b1')
-        self.assertEqual(1, code)
-        self.assertIn("Invalid table identifier", err)
+        invalid_identifiers = (
+            'nodot',
+            '.t',
+            'db.',
+            ' .t',
+            'db. ',
+            'db.t.extra',
+            'db. $snapshots',
+            'db.$snapshots',
+            'db.t$',
+            'db.t$branch_',
+            'db.t$ ',
+            'db.t$branch_ ',
+            'db.` `',
+            'db.``',
+            '` `.t',
+            '``.t',
+            'db.`unclosed',
+            '`a`.`b`.`c`',
+            'db.`a`.',
+        )
+        commands = (
+            lambda ident: ('branch', 'create', ident, 'b1'),
+            lambda ident: ('branch', 'list', ident),
+            lambda ident: ('branch', 'delete', ident, 'b1'),
+            lambda ident: ('branch', 'rename', ident, 'b1', 'b2'),
+            lambda ident: ('branch', 'fast-forward', ident, 'b1'),
+        )
+        with patch('pypaimon.CatalogFactory.create',
+                   side_effect=AssertionError('catalog opened')):
+            for make_args in commands:
+                for ident in invalid_identifiers:
+                    argv = make_args(ident)
+                    with self.subTest(argv=argv):
+                        out, err, code = self._run(*argv)
+                        self.assertEqual(('', 1), (out, code))
+                        self.assertIn("Invalid table identifier", err)
+                        self.assertIn("Expected format: 'database.table'", err)
+                        self.assertIn(ident, err)
+
+    def test_quoted_identifier(self):
+        self._run('branch', 'create', '`db`.`t`', 'b1')
+        out, err, code = self._run('branch', 'list', '`db`.`t`')
+        self.assertEqual((0, ''), (code, err))
+        self.assertIn('b1', out)
 
 
 if __name__ == "__main__":

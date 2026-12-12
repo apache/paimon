@@ -39,12 +39,9 @@ def _open_catalog(args):
     exits with a non-zero status (matching the other table commands).
     """
     from pypaimon.cli.cli import create_catalog, load_catalog_config
+    from pypaimon.cli.cli_table import _parse_table_identifier
 
-    identifier = args.table
-    if len(identifier.split('.')) != 2:
-        print("Error: Invalid table identifier '{}'. Expected format: "
-              "'database.table'".format(identifier), file=sys.stderr)
-        sys.exit(1)
+    identifier = _parse_table_identifier(args.table)
     try:
         catalog = create_catalog(load_catalog_config(args.config))
     except Exception as e:
