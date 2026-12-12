@@ -515,6 +515,8 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
         lock = threading.Lock()
 
         executor = ThreadPoolExecutor(max_workers=4)
+        # All 3 calls must be in flight together, otherwise the barrier times out.
+        barrier = threading.Barrier(3, timeout=10)
 
         class ConcurrencyDetectingReader(GlobalIndexReader):
             def __init__(self, result):
@@ -525,7 +527,7 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
                     with lock:
                         concurrency[0] += 1
                         max_concurrency[0] = max(max_concurrency[0], concurrency[0])
-                    time.sleep(0.05)
+                    barrier.wait()
                     with lock:
                         concurrency[0] -= 1
                     return self._result
@@ -566,6 +568,8 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
         lock = threading.Lock()
 
         executor = ThreadPoolExecutor(max_workers=4)
+        # All 2 calls must be in flight together, otherwise the barrier times out.
+        barrier = threading.Barrier(2, timeout=10)
 
         class ConcurrencyDetectingReader(GlobalIndexReader):
             def __init__(self, result):
@@ -576,7 +580,7 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
                     with lock:
                         concurrency_a[0] += 1
                         max_concurrency_a[0] = max(max_concurrency_a[0], concurrency_a[0])
-                    time.sleep(0.05)
+                    barrier.wait()
                     with lock:
                         concurrency_a[0] -= 1
                     return self._result
