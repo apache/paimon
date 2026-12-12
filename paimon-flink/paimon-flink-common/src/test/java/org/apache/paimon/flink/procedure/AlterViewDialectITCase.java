@@ -18,13 +18,21 @@
 
 package org.apache.paimon.flink.procedure;
 
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.flink.FlinkCatalog;
 import org.apache.paimon.flink.RESTCatalogITCaseBase;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.view.ViewImpl;
 
 import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
 
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -88,5 +96,74 @@ public class AlterViewDialectITCase extends RESTCatalogITCaseBase {
                         DATABASE_NAME, viewName, query));
         result = sql(String.format("SHOW CREATE VIEW %s.%s", DATABASE_NAME, viewName));
         assertThat(result.toString()).contains(query);
+    }
+
+    @Test
+    public void testAlterSparkDialectRemovesReferredCatalogs() throws Exception {
+        Catalog catalog = flinkCatalog().catalog();
+        Identifier identifier = Identifier.create(DATABASE_NAME, "spark_view");
+        String query = String.format("SELECT * FROM %s", TABLE_NAME);
+        Map<String, String> options = new HashMap<>();
+        options.put("spark.view.resolve-in-view-namespace", "true");
+        options.put("spark.view.referred-catalogs", "[]");
+        catalog.createView(
+                identifier,
+                new ViewImpl(
+                        identifier,
+                        Collections.singletonList(new DataField(0, "a", DataTypes.STRING())),
+                        query,
+                        Collections.singletonMap("spark", query),
+                        null,
+                        options),
+                false);
+
+        // A Flink dialect leaves the Spark record as it is.
+        sql(
+                String.format(
+                        "CALL sys.alter_view_dialect('%s.spark_view', 'add', '%s', '%s')",
+                        DATABASE_NAME, FlinkCatalog.DIALECT, query));
+        assertThat(catalog.getView(identifier).options())
+                .containsEntry("spark.view.referred-catalogs", "[]");
+
+        sql(
+                String.format(
+                        "CALL sys.alter_view_dialect('%s.spark_view', 'update', 'spark', '%s')",
+                        DATABASE_NAME, query));
+        assertThat(catalog.getView(identifier).options())
+                .containsEntry("spark.view.referred-catalogs", "[]")
+                .doesNotContainKey("spark.view.default-referred-catalogs");
+
+        // A new Spark query drops it, as this procedure cannot parse Spark SQL, and keeps that
+        // of the default query apart.
+        sql(
+                String.format(
+                        "CALL sys.alter_view_dialect('%s.spark_view', 'update', 'spark', '%s')",
+                        DATABASE_NAME, query + " WHERE a IS NOT NULL"));
+        assertThat(catalog.getView(identifier).options())
+                .doesNotContainKey("spark.view.referred-catalogs")
+                .containsEntry("spark.view.default-referred-catalogs", "[]")
+                .containsEntry("spark.view.resolve-in-view-namespace", "true");
+
+        // Updating back to the default SQL restores its recorded catalog binding.
+        sql(
+                String.format(
+                        "CALL sys.alter_view_dialect('%s.spark_view', 'update', 'spark', '%s')",
+                        DATABASE_NAME, query));
+        assertThat(catalog.getView(identifier).options())
+                .containsEntry("spark.view.referred-catalogs", "[]")
+                .doesNotContainKey("spark.view.default-referred-catalogs");
+        sql(
+                String.format(
+                        "CALL sys.alter_view_dialect('%s.spark_view', 'update', 'spark', '%s')",
+                        DATABASE_NAME, query + " WHERE a IS NOT NULL"));
+
+        // Dropping the Spark query brings back the record of the default query.
+        sql(
+                String.format(
+                        "CALL sys.alter_view_dialect('%s.spark_view', 'drop', 'spark')",
+                        DATABASE_NAME));
+        assertThat(catalog.getView(identifier).options())
+                .containsEntry("spark.view.referred-catalogs", "[]")
+                .doesNotContainKey("spark.view.default-referred-catalogs");
     }
 }

@@ -360,6 +360,35 @@ CREATE OR REPLACE TEMPORARY VIEW temporary_events
 AS SELECT * FROM events WHERE behavior = 'pv';
 ```
 
+Table names in the query of a persistent view resolve in the view's catalog and database,
+whatever the current catalog and database are when the view is read: `events` above is the table
+of the database that holds `event_view`. `CREATE VIEW` records this as the view property
+`'spark.view.resolve-in-view-namespace' = 'true'`, unless `TBLPROPERTIES` sets it. Spark
+resolves some names only later in analysis: the table argument of a Paimon table-valued
+function, an `IDENTIFIER(...)` clause (on Spark 4.2 and later, only one whose argument is not a
+string literal), and a CTE in a subquery expression, such as an IN, EXISTS or scalar subquery,
+under `spark.sql.legacy.ctePrecedencePolicy = LEGACY`. For a query with any of these, `CREATE
+VIEW` records `'false'` instead, and fails if `TBLPROPERTIES` sets `'true'`. Otherwise, a view
+with `'true'` does not read temporary views, as Spark's own persistent views do not, and `CREATE
+VIEW` fails if its query reads one. Such a view also records the catalogs its query names, as
+the view property `'spark.view.referred-catalogs'`, so that a catalog registered later under the
+name of a database does not change what the view reads; `CREATE VIEW` ignores this property in
+`TBLPROPERTIES`. Spark's `sys.alter_view_dialect` records them again for a new `spark` query;
+Flink's removes the record, after which reads take the catalogs registered in the reading
+session. While a `spark` query other than the default query applies, both keep the record of the
+default query as `'spark.view.default-referred-catalogs'`, and dropping the `spark` dialect brings
+it back. Without that record, dropping a `spark` query other than the default query removes the
+record of the view. Reading such a view fails if the reading session lacks a recorded catalog, or
+resolves some names of its query later in analysis, for example
+under `spark.sql.legacy.ctePrecedencePolicy = LEGACY`.
+
+A view without this property, or with it set to `'false'`, resolves its table names in the
+current catalog and database, as views created by Paimon 2.1 or earlier and views created by
+Flink do, and when it is read directly, a temporary view of the reading session takes the place
+of a table of the same name. A Paimon view that reads such a view still gets that view's tables
+this way. Recreate a view with `CREATE OR REPLACE VIEW` to record the property, or set it to
+`'false'` in `TBLPROPERTIES` to keep the earlier behavior.
+
 See [Views](../concepts/views) for catalog-specific behavior and
 [`alter_view_dialect`](./procedures/metadata#alter_view_dialect) for dialect management.
 
