@@ -35,6 +35,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Filter;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
@@ -541,6 +542,22 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         }
 
         Set<GlobalIndexReader> readers = new HashSet<>();
+        try {
+            addReaders(indexFileReadWrite, group, rowType, indexFields, eligibleRows, readers);
+        } catch (Throwable t) {
+            IOUtils.closeAllQuietly(readers);
+            throw t;
+        }
+        return readers;
+    }
+
+    private void addReaders(
+            GlobalIndexFileReader indexFileReadWrite,
+            IndexMetaFileGroup group,
+            RowType rowType,
+            List<DataField> indexFields,
+            @Nullable RoaringNavigableMap64 eligibleRows,
+            Set<GlobalIndexReader> readers) {
         for (Map.Entry<String, Map<Range, List<IndexFileMeta>>> entry : group.metas.entrySet()) {
             String indexType = entry.getKey();
             List<Map.Entry<Range, List<IndexFileMeta>>> metas =
@@ -575,13 +592,24 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                                                         globalMetas,
                                                         range.count(),
                                                         null,
-                                                        executor),
+                                                        executor,
+                                                        table.globalIndexCache()),
                                                 range.from,
                                                 range.to),
                                 executor));
             }
 
-            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+            try {
+                CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+            } catch (Throwable t) {
+                // allOf completes only after every range finished, so siblings are all built
+                for (CompletableFuture<GlobalIndexReader> future : futures) {
+                    if (!future.isCompletedExceptionally()) {
+                        IOUtils.closeQuietly(future.join());
+                    }
+                }
+                throw t;
+            }
             List<GlobalIndexReader> unionReader = new ArrayList<>(futures.size() + 1);
             for (CompletableFuture<GlobalIndexReader> future : futures) {
                 unionReader.add(future.join());
@@ -600,8 +628,6 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                                                     .collect(Collectors.toList()),
                                             duration / 1_000_000)));
         }
-
-        return readers;
     }
 
     static GlobalIndexIOMeta toGlobalMeta(IndexFileMeta meta, IndexPathFactory indexPathFactory) {

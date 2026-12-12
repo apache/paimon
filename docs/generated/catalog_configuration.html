@@ -51,6 +51,12 @@ under the License.
             <td>Cache expiration policy: marks cache entries to expire after a specified duration has passed since their last refresh.</td>
         </tr>
         <tr>
+            <td><h5>cache.global-index.max-memory</h5></td>
+            <td style="word-wrap: break-word;">128 mb</td>
+            <td>MemorySize</td>
+            <td>Controls the maximum memory to cache global index file blocks, shared by scans of all tables loaded from the catalog. Set to 0 to disable.</td>
+        </tr>
+        <tr>
             <td><h5>cache.manifest-sidecar.max-memory</h5></td>
             <td style="word-wrap: break-word;">64 mb</td>
             <td>MemorySize</td>

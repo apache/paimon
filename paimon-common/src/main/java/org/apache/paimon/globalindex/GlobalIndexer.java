@@ -21,6 +21,7 @@ package org.apache.paimon.globalindex;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
+import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.types.DataField;
@@ -50,6 +51,21 @@ public interface GlobalIndexer {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor);
+
+    /**
+     * Creates a reader whose file blocks may be kept in {@code sharedCache}, a cache shared beyond
+     * this reader such as the catalog's global index cache. Indexes without a block cache ignore
+     * it.
+     */
+    default GlobalIndexReader createReader(
+            GlobalIndexFileReader fileReader,
+            List<GlobalIndexIOMeta> files,
+            long totalRowCount,
+            @Nullable List<Range> rowRanges,
+            ExecutorService executor,
+            @Nullable CacheManager sharedCache) {
+        return createReader(fileReader, files, totalRowCount, rowRanges, executor);
+    }
 
     static GlobalIndexer create(String type, List<DataField> indexFields, Options options) {
         return GlobalIndexerFactoryUtils.load(type)

@@ -375,8 +375,12 @@ public class LazyFilteredBTreeIndexReaderTest extends AbstractIndexReaderTest {
                                 Pair.of(literal, 1L),
                                 Pair.of(null, 2L),
                                 Pair.of(literal, 3L)));
+        // a separate file, so it is not served by blocks cached while reading the sparse one
+        GlobalIndexIOMeta sparseCopy =
+                writeData(Arrays.asList(Pair.of(literal, 1L), Pair.of(literal, 3L)));
         GlobalIndexIOMeta unknownCount =
-                new GlobalIndexIOMeta(sparse.filePath(), sparse.fileSize(), sparse.metadata());
+                new GlobalIndexIOMeta(
+                        sparseCopy.filePath(), sparseCopy.fileSize(), sparseCopy.metadata());
         for (GlobalIndexIOMeta meta : Arrays.asList(sparse, withNulls, unknownCount)) {
             CountingGlobalIndexFileReader countingReader = new CountingGlobalIndexFileReader();
             try (GlobalIndexReader reader =
