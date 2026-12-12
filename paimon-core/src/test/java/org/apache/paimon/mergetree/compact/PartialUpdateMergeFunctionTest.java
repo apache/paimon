@@ -1569,7 +1569,7 @@ public class PartialUpdateMergeFunctionTest {
     }
 
     @Test
-    public void testRemoveRecordOnDeleteIgnoresUpdateBeforeUntilInsert() {
+    public void testRemoveRecordOnDeleteStaysDeletedOnUpdateBeforeUntilInsert() {
         Options options = new Options();
         options.set("partial-update.remove-record-on-delete", "true");
         MergeFunction<KeyValue> function =
@@ -1581,8 +1581,10 @@ public class PartialUpdateMergeFunctionTest {
         function.reset();
         add(function, 1, 10);
         add(function, RowKind.DELETE, 1, 10);
-        add(function, RowKind.UPDATE_BEFORE, 1, 10);
+        // A following -U applies its non-null fields while keeping DELETE pending.
+        add(function, RowKind.UPDATE_BEFORE, 1, 15);
         assertThat(function.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+        validate(function, 1, 15);
 
         add(function, RowKind.INSERT, 1, 20);
         assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
@@ -1607,6 +1609,214 @@ public class PartialUpdateMergeFunctionTest {
 
         add(function, RowKind.UPDATE_AFTER, 1, 30, null);
         validate(function, 1, 30, 200);
+    }
+
+    @Test
+    public void testRemoveRecordOnDeleteResetAfterDeleteVsKeepAfterUpdateBefore() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        MergeFunction<KeyValue> function =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+
+        // After -D followed by -U, the pending removal still came from a real DELETE, so a later
+        // +I or +U must start a new row rather than keeping the deleted or retracted values.
+        function.reset();
+        add(function, 1, 10, 100);
+        add(function, RowKind.DELETE, 1, 10, 100);
+        add(function, RowKind.UPDATE_BEFORE, 1, 15, null);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+        validate(function, 1, 15, 100);
+        add(function, RowKind.INSERT, 1, null, 200);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, null, 200);
+
+        function.reset();
+        add(function, 1, 10, 100);
+        add(function, RowKind.DELETE, 1, 10, 100);
+        add(function, RowKind.UPDATE_BEFORE, 1, 15, null);
+        add(function, RowKind.UPDATE_AFTER, 1, null, 200);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, null, 200);
+
+        // By contrast, a pure -U retraction does not reset the row, so a later +U or +I keeps
+        // columns written by other writers (issue 6862).
+        function.reset();
+        add(function, 1, 10, 100);
+        add(function, RowKind.UPDATE_BEFORE, 1, 10, null);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.UPDATE_BEFORE);
+        add(function, RowKind.UPDATE_AFTER, 1, 11, null);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, 11, 100);
+
+        function.reset();
+        add(function, 1, 10, 100);
+        add(function, RowKind.UPDATE_BEFORE, 1, 10, null);
+        add(function, RowKind.INSERT, 1, null, 200);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, 10, 200);
+    }
+
+    @Test
+    public void testRemoveRecordOnDeleteIgnoresUpdateBeforeWithSnapshotSequenceOrdering() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        options.set("sequence.snapshot-ordering", "true");
+        RowType rowType = RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT());
+        MergeFunctionFactory<KeyValue> factory =
+                PartialUpdateMergeFunction.factory(options, rowType, ImmutableList.of("f0"));
+        MergeFunction<KeyValue> function = factory.create();
+
+        // With sequence.snapshot-ordering enabled, UPDATE_BEFORE stays ignored (matching master)
+        // because flushed files in the same snapshot share one snapshot id sequence, while DELETE
+        // still removes the row and starts a new row on a later insert.
+        function.reset();
+        add(function, 1, 10, 20);
+        add(function, RowKind.UPDATE_BEFORE, 1, 15, null);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, 10, 20);
+
+        add(function, RowKind.DELETE, 1, 10, 20);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+        validate(function, 1, 10, 20);
+        add(function, RowKind.UPDATE_BEFORE, 1, 15, 25);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+        validate(function, 1, 10, 20);
+
+        add(function, RowKind.INSERT, 1, null, 30);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, null, 30);
+
+        // Projected reads preserve the sequence.snapshot-ordering exclusion.
+        RowType projectedType = rowType.project("f0", "f1");
+        MergeFunction<KeyValue> projected = factory.create(projectedType);
+        projected.reset();
+        add(projected, 1, 10);
+        add(projected, RowKind.UPDATE_BEFORE, 1, 99);
+        assertThat(projected.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(projected, 1, 10);
+    }
+
+    @Test
+    public void testRemoveRecordOnDeleteIgnoresUpdateBeforeWithSequenceField() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        options.set("sequence.field", "f1");
+        RowType rowType =
+                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT());
+        MergeFunctionFactory<KeyValue> factory =
+                PartialUpdateMergeFunction.factory(options, rowType, ImmutableList.of("f0"));
+        MergeFunction<KeyValue> function = factory.create();
+
+        // With sequence.field configured, UPDATE_BEFORE must be ignored so a buffered merge does
+        // not advance the sequence field or carry older column values across files.
+        function.reset();
+        add(function, 1, 5, null, 5);
+        add(function, RowKind.UPDATE_BEFORE, 1, 10, 100, null);
+        add(function, RowKind.UPDATE_BEFORE, 1, 30, null, 7);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, 5, null, 5);
+
+        // A lone UPDATE_BEFORE keeps the row alive, while DELETE still removes it and a following
+        // UPDATE_BEFORE leaves the pending DELETE and its fields untouched.
+        function.reset();
+        add(function, 1, 10, 100, 200);
+        add(function, RowKind.UPDATE_BEFORE, 1, 20, 100, 200);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, 10, 100, 200);
+        add(function, RowKind.DELETE, 1, 30, 100, null);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+        validate(function, 1, 30, 100, null);
+        add(function, RowKind.UPDATE_BEFORE, 1, 40, 150, 250);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+        validate(function, 1, 30, 100, null);
+
+        // Projected reads that omit the sequence field still preserve the sequence.field exclusion.
+        RowType projectedType = rowType.project("f0", "f2");
+        MergeFunction<KeyValue> projected = factory.create(projectedType);
+        projected.reset();
+        add(projected, 1, 100);
+        add(projected, RowKind.UPDATE_BEFORE, 1, 999);
+        assertThat(projected.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(projected, 1, 100);
+    }
+
+    @Test
+    public void testRemoveRecordOnDeleteWithTrailingUpdateBefore() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        MergeFunction<KeyValue> function =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+        function.reset();
+        add(function, 1, 10, null);
+        add(function, 1, null, 20);
+
+        // a filter in front of the sink drops the +U, so the lone -U is the last message of the
+        // key and the row must be removed instead of keeping the stale value
+        add(function, RowKind.UPDATE_BEFORE, 1, 10, null);
+        // the result stays -U, so a later merge of this result does not re-initialize the row
+        // like a DELETE and drop the columns of other writers in older files
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.UPDATE_BEFORE);
+        // unlike DELETE, -U does not re-initialize the row, so the -U result keeps the merged row
+        validate(function, 1, 10, 20);
+
+        // a following +U still updates the merged row, so f2 written by another writer is kept
+        add(function, RowKind.UPDATE_AFTER, 1, 11, null);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, 11, 20);
+    }
+
+    @Test
+    public void testRemoveRecordOnDeleteWithUpdateBeforeAfterDeleteAndInsert() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        MergeFunction<KeyValue> function =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+        function.reset();
+
+        // The INSERT result of a write buffer does not re-initialize the row of older files, so
+        // the +I overrides the -D, and the result stays INSERT as when the +I is merged alone.
+        add(function, RowKind.DELETE, 1, 5, null);
+        add(function, 1, 10, null);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+
+        // The lone -U after them gives -U as in a write buffer that was flushed after the +I,
+        // and not a DELETE that would drop the columns of other writers in older files.
+        add(function, RowKind.UPDATE_BEFORE, 1, 10, null);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.UPDATE_BEFORE);
+        validate(function, 1, 10, null);
+    }
+
+    @Test
+    public void testRemoveRecordOnDeleteWithOnlyUpdateBefore() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        MergeFunction<KeyValue> function =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+        function.reset();
+
+        // a key with only -U records and no INSERT is still removed, but the result is -U
+        // instead of the DELETE that !meetInsert gives, so merging it with older files later
+        // keeps their columns, as when each -U is merged with the older files on its own
+        add(function, RowKind.UPDATE_BEFORE, 1, 10, null);
+        add(function, RowKind.UPDATE_BEFORE, 1, 11, null);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.UPDATE_BEFORE);
+        validate(function, 1, 11, null);
     }
 
     @ParameterizedTest

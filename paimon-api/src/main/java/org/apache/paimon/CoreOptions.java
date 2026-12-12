@@ -1287,7 +1287,9 @@ public class CoreOptions implements Serializable {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Whether to remove the whole row in partial-update engine when -D records are received. "
+                            "Whether to remove the whole row in partial-update engine when -D records are received, "
+                                    + "or when -U records are received (unless sequence.field is set or "
+                                    + "sequence.snapshot-ordering is enabled). "
                                     + "It can be changed from false to true on an existing table through ALTER TABLE, "
                                     + "but not back to false, and not through dynamic options.");
 
