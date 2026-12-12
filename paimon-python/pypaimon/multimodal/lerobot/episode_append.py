@@ -66,9 +66,15 @@ def _remap_controls(table, source, old_range, old_maps, new_range, new_maps, con
             mapping = None
         else:
             before, after = old_maps.get(name), new_maps.get(name)
+            if name == "subtask_index" and not before and not after:
+                if name in original:
+                    result[name] = original[name]
+                elif "subtask_index" in json.loads(source["info"])["features"]:
+                    scan[name] = 0
+                continue
             if not before or after is None:
                 continue
-            deltas = {right - left for left, right in zip(before, after)}
+            deltas = {after[key] - before[key] for key in before}
             offset = next(iter(deltas)) if len(deltas) == 1 else None
             mapping = after
         if offset is not None and name in original:
@@ -80,7 +86,7 @@ def _remap_controls(table, source, old_range, old_maps, new_range, new_maps, con
             for batch in batches:
                 for name, mapping in scan.items():
                     values = batch[name].to_pylist()
-                    values = [mapping[value] if isinstance(mapping, list) else value + mapping
+                    values = [mapping[value] if isinstance(mapping, dict) else value + mapping
                               for value in values if value is not None]
                     if values:
                         stats = _batch_stats(values)
@@ -94,7 +100,7 @@ def _maps(sources):
     for singular in ("task", "subtask"):
         _, maps = _source_vocabulary(sources, singular)
         for row, mapping in zip(result, maps or [[] for _ in sources]):
-            row[singular + "_index"] = mapping
+            row[singular + "_index"] = mapping if isinstance(mapping, dict) else dict(enumerate(mapping))
     return result
 
 
@@ -158,6 +164,7 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
     for singular in ("task", "subtask"):
         entries = target[singular + "s"] or []
         vocabularies[singular] = {entry[singular]: entry[singular + "_index"] for entry in entries}
+    raw_subtasks = "subtask_index" in info["features"] and target["subtasks"] is None
     for plan in plans:
         if "meta/pypaimon/source" in plan["metadata"]["episodes_schema"].names:
             raise ValueError("Episode append has conflicting reserved field meta/pypaimon/source.")
@@ -171,6 +178,9 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
                 raise ValueError("Episode append requires matching info.%s." % key)
         if _feature_contract(incoming["features"]) != _feature_contract(info["features"]):
             raise ValueError("Episode append requires matching feature contracts.")
+        if "subtask_index" in info["features"] and (
+                (plan["metadata"]["source_subtasks_table"] is None) != raw_subtasks):
+            raise ValueError("Episode append requires matching subtask vocabulary availability.")
         for name, feature in info["features"].items():
             other = incoming["features"][name]
             if other.get("nullable"):
@@ -203,12 +213,14 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
         for singular, vocabulary in vocabularies.items():
             entries = _vocabulary_rows(plan["metadata"]["source_%ss_table" % singular], singular) or []
             mapping = {}
+            next_id = max(vocabulary.values(), default=-1) + 1
             for entry in entries:
                 text = entry[singular]
                 if text not in vocabulary:
-                    vocabulary[text] = len(vocabulary)
+                    vocabulary[text] = next_id
+                    next_id += 1
                 mapping[entry[singular + "_index"]] = vocabulary[text]
-            stored[singular + "_index"] = mapping
+            stored[singular + "_index"] = 0 if singular == "subtask" and raw_subtasks else mapping
         plan.update(stored_controls=stored, stored_control_stats={}, control_histograms={})
         plan["nonlinear_controls"] = {
             name for name, mapping in stored.items() if isinstance(mapping, dict)
@@ -219,6 +231,9 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
         entries = [{singular + "_index": index, singular: text}
                    for text, index in sorted(vocabulary.items(), key=lambda item: item[1])]
         declared = singular + "_index" in info["features"]
+        if singular == "subtask" and raw_subtasks:
+            info.pop("total_subtasks", None)
+            continue
         target[singular + "s"] = entries if declared else None
         if declared:
             info["total_%ss" % singular] = len(entries)
@@ -240,7 +255,7 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
     target["info"] = json.dumps(info, ensure_ascii=False)
     old_ranges, new_ranges = _source_dataset_ranges(sources), _source_dataset_ranges(rows)
     old_maps, new_maps = _maps(sources), _maps(rows)
-    local_maps = {name: list(range(len(mapping))) for name, mapping in old_maps[ordinal].items()}
+    local_maps = {name: {key: key for key in mapping} for name, mapping in old_maps[ordinal].items()}
     local_stats = {}
     if target["stats"] is not None:
         read_stats = json.loads(sources[ordinal].get(_READ_CONTROL_STATS_COLUMN) or "{}")
@@ -281,7 +296,7 @@ def _plan_episode_append(frames, episodes, sources, plans, dataset_id):
         plan.update(frame_offset=new_ranges[ordinal][3], episode_offset=new_ranges[ordinal][1],
                     file_coordinates={}, file_groups=files, next_chunks=next_chunks, chunk_size=chunk_size)
         for name in ("task_index", "subtask_index"):
-            plan[name] = dict(enumerate(new_maps[ordinal][name]))
+            plan[name] = new_maps[ordinal][name]
     return {"rows": rows, "ordinal": ordinal, "local_stats": local_stats,
             "merged_stats": merged_stats}
 

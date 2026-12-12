@@ -382,7 +382,8 @@ conn.append_to_lerobot("robot_merged", "/data/new_episodes", dataset_id=dataset_
 `dataset_id` is the destination `_datasets.id`. Episode appends keep its UUID
 and name, continue local indices, and update labels and statistics. FPS, robot
 type, and feature contracts must match; only full train splits are supported.
-Repeating a successful call adds the Episodes again. `dry_run` applies only to Dataset imports.
+If both sides lack a subtask vocabulary, raw IDs are preserved. A vocabulary
+on only one side is rejected. Repeating a successful call adds the Episodes again. `dry_run` applies only to Dataset imports.
 
 Serialize writes per group: the three tables commit separately. An interrupted
 append keeps snapshot tags and blocks further appends. Stop writers and confirm
@@ -393,6 +394,8 @@ and does not repair concurrent writes. Check Dataset totals before retrying a ca
 whose response was lost; it may already have succeeded. For Dataset appends,
 compare Dataset IDs instead. Published component tags remain until the next append
 pins its baseline. Empty precreated groups retain initial-import recovery.
+For interrupted legacy imports without tags, recovery checks retained snapshots
+and matching unpublished Dataset IDs in both component tables before rollback.
 Tag names starting with `__paimon_lerobot_` are reserved. Existing legacy
 `__paimon_lerobot_append_pending` tags require manual inspection; recovery
 leaves them untouched because their ownership is unknown.

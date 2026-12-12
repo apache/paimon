@@ -218,6 +218,7 @@ def _recover_failed_dataset_append(connection, table_name):
 
 _LEGACY_APPEND_TAG = "__paimon_lerobot_append_pending"
 _APPEND_TAG = "__paimon_lerobot_append_pending_v1"
+_DATASET_APPEND_TAG = "__paimon_lerobot_append_dataset_v1"
 _PUBLISHED_TAG = "__paimon_lerobot_append_published_v1"
 _APPEND_SNAPSHOTS = "paimon.lerobot.append.snapshots"
 
@@ -229,19 +230,91 @@ def _append_components(connection, table_name):
                                  for name in ("episodes", "datasets")}}
 
 
+def _pending_tag(name):
+    return _DATASET_APPEND_TAG if name == "datasets" else _APPEND_TAG
+
+
 def _pending_append(connection, components):
-    if any(_tag_snapshot_id(connection.catalog, table.identifier, _LEGACY_APPEND_TAG) is not None
-           for table in components.values()):
+    # Older clients could create group-wide tags with any of these names.
+    if any(_tag_snapshot_id(connection.catalog, table.identifier, tag) is not None
+           for name, table in components.items()
+           for tag in ((_LEGACY_APPEND_TAG, _APPEND_TAG, _PUBLISHED_TAG) if name == "datasets"
+                       else (_LEGACY_APPEND_TAG, _DATASET_APPEND_TAG))):
         raise RuntimeError("Legacy LeRobot append tag has unknown ownership; inspect it manually. "
                            "It will not be removed by recovery.")
-    return {name: _tag_snapshot_id(connection.catalog, table.identifier, _APPEND_TAG)
-            for name, table in components.items()}
+    pinned = {name: _tag_snapshot_id(connection.catalog, table.identifier, _pending_tag(name))
+              for name, table in components.items()}
+    if pinned["datasets"] is None:
+        if any(value is not None for value in pinned.values()):
+            raise RuntimeError("LeRobot pending tag has unknown ownership; inspect it manually.")
+        tagged = {name: _tag_snapshot_id(connection.catalog, components[name].identifier, _PUBLISHED_TAG)
+                  for name in ("frames", "episodes")}
+        if any(value is not None for value in tagged.values()):
+            manager = components["datasets"].snapshot_manager()
+            snapshot = manager.get_latest_snapshot()
+            # Metadata-only commits can follow the last Dataset publication.
+            while snapshot and _APPEND_SNAPSHOTS not in (snapshot.properties or {}):
+                snapshot = manager.get_snapshot_by_id(snapshot.id - 1) if snapshot.id > 1 else None
+            published = json.loads(snapshot.properties[_APPEND_SNAPSHOTS]) if snapshot else {}
+            if any(value is not None and value != published.get(name) for name, value in tagged.items()):
+                raise RuntimeError("LeRobot published tag has unknown ownership; inspect it manually.")
+    return pinned
 
 
 def _clear_append_tags(connection, components):
     # Remove the publication marker last. Any partial cleanup still blocks writes.
     for name in ("frames", "episodes", "datasets"):
-        _delete_tag(connection.catalog, components[name].identifier, _APPEND_TAG)
+        _delete_tag(connection.catalog, components[name].identifier, _pending_tag(name))
+
+
+def _recover_legacy_append(components, sources, ranges):
+    """Validate an interrupted pre-tag Dataset append before rolling back either table."""
+    from collections import Counter
+
+    datasets = components["datasets"].snapshot_manager().get_latest_snapshot()
+    if _APPEND_SNAPSHOTS in (datasets.properties or {}):
+        raise RuntimeError("LeRobot append is missing snapshot tags after a tagged publication.")
+    targets = {}
+    additions = {}
+    episode_lengths = Counter()
+    for name, start, end in (("frames", 3, 4), ("episodes", 1, 2)):
+        table = components[name]
+        manager = table.snapshot_manager()
+        expected = ranges[-1][end]
+        latest = manager.get_latest_snapshot()
+        snapshot = latest
+        while snapshot and snapshot.next_row_id > expected and snapshot.id > 1:
+            if snapshot.commit_kind != "APPEND" or snapshot.delta_record_count < 0:
+                raise RuntimeError("Cannot recover independent LeRobot writes.")
+            snapshot = manager.get_snapshot_by_id(snapshot.id - 1)
+        if snapshot is None or snapshot.next_row_id != expected or snapshot.id == latest.id:
+            raise RuntimeError("Missing matching legacy LeRobot append boundary.")
+        if any(table.tag_manager().get(tag).id > snapshot.id for tag in table.list_tags()):
+            raise RuntimeError("Cannot roll back a tagged LeRobot snapshot.")
+        targets[name] = snapshot.id
+        counts = Counter()
+        columns = ["dataset_id", "length"] if name == "episodes" else ["dataset_id"]
+        builder = table.new_read_builder().with_projection(columns)
+        with builder.new_read()._to_managed_arrow_batch_reader(builder.new_scan().plan().splits()) as batches:
+            for batch in batches:
+                ids = batch["dataset_id"].to_pylist()
+                counts.update(ids)
+                if name == "episodes":
+                    for key, length in zip(ids, batch["length"].to_pylist()):
+                        if key and key > sources[-1]["id"]:
+                            episode_lengths[key] += length
+        for source, span in zip(sources, ranges):
+            if counts.pop(source["id"], None) != span[end] - span[start]:
+                raise RuntimeError("Cannot recover changed LeRobot Dataset rows.")
+        if not counts or any(not key or key <= sources[-1]["id"] for key in counts):
+            raise RuntimeError("Cannot identify unpublished LeRobot Datasets.")
+        additions[name] = counts
+    if (additions["frames"].keys() != additions["episodes"].keys()
+            or additions["frames"] != episode_lengths):
+        raise RuntimeError("Unpublished LeRobot Dataset IDs or lengths differ across components.")
+    for name, target in targets.items():
+        components[name].rollback_to(target)
+    return list(targets)
 
 
 def _recover_incomplete_append(connection, table_name, *, commits_resolved=False):
@@ -257,7 +330,9 @@ def _recover_incomplete_append(connection, table_name, *, commits_resolved=False
         for name, expected in (("frames", ranges[-1][4]), ("episodes", ranges[-1][2])):
             latest = components[name].snapshot_manager().get_latest_snapshot()
             if latest is None or latest.next_row_id != expected:
-                raise RuntimeError("LeRobot recovery has no pinned %s snapshot; cannot recover by row count." % name)
+                if commits_resolved:
+                    return _recover_legacy_append(components, sources, ranges)
+                raise RuntimeError("LeRobot recovery has no pinned %s snapshot; confirm commits_resolved first." % name)
         return []
     if not commits_resolved:
         raise RuntimeError("LeRobot append has an uncertain outcome. Stop writers and resolve outstanding "
@@ -316,7 +391,7 @@ def _recover_failed_append(connection, table_name):
               for name, table in components.items()}
     # Pin the rollback boundary across process restarts.
     for name in ("datasets", "frames", "episodes"):
-        _create_tag(connection.catalog, components[name].identifier, _APPEND_TAG, pinned[name])
+        _create_tag(connection.catalog, components[name].identifier, _pending_tag(name), pinned[name])
     # Pending tags now retain the previous publication, so its tags can be replaced.
     for name in ("frames", "episodes"):
         _delete_tag(connection.catalog, components[name].identifier, _PUBLISHED_TAG)

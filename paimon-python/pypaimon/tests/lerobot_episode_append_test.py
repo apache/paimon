@@ -902,7 +902,7 @@ def test_partial_append_pins_are_recoverable(tmp_path, component, after_create):
     create = conn.catalog.create_tag
 
     def fail(identifier, name, *args, **kwargs):
-        if name == aggregate._APPEND_TAG and identifier.get_table_name().endswith("_" + component):
+        if name == aggregate._pending_tag(component) and identifier.get_table_name().endswith("_" + component):
             if after_create:
                 create(identifier, name, *args, **kwargs)
             raise TimeoutError("pin response lost")
@@ -991,7 +991,7 @@ def test_jdbc_episode_append_and_recovery(tmp_path, failure):
         conn.append_to_lerobot("robot", incoming, dataset_id=target)
     assert conn.recover_lerobot_append("robot") == []
     for component in ("frames", "episodes", "datasets"):
-        assert aggregate._APPEND_TAG not in conn.get_table("robot_" + component).raw_table.list_tags()
+        assert aggregate._pending_tag(component) not in conn.get_table("robot_" + component).raw_table.list_tags()
     conn.append_to_lerobot("robot", incoming, dataset_id=target)
 
 
@@ -1007,21 +1007,25 @@ def test_public_lerobot_tags_reject_reserved_names(tmp_path, tag):
         conn.append_to_lerobot("robot", inputs[1], dataset_id=target, tag_name=tag)
 
 
-def test_recovery_preserves_legacy_user_tag(tmp_path):
+@pytest.mark.parametrize("tag", [aggregate._LEGACY_APPEND_TAG, aggregate._APPEND_TAG,
+                                 aggregate._DATASET_APPEND_TAG, aggregate._PUBLISHED_TAG])
+def test_recovery_preserves_legacy_user_tag(tmp_path, tag):
     conn, inputs = _group(tmp_path)
     snapshots = {}
     for component in ("frames", "episodes", "datasets"):
         table = conn.get_table("robot_" + component).raw_table
         snapshots[component] = table.snapshot_manager().get_latest_snapshot().id
-        table.create_tag(aggregate._LEGACY_APPEND_TAG, snapshot_id=snapshots[component])
+        table.create_tag(tag, snapshot_id=snapshots[component])
     target = _rows(conn, "datasets")["id"][0].as_py()
+    with pytest.raises(RuntimeError, match="unknown ownership"):
+        conn.append_to_lerobot("robot", inputs[1])
     with pytest.raises(RuntimeError, match="unknown ownership"):
         conn.append_to_lerobot("robot", inputs[1], dataset_id=target)
     with pytest.raises(RuntimeError, match="unknown ownership"):
         conn.recover_lerobot_append("robot", commits_resolved=True)
     for component, snapshot in snapshots.items():
         table = conn.get_table("robot_" + component).raw_table
-        assert table.tag_manager().get(aggregate._LEGACY_APPEND_TAG).id == snapshot
+        assert table.tag_manager().get(tag).id == snapshot
         assert table.snapshot_manager().get_latest_snapshot().id == snapshot
 
 
@@ -1117,3 +1121,111 @@ def test_episode_append_rejects_dataset_only_dry_run_before_io(tmp_path):
     with pytest.raises(ValueError, match="dry_run"):
         conn.append_to_lerobot("unused", "unused", dataset_id="uuid", dry_run=True)
     assert conn.catalog.list_databases() == []
+
+
+@pytest.mark.parametrize("parallelism", [1, 2])
+@pytest.mark.parametrize("missing", ["old", "incoming", "both"])
+def test_episode_append_preserves_raw_subtask_ids(tmp_path, parallelism, missing, ray_cluster):
+    from pypaimon.tests.lerobot_missing_subtasks_test import unresolved_source
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    old = (source if missing == "incoming" else unresolved_source)(tmp_path / "old")
+    incoming = (source if missing == "old" else unresolved_source)(tmp_path / "incoming")
+    conn.load_from_lerobot("robot", old)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    if missing == "both":
+        conn.append_to_lerobot("robot", incoming, dataset_id=target, parallelism=parallelism)
+        row = _rows(conn, "datasets").to_pylist()[0]
+        assert row["subtasks"] is None
+        assert "total_subtasks" not in json.loads(row["info"])
+        assert json.loads(row["stats"])["subtask_index"]["count"] == [8]
+    else:
+        with pytest.raises(ValueError, match="subtask vocabulary"):
+            conn.append_to_lerobot("robot", incoming, dataset_id=target, parallelism=parallelism)
+        assert _rows(conn, "frames").num_rows == 5
+        assert conn.recover_lerobot_append("robot") == []
+    pytest.importorskip("lerobot")
+    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
+    try:
+        expected = [0, 1, 0, 1, 0] if missing == "incoming" else [17, None, 42, 17, 42]
+        for i, value in enumerate(expected * (2 if missing == "both" else 1)):
+            label = reader[i]["subtask_index"]
+            assert (None if label is None else label.item()) == value
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_recover_legacy_dataset_append(tmp_path, changed):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "old"))
+    incoming = source(tmp_path / "incoming", frames=7)
+    append = aggregate._append_arrow
+
+    def interrupt(table, *args, **kwargs):
+        if table.identifier.get_table_name().endswith("_datasets"):
+            raise TimeoutError("before publication")
+        return append(table, *args, **kwargs)
+
+    with patch.object(aggregate, "_append_arrow", side_effect=interrupt), pytest.raises(TimeoutError):
+        conn.append_to_lerobot("robot", incoming)
+    components = aggregate._append_components(conn, "robot")
+    aggregate._clear_append_tags(conn, components)
+    for name in ("frames", "episodes"):
+        components[name].delete_tag(aggregate._PUBLISHED_TAG)
+    if changed:
+        table = components["episodes"]
+        metadata._append_arrow(table, _rows(conn, "episodes").slice(0, 1).cast(episode_append._target_schema(table)))
+        with pytest.raises(RuntimeError, match="changed"):
+            conn.recover_lerobot_append("robot", commits_resolved=True)
+        assert _rows(conn, "frames").num_rows == 12
+        return
+    with pytest.raises(RuntimeError, match="commits_resolved"):
+        conn.recover_lerobot_append("robot")
+    assert conn.recover_lerobot_append("robot", commits_resolved=True) == ["frames", "episodes"]
+    assert _rows(conn, "frames").num_rows == 5
+    assert _rows(conn, "episodes").num_rows == 2
+    conn.append_to_lerobot("robot", incoming)
+    assert _rows(conn, "frames").num_rows == 12
+
+
+def test_episode_append_sparse_task_ids(tmp_path):
+    pytest.importorskip("datasets")
+    from pypaimon.multimodal.lerobot.aggregate import _batch_stats
+
+    root = tmp_path / "source"
+    uri = source(root)
+    path = root / "meta/tasks.parquet"
+    tasks = pq.read_table(path)
+    pq.write_table(tasks.set_column(tasks.schema.get_field_index("task_index"),
+                                    "task_index", pa.array([13, 42])), path)
+    path = root / "data/chunk-000/file-000.parquet"
+    frames = pq.read_table(path)
+    values = [13, 13, 42, 42, 42]
+    pq.write_table(frames.set_column(frames.schema.get_field_index("task_index"),
+                                     "task_index", pa.array(values)), path)
+    path = root / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    stats["task_index"] = _batch_stats(values)
+    path.write_text(json.dumps(stats))
+    path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    records = episodes.to_pylist()
+    for record in records:
+        local = values[record["dataset_from_index"]:record["dataset_to_index"]]
+        for key, value in dict(_batch_stats(local), q50=[float(np.median(local))]).items():
+            record["stats/task_index/" + key] = value
+    pq.write_table(pa.Table.from_pylist(records, schema=episodes.schema), path)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    target = _rows(conn, "datasets")["id"][0].as_py()
+    conn.append_to_lerobot("robot", source(tmp_path / "next", tasks=("place", "stack")), dataset_id=target)
+    expected = values + [42, 42, 43, 43, 43]
+    assert _rows(conn, "frames")["task_index"].to_pylist() == expected
+    stats = json.loads(_rows(conn, "datasets")["stats"][0].as_py())
+    np.testing.assert_allclose(stats["task_index"]["mean"], [np.mean(expected)])
+    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
+    try:
+        assert [reader[i]["task"] for i in range(10)] == ["pick"] * 2 + ["place"] * 5 + ["stack"] * 3
+    finally:
+        reader.close()
