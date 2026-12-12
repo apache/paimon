@@ -61,6 +61,8 @@ abstract class PaimonBaseScanBuilder
 
   protected var requiredSchema: StructType = SparkTypeUtils.fromPaimonRowType(table.rowType())
 
+  protected def supportsPartitionFilterPushDown: Boolean = true
+
   override def pruneColumns(requiredSchema: StructType): Unit = {
     this.requiredSchema = requiredSchema
   }
@@ -109,14 +111,17 @@ abstract class PaimonBaseScanBuilder
                 // Spark infers null checks for joins. Masks can null partition keys, so evaluate
                 // these checks on visible rows instead of using them for physical pruning.
                 postScan.append(predicate)
-              case Some(paimonPredicate) =>
-                pushable.append(predicate)
-                if (paimonPredicate.visit(partitionPredicateVisitor)) {
+              case Some(paimonPredicate) if paimonPredicate.visit(partitionPredicateVisitor) =>
+                if (supportsPartitionFilterPushDown) {
+                  pushable.append(predicate)
                   pushablePartitionDataFilters.append(paimonPredicate)
                 } else {
-                  pushableDataFilters.append(paimonPredicate)
                   postScan.append(predicate)
                 }
+              case Some(paimonPredicate) =>
+                pushable.append(predicate)
+                pushableDataFilters.append(paimonPredicate)
+                postScan.append(predicate)
               case None =>
                 // An envelope match can only prune candidates for the exact spatial predicate.
                 if (coreOptions.dataEvolutionEnabled() && !coreOptions.queryAuthEnabled()) {
