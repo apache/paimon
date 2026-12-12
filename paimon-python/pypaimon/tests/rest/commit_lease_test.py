@@ -519,3 +519,30 @@ def test_renewal_checks_new_deadline(received, valid):
         else:
             with pytest.raises(RuntimeError, match='renewal failed'):
                 lease.check_valid()
+
+
+def test_redirected_release_warns_without_retrying_commit(table, caplog):
+    from pypaimon.api.client import HttpClient
+    from pypaimon.tests.rest.client_test import flaky_server
+
+    headers = {'Location': '/redirected-release', 'x-request-id': 'lease-redirect'}
+    with flaky_server([307, 200], headers) as (uri, received):
+        api = RESTApi.__new__(RESTApi)
+        api.client = HttpClient(uri)
+        api.resource_paths = ResourcePaths('warehouse')
+        api.rest_auth_function = lambda params: {}
+        api.acquire_commit_lock = lambda identifier, uuid, user, **kwargs: CommitLockResponse(True, user, 60000)
+        catalog = Mock(rest_api=api)
+        catalog.commit_snapshot.side_effect = [False, True]
+        callback = Mock()
+        try:
+            publish(table.copy({'commit.timeout': '5 s'}), catalog, callback)
+        finally:
+            api.client.session.close()
+
+    assert received == [('/v1/warehouse/databases/default/tables/t/commit-lock/release', None)]
+    assert 'Failed to release REST commit lease' in caplog.text
+    assert 'HTTP 307' in caplog.text
+    assert 'requestId:lease-redirect' in caplog.text
+    assert catalog.commit_snapshot.call_count == 2
+    callback.call.assert_called_once()

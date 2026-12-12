@@ -570,6 +570,12 @@ class HttpClient(RESTClient):
                 request_id = response.headers.get(self.REQUEST_ID_KEY, self.DEFAULT_REQUEST_ID)
                 self.error_handler.accept(error, request_id)
 
+            # Deadline-bound requests do not follow redirects. Requests treats
+            # 3xx as OK, but a redirect cannot confirm a lease operation.
+            if deadline is not None and not 200 <= response.status_code < 300:
+                raise RESTException("Unexpected HTTP %s for %s, requestId:%s",
+                                    response.status_code, method, response_request_id)
+
             if expected_status is not None and response.status_code != expected_status:
                 raise RESTException("Expected HTTP %s for %s, got HTTP %s",
                                     expected_status, method, response.status_code)
