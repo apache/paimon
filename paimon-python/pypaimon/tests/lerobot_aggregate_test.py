@@ -17,7 +17,7 @@
 import json
 import sys
 import uuid
-from contextlib import closing, nullcontext
+from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 from threading import Barrier
@@ -941,8 +941,7 @@ def test_append_mixed_fps_group_remains_readable(setup):
         dataset.close()
 
 
-@pytest.mark.parametrize("manual_recovery", [False, True])
-def test_append_recovers_after_episode_commit_failure(setup, manual_recovery):
+def test_append_recovers_after_episode_commit_failure(setup):
     conn, sources = setup
     conn.load_from_lerobot("robot", [sources[0]])
     original_commit = aggregate._commit_messages
@@ -955,17 +954,15 @@ def test_append_recovers_after_episode_commit_failure(setup, manual_recovery):
             raise RuntimeError("injected Episode commit failure")
         return original_commit(commit, messages)
 
-    recovery_patch = (patch.object(aggregate, "_recover_incomplete_append", return_value=[])
-                      if manual_recovery else nullcontext())
-    with patch.object(aggregate, "_commit_messages", side_effect=fail_on_episode), recovery_patch:
+    with patch.object(aggregate, "_commit_messages", side_effect=fail_on_episode):
         with pytest.raises(RuntimeError, match="injected Episode commit failure"):
             conn.append_to_lerobot("robot", sources[1])
-
-    if manual_recovery:
-        assert rows(conn, "robot_frames").num_rows == 10
-        with pytest.raises(ValueError, match="incomplete frames"):
-            conn.append_to_lerobot("robot", sources[1])
-        assert conn.recover_lerobot_append("robot") == ["frames"]
+    assert rows(conn, "robot_frames").num_rows == 10
+    with pytest.raises(RuntimeError, match="pending"):
+        conn.append_to_lerobot("robot", sources[1])
+    with pytest.raises(RuntimeError, match="uncertain outcome"):
+        conn.recover_lerobot_append("robot")
+    assert conn.recover_lerobot_append("robot", commits_resolved=True) == ["frames"]
     assert rows(conn, "robot_frames").num_rows == 5
     assert rows(conn, "robot_episodes").num_rows == 2
     assert rows(conn, "robot_datasets").num_rows == 1
@@ -3015,6 +3012,7 @@ def test_numeric_widening_append_can_retry_after_write_failure(setup):
             conn.append_to_lerobot("merged", wide)
     assert_dataset_uuids(conn, "merged", 1)
     assert metadata(conn, "info")["total_frames"] == rows(conn, "merged_frames").num_rows == 5
+    conn.recover_lerobot_append("merged", commits_resolved=True)
     conn.append_to_lerobot("merged", wide)
     assert frame_rows(conn, "merged_frames")["joints"][5].as_py() == [1.000000000001, 2.]
 
@@ -3065,7 +3063,7 @@ def test_failed_widening_append_preserves_training_read_and_shape(setup, operati
     with patch.object(aggregate, operation, side_effect=RuntimeError("injected append failure")):
         with pytest.raises(RuntimeError, match="injected append failure"):
             conn.append_to_lerobot("merged", wide)
-    assert not conn.recover_lerobot_append("merged")
+    conn.recover_lerobot_append("merged", commits_resolved=True)
     assert_dataset_uuids(conn, "merged", 1)
     frames = conn.get_table("merged_frames")
     field = _target_schema(frames.raw_table).field("joints")
@@ -3540,6 +3538,7 @@ def test_append_recovery_keeps_new_columns_nullable_and_allows_retry(setup):
     with patch.object(aggregate, "_commit_messages", side_effect=fail_on_episode):
         with pytest.raises(RuntimeError, match="injected Episode commit failure"):
             conn.append_to_lerobot("merged", sources[1])
+    conn.recover_lerobot_append("merged", commits_resolved=True)
     assert rows(conn, "merged_frames")["humidity"].to_pylist() == [None] * 5
     assert rows(conn, "merged_datasets").num_rows == 1
     path = Path(sources[1][7:]) / "meta/info.json"

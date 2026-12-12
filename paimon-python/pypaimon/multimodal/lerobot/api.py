@@ -39,7 +39,37 @@ _VIDEO_LAYOUT_ERROR = (
 )
 
 
-def load_from_lerobot(
+def load_from_lerobot(connection, table_name, source, *, batch_size=1024, options=None,
+                      source_options=None, tag_name=None, parallelism=1, dataset_name=None,
+                      extra_dataset_fields=None, schema_evolution=True, append=False,
+                      max_parallelism=None, dry_run=False):
+    """Import new Datasets; append=True adds them to an existing group."""
+    return _load_from_lerobot(
+        connection, table_name, source, batch_size=batch_size, options=options,
+        source_options=source_options, tag_name=tag_name, parallelism=parallelism,
+        dataset_name=dataset_name, extra_dataset_fields=extra_dataset_fields,
+        schema_evolution=schema_evolution, append=append, max_parallelism=max_parallelism, dry_run=dry_run)
+
+
+def append_to_lerobot(connection, table_name, source, *, dataset_id=None, batch_size=1024,
+                      source_options=None, tag_name=None, parallelism=1, dataset_name=None,
+                      extra_dataset_fields=None, schema_evolution=True, max_parallelism=None, dry_run=False):
+    """Append Datasets, or Episodes to dataset_id when specified."""
+    if dataset_id is not None:
+        if not isinstance(dataset_id, str) or not dataset_id.strip():
+            raise ValueError("dataset_id must be an existing Dataset UUID.")
+        if dataset_name is not None:
+            raise ValueError("dataset_name cannot rename an Episode append destination.")
+        if dry_run:
+            raise ValueError("dry_run is supported only for Dataset imports.")
+    return _load_from_lerobot(
+        connection, table_name, source, batch_size=batch_size, source_options=source_options,
+        tag_name=tag_name, parallelism=parallelism, dataset_name=dataset_name,
+        extra_dataset_fields=extra_dataset_fields, schema_evolution=schema_evolution, append=True,
+        dataset_id=dataset_id, max_parallelism=max_parallelism, dry_run=dry_run)
+
+
+def _load_from_lerobot(
         connection,
         table_name: str,
         source,
@@ -55,6 +85,7 @@ def load_from_lerobot(
         append: bool = False,
         max_parallelism: Optional[int] = None,
         dry_run: bool = False,
+        dataset_id=None,
 ) -> Optional[dict]:
     """Import one or more LeRobot v3 sources into a new Paimon table group.
 
@@ -119,7 +150,7 @@ def load_from_lerobot(
         connection, table_name, source, batch_size, options,
         _validated_source_options(source_options), tag_name, parallelism,
         dataset_name, extra_dataset_fields, schema_evolution, append, max_parallelism,
-        dry_run=dry_run)
+        dry_run=dry_run, dataset_id=dataset_id)
 
 
 def _validated_counts(info, source):

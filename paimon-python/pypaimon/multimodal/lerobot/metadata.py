@@ -360,10 +360,15 @@ def create_lerobot_tag(connection, table_name, tag_name):
     return snapshots
 
 
+_INTERNAL_TAG_PREFIX = "__paimon_lerobot_"
+
+
 def _validate_tag_name(tag_name):
     if not isinstance(tag_name, str) or not tag_name.strip() \
             or any(character in tag_name for character in ("/", "\\", "\x00")):
         raise ValueError("tag_name must be a non-blank name without path separators.")
+    if tag_name.startswith(_INTERNAL_TAG_PREFIX):
+        raise ValueError("tag_name uses the reserved LeRobot internal prefix.")
 
 
 def _require_initial_snapshot(component, snapshot_id):
@@ -377,8 +382,8 @@ def _require_initial_snapshot(component, snapshot_id):
             "expected snapshot 1, found %d." % (component, snapshot_id))
 
 
-def _append_arrow(table, data, allow_empty=False):
-    return _append_arrow_tables(table, [data], allow_empty=allow_empty)
+def _append_arrow(table, data, allow_empty=False, snapshot_properties=None):
+    return _append_arrow_tables(table, [data], allow_empty=allow_empty, snapshot_properties=snapshot_properties)
 
 
 def _overwrite_arrow(table, data, snapshot_properties=None):
@@ -395,7 +400,10 @@ def _overwrite_arrow(table, data, snapshot_properties=None):
         table_write.write_arrow(data)
         messages = table_write.prepare_commit()
         commit_started = True
-        table_commit.commit(messages, snapshot_properties=snapshot_properties)
+        if snapshot_properties is None:
+            table_commit.commit(messages)
+        else:
+            table_commit.commit(messages, snapshot_properties=snapshot_properties)
     except BaseException:
         if not commit_started:
             table_write.abort()
@@ -407,7 +415,7 @@ def _overwrite_arrow(table, data, snapshot_properties=None):
             table_commit.close()
 
 
-def _append_arrow_tables(table, tables, allow_empty=False):
+def _append_arrow_tables(table, tables, allow_empty=False, snapshot_properties=None):
     if allow_empty:
         table = table.copy({"snapshot.ignore-empty-commit": "false"})
     builder = table.new_batch_write_builder()
@@ -436,7 +444,10 @@ def _append_arrow_tables(table, tables, allow_empty=False):
             return None
         messages = table_write.prepare_commit()
         commit_started = True
-        table_commit.commit(messages)
+        if snapshot_properties is None:
+            table_commit.commit(messages)
+        else:
+            table_commit.commit(messages, snapshot_properties=snapshot_properties)
         if recorder.snapshot_id is None:
             raise RuntimeError("LeRobot metadata commit has no snapshot id.")
         return recorder.snapshot_id
@@ -477,7 +488,22 @@ def _create_tag(catalog, identifier, tag_name, snapshot_id):
         raise error
 
 
+def _delete_tag(catalog, identifier, tag_name):
+    try:
+        try:
+            catalog.delete_tag(identifier, tag_name)
+        except NotImplementedError:
+            catalog.get_table(identifier).delete_tag(tag_name)
+    except TagNotExistException:
+        pass
+
+
 def _tag_snapshot_id(catalog, identifier, tag_name):
+    snapshot = _tag_snapshot(catalog, identifier, tag_name)
+    return None if snapshot is None else snapshot.id
+
+
+def _tag_snapshot(catalog, identifier, tag_name):
     try:
         response = catalog.get_tag(identifier, tag_name)
         snapshot = response.snapshot
@@ -485,7 +511,7 @@ def _tag_snapshot_id(catalog, identifier, tag_name):
         return None
     except NotImplementedError:
         snapshot = catalog.get_table(identifier).tag_manager().get(tag_name)
-    return None if snapshot is None else snapshot.id
+    return snapshot
 
 
 def _source_stats(dataset, source):

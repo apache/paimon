@@ -180,30 +180,26 @@ class MultimodalConnection:
             table_name: str,
             source,
             *,
+            dataset_id=None,
+            dataset_name=None,
             batch_size: int = 1024,
             source_options=None,
             tag_name=None,
             parallelism=1,
-            dataset_name=None,
             extra_dataset_fields=None,
             schema_evolution=True,
+            max_parallelism=None,
             dry_run: bool = False) -> Optional[dict]:
-        """Append LeRobot v3 datasets to a source-local three-table group.
-
-        Pass multiple sources in one call for Ray-parallel preparation. Only
-        one append call may commit to a given group at a time; its three tables
-        do not share a transaction.
-        With dry_run=True, return the proposed schema changes without applying them.
-        """
-        from pypaimon.multimodal.lerobot import load_from_lerobot
-        return load_from_lerobot(
+        """Append Datasets, or Episodes to dataset_id when specified."""
+        from pypaimon.multimodal.lerobot import append_to_lerobot
+        return append_to_lerobot(
             self, table_name, source, batch_size=batch_size,
             source_options=source_options, tag_name=tag_name,
-            parallelism=parallelism, dataset_name=dataset_name,
+            parallelism=parallelism,
+            dataset_id=dataset_id, dataset_name=dataset_name, dry_run=dry_run,
             extra_dataset_fields=extra_dataset_fields,
             schema_evolution=schema_evolution,
-            append=True,
-            dry_run=dry_run,
+            max_parallelism=max_parallelism,
         )
 
     def export_to_lerobot(
@@ -237,10 +233,10 @@ class MultimodalConnection:
             dataset_name=dataset_name, batch_size=batch_size, options=options,
             source_tag=source_tag, tag_name=tag_name)
 
-    def recover_lerobot_append(self, table_name: str):
+    def recover_lerobot_append(self, table_name: str, *, commits_resolved=False):
         """Recover a three-table group after an interrupted append."""
         from pypaimon.multimodal.lerobot.aggregate import _recover_incomplete_append
-        return _recover_incomplete_append(self, table_name)
+        return _recover_incomplete_append(self, table_name, commits_resolved=commits_resolved)
 
     def create_lerobot_tag(self, table_name: str, tag_name: str):
         """Pin a LeRobot group by prefix or frame table name.

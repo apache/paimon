@@ -373,36 +373,37 @@ numeric widening. Reopen existing table handles before scanning newly written
 files with widened columns. A handle opened before widening can still read
 the original snapshot or a Tag created before the append.
 
-Recovery rolls unfinished Frame and Episode commits back to the Dataset metadata
-boundary. For an empty group, only the recorded initial import can be rolled back.
-Recovery blocks delayed Dataset commits before rolling back a first import.
-If recovery fails, keep writes paused and rerun it after resolving the error.
-A Dataset commit can succeed even if its response is lost; recovery returning
-`[]` does not mean the import failed. Record Dataset IDs before appending and
-compare them after recovery, with group writes paused:
+To append Episodes to one existing Dataset, pass its UUID:
 
 ```python
-def dataset_ids():
-    table = conn.catalog.get_table("default.robot_merged_datasets")
-    builder = table.new_read_builder().with_projection(["id"])
-    rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
-    return set(rows["id"].to_pylist())
-
-
-# Before the append.
-before = dataset_ids()
-
-# After an append error, reopen the Dataset table after recovery.
-conn.recover_lerobot_append("robot_merged")
-published_ids = dataset_ids() - before
+conn.append_to_lerobot("robot_merged", "/data/new_episodes", dataset_id=dataset_id)
 ```
 
-Retry only if `published_ids` is empty. New IDs mean the sources were published;
-retrying would duplicate them. For a first import into an empty group, any Dataset
-row means publication succeeded. Keep writes paused until this check finishes.
-Nullable columns and widened physical types published before a failed append
-remain in the live schema and are reused on retry. Widening preserves existing
-feature comments, and a pre-append Tag still uses its historical schema.
+`dataset_id` is the destination `_datasets.id`. Episode appends keep its UUID
+and name, continue local indices, and update labels and statistics. FPS, robot
+type, and feature contracts must match; only full train splits are supported.
+If both sides lack a subtask vocabulary, raw IDs are preserved. A vocabulary
+on only one side is rejected. Repeating a successful call adds the Episodes again. `dry_run` applies only to Dataset imports.
+
+Serialize writes per group: the three tables commit separately. An interrupted
+append keeps snapshot tags and blocks further appends. Stop writers and confirm
+that outstanding catalog commits have finished before calling
+`conn.recover_lerobot_append("robot_merged", commits_resolved=True)`.
+Recovery uses retained snapshot tags, preserves published appends and added columns,
+and does not repair concurrent writes. Check Dataset totals before retrying a call
+whose response was lost; it may already have succeeded. For Dataset appends,
+compare Dataset IDs instead. Published component tags remain until the next append
+pins its baseline. Empty precreated groups retain initial-import recovery.
+For interrupted legacy imports without tags, recovery checks retained snapshots
+and matching unpublished Dataset IDs in both component tables before rollback.
+Tag names starting with `__paimon_lerobot_` are reserved. Existing legacy
+`__paimon_lerobot_append_pending` tags require manual inspection; recovery
+leaves them untouched because their ownership is unknown.
+
+Upgrade all writers before the first Episode append; downgrading afterward is
+unsupported because Dataset metadata is overwritten. Incomplete feature statistics
+or quantile sets are rejected before writing. Quantiles follow LeRobot 0.7: take the minimum for q ≤ 50 and maximum for q > 50.
+These are bounds across input summaries, not exact global quantiles.
 
 For FileIO URIs, pass credentials through `source_options`:
 
