@@ -384,6 +384,13 @@ class GetTableTokenResponse(RESTResponse):
 
 
 @dataclass
+class CommitLockResponse(RESTResponse):
+    acquired: bool = json_field("acquired")
+    commit_user: Optional[str] = json_field("commitUser", default=None)
+    lease_millis: int = json_field("leaseMillis", default=0)
+
+
+@dataclass
 class CommitTableResponse(RESTResponse):
     FIELD_SUCCESS = "success"
 

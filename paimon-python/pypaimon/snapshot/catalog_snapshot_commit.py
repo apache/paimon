@@ -43,6 +43,11 @@ class CatalogSnapshotCommit(SnapshotCommit):
         self.identifier = identifier
         self.uuid = uuid
 
+    def new_commit_lease(self, commit_user):
+        from pypaimon.catalog.rest.commit_lease import RESTCommitLease
+
+        return RESTCommitLease(self.catalog.rest_api, self.identifier, self.uuid, commit_user)
+
     def commit(
             self,
             base_snapshot_uuid: Optional[str],

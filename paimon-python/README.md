@@ -407,6 +407,23 @@ Internal failure paths preserve prepared files instead of calling commit abort.
 
 Both native options are enabled by default.
 
+# REST commit leases
+
+On a REST table with `rest.commit.lock-enabled=true`, a writer can opt in
+to acquiring a commit lease when retrying snapshot publication:
+
+```python
+retrying_table = table.copy({"rest.commit.retry-acquire-lock": "true"})
+builder = retrying_table.new_batch_write_builder()
+```
+
+The first publication is optimistic. On retry, the writer acquires the lease
+before refreshing the snapshot and preparing the next publication. It renews
+the lease during preparation and releases it after the attempt. Busy responses
+share the commit retry and timeout budgets. Use a distinct commit user per
+concurrent writer. This option selects Python publication even when
+`commit.native.enabled=true` and leaves `write.native.enabled` unchanged.
+
 # Native commit
 
 PyPaimon can submit append and batch overwrite commits through

@@ -1,0 +1,261 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+import json
+import threading
+from unittest.mock import Mock, patch
+
+import pyarrow as pa
+import pytest
+
+from pypaimon import CatalogFactory, Schema
+from pypaimon.api.api_response import CommitLockResponse
+from pypaimon.api.resource_paths import ResourcePaths
+from pypaimon.api.rest_api import RESTApi
+from pypaimon.catalog.rest.commit_lease import RESTCommitLease
+from pypaimon.common.identifier import Identifier
+from pypaimon.common.json_util import JSON
+from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+
+
+def test_commit_lock_wire_format():
+    api = RESTApi.__new__(RESTApi)
+    api.client = Mock()
+    api.resource_paths = ResourcePaths('warehouse')
+    api.rest_auth_function = Mock()
+    identifier = Identifier('my db', 't$branch_dev')
+    path = '/v1/warehouse/databases/my+db/tables/t%24branch_dev/commit-lock'
+    for renew in (False, True):
+        api.acquire_commit_lock(identifier, 'uuid', 'writer', renew=renew)
+        url, request, response, auth = api.client.post_with_response_type.call_args[0]
+        assert url == path + ('/renew' if renew else '')
+        assert auth is api.rest_auth_function
+        assert json.loads(JSON.to_json(request)) == {'tableId': 'uuid', 'commitUser': 'writer'}
+        assert JSON.from_json(
+            '{"acquired":true,"commitUser":"writer","leaseMillis":60000,"expiresAtMillis":123}',
+            response) == CommitLockResponse(True, 'writer', 60000)
+    api.release_commit_lock(identifier, 'uuid', 'writer')
+    api.client.post.assert_called_once_with(path + '/release', request, auth)
+
+
+@pytest.fixture
+def table(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    options = {'write.native.enabled': 'false', 'commit.native.enabled': 'true',
+               'rest.commit.lock-enabled': 'true', 'rest.commit.retry-acquire-lock': 'true',
+               'commit.max-retries': '2', 'commit.min-retry-wait': '1 ms'}
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64())]), options=options), False)
+    return catalog.get_table('default.t')
+
+
+def publish(table, catalog):
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.table({'id': [1]}))
+        messages = writer.prepare_commit()
+        snapshot = CatalogSnapshotCommit(catalog, Identifier('default', 't'), 'uuid')
+        with patch.object(table, 'new_snapshot_commit', return_value=snapshot), patch(
+                'pypaimon.execution.native.write.commit.prepare_native_commit') as native:
+            commit.commit(messages)
+            native.assert_not_called()
+    finally:
+        writer.close()
+        commit.close()
+
+
+@pytest.mark.execution_defaults
+def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
+    from pypaimon.tests.rest.rest_server import RESTCatalogServer
+
+    catalog = native_rest_catalog
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64())]), options={
+            'write.native.enabled': 'false', 'rest.commit.lock-enabled': 'true'}), False)
+    table = catalog.get_table('default.t')
+    retrying = table.copy({'rest.commit.retry-acquire-lock': 'true'})
+    events = []
+    handle = RESTCatalogServer._handle_table_resource
+
+    def handle_request(server, method, path_parts, identifier, data, parameters):
+        if path_parts[3:4] == ['commit-lock']:
+            body = json.loads(data)
+            events.append((method, '/'.join(path_parts[3:]), body))
+            if len(path_parts) == 5:
+                return '', 204
+            return server._mock_response(CommitLockResponse(True, body['commitUser'], 60000), 200)
+        return handle(server, method, path_parts, identifier, data, parameters)
+
+    monkeypatch.setattr(RESTCatalogServer, '_handle_table_resource', handle_request)
+    original = RESTApi.commit_snapshot
+
+    def write(target, value):
+        builder = target.new_batch_write_builder()
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            writer.write_arrow(pa.table({'id': [value]}))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+
+    def race(api, identifier, uuid, base, snapshot, statistics):
+        if not events:
+            events.append(('first', snapshot.id))
+            write(table.copy({'commit.native.enabled': 'false'}), 2)
+        else:
+            events.append(('publish', snapshot.id))
+        return original(api, identifier, uuid, base, snapshot, statistics)
+
+    monkeypatch.setattr(RESTApi, 'commit_snapshot', race)
+    write(retrying, 1)
+    latest = table.snapshot_manager().get_latest_snapshot()
+    assert latest.id == 2
+    assert latest.total_record_count == 2
+    body = {'tableId': table.catalog_environment.uuid, 'commitUser': latest.commit_user}
+    assert events == [('first', 1), ('publish', 1), ('POST', 'commit-lock', body),
+                      ('publish', 2), ('POST', 'commit-lock/release', body)]
+
+
+def test_optimistic_success(table):
+    catalog = Mock()
+    catalog.commit_snapshot.return_value = True
+    publish(table, catalog)
+    catalog.rest_api.acquire_commit_lock.assert_not_called()
+    catalog.rest_api.release_commit_lock.assert_not_called()
+
+
+def test_busy_does_not_publish_or_release_another_writers_lease(table):
+    catalog = Mock()
+    catalog.commit_snapshot.return_value = False
+    catalog.rest_api.acquire_commit_lock.return_value = CommitLockResponse(False, 'other', 60000)
+    with pytest.raises(TimeoutError, match='acquiring REST commit lease'):
+        publish(table, catalog)
+    assert catalog.commit_snapshot.call_count == 1
+    assert catalog.rest_api.acquire_commit_lock.call_count == 2
+    catalog.rest_api.release_commit_lock.assert_not_called()
+
+
+def test_renewal_and_release():
+    api = Mock()
+    renewed = threading.Event()
+
+    def acquire(*args, renew=False):
+        if renew:
+            renewed.set()
+        return CommitLockResponse(True, 'writer', 600)
+
+    api.acquire_commit_lock.side_effect = acquire
+    lease = RESTCommitLease(api, 't', 'uuid', 'writer')
+    assert lease.acquire()
+    try:
+        assert renewed.wait(3)
+        lease.check_valid()
+    finally:
+        lease.close()
+    api.release_commit_lock.assert_called_once_with('t', 'uuid', 'writer')
+
+
+def test_no_lease_without_opt_in(table):
+    catalog = Mock()
+    catalog.commit_snapshot.side_effect = [False, True]
+    publish(table.copy({'rest.commit.retry-acquire-lock': 'false', 'commit.native.enabled': 'false'}), catalog)
+    assert catalog.commit_snapshot.call_count == 2
+    catalog.rest_api.acquire_commit_lock.assert_not_called()
+
+
+def test_requires_table_capability(table):
+    catalog = Mock()
+    with pytest.raises(ValueError, match='rest.commit.lock-enabled'):
+        publish(table.copy({'rest.commit.lock-enabled': 'false'}), catalog)
+    catalog.commit_snapshot.assert_not_called()
+
+
+def test_invalid_grant_is_released(table):
+    catalog = Mock()
+    catalog.commit_snapshot.return_value = False
+    catalog.rest_api.acquire_commit_lock.return_value = CommitLockResponse(True, 'wrong', 60000)
+    with pytest.raises(RuntimeError, match='Invalid REST commit lease'):
+        publish(table, catalog)
+    assert catalog.commit_snapshot.call_count == 1
+    catalog.rest_api.release_commit_lock.assert_called_once_with(
+        *catalog.rest_api.acquire_commit_lock.call_args[0])
+
+
+def test_lost_lease_prevents_publication(table):
+    catalog = Mock()
+    catalog.commit_snapshot.return_value = False
+    catalog.rest_api.acquire_commit_lock.side_effect = (
+        lambda identifier, uuid, user: CommitLockResponse(True, user, 60000))
+    with patch.object(RESTCommitLease, 'check_valid', side_effect=[None, RuntimeError('expired')]):
+        with pytest.raises(RuntimeError, match='expired'):
+            publish(table, catalog)
+    assert catalog.commit_snapshot.call_count == 1
+    catalog.rest_api.release_commit_lock.assert_called_once()
+
+
+def test_uncertain_publication_is_not_repeated(table):
+    local = table.new_snapshot_commit()
+    catalog = Mock()
+
+    def publish_then_disconnect(identifier, uuid, base, snapshot, stats):
+        assert local.commit(base, snapshot, stats)
+        raise OSError('response lost')
+
+    catalog.commit_snapshot.side_effect = publish_then_disconnect
+    catalog.rest_api.acquire_commit_lock.side_effect = (
+        lambda identifier, uuid, user: CommitLockResponse(True, user, 60000))
+    catalog.rest_api.release_commit_lock.side_effect = OSError('release failed')
+    publish(table, catalog)
+    assert catalog.commit_snapshot.call_count == 1
+    assert table.snapshot_manager().get_latest_snapshot().id == 1
+    catalog.rest_api.release_commit_lock.assert_called_once()
+
+
+def test_renewal_failure_invalidates_grant():
+    api = Mock()
+    api.acquire_commit_lock.side_effect = [CommitLockResponse(True, 'writer', 300), OSError('renew failed')]
+    lease = RESTCommitLease(api, 't', 'uuid', 'writer')
+    assert lease.acquire()
+    try:
+        lease._worker.join(timeout=3)
+        with pytest.raises(RuntimeError, match='renewal failed'):
+            lease.check_valid()
+    finally:
+        lease.close()
+    api.release_commit_lock.assert_called_once()
+
+
+def test_grant_after_commit_timeout_is_released(table):
+    catalog = Mock()
+    catalog.commit_snapshot.return_value = False
+    clock = Mock(return_value=100.0)
+
+    def delayed_grant(identifier, uuid, user):
+        clock.return_value += 2
+        return CommitLockResponse(True, user, 60000)
+
+    catalog.rest_api.acquire_commit_lock.side_effect = delayed_grant
+    with patch('pypaimon.execution.python.write.file_store_commit.time') as timer:
+        timer.monotonic = clock
+        timer.time.return_value = 100.0
+        with pytest.raises(TimeoutError, match='Timed out acquiring'):
+            publish(table.copy({'commit.timeout': '1 s'}), catalog)
+    assert catalog.commit_snapshot.call_count == 1
+    catalog.rest_api.release_commit_lock.assert_called_once()

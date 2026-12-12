@@ -19,6 +19,7 @@ import logging
 import random
 import time
 import uuid
+from contextlib import ExitStack
 from typing import Dict, List, Optional
 
 from pypaimon.build_info import full_version as build_full_version
@@ -352,48 +353,79 @@ class FileStoreCommit:
         commit_result_may_be_uncertain = False
         uncertain_commit_exception = None
         rewritten_commit_entries = None
-        start_time_ms = int(time.time() * 1000)
+        acquire_on_retry = self.table.options.rest_commit_retry_acquire_lock() is True
+        if acquire_on_retry:
+            if not self.table.options.rest_commit_lock_enabled():
+                raise ValueError("rest.commit.retry-acquire-lock requires rest.commit.lock-enabled on the table.")
+            if not hasattr(self.snapshot_commit, "new_commit_lease"):
+                raise ValueError("REST commit leases require a REST catalog.")
+
+        started = time.monotonic()
+
+        def check_lease_timeout():
+            if (time.monotonic() - started) * 1000 >= self.commit_timeout:
+                raise TimeoutError("Timed out acquiring REST commit lease for {}".format(
+                    self.table.identifier)) from uncertain_commit_exception
+
         while True:
-            latest_snapshot = self.snapshot_manager.get_latest_snapshot()
-            if retry_result is not None and self._is_duplicate_commit(
-                    retry_result,
-                    latest_snapshot,
-                    commit_identifier,
-                    commit_kind,
-                    notify_callbacks=True):
-                break
-            changes = (
-                rewritten_commit_entries
-                if rewritten_commit_entries is not None
-                else commit_entries_plan(latest_snapshot)
-            )
-            if isinstance(changes, OverwriteChanges):
-                commit_entries = changes.table_files
-                attempt_index_adds = changes.index_adds
-                attempt_index_deletes = changes.index_deletes
-            else:
-                commit_entries = changes
-                attempt_index_adds = index_adds
-                attempt_index_deletes = index_deletes
+            with ExitStack() as attempt:
+                lease = None
+                if acquire_on_retry and isinstance(retry_result, CommitFailRetryResult):
+                    lease = self.snapshot_commit.new_commit_lease(self.commit_user)
+                    # A busy lease consumes the same retry budget as a failed CAS.
+                    # Keep the previous result for duplicate detection after acquisition.
+                    check_lease_timeout()
+                    if not lease.acquire():
+                        if retry_count >= self.commit_max_retries:
+                            raise TimeoutError("Retry limit reached acquiring REST commit lease for {}".format(
+                                self.table.identifier)) from uncertain_commit_exception
+                        self._commit_retry_wait(retry_count)
+                        retry_count += 1
+                        continue
+                    attempt.callback(lease.close)
+                    check_lease_timeout()
 
-            # Callers opt in when the operation records an empty snapshot.
-            if (not allow_empty_commit and not commit_entries and not changelog_entries
-                    and not attempt_index_deletes and not attempt_index_adds):
-                break
+                latest_snapshot = self.snapshot_manager.get_latest_snapshot()
+                if retry_result is not None and self._is_duplicate_commit(
+                        retry_result,
+                        latest_snapshot,
+                        commit_identifier,
+                        commit_kind,
+                        notify_callbacks=True):
+                    break
+                changes = (
+                    rewritten_commit_entries
+                    if rewritten_commit_entries is not None
+                    else commit_entries_plan(latest_snapshot)
+                )
+                if isinstance(changes, OverwriteChanges):
+                    commit_entries = changes.table_files
+                    attempt_index_adds = changes.index_adds
+                    attempt_index_deletes = changes.index_deletes
+                else:
+                    commit_entries = changes
+                    attempt_index_adds = index_adds
+                    attempt_index_deletes = index_deletes
 
-            result = self._try_commit_once(
-                retry_result=retry_result,
-                commit_kind=commit_kind,
-                commit_entries=commit_entries,
-                changelog_entries=changelog_entries or [],
-                commit_identifier=commit_identifier,
-                latest_snapshot=latest_snapshot,
-                detect_conflicts=detect_conflicts,
-                index_deletes=attempt_index_deletes,
-                index_adds=attempt_index_adds,
-                commit_result_may_be_uncertain=commit_result_may_be_uncertain,
-                snapshot_properties=snapshot_properties,
-            )
+                # Callers opt in when the operation records an empty snapshot.
+                if (not allow_empty_commit and not commit_entries and not changelog_entries
+                        and not attempt_index_deletes and not attempt_index_adds):
+                    break
+
+                result = self._try_commit_once(
+                    lease=lease,
+                    retry_result=retry_result,
+                    commit_kind=commit_kind,
+                    commit_entries=commit_entries,
+                    changelog_entries=changelog_entries or [],
+                    commit_identifier=commit_identifier,
+                    latest_snapshot=latest_snapshot,
+                    detect_conflicts=detect_conflicts,
+                    index_deletes=attempt_index_deletes,
+                    index_adds=attempt_index_adds,
+                    commit_result_may_be_uncertain=commit_result_may_be_uncertain,
+                    snapshot_properties=snapshot_properties,
+                )
 
             if isinstance(result, RewriteResult):
                 rewritten_commit_entries = result.rewrite.commit_entries
@@ -411,7 +443,7 @@ class FileStoreCommit:
                     self.table.identifier,
                 )
             elif result.is_success():
-                commit_duration_ms = int(time.time() * 1000) - start_time_ms
+                commit_duration_ms = int((time.monotonic() - started) * 1000)
                 if commit_kind == "OVERWRITE":
                     logger.info(
                         "Finished overwrite to table %s, duration %d ms",
@@ -432,7 +464,7 @@ class FileStoreCommit:
                     if uncertain_commit_exception is None:
                         uncertain_commit_exception = result.exception
 
-            elapsed_ms = int(time.time() * 1000) - start_time_ms
+            elapsed_ms = int((time.monotonic() - started) * 1000)
             if elapsed_ms > self.commit_timeout or retry_count >= self.commit_max_retries:
                 if commit_kind == "OVERWRITE":
                     logger.info(
@@ -470,8 +502,8 @@ class FileStoreCommit:
                          index_deletes=None,
                          index_adds=None,
                          commit_result_may_be_uncertain: bool = False,
-                         snapshot_properties: Optional[Dict[str, str]] = None
-                         ) -> CommitResult:
+                         snapshot_properties: Optional[Dict[str, str]] = None,
+                         lease=None) -> CommitResult:
         start_millis = int(time.time() * 1000)
         if self._is_duplicate_commit(
                 retry_result,
@@ -657,6 +689,8 @@ class FileStoreCommit:
             )
             # Generate partition statistics for the commit
             statistics = self._generate_partition_statistics(commit_entries)
+            if lease is not None:
+                lease.check_valid()
         except Exception as e:
             try:
                 self._clean_up_tmp_manifests(
@@ -712,6 +746,8 @@ class FileStoreCommit:
             commit_kind,
         )
 
+        if lease is not None:
+            lease.close()
         self._notify_commit_callbacks(
             snapshot_data, commit_entries, commit_identifier)
 

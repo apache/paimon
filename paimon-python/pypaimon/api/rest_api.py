@@ -21,7 +21,8 @@ from typing import Callable, Dict, List, Optional, Union
 import re
 
 from pypaimon.api.api_request import (AlterDatabaseRequest, AlterFunctionRequest,
-                                      AlterTableRequest, CommitTableRequest,
+                                      AlterTableRequest, CommitLockRequest,
+                                      CommitTableRequest,
                                       CreateBranchRequest, CreateDatabaseRequest,
                                       CreateFunctionRequest, CreatePartitionsRequest,
                                       CreateTableRequest, CreateTagRequest,
@@ -30,7 +31,8 @@ from pypaimon.api.api_request import (AlterDatabaseRequest, AlterFunctionRequest
                                       RenameTableRequest,
                                       RevokePermissionRequest,
                                       RollbackTableRequest)
-from pypaimon.api.api_response import (CommitTableResponse, ConfigResponse,
+from pypaimon.api.api_response import (CommitLockResponse,
+                                       CommitTableResponse, ConfigResponse,
                                        ErrorResponse,
                                        GetDatabaseResponse, GetFunctionResponse,
                                        GetSemanticViewResponse,
@@ -374,6 +376,17 @@ class RESTApi:
             GetTableTokenResponse,
             self.rest_auth_function,
         )
+
+    def acquire_commit_lock(self, identifier: Identifier, table_uuid: str,
+                            commit_user: str, *, renew: bool = False) -> CommitLockResponse:
+        path = self.resource_paths.table(*self.__validate_identifier(identifier)) + "/commit-lock"
+        return self.client.post_with_response_type(
+            path + "/renew" if renew else path, CommitLockRequest(table_uuid, commit_user),
+            CommitLockResponse, self.rest_auth_function)
+
+    def release_commit_lock(self, identifier: Identifier, table_uuid: str, commit_user: str):
+        path = self.resource_paths.table(*self.__validate_identifier(identifier)) + "/commit-lock/release"
+        self.client.post(path, CommitLockRequest(table_uuid, commit_user), self.rest_auth_function)
 
     def commit_snapshot(
             self,
