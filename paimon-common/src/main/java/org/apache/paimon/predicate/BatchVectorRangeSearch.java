@@ -77,6 +77,13 @@ public final class BatchVectorRangeSearch {
                         VectorSearchUtils.offsetRowIds(includeRowIds, from, to));
     }
 
+    /** Receives up to {@link #CHUNK_SIZE} hits with the distances used for range membership. */
+    @FunctionalInterface
+    public interface DistanceConsumer {
+
+        void accept(int queryIndex, long[] rowIds, float[] distances) throws IOException;
+    }
+
     /** Receives owned columns for up to {@link #CHUNK_SIZE} hits of the given query. */
     @FunctionalInterface
     public interface Consumer {
