@@ -18,9 +18,13 @@
 
 package org.apache.paimon.spark.globalindex.sorted;
 
+import org.apache.paimon.options.Options;
 import org.apache.paimon.spark.globalindex.sorted.SortedIndexTopoBuilder.BuildTaskLookup;
 import org.apache.paimon.spark.globalindex.sorted.SortedIndexTopoBuilder.SortedBuildTask;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 
 import org.apache.spark.sql.Dataset;
@@ -44,6 +48,30 @@ public class SortedIndexTopoBuilderTest {
 
     private static final String TASK_ID = "task_id";
     private static final String INDEX_KEY = "index_key";
+
+    @Test
+    void rejectsRowArrayBeforeStartingBuild() {
+        DataField tags =
+                new DataField(
+                        0,
+                        "tags",
+                        DataTypes.ARRAY(RowType.of(new DataField(1, "id", DataTypes.INT()))));
+        assertThatThrownBy(
+                        () ->
+                                new SortedIndexTopoBuilder()
+                                        .buildIndex(
+                                                null,
+                                                null,
+                                                null,
+                                                null,
+                                                "MultiValue",
+                                                RowType.of(tags),
+                                                tags,
+                                                new Options()))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("ARRAY<ROW>")
+                .hasMessageContaining("use Flink");
+    }
 
     @Test
     void testBuildTopologyAcrossPartitions() {

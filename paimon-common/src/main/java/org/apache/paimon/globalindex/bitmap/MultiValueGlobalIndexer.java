@@ -18,9 +18,11 @@
 
 package org.apache.paimon.globalindex.bitmap;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.compression.BlockCompressionFactory;
 import org.apache.paimon.compression.CompressOptions;
 import org.apache.paimon.data.InternalArray;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -28,23 +30,35 @@ import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
+import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.SortUtil;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 
 /** Bitmap-backed multivalue index over the elements of an array column. */
 public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
 
     private final DataType elementType;
+    private final int[] indexedChildFieldIds;
     private final KeySerializer keySerializer;
     private final GlobalIndexKeyExtractor keyExtractor;
     private final int dictionaryBlockSize;
@@ -57,8 +71,24 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
                 dataField.name(),
                 dataField.type());
         this.elementType = ((ArrayType) dataField.type()).getElementType();
-        this.keySerializer = KeySerializer.create(elementType);
-        this.keyExtractor = new ArrayElementKeyExtractor(elementType);
+        if (elementType instanceof RowType) {
+            RowType row = (RowType) elementType;
+            List<DataField> fields = selectedFields(dataField.name(), row, options);
+            Preconditions.checkArgument(
+                    !fields.isEmpty(),
+                    "fields.%s.index-options must select fields for ARRAY<ROW>",
+                    dataField.name());
+            this.indexedChildFieldIds = fields.stream().mapToInt(DataField::id).sorted().toArray();
+            this.keyExtractor = new RowElementKeyExtractor(row, fields);
+
+        } else {
+            this.indexedChildFieldIds = null;
+            this.keyExtractor = new ArrayElementKeyExtractor(elementType);
+        }
+        this.keySerializer =
+                elementType instanceof RowType
+                        ? new BinarySerializer()
+                        : KeySerializer.create(elementType);
         this.dictionaryBlockSize =
                 (int) options.get(MultiValueGlobalIndexOptions.DICTIONARY_BLOCK_SIZE).getBytes();
         CompressOptions compressOptions =
@@ -77,7 +107,11 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
     public MultiValueBitmapIndexWriter createWriter(GlobalIndexFileWriter fileWriter)
             throws IOException {
         return new MultiValueBitmapIndexWriter(
-                fileWriter, keySerializer, dictionaryBlockSize, compressionFactory);
+                fileWriter,
+                keySerializer,
+                dictionaryBlockSize,
+                compressionFactory,
+                indexedChildFieldIds);
     }
 
     @Override
@@ -87,8 +121,157 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
+        if (indexedChildFieldIds != null) {
+            throw new UnsupportedOperationException(
+                    "Reading ARRAY<ROW> multivalue indexes is not supported yet.");
+        }
         return new MultiValueBitmapIndexReader(
                 fileReader, files, keySerializer, totalRowCount, executor);
+    }
+
+    /** Resolves the column selector for schema validation and index builds. */
+    public static List<DataField> selectedFields(String column, RowType row, Options options) {
+        String optionKey = "fields." + column + ".index-options";
+        if (options.get(optionKey) == null) {
+            optionKey = "fields." + column + ".pk-multivalue.index.options";
+        }
+        Options scoped = new Options();
+        String value = options.get(optionKey);
+        if (value == null) {
+            return Collections.emptyList();
+        }
+        scoped.setString(optionKey, value);
+        Options resolved =
+                new CoreOptions(scoped)
+                        .globalIndexOptions(MultiValueGlobalIndexerFactory.IDENTIFIER, column);
+        if (!resolved.contains(MultiValueGlobalIndexOptions.FIELDS)) {
+            return Collections.emptyList();
+        }
+        String configured = resolved.get(MultiValueGlobalIndexOptions.FIELDS);
+        Preconditions.checkArgument(
+                !configured.trim().isEmpty(), "%s must select fields for ARRAY<ROW>", optionKey);
+        List<DataField> fields = new ArrayList<>();
+        Set<Integer> ids = new HashSet<>();
+        for (String name : configured.split(",", -1)) {
+            name = name.trim();
+            Preconditions.checkArgument(
+                    row.containsField(name),
+                    "Unknown multivalue field '%s' in %s; update the selector in the same schema change",
+                    name,
+                    optionKey);
+            DataField field = row.getField(name);
+            Preconditions.checkArgument(
+                    ids.add(field.id()), "Duplicate multivalue field '%s' in %s", name, optionKey);
+            try {
+                childSerializer(field.type());
+            } catch (UnsupportedOperationException e) {
+                throw new IllegalArgumentException(
+                        "Unsupported multivalue field '"
+                                + name
+                                + "' in "
+                                + optionKey
+                                + ": "
+                                + field.type(),
+                        e);
+            }
+            fields.add(field);
+        }
+        return fields;
+    }
+
+    private static KeySerializer childSerializer(DataType type) {
+        switch (type.getTypeRoot()) {
+            case BINARY:
+            case VARBINARY:
+                return new BinarySerializer();
+            default:
+                return KeySerializer.create(type);
+        }
+    }
+
+    /** Serializer for binary keys in unsigned byte order. */
+    static final class BinarySerializer implements KeySerializer {
+        @Override
+        public byte[] serialize(Object key) {
+            return (byte[]) key;
+        }
+
+        @Override
+        public Object deserialize(MemorySlice data) {
+            return data.copyBytes();
+        }
+
+        @Override
+        public Comparator<Object> createComparator() {
+            return (left, right) -> SortUtil.compareBinary((byte[]) left, (byte[]) right);
+        }
+    }
+
+    static byte[] fieldKey(int fieldId, KeySerializer serializer, Object value) {
+        byte[] bytes = serializer.serialize(value);
+        return ByteBuffer.allocate(Integer.BYTES + bytes.length).putInt(fieldId).put(bytes).array();
+    }
+
+    private static class RowElementKeyExtractor implements GlobalIndexKeyExtractor {
+        private static final long serialVersionUID = 1L;
+        private final RowType rowType;
+        private final List<DataField> fields;
+        private transient KeySerializer[] serializers;
+        private transient int[] positions;
+
+        private RowElementKeyExtractor(RowType rowType, List<DataField> fields) {
+            this.rowType = rowType;
+            this.fields = fields;
+        }
+
+        @Override
+        public boolean localSort() {
+            return true;
+        }
+
+        @Override
+        public DataType keyType() {
+            return DataTypes.BYTES();
+        }
+
+        @Override
+        public void extract(@Nullable Object sourceValue, KeyConsumer consumer) throws IOException {
+            if (sourceValue == null) {
+                return;
+            }
+            Preconditions.checkArgument(
+                    sourceValue instanceof InternalArray,
+                    "Multivalue index expects InternalArray values, but got %s.",
+                    sourceValue.getClass().getName());
+            if (serializers == null) {
+                positions =
+                        fields.stream()
+                                .mapToInt(field -> rowType.getFieldIndexByFieldId(field.id()))
+                                .toArray();
+                serializers =
+                        fields.stream()
+                                .map(field -> childSerializer(field.type()))
+                                .toArray(KeySerializer[]::new);
+            }
+            InternalArray array = (InternalArray) sourceValue;
+            for (int i = 0; i < array.size(); i++) {
+                if (array.isNullAt(i)) {
+                    continue;
+                }
+                InternalRow row = array.getRow(i, rowType.getFieldCount());
+                for (int j = 0; j < fields.size(); j++) {
+                    int position = positions[j];
+                    if (!row.isNullAt(position)) {
+                        DataField field = fields.get(j);
+                        consumer.accept(
+                                fieldKey(
+                                        field.id(),
+                                        serializers[j],
+                                        InternalRowUtils.get(row, position, field.type())));
+                    }
+                }
+            }
+        }
     }
 
     private static class ArrayElementKeyExtractor implements GlobalIndexKeyExtractor {

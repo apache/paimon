@@ -28,6 +28,7 @@ import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
+import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.sorted.RTreeIndexBuildTask;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
@@ -105,7 +106,10 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
     private static final HashSet<String> SUPPORTED_INDEX_TYPES =
             new HashSet<>(
                     Arrays.asList(
-                            "btree", "bitmap", "multivalue", RTreeGlobalIndexerFactory.IDENTIFIER));
+                            "btree",
+                            "bitmap",
+                            MultiValueGlobalIndexerFactory.IDENTIFIER,
+                            RTreeGlobalIndexerFactory.IDENTIFIER));
 
     public static boolean supports(String indexType) {
         return SUPPORTED_INDEX_TYPES.contains(indexType);
@@ -146,6 +150,13 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
             List<DataField> extraFields,
             Options options)
             throws IOException {
+        if (MultiValueGlobalIndexerFactory.IDENTIFIER.equalsIgnoreCase(indexType)
+                && indexField.type() instanceof org.apache.paimon.types.ArrayType
+                && ((org.apache.paimon.types.ArrayType) indexField.type()).getElementType()
+                        instanceof RowType) {
+            throw new UnsupportedOperationException(
+                    "Spark does not yet build ARRAY<ROW> multivalue indexes; use Flink.");
+        }
         extraFields = extraFields == null ? Collections.emptyList() : extraFields;
         List<DataField> indexFields = new ArrayList<>();
         indexFields.add(indexField);

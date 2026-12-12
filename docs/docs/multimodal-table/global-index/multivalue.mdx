@@ -41,6 +41,13 @@ For membership lookup, the index has these semantics:
 The indexed column must be an `ARRAY` whose element type is supported by the global-index key
 serializer. A Multivalue index is single-column.
 
+On Data Evolution tables, Flink can index scalar fields of `ARRAY<ROW>`. Set
+`fields.tags.index-options = '{"fields":"id,key,value"}'` to select children of `tags`.
+Child-predicate index lookup is not enabled yet; those predicates retain row filtering.
+
+Upgrade all readers before building an `ARRAY<ROW>` index. Older readers can fail even on
+`tags IS NULL`. If the index already exists, set `global-index.enabled=false` on older readers.
+
 For shared build, refresh, and coverage behavior, see
 [Manage Global Indexes](./manage-indexes).
 

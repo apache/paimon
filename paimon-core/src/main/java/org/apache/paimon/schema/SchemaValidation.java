@@ -34,6 +34,7 @@ import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.csv.CsvOptions;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.TemplateEntropyInjectExternalPathProvider;
+import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexer;
 import org.apache.paimon.iceberg.IcebergOptions;
 import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
 import org.apache.paimon.mergetree.compact.aggregate.AggregateMergeFunction;
@@ -418,6 +419,7 @@ public class SchemaValidation {
         validateVariantShreddingInferenceOptions(options);
 
         validateFileIndex(schema);
+        validateMultiValueChildSelectors(schema, options);
 
         validateRowTracking(schema, options);
 
@@ -1174,6 +1176,24 @@ public class SchemaValidation {
                     String.format(
                             "MAP shared-shredding only supports parquet/orc file formats, but %s is %s.",
                             optionKey, format));
+        }
+    }
+
+    private static void validateMultiValueChildSelectors(TableSchema schema, CoreOptions options) {
+        for (DataField field : schema.fields()) {
+            if (!(field.type() instanceof ArrayType)
+                    || !(((ArrayType) field.type()).getElementType() instanceof RowType)) {
+                continue;
+            }
+            checkArgument(
+                    schema.primaryKeys().isEmpty()
+                            || !options.multiValueIndexColumns().contains(field.name()),
+                    "Multivalue indexes on ARRAY<ROW> are not supported for primary-key tables: %s",
+                    field.name());
+            MultiValueGlobalIndexer.selectedFields(
+                    field.name(),
+                    (RowType) ((ArrayType) field.type()).getElementType(),
+                    options.toConfiguration());
         }
     }
 
