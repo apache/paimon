@@ -21,6 +21,7 @@ package org.apache.paimon.flink.sink;
 import org.apache.paimon.compact.CompactionExecutionException;
 import org.apache.paimon.flink.utils.CompactionWriteCleanup;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.utils.ExceptionUtils;
 
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.jobgraph.OperatorID;
@@ -111,6 +112,27 @@ class TableWriteOperatorCloseTest {
         CompactionExecutionException failure = compactionFailure(new UncheckedIOException(io));
 
         assertThat(closeWithFailure(failing, canceled, failure)).isSameAs(failure);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false", "false,true"})
+    void nonIoCleanupFailureSuppressedByInnerCauseStillPropagates(boolean failing, boolean canceled)
+            throws Exception {
+        Exception cause =
+                ExceptionUtils.firstOrSuppressed(
+                        new IllegalStateException("rewriter cleanup failed"),
+                        new IOException("compaction read failed"));
+        CompactionExecutionException failure = compactionFailure(cause);
+
+        assertThat(closeWithFailure(failing, canceled, failure)).isSameAs(failure);
+    }
+
+    @Test
+    void ioCleanupFailureSuppressedByInnerCauseIsHandled() throws Exception {
+        IOException cause = new IOException("compaction read failed");
+        cause.addSuppressed(new IOException("rewriter close failed"));
+
+        assertThat(closeWithFailure(true, false, compactionFailure(cause))).isNull();
     }
 
     @Test

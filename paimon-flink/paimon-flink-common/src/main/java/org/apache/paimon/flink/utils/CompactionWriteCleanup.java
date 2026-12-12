@@ -59,12 +59,28 @@ public final class CompactionWriteCleanup {
         if (!visited.add(failure)) {
             return true;
         }
-        if (!(failure instanceof CompactionExecutionException) || !hasIoCause(failure)) {
+        if (!(failure instanceof CompactionExecutionException)
+                || !hasIoCause(failure)
+                || !hasOnlyIoSuppressedFailures(failure.getCause(), newIdentitySet())) {
             return false;
         }
         for (Throwable suppressed : failure.getSuppressed()) {
             if (!onlyCompactionIoFailures(suppressed, visited)) {
                 return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasOnlyIoSuppressedFailures(
+            @Nullable Throwable failure, Set<Throwable> visited) {
+        for (Throwable cause = failure;
+                cause != null && visited.add(cause);
+                cause = cause.getCause()) {
+            for (Throwable suppressed : cause.getSuppressed()) {
+                if (!hasIoCause(suppressed) || !hasOnlyIoSuppressedFailures(suppressed, visited)) {
+                    return false;
+                }
             }
         }
         return true;
