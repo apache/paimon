@@ -31,6 +31,7 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
@@ -147,9 +148,12 @@ public class ClipMetaMultiValueGlobalIndexTableTest extends TableTestBase {
                             "clip-" + (i / 2),
                             i % 2 + 1L,
                             array(
-                                    tag(i, "事件", "抓取"),
+                                    tag(
+                                            i,
+                                            i == 9999 ? "collection_method.self-collection" : "事件",
+                                            "抓取"),
                                     tag(i % 10, "场景", "厨房"),
-                                    tag(i % 100, "设备", "机器人")));
+                                    tag(i % 100, "设备", i == 9999 ? "总部2F" : "机器人")));
         }
         write(table, rows);
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
@@ -169,11 +173,40 @@ public class ClipMetaMultiValueGlobalIndexTableTest extends TableTestBase {
         assertThat(baseline.get(2)).hasSize(10000);
         assertThat(baseline.get(3)).hasSize(5000);
         buildIndex(table);
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.removeOption("fields.collection_tag_details.index-options"),
+                false);
         table = getTableDefault();
         for (int i = 0; i < predicates.size(); i++) {
             assertThat(readIds(table, predicates.get(i)))
                     .containsExactlyInAnyOrderElementsOf(baseline.get(i));
         }
+
+        // Persisted field IDs still select the exact candidate after resetting build options.
+        for (Predicate lookup :
+                Arrays.asList(
+                        predicates.get(0),
+                        builder.arrayContains(
+                                "collection_tag_details.key",
+                                str("collection_method.self-collection")),
+                        builder.arraysOverlap(
+                                "collection_tag_details.value",
+                                Arrays.asList(str("总部2F"), str("不存在"))),
+                        builder.arrayContainsAll(
+                                "collection_tag_details.id", Arrays.asList(9999L, 9L)))) {
+            TableScan.Plan plan = table.newReadBuilder().withFilter(lookup).newScan().plan();
+            assertThat(plan.splits()).hasSize(1);
+            assertThat(plan.splits().get(0)).isInstanceOf(IndexedSplit.class);
+            assertThat(plan.splits().get(0).rowCount()).isEqualTo(1L);
+            assertThat(readIds(table, lookup)).containsExactly("clip-4999@2");
+        }
+        assertThat(
+                        readIds(
+                                table,
+                                builder.arrayContains(
+                                        "collection_tag_details.key", str("self-collection"))))
+                .isEmpty();
     }
 
     private static BinaryString str(String value) {

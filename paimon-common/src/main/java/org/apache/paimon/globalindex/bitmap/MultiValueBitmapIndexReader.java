@@ -37,6 +37,7 @@ import org.apache.paimon.types.RowType;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -130,31 +131,12 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
         if (keys.isEmpty()) {
             return CompletableFuture.completedFuture(Optional.of(GlobalIndexResult.createEmpty()));
         }
-        if (function instanceof ArraysOverlap) {
-            return bitmapReader.visitIn(fieldRef, new ArrayList<>(keys.values()));
+        if (all) {
+            return intersectKeys(fieldRef, keys.values());
         }
-        List<CompletableFuture<Optional<GlobalIndexResult>>> futures = new ArrayList<>(keys.size());
-        for (Object key : keys.values()) {
-            futures.add(bitmapReader.visitEqual(fieldRef, key));
-        }
-        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
-                .thenApply(
-                        ignored -> {
-                            GlobalIndexResult result = null;
-                            for (CompletableFuture<Optional<GlobalIndexResult>> future : futures) {
-                                Optional<GlobalIndexResult> current = future.join();
-                                if (!current.isPresent()) {
-                                    return Optional.empty();
-                                }
-                                result =
-                                        result == null
-                                                ? current.get()
-                                                : all
-                                                        ? result.and(current.get())
-                                                        : result.or(current.get());
-                            }
-                            return Optional.of(result);
-                        });
+        return keys.size() == 1
+                ? bitmapReader.visitEqual(fieldRef, keys.values().iterator().next())
+                : bitmapReader.visitIn(fieldRef, new ArrayList<>(keys.values()));
     }
 
     private Optional<byte[]> childKey(DataField child, KeySerializer serializer, Object literal) {
@@ -227,9 +209,13 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
                     literal);
         }
 
-        List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
-                new ArrayList<>(distinctLiterals.size());
-        for (Object literal : distinctLiterals.values()) {
+        return intersectKeys(fieldRef, distinctLiterals.values());
+    }
+
+    private CompletableFuture<Optional<GlobalIndexResult>> intersectKeys(
+            FieldRef fieldRef, Collection<Object> keys) {
+        List<CompletableFuture<Optional<GlobalIndexResult>>> futures = new ArrayList<>(keys.size());
+        for (Object literal : keys) {
             futures.add(bitmapReader.visitEqual(fieldRef, literal));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))

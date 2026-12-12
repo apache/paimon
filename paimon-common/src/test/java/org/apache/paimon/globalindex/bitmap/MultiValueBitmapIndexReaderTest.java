@@ -322,8 +322,12 @@ class MultiValueBitmapIndexReaderTest {
                 .hasMessageContaining("Truncated multivalue metadata");
         byte[] bounds = new SortedIndexFileMeta(null, null, false).serialize();
         byte[] data = new MultiValueIndexFileMeta(new int[] {10, 12}, bounds).serialize();
+        assertThat(MultiValueIndexFileMeta.containsChild(data, 12)).isTrue();
+        assertThat(MultiValueIndexFileMeta.containsChild(data, 11)).isFalse();
         for (int length = 0; length <= data.length - bounds.length; length++) {
             byte[] truncated = Arrays.copyOf(data, length);
+            assertThatThrownBy(() -> MultiValueIndexFileMeta.containsChild(truncated, 10))
+                    .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> MultiValueIndexFileMeta.deserialize(truncated))
                     .isInstanceOf(IllegalArgumentException.class);
         }

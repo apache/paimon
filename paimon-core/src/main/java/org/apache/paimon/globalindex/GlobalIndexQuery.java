@@ -993,9 +993,7 @@ class GlobalIndexQuery {
                 return false;
             }
             for (GlobalIndexIOMeta file : files) {
-                int[] ids =
-                        MultiValueIndexFileMeta.deserialize(file.metadata()).indexedChildFieldIds();
-                if (Arrays.binarySearch(ids, fieldId) < 0) {
+                if (!MultiValueIndexFileMeta.containsChild(file.metadata(), fieldId)) {
                     return false;
                 }
             }
