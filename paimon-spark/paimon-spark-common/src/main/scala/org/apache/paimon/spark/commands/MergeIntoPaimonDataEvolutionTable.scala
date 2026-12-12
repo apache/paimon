@@ -722,18 +722,29 @@ case class MergeIntoPaimonDataEvolutionTable(
 
     val sourceDss = persistSourceDss.getOrElse(createDataset(sparkSession, sourceTable))
 
+    // Candidate splits with deletion vectors can hide deleted _ROW_IDs inside physical file
+    // ranges; keep the newly admitted compound conditions on the target-join pruning path so
+    // unmatched partitions with deletion vectors are not pulled into partial-column rewrites.
+    val hasDeletionFiles = tableSplits.exists {
+      split =>
+        split.deletionFiles().isPresent &&
+        split.deletionFiles().get().asScala.exists(_ != null)
+    }
+
     val firstRowIdsTouched = extractSourceRowIdMapping match {
-      case Some(sourceRowIdAttr) =>
-        // Shortcut: Directly get _FIRST_ROW_IDs from the source table.
+      case Some((sourceRowIdAttr, sourceFilter)) if !(sourceFilter.isDefined && hasDeletionFiles) =>
+        // Shortcut: Directly get _FIRST_ROW_IDs from the source table after source-only pruning.
+        val filteredSourceDss =
+          sourceFilter.map(f => sourceDss.filter(toColumn(f))).getOrElse(sourceDss)
         findRelatedFirstRowIds(
-          sourceDss,
+          filteredSourceDss,
           sparkSession,
           firstRowIds,
           rowIdRangeEnds,
           firstRowIdToBlobFirstRowIds,
           toColumn(sourceRowIdAttr)).toSet
 
-      case None =>
+      case _ =>
         // Perform the full join to find related _FIRST_ROW_IDs.
         val targetPlan =
           if (runtimePruned) createNewScanPlan(tableSplits, targetRelation)
@@ -1415,15 +1426,17 @@ case class MergeIntoPaimonDataEvolutionTable(
    * Attempts to identify a direct mapping from sourceTable's attribute to the target table's
    * `_ROW_ID`.
    *
-   * This is a shortcut optimization for `MERGE INTO` to avoid a full, expensive join when the merge
-   * condition is an equality on the target's `_ROW_ID`, optionally combined with target partition
-   * predicates.
+   * <p>This is a shortcut optimization for `MERGE INTO` to avoid a full, expensive join when the
+   * merge condition is an equality on the target's `_ROW_ID`, optionally combined with source-only
+   * filters and/or pushable target partition predicates. Cross-table and non-partition target
+   * residual conjuncts fall back to the target pruning join so unmatched target files are not
+   * pulled into partial-column rewrites or global-index checks.
    *
    * @return
-   *   An `Option` containing the sourceTable's attribute if a pattern like
-   *   `target._ROW_ID = source.col` (or its reverse) is found, otherwise `None`.
+   *   An `Option` containing `(sourceRowIdAttr, combinedSourceFilter)` if safe to short-circuit,
+   *   otherwise `None`.
    */
-  private def extractSourceRowIdMapping: Option[AttributeReference] = {
+  private def extractSourceRowIdMapping: Option[(AttributeReference, Option[Expression])] = {
 
     // Helper to check if an attribute is the target's _ROW_ID
     def isTargetRowId(attr: AttributeReference): Boolean = {
@@ -1434,6 +1447,14 @@ case class MergeIntoPaimonDataEvolutionTable(
     // Helper to check if an attribute belongs to the source table
     def isSourceAttribute(attr: AttributeReference): Boolean = {
       (sourceTable.output ++ sourceTable.metadataOutput).exists(_.exprId.equals(attr.exprId))
+    }
+
+    def isPushableSourceFilter(expr: Expression): Boolean = {
+      expr.deterministic &&
+      !SubqueryExpression.hasSubquery(expr) &&
+      expr.collect { case _: PythonUDF => true }.isEmpty &&
+      canEvaluate(expr, sourceTable) &&
+      canEvaluateWithinJoin(expr)
     }
 
     val conjuncts = splitConjunctivePredicates(matchedCondition)
@@ -1452,19 +1473,21 @@ case class MergeIntoPaimonDataEvolutionTable(
 
     val (rowIdEquality, sourceRowId) = rowIdMappings.head
     val residualConditions = conjuncts.filterNot(_ == rowIdEquality)
-    val targetOnlyConditions = residualConditions.filter {
+    val (sourceOnlyConditions, targetOrCrossConditions) =
+      residualConditions.partition(isPushableSourceFilter)
+    val targetOnlyConditions = targetOrCrossConditions.filter {
       condition => canEvaluate(condition, targetTable) && canEvaluateWithinJoin(condition)
     }
-    // Only admit partition filters that snapshot planning already applies to the target splits.
+    // Only admit residual target filters that snapshot planning already applies to target splits.
     val partitionRowType = table.schema().logicalPartitionType()
     if (
-      residualConditions.isEmpty ||
+      targetOrCrossConditions.isEmpty ||
       (partitionRowType.getFieldCount > 0 &&
         extractMergePartitionFilters(targetOnlyConditions, partitionRowType).size ==
-        residualConditions.size &&
-        residualConditions.forall(canConvertToPaimonPredicate))
+        targetOrCrossConditions.size &&
+        targetOrCrossConditions.forall(canConvertToPaimonPredicate))
     ) {
-      Some(sourceRowId)
+      Some((sourceRowId, sourceOnlyConditions.reduceOption(And)))
     } else {
       None
     }
