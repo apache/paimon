@@ -33,13 +33,9 @@ public interface GlobalIndexResult {
         if (startOffset == 0) {
             return this;
         }
-        RoaringNavigableMap64 roaringNavigableMap64 = results();
-        final RoaringNavigableMap64 roaringNavigableMap64Offset = new RoaringNavigableMap64();
-
-        for (long rowId : roaringNavigableMap64) {
-            roaringNavigableMap64Offset.add(rowId + startOffset);
-        }
-        return create(roaringNavigableMap64Offset);
+        RoaringNavigableMap64 shifted = new RoaringNavigableMap64();
+        shifted.orWithOffset(results(), startOffset);
+        return create(shifted);
     }
 
     default GlobalIndexResult and(GlobalIndexResult other) {

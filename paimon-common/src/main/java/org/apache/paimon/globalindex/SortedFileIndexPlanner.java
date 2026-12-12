@@ -163,16 +163,17 @@ class SortedFileIndexPlanner extends SortedFileMetaSelector {
             return Optional.empty();
         }
         Optional<List<GlobalIndexIOMeta>> selected = selector.get();
-        if (!selected.isPresent()) {
-            return Optional.empty();
-        }
-        long remaining = fallbackScanMaxSize;
-        for (GlobalIndexIOMeta file : selected.get()) {
+        return selected.filter(files -> fitsFallbackBudget(files, fallbackScanMaxSize));
+    }
+
+    static boolean fitsFallbackBudget(List<GlobalIndexIOMeta> files, long budget) {
+        long remaining = budget;
+        for (GlobalIndexIOMeta file : files) {
             if (file.fileSize() > remaining) {
-                return Optional.empty();
+                return false;
             }
             remaining -= file.fileSize();
         }
-        return selected;
+        return budget > 0;
     }
 }

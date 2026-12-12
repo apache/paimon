@@ -23,6 +23,8 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner.IndexMetaFileGroup;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexOptions;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.btree.CompositeBTreePredicate;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
@@ -83,6 +85,11 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBytes;
  */
 class GlobalIndexQuery {
 
+    private static final int LEAF = 0;
+    private static final int AND = 1;
+    private static final int OR = 2;
+    private static final int LEAF_OVER_BITMAP_BUDGET = 3;
+
     /** A leaf, paired range or composite lookup; null for an AND/OR node. */
     @Nullable private final Predicate predicate;
 
@@ -98,6 +105,9 @@ class GlobalIndexQuery {
     /** Whether planning retained every condition. */
     private final boolean complete;
 
+    /** Whether this leaf's Bitmap candidates exceeded the shared dictionary scan budget. */
+    private final boolean bitmapBudgetExceeded;
+
     @Nullable private volatile GroupRangeLookup rangeLookup;
 
     private GlobalIndexQuery(
@@ -105,12 +115,14 @@ class GlobalIndexQuery {
             boolean union,
             List<GlobalIndexQuery> children,
             List<IndexGroup> groups,
-            boolean complete) {
+            boolean complete,
+            boolean bitmapBudgetExceeded) {
         this.predicate = predicate;
         this.union = union;
         this.children = children;
         this.groups = groups;
         this.complete = complete;
+        this.bitmapBudgetExceeded = bitmapBudgetExceeded;
     }
 
     @Nullable
@@ -154,7 +166,7 @@ class GlobalIndexQuery {
             }
             CompositeCandidate composite = selectComposite(leaf, groups, options);
             return composite == null
-                    ? createForIndexedField(leaf, field.get(), rowType, groups)
+                    ? createForIndexedField(leaf, field.get(), rowType, groups, options)
                     : composite.query();
         }
         CompoundPredicate compound = (CompoundPredicate) predicate;
@@ -215,7 +227,11 @@ class GlobalIndexQuery {
                             new CompoundPredicate(And.INSTANCE, Arrays.asList(lower, upper));
                     query =
                             createForIndexedField(
-                                    rangeQuery, lower.fieldRefOptional().get(), rowType, groups);
+                                    rangeQuery,
+                                    lower.fieldRefOptional().get(),
+                                    rowType,
+                                    groups,
+                                    options);
                     if (query != null) {
                         predicates.remove(j);
                         break;
@@ -236,7 +252,8 @@ class GlobalIndexQuery {
         }
         return children.isEmpty()
                 ? null
-                : new GlobalIndexQuery(null, union, children, Collections.emptyList(), complete);
+                : new GlobalIndexQuery(
+                        null, union, children, Collections.emptyList(), complete, false);
     }
 
     @Nullable
@@ -335,7 +352,8 @@ class GlobalIndexQuery {
                     false,
                     Collections.emptyList(),
                     groups,
-                    true);
+                    true,
+                    false);
         }
     }
 
@@ -344,7 +362,8 @@ class GlobalIndexQuery {
             Predicate predicate,
             FieldRef field,
             RowType rowType,
-            Map<Integer, List<IndexGroup>> groups) {
+            Map<Integer, List<IndexGroup>> groups,
+            Options options) {
         List<IndexGroup> fieldGroups = groups.get(rowType.getField(field.name()).id());
         if (fieldGroups == null) {
             return null;
@@ -362,8 +381,33 @@ class GlobalIndexQuery {
         if (selectedGroups.isEmpty()) {
             return null;
         }
+        List<GlobalIndexIOMeta> bitmapFiles =
+                selectedGroups.stream()
+                        .filter(group -> BitmapGlobalIndexerFactory.IDENTIFIER.equals(group.type))
+                        .flatMap(group -> group.files.stream())
+                        .collect(Collectors.toList());
+        boolean bitmapBudgetExceeded = false;
+        if (!bitmapFiles.isEmpty()) {
+            long bitmapBudget =
+                    new CoreOptions(options)
+                            .globalIndexOptions(BitmapGlobalIndexerFactory.IDENTIFIER, field.name())
+                            .get(BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE)
+                            .getBytes();
+            // Decide once across shards, retaining their ranges for FAST scan coverage.
+            bitmapBudgetExceeded =
+                    SortedFileMetaSelector.exceedsFallbackBudget(
+                            predicate,
+                            bitmapFiles,
+                            KeySerializer.create(field.type()),
+                            bitmapBudget);
+        }
         return new GlobalIndexQuery(
-                predicate, false, Collections.emptyList(), selectedGroups, true);
+                predicate,
+                false,
+                Collections.emptyList(),
+                selectedGroups,
+                true,
+                bitmapBudgetExceeded);
     }
 
     /** Only prune when metadata proves no match throughout the requested row ranges. */
@@ -459,7 +503,8 @@ class GlobalIndexQuery {
             selectedChildren.add(child.forRanges(ranges));
         }
         // Keep children without local groups so readers can retain their uncertain candidates.
-        return new GlobalIndexQuery(predicate, union, selectedChildren, selected, complete);
+        return new GlobalIndexQuery(
+                predicate, union, selectedChildren, selected, complete, bitmapBudgetExceeded);
     }
 
     /** Range routing keeps the original group order, including overlapping index definitions. */
@@ -655,15 +700,13 @@ class GlobalIndexQuery {
                             new Evaluation(
                                     result, fields, coverage, complete, evaluatedPredicates));
         }
-        GlobalIndexResult result = GlobalIndexResult.createEmpty();
+        RoaringNavigableMap64 result = new RoaringNavigableMap64();
         Set<Integer> fields = new HashSet<>();
         List<Range> coverage = new ArrayList<>();
         boolean evaluated = false;
         boolean declined = false;
         boolean complete = this.complete;
         for (IndexGroup group : groups) {
-            Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>> query =
-                    predicateQuery(group);
             GlobalIndexResult splitRows = localSplitRows(ranges, group.range);
             if (splitRows.results().isEmpty()) {
                 continue;
@@ -684,6 +727,15 @@ class GlobalIndexQuery {
                 coverage.add(group.range);
                 continue;
             }
+            if (bitmapBudgetExceeded && BitmapGlobalIndexerFactory.IDENTIFIER.equals(group.type)) {
+                if (!allowUnsupported) {
+                    throw new IOException("Bitmap dictionary scan budget exceeded: " + predicate);
+                }
+                declined = true;
+                continue;
+            }
+            Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>> query =
+                    predicateQuery(group);
             GlobalIndexer indexer =
                     GlobalIndexer.createForRead(group.type, group.indexFields(), options);
             try (GlobalIndexReader reader =
@@ -718,8 +770,8 @@ class GlobalIndexQuery {
                 evaluated = true;
                 fields.addAll(collectFieldIds(new RowType(group.indexFields()), predicate));
                 coverage.add(group.range);
-                // Clip in index-local coordinates before offset() iterates the retained rows.
-                result = result.or(splitRows.and(matches.get()).offset(group.range.from));
+                // Clip in index-local coordinates and add the shifted rows to the shared bitmap.
+                result.orWithOffset(splitRows.and(matches.get()).results(), group.range.from);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while evaluating index query split", e);
@@ -734,13 +786,13 @@ class GlobalIndexQuery {
         return evaluated || !declined
                 ? Optional.of(
                         new Evaluation(
-                                result,
+                                GlobalIndexResult.create(result),
                                 fields,
                                 Range.and(
                                         Range.sortAndMergeOverlap(coverage, true),
                                         Range.sortAndMergeOverlap(ranges, true)),
                                 complete,
-                                result.results().isEmpty()
+                                result.isEmpty()
                                         ? Collections.emptyList()
                                         : Collections.singletonList(predicate)))
                 : Optional.empty();
@@ -782,8 +834,8 @@ class GlobalIndexQuery {
     }
 
     void serialize(DataOutputView out) throws IOException {
-        out.writeByte(predicate != null ? 0 : union ? 2 : 1);
         if (predicate != null) {
+            out.writeByte(bitmapBudgetExceeded ? LEAF_OVER_BITMAP_BUDGET : LEAF);
             serializeBytes(out, InstantiationUtil.serializeObject(predicate));
             out.writeInt(groups.size());
             for (IndexGroup group : groups) {
@@ -807,6 +859,7 @@ class GlobalIndexQuery {
                 }
             }
         } else {
+            out.writeByte(union ? OR : AND);
             out.writeInt(children.size());
             for (GlobalIndexQuery child : children) {
                 child.serialize(out);
@@ -816,7 +869,7 @@ class GlobalIndexQuery {
 
     static GlobalIndexQuery deserialize(DataInputView in) throws IOException {
         int type = in.readByte();
-        if (type == 0) {
+        if (type == LEAF || type == LEAF_OVER_BITMAP_BUDGET) {
             Predicate predicate;
             try {
                 predicate =
@@ -851,9 +904,15 @@ class GlobalIndexQuery {
                 }
                 groups.add(new IndexGroup(indexType, field, extraFields, range, files));
             }
-            return new GlobalIndexQuery(predicate, false, Collections.emptyList(), groups, true);
+            return new GlobalIndexQuery(
+                    predicate,
+                    false,
+                    Collections.emptyList(),
+                    groups,
+                    true,
+                    type == LEAF_OVER_BITMAP_BUDGET);
         }
-        if (type != 1 && type != 2) {
+        if (type != AND && type != OR) {
             throw new IOException("Unknown index query node: " + type);
         }
         List<GlobalIndexQuery> children = new ArrayList<>();
@@ -862,7 +921,8 @@ class GlobalIndexQuery {
             children.add(deserialize(in));
         }
         // The v1 format does not retain planning completeness; require data verification.
-        return new GlobalIndexQuery(null, type == 2, children, Collections.emptyList(), false);
+        return new GlobalIndexQuery(
+                null, type == OR, children, Collections.emptyList(), false, false);
     }
 
     static void writeString(DataOutputView out, String value) throws IOException {
@@ -880,6 +940,7 @@ class GlobalIndexQuery {
         }
         GlobalIndexQuery that = (GlobalIndexQuery) obj;
         return union == that.union
+                && bitmapBudgetExceeded == that.bitmapBudgetExceeded
                 && Objects.equals(predicate, that.predicate)
                 && children.equals(that.children)
                 && groups.equals(that.groups);
@@ -887,7 +948,7 @@ class GlobalIndexQuery {
 
     @Override
     public int hashCode() {
-        return Objects.hash(predicate, union, children, groups);
+        return Objects.hash(predicate, union, children, groups, bitmapBudgetExceeded);
     }
 
     /**
