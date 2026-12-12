@@ -32,6 +32,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.manifest.FileSource;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.LeafPredicateExtractor;
 import org.apache.paimon.predicate.Predicate;
@@ -53,6 +54,7 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
@@ -195,6 +197,13 @@ public class FilesTable implements ReadonlyTable {
         @Override
         public Plan innerPlan() {
             SnapshotReader snapshotReader = fileStoreTable.newSnapshotReader();
+            // list the partitions of the snapshot that the splits read, so that a time travel
+            // query also lists the partitions dropped after it
+            TimeTravelUtil.tryTravelToSnapshot(
+                            new Options(fileStoreTable.options()),
+                            fileStoreTable.snapshotManager(),
+                            fileStoreTable.tagManager())
+                    .ifPresent(snapshotReader::withSnapshot);
             List<String> partitionKeys = fileStoreTable.partitionKeys();
             RowType partitionType = fileStoreTable.schema().logicalPartitionType();
             boolean hasResults =
