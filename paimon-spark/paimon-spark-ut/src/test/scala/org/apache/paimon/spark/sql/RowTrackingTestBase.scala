@@ -1536,6 +1536,40 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
     }
   }
 
+  test("Data Evolution: NOT MATCHED BY SOURCE deletes respect partition predicates") {
+    if (gteqSpark3_4) {
+      withTable("target", "source") {
+        sql("""
+              |CREATE TABLE target (id INT, v INT, p INT, q STRING) PARTITIONED BY (p, q)
+              |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+              |'deletion-vectors.enabled' = 'true')
+              |""".stripMargin)
+        sql("""
+              |INSERT INTO target VALUES
+              |  (1, 10, 1, 'a'), (2, 20, 1, 'a'), (3, 30, 2, 'a'), (4, 40, 2, NULL)
+              |""".stripMargin)
+        sql("CREATE TABLE source (id INT, v INT, p INT)")
+        sql("INSERT INTO source VALUES (1, 100, 1)")
+
+        def merge(condition: String): Unit = {
+          sql(s"""
+                 |MERGE INTO target t USING source s
+                 |ON t.id = s.id AND t.p = s.p
+                 |WHEN MATCHED THEN UPDATE SET v = s.v
+                 |WHEN NOT MATCHED BY SOURCE AND $condition THEN DELETE
+                 |""".stripMargin)
+        }
+
+        val retained = Seq(Row(1, 100, 1, "a"), Row(2, 20, 1, "a"), Row(3, 30, 2, "a"))
+        merge("t.p = 9")
+        checkAnswer(sql("SELECT * FROM target"), retained :+ Row(4, 40, 2, null))
+
+        merge("t.p = 2 AND t.q IS NULL")
+        checkAnswer(sql("SELECT * FROM target"), retained)
+      }
+    }
+  }
+
   test("Data Evolution: MERGE runtime partition pruning cleans up a failed write") {
     withTable("target", "runtime_source") {
       sql("""
