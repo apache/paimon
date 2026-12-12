@@ -42,6 +42,7 @@ public class MultiValueBitmapIndexWriter implements GlobalIndexSingleColumnWrite
 
     private final GlobalIndexFileWriter fileWriter;
     private final KeySerializer keySerializer;
+    private final int[] indexedChildFieldIds;
     private final Comparator<Object> comparator;
     private final int dictionaryBlockSize;
     @Nullable private final BlockCompressionFactory compressionFactory;
@@ -59,8 +60,10 @@ public class MultiValueBitmapIndexWriter implements GlobalIndexSingleColumnWrite
             GlobalIndexFileWriter fileWriter,
             KeySerializer keySerializer,
             int dictionaryBlockSize,
-            @Nullable BlockCompressionFactory compressionFactory) {
+            @Nullable BlockCompressionFactory compressionFactory,
+            int[] indexedChildFieldIds) {
         this.fileWriter = fileWriter;
+        this.indexedChildFieldIds = indexedChildFieldIds;
         this.keySerializer = keySerializer;
         this.comparator = keySerializer.createComparator();
         this.dictionaryBlockSize = dictionaryBlockSize;
@@ -122,6 +125,9 @@ public class MultiValueBitmapIndexWriter implements GlobalIndexSingleColumnWrite
         }
 
         byte[] meta = new SortedIndexFileMeta(firstKey, lastKey, false).serialize();
+        if (indexedChildFieldIds != null) {
+            meta = new MultiValueIndexFileMeta(indexedChildFieldIds, meta).serialize();
+        }
         return Collections.singletonList(new ResultEntry(filePath, sourceRowCount, meta));
     }
 
