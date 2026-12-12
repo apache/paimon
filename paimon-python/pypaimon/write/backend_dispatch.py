@@ -245,6 +245,11 @@ def prepare_native_commit(owner, messages, *, batch=False):
     if owner._python_commit is not None or not owner.table.options.native_commit_enabled():
         return None
 
+    # Native publication does not implement REST leases. Select the backend
+    # before any mutation, independently of the data writer.
+    if owner.table.options.rest_commit_retry_acquire_lock() is True:
+        return None
+
     def prepare():
         from pypaimon.execution.native.write.commit import prepare_native_commit as prepare_commit
         return prepare_commit(owner, messages, batch=batch)

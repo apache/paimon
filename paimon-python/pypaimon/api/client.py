@@ -18,15 +18,18 @@
 import json
 import logging
 import random
+import threading
 import time
 import urllib.parse
 from abc import ABC, abstractmethod
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from typing import Callable, Dict, Optional, Type, TypeVar
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3 import Retry
 from urllib3.exceptions import InvalidHeader, ProtocolError, ReadTimeoutError
+from urllib3.util import Timeout
 
 from pypaimon.api.api_response import ErrorResponse
 from pypaimon.api.rest_exception import (AlreadyExistsException,
@@ -199,7 +202,8 @@ class RESTClient(ABC):
     def post_with_response_type(self, path: str, body: RESTRequest, response_type: Optional[Type[T]],
                                 rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
                                 *, preserve_encoded_dots: bool = False,
-                                expected_status: Optional[int] = None) -> T:
+                                expected_status: Optional[int] = None,
+                                deadline: Optional[float] = None) -> T:
         pass
 
     @abstractmethod
@@ -339,8 +343,11 @@ class HttpClient(RESTClient):
     def post_with_response_type(self, path: str, body: RESTRequest, response_type: Optional[Type[T]],
                                 rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
                                 *, preserve_encoded_dots: bool = False,
-                                expected_status: Optional[int] = None) -> T:
-        try:
+                                expected_status: Optional[int] = None,
+                                deadline: Optional[float] = None) -> T:
+        def send():
+            # Signing may refresh credentials over the network. Include it in
+            # the caller's wait budget and recheck the deadline before I/O.
             body_str = JSON.to_json(body)
             auth_headers = _get_headers(path, "POST", None, body_str, rest_auth_function)
             if not any(key.lower() == "content-type" for key in auth_headers):
@@ -349,11 +356,35 @@ class HttpClient(RESTClient):
             return self._execute_request("POST", url, data=body_str, headers=auth_headers,
                                          response_type=response_type,
                                          encoded_dot_path=path if preserve_encoded_dots else None,
-                                         expected_status=expected_status)
-        except RESTException as e:
-            raise e
+                                         expected_status=expected_status, deadline=deadline)
+
+        try:
+            if deadline is None or deadline - time.monotonic() > threading.TIMEOUT_MAX:
+                return send()
+            return self._send_before_deadline(send, deadline)
+        except (RESTException, TimeoutError):
+            raise
         except Exception as e:
             raise RESTException("build request failed.", cause=e)
+
+    @staticmethod
+    def _send_before_deadline(send, deadline):
+        # Socket read timeouts apply to each read. A server can keep a request
+        # alive by trickling bytes. Limit the caller's wait independently and
+        # never use a late response to grant a lease.
+        result = Future()
+
+        def run():
+            try:
+                result.set_result(send())
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        threading.Thread(target=run, name="paimon-rest-deadline", daemon=True).start()
+        try:
+            return result.result(timeout=max(0, deadline - time.monotonic()))
+        except FutureTimeout as exc:
+            raise TimeoutError("REST request deadline exceeded") from exc
 
     def delete(self, path: str,
                rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
@@ -412,12 +443,14 @@ class HttpClient(RESTClient):
                          response_type: Optional[Type[T]] = None,
                          encoded_dot_path: Optional[str] = None,
                          expected_status: Optional[int] = None,
-                         headers_factory: Optional[Callable[[], Dict[str, str]]] = None) -> T:
+                         headers_factory: Optional[Callable[[], Dict[str, str]]] = None,
+                         *, deadline: Optional[float] = None) -> T:
         try:
             start_time = int(time.time() * 1_000_000_000)
             payload = data.encode('utf-8') if data else None
             # Check the original response when the operation requires a specific status.
-            allow_redirects = expected_status is None
+            allow_redirects = expected_status is None and deadline is None
+            stream = method == "GET" or deadline is not None
             encoded_dot_segments = None
             if encoded_dot_path is not None:
                 encoded_dot_segments = {
@@ -432,10 +465,19 @@ class HttpClient(RESTClient):
                 if headers_factory is not None:
                     headers = headers_factory()
                 response = None
+                response_body_str = None
                 response_body_complete = False
                 last_error = None
                 retry_count, retry_limit = attempt + 1, retries
                 try:
+                    timeout = self._timeout
+                    if deadline is not None:
+                        # Count signing and connection time against this request's
+                        # monotonic budget without changing the shared session.
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("REST request deadline exceeded")
+                        timeout = Timeout(total=remaining, connect=self._timeout[0], read=self._timeout[1])
                     if encoded_dot_segments:
                         prepared = self.session.prepare_request(
                             requests.Request(method, url, headers=headers, data=payload))
@@ -447,17 +489,29 @@ class HttpClient(RESTClient):
                             segments[-offset] = segment
                         prepared.url = prepared_url._replace(path='/'.join(segments)).geturl()
                         settings = self.session.merge_environment_settings(
-                            prepared.url, {}, method == "GET", None, None)
-                        response = self.session.send(prepared, timeout=self._timeout,
+                            prepared.url, {}, stream, None, None)
+                        response = self.session.send(prepared, timeout=timeout,
                                                      allow_redirects=allow_redirects, **settings)
                     else:
                         response = self.session.request(method=method, url=url, data=payload, headers=headers,
-                                                        timeout=self._timeout, allow_redirects=allow_redirects,
-                                                        stream=method == "GET")
-                    if method == "GET":
+                                                        timeout=timeout, allow_redirects=allow_redirects,
+                                                        stream=stream)
+                    if stream and response.raw is not None:
                         # urllib3 1.x otherwise accepts a truncated Content-Length body.
-                        if response.raw is not None:
-                            response.raw.enforce_content_length = True
+                        response.raw.enforce_content_length = True
+                    if deadline is not None:
+                        # Stop draining a trickling lease response even after
+                        # the caller has stopped waiting for this worker.
+                        with response:
+                            body = bytearray()
+                            # With no practical commit limit, read large grants in blocks.
+                            chunk_size = 8192 if remaining > threading.TIMEOUT_MAX else 1
+                            for chunk in response.iter_content(chunk_size=chunk_size):
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError("REST response deadline exceeded")
+                                body.extend(chunk)
+                            response_body_str = body.decode("utf-8") if body else None
+                    elif method == "GET":
                         _ = response.content
                     response_body_complete = True
                 except (requests.ConnectionError, requests.Timeout,
@@ -510,12 +564,19 @@ class HttpClient(RESTClient):
                 response.status_code,
                 duration_ms
             )
-            response_body_str = response.text if response_body_complete and response.text else None
+            if deadline is None:
+                response_body_str = response.text if response_body_complete and response.text else None
 
             if not response.ok:
                 error = _parse_error_response(response_body_str, response.status_code)
                 request_id = response.headers.get(self.REQUEST_ID_KEY, self.DEFAULT_REQUEST_ID)
                 self.error_handler.accept(error, request_id)
+
+            # Deadline-bound requests do not follow redirects. Requests treats
+            # 3xx as OK, but a redirect cannot confirm a lease operation.
+            if deadline is not None and not 200 <= response.status_code < 300:
+                raise RESTException("Unexpected HTTP %s for %s, requestId:%s",
+                                    response.status_code, method, response_request_id)
 
             if expected_status is not None and response.status_code != expected_status:
                 raise RESTException("Expected HTTP %s for %s, got HTTP %s",
@@ -528,7 +589,7 @@ class HttpClient(RESTClient):
             else:
                 raise RESTException("response body is null.")
 
-        except RESTException as e:
-            raise e
+        except (RESTException, TimeoutError):
+            raise
         except Exception as e:
             raise RESTException("rest exception", cause=e)

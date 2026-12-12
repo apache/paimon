@@ -81,6 +81,12 @@ class CreateTableRequest(RESTRequest):
 
 
 @dataclass
+class CommitLockRequest(RESTRequest):
+    table_id: str = json_field("tableId")
+    commit_user: str = json_field("commitUser")
+
+
+@dataclass
 class CommitTableRequest(RESTRequest):
     FIELD_TABLE_ID = "tableId"
     FIELD_BASE_SNAPSHOT_UUID = "baseSnapshotUuid"
