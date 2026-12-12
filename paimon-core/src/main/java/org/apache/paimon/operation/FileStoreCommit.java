@@ -62,6 +62,15 @@ public interface FileStoreCommit extends AutoCloseable {
 
     FileStoreCommit withOperation(Snapshot.Operation operation);
 
+    /**
+     * Require the table's latest snapshot id at commit time to match {@code expectedSnapshotId}
+     * (including {@code null} when the table must still have no snapshots), throwing {@link
+     * java.util.ConcurrentModificationException} otherwise.
+     */
+    default FileStoreCommit withExpectedLatestSnapshot(@Nullable Long expectedSnapshotId) {
+        throw new UnsupportedOperationException();
+    }
+
     /** Operation recorded on snapshots committed by this instance, or null when unset. */
     @Nullable
     Snapshot.Operation operation();

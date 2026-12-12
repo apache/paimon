@@ -1873,6 +1873,111 @@ public class HiveCatalogTest extends CatalogTestBase {
         assertThat(params).containsEntry("lastUpdateTime", String.valueOf(fileCreationTime / 1000));
     }
 
+    @Test
+    public void testStagedReplaceRollbackPreservesHmsSchemaAndSnapshot() throws Exception {
+        String databaseName = "test_staged_replace_hms_rollback";
+        String tableName = "t";
+        catalog.dropDatabase(databaseName, true, true);
+        catalog.createDatabase(databaseName, true);
+        Identifier identifier = Identifier.create(databaseName, tableName);
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("hive.custom.opt", "v1")
+                        .build(),
+                false);
+
+        FileStoreTable initialTable = (FileStoreTable) catalog.getTable(identifier);
+        BatchWriteBuilder writeBuilder = initialTable.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(100));
+            commit.commit(write.prepareCommit());
+        }
+
+        IMetaStoreClient hmsClient = ((HiveCatalog) catalog).getHmsClient();
+        Table originalHms = hmsClient.getTable(databaseName, tableName);
+        assertThat(originalHms.getSd().getCols()).hasSize(1);
+        assertThat(originalHms.getParameters()).containsEntry("custom.opt", "v1");
+
+        Schema newSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("extra", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option("bucket", "2")
+                        .option("hive.custom.opt", "v2")
+                        .build();
+        org.apache.paimon.catalog.StagedTableReplace staged =
+                catalog.prepareStagedReplace(identifier, newSchema).get();
+
+        // 1. HMS alter_table failure rolls back schema-1 and TRUNCATE snapshot-2
+        Field clientField = HiveCatalog.class.getDeclaredField("clients");
+        clientField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        ClientPool<IMetaStoreClient, TException> clients =
+                (ClientPool<IMetaStoreClient, TException>) clientField.get(catalog);
+        TException hmsFailure = new TException("Simulated HMS alter_table failure");
+        clientField.set(
+                catalog,
+                new ClientPool<IMetaStoreClient, TException>() {
+                    @Override
+                    public <R> R run(Action<R, IMetaStoreClient, TException> action)
+                            throws TException, InterruptedException {
+                        return clients.run(action);
+                    }
+
+                    @Override
+                    public void execute(ExecuteAction<IMetaStoreClient, TException> action)
+                            throws TException {
+                        throw hmsFailure;
+                    }
+                });
+        try {
+            assertThatThrownBy(() -> catalog.commitStagedReplace(identifier, staged))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasCause(hmsFailure);
+        } finally {
+            clientField.set(catalog, clients);
+        }
+
+        FileStoreTable afterHmsFail = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(afterHmsFail.schema().id()).isEqualTo(0L);
+        assertThat(afterHmsFail.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+
+        // 2. StagedDataPublisher failure after HMS alter_table restores HMS columns & parameters,
+        // schema-0, and snapshot-1.
+        assertThatThrownBy(
+                        () ->
+                                catalog.commitStagedReplace(
+                                        identifier,
+                                        staged,
+                                        (targetTable, expectedSnap) -> {
+                                            Table updatedHms =
+                                                    hmsClient.getTable(databaseName, tableName);
+                                            assertThat(updatedHms.getSd().getCols()).hasSize(2);
+                                            assertThat(updatedHms.getParameters())
+                                                    .containsEntry("custom.opt", "v2");
+                                            throw new RuntimeException(
+                                                    "simulated staged data publish failure");
+                                        }))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("simulated staged data publish failure");
+
+        Table restoredHms = hmsClient.getTable(databaseName, tableName);
+        assertThat(restoredHms.getSd().getCols()).hasSize(1);
+        assertThat(restoredHms.getParameters()).containsEntry("custom.opt", "v1");
+        FileStoreTable afterPublishFail = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(afterPublishFail.schema().id()).isEqualTo(0L);
+        assertThat(afterPublishFail.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+        assertThat(read(afterPublishFail, null, null, null, null))
+                .extracting(row -> row.getInt(0))
+                .containsExactly(100);
+    }
+
     @Override
     protected boolean supportsAlterDatabase() {
         return true;

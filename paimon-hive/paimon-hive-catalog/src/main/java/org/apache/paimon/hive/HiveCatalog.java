@@ -44,7 +44,6 @@ import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
-import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.CatalogTableType;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
@@ -1558,37 +1557,60 @@ public class HiveCatalog extends AbstractCatalog {
     }
 
     @Override
-    protected void replaceTableImpl(
+    protected boolean canStageReplaceInPlace(
             Identifier identifier, FileStoreTable existingTable, Schema newSchema)
+            throws TableNotExistException {
+        Table hmsTable = getHmsTable(identifier);
+        return isPaimonTable(hmsTable);
+    }
+
+    @Nullable
+    @Override
+    protected Object beforeReplaceUnderLock(Identifier identifier, FileStoreTable currentTable)
             throws TableNotExistException {
         Table hmsTable = getHmsTable(identifier);
         if (!isPaimonTable(hmsTable)) {
             throw new UnsupportedOperationException("Only data table support replaceTable.");
         }
+        return hmsTable;
+    }
 
-        truncateTable(existingTable);
-
-        SchemaManager schemaManager = existingTable.schemaManager();
-        long newSchemaId;
-        try {
-            newSchemaId = runWithLock(identifier, () -> appendNewSchema(existingTable, newSchema));
-        } catch (RuntimeException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to replaceTable " + identifier.getFullName(), e);
-        }
-
+    @Override
+    protected void syncReplacedCatalogMetadataUnderLock(
+            Identifier identifier,
+            FileStoreTable currentTable,
+            long newSchemaId,
+            @Nullable Object preReplaceCatalogState) {
         // currently only changes to main branch affect metastore
-        if (!DEFAULT_MAIN_BRANCH.equals(identifier.getBranchNameOrDefault())) {
+        if (!DEFAULT_MAIN_BRANCH.equals(identifier.getBranchNameOrDefault())
+                || !(preReplaceCatalogState instanceof Table)) {
             return;
         }
-
         try {
-            TableSchema newTableSchema = schemaManager.schema(newSchemaId);
-            alterTableToHms(hmsTable, identifier, newTableSchema, Collections.emptySet());
+            Table hmsCopy = ((Table) preReplaceCatalogState).deepCopy();
+            TableSchema newTableSchema = currentTable.schemaManager().schema(newSchemaId);
+            alterTableToHms(hmsCopy, identifier, newTableSchema, Collections.emptySet());
         } catch (Exception te) {
-            schemaManager.deleteSchema(newSchemaId);
             throw new RuntimeException(te);
+        }
+    }
+
+    @Override
+    protected void rollbackReplacedCatalogMetadataUnderLock(
+            Identifier identifier,
+            FileStoreTable currentTable,
+            TableSchema preReplaceSchema,
+            @Nullable Object preReplaceCatalogState,
+            Throwable primaryError) {
+        if (!DEFAULT_MAIN_BRANCH.equals(identifier.getBranchNameOrDefault())
+                || !(preReplaceCatalogState instanceof Table)) {
+            return;
+        }
+        try {
+            Table hmsRestore = ((Table) preReplaceCatalogState).deepCopy();
+            alterTableToHms(hmsRestore, identifier, preReplaceSchema, Collections.emptySet());
+        } catch (Throwable rollbackError) {
+            primaryError.addSuppressed(rollbackError);
         }
     }
 

@@ -203,6 +203,11 @@ public class TableCommitImpl implements InnerTableCommit {
         return this;
     }
 
+    public TableCommitImpl withExpectedLatestSnapshot(@Nullable Long expectedSnapshotId) {
+        commit.withExpectedLatestSnapshot(expectedSnapshotId);
+        return this;
+    }
+
     @Override
     public TableCommitImpl withIOManager(IOManager ioManager) {
         commit.withIOManager(ioManager);

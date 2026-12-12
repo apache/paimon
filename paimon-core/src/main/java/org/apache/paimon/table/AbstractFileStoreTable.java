@@ -520,12 +520,22 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     @Override
     public FileStoreTable copy(TableSchema newTableSchema) {
+        return copy(newTableSchema, catalogEnvironment);
+    }
+
+    @Override
+    public FileStoreTable copyWithHeldLock(org.apache.paimon.operation.Lock heldLock) {
+        return copy(tableSchema, catalogEnvironment.withHeldLock(heldLock));
+    }
+
+    private FileStoreTable copy(
+            TableSchema newTableSchema, CatalogEnvironment targetCatalogEnvironment) {
         AbstractFileStoreTable copied =
                 newTableSchema.primaryKeys().isEmpty()
                         ? new AppendOnlyFileStoreTable(
-                                fileIO, path, newTableSchema, catalogEnvironment)
+                                fileIO, path, newTableSchema, targetCatalogEnvironment)
                         : new PrimaryKeyFileStoreTable(
-                                fileIO, path, newTableSchema, catalogEnvironment);
+                                fileIO, path, newTableSchema, targetCatalogEnvironment);
         copied.appliedDynamicOptionKeys = appliedDynamicOptionKeys;
         if (snapshotCache != null) {
             copied.setSnapshotCache(snapshotCache);

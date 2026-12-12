@@ -305,7 +305,8 @@ public class FileSystemSchemaManager implements SchemaManager {
         return fileIO.tryToWriteAtomic(schemaPath, newSchema.toString());
     }
 
-    private void validateSchema(TableSchema newSchema) {
+    @Override
+    public void validateSchema(TableSchema newSchema) {
         Optional<TableSchema> previous = latest();
         if (previous.isPresent()) {
             String strategy = CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();

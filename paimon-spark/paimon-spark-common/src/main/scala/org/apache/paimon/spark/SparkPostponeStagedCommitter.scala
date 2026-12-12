@@ -305,6 +305,7 @@ private[spark] class SparkPostponeStagedCommitter(
       replacePreviousFiles: Boolean,
       restoreSnapshotId: Option[Long],
       writeBuilder: PostponeFixedBucketWriteBuilder): Seq[CommitMessage] = {
+    val completedTaskMessages = records.sparkContext.collectionAccumulator[Seq[Array[Byte]]]
     val written = records.mapPartitions {
       input =>
         if (!input.hasNext) {
@@ -345,9 +346,9 @@ private[spark] class SparkPostponeStagedCommitter(
             val serializer = new CommitMessageSerializer()
             val commitMessages = write.prepareCommit().asScala.toVector
             reportOutputMetrics(commitMessages)
-            Iterator.single(
-              commitMessages
-                .map(serializer.serialize))
+            val serialized = commitMessages.map(serializer.serialize)
+            completedTaskMessages.add(serialized)
+            Iterator.single(serialized)
           } finally {
             try {
               write.close()
@@ -357,7 +358,28 @@ private[spark] class SparkPostponeStagedCommitter(
           }
         }
     }
-    deserializeCommitMessages(written.collect().iterator.flatten.toVector)
+    try {
+      deserializeCommitMessages(written.collect().iterator.flatten.toVector)
+    } catch {
+      case e: Throwable =>
+        val partialMessages =
+          try {
+            deserializeCommitMessages(completedTaskMessages.value.asScala.flatten)
+          } catch {
+            case _: Throwable => Seq.empty[CommitMessage]
+          }
+        if (partialMessages.nonEmpty) {
+          val tableCommit = writeBuilder.newCommit()
+          try {
+            tableCommit.abort(partialMessages.asJava)
+          } catch {
+            case _: Throwable =>
+          } finally {
+            tableCommit.close()
+          }
+        }
+        throw e
+    }
   }
 
   private def deserializeCommitMessages(

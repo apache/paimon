@@ -36,6 +36,7 @@ import org.apache.paimon.types.RowType;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -102,10 +103,46 @@ public class FileStorePathFactory {
             @Nullable int[] externalPathWeights,
             boolean indexFileInDataFileDir,
             @Nullable List<Path> globalIndexExternalPaths) {
+        this(
+                root,
+                partitionType,
+                defaultPartValue,
+                formatIdentifier,
+                dataFilePrefix,
+                changelogFilePrefix,
+                legacyPartitionName,
+                fileSuffixIncludeCompression,
+                fileCompression,
+                dataFilePathDirectory,
+                externalPaths,
+                strategy,
+                externalPathWeights,
+                indexFileInDataFileDir,
+                globalIndexExternalPaths,
+                "");
+    }
+
+    public FileStorePathFactory(
+            Path root,
+            RowType partitionType,
+            String defaultPartValue,
+            String formatIdentifier,
+            String dataFilePrefix,
+            String changelogFilePrefix,
+            boolean legacyPartitionName,
+            boolean fileSuffixIncludeCompression,
+            String fileCompression,
+            @Nullable String dataFilePathDirectory,
+            List<Path> externalPaths,
+            ExternalPathStrategy strategy,
+            @Nullable int[] externalPathWeights,
+            boolean indexFileInDataFileDir,
+            @Nullable List<Path> globalIndexExternalPaths,
+            String uuidPrefix) {
         this.root = root;
         this.dataFilePathDirectory = dataFilePathDirectory;
         this.indexFileInDataFileDir = indexFileInDataFileDir;
-        this.uuid = UUID.randomUUID().toString();
+        this.uuid = (uuidPrefix == null ? "" : uuidPrefix) + UUID.randomUUID().toString();
 
         this.partitionComputer =
                 getPartitionComputer(partitionType, defaultPartValue, legacyPartitionName);
@@ -222,6 +259,12 @@ public class FileStorePathFactory {
 
     public List<Path> getExternalPaths() {
         return externalPaths;
+    }
+
+    public List<Path> getGlobalIndexExternalPaths() {
+        return globalIndexExternalPaths == null
+                ? Collections.emptyList()
+                : globalIndexExternalPaths;
     }
 
     public Path bucketPath(BinaryRow partition, int bucket) {

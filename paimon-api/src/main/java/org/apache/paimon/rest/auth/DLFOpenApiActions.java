@@ -68,6 +68,16 @@ final class DLFOpenApiActions {
             "ReleaseCommitLock"
         },
         {"POST", "/v1/{prefix}/databases/{database}/tables/{table}/replace", "ReplaceTable"},
+        {
+            "POST",
+            "/v1/{prefix}/databases/{database}/tables/{table}/staged-replace",
+            "CommitStagedReplace"
+        },
+        {
+            "POST",
+            "/v1/{prefix}/databases/{database}/tables/{table}/staged-replace-rollback",
+            "RollbackStagedReplace"
+        },
         {"GET", "/v1/{prefix}/databases/{database}/tables/{table}/token", "GetTableToken"},
         {"POST", "/v1/{prefix}/databases/{database}/tables/{table}/rollback", "RollbackToSnapshot"},
         {

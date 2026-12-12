@@ -20,7 +20,7 @@ package org.apache.paimon.spark.commands
 
 import org.apache.paimon.options.Options
 import org.apache.paimon.schema.{SchemaMergingUtils, TableSchema}
-import org.apache.paimon.spark.{SparkConnectorOptions, SparkTable, SparkTypeUtils}
+import org.apache.paimon.spark.{SparkConnectorOptions, SparkTable, SparkTypeUtils, StagedReplaceFileStoreTable}
 import org.apache.paimon.spark.catalyst.analysis.PaimonOutputResolver
 import org.apache.paimon.spark.schema.SparkSystemColumns
 import org.apache.paimon.spark.util.OptionUtils
@@ -124,9 +124,22 @@ private[spark] object SchemaEvolutionHelper {
       options: Options = new Options()): Boolean = {
     val flags = readFlags(sparkSession, options)
     val dataRowType = toDataRowType(table, dataSchema, flags.caseSensitive)
-    table
-      .store()
-      .mergeSchema(dataRowType, flags.typeWidening, flags.allowExplicitCast, flags.caseSensitive)
+    table match {
+      case staged: StagedReplaceFileStoreTable =>
+        staged.mergeStagedSchema(
+          dataRowType,
+          flags.typeWidening,
+          flags.allowExplicitCast,
+          flags.caseSensitive)
+      case _ =>
+        table
+          .store()
+          .mergeSchema(
+            dataRowType,
+            flags.typeWidening,
+            flags.allowExplicitCast,
+            flags.caseSensitive)
+    }
   }
 
   private def toDataRowType(

@@ -1005,6 +1005,104 @@ paths:
           $ref: '#/components/responses/TableNotExistErrorResponse'
         "500":
           $ref: '#/components/responses/ServerErrorResponse'
+  /v1/{prefix}/databases/{database}/tables/{table}/staged-replace:
+    post:
+      tags:
+        - table
+      summary: Conditionally commit a staged table replacement
+      operationId: commitStagedReplace
+      parameters:
+        - name: prefix
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: database
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: table
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplaceTableRequest'
+      responses:
+        "200":
+          description: Success, no content
+        "400":
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        "401":
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        "403":
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        "404":
+          $ref: '#/components/responses/TableNotExistErrorResponse'
+        "409":
+          description: Table incarnation, schema, or snapshot changed concurrently
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "500":
+          $ref: '#/components/responses/ServerErrorResponse'
+        "501":
+          description: Staged table replacement is not supported
+  /v1/{prefix}/databases/{database}/tables/{table}/staged-replace-rollback:
+    post:
+      tags:
+        - table
+      summary: Roll back an unpublished staged table replacement
+      operationId: rollbackStagedReplace
+      parameters:
+        - name: prefix
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: database
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: table
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RollbackStagedReplaceRequest'
+      responses:
+        "200":
+          description: Success, no content
+        "400":
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        "401":
+          $ref: '#/components/responses/UnauthorizedErrorResponse'
+        "403":
+          $ref: '#/components/responses/ForbiddenErrorResponse'
+        "404":
+          $ref: '#/components/responses/TableNotExistErrorResponse'
+        "409":
+          description: Table incarnation or state changed concurrently
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "500":
+          $ref: '#/components/responses/ServerErrorResponse'
+        "501":
+          description: Staged table replacement is not supported
   /v1/{prefix}/databases/{database}/tables/{table}/schemas:
     get:
       tags:
@@ -3965,6 +4063,44 @@ components:
       properties:
         schema:
           $ref: '#/components/schemas/Schema'
+        expectedTableUuid:
+          type:
+            - string
+            - 'null'
+        expectedSchemaId:
+          type:
+            - integer
+            - 'null'
+          format: int64
+        expectedSnapshotId:
+          type:
+            - integer
+            - 'null'
+          format: int64
+        checkExpectedSnapshot:
+          type:
+            - boolean
+            - 'null'
+    RollbackStagedReplaceRequest:
+      type: object
+      required:
+        - expectedTableUuid
+        - previousSchemaId
+        - replacedSchemaId
+      properties:
+        expectedTableUuid:
+          type: string
+        previousSchemaId:
+          type: integer
+          format: int64
+        previousSnapshotId:
+          type:
+            - integer
+            - 'null'
+          format: int64
+        replacedSchemaId:
+          type: integer
+          format: int64
     TableSchema:
       type: object
       properties:

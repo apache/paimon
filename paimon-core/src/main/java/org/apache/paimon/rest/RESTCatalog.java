@@ -32,6 +32,7 @@ import org.apache.paimon.catalog.Database;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.catalog.Model;
 import org.apache.paimon.catalog.PropertyChange;
+import org.apache.paimon.catalog.StagedTableReplace;
 import org.apache.paimon.catalog.TableMetadata;
 import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.consumer.ConsumerInfo;
@@ -58,6 +59,7 @@ import org.apache.paimon.rest.exceptions.NoSuchResourceException;
 import org.apache.paimon.rest.exceptions.NotImplementedException;
 import org.apache.paimon.rest.exceptions.ServiceFailureException;
 import org.apache.paimon.rest.requests.CreateModelRequest;
+import org.apache.paimon.rest.requests.ReplaceTableRequest;
 import org.apache.paimon.rest.responses.AuthTableQueryResponse;
 import org.apache.paimon.rest.responses.ErrorResponse;
 import org.apache.paimon.rest.responses.GetDatabaseResponse;
@@ -69,7 +71,9 @@ import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.SchemaValidation;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.Instant;
 import org.apache.paimon.table.Table;
@@ -91,6 +95,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -781,6 +786,249 @@ public class RESTCatalog implements Catalog {
             throw new TableNoPermissionException(identifier, e);
         } catch (BadRequestException e) {
             throw new IllegalArgumentException(e.getMessage());
+        }
+    }
+
+    @Override
+    public boolean supportsStagedReplace() {
+        return context.options().get(RESTCatalogInternalOptions.STAGED_REPLACE_SUPPORTED);
+    }
+
+    @Override
+    public boolean supportsCustomTablePath() {
+        return true;
+    }
+
+    @Override
+    public Optional<StagedTableReplace> prepareStagedReplace(
+            Identifier identifier, Schema newSchema) throws TableNotExistException {
+        if (!supportsStagedReplace()) {
+            return Optional.empty();
+        }
+        checkNotBranch(identifier, "replaceTable");
+        checkNotSystemTable(identifier, "replaceTable");
+        Schema normalizedSchema =
+                new Schema(
+                        newSchema.fields(),
+                        newSchema.partitionKeys(),
+                        newSchema.primaryKeys(),
+                        new HashMap<>(newSchema.options()),
+                        newSchema.comment());
+        validateCreateTable(normalizedSchema, dataTokenEnabled);
+        tableDefaultOptions.forEach(normalizedSchema.options()::putIfAbsent);
+        validateCreateTable(normalizedSchema, dataTokenEnabled);
+        validateCatalogManagedPartitionOptions(normalizedSchema.options());
+
+        GetTableResponse response;
+        try {
+            response = api.getTable(identifier);
+        } catch (NoSuchResourceException e) {
+            throw new TableNotExistException(identifier);
+        } catch (ForbiddenException e) {
+            throw new TableNoPermissionException(identifier, e);
+        }
+
+        Table existing = toTable(identifier.getDatabaseName(), response);
+        checkNotLakeStreamTable(existing, identifier, "replaceTable");
+
+        TableType targetTableType =
+                Options.fromMap(normalizedSchema.options()).get(CoreOptions.TYPE);
+        if (!(existing instanceof FileStoreTable) || !targetTableType.equals(TableType.TABLE)) {
+            return Optional.empty();
+        }
+
+        FileStoreTable existingTable = (FileStoreTable) existing;
+        String customPath = normalizedSchema.options().get(PATH.key());
+        if (customPath != null) {
+            if (!StagedTableReplace.isSameLocation(
+                    new Path(customPath), existingTable.location())) {
+                return Optional.empty();
+            }
+            if (!response.isExternal()) {
+                normalizedSchema.options().remove(PATH.key());
+            }
+        }
+
+        List<String> oldPartitionKeys = existingTable.schema().partitionKeys();
+        List<String> newPartitionKeys = normalizedSchema.partitionKeys();
+        if (!Objects.equals(oldPartitionKeys, newPartitionKeys)) {
+            throw new UnsupportedOperationException(
+                    "replaceTable does not support changing partition keys (old="
+                            + oldPartitionKeys
+                            + ", new="
+                            + newPartitionKeys
+                            + "). Drop and re-create the table instead.");
+        }
+
+        String strategy = CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
+        SchemaValidation.validateExternalPathStrategyChange(
+                existing.options().get(strategy), normalizedSchema.options().get(strategy));
+
+        Map<String, String> candidateOptions = new HashMap<>(normalizedSchema.options());
+        candidateOptions.putIfAbsent(PATH.key(), existingTable.location().toString());
+        Schema candidateSourceSchema =
+                new Schema(
+                        normalizedSchema.fields(),
+                        normalizedSchema.partitionKeys(),
+                        normalizedSchema.primaryKeys(),
+                        candidateOptions,
+                        normalizedSchema.comment());
+        long expectedSchemaId = existingTable.schema().id();
+        TableSchema candidate = TableSchema.create(expectedSchemaId + 1, candidateSourceSchema);
+        existingTable.schemaManager().validateSchema(candidate);
+
+        return Optional.of(
+                new StagedTableReplace(
+                        existingTable,
+                        response.getId(),
+                        existingTable.location(),
+                        expectedSchemaId,
+                        existingTable.snapshotManager().latestSnapshotId(),
+                        normalizedSchema,
+                        candidate));
+    }
+
+    @Override
+    public void commitStagedReplace(Identifier identifier, StagedTableReplace staged)
+            throws TableNotExistException {
+        commitStagedReplace(identifier, staged, null);
+    }
+
+    @Override
+    public void commitStagedReplace(
+            Identifier identifier,
+            StagedTableReplace staged,
+            @Nullable StagedDataPublisher dataPublisher)
+            throws TableNotExistException {
+        if (!supportsStagedReplace()) {
+            throw new UnsupportedOperationException(
+                    "REST server does not support conditional staged replaceTable.");
+        }
+        checkNotBranch(identifier, "replaceTable");
+        checkNotSystemTable(identifier, "replaceTable");
+        if (dataPublisher == null) {
+            commitStagedReplaceMetadata(identifier, staged);
+            return;
+        }
+        String lockCommitUser =
+                dataPublisher.commitUser() != null
+                        ? dataPublisher.commitUser()
+                        : "replace-table-" + java.util.UUID.randomUUID();
+        try (Lock lock =
+                createLock(
+                        identifier,
+                        staged.expectedUuid(),
+                        lockCommitUser,
+                        staged.existingTable().coreOptions().toConfiguration())) {
+            lock.runWithLock(
+                    () -> {
+                        commitStagedReplaceMetadata(identifier, staged);
+                        Long expectedPostTruncateId =
+                                staged.expectedSnapshotId() == null
+                                        ? null
+                                        : staged.expectedSnapshotId() + 1;
+                        FileStoreTable replacedTable = null;
+                        boolean dataPublishStarted = false;
+                        try {
+                            Table reloaded = getTable(identifier);
+                            if (!(reloaded instanceof FileStoreTable)) {
+                                throw new IllegalStateException(
+                                        "Expected FileStoreTable after replacing "
+                                                + identifier.getFullName()
+                                                + ", but got "
+                                                + reloaded.getClass().getName());
+                            }
+                            replacedTable = ((FileStoreTable) reloaded).copyWithHeldLock(lock);
+                            if (!Objects.equals(replacedTable.uuid(), staged.expectedUuid())
+                                    || replacedTable.schema().id()
+                                            != staged.candidateTableSchema().id()) {
+                                throw new ConcurrentModificationException(
+                                        "Table "
+                                                + identifier.getFullName()
+                                                + " changed concurrently after staged replace.");
+                            }
+                            replacedTable.snapshotManager().invalidateCache();
+                            Long actualSnapshotId =
+                                    replacedTable.snapshotManager().latestSnapshotId();
+                            if (!Objects.equals(actualSnapshotId, expectedPostTruncateId)) {
+                                throw new ConcurrentModificationException(
+                                        String.format(
+                                                "Table %s snapshot changed concurrently after staged replace (expected=%s, actual=%s).",
+                                                identifier.getFullName(),
+                                                expectedPostTruncateId,
+                                                actualSnapshotId));
+                            }
+                            dataPublishStarted = true;
+                            dataPublisher.publish(replacedTable, expectedPostTruncateId);
+                            return null;
+                        } catch (Throwable t) {
+                            boolean dataSnapshotPublished =
+                                    dataPublishStarted
+                                            && replacedTable != null
+                                            && org.apache.paimon.catalog.AbstractCatalog
+                                                    .hasPublishedDataSnapshotSafely(
+                                                            replacedTable,
+                                                            expectedPostTruncateId,
+                                                            dataPublisher.commitUser());
+                            if (!dataSnapshotPublished) {
+                                rollbackStagedReplaceQuietly(identifier, staged, t);
+                            }
+                            if (t instanceof Error) {
+                                throw (Error) t;
+                            }
+                            if (t instanceof Exception) {
+                                throw (Exception) t;
+                            }
+                            throw new RuntimeException(t);
+                        }
+                    });
+        } catch (TableNotExistException | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private void commitStagedReplaceMetadata(Identifier identifier, StagedTableReplace staged)
+            throws TableNotExistException {
+        ReplaceTableRequest request =
+                new ReplaceTableRequest(
+                        staged.newSchema(),
+                        staged.expectedUuid(),
+                        staged.expectedSchemaId(),
+                        staged.expectedSnapshotId(),
+                        Boolean.TRUE);
+        try {
+            api.commitStagedReplace(request, identifier);
+        } catch (NoSuchResourceException e) {
+            if (e.resourceType() == null) {
+                throw new UnsupportedOperationException(
+                        "REST server does not support conditional staged replaceTable.", e);
+            }
+            throw new TableNotExistException(identifier);
+        } catch (AlreadyExistsException e) {
+            throw new ConcurrentModificationException(e.getMessage(), e);
+        } catch (NotImplementedException e) {
+            throw new UnsupportedOperationException(e.getMessage(), e);
+        } catch (ForbiddenException e) {
+            throw new TableNoPermissionException(identifier, e);
+        } catch (BadRequestException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
+    }
+
+    private void rollbackStagedReplaceQuietly(
+            Identifier identifier, StagedTableReplace staged, Throwable primaryError) {
+        try {
+            api.rollbackStagedReplace(
+                    new org.apache.paimon.rest.requests.RollbackStagedReplaceRequest(
+                            staged.expectedUuid(),
+                            staged.expectedSchemaId(),
+                            staged.expectedSnapshotId(),
+                            staged.candidateTableSchema().id()),
+                    identifier);
+        } catch (Throwable rollbackError) {
+            primaryError.addSuppressed(rollbackError);
         }
     }
 

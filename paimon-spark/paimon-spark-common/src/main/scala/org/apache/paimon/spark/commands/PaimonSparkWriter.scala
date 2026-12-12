@@ -191,6 +191,15 @@ case class PaimonSparkWriter(
       Math.max(defaultParallelism, numShufflePartitions)
     }
 
+    val completedTaskResults =
+      sparkSession.sparkContext.collectionAccumulator[WriteTaskResult](
+        "paimonCompletedWriteTaskResults")
+
+    def recordTaskCommit[T <: WriteTaskResult](result: T): T = {
+      completedTaskResults.add(result)
+      result
+    }
+
     def writeWithoutBucket(dataFrame: DataFrame) = {
       dataFrame.mapPartitions {
         iter =>
@@ -198,7 +207,7 @@ case class PaimonSparkWriter(
             val write = newWrite()
             try {
               iter.foreach(row => write.write(row))
-              Iterator.apply(write.commit)
+              Iterator.apply(recordTaskCommit(write.commit))
             } finally {
               write.close()
             }
@@ -213,7 +222,7 @@ case class PaimonSparkWriter(
             val write = newWrite()
             try {
               iter.foreach(row => write.write(row, row.getInt(bucketColIdx)))
-              Iterator.apply(write.commit)
+              Iterator.apply(recordTaskCommit(write.commit))
             } finally {
               write.close()
             }
@@ -241,7 +250,7 @@ case class PaimonSparkWriter(
             val write = newWrite()
             try {
               iter.foreach(row => write.write(row, assigner.apply(row)))
-              Iterator.apply(write.commit)
+              Iterator.apply(recordTaskCommit(write.commit))
             } finally {
               write.close()
             }
@@ -397,7 +406,34 @@ case class PaimonSparkWriter(
         throw new UnsupportedOperationException(s"Spark doesn't support $bucketMode mode.")
     }
 
-    val taskResults = written.collect().toSeq
+    val taskResults =
+      try {
+        written.collect().toSeq
+      } catch {
+        case e: Throwable =>
+          val partialMessages =
+            try {
+              WriteTaskResult.merge(completedTaskResults.value.asScala.toSeq)
+            } catch {
+              case _: Throwable => Seq.empty[CommitMessage]
+            }
+          if (partialMessages.nonEmpty) {
+            val tableCommit = activeWriteBuilder.newCommit()
+            try {
+              tableCommit.abort(partialMessages.asJava)
+            } catch {
+              case abortErr: Throwable =>
+                logWarning("Failed to abort partial write task files after failure.", abortErr)
+            } finally {
+              try {
+                tableCommit.close()
+              } catch {
+                case _: Throwable =>
+              }
+            }
+          }
+          throw e
+      }
     if (postponeBatchWriteFixedBucket && directPostponeWriteBuilder == null) {
       stagedSparkSession = sparkSession
     }

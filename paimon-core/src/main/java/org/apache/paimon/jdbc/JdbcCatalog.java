@@ -43,6 +43,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
@@ -60,6 +61,8 @@ import org.apache.paimon.shade.guava30.com.google.common.util.concurrent.Striped
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.sql.DatabaseMetaData;
@@ -739,6 +742,76 @@ public class JdbcCatalog extends AbstractCatalog {
             throw e;
         } catch (Exception e) {
             throw new RuntimeException("Failed to alter table " + identifier.getFullName(), e);
+        }
+    }
+
+    @Override
+    protected <T> T runWithTableLock(
+            Identifier identifier,
+            @Nullable String tableUuid,
+            @Nullable String commitUser,
+            Options tableOptions,
+            LockScopedCallable<T> callable)
+            throws Exception {
+        java.util.concurrent.locks.Lock localLock = LOCAL_LOCKS.get(lockKey(identifier));
+        localLock.lock();
+        try {
+            return super.runWithTableLock(
+                    identifier, tableUuid, commitUser, tableOptions, callable);
+        } finally {
+            localLock.unlock();
+        }
+    }
+
+    @Nullable
+    @Override
+    protected Object beforeReplaceUnderLock(Identifier identifier, FileStoreTable currentTable) {
+        assertMainBranch(identifier);
+        return null;
+    }
+
+    @Override
+    protected void syncReplacedCatalogMetadataUnderLock(
+            Identifier identifier,
+            FileStoreTable currentTable,
+            long newSchemaId,
+            @Nullable Object preReplaceCatalogState) {
+        if (!syncTableProperties()) {
+            return;
+        }
+        try {
+            TableSchema updatedSchema = currentTable.schemaManager().schema(newSchemaId);
+            JdbcUtils.replaceTableProperties(
+                    connections,
+                    catalogKey,
+                    identifier.getDatabaseName(),
+                    identifier.getTableName(),
+                    collectTableProperties(updatedSchema));
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to replace table " + identifier.getFullName(), e);
+        }
+    }
+
+    @Override
+    protected void rollbackReplacedCatalogMetadataUnderLock(
+            Identifier identifier,
+            FileStoreTable currentTable,
+            TableSchema preReplaceSchema,
+            @Nullable Object preReplaceCatalogState,
+            Throwable primaryError) {
+        if (!syncTableProperties()) {
+            return;
+        }
+        try {
+            TableSchema onDiskSchema = currentTable.schemaManager().schema(preReplaceSchema.id());
+            JdbcUtils.replaceTableProperties(
+                    connections,
+                    catalogKey,
+                    identifier.getDatabaseName(),
+                    identifier.getTableName(),
+                    collectTableProperties(onDiskSchema));
+        } catch (Throwable rollbackError) {
+            primaryError.addSuppressed(rollbackError);
         }
     }
 

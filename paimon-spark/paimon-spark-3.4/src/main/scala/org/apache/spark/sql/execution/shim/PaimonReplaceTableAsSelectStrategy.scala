@@ -81,7 +81,15 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession)
         (writeOptions + (PaimonWriteOptions.OPERATION_OPTION -> operation.name())).asJava)
       val pinnedQuery =
         pinSnapshotInQuery(catalog, ident, analyzedQuery.get)
-      if (canAtomicReplace(catalog, ident, qualifiedSpec, parts)) {
+      if (
+        canAtomicReplace(
+          spark,
+          catalog,
+          ident,
+          qualifiedSpec,
+          parts,
+          analyzedQuery.get.output.map(_.name))
+      ) {
         PaimonTableAsSelectWriteExec.prepare(
           AtomicReplaceTableAsSelectExec(
             catalog.asInstanceOf[StagingTableCatalog],
@@ -137,7 +145,9 @@ case class PaimonReplaceTableStrategy(spark: SparkSession)
           catalog,
           ident)
       val qualifiedSpec = qualifyTableSpec(tableSpec, Map.empty)
-      if (canAtomicReplace(catalog, ident, qualifiedSpec, parts)) {
+      if (
+        canAtomicReplace(spark, catalog, ident, qualifiedSpec, parts, columns.map(_.name()).toSeq)
+      ) {
         SparkShimLoader.shim.createAtomicReplaceTableExec(
           catalog.asInstanceOf[StagingTableCatalog],
           ident,

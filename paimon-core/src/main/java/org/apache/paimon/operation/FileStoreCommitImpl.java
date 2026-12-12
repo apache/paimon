@@ -108,6 +108,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -200,6 +201,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     private long lastCommittedSnapshotId = -1L;
     private long lastCommittedSchemaId = -1L;
     @Nullable private Snapshot.Operation operation;
+    private boolean checkExpectedLatestSnapshot = false;
+    @Nullable private Long expectedLatestSnapshotId = null;
     @Nullable private IOManager ioManager;
 
     public FileStoreCommitImpl(
@@ -328,6 +331,13 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     @Override
     public FileStoreCommit withOperation(Snapshot.Operation operation) {
         this.operation = operation;
+        return this;
+    }
+
+    @Override
+    public FileStoreCommit withExpectedLatestSnapshot(@Nullable Long expectedSnapshotId) {
+        this.checkExpectedLatestSnapshot = true;
+        this.expectedLatestSnapshotId = expectedSnapshotId;
         return this;
     }
 
@@ -1414,8 +1424,20 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         && snapshot.commitKind() == commitKind) {
                     lastCommittedSnapshotId = snapshot.id();
                     lastCommittedSchemaId = snapshot.schemaId();
+                    checkExpectedLatestSnapshot = false;
+                    expectedLatestSnapshotId = null;
                     return new SuccessCommitResult();
                 }
+            }
+        }
+
+        if (checkExpectedLatestSnapshot) {
+            Long actualSnapshotId = latestSnapshot == null ? null : latestSnapshot.id();
+            if (!Objects.equals(actualSnapshotId, expectedLatestSnapshotId)) {
+                throw new ConcurrentModificationException(
+                        String.format(
+                                "Concurrent snapshot modification detected on table %s (expected=%s, actual=%s).",
+                                tableName, expectedLatestSnapshotId, actualSnapshotId));
             }
         }
 
@@ -1811,6 +1833,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         snapshotConflictChecker.onCommitSuccess(newSnapshotId);
         lastCommittedSnapshotId = newSnapshotId;
         lastCommittedSchemaId = newSnapshot.schemaId();
+        checkExpectedLatestSnapshot = false;
+        expectedLatestSnapshotId = null;
         CommitCallback.Context context =
                 new CommitCallback.Context(
                         finalBaseFiles, finalDeltaFiles, indexFiles, newSnapshot, identifier);

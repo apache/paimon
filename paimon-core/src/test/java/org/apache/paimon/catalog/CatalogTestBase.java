@@ -1422,6 +1422,117 @@ public abstract class CatalogTestBase {
     }
 
     @Test
+    public void testStagedReplacePreconditionsAndNoEarlyMutation() throws Exception {
+        if (!supportsReplaceTable() || !catalog.supportsStagedReplace()) {
+            return;
+        }
+        catalog.createDatabase("staged_replace_db", true);
+        Identifier identifier = Identifier.create("staged_replace_db", "t");
+
+        Schema initialSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("data", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option("bucket", "2")
+                        .build();
+        catalog.createTable(identifier, initialSchema, false);
+
+        FileStoreTable initialTable = (FileStoreTable) catalog.getTable(identifier);
+        BatchWriteBuilder writeBuilder = initialTable.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(1, BinaryString.fromString("v1")));
+            commit.commit(write.prepareCommit());
+        }
+
+        // Pre-execution schema validation must reject invalid schema without truncating or mutating
+        Schema invalidSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .option("bucket", "2")
+                        .build();
+        assertThatThrownBy(() -> catalog.prepareStagedReplace(identifier, invalidSchema))
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, invalidSchema, false))
+                .isInstanceOf(RuntimeException.class);
+        FileStoreTable afterInvalid = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(afterInvalid.schema().id()).isEqualTo(0L);
+        assertThat(afterInvalid.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+
+        Schema newSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option("bucket", "4")
+                        .build();
+
+        // Preparing staged replace must not truncate or commit a new schema on the live table
+        StagedTableReplace staged1 = catalog.prepareStagedReplace(identifier, newSchema).get();
+        FileStoreTable stillUntouched = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(stillUntouched.schema().id()).isEqualTo(0L);
+        assertThat(stillUntouched.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+        assertThat(stillUntouched.options()).containsEntry("bucket", "2");
+
+        // Concurrent snapshot commit causes commitStagedReplace to fail without overwriting data
+        BatchWriteBuilder concurrentWriteBuilder = stillUntouched.newBatchWriteBuilder();
+        try (BatchTableWrite write = concurrentWriteBuilder.newWrite();
+                BatchTableCommit commit = concurrentWriteBuilder.newCommit()) {
+            write.write(GenericRow.of(2, BinaryString.fromString("v2")));
+            commit.commit(write.prepareCommit());
+        }
+        assertThatExceptionOfType(java.util.ConcurrentModificationException.class)
+                .isThrownBy(() -> catalog.commitStagedReplace(identifier, staged1));
+        FileStoreTable afterSnapshotConflict = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(afterSnapshotConflict.schema().id()).isEqualTo(0L);
+        assertThat(afterSnapshotConflict.snapshotManager().latestSnapshotId()).isEqualTo(2L);
+
+        // Concurrent schema change causes commitStagedReplace to fail without mutating table
+        StagedTableReplace staged2 = catalog.prepareStagedReplace(identifier, newSchema).get();
+        catalog.alterTable(identifier, SchemaChange.setOption("custom.opt", "true"), false);
+        assertThatExceptionOfType(java.util.ConcurrentModificationException.class)
+                .isThrownBy(() -> catalog.commitStagedReplace(identifier, staged2));
+        FileStoreTable afterSchemaConflict = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(afterSchemaConflict.schema().id()).isEqualTo(1L);
+        assertThat(afterSchemaConflict.options()).containsEntry("custom.opt", "true");
+        assertThat(afterSchemaConflict.snapshotManager().latestSnapshotId()).isEqualTo(2L);
+
+        // Clean staged replace commits schema + TRUNCATE snapshot atomically when preconditions
+        // hold
+        StagedTableReplace staged3 = catalog.prepareStagedReplace(identifier, newSchema).get();
+        catalog.commitStagedReplace(identifier, staged3);
+        FileStoreTable replaced = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(replaced.schema().id()).isEqualTo(2L);
+        assertThat(replaced.options()).containsEntry("bucket", "4");
+        assertThat(replaced.snapshotManager().latestSnapshotId()).isEqualTo(3L);
+
+        // Empty-table staged replace (expectedSnapshotId == null) skips TRUNCATE and rejects
+        // concurrent initial writes
+        Identifier emptyIdent = Identifier.create("staged_replace_db", "empty_t");
+        catalog.createTable(emptyIdent, initialSchema, false);
+        StagedTableReplace stagedEmpty = catalog.prepareStagedReplace(emptyIdent, newSchema).get();
+        assertThat(stagedEmpty.expectedSnapshotId()).isNull();
+        catalog.commitStagedReplace(emptyIdent, stagedEmpty);
+        FileStoreTable emptyReplaced = (FileStoreTable) catalog.getTable(emptyIdent);
+        assertThat(emptyReplaced.schema().id()).isEqualTo(1L);
+        assertThat(emptyReplaced.snapshotManager().latestSnapshotId()).isNull();
+
+        StagedTableReplace stagedEmptyConflict =
+                catalog.prepareStagedReplace(emptyIdent, initialSchema).get();
+        BatchWriteBuilder emptyWb = emptyReplaced.newBatchWriteBuilder();
+        try (BatchTableWrite write = emptyWb.newWrite();
+                BatchTableCommit commit = emptyWb.newCommit()) {
+            write.write(GenericRow.of(10, BinaryString.fromString("concurrent_first")));
+            commit.commit(write.prepareCommit());
+        }
+        assertThatExceptionOfType(java.util.ConcurrentModificationException.class)
+                .isThrownBy(() -> catalog.commitStagedReplace(emptyIdent, stagedEmptyConflict));
+        assertThat(((FileStoreTable) catalog.getTable(emptyIdent)).schema().id()).isEqualTo(1L);
+    }
+
+    @Test
     public void testView() throws Exception {
         if (!supportsView()) {
             return;
