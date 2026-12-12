@@ -258,7 +258,7 @@ public class SortBufferWriteBuffer implements WriteBuffer {
             this.rawConsumer = rawConsumer;
             this.kvIter = kvIter;
             this.keyComparator = keyComparator;
-            this.mergeFunctionWrapper = new ReducerMergeFunctionWrapper(mergeFunction);
+            this.mergeFunctionWrapper = new ReducerMergeFunctionWrapper(mergeFunction, true);
             this.requireCopy = mergeFunction.requireCopy();
 
             int totalFieldCount = keyType.getFieldCount() + 2 + valueType.getFieldCount();
