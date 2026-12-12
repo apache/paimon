@@ -722,8 +722,17 @@ case class MergeIntoPaimonDataEvolutionTable(
 
     val sourceDss = persistSourceDss.getOrElse(createDataset(sparkSession, sourceTable))
 
+    // Candidate splits with deletion vectors can hide deleted _ROW_IDs inside physical file
+    // ranges; keep the newly admitted compound conditions on the target-join pruning path so
+    // unmatched partitions with deletion vectors are not pulled into partial-column rewrites.
+    val hasDeletionFiles = tableSplits.exists {
+      split =>
+        split.deletionFiles().isPresent &&
+        split.deletionFiles().get().asScala.exists(_ != null)
+    }
+
     val firstRowIdsTouched = extractSourceRowIdMapping match {
-      case Some((sourceRowIdAttr, sourceFilter)) =>
+      case Some((sourceRowIdAttr, sourceFilter)) if !(sourceFilter.isDefined && hasDeletionFiles) =>
         // Shortcut: Directly get _FIRST_ROW_IDs from the source table after source-only pruning.
         val filteredSourceDss =
           sourceFilter.map(f => sourceDss.filter(toColumn(f))).getOrElse(sourceDss)
@@ -735,7 +744,7 @@ case class MergeIntoPaimonDataEvolutionTable(
           firstRowIdToBlobFirstRowIds,
           toColumn(sourceRowIdAttr)).toSet
 
-      case None =>
+      case _ =>
         // Perform the full join to find related _FIRST_ROW_IDs.
         val targetPlan =
           if (runtimePruned) createNewScanPlan(tableSplits, targetRelation)

@@ -243,4 +243,60 @@ class DataEvolutionMergeCompoundRowIdPruningTest extends PaimonSparkTestBase {
         Seq(Row(0, 7777), Row(160, 7777)))
     }
   }
+
+  Seq("THROW_ERROR", "DROP_PARTITION_INDEX").foreach {
+    action =>
+      test(
+        s"Data Evolution MERGE INTO compound _ROW_ID with deletion vectors falls back and retains global index under $action") {
+        withTable("t", "s") {
+          sql(s"""CREATE TABLE t (id INT, val INT, pt STRING) TBLPROPERTIES (
+                 |  'bucket'='-1',
+                 |  'row-tracking.enabled'='true',
+                 |  'data-evolution.enabled'='true',
+                 |  'deletion-vectors.enabled'='true',
+                 |  'global-index.column-update-action'='$action'
+                 |) PARTITIONED BY (pt)""".stripMargin)
+
+          spark
+            .range(0, 100)
+            .selectExpr("CAST(id AS INT) AS id", "CAST(id AS INT) AS val", "'p0' AS pt")
+            .writeTo("t")
+            .append()
+          spark
+            .range(100, 200)
+            .selectExpr("CAST(id AS INT) AS id", "CAST(id AS INT) AS val", "'p1' AS pt")
+            .writeTo("t")
+            .append()
+
+          sql("DELETE FROM t WHERE _ROW_ID = 5")
+          sql(
+            "CALL sys.create_global_index(table => 'test.t', index_column => 'val', " +
+              "index_type => 'btree', partitions => 'pt=\"p0\"')")
+
+          val indexesBefore =
+            sql("SELECT index_type, file_name FROM `t$table_indexes` WHERE index_type = 'btree'")
+              .collect()
+              .toSeq
+          assert(indexesBefore.nonEmpty)
+
+          sql("CREATE TABLE s (rid BIGINT, val INT, op STRING)")
+          sql("INSERT INTO s VALUES (5L, 888, 'update'), (105L, 999, 'update')")
+
+          executeAndAssertPruningPath(expectShortcut = false) {
+            sql("""MERGE INTO t
+                  |USING s
+                  |ON s.rid = t._ROW_ID AND s.op = 'update'
+                  |WHEN MATCHED THEN UPDATE SET val = s.val
+                  |""".stripMargin)
+          }
+
+          checkAnswer(
+            sql("SELECT index_type, file_name FROM `t$table_indexes` WHERE index_type = 'btree'"),
+            indexesBefore)
+          checkAnswer(sql("SELECT val FROM t WHERE id = 105"), Seq(Row(999)))
+          checkAnswer(sql("SELECT count(*) FROM t WHERE id = 5"), Seq(Row(0)))
+          checkAnswer(sql("SELECT count(*) FROM t"), Seq(Row(199)))
+        }
+      }
+  }
 }
