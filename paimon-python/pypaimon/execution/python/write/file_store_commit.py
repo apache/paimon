@@ -379,8 +379,7 @@ class FileStoreCommit:
                     lease = self.snapshot_commit.new_commit_lease(self.commit_user)
                     # A busy lease consumes the same retry budget as a failed CAS.
                     # Keep the previous result for duplicate detection after acquisition.
-                    remaining_lease_budget()
-                    if not lease.acquire():
+                    if not lease.acquire(remaining_lease_budget()):
                         if retry_count >= self.commit_max_retries:
                             raise TimeoutError("Retry limit reached acquiring REST commit lease for {}".format(
                                 self.table.identifier)) from uncertain_commit_exception

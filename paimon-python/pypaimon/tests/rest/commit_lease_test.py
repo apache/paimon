@@ -49,7 +49,7 @@ def test_commit_lock_wire_format():
             '{"acquired":true,"commitUser":"writer","leaseMillis":60000,"expiresAtMillis":123}',
             response) == CommitLockResponse(True, 'writer', 60000)
     api.release_commit_lock(identifier, 'uuid', 'writer')
-    api.client.post.assert_called_once_with(path + '/release', request, auth)
+    api.client.post_with_response_type.assert_called_with(path + '/release', request, None, auth, deadline=None)
 
 
 @pytest.fixture
@@ -158,7 +158,7 @@ def test_renewal_and_release():
     api = Mock()
     renewed = threading.Event()
 
-    def acquire(*args, renew=False):
+    def acquire(*args, renew=False, **kwargs):
         if renew:
             renewed.set()
         return CommitLockResponse(True, 'writer', 600)
@@ -196,15 +196,15 @@ def test_invalid_grant_is_released(table):
     with pytest.raises(RuntimeError, match='Invalid REST commit lease'):
         publish(table, catalog)
     assert catalog.commit_snapshot.call_count == 1
-    catalog.rest_api.release_commit_lock.assert_called_once_with(
-        *catalog.rest_api.acquire_commit_lock.call_args[0])
+    catalog.rest_api.release_commit_lock.assert_called_once()
+    assert catalog.rest_api.release_commit_lock.call_args[0] == catalog.rest_api.acquire_commit_lock.call_args[0]
 
 
 def test_lost_lease_prevents_publication(table):
     catalog = Mock()
     catalog.commit_snapshot.return_value = False
     catalog.rest_api.acquire_commit_lock.side_effect = (
-        lambda identifier, uuid, user: CommitLockResponse(True, user, 60000))
+        lambda identifier, uuid, user, **kwargs: CommitLockResponse(True, user, 60000))
     with patch.object(RESTCommitLease, 'check_valid', side_effect=[None, RuntimeError('expired')]):
         with pytest.raises(RuntimeError, match='expired'):
             publish(table, catalog)
@@ -222,7 +222,7 @@ def test_uncertain_publication_is_not_repeated(table):
 
     catalog.commit_snapshot.side_effect = publish_then_disconnect
     catalog.rest_api.acquire_commit_lock.side_effect = (
-        lambda identifier, uuid, user: CommitLockResponse(True, user, 60000))
+        lambda identifier, uuid, user, **kwargs: CommitLockResponse(True, user, 60000))
     catalog.rest_api.release_commit_lock.side_effect = OSError('release failed')
     publish(table, catalog)
     assert catalog.commit_snapshot.call_count == 1
@@ -249,7 +249,7 @@ def test_grant_after_commit_timeout_is_released(table):
     catalog.commit_snapshot.return_value = False
     clock = Mock(return_value=100.0)
 
-    def delayed_grant(identifier, uuid, user):
+    def delayed_grant(identifier, uuid, user, **kwargs):
         clock.return_value += 2
         return CommitLockResponse(True, user, 60000)
 
@@ -269,7 +269,7 @@ def test_close_does_not_wait_for_stalled_renewal():
     resume = threading.Event()
     released = threading.Event()
 
-    def acquire(*args, renew=False):
+    def acquire(*args, renew=False, **kwargs):
         if renew:
             renewing.set()
             resume.wait(5)
@@ -301,7 +301,7 @@ def test_rewrite_preserves_lease_requirement(table, failed_cas):
 
     catalog = Mock()
     catalog.rest_api.acquire_commit_lock.side_effect = (
-        lambda identifier, uuid, user: CommitLockResponse(True, user, 60000))
+        lambda identifier, uuid, user, **kwargs: CommitLockResponse(True, user, 60000))
     snapshot = CatalogSnapshotCommit(catalog, Identifier('default', 't'), 'uuid')
     commit = FileStoreCommit(snapshot, table, 'writer')
     latest = Mock(id=7)
@@ -329,7 +329,7 @@ def test_release_before_callback(table, response_lost):
             raise OSError('response lost')
         return bool(events)
 
-    def acquire(identifier, uuid, user):
+    def acquire(identifier, uuid, user, **kwargs):
         events.append('acquire')
         return CommitLockResponse(True, user, 60000)
 
@@ -350,7 +350,7 @@ def test_busy_lease_limits_backoff_to_remaining_budget(table, elapsed):
         timer.time.return_value = 100.0
         timer.monotonic.return_value = 100.0
 
-        def busy(*args):
+        def busy(*args, **kwargs):
             timer.monotonic.return_value = 100.0 + elapsed
             return CommitLockResponse(False)
 
@@ -364,3 +364,77 @@ def test_busy_lease_limits_backoff_to_remaining_budget(table, elapsed):
         waits = [args[0] for args, _ in timer.sleep.call_args_list][1:]
         assert sum(waits) <= max(0, 1 - elapsed) + 1e-9
         catalog.rest_api.acquire_commit_lock.assert_called_once()
+
+
+@pytest.mark.parametrize('value', ['false', '0', 'true', 0, 1, None])
+def test_malformed_acquired_flag(value):
+    api = Mock()
+    grant = JSON.from_json(json.dumps({
+        'acquired': value, 'commitUser': 'writer', 'leaseMillis': 60000,
+    }), CommitLockResponse)
+    api.acquire_commit_lock.return_value = grant
+    lease = RESTCommitLease(api, 't', 'uuid', 'writer')
+    try:
+        with pytest.raises(RuntimeError, match='Invalid REST commit lease'):
+            lease.acquire()
+    finally:
+        lease.close()
+
+
+def test_renewal_rejects_string_false():
+    api = Mock()
+    api.acquire_commit_lock.side_effect = [
+        CommitLockResponse(True, 'writer', 300), CommitLockResponse('false', 'writer', 300)]
+    lease = RESTCommitLease(api, 't', 'uuid', 'writer')
+    assert lease.acquire()
+    try:
+        lease._worker.join(timeout=1)
+        with pytest.raises(RuntimeError, match='renewal failed') as error:
+            lease.check_valid()
+        assert 'Invalid REST commit lease' in str(error.value.__cause__)
+    finally:
+        lease.close()
+
+
+def test_slow_acquire_respects_commit_timeout(table):
+    import time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from pypaimon.api.client import HttpClient
+
+    requested = threading.Event()
+    resume = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path.endswith('/commit-lock'):
+                requested.set()
+                resume.wait(1.5)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"acquired":false}')
+            except OSError:
+                pass  # The client timed out before the server responded.
+
+    with HTTPServer(('127.0.0.1', 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        api = RESTApi.__new__(RESTApi)
+        api.client = HttpClient('http://127.0.0.1:{}'.format(server.server_port))
+        api.client.session.trust_env = False
+        api.resource_paths = ResourcePaths('warehouse')
+        api.rest_auth_function = lambda params: {}
+        catalog = Mock(rest_api=api)
+        catalog.commit_snapshot.return_value = False
+        try:
+            start = time.monotonic()
+            with pytest.raises(TimeoutError, match='Timed out acquiring'):
+                publish(table.copy({'commit.timeout': '100 ms'}), catalog)
+            assert requested.is_set()
+            assert time.monotonic() - start < 1
+            assert catalog.commit_snapshot.call_count == 1
+        finally:
+            resume.set()
+            server.shutdown()
+            worker.join(timeout=3)
+            api.client.session.close()

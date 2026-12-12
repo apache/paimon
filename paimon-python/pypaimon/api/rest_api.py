@@ -378,15 +378,18 @@ class RESTApi:
         )
 
     def acquire_commit_lock(self, identifier: Identifier, table_uuid: str,
-                            commit_user: str, *, renew: bool = False) -> CommitLockResponse:
+                            commit_user: str, *, renew: bool = False,
+                            deadline: Optional[float] = None) -> CommitLockResponse:
         path = self.resource_paths.table(*self.__validate_identifier(identifier)) + "/commit-lock"
         return self.client.post_with_response_type(
             path + "/renew" if renew else path, CommitLockRequest(table_uuid, commit_user),
-            CommitLockResponse, self.rest_auth_function)
+            CommitLockResponse, self.rest_auth_function, deadline=deadline)
 
-    def release_commit_lock(self, identifier: Identifier, table_uuid: str, commit_user: str):
+    def release_commit_lock(self, identifier: Identifier, table_uuid: str, commit_user: str,
+                            *, deadline: Optional[float] = None):
         path = self.resource_paths.table(*self.__validate_identifier(identifier)) + "/commit-lock/release"
-        self.client.post(path, CommitLockRequest(table_uuid, commit_user), self.rest_auth_function)
+        self.client.post_with_response_type(
+            path, CommitLockRequest(table_uuid, commit_user), None, self.rest_auth_function, deadline=deadline)
 
     def commit_snapshot(
             self,

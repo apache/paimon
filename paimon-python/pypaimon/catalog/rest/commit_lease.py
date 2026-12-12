@@ -18,6 +18,7 @@
 import logging
 import threading
 import time
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -36,11 +37,13 @@ class RESTCommitLease:
         self._worker = None
         self._failure = None
 
-    def acquire(self) -> bool:
+    def acquire(self, timeout_seconds: Optional[float] = None) -> bool:
         started = time.monotonic()
+        deadline = None if timeout_seconds is None else started + timeout_seconds
         try:
-            grant = self.api.acquire_commit_lock(self.identifier, self.table_uuid, self.commit_user)
-            if not grant.acquired:
+            grant = self.api.acquire_commit_lock(
+                self.identifier, self.table_uuid, self.commit_user, deadline=deadline)
+            if grant.acquired is False:
                 return False
             self._validate(grant)
             self._duration = grant.lease_millis / 1000
@@ -50,14 +53,17 @@ class RESTCommitLease:
             worker.start()
             self._worker = worker
             return True
-        except BaseException:
+        except BaseException as exc:
             # The server may have granted the lease even if the response was lost.
-            self.close()
+            expired = deadline is not None and time.monotonic() >= deadline
+            self.close(deadline)
+            if expired and isinstance(exc, Exception):
+                raise TimeoutError("Timed out acquiring REST commit lease for {}".format(self.identifier)) from exc
             raise
 
     def _validate(self, grant):
-        if (not grant.acquired or grant.commit_user != self.commit_user
-                or grant.lease_millis <= 0):
+        if (grant.acquired is not True or grant.commit_user != self.commit_user
+                or type(grant.lease_millis) is not int or grant.lease_millis <= 0):
             raise RuntimeError("Invalid REST commit lease grant.")
 
     def _renew(self):
@@ -82,14 +88,19 @@ class RESTCommitLease:
         if time.monotonic() >= self._deadline:
             raise RuntimeError("REST commit lease expired.")
 
-    def close(self):
+    def close(self, deadline: Optional[float] = None):
         if self._stop.is_set():
             return
         self._stop.set()
         # Do not join a daemon blocked in a renewal RPC. Release immediately.
         # Renewal only extends an existing lease and cannot acquire a new one.
         try:
-            self.api.release_commit_lock(self.identifier, self.table_uuid, self.commit_user)
+            if deadline is None:
+                self.api.release_commit_lock(self.identifier, self.table_uuid, self.commit_user)
+            else:
+                # Allow one short best-effort cleanup after a lost acquire response.
+                self.api.release_commit_lock(self.identifier, self.table_uuid, self.commit_user,
+                                             deadline=max(deadline, time.monotonic() + 0.01))
         except Exception:
             # A release failure must not turn a published snapshot into a retry.
             logger.warning("Failed to release REST commit lease for %s", self.identifier, exc_info=True)

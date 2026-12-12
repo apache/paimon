@@ -27,6 +27,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3 import Retry
 from urllib3.exceptions import InvalidHeader, ProtocolError, ReadTimeoutError
+from urllib3.util import Timeout
 
 from pypaimon.api.api_response import ErrorResponse
 from pypaimon.api.rest_exception import (AlreadyExistsException,
@@ -199,7 +200,8 @@ class RESTClient(ABC):
     def post_with_response_type(self, path: str, body: RESTRequest, response_type: Optional[Type[T]],
                                 rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
                                 *, preserve_encoded_dots: bool = False,
-                                expected_status: Optional[int] = None) -> T:
+                                expected_status: Optional[int] = None,
+                                deadline: Optional[float] = None) -> T:
         pass
 
     @abstractmethod
@@ -339,7 +341,8 @@ class HttpClient(RESTClient):
     def post_with_response_type(self, path: str, body: RESTRequest, response_type: Optional[Type[T]],
                                 rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
                                 *, preserve_encoded_dots: bool = False,
-                                expected_status: Optional[int] = None) -> T:
+                                expected_status: Optional[int] = None,
+                                deadline: Optional[float] = None) -> T:
         try:
             body_str = JSON.to_json(body)
             auth_headers = _get_headers(path, "POST", None, body_str, rest_auth_function)
@@ -349,7 +352,7 @@ class HttpClient(RESTClient):
             return self._execute_request("POST", url, data=body_str, headers=auth_headers,
                                          response_type=response_type,
                                          encoded_dot_path=path if preserve_encoded_dots else None,
-                                         expected_status=expected_status)
+                                         expected_status=expected_status, deadline=deadline)
         except RESTException as e:
             raise e
         except Exception as e:
@@ -412,7 +415,8 @@ class HttpClient(RESTClient):
                          response_type: Optional[Type[T]] = None,
                          encoded_dot_path: Optional[str] = None,
                          expected_status: Optional[int] = None,
-                         headers_factory: Optional[Callable[[], Dict[str, str]]] = None) -> T:
+                         headers_factory: Optional[Callable[[], Dict[str, str]]] = None,
+                         *, deadline: Optional[float] = None) -> T:
         try:
             start_time = int(time.time() * 1_000_000_000)
             payload = data.encode('utf-8') if data else None
@@ -436,6 +440,14 @@ class HttpClient(RESTClient):
                 last_error = None
                 retry_count, retry_limit = attempt + 1, retries
                 try:
+                    timeout = self._timeout
+                    if deadline is not None:
+                        # Count signing and connection time against this request's
+                        # monotonic budget without changing the shared session.
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("REST request deadline exceeded")
+                        timeout = Timeout(total=remaining, connect=self._timeout[0], read=self._timeout[1])
                     if encoded_dot_segments:
                         prepared = self.session.prepare_request(
                             requests.Request(method, url, headers=headers, data=payload))
@@ -448,11 +460,11 @@ class HttpClient(RESTClient):
                         prepared.url = prepared_url._replace(path='/'.join(segments)).geturl()
                         settings = self.session.merge_environment_settings(
                             prepared.url, {}, method == "GET", None, None)
-                        response = self.session.send(prepared, timeout=self._timeout,
+                        response = self.session.send(prepared, timeout=timeout,
                                                      allow_redirects=allow_redirects, **settings)
                     else:
                         response = self.session.request(method=method, url=url, data=payload, headers=headers,
-                                                        timeout=self._timeout, allow_redirects=allow_redirects,
+                                                        timeout=timeout, allow_redirects=allow_redirects,
                                                         stream=method == "GET")
                     if method == "GET":
                         # urllib3 1.x otherwise accepts a truncated Content-Length body.
