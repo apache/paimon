@@ -21,6 +21,7 @@ package org.apache.paimon.operation;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.operation.DataEvolutionSplitRead.VectorStoreBunchKey;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
@@ -58,8 +59,11 @@ class DataEvolutionVectorReadPlanner {
         Set<Integer> readIds =
                 readType.getFields().stream().map(DataField::id).collect(Collectors.toSet());
         boolean vectorOnly = files.stream().allMatch(file -> isVectorStoreFile(file.fileName()));
+        boolean readVectorSequence =
+                vectorOnly && readIds.contains(SpecialFields.SEQUENCE_NUMBER.id());
         Map<Integer, VectorStoreBunchKey> fieldGroups = new HashMap<>();
         Set<Integer> vectorReadIds = new HashSet<>();
+        Map<VectorStoreBunchKey, List<DataFileMeta>> filesByKey = new HashMap<>();
         List<Candidate> candidates = new ArrayList<>();
         boolean overlappingGroups = false;
         Range logicalRange = null;
@@ -82,6 +86,7 @@ class DataEvolutionVectorReadPlanner {
                             DataFilePathFactory.formatIdentifier(file.fileName()),
                             file.writeCols(),
                             rowType);
+            filesByKey.computeIfAbsent(key, ignored -> new ArrayList<>()).add(file);
             Set<Integer> fieldIds = new HashSet<>();
             for (DataField field : rowType.getFields()) {
                 // Match historical fields by id: a rename must not create a different provider.
@@ -118,9 +123,20 @@ class DataEvolutionVectorReadPlanner {
                 break;
             }
         }
+        if (vectorOnly && !partialVector) {
+            // When every file is a vector-store file, the sequential path keeps a bunch for every
+            // vector column group, read or not, so each group must cover the range as well.
+            for (List<DataFileMeta> keyFiles : filesByKey.values()) {
+                if (!readsSequentially(keyFiles, logicalRange, rowRanges)) {
+                    partialVector = true;
+                    break;
+                }
+            }
+        }
 
-        // Keep the sequential path for disjoint column groups that each span the whole range.
-        if (!overlappingGroups && !partialVector) {
+        // The sequential path assigns row tracking to the first bunch. A vector-only sequence
+        // projection needs the newest file for each row, even across disjoint column groups.
+        if (!overlappingGroups && !partialVector && !readVectorSequence) {
             return null;
         }
 
@@ -152,7 +168,8 @@ class DataEvolutionVectorReadPlanner {
                 for (Candidate candidate : active) {
                     // Presence in writeCols is what matters. An explicit NULL in the newest
                     // file must overwrite the old value, just like any other partial update.
-                    if (assigned.addAll(candidate.fieldIds)) {
+                    if (assigned.addAll(candidate.fieldIds)
+                            || (readVectorSequence && providers.isEmpty())) {
                         providers.add(candidate.file);
                     }
                     if (assigned.size() == vectorReadIds.size()) {

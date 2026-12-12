@@ -272,7 +272,9 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
 
         List<List<DataFileMeta>> splitByRowId = mergeRangesAndSort(files);
         for (List<DataFileMeta> needMergeFiles : splitByRowId) {
-            if (needMergeFiles.size() == 1 || readRowType.getFields().isEmpty()) {
+            if (needMergeFiles.size() == 1
+                    || (readRowType.getFields().isEmpty()
+                            && firstFileCoversGroup(needMergeFiles))) {
                 // No need to merge fields, just create a single file reader
                 suppliers.add(
                         () -> {
@@ -388,6 +390,22 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         return reader;
     }
 
+    /**
+     * Whether the first file of a group holds every row of it. An empty projection reads only that
+     * file to count rows, which fails to count a group of vector-store files that no single file
+     * spans, so such a group goes through the range planner.
+     */
+    private static boolean firstFileCoversGroup(List<DataFileMeta> files) {
+        if (files.stream().noneMatch(file -> isVectorStoreFile(file.fileName()))
+                || files.stream().anyMatch(file -> !isVectorStoreFile(file.fileName()))) {
+            return true;
+        }
+        Range first = files.get(0).nonNullRowIdRange();
+        return files.stream()
+                .map(DataFileMeta::nonNullRowIdRange)
+                .allMatch(range -> first.from <= range.from && range.to <= first.to);
+    }
+
     private RecordReader<InternalRow> createReader(IndexedSplit indexedSplit) throws IOException {
         DataSplit dataSplit = indexedSplit.dataSplit();
         List<Range> rowRanges = indexedSplit.rowRanges();
@@ -460,7 +478,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
 
         List<FieldBunch> fieldsFiles =
                 splitFieldBunches(
-                        needMergeFiles,
+                        dropUnreadVectorStoreFiles(needMergeFiles, readRowType),
                         file -> {
                             checkArgument(
                                     isBlobFile(file.fileName())
@@ -480,6 +498,43 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                 deletionVector,
                 groupSelection,
                 metadataCache);
+    }
+
+    /**
+     * Vector-store bunches follow the normal file's bunch, which then provides the row-tracking
+     * fields, so a vector-store file without any read field gets no reader. Drop such files when
+     * the group has a normal file: a vector column backfilled for only part of the range would
+     * otherwise fail the row-count check.
+     */
+    private List<DataFileMeta> dropUnreadVectorStoreFiles(
+            List<DataFileMeta> files, RowType readRowType) {
+        boolean hasNormalFile =
+                files.stream()
+                        .anyMatch(
+                                file ->
+                                        !isBlobFile(file.fileName())
+                                                && !isVectorStoreFile(file.fileName()));
+        if (!hasNormalFile) {
+            return files;
+        }
+        Set<Integer> readFieldIds =
+                readRowType.getFields().stream().map(DataField::id).collect(Collectors.toSet());
+        List<DataFileMeta> kept = new ArrayList<>(files.size());
+        for (DataFileMeta file : files) {
+            if (!isVectorStoreFile(file.fileName())) {
+                kept.add(file);
+                continue;
+            }
+            RowType fileType =
+                    schemaFetcher
+                            .apply(file.schemaId())
+                            .dataFileSchema(file.writeCols())
+                            .logicalRowType();
+            if (fileType.getFields().stream().anyMatch(f -> readFieldIds.contains(f.id()))) {
+                kept.add(file);
+            }
+        }
+        return kept;
     }
 
     private RecordReader<InternalRow> createUnionReader(

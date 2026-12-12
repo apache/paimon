@@ -402,22 +402,24 @@ case class MergeIntoPaimonDataEvolutionTable(
       firstRowIds.map(ends)
     }
 
-    val firstRowIdToBlobFirstRowIds: Map[Long, List[Long]] = {
-      val map = new mutable.HashMap[Long, List[Long]]()
-      val files = tableSplits
+    val firstRowIdToDedicatedFirstRowIds: Map[Long, Set[Long]] = {
+      val map = new mutable.HashMap[Long, mutable.Set[Long]]()
+      val files = tableSplits.iterator
         .flatMap(_.dataFiles().asScala)
-        .filter(file => isBlobFile(file.fileName()))
-        .sortBy(f => f.firstRowId())
+        // Blob and vector-store files roll on their own size or are backfilled for part of a
+        // range, so they may start at row ids that are not the first row id of any normal file.
+        .filter {
+          file =>
+            file.firstRowId() != null &&
+            (isBlobFile(file.fileName()) || isVectorStoreFile(file.fileName()))
+        }
 
       for (file <- files) {
         val firstRowId = file.firstRowId().asInstanceOf[Long]
         val firstIdInNormalFile = floorBinarySearch(firstRowIds, firstRowId)
-        map.update(
-          firstIdInNormalFile,
-          map.getOrElseUpdate(firstIdInNormalFile, List.empty[Long]) :+ firstRowId
-        )
+        map.getOrElseUpdate(firstIdInNormalFile, mutable.HashSet.empty[Long]) += firstRowId
       }
-      map.toMap
+      map.iterator.map { case (rangeStart, fileStarts) => rangeStart -> fileStarts.toSet }.toMap
     }
 
     val persistSourceDss: Option[Dataset[Row]] = checkpointedSource.orElse {
@@ -442,7 +444,7 @@ case class MergeIntoPaimonDataEvolutionTable(
         tableSplits,
         firstRowIds,
         rowIdRangeEnds,
-        firstRowIdToBlobFirstRowIds,
+        firstRowIdToDedicatedFirstRowIds,
         persistSourceDss,
         runtimePartitions.isDefined)
       lazy val touchedFileTargetRelation =
@@ -703,7 +705,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       tableSplits: Seq[DataSplit],
       firstRowIds: immutable.IndexedSeq[Long],
       rowIdRangeEnds: immutable.IndexedSeq[Long],
-      firstRowIdToBlobFirstRowIds: Map[Long, List[Long]],
+      firstRowIdToDedicatedFirstRowIds: Map[Long, Set[Long]],
       persistSourceDss: Option[Dataset[Row]],
       runtimePruned: Boolean): Seq[DataSplit] = {
     // Self-Merge shortcut:
@@ -730,7 +732,7 @@ case class MergeIntoPaimonDataEvolutionTable(
           sparkSession,
           firstRowIds,
           rowIdRangeEnds,
-          firstRowIdToBlobFirstRowIds,
+          firstRowIdToDedicatedFirstRowIds,
           toColumn(sourceRowIdAttr)).toSet
 
       case None =>
@@ -744,7 +746,7 @@ case class MergeIntoPaimonDataEvolutionTable(
           sparkSession,
           firstRowIds,
           rowIdRangeEnds,
-          firstRowIdToBlobFirstRowIds,
+          firstRowIdToDedicatedFirstRowIds,
           col("_left." + ROW_ID_NAME)
         ).toSet
     }
@@ -1548,7 +1550,7 @@ case class MergeIntoPaimonDataEvolutionTable(
       sparkSession: SparkSession,
       firstRowIds: immutable.IndexedSeq[Long],
       rowIdRangeEnds: immutable.IndexedSeq[Long],
-      firstRowIdToBlobFirstRowIds: Map[Long, List[Long]],
+      firstRowIdToDedicatedFirstRowIds: Map[Long, Set[Long]],
       rowIdColumn: Column): Array[Long] = {
     import sparkSession.implicits._
     // The column may come straight from the source table, so it can hold row ids that no longer
@@ -1561,15 +1563,10 @@ case class MergeIntoPaimonDataEvolutionTable(
       .filter(col(FIRST_ROW_ID_NAME).isNotNull)
       .distinct()
       .as[Long]
-      .flatMap(
-        f => {
-          if (firstRowIdToBlobFirstRowIds.contains(f)) {
-            firstRowIdToBlobFirstRowIds(f)
-          } else {
-            Seq(f)
-          }
-        })
       .collect()
+      // Keep the range start too, so the range's normal files stay in the touched splits when
+      // all its blob or vector-store files start at later row ids.
+      .flatMap(f => Iterator.single(f) ++ firstRowIdToDedicatedFirstRowIds.getOrElse(f, Set.empty))
   }
 
   private def extractFields(expression: Expression): Seq[AttributeReference] = {
