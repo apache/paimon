@@ -25,6 +25,7 @@ import org.apache.paimon.flink.action.cdc.mysql.MySqlTypeUtils;
 import org.apache.paimon.flink.sink.cdc.CdcSchema;
 import org.apache.paimon.flink.sink.cdc.RichCdcMultiplexRecord;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
@@ -40,12 +41,16 @@ import javax.annotation.Nullable;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import static org.apache.paimon.utils.JsonSerdeUtil.getNodeAs;
 import static org.apache.paimon.utils.JsonSerdeUtil.isNull;
@@ -75,6 +80,12 @@ public class CanalRecordParser extends AbstractJsonRecordParser {
     private static final String OP_INSERT = "INSERT";
     private static final String OP_DELETE = "DELETE";
     private static final String OP_ROW = "ROW";
+    private static final Set<String> BINARY_TYPES =
+            new HashSet<>(
+                    Arrays.asList(
+                            "BINARY", "VARBINARY", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB"));
+
+    private final Set<String> base64EncodedFields = new HashSet<>();
 
     @Override
     protected boolean isDDL() {
@@ -157,6 +168,7 @@ public class CanalRecordParser extends AbstractJsonRecordParser {
         Map<String, Object> recordMap =
                 JsonSerdeUtil.convertValue(record, new TypeReference<Map<String, Object>>() {});
         Map<String, String> rowData = new HashMap<>();
+        base64EncodedFields.clear();
 
         if (originalFieldTypes != null) {
             for (Map.Entry<String, String> e : originalFieldTypes.entrySet()) {
@@ -170,7 +182,17 @@ public class CanalRecordParser extends AbstractJsonRecordParser {
                 schemaBuilder.column(originalName, paimonDataType);
 
                 String fieldValue = Objects.toString(recordMap.get(originalName), null);
-                String newValue = transformValue(fieldValue, typeInfo.f0, originalType);
+                String newValue;
+                if (fieldValue != null && isBinary(typeInfo.f0, paimonDataType)) {
+                    // Canal sends binary values as ISO-8859-1 text, one char per byte.
+                    newValue =
+                            Base64.getEncoder()
+                                    .encodeToString(
+                                            fieldValue.getBytes(StandardCharsets.ISO_8859_1));
+                    base64EncodedFields.add(originalName);
+                } else {
+                    newValue = transformValue(fieldValue, typeInfo.f0, originalType);
+                }
                 rowData.put(originalName, newValue);
             }
         } else {
@@ -182,6 +204,17 @@ public class CanalRecordParser extends AbstractJsonRecordParser {
 
         evalComputedAndMetadataColumns(rowData, schemaBuilder);
         return rowData;
+    }
+
+    @Override
+    protected Set<String> extractBase64EncodedFields() {
+        return base64EncodedFields;
+    }
+
+    private static boolean isBinary(String shortType, DataType paimonDataType) {
+        DataTypeRoot root = paimonDataType.getTypeRoot();
+        return BINARY_TYPES.contains(shortType)
+                && (root == DataTypeRoot.BINARY || root == DataTypeRoot.VARBINARY);
     }
 
     @Override
