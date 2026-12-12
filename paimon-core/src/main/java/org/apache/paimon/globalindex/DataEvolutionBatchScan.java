@@ -495,7 +495,8 @@ public class DataEvolutionBatchScan implements DataTableScan {
         }
         GlobalIndexSearchMode searchMode = table.coreOptions().scalarScanSearchMode();
         if (searchMode == GlobalIndexSearchMode.FAST
-                && hasMixedSpatialDisjunction(indexFilter, false)) {
+                && (hasMixedSpatialDisjunction(indexFilter, false)
+                        || DataEvolutionGlobalIndexScanner.hasArrayFieldPredicate(indexFilter))) {
             return planEager();
         }
 

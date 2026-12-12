@@ -23,6 +23,8 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner.IndexMetaFileGroup;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
+import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
+import org.apache.paimon.globalindex.bitmap.MultiValueIndexFileMeta;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.btree.CompositeBTreePredicate;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
@@ -32,6 +34,7 @@ import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.ArrayFieldTransform;
 import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.FieldRef;
@@ -148,7 +151,10 @@ class GlobalIndexQuery {
             Options options) {
         if (predicate instanceof LeafPredicate) {
             LeafPredicate leaf = GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate);
-            Optional<FieldRef> field = leaf.fieldRefOptional();
+            Optional<FieldRef> field =
+                    leaf.transform() instanceof ArrayFieldTransform
+                            ? Optional.of(((ArrayFieldTransform) leaf.transform()).fieldRef())
+                            : leaf.fieldRefOptional();
             if (!field.isPresent()) {
                 return null;
             }
@@ -351,6 +357,15 @@ class GlobalIndexQuery {
         }
         List<IndexGroup> selectedGroups = new ArrayList<>();
         for (IndexGroup group : fieldGroups) {
+            // A shard built for another child is uncovered, not a declined lookup.
+            if (predicate instanceof LeafPredicate
+                    && ((LeafPredicate) predicate).transform() instanceof ArrayFieldTransform) {
+                ArrayFieldTransform transform =
+                        (ArrayFieldTransform) ((LeafPredicate) predicate).transform();
+                if (!group.coversChild(transform.fieldId())) {
+                    continue;
+                }
+            }
             // Scalar lookups use independent single-field index definitions.
             if (group.extraFields.isEmpty()
                     && (!RTreeGlobalIndexerFactory.IDENTIFIER.equals(group.type)
@@ -753,6 +768,16 @@ class GlobalIndexQuery {
         }
         if (predicate instanceof LeafPredicate) {
             LeafPredicate leaf = (LeafPredicate) predicate;
+            if (leaf.transform() instanceof ArrayFieldTransform) {
+                ArrayFieldTransform transform = (ArrayFieldTransform) leaf.transform();
+                return reader ->
+                        reader.visitArrayField(
+                                transform.fieldRef(),
+                                transform.fieldId(),
+                                leaf.function(),
+                                leaf.literals());
+            }
+
             return reader ->
                     leaf.function().visit(reader, leaf.fieldRefOptional().get(), leaf.literals());
         }
@@ -961,6 +986,20 @@ class GlobalIndexQuery {
 
         private boolean isCompositeBTree() {
             return "btree".equals(type) && !extraFields.isEmpty();
+        }
+
+        private boolean coversChild(int fieldId) {
+            if (!MultiValueGlobalIndexerFactory.IDENTIFIER.equals(type)) {
+                return false;
+            }
+            for (GlobalIndexIOMeta file : files) {
+                int[] ids =
+                        MultiValueIndexFileMeta.deserialize(file.metadata()).indexedChildFieldIds();
+                if (Arrays.binarySearch(ids, fieldId) < 0) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private boolean routed() {

@@ -19,6 +19,7 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.LeafFunction;
 
 import java.util.List;
 import java.util.Optional;
@@ -81,6 +82,12 @@ public class ConstantGlobalIndexReader implements GlobalIndexReader {
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
             FieldRef fieldRef, Object literal) {
+        return result;
+    }
+
+    @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
+            FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
         return result;
     }
 

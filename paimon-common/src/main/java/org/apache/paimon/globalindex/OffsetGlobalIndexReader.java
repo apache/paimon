@@ -22,6 +22,7 @@ import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FullTextSearch;
+import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.utils.Range;
@@ -110,6 +111,13 @@ public class OffsetGlobalIndexReader implements ContainsRefiningGlobalIndexReade
             result = visitContainsConjunctionFallback(fieldRef, literals, localCandidates);
         }
         return result.thenApply(this::applyOffset);
+    }
+
+    @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitArrayField(
+            FieldRef fieldRef, int fieldId, LeafFunction function, List<Object> literals) {
+        return wrapped.visitArrayField(fieldRef, fieldId, function, literals)
+                .thenApply(this::applyOffset);
     }
 
     @Override
