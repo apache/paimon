@@ -20,7 +20,6 @@ package org.apache.paimon.flink.sink;
 
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
-import org.apache.paimon.compact.CompactionExecutionException;
 import org.apache.paimon.options.Options;
 
 import org.apache.flink.streaming.api.environment.CheckpointConfig;
@@ -87,9 +86,8 @@ public class MultiTablesStoreCompactOperatorTest {
             operator.writes = new LinkedHashMap<>();
             operator.writes.put(Identifier.create("db", "first"), first);
             operator.writes.put(Identifier.create("db", "second"), second);
-            CompactionExecutionException failure =
-                    new CompactionExecutionException(
-                            new ExecutionException(new IOException("compaction read failed")));
+            ExecutionException failure =
+                    new ExecutionException(new IOException("compaction read failed"));
             doThrow(failure).doNothing().when(first).close();
 
             assertThatThrownBy(operator::close).isSameAs(failure);

@@ -18,10 +18,8 @@
 
 package org.apache.paimon.flink.sink;
 
-import org.apache.paimon.compact.CompactionExecutionException;
-import org.apache.paimon.flink.utils.CompactionWriteCleanup;
+import org.apache.paimon.flink.utils.TableWriteCleanup;
 import org.apache.paimon.table.FileStoreTable;
-import org.apache.paimon.utils.ExceptionUtils;
 
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.jobgraph.OperatorID;
@@ -35,7 +33,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.Collections;
 import java.util.concurrent.ExecutionException;
 
@@ -51,9 +48,11 @@ class TableWriteOperatorCloseTest {
 
     @ParameterizedTest
     @CsvSource({"false,false", "true,false", "false,true"})
-    void compactionIoFailureOnClose(boolean failing, boolean canceled) throws Exception {
-        CompactionExecutionException failure =
-                compactionFailure(new RuntimeException(new IOException("compaction read failed")));
+    void wrappedConfigurationFailureFollowsTaskState(boolean failing, boolean canceled)
+            throws Exception {
+        Exception failure =
+                new ExecutionException(
+                        new IOException(new IllegalArgumentException("read.batch-size")));
         Throwable thrown = closeWithFailure(failing, canceled, failure);
         if (failing || canceled) {
             assertThat(thrown).isNull();
@@ -63,96 +62,32 @@ class TableWriteOperatorCloseTest {
     }
 
     @Test
-    void multipleCompactionIoFailuresOnClose() throws Exception {
-        CompactionExecutionException failure =
-                compactionFailure(new IOException("first bucket failed"));
-        failure.addSuppressed(compactionFailure(new IOException("second bucket failed")));
+    void writerCloseExceptionDuringFailedTaskIsHandled() throws Exception {
+        Exception failure = new IllegalStateException("writer cleanup failed");
 
         assertThat(closeWithFailure(true, false, failure)).isNull();
     }
 
-    @Test
-    void unrelatedCloseFailureStillPropagates() throws Exception {
-        IOException failure = new IOException("writer cleanup failed");
-
-        assertThat(closeWithFailure(true, false, failure)).isSameAs(failure);
-    }
-
-    @Test
-    void compactionFailureWithUnrelatedCleanupFailureStillPropagates() throws Exception {
-        CompactionExecutionException failure =
-                compactionFailure(new IOException("compaction read failed"));
-        failure.addSuppressed(new IOException("rewriter cleanup failed"));
-
-        assertThat(closeWithFailure(true, false, failure)).isSameAs(failure);
-    }
-
-    @Test
-    void nonIoCompactionFailureStillPropagates() throws Exception {
-        CompactionExecutionException failure =
-                compactionFailure(new IllegalStateException("compaction bug"));
-
-        assertThat(closeWithFailure(true, false, failure)).isSameAs(failure);
-    }
-
-    @Test
-    void compactionErrorStillPropagates() throws Exception {
-        CompactionExecutionException failure =
-                compactionFailure(new AssertionError(new IOException("compaction read failed")));
-
-        assertThat(closeWithFailure(true, false, failure)).isSameAs(failure);
-    }
-
     @ParameterizedTest
-    @CsvSource({"true,false", "false,true"})
-    void errorSuppressedByInnerCauseStillPropagates(boolean failing, boolean canceled)
-            throws Exception {
-        IOException io = new IOException("compaction read failed");
-        io.addSuppressed(new AssertionError("lookup reader close failed"));
-        CompactionExecutionException failure = compactionFailure(new UncheckedIOException(io));
-
-        assertThat(closeWithFailure(failing, canceled, failure)).isSameAs(failure);
-    }
-
-    @ParameterizedTest
-    @CsvSource({"true,false", "false,true"})
-    void nonIoCleanupFailureSuppressedByInnerCauseStillPropagates(boolean failing, boolean canceled)
-            throws Exception {
-        Exception cause =
-                ExceptionUtils.firstOrSuppressed(
-                        new IllegalStateException("rewriter cleanup failed"),
-                        new IOException("compaction read failed"));
-        CompactionExecutionException failure = compactionFailure(cause);
-
-        assertThat(closeWithFailure(failing, canceled, failure)).isSameAs(failure);
-    }
-
-    @Test
-    void ioCleanupFailureSuppressedByInnerCauseIsHandled() throws Exception {
-        IOException cause = new IOException("compaction read failed");
-        cause.addSuppressed(new IOException("rewriter close failed"));
-
-        assertThat(closeWithFailure(true, false, compactionFailure(cause))).isNull();
-    }
-
-    @Test
-    void cyclicCauseWithoutIoStillPropagates() throws Exception {
-        IllegalStateException cause = new IllegalStateException("compaction bug");
-        cause.initCause(new IllegalStateException(cause));
-        CompactionExecutionException failure = compactionFailure(cause);
-
-        assertThat(closeWithFailure(true, false, failure)).isSameAs(failure);
+    @CsvSource({"false,false", "true,false", "false,true"})
+    void writerCloseErrorFollowsTaskState(boolean failing, boolean canceled) throws Exception {
+        Error failure = new AssertionError("writer cleanup failed");
+        Throwable thrown = closeWithFailure(failing, canceled, failure);
+        if (failing || canceled) {
+            assertThat(thrown).isNull();
+        } else {
+            assertThat(thrown).isSameAs(failure);
+        }
     }
 
     @Test
     void missingTaskStillPropagatesOriginalFailure() {
-        CompactionExecutionException failure =
-                compactionFailure(new IOException("compaction read failed"));
+        Exception failure = new IOException("writer cleanup failed");
 
         assertThat(
                         catchThrowable(
                                 () ->
-                                        CompactionWriteCleanup.close(
+                                        TableWriteCleanup.close(
                                                 null,
                                                 () -> {
                                                     throw failure;
@@ -160,12 +95,8 @@ class TableWriteOperatorCloseTest {
                 .isSameAs(failure);
     }
 
-    private static CompactionExecutionException compactionFailure(Throwable cause) {
-        return new CompactionExecutionException(new ExecutionException(cause));
-    }
-
     @SuppressWarnings("unchecked")
-    private static Throwable closeWithFailure(boolean failing, boolean canceled, Exception failure)
+    private static Throwable closeWithFailure(boolean failing, boolean canceled, Throwable failure)
             throws Exception {
         try (MockEnvironment environment = new MockEnvironmentBuilder().build()) {
             StreamTask<?, ?> task = mock(StreamTask.class);

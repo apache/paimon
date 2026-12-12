@@ -21,7 +21,7 @@ package org.apache.paimon.flink.sink;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.flink.memory.FlinkMemorySegmentPool;
 import org.apache.paimon.flink.memory.MemorySegmentAllocator;
-import org.apache.paimon.flink.utils.CompactionWriteCleanup;
+import org.apache.paimon.flink.utils.TableWriteCleanup;
 import org.apache.paimon.memory.HeapMemorySegmentPool;
 import org.apache.paimon.memory.MemoryPoolFactory;
 import org.apache.paimon.memory.MemorySegmentPool;
@@ -117,7 +117,7 @@ public abstract class PrepareCommitOperator<IN, OUT> extends AbstractStreamOpera
 
     protected final void closeStoreSinkWrite(@Nullable StoreSinkWrite write) throws Exception {
         if (write != null) {
-            CompactionWriteCleanup.close(getContainingTask(), write::close);
+            TableWriteCleanup.close(getContainingTask(), write::close);
         }
     }
 

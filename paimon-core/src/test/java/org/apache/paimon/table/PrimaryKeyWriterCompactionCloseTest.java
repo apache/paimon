@@ -20,7 +20,6 @@ package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.compact.CompactResult;
-import org.apache.paimon.compact.CompactionExecutionException;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -152,7 +151,6 @@ class PrimaryKeyWriterCompactionCloseTest extends TableTestBase {
                         softly.assertThat(openResources).isEmpty();
                         if (failCompaction) {
                             softly.assertThat(failure)
-                                    .isInstanceOf(CompactionExecutionException.class)
                                     .hasRootCauseMessage("expected compaction failure");
                             if (failRewriterClose) {
                                 softly.assertThat(failure.getSuppressed())

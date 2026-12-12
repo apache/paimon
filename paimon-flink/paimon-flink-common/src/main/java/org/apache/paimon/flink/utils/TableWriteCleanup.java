@@ -16,19 +16,26 @@
  * limitations under the License.
  */
 
-package org.apache.paimon.compact;
+package org.apache.paimon.flink.utils;
 
-import java.util.concurrent.ExecutionException;
+import org.apache.paimon.utils.IOUtils;
 
-/** A failure reported by an asynchronous compaction task. */
-public class CompactionExecutionException extends ExecutionException {
+import org.apache.flink.streaming.runtime.tasks.StreamTask;
 
-    private static final long serialVersionUID = 1L;
+import javax.annotation.Nullable;
 
-    public CompactionExecutionException(ExecutionException failure) {
-        super(failure.getMessage(), failure.getCause());
-        for (Throwable suppressed : failure.getSuppressed()) {
-            addSuppressed(suppressed);
+/** Closes Flink's table writers while preserving the outcome of a failing or canceled task. */
+public final class TableWriteCleanup {
+
+    private TableWriteCleanup() {}
+
+    public static void close(@Nullable StreamTask<?, ?> task, AutoCloseable write)
+            throws Exception {
+        // Flink treats exceptions during failed-task cleanup as fatal to the TaskExecutor.
+        if (task != null && (task.isFailing() || task.isCanceled())) {
+            IOUtils.closeQuietly(write);
+        } else {
+            write.close();
         }
     }
 }
