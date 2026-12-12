@@ -127,6 +127,9 @@ public class OrcReaderFactory implements FormatReaderFactory {
                     readPlan.isIdentity() ? schema : convertToOrcSchema(physicalReadType);
             ReadBatchSizer readBatchSizer = context.readBatchSizer();
             int defaultBatchSize = Math.max(1, batchSize / poolSize);
+            final boolean prolepticWallClock = fileReader.writerUsedProlepticGregorian();
+            final boolean shiftedNegativeTimestampWrite =
+                    OrcTimestampUtil.isShiftedNegativeTimestampWrite(fileReader);
             Pool<OrcReaderBatch> poolOfBatches =
                     createPoolOfBatches(
                             context.filePath(),
@@ -134,7 +137,9 @@ public class OrcReaderFactory implements FormatReaderFactory {
                             context.fileIO(),
                             physicalReadSchema,
                             physicalReadType,
-                            readBatchSizer);
+                            readBatchSizer,
+                            prolepticWallClock,
+                            shiftedNegativeTimestampWrite);
             IntFunction<OrcReaderBatch> batchFactory =
                     size ->
                             createReaderBatch(
@@ -142,7 +147,9 @@ public class OrcReaderFactory implements FormatReaderFactory {
                                     createBatchWrapper(physicalReadSchema, size),
                                     poolOfBatches.recycler(),
                                     context.fileIO(),
-                                    physicalReadType);
+                                    physicalReadType,
+                                    prolepticWallClock,
+                                    shiftedNegativeTimestampWrite);
 
             OrcRecordReader orcReader =
                     createRecordReader(
@@ -180,7 +187,7 @@ public class OrcReaderFactory implements FormatReaderFactory {
             VectorizedRowBatch orcBatch,
             Pool.Recycler<OrcReaderBatch> recycler,
             FileIO fileIO) {
-        return createReaderBatch(filePath, orcBatch, recycler, fileIO, tableType);
+        return createReaderBatch(filePath, orcBatch, recycler, fileIO, tableType, false, false);
     }
 
     private OrcReaderBatch createReaderBatch(
@@ -188,7 +195,9 @@ public class OrcReaderFactory implements FormatReaderFactory {
             VectorizedRowBatch orcBatch,
             Pool.Recycler<OrcReaderBatch> recycler,
             FileIO fileIO,
-            RowType readType) {
+            RowType readType,
+            boolean prolepticWallClock,
+            boolean shiftedNegativeTimestampWrite) {
         List<String> tableFieldNames = readType.getFieldNames();
         List<DataType> tableFieldTypes = readType.getFieldTypes();
 
@@ -202,10 +211,16 @@ public class OrcReaderFactory implements FormatReaderFactory {
                             orcBatch.cols[tableFieldNames.indexOf(name)],
                             orcBatch,
                             type,
-                            legacyTimestampLtzType);
+                            legacyTimestampLtzType,
+                            shiftedNegativeTimestampWrite);
         }
         return new OrcReaderBatch(
-                filePath, orcBatch, new VectorizedColumnBatch(vectors), recycler, fileIO);
+                filePath,
+                orcBatch,
+                new VectorizedColumnBatch(vectors),
+                recycler,
+                fileIO,
+                prolepticWallClock);
     }
 
     // ------------------------------------------------------------------------
@@ -218,7 +233,8 @@ public class OrcReaderFactory implements FormatReaderFactory {
     // ------------------------------------------------------------------------
 
     private Pool<OrcReaderBatch> createPoolOfBatches(Path filePath, int numBatches, FileIO fileIO) {
-        return createPoolOfBatches(filePath, numBatches, fileIO, schema, tableType, null);
+        return createPoolOfBatches(
+                filePath, numBatches, fileIO, schema, tableType, null, false, false);
     }
 
     private Pool<OrcReaderBatch> createPoolOfBatches(
@@ -227,7 +243,9 @@ public class OrcReaderFactory implements FormatReaderFactory {
             FileIO fileIO,
             TypeDescription readSchema,
             RowType readType,
-            @Nullable ReadBatchSizer readBatchSizer) {
+            @Nullable ReadBatchSizer readBatchSizer,
+            boolean prolepticWallClock,
+            boolean shiftedNegativeTimestampWrite) {
         final Pool<OrcReaderBatch> pool = new Pool<>(numBatches);
         int defaultBatchSize = Math.max(1, batchSize / numBatches);
         int allocatedBatchSize =
@@ -238,7 +256,14 @@ public class OrcReaderFactory implements FormatReaderFactory {
         for (int i = 0; i < numBatches; i++) {
             final VectorizedRowBatch orcBatch = createBatchWrapper(readSchema, allocatedBatchSize);
             final OrcReaderBatch batch =
-                    createReaderBatch(filePath, orcBatch, pool.recycler(), fileIO, readType);
+                    createReaderBatch(
+                            filePath,
+                            orcBatch,
+                            pool.recycler(),
+                            fileIO,
+                            readType,
+                            prolepticWallClock,
+                            shiftedNegativeTimestampWrite);
             pool.add(batch);
         }
 
@@ -251,6 +276,7 @@ public class OrcReaderFactory implements FormatReaderFactory {
 
         private final VectorizedRowBatch orcVectorizedRowBatch;
         private final Pool.Recycler<OrcReaderBatch> recycler;
+        private final boolean prolepticWallClock;
 
         private final VectorizedColumnBatch paimonColumnBatch;
         private final VectorizedRowIterator result;
@@ -260,9 +286,11 @@ public class OrcReaderFactory implements FormatReaderFactory {
                 final VectorizedRowBatch orcVectorizedRowBatch,
                 final VectorizedColumnBatch paimonColumnBatch,
                 final Pool.Recycler<OrcReaderBatch> recycler,
-                final FileIO fileIO) {
+                final FileIO fileIO,
+                final boolean prolepticWallClock) {
             this.orcVectorizedRowBatch = checkNotNull(orcVectorizedRowBatch);
             this.recycler = checkNotNull(recycler);
+            this.prolepticWallClock = prolepticWallClock;
             this.paimonColumnBatch = paimonColumnBatch;
             ColumnarRow row = new ColumnarRow(paimonColumnBatch);
             row.setFileIO(fileIO);
@@ -288,6 +316,9 @@ public class OrcReaderFactory implements FormatReaderFactory {
 
         private ColumnarRowIterator convertAndGetIterator(
                 VectorizedRowBatch orcBatch, long rowNumber) {
+            if (prolepticWallClock) {
+                OrcTimestampUtil.markProleptic(orcBatch);
+            }
             // no copying from the ORC column vectors to the Paimon columns vectors necessary,
             // because they point to the same data arrays internally design
             paimonColumnBatch.setNumRows(orcBatch.size);
@@ -550,11 +581,22 @@ public class OrcReaderFactory implements FormatReaderFactory {
         org.apache.hadoop.fs.Path hPath = new org.apache.hadoop.fs.Path(path.toUri());
 
         OrcFile.ReaderOptions readerOptions = OrcFile.readerOptions(conf);
+        // Match OrcWriterFactory: TIMESTAMP without time zone is stored as proleptic UTC
+        // wall-clock millis. Reading in UTC returns those millis instead of shifting them into
+        // the JVM default zone. ORC instants (TIMESTAMP_LTZ) already ignore this zone.
+        readerOptions.useUTCTimestamp(true);
 
         // configure filesystem from Paimon FileIO
         readerOptions.filesystem(new HadoopReadOnlyFileSystem(fileIO));
 
         return new ReaderImpl(hPath, readerOptions) {
+            {
+                // Use the file's own calendar. New files are proleptic and already store proleptic
+                // millis; converting them again shifts dates before 1582. Older files are hybrid,
+                // and converting those would change values that were stored shifted.
+                this.options.convertToProlepticGregorian(writerUsedProlepticGregorian());
+            }
+
             @Override
             public RecordReader rows(Options options) throws IOException {
                 return new RecordReaderImpl(this, options, selection);

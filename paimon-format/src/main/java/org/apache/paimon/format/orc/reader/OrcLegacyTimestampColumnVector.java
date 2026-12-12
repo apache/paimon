@@ -19,6 +19,7 @@
 package org.apache.paimon.format.orc.reader;
 
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.format.orc.OrcTimestampUtil;
 
 import org.apache.hadoop.hive.ql.exec.vector.ColumnVector;
 import org.apache.hadoop.hive.ql.exec.vector.LongColumnVector;
@@ -43,8 +44,7 @@ public class OrcLegacyTimestampColumnVector extends AbstractOrcColumnVector
     @Override
     public Timestamp getTimestamp(int i, int precision) {
         i = rowMapper(i);
-        java.sql.Timestamp timestamp = toTimestamp(hiveVector.vector[i]);
-        return Timestamp.fromSQLTimestamp(timestamp);
+        return OrcTimestampUtil.fromLegacyLongEncoding(hiveVector.vector[i]);
     }
 
     // creates a Hive ColumnVector of constant timestamp value
