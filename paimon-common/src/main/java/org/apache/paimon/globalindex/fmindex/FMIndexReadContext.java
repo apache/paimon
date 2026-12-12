@@ -18,13 +18,13 @@
 
 package org.apache.paimon.globalindex.fmindex;
 
-import org.apache.paimon.globalindex.GlobalIndexIOMeta;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.cache.CachingSeekableInputStream;
 
 import javax.annotation.Nullable;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 
@@ -44,11 +44,27 @@ final class FMIndexReadContext {
 
     private final long cacheBudget;
     private final Semaphore fileReadPermits = new Semaphore(DEFAULT_MAX_CONCURRENT_FILE_READS);
-    private final LinkedHashMap<BlockKey, CacheEntry> cache = new LinkedHashMap<>(32, 0.75f, true);
-    private long cachedBytes;
+    final DecodedCache localCache;
+    @Nullable private CacheSlot owner;
+    @Nullable private DecodedCache sharedCache;
 
     FMIndexReadContext(long cacheBudget) {
         this.cacheBudget = cacheBudget;
+        this.localCache = new DecodedCache(cacheBudget);
+    }
+
+    synchronized DecodedCache cache(SeekableInputStream input) {
+        if (cacheBudget == 0 || !(input instanceof CachingSeekableInputStream)) {
+            return localCache;
+        }
+        CacheSlot slot =
+                ((CachingSeekableInputStream) input).readerCache(CacheSlot.class, CacheSlot::new);
+        // Pin the budget once per indexer, including when other scans change the active budget.
+        if (owner == null) {
+            sharedCache = slot.acquire(cacheBudget);
+            owner = slot;
+        }
+        return slot == owner ? sharedCache : localCache;
     }
 
     int effectiveDemandPageSize(int configuredPageSize) {
@@ -57,34 +73,6 @@ final class FMIndexReadContext {
 
     boolean supportsLocate() {
         return cacheBudget >= MIN_LOCATE_CACHE_BYTES;
-    }
-
-    @Nullable
-    synchronized <T> T get(GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<T> type) {
-        CacheEntry entry = cache.get(new BlockKey(file, block, type));
-        return entry == null ? null : type.cast(entry.value);
-    }
-
-    synchronized void put(
-            GlobalIndexIOMeta file,
-            FMIndexFile.BlockInfo block,
-            Class<?> type,
-            Object value,
-            int retainedBytes) {
-        if (retainedBytes > cacheBudget) {
-            return;
-        }
-        BlockKey key = new BlockKey(file, block, type);
-        CacheEntry previous = cache.put(key, new CacheEntry(value, retainedBytes));
-        if (previous != null) {
-            cachedBytes -= previous.retainedBytes;
-        }
-        cachedBytes += retainedBytes;
-        while (cachedBytes > cacheBudget) {
-            Map.Entry<BlockKey, CacheEntry> eldest = cache.entrySet().iterator().next();
-            cachedBytes -= eldest.getValue().retainedBytes;
-            cache.remove(eldest.getKey());
-        }
     }
 
     <T> T withFileReadPermit(Supplier<T> supplier) {
@@ -103,57 +91,65 @@ final class FMIndexReadContext {
         }
     }
 
-    private static final class CacheEntry {
-        private final Object value;
-        private final int retainedBytes;
+    // Retain only one budget per caching FileIO. Existing readers keep their original cache.
+    private static final class CacheSlot {
+        @Nullable private DecodedCache current;
 
-        private CacheEntry(Object value, int retainedBytes) {
-            this.value = value;
-            this.retainedBytes = retainedBytes;
+        synchronized DecodedCache acquire(long budget) {
+            if (current == null || current.budget != budget) {
+                current = new DecodedCache(budget);
+            }
+            return current;
         }
     }
 
-    private static final class BlockKey {
-        private final GlobalIndexIOMeta file;
-        private final long offset;
-        private final int storedLength;
-        private final int uncompressedLength;
-        private final int compressionId;
-        private final int checksum;
-        private final Class<?> type;
+    static final class DecodedCache {
+        private final long budget;
+        private final LinkedHashMap<Object, CacheEntry> entries =
+                new LinkedHashMap<>(32, 0.75f, true);
+        private long cachedBytes;
 
-        private BlockKey(GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<?> type) {
-            this.file = file;
-            this.offset = block.offset;
-            this.storedLength = block.storedLength;
-            this.uncompressedLength = block.uncompressedLength;
-            this.compressionId = block.compressionId;
-            this.checksum = block.checksum;
-            this.type = type;
+        private DecodedCache(long budget) {
+            this.budget = budget;
         }
 
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (!(o instanceof BlockKey)) {
-                return false;
-            }
-            BlockKey that = (BlockKey) o;
-            return offset == that.offset
-                    && storedLength == that.storedLength
-                    && uncompressedLength == that.uncompressedLength
-                    && compressionId == that.compressionId
-                    && checksum == that.checksum
-                    && Objects.equals(file, that.file)
-                    && Objects.equals(type, that.type);
+        synchronized boolean contains(FMIndexFile.BlockInfo block) {
+            return entries.containsKey(block);
         }
 
-        @Override
-        public int hashCode() {
-            return Objects.hash(
-                    file, offset, storedLength, uncompressedLength, compressionId, checksum, type);
+        @Nullable
+        synchronized <T> T get(Object key, Class<T> type) {
+            CacheEntry entry = entries.get(key);
+            return entry == null ? null : type.cast(entry.value);
+        }
+
+        // Concurrent cold readers may finish validation at the same time. Use the first
+        // directory so all of them look up blocks with the same BlockInfo identities.
+        synchronized <T> T putIfAbsent(Object key, Class<T> type, T value, long retainedBytes) {
+            if (retainedBytes > budget) {
+                return value;
+            }
+            CacheEntry previous = entries.putIfAbsent(key, new CacheEntry(value, retainedBytes));
+            if (previous != null) {
+                return type.cast(previous.value);
+            }
+            cachedBytes += retainedBytes;
+            while (cachedBytes > budget) {
+                Map.Entry<Object, CacheEntry> eldest = entries.entrySet().iterator().next();
+                cachedBytes -= eldest.getValue().retainedBytes;
+                entries.remove(eldest.getKey());
+            }
+            return value;
+        }
+    }
+
+    private static final class CacheEntry {
+        private final Object value;
+        private final long retainedBytes;
+
+        private CacheEntry(Object value, long retainedBytes) {
+            this.value = value;
+            this.retainedBytes = retainedBytes;
         }
     }
 }

@@ -69,6 +69,7 @@ public class CachingFileIO implements FileIO {
     private transient volatile LocalCacheManager cache;
     private transient volatile SharedCacheManager sharedCacheManager;
     private transient volatile boolean closed;
+    private transient Map<Class<?>, Object> readerCaches = new ConcurrentHashMap<>();
 
     public CachingFileIO(FileIO delegate, LocalCacheManager cache, Set<FileType> whitelist) {
         this(delegate, cache, whitelist, null, UUID.randomUUID().toString());
@@ -146,9 +147,10 @@ public class CachingFileIO implements FileIO {
         if (c instanceof LocalDiskCacheManager) {
             FileStatus status = delegate.getFileStatus(path);
             return new CachingSeekableInputStream(
-                    delegate, path, c, diskCacheKey(path, status), status.getLen());
+                    delegate, path, c, diskCacheKey(path, status), status.getLen(), readerCaches);
         }
-        return new CachingSeekableInputStream(delegate, path, c, cacheNamespace + ":" + path, -1);
+        return new CachingSeekableInputStream(
+                delegate, path, c, cacheNamespace + ":" + path, -1, readerCaches);
     }
 
     @Override
@@ -241,6 +243,7 @@ public class CachingFileIO implements FileIO {
         SharedCacheManager shared;
         synchronized (this) {
             closed = true;
+            readerCaches.clear();
             shared = sharedCacheManager;
             sharedCacheManager = null;
             if (shared != null) {
@@ -316,6 +319,7 @@ public class CachingFileIO implements FileIO {
 
     private void readObject(ObjectInputStream input) throws IOException, ClassNotFoundException {
         input.defaultReadObject();
+        readerCaches = new ConcurrentHashMap<>();
         if (cacheConfiguration != null) {
             sharedCacheManager = acquireCacheManager(cacheConfiguration);
         }

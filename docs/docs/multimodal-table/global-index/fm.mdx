@@ -101,7 +101,7 @@ supported when the shared field option is absent.
 | `fm-index.sa-sample-rate` | `32` | Suffix-array sample rate. A smaller power of two speeds locate at the cost of a larger index. |
 | `fm-index.compression` | `lz4` | Compression codec for independently checksummed FM blocks. |
 | `fm-index.compression-level` | `1` | Compression level for codecs which support levels. |
-| `fm-index.read-cache-size` | `64 mb` | Maximum decoded rank and sample block cache per indexer. |
+| `fm-index.read-cache-size` | `64 mb` | Cache budget for FM partition metadata and decoded blocks. Zero disables caching and suffix location. |
 | `fm-index.demand-page-size` | `512 kb` | Target contiguous range size when demand-loading blocks. |
 | `fm-index.locate-cost-ratio` | `0.001` | Maximum estimated suffix-array locate work relative to source text bytes before declining index evaluation. |
 
@@ -110,6 +110,11 @@ independent reads. Smaller partitions reduce peak construction memory but increa
 partitions searched per query. All partitions produced by one writer are stored in one physical
 index file and represented by one index manifest entry. A lower `fm-index.sa-sample-rate`
 accelerates locating matched rows but stores more suffix-array samples.
+
+When the local file cache covers global indexes, scans using the same caching FileIO can reuse
+validated partition metadata and decoded blocks. The FileIO retains the most recently used
+nonzero budget. Changing the budget leaves existing readers on their original cache.
+Streams outside the local file cache use an indexer-local block cache.
 
 ## Limitations
 

@@ -26,6 +26,8 @@ import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.VectoredReadable;
+import org.apache.paimon.fs.cache.CachingFileIO;
+import org.apache.paimon.fs.cache.LocalDiskCacheManager;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -39,6 +41,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.utils.FileType;
 import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -52,10 +55,12 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -647,6 +652,86 @@ public class FMGlobalIndexTest {
         assertThatThrownBy(() -> new FMGlobalIndexer(dataField, invalidPageSize))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("demand page size");
+    }
+
+    @Test
+    public void testCachedFileIOReusesDecodedPartitionsAcrossIndexers() throws Exception {
+        List<GlobalIndexIOMeta> files =
+                writeData(Arrays.asList(str("banana"), null, str("pear"), str("cabana")), 0);
+        AtomicInteger reads = new AtomicInteger();
+        LocalDiskCacheManager disk =
+                new LocalDiskCacheManager(tempPath.resolve("cache").toString(), 1 << 20, 4096) {
+                    @Override
+                    public byte[] getBlock(String path, int index) {
+                        reads.incrementAndGet();
+                        return super.getBlock(path, index);
+                    }
+                };
+        // The test writer uses simple .index file names.
+        fileIO = new CachingFileIO(fileIO, disk, EnumSet.of(FileType.FILE_INDEX));
+        Options options = new Options();
+        options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
+        for (int i = 0; i < 2; i++) {
+            indexer = new FMGlobalIndexer(dataField, options);
+            try (GlobalIndexReader reader = createReader(files, 4)) {
+                assertRows(reader.visitContains(fieldRef, str("ana")).join(), 0L, 3L);
+                assertRows(reader.visitIsNull(fieldRef).join(), 1L);
+            }
+            assertThat(reads.getAndSet(0) > 0).isEqualTo(i == 0);
+        }
+        indexer = new FMGlobalIndexer(dataField, new Options());
+        try (GlobalIndexReader reader = createReader(files, 4)) {
+            assertThat(reader.visitContains(fieldRef, str("ana")).join()).isEmpty();
+        }
+        assertThat(reads).hasValue(0);
+
+        List<GlobalIndexIOMeta> other =
+                writeData(Arrays.asList(str("different"), null, str("layout"), str("here")), 0);
+        GlobalIndexIOMeta wrongLayout =
+                new GlobalIndexIOMeta(
+                        files.get(0).filePath(), files.get(0).fileSize(), other.get(0).metadata());
+        try (GlobalIndexReader reader = createReader(Collections.singletonList(wrongLayout), 4)) {
+            assertThatThrownBy(() -> reader.visitIsNull(fieldRef).join())
+                    .isInstanceOf(CompletionException.class)
+                    .hasMessageContaining("manifest metadata does not match");
+        }
+        assertThat(reads.getAndSet(0)).isPositive();
+
+        java.nio.file.Path path = java.nio.file.Paths.get(files.get(0).filePath().toUri());
+        Files.setLastModifiedTime(
+                path, FileTime.fromMillis(Files.getLastModifiedTime(path).toMillis() + 5000));
+        try (GlobalIndexReader reader = createReader(files, 4)) {
+            assertRows(reader.visitIsNull(fieldRef).join(), 1L);
+        }
+        assertThat(reads.getAndSet(0)).isPositive();
+
+        options.set(FMGlobalIndexOptions.READ_CACHE_SIZE, MemorySize.ofBytes(0));
+        indexer = new FMGlobalIndexer(dataField, options);
+        try (GlobalIndexReader reader = createReader(files, 4)) {
+            assertRows(reader.visitIsNull(fieldRef).join(), 1L);
+            assertThat(reader.visitContains(fieldRef, str("ana")).join()).isEmpty();
+        }
+        assertThat(reads.get()).isPositive();
+    }
+
+    @Test
+    public void testDecodedCacheScopeAndActiveReaderBudget() throws Exception {
+        Path path = writeData(Collections.singletonList(str("abc")), 0).get(0).filePath();
+        LocalDiskCacheManager disk =
+                new LocalDiskCacheManager(tempPath.resolve("cache").toString(), 1 << 20, 4096);
+        FileIO first = new CachingFileIO(fileIO, disk, EnumSet.of(FileType.FILE_INDEX));
+        FileIO other = new CachingFileIO(fileIO, disk, EnumSet.of(FileType.FILE_INDEX));
+        try (SeekableInputStream a = first.newInputStream(path);
+                SeekableInputStream b = first.newInputStream(path);
+                SeekableInputStream c = other.newInputStream(path)) {
+            FMIndexReadContext active = new FMIndexReadContext(1024);
+            FMIndexReadContext.DecodedCache cache = active.cache(a);
+            assertThat(new FMIndexReadContext(1024).cache(b)).isSameAs(cache);
+            assertThat(new FMIndexReadContext(1024).cache(c)).isNotSameAs(cache);
+            assertThat(new FMIndexReadContext(2048).cache(a)).isNotSameAs(cache);
+            assertThat(active.cache(b)).isSameAs(cache);
+            assertThat(new FMIndexReadContext(1024).cache(a)).isNotSameAs(cache);
+        }
     }
 
     @Test
