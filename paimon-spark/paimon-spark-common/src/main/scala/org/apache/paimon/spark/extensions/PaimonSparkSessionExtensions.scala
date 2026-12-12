@@ -130,6 +130,17 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
         RepartitionLargeBlobScan.register(spark)
         RepartitionLargeBlobScan
     }
+    SparkShimLoader.shim.columnStatsOptimizerRule().foreach {
+      rule =>
+        extensions.injectOptimizerRule {
+          spark =>
+            val experimental = spark.experimental
+            if (!experimental.extraOptimizations.contains(rule)) {
+              experimental.extraOptimizations = experimental.extraOptimizations :+ rule
+            }
+            rule
+        }
+    }
 
     // planner extensions
     extensions.injectPlannerStrategy(spark => PaimonStrategy(spark))

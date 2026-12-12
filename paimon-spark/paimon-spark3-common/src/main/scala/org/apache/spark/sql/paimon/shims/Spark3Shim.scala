@@ -303,6 +303,10 @@ class Spark3Shim extends SparkShim {
     MinorVersionShim.createDataSourceV2ScanRelation(relation, scan, output)
   }
 
+  override def columnStatsOptimizerRule(): Option[Rule[LogicalPlan]] = {
+    MinorVersionShim.columnStatsOptimizerRule()
+  }
+
   override def createClusteredDistribution(
       expressions: Seq[Expression],
       requiredNumPartitions: Option[Int]): Distribution = {
