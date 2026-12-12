@@ -197,9 +197,7 @@ conn.load_from_lerobot(
 )
 ```
 
-Each source has one row in `_datasets`. Episode `stats` preserves the source
-values; `_datasets.__paimon_lerobot_read_control_stats` stores derived statistics for the
-training reader.
+Each source retains its own `_datasets` row and original Episode statistics.
 `dataset_name` accepts a string for one source or a list/tuple with one label per
 source in input order. Omitted names are null, and duplicate labels do not merge
 sources. [Dataset fields](#dataset-fields) describes the retained source metadata.
@@ -212,17 +210,14 @@ their original names and Paimon-supported Arrow types as columns in `_episodes`;
 unsupported types are rejected before table creation.
 Training metadata reads only Episode controls; query `_episodes` for extensions.
 Episode statistics retain the original source values, including quantiles.
-Training reads use the derived control statistics when available and fall back
+Combined training reads use the derived control statistics when available and fall back
 to Episode statistics for older tables. Episode `tasks` retains its order and
 duplicates; frames may use a subset of those tasks. Repeated task/subtask text
 in a source vocabulary is rejected to avoid ambiguous frame IDs.
 
 Sources may use different robot types and frame rates. Each source retains its
-original feature definitions in `_datasets.info`. Use `PaimonLeRobotDataset`
-to train from mixed-FPS groups. Pass `dataset_index=N` to
-that reader to select the source at position `N` in UUID order; this reader
-argument is not the stored UUID. Frame-rate handling is automatic and does not
-require an import option.
+original feature definitions in `_datasets.info`. See
+[training](#train-with-paimon-lerobot-data) for source selection and combined reads.
 
 ### Preview an import
 
@@ -305,10 +300,11 @@ Each source retains its feature definitions and statistics in `_datasets`.
 For a group with differing tensor shapes or component names, use
 `PaimonLeRobotDataset(table, dataset_index=N)` to read one source. This uses
 the selected Dataset's feature shapes, names, and statistics while preserving
-the group's frame indices and Episode ordinals. Both source and whole-group
+source-local frame indices and Episode IDs. Both source and whole-group
 training reads return widened numeric columns in the table's dtype. The
-source dtype remains available in `_datasets.info`. Whole-group training reads
-require compatible feature definitions.
+source dtype remains available in `_datasets.info`. LeRobot 0.7 Multi reads
+exclude incompatible features; the legacy combined view requires compatible
+feature definitions.
 
 Readers return `None` for missing features. The built-in training batch reader
 keeps columns containing missing features as lists with `None` entries; fully
@@ -653,17 +649,28 @@ including time windows. Missing labels use `-1` with a false mask; individual
 sample reads retain `None`. Only nulls are marked missing.
 If a source feature uses the mask name, underscores are prepended until the name is unused.
 
-For map-style training, pass an image- or video-backed table group with LeRobot
-Episode and Dataset companions to `PaimonLeRobotDataset`.
+`PaimonLeRobotDataset` reads one source with local indices and metadata. For a
+multi-source group, select `dataset_id` (stored UUID) or `dataset_index` (position
+in UUID order). On LeRobot 0.7, it uses `LeRobotDataset`;
+`PaimonMultiLeRobotDataset` uses `MultiLeRobotDataset`. Multi reads
+keep source-local IDs, add `dataset_index`, and emit only common features with
+matching data types and shapes.
+`repo_id_to_index` maps stored Dataset UUIDs to these positions. LeRobot 0.4
+retains its legacy combined view.
+
+On LeRobot 0.7, depth images and statistics use `depth_output_unit="mm"` by
+default; pass `"m"` for meters. Multi reads normalize each source before merging
+statistics; a shared column cannot mix depth and ordinary images. Depth videos
+are not supported. Time windows must reference enabled Multi features.
+Multi `fps` and `tolerance_s` follow LeRobot: `fps` is the first source's rate and
+`tolerance_s` is `1 / fps - 1e-4`. Reads use each child's FPS and configured tolerance.
 
 ```python
-from pypaimon.multimodal import PaimonLeRobotDataset
+from pypaimon.multimodal import PaimonLeRobotDataset, PaimonMultiLeRobotDataset
 
 table = conn.get_table("robot_data_frames")
-dataset = PaimonLeRobotDataset(
-    table,
-    tag_name=tag,
-)
+dataset = PaimonLeRobotDataset(table, dataset_index=0, tag_name=tag)
+# Multiple sources: dataset = PaimonMultiLeRobotDataset(table, tag_name=tag)
 loader = dataset.to_dataloader(
     batch_size=32,
     shuffle=True,
@@ -671,21 +678,15 @@ loader = dataset.to_dataloader(
 )
 ```
 
-`to_dataloader` writes decoded video windows directly into shared worker
-batches, avoiding a second full-resolution copy during collation.
+Single-source `to_dataloader` assembles video windows in shared worker batches.
+Multi uses ordinary collation with nullable-label masks.
 
-Pass `dataset_index` to read one source. Its feature statistics come from
-`meta/stats.json`, and its control statistics reflect the group-wide frame,
-Episode, task, and subtask indices emitted by the reader. A source without
-statistics returns `None` for `dataset.meta.stats`. Check the relevant feature
-statistics before using a normalizer such as `MEAN_STD`.
-
-For whole-group reads, accessing `dataset.meta.stats` merges the Dataset
-summaries. This requires compatible `min`, `max`, `mean`, `std`, and positive
-integer `count` values for each feature being merged. An incomplete or invalid
-summary raises an error that identifies the source and feature. If every
-Dataset lacks statistics, `dataset.meta.stats` is `None`. Frame reads can run
-without accessing statistics.
+Single-source `meta.stats` uses source-local statistics; it is `None` if the
+source has no Dataset statistics. On LeRobot 0.7, Multi exposes `stats`, aggregated
+by LeRobot from source-local summaries on first access. Missing source statistics
+raise on access; if all sources lack statistics, the result is `None`.
+Frame reads remain available. For Multi Episode selection, pass
+`episodes={dataset_uuid: [local_episode_ids], ...}` for every source; `[]` skips it.
 
 Without `tag_name`, the latest snapshots are used. Frame lookups use the BTree
 on `index`; payloads remain lazy. Ordinary MP4 sample tables locate target frames and GOPs; other videos use the

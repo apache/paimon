@@ -424,6 +424,7 @@ jobs:
             pypaimon/tests/lerobot_text_fields_test.py \
             pypaimon/tests/lerobot_video_timestamps_test.py \
             pypaimon/tests/lerobot_native_reader_test.py \
+            pypaimon/tests/lerobot_official_reader_test.py \
             pypaimon/tests/multimodal_lerobot_writer_test.py
 
       - name: Test Ray LeRobot import

@@ -789,12 +789,19 @@ def test_merge_training_samples_match_source(tmp_path):
     pytest.importorskip("datasets")
     conn, _, _ = stored(tmp_path, video=True)
     conn.merge_lerobot_datasets("merged", "stored", batch_size=2)
-    source_reader = pm.PaimonLeRobotDataset(conn.get_table("stored_frames"), video_backend="pyav")
+    source_reader = pm.PaimonMultiLeRobotDataset(conn.get_table("stored_frames"), video_backend="pyav")
     result = pm.PaimonLeRobotDataset(conn.get_table("merged_frames"), video_backend="pyav")
     try:
         for index in (0, 4, 5, 9):
-            for name in ("camera", "observation.state", "action", "index", "episode_index", "task_index"):
-                np.testing.assert_array_equal(result[index][name], source_reader[index][name])
+            original = source_reader[index]
+            merged = result[index]
+            for name in ("camera", "observation.state", "action"):
+                np.testing.assert_array_equal(merged[name], original[name])
+            assert merged["index"].item() == index
+            episode_offset = (sum(child.num_episodes for child in source_reader._datasets[
+                :original["dataset_index"].item()]) if "dataset_index" in original else 0)
+            assert merged["episode_index"].item() == original["episode_index"].item() + episode_offset
+            assert merged["task_index"].item() == result.meta.get_task_index(original["task"])
     finally:
         source_reader.close()
         result.close()
