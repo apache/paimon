@@ -24,6 +24,7 @@ import org.apache.paimon.data.BinaryWriter;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.WrappedGenericArray;
 import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.memory.MemorySegment;
@@ -65,6 +66,9 @@ public class InternalArraySerializer implements Serializer<InternalArray> {
     public InternalArray copy(InternalArray from) {
         if (from instanceof GenericArray) {
             return copyGenericArray((GenericArray) from);
+        } else if (from instanceof WrappedGenericArray) {
+            WrappedGenericArray wrapped = (WrappedGenericArray) from;
+            return wrapped.withWrappedArray(copyGenericArray(wrapped.wrappedArray()));
         } else if (from instanceof BinaryArray) {
             return ((BinaryArray) from).copy();
         } else if (eleType.getTypeRoot() == DataTypeRoot.BLOB) {
