@@ -27,6 +27,7 @@ import org.apache.paimon.operation.WriteRestore;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.ChannelComputer;
+import org.apache.paimon.utils.IOUtils;
 
 import org.apache.flink.runtime.jobgraph.OperatorID;
 import org.apache.flink.runtime.jobgraph.tasks.TaskOperatorEventGateway;
@@ -131,10 +132,7 @@ public abstract class TableWriteOperator<IN> extends PrepareCommitOperator<IN, C
 
     @Override
     public void close() throws Exception {
-        super.close();
-        if (write != null) {
-            write.close();
-        }
+        IOUtils.closeAll(super::close, () -> closeStoreSinkWrite(write));
     }
 
     @Override

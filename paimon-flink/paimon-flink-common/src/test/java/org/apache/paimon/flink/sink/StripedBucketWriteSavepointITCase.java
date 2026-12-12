@@ -66,13 +66,7 @@ public class StripedBucketWriteSavepointITCase extends AbstractTestBase {
 
         // job 2: restore from the savepoint with a different writer parallelism (and stripe count),
         // then run the bounded source to completion
-        JobClient jobClient = runJob(2, savepointPath);
-        while (jobClient.getJobStatus().get() != JobStatus.FINISHED) {
-            assertThat(jobClient.getJobStatus().get().isGloballyTerminalState())
-                    .as("job terminated without finishing: %s", jobClient.getJobStatus().get())
-                    .isFalse();
-            Thread.sleep(1000);
-        }
+        runJob(2, savepointPath).getJobExecutionResult().get();
 
         // every key must be present with its latest value: a rescaled restore neither drops
         // committed rows nor corrupts the striped routing
