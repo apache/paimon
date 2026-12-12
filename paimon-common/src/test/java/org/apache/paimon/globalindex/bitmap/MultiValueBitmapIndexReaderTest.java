@@ -150,7 +150,7 @@ class MultiValueBitmapIndexReaderTest {
     }
 
     @Test
-    void testColumnSelectorCompatibilityAndPrecedence() throws Exception {
+    void testRowFieldsRequireColumnIndexOptions() throws Exception {
         DataField field =
                 new DataField(
                         1,
@@ -159,28 +159,26 @@ class MultiValueBitmapIndexReaderTest {
                                 RowType.of(
                                         new DataField(10, "id", DataTypes.INT()),
                                         new DataField(11, "other", DataTypes.INT()))));
+        List<DataField> indexFields = Collections.singletonList(field);
         Options options = new Options();
-        options.setString("multivalue-index.fields", "ignored");
-        assertThatThrownBy(() -> new MultiValueGlobalIndexer(field, options))
-                .isInstanceOf(IllegalArgumentException.class);
         options.setString("fields.tags.pk-multivalue.index.options", "{\"fields\":\"id\"}");
-        for (boolean shared : new boolean[] {false, true}) {
-            if (shared) {
-                options.setString("fields.tags.index-options", "{\"fields\":\"other\"}");
-            }
-            List<Object> keys = new ArrayList<>();
-            new MultiValueGlobalIndexer(field, options)
-                    .keyExtractor()
-                    .extract(new GenericArray(new Object[] {GenericRow.of(7, 9)}), keys::add);
-            assertThat(keys).hasSize(1);
-            assertThat((byte[]) keys.get(0))
-                    .isEqualTo(
-                            MultiValueGlobalIndexer.fieldKey(
-                                    shared ? 11 : 10,
-                                    KeySerializer.create(DataTypes.INT()),
-                                    shared ? 9 : 7));
-        }
-        assertThat(options.get("multivalue-index.fields")).isEqualTo("ignored");
+        assertThatThrownBy(() -> GlobalIndexer.create("multivalue", indexFields, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.tags.index-options must select fields");
+
+        options.setString("multivalue-index.fields", "id");
+        options.setString("fields.tags.index-options", "{\"fields\":\"other\"}");
+        SortedGlobalIndexer indexer =
+                (SortedGlobalIndexer) GlobalIndexer.create("multivalue", indexFields, options);
+        List<Object> keys = new ArrayList<>();
+        indexer.keyExtractor()
+                .extract(new GenericArray(new Object[] {GenericRow.of(7, 9)}), keys::add);
+        assertThat(keys).hasSize(1);
+        assertThat((byte[]) keys.get(0))
+                .isEqualTo(
+                        MultiValueGlobalIndexer.fieldKey(
+                                11, KeySerializer.create(DataTypes.INT()), 9));
+        assertThat(options.get("multivalue-index.fields")).isEqualTo("id");
     }
 
     @Test

@@ -132,17 +132,12 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
     /** Resolves the column selector for schema validation and index builds. */
     public static List<DataField> selectedFields(String column, RowType row, Options options) {
         String optionKey = "fields." + column + ".index-options";
-        if (options.get(optionKey) == null) {
-            optionKey = "fields." + column + ".pk-multivalue.index.options";
-        }
-        Options scoped = new Options();
         String value = options.get(optionKey);
         if (value == null) {
             return Collections.emptyList();
         }
-        scoped.setString(optionKey, value);
         Options resolved =
-                new CoreOptions(scoped)
+                new CoreOptions(Collections.singletonMap(optionKey, value))
                         .globalIndexOptions(MultiValueGlobalIndexerFactory.IDENTIFIER, column);
         if (!resolved.contains(MultiValueGlobalIndexOptions.FIELDS)) {
             return Collections.emptyList();

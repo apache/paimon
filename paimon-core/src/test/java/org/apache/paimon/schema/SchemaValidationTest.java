@@ -97,7 +97,7 @@ class SchemaValidationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"", "  ", "id, id", "nested", "id,"})
+    @ValueSource(strings = {"", "  ", "missing", "id, id", "nested", "id,"})
     void testInvalidMultiValueChildSelector(String selector) {
         Map<String, String> options = new HashMap<>();
         options.put(BUCKET.key(), "-1");
@@ -122,10 +122,10 @@ class SchemaValidationTest {
     }
 
     @Test
-    void testMultiValueChildSelectorCompatibilityAndPrecedence() {
+    void testMultiValueChildSelectorIsColumnScoped() {
         Map<String, String> options = new HashMap<>();
         options.put(BUCKET.key(), "-1");
-        options.put("fields.tags.pk-multivalue.index.options", "{\"fields\":\"missing\"}");
+        options.put("fields.tags.pk-multivalue.index.options", "{\"fields\":\"ignored\"}");
         options.put("multivalue-index.fields", "ignored");
         List<DataField> fields =
                 singletonList(
@@ -134,11 +134,7 @@ class SchemaValidationTest {
                                 "tags",
                                 DataTypes.ARRAY(
                                         DataTypes.ROW(DataTypes.FIELD(1, "id", DataTypes.INT())))));
-        TableSchema invalid = new TableSchema(1, fields, 2, emptyList(), emptyList(), options, "");
-        assertThatThrownBy(() -> validateTableSchema(invalid))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("missing")
-                .hasMessageContaining("fields.tags.pk-multivalue.index.options");
+        validateTableSchema(new TableSchema(1, fields, 2, emptyList(), emptyList(), options, ""));
         options.put("fields.tags.index-options", "{\"fields\":\"id\"}");
         validateTableSchema(new TableSchema(2, fields, 2, emptyList(), emptyList(), options, ""));
         options.put("fields.tags.index-options", "{\"compression\":\"zstd\"}");
