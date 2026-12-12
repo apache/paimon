@@ -301,7 +301,7 @@ not cover a query on `text_embedding`. VECTOR columns outside the index list rem
 | `multivalue-index.compression` | `none` | Dictionary-block compression algorithm. |
 | `multivalue-index.compression-level` | `1` | Dictionary-block compression level. |
 | `global-index.search-mode` | Not set | Legacy fallback search mode. Family-specific options take precedence. |
-| `vector-index.search-mode` | `fast` | Search mode for primary-key Vector queries. `full` and `detail` search uncovered files exactly. |
+| `vector-index.search-mode` | `fast` for ordinary Top-K, `detail` for range search | `full` and `detail` search eligible uncovered files exactly. |
 | `full-text-index.search-mode` | `fast` | Search mode for primary-key Full Text queries. Only `fast` is currently supported. |
 
 The plural `index-columns` spelling takes precedence over the singular
@@ -378,8 +378,8 @@ scan can read, then check which of those files have an active index group.
 | Query | Indexed files | Files without an active index group |
 | --- | --- | --- |
 | BTree, Bitmap, Multivalue, or FM predicate | Prune using the index; apply predicates and deletion vectors | Read through the ordinary data path |
-| Vector, `fast` (default) | Search the ANN index | Omitted |
-| Vector, `full` or `detail` | Search the ANN index | Evaluate vectors exactly and merge the candidates |
+| Vector, `fast` (default for ordinary Top-K) | Search the ANN index | Omitted |
+| Vector, `full` or `detail` (default for range search) | Search the ANN index | Evaluate vectors exactly and merge the candidates |
 | Full Text, `fast` (default and only supported mode) | Search the persistent text index | Omitted |
 
 ![For files visible to a batch scan, scalar indexes fall back to scanning uncovered files, Vector fast and Full Text omit them, and Vector full or detail evaluates them exactly.](/img/primary-key-index-coverage.svg)
@@ -511,6 +511,79 @@ try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(plan)
 </TabItem>
 
 </Tabs>
+
+### Distance Range Search (Java)
+
+Use `newPrimaryKeyVectorRangeRead` for a configured single-vector column. Each call searches one
+snapshot and identifies a row by partition, bucket, data file and position within that file.
+The result keeps the file and deletion-vector selections needed to read that snapshot after
+a concurrent commit.
+
+Pass one or more queries at execution time. All queries share the same range and filters.
+Without a limit, `searchBatch` delivers up to 4,096 matches for one query per callback in
+unspecified order. Process each chunk before returning to keep memory bounded.
+
+```java
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.predicate.VectorDistanceRange;
+import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.table.source.PrimaryKeyVectorRangeRead;
+import org.apache.paimon.table.source.PrimaryKeyVectorResult;
+import org.apache.paimon.types.RowType;
+
+import java.util.Collections;
+import java.util.List;
+
+float[][] queries = {{1, 0, 0}, {0, 1, 0}};
+VectorDistanceRange range = VectorDistanceRange.closed(0.05, 0.2);
+RowType projection = table.rowType().project(Collections.singletonList("id"));
+PrimaryKeyVectorRangeRead read = table.newVectorSearchBuilder()
+        .withVectorColumn("embedding")
+        .newPrimaryKeyVectorRangeRead(range);
+
+read.searchBatch(queries, (queryIndex, chunk) -> {
+    try (RecordReader<InternalRow> rows = read.createReader(chunk, projection)) {
+        rows.forEachRemaining(row -> System.out.println(queryIndex + " " + row.getLong(0)));
+    }
+});
+```
+
+Set a positive limit to keep the best K matches **within** the range across all files, buckets
+and partitions. For squared distances 0, 1, 4 and 9, the best two in `[1, 9]` are 1 and 4.
+
+```java
+PrimaryKeyVectorRangeRead limited = table.newVectorSearchBuilder()
+        .withVectorColumn("embedding")
+        .withLimit(2)
+        .newPrimaryKeyVectorRangeRead(range);
+List<PrimaryKeyVectorResult> results = limited.searchTopK(queries);
+PrimaryKeyVectorResult first = results.get(0);
+first.positions().forEach(hit -> System.out.println(hit.score()));
+try (RecordReader<InternalRow> rows = limited.createReader(first, projection)) {
+    rows.forEachRemaining(row -> System.out.println(row.getLong(0)));
+}
+```
+
+- `atMost(max)`, `atLeast(min)` and `closed(min, max)` include their endpoints. Use finite bounds
+  in the index metric's units. L2 is squared Euclidean distance, cosine is one minus cosine
+  similarity, and inner product is the negative dot product.
+- Top-K keeps a bounded heap per query. It orders positions by increasing distance, then
+  partition bytes, bucket, file name and row position. Two distances can round to the same
+  float score. [Data Evolution](../multimodal-table/global-index/vector) ranks by decreasing
+  score and breaks ties by global row ID. Both readers return rows in unspecified order.
+  Use `ScoreRecordIterator.returnedScore()` after each `next()` to get the current row's score.
+- Partition and scalar filters and deletion vectors apply before the limit. The default
+  `detail` mode also checks eligible compacted files without an active index. Use
+  `withOption("vector-index.search-mode", "fast")` to search only indexed files.
+  [File eligibility](#maintenance-and-coverage) is the same as for ordinary Top-K.
+- Native range search probes all IVF lists or runs exhaustive DiskANN by default. Setting
+  `ivf.nprobe` or `diskann.l_search` can reduce recall. IVF-SQ, IVF-PQ and IVF-RQ use
+  estimated distances. Range search does not rerank these hits from original vectors.
+- Membership compares Float32 distances directly with the original double bounds. Uncovered
+  rows follow IVF-Flat's Float32 cosine normalization and accumulation order on common AVX2
+  and NEON platforms. CPU-specific rounding can still affect a hit at a boundary, for example
+  when the native library uses a scalar kernel on an x86 CPU without AVX2. Bounds are never
+  widened by a tolerance.
 
 ### Exact Rerank
 
