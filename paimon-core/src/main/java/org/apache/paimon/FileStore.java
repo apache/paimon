@@ -120,6 +120,20 @@ public interface FileStore<T> {
             boolean allowExplicitCast,
             boolean caseSensitive);
 
+    default boolean mergeSchema(
+            RowType rowType,
+            boolean typeWidening,
+            boolean allowExplicitCast,
+            boolean caseSensitive,
+            @Nullable Long expectedBaseSchemaId) {
+        if (expectedBaseSchemaId != null) {
+            throw new UnsupportedOperationException(
+                    this.getClass().getName()
+                            + " does not support mergeSchema with expectedBaseSchemaId.");
+        }
+        return mergeSchema(rowType, typeWidening, allowExplicitCast, caseSensitive);
+    }
+
     List<TagCallback> createTagCallbacks(FileStoreTable table);
 
     void setManifestCache(SegmentsCache<Path> manifestCache);

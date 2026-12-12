@@ -400,7 +400,11 @@ class PaimonAnalysis(session: SparkSession) extends Rule[LogicalPlan] {
         }
       case _ => return None
     }
-    if (TimeTravelUtil.hasTimeTravelOptions(Options.fromMap(fileStoreTable.options()))) {
+    if (
+      PaimonMergeActionTags.pendingSchemaEvolutionBaseId(relation).isDefined ||
+      SchemaEvolutionHelper.isPendingEvolution(fileStoreTable) ||
+      TimeTravelUtil.hasTimeTravelOptions(Options.fromMap(fileStoreTable.options()))
+    ) {
       return None
     }
     val latestOpt = fileStoreTable.schemaManager().latest()

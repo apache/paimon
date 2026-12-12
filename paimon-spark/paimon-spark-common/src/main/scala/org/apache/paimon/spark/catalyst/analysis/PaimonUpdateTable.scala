@@ -59,7 +59,7 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
               // `readSidePadding` Project whose output has different exprIds than `relation`, and
               // the parsed assignment keys reference the Project's attributes. Order matches
               // `relation.output` 1:1, so the subsequent zip stays correct.
-              val alignedAssignments = PaimonAssignmentUtils.alignUpdateAssignments(
+              val alignedAssignments = new PaimonAssignmentUtils(table.name).alignUpdateAssignments(
                 u.table.output,
                 assignments,
                 fromStar = false,

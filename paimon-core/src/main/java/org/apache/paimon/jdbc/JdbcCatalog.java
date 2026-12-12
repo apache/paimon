@@ -61,6 +61,8 @@ import org.apache.paimon.shade.guava30.com.google.common.util.concurrent.Striped
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
@@ -713,10 +715,19 @@ public class JdbcCatalog extends AbstractCatalog {
     @Override
     protected void alterTableImpl(Identifier identifier, List<SchemaChange> changes)
             throws ColumnAlreadyExistException, TableNotExistException, ColumnNotExistException {
+        alterTableImpl(identifier, changes, null);
+    }
+
+    @Override
+    protected void alterTableImpl(
+            Identifier identifier, List<SchemaChange> changes, @Nullable Long expectedBaseSchemaId)
+            throws ColumnAlreadyExistException, TableNotExistException, ColumnNotExistException {
         assertMainBranch(identifier);
         SchemaManager schemaManager = getSchemaManager(identifier);
         try {
-            runWithLock(identifier, () -> schemaManager.commitChanges(changes));
+            runWithLock(
+                    identifier,
+                    () -> schemaManager.commitChanges(changes, true, expectedBaseSchemaId));
             if (syncTableProperties()) {
                 TableSchema updatedSchema = schemaManager.latest().get();
                 execute(

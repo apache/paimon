@@ -38,6 +38,7 @@ import org.apache.paimon.rest.responses.GetTagResponse;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.SchemaEvolutionConflictException;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.SchemaValidation;
 import org.apache.paimon.schema.TableSchema;
@@ -506,11 +507,25 @@ public abstract class AbstractCatalog implements Catalog {
     public void alterTable(
             Identifier identifier, List<SchemaChange> changes, boolean ignoreIfNotExists)
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        alterTable(identifier, changes, ignoreIfNotExists, null);
+    }
+
+    @Override
+    public void alterTable(
+            Identifier identifier,
+            List<SchemaChange> changes,
+            boolean ignoreIfNotExists,
+            @Nullable Long expectedBaseSchemaId)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
         checkNotSystemTable(identifier, "alterTable");
 
         try {
             // Validate the resulting schema, rather than the old runtime options.
-            loadTableSchema(identifier);
+            TableSchema current = loadTableSchema(identifier);
+            if (expectedBaseSchemaId != null && current.id() != expectedBaseSchemaId) {
+                throw new SchemaEvolutionConflictException(
+                        identifier, expectedBaseSchemaId, current.id());
+            }
         } catch (TableNotExistException e) {
             if (ignoreIfNotExists) {
                 return;
@@ -518,11 +533,17 @@ public abstract class AbstractCatalog implements Catalog {
             throw new TableNotExistException(identifier);
         }
 
-        alterTableImpl(identifier, changes);
+        alterTableImpl(identifier, changes, expectedBaseSchemaId);
     }
 
     protected abstract void alterTableImpl(Identifier identifier, List<SchemaChange> changes)
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException;
+
+    protected void alterTableImpl(
+            Identifier identifier, List<SchemaChange> changes, @Nullable Long expectedBaseSchemaId)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        alterTableImpl(identifier, changes);
+    }
 
     @Override
     public void replaceTable(Identifier identifier, Schema newSchema, boolean ignoreIfNotExists)

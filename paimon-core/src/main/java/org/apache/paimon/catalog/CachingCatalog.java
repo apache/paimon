@@ -247,8 +247,25 @@ public class CachingCatalog extends DelegateCatalog {
     public void alterTable(
             Identifier identifier, List<SchemaChange> changes, boolean ignoreIfNotExists)
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
-        super.alterTable(identifier, changes, ignoreIfNotExists);
-        invalidateTable(identifier);
+        try {
+            super.alterTable(identifier, changes, ignoreIfNotExists);
+        } finally {
+            invalidateTable(identifier);
+        }
+    }
+
+    @Override
+    public void alterTable(
+            Identifier identifier,
+            List<SchemaChange> changes,
+            boolean ignoreIfNotExists,
+            @Nullable Long expectedBaseSchemaId)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        try {
+            super.alterTable(identifier, changes, ignoreIfNotExists, expectedBaseSchemaId);
+        } finally {
+            invalidateTable(identifier);
+        }
     }
 
     @Override

@@ -18,7 +18,7 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
-import org.apache.spark.sql.catalyst.plans.logical.{MergeAction, MergeIntoTable}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, MergeAction, MergeIntoTable}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 
 /**
@@ -29,12 +29,19 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
  * [[ALIGNED]] is a node-level tag on `MergeIntoTable` set after the post-hoc rule has aligned
  * assignments to the target output. The outer analyzer batch re-runs the rule once to verify
  * idempotence; this tag short-circuits re-application so values aren't wrapped twice.
+ *
+ * [[PENDING_SCHEMA_EVOLUTION]] records the persisted base schema ID on a target relation whose
+ * table was evolved in memory during analysis so subsequent Analyzer passes do not mistake the
+ * uncommitted evolution for a stale cached target.
  */
 object PaimonMergeActionTags {
 
   val FROM_STAR: TreeNodeTag[Boolean] = TreeNodeTag[Boolean]("paimon.merge.fromStar")
 
   val ALIGNED: TreeNodeTag[Boolean] = TreeNodeTag[Boolean]("paimon.merge.aligned")
+
+  val PENDING_SCHEMA_EVOLUTION: TreeNodeTag[Long] =
+    TreeNodeTag[Long]("paimon.merge.pendingSchemaEvolutionBaseId")
 
   def isFromStar(action: MergeAction): Boolean =
     action.getTagValue(FROM_STAR).contains(true)
@@ -54,5 +61,13 @@ object PaimonMergeActionTags {
   def markAligned[T <: MergeIntoTable](merge: T): T = {
     merge.setTagValue(ALIGNED, true)
     merge
+  }
+
+  def pendingSchemaEvolutionBaseId(plan: LogicalPlan): Option[Long] =
+    plan.getTagValue(PENDING_SCHEMA_EVOLUTION)
+
+  def markPendingSchemaEvolution[T <: LogicalPlan](plan: T, baseSchemaId: Long): T = {
+    plan.setTagValue(PENDING_SCHEMA_EVOLUTION, baseSchemaId)
+    plan
   }
 }

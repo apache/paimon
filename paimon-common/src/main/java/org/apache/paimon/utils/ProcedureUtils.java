@@ -77,6 +77,23 @@ public class ProcedureUtils {
             Integer retainMin,
             String olderThanStr,
             Integer maxDeletes) {
+        return fillInSnapshotOptions(
+                tableOptions, tableOptions, retainMax, retainMin, olderThanStr, maxDeletes);
+    }
+
+    /**
+     * Builds the snapshot expiration config of a procedure call.
+     *
+     * @param persistedOptions options stored in the table, which consumers read with
+     * @param tableOptions options of this call, including the procedure's dynamic options
+     */
+    public static ExpireConfig.Builder fillInSnapshotOptions(
+            CoreOptions persistedOptions,
+            CoreOptions tableOptions,
+            Integer retainMax,
+            Integer retainMin,
+            String olderThanStr,
+            Integer maxDeletes) {
 
         ExpireConfig.Builder builder = ExpireConfig.builder();
         builder.snapshotRetainMax(
@@ -109,6 +126,10 @@ public class ProcedureUtils {
             builder.snapshotTimeRetain(
                     Duration.ofMillis(System.currentTimeMillis() - olderThanMills));
         }
+        // Consumers may stop fencing snapshots only if their readers can fall back to changelogs,
+        // which follows the stored lifecycle, and this expiration keeps those changelogs.
+        builder.consumerChangelogOnly(
+                persistedOptions.consumerChangelogOnly() && builder.build().isChangelogDecoupled());
         return builder;
     }
 

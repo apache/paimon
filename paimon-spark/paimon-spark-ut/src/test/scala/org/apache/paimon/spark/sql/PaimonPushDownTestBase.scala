@@ -37,6 +37,60 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
 
   import testImplicits._
 
+  test("EXISTS and NOT EXISTS prune the scan to correlation, join and filter columns") {
+    withSQLConf("spark.sql.adaptive.enabled" -> "false") {
+      withTable("facts", "dim") {
+        sql("CREATE TABLE facts (k INT, dim_id INT, payload STRING) USING paimon")
+        sql("CREATE TABLE dim (dim_id INT, flag INT, payload STRING) USING paimon")
+        sql("INSERT INTO facts VALUES (1, 10, 'a'), (1, 10, 'b'), (2, 20, 'c'), (NULL, 10, 'd')")
+        sql("INSERT INTO dim VALUES (10, 1, 'a'), (20, 0, 'b')")
+
+        for {
+          joinCondition <- Seq("ON f.dim_id = d.dim_id", "USING (dim_id)")
+          negated <- Seq(false, true)
+        } {
+          val predicate = if (negated) "NOT EXISTS" else "EXISTS"
+          val result = spark.sql(s"""
+                                    |SELECT k FROM VALUES (1), (1), (2), (NULL) AS o(k)
+                                    |WHERE $predicate (
+                                    |  SELECT * FROM facts f JOIN dim d $joinCondition
+                                    |  WHERE f.k = o.k AND d.flag = 1)
+                                    |""".stripMargin)
+          val expected = if (negated) Seq(Row(2), Row(null)) else Seq(Row(1), Row(1))
+          checkAnswer(result, expected)
+
+          val schemas = result.queryExecution.executedPlan.collect {
+            case batch: BatchScanExec if batch.scan.isInstanceOf[PaimonScan] =>
+              val scan = batch.scan.asInstanceOf[PaimonScan]
+              scan.table.name() -> scan.readSchema().fieldNames.toSeq
+          }.toMap
+          withClue(s"$predicate with $joinCondition: ") {
+            assert(schemas("facts") == Seq("k", "dim_id"))
+            assert(schemas("dim") == Seq("dim_id", "flag"))
+          }
+        }
+      }
+    }
+  }
+
+  test("EXISTS preserves aggregates on empty input and set operations that compare row values") {
+    withTable("records", "other") {
+      sql("CREATE TABLE records (k INT, payload STRING) USING paimon")
+      sql("CREATE TABLE other (k INT, payload STRING) USING paimon")
+      sql("INSERT INTO records VALUES (1, 'a'), (1, 'b')")
+      sql("INSERT INTO other VALUES (1, 'c')")
+      checkAnswer(
+        spark.sql("SELECT 1 WHERE EXISTS (SELECT count(*) FROM records WHERE k = 2)"),
+        Seq(Row(1)))
+      checkAnswer(
+        spark.sql("SELECT 1 WHERE EXISTS (SELECT * FROM records EXCEPT SELECT * FROM other)"),
+        Seq(Row(1)))
+      checkAnswer(
+        spark.sql("SELECT 1 WHERE EXISTS (SELECT * FROM records INTERSECT SELECT * FROM other)"),
+        Seq.empty)
+    }
+  }
+
   test(s"Paimon push down: apply partition filter push down with non-partitioned table") {
     spark.sql(s"""
                  |CREATE TABLE T (id INT, name STRING, pt STRING)

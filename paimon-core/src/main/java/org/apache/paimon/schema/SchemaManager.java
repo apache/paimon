@@ -74,12 +74,42 @@ public interface SchemaManager extends Serializable {
             throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
                     Catalog.ColumnNotExistException;
 
+    default TableSchema commitChanges(
+            List<SchemaChange> changes,
+            boolean allowSchemaReuse,
+            @Nullable Long expectedBaseSchemaId)
+            throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
+                    Catalog.ColumnNotExistException {
+        if (!allowSchemaReuse || expectedBaseSchemaId != null) {
+            throw new UnsupportedOperationException(
+                    this.getClass().getName()
+                            + " does not support commitChanges with allowSchemaReuse/expectedBaseSchemaId.");
+        }
+        return commitChanges(changes);
+    }
+
     boolean mergeSchema(
             RowType rowType,
             boolean typeWidening,
             boolean allowExplicitCast,
             boolean caseSensitive,
             @Nullable SchemaModification schemaModification);
+
+    default boolean mergeSchema(
+            RowType rowType,
+            boolean typeWidening,
+            boolean allowExplicitCast,
+            boolean caseSensitive,
+            @Nullable SchemaModification schemaModification,
+            @Nullable Long expectedBaseSchemaId) {
+        if (expectedBaseSchemaId != null) {
+            throw new UnsupportedOperationException(
+                    this.getClass().getName()
+                            + " does not support mergeSchema with expectedBaseSchemaId.");
+        }
+        return mergeSchema(
+                rowType, typeWidening, allowExplicitCast, caseSensitive, schemaModification);
+    }
 
     boolean commit(TableSchema newSchema) throws Exception;
 

@@ -68,6 +68,7 @@ import org.apache.paimon.rest.responses.GetViewResponse;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.SchemaEvolutionConflictException;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FormatTable;
@@ -717,9 +718,19 @@ public class RESTCatalog implements Catalog {
     public void alterTable(
             Identifier identifier, List<SchemaChange> changes, boolean ignoreIfNotExists)
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        alterTable(identifier, changes, ignoreIfNotExists, null);
+    }
+
+    @Override
+    public void alterTable(
+            Identifier identifier,
+            List<SchemaChange> changes,
+            boolean ignoreIfNotExists,
+            @Nullable Long expectedBaseSchemaId)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
         checkNotSystemTable(identifier, "alterTable");
         try {
-            api.alterTable(identifier, changes);
+            api.alterTable(identifier, changes, expectedBaseSchemaId);
         } catch (NoSuchResourceException e) {
             if (!ignoreIfNotExists) {
                 if (StringUtils.equals(e.resourceType(), ErrorResponse.RESOURCE_TYPE_TABLE)) {
@@ -734,6 +745,11 @@ public class RESTCatalog implements Catalog {
                 }
             }
         } catch (AlreadyExistsException e) {
+            if (expectedBaseSchemaId != null
+                    && !StringUtils.equals(e.resourceType(), ErrorResponse.RESOURCE_TYPE_COLUMN)) {
+                throw new SchemaEvolutionConflictException(
+                        e.getMessage(), e, expectedBaseSchemaId, -1L);
+            }
             throw new ColumnAlreadyExistException(identifier, e.resourceName());
         } catch (ForbiddenException e) {
             throw new TableNoPermissionException(identifier, e);

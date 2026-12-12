@@ -882,7 +882,14 @@ public class RESTApi {
      *     this table
      */
     public void alterTable(Identifier identifier, List<SchemaChange> changes) {
-        AlterTableRequest request = new AlterTableRequest(changes);
+        alterTable(identifier, changes, null);
+    }
+
+    public void alterTable(
+            Identifier identifier,
+            List<SchemaChange> changes,
+            @Nullable Long expectedBaseSchemaId) {
+        AlterTableRequest request = new AlterTableRequest(changes, expectedBaseSchemaId);
         client.post(
                 resourcePaths.table(identifier.getDatabaseName(), identifier.getObjectName()),
                 request,

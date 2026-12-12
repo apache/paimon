@@ -159,7 +159,7 @@ CALL sys.remove_orphan_blobs(
 
 ## remove_unexisting_files
 
-Procedure to remove unexisting data files from manifest entries. See [Java docs](https://paimon.apache.org/docs/master/api/java/org/apache/paimon/flink/action/RemoveUnexistingFilesAction.html) for detailed use cases. Arguments:
+Procedure to remove unexisting data files from manifest entries. See [Java docs](https://github.com/apache/paimon/blob/master/paimon-flink/paimon-flink-common/src/main/java/org/apache/paimon/flink/action/RemoveUnexistingFilesAction.java) for detailed use cases. Arguments:
 
 - `table`: the target table identifier. Cannot be empty, you can use database_name.* to clean whole database.
 

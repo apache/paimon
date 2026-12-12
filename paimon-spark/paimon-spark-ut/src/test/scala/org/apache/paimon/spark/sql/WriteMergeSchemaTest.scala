@@ -18,14 +18,17 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.FileStore
 import org.apache.paimon.catalog.{CachingCatalog, Identifier}
-import org.apache.paimon.schema.SchemaChange
+import org.apache.paimon.schema.{FileSystemSchemaManager, SchemaChange, TableSchema}
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.spark.catalyst.analysis.PaimonRelation
+import org.apache.paimon.spark.catalyst.analysis.{MergeSchemaEvolutionHelper, PaimonAnalysis, PaimonMergeActionTags, PaimonMergeInto, PaimonRelation}
 import org.apache.paimon.spark.commands.SchemaEvolutionHelper
+import org.apache.paimon.table.{DelegatedFileStoreTable, FileStoreTable, FileStoreTableFactory}
 import org.apache.paimon.types.DataTypes
 
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.plans.logical.MergeIntoTable
 import org.apache.spark.sql.types.{ArrayType, IntegerType, LongType, StringType, StructField, StructType}
 
 class WriteMergeSchemaTest extends PaimonSparkTestBase {
@@ -1415,5 +1418,262 @@ class WriteMergeSchemaTest extends PaimonSparkTestBase {
       }
       assert(baseTable.schemaManager().latest().get().id() == 2L)
     }
+  }
+
+  test("MERGE INTO with merge-schema: single writer adding new STRUCT and nested columns") {
+    withTable("t") {
+      sql(
+        "CREATE TABLE t (id INT) USING paimon TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '1')")
+      sql("INSERT INTO t VALUES (1)")
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        sql("""MERGE INTO t
+              |USING (
+              |  SELECT 1 AS id,
+              |         named_struct('x', 42, 'nested', named_struct('y', 'ok')) AS payload,
+              |         array(named_struct('k', 7)) AS items
+              |  UNION ALL
+              |  SELECT 2 AS id,
+              |         named_struct('x', 99, 'nested', named_struct('y', 'new')) AS payload,
+              |         array(named_struct('k', 8)) AS items
+              |) s
+              |ON t.id = s.id
+              |WHEN MATCHED THEN UPDATE SET *
+              |WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+      }
+
+      checkAnswer(
+        sql("SELECT id, payload.x, payload.nested.y, items[0].k FROM t ORDER BY id"),
+        Seq(Row(1, 42, "ok", 7), Row(2, 99, "new", 8)))
+    }
+  }
+
+  test(
+    "MERGE INTO commitEvolvedSchemaAtExecution rejects competing commit injected after initial latest() read") {
+    withTable("t_cat", "t_fs") {
+      // Case 1: Catalog-backed table — competing alterTable injected right between initial
+      // schemaManager.latest() check and table.store().mergeSchema(...).
+      sql("CREATE TABLE t_cat (a INT, b INT)")
+      sql("INSERT INTO t_cat VALUES (1, 1)")
+
+      val cachingCatalog = paimonCatalog.asInstanceOf[CachingCatalog]
+      val identifier = Identifier.create(dbName0, "t_cat")
+      val baseCatTable = loadTable("t_cat")
+      val catRelation =
+        PaimonRelation.getPaimonRelation(spark.table("t_cat").queryExecution.analyzed)
+      val evolvedCatTable = SchemaEvolutionHelper
+        .evolvedTableInMemory(
+          baseCatTable,
+          StructType(Seq(StructField("c", IntegerType, nullable = true))),
+          spark)
+        .get
+      val evolvedCatRelation = PaimonMergeActionTags.markPendingSchemaEvolution(catRelation, 0L)
+
+      var injectedCatalogConflict = false
+      val racingCatTable = new StoreHookTable(
+        evolvedCatTable,
+        () => {
+          injectedCatalogConflict = true
+          cachingCatalog
+            .wrapped()
+            .alterTable(
+              identifier,
+              java.util.Collections.singletonList(
+                SchemaChange.addColumn("other", DataTypes.STRING())),
+              false)
+        }
+      )
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        val ex = intercept[IllegalStateException] {
+          SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(
+            racingCatTable,
+            evolvedCatRelation,
+            spark)
+        }
+        assert(ex.getMessage.contains("changed concurrently"))
+      }
+      assert(injectedCatalogConflict)
+      val latestCatSchema = baseCatTable.schemaManager().latest().get()
+      assert(latestCatSchema.id() == 1L)
+      assert(
+        scala.collection.JavaConverters.asScalaBuffer(latestCatSchema.fieldNames()).toSeq ==
+          Seq("a", "b", "other"))
+      assert(!cachingCatalog.tableCache().asMap().containsKey(identifier))
+
+      // Case 2: Filesystem-only table (no CatalogLoader) — competing FileSystemSchemaManager
+      // commit injected right between initial latest() check and store().mergeSchema(...).
+      sql("CREATE TABLE t_fs (a INT, b INT)")
+      sql("INSERT INTO t_fs VALUES (1, 1)")
+
+      val fsLocation = loadTable("t_fs").location()
+      val baseFsTable = FileStoreTableFactory.create(loadTable("t_fs").fileIO(), fsLocation)
+      val fsRelation =
+        PaimonRelation.getPaimonRelation(spark.table("t_fs").queryExecution.analyzed)
+      val evolvedFsTable = SchemaEvolutionHelper
+        .evolvedTableInMemory(
+          baseFsTable,
+          StructType(Seq(StructField("c", IntegerType, nullable = true))),
+          spark)
+        .get
+      val evolvedFsRelation = PaimonMergeActionTags.markPendingSchemaEvolution(fsRelation, 0L)
+
+      var injectedFsConflict = false
+      val racingFsTable = new StoreHookTable(
+        evolvedFsTable,
+        () => {
+          injectedFsConflict = true
+          val fsSchemaManager = new FileSystemSchemaManager(baseFsTable.fileIO(), fsLocation)
+          fsSchemaManager.commitChanges(SchemaChange.addColumn("other", DataTypes.STRING()))
+        }
+      )
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        val ex = intercept[IllegalStateException] {
+          SchemaEvolutionHelper.commitEvolvedSchemaAtExecution(
+            racingFsTable,
+            evolvedFsRelation,
+            spark)
+        }
+        assert(ex.getMessage.contains("changed concurrently"))
+      }
+      assert(injectedFsConflict)
+      val latestFsSchema = baseFsTable.schemaManager().latest().get()
+      assert(latestFsSchema.id() == 1L)
+      assert(
+        scala.collection.JavaConverters.asScalaBuffer(latestFsSchema.fieldNames()).toSeq ==
+          Seq("a", "b", "other"))
+    }
+  }
+
+  test(
+    "PaimonAnalysis preserves uncommitted in-memory MergeIntoTable schema evolution across passes") {
+    withTable("t") {
+      sql("""CREATE TABLE t (id INT, payload STRUCT<name: STRING>) USING paimon
+            |TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '1')""".stripMargin)
+      sql("INSERT INTO t VALUES (1, named_struct('name', 'old'))")
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        val targetPlan = spark.table("t").queryExecution.analyzed
+        val sourcePlan = spark
+          .sql("SELECT 1 AS id, named_struct('name', NULL, 'added', 10) AS payload, 'x' AS extra")
+          .as("s")
+          .queryExecution
+          .analyzed
+        val rawMerge = spark.sessionState.sqlParser
+          .parsePlan("""MERGE INTO t
+                       |USING s
+                       |ON t.id = s.id
+                       |WHEN MATCHED THEN UPDATE SET *""".stripMargin)
+          .asInstanceOf[MergeIntoTable]
+          .copy(targetTable = targetPlan, sourceTable = sourcePlan)
+
+        // Simulate Spark 4.1's multi-pass Resolution batch:
+        // 1) PaimonAnalysis resolves the initial MergeIntoTable.
+        // 2) Spark41MergeIntoRewrite evolves the target schema in memory and aligns actions,
+        //    returning MergeIntoTable without ALIGNED because v2Table.copy drops row-level ops.
+        // 3) PaimonAnalysis runs again on the next Resolution iteration while on-disk schema is 0.
+        // 4) Post-hoc PaimonMergeInto converts the evolved plan and executes it cleanly.
+        val resolvedMerge = new PaimonAnalysis(spark).apply(rawMerge).asInstanceOf[MergeIntoTable]
+        val helper = new MergeSchemaEvolutionHelper {
+          def evolveAndAlign(m: MergeIntoTable): MergeIntoTable = {
+            val rel = PaimonRelation.getPaimonRelation(m.targetTable)
+            val tbl = rel.table.asInstanceOf[org.apache.paimon.spark.SparkTable]
+            val evolved = evolveTargetIfNeeded(m, rel, tbl, spark, _.notMatchedBySourceActions)
+              .map(_._1)
+              .getOrElse(m)
+            alignAllMergeActions(evolved, evolved.targetTable.output)
+          }
+        }
+        val mergeAfterFirst = helper.evolveAndAlign(resolvedMerge)
+        val targetAfterFirst = PaimonRelation.getPaimonRelation(mergeAfterFirst.targetTable)
+        val tableAfterFirst =
+          targetAfterFirst.table
+            .asInstanceOf[org.apache.paimon.spark.SparkTable]
+            .getTable
+            .asInstanceOf[org.apache.paimon.table.FileStoreTable]
+        assert(tableAfterFirst.schema().id() == 1L)
+        assert(loadTable("t").schemaManager().latest().get().id() == 0L)
+        assert(PaimonMergeActionTags.pendingSchemaEvolutionBaseId(targetAfterFirst).contains(0L))
+        assert(SchemaEvolutionHelper.isPendingEvolution(tableAfterFirst))
+
+        val secondPass = new PaimonAnalysis(spark).apply(mergeAfterFirst)
+        val mergeAfterSecond = secondPass.asInstanceOf[MergeIntoTable]
+        val targetAfterSecond = PaimonRelation.getPaimonRelation(mergeAfterSecond.targetTable)
+        val tableAfterSecond =
+          targetAfterSecond.table
+            .asInstanceOf[org.apache.paimon.spark.SparkTable]
+            .getTable
+            .asInstanceOf[org.apache.paimon.table.FileStoreTable]
+        assert(tableAfterSecond.schema().id() == 1L)
+        assert(mergeAfterSecond.resolved)
+
+        val finalPlan = PaimonMergeInto(spark).apply(mergeAfterSecond)
+        finalPlan.asInstanceOf[org.apache.spark.sql.execution.command.RunnableCommand].run(spark)
+        checkAnswer(
+          sql("SELECT id, payload.name, payload.added, extra FROM t"),
+          Row(1, null, 10, "x"))
+      }
+    }
+  }
+
+  test("MERGE INTO with merge-schema and WHEN MATCHED on non-empty Data Evolution table") {
+    withTable("target") {
+      sql("""CREATE TABLE target (id INT, v STRING) USING paimon
+            |TBLPROPERTIES (
+            |  'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true'
+            |)""".stripMargin)
+      sql("INSERT INTO target VALUES (1, 'a'), (2, 'b')")
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        sql("""MERGE INTO target
+              |USING (
+              |  SELECT 1 AS id, 'a_new' AS v, named_struct('k', 10) AS extra
+              |  UNION ALL
+              |  SELECT 3 AS id, 'c' AS v, named_struct('k', 30) AS extra
+              |) s
+              |ON target.id = s.id
+              |WHEN MATCHED THEN UPDATE SET *
+              |WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+      }
+
+      val persistedOptions = loadTable("target").schema().options()
+      assert(!persistedOptions.containsKey("scan.snapshot-id"))
+      assert(!persistedOptions.containsKey("scalar-index.search-mode"))
+      checkAnswer(
+        sql("SELECT id, v, extra.k FROM target ORDER BY id"),
+        Seq(Row(1, "a_new", 10), Row(2, "b", null), Row(3, "c", 30))
+      )
+    }
+  }
+
+  private class StoreHookTable(wrapped: FileStoreTable, onFirstStore: () => Unit)
+    extends DelegatedFileStoreTable(wrapped) {
+    private var invoked = false
+
+    override def store(): FileStore[_] = {
+      if (!invoked) {
+        invoked = true
+        onFirstStore()
+      }
+      super.store()
+    }
+
+    override def copy(newOptions: java.util.Map[String, String]): FileStoreTable =
+      wrapped.copy(newOptions)
+
+    override def copy(newTableSchema: TableSchema): FileStoreTable =
+      wrapped.copy(newTableSchema)
+
+    override def copyWithoutTimeTravel(newOptions: java.util.Map[String, String]): FileStoreTable =
+      wrapped.copyWithoutTimeTravel(newOptions)
+
+    override def copyWithLatestSchema(): FileStoreTable = wrapped.copyWithLatestSchema()
+
+    override def copyWithoutQueryAuth(): FileStoreTable = wrapped.copyWithoutQueryAuth()
+
+    override def switchToBranch(branchName: String): FileStoreTable =
+      wrapped.switchToBranch(branchName)
   }
 }

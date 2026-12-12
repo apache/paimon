@@ -22,7 +22,7 @@ import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.util.OptionUtils
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.analysis.Resolver
+import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, Resolver}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
@@ -42,8 +42,9 @@ object PaimonMergeIntoResolver extends ExpressionHelper {
     val resolvedNotMatched = resolveNotMatchedByTargetActions(merge, resolve, spark)
     val resolvedNotMatchedBySource = resolveNotMatchedBySourceActions(merge, resolve)
 
+    // Spark checks at most one alias for ACCEPT_ANY_SCHEMA before inserting assignment casts.
     SparkShimLoader.shim.createMergeIntoTable(
-      collapseRedundantSubqueryAliases(merge.targetTable),
+      collapseRedundantSubqueryAliases(target),
       merge.sourceTable,
       resolvedCond,
       resolvedMatched,
@@ -67,8 +68,8 @@ object PaimonMergeIntoResolver extends ExpressionHelper {
    */
   private[analysis] def collapseRedundantSubqueryAliases(plan: LogicalPlan): LogicalPlan =
     plan match {
-      case SubqueryAlias(outerAlias, SubqueryAlias(_, child)) =>
-        collapseRedundantSubqueryAliases(SubqueryAlias(outerAlias, child))
+      case alias @ SubqueryAlias(_, nested: SubqueryAlias) =>
+        alias.copy(child = EliminateSubqueryAliases(nested))
       case other => other
     }
 

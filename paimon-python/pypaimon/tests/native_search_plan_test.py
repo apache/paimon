@@ -404,6 +404,93 @@ def test_pk_plans_round_trip_between_backends(source, pk_vector_table, family, f
     _assert_results(_read(_reader(classic, family), family, transported), expected)
 
 
+@pytest.mark.parametrize('mode', ['fast', 'detail'])
+def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
+        pk_vector_table, mode, monkeypatch):
+    import sys
+    from pypaimon.execution.native.runtime import native_pk_vector_pruned_sources_supported
+    from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
+    from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+    from pypaimon.table.source.search_types import (
+        PrimaryKeyVectorScanPlan,
+        PrimaryKeyVectorSearchSplit,
+    )
+
+    def builder(native, filtered=True):
+        value = pk_vector_table.copy({
+            'vector-index.search-mode': mode,
+            'read.native.enabled': str(native).lower(),
+            'scan.native-plan.enabled': 'false',
+        })
+        search = vectors._single(value, [1., 0., 0., 0.], 2)
+        if filtered:
+            search = search.with_filter(
+                value.new_read_builder().new_predicate_builder().equal('id', 3))
+        return search
+
+    classic = builder(False)
+    base_plan = classic.new_vector_search_scan().scan()
+    assert len(base_plan.splits()) == 1
+    base_split = base_plan.splits()[0]
+    assert len(base_split.payloads) == 1
+
+    # Append a synthetic pruned sibling file after the real file so existing
+    # payload ordinals stay unchanged while the payload becomes a strict superset.
+    pruned_payload = copy(base_split.payloads[0])
+    pruned_meta = copy(pruned_payload.global_index_meta)
+    source_meta = PrimaryKeyIndexSourceMeta.from_index_file(base_split.payloads[0])
+    expanded_sources = list(source_meta.source_files) + [
+        PrimaryKeyIndexSourceFile('zzz-pruned.parquet', 3),
+    ]
+    pruned_meta.source_meta = PrimaryKeyIndexSourceMeta(
+        source_meta.data_level, expanded_sources).serialize()
+    pruned_payload.global_index_meta = pruned_meta
+
+    pruned_split = PrimaryKeyVectorSearchSplit(
+        base_split.data_split,
+        (pruned_payload,),
+        (),
+        base_split.row_ranges_by_file,
+    )
+    pruned_plan = PrimaryKeyVectorScanPlan(
+        base_plan.snapshot_id, [pruned_split], base_plan.snapshot())
+    transported = pickle.loads(pickle.dumps(pruned_plan))
+
+    expected = classic.new_vector_search_read().read_plan(transported)
+    assert vectors._rows(pk_vector_table, expected).column('id').to_pylist() == [3]
+    uncovered_expected = None
+    if mode == 'detail' and not native_pk_vector_pruned_sources_supported():
+        uncovered_split = PrimaryKeyVectorSearchSplit(
+            base_split.data_split,
+            (),
+            tuple(f.file_name for f in base_split.data_split.files),
+            base_split.row_ranges_by_file,
+        )
+        uncovered_expected = classic.new_vector_search_read().read_plan(
+            PrimaryKeyVectorScanPlan(
+                base_plan.snapshot_id, [uncovered_split], base_plan.snapshot()))
+
+    # Native consumer must work without optional paimon_vindex installed or repeating the filter.
+    for name in [k for k in sys.modules if k == 'paimon_vindex' or k.startswith('paimon_vindex.')]:
+        monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.setitem(sys.modules, 'paimon_vindex', None)
+    native_reader = pickle.loads(pickle.dumps(builder(True, filtered=False).new_vector_search_read()))
+    with _native_only():
+        actual = native_reader.read_plan(transported)
+        actual_from_splits = native_reader.read(transported.splits())
+    if native_pk_vector_pruned_sources_supported():
+        _assert_results([actual], [expected])
+        _assert_results([actual_from_splits], [expected])
+        assert vectors._rows(pk_vector_table, actual).column('id').to_pylist() == [3]
+    elif mode == 'detail':
+        _assert_results([actual], [uncovered_expected])
+        _assert_results([actual_from_splits], [uncovered_expected])
+        assert vectors._rows(pk_vector_table, actual).column('id').to_pylist() == [3]
+    else:
+        assert actual.positions == ()
+        assert actual_from_splits.positions == ()
+
+
 @pytest.mark.parametrize('family', ['vector', 'full-text'])
 def test_pk_plan_retains_snapshot_and_sources_after_primary_key_update(source, pk_vector_table, family):
     table = source[0] if family == 'full-text' else pk_vector_table

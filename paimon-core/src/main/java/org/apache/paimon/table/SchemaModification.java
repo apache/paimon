@@ -22,6 +22,8 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.schema.SchemaChange;
 
+import javax.annotation.Nullable;
+
 import java.util.List;
 
 /** Handler to alter table schema via catalog. */
@@ -29,12 +31,23 @@ public interface SchemaModification extends AutoCloseable {
 
     void alterSchema(List<SchemaChange> changes) throws Exception;
 
+    default void alterSchema(List<SchemaChange> changes, @Nullable Long expectedBaseSchemaId)
+            throws Exception {
+        alterSchema(changes);
+    }
+
     static SchemaModification create(Catalog catalog, Identifier identifier) {
         return new SchemaModification() {
 
             @Override
             public void alterSchema(List<SchemaChange> changes) throws Exception {
                 catalog.alterTable(identifier, changes, false);
+            }
+
+            @Override
+            public void alterSchema(List<SchemaChange> changes, @Nullable Long expectedBaseSchemaId)
+                    throws Exception {
+                catalog.alterTable(identifier, changes, false, expectedBaseSchemaId);
             }
 
             @Override

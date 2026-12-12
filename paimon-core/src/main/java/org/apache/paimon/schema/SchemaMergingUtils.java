@@ -322,9 +322,10 @@ public class SchemaMergingUtils {
     }
 
     private static DataField assignIdForNewField(DataField field, AtomicInteger highestFieldId) {
+        int id = highestFieldId.incrementAndGet();
         DataType dataType = ReassignFieldId.reassign(field.type(), highestFieldId);
         return new DataField(
-                highestFieldId.incrementAndGet(),
+                id,
                 field.name(),
                 dataType,
                 field.description(),

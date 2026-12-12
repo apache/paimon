@@ -85,6 +85,10 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
     // Compute the evolved schema in memory only; the actual schema commit is deferred to execution
     // (the merge command's run / the V2 write's toBatch) so analysis stays side-effect-free. The
     // evolved relation presents the new columns to the plan; existing rows read them as NULL.
+    val baseSchemaId =
+      SchemaEvolutionHelper
+        .pendingBaseSchemaId(fileStoreTable)
+        .getOrElse(fileStoreTable.schema().id())
     val updatedFileStoreTable = SchemaEvolutionHelper
       .evolvedTableInMemory(fileStoreTable, sourceSchema, spark)
       .getOrElse(return None)
@@ -94,15 +98,18 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
       SparkTypeUtils.fromPaimonRowType(updatedFileStoreTable.schema().logicalRowType()),
       relation.output,
       resolver)
-    val updatedRelation =
-      SparkShimLoader.shim.copyDataSourceV2Relation(relation, updatedV2Table, newOutput)
+    val updatedRelation = PaimonMergeActionTags.markPendingSchemaEvolution(
+      SparkShimLoader.shim.copyDataSourceV2Relation(relation, updatedV2Table, newOutput),
+      baseSchemaId)
     val updatedTargetTable = merge.targetTable.transform {
       case r: DataSourceV2Relation if r eq relation => updatedRelation
     }
 
     val newAttrs = {
       val oldNames = relation.output.map(_.name).toSet
-      newOutput.filterNot(a => oldNames.exists(resolver(_, a.name)))
+      updatedTargetTable.output.collect {
+        case a: AttributeReference if !oldNames.exists(resolver(_, a.name)) => a
+      }
     }
     // Refresh target-side refs to the NEW dataType — `semanticEquals` checks dataType too.
     val newAttrById: Map[ExprId, AttributeReference] = newOutput.map(a => a.exprId -> a).toMap
@@ -126,14 +133,15 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
       targetOutput: Seq[Attribute]): MergeIntoTable = {
     val mergeSchemaEnabled = OptionUtils.writeMergeSchemaEnabled()
     val shim = SparkShimLoader.shim
+    val resolver = new PaimonAssignmentUtils(
+      PaimonRelation.getPaimonRelation(m.targetTable).table.name())
     shim.createMergeIntoTable(
       m.targetTable,
       m.sourceTable,
       m.mergeCondition,
-      PaimonAssignmentUtils.alignActions(m.matchedActions, targetOutput, mergeSchemaEnabled),
-      PaimonAssignmentUtils.alignActions(m.notMatchedActions, targetOutput, mergeSchemaEnabled),
-      PaimonAssignmentUtils
-        .alignActions(shim.notMatchedBySourceActions(m), targetOutput, mergeSchemaEnabled),
+      resolver.alignActions(m.matchedActions, targetOutput, mergeSchemaEnabled),
+      resolver.alignActions(m.notMatchedActions, targetOutput, mergeSchemaEnabled),
+      resolver.alignActions(shim.notMatchedBySourceActions(m), targetOutput, mergeSchemaEnabled),
       withSchemaEvolution = false
     )
   }
@@ -158,7 +166,11 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
   /** Rewrite target-side `AttributeReference`s to the NEW attribute; source-side refs untouched. */
   private def refreshTargetRefs(newAttrById: Map[ExprId, AttributeReference])(
       expr: Expression): Expression = expr.transformUp {
-    case ar: AttributeReference => newAttrById.getOrElse(ar.exprId, ar)
+    case ar: AttributeReference =>
+      newAttrById
+        .get(ar.exprId)
+        .map(updated => updated.withQualifier(ar.qualifier))
+        .getOrElse(ar)
   }
 
   /**

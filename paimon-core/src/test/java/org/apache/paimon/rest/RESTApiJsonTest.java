@@ -256,8 +256,17 @@ public class RESTApiJsonTest {
     public void alterTableRequestParseTest() throws Exception {
         AlterTableRequest request = MockRESTMessage.alterTableRequest();
         String requestStr = RESTApi.toJson(request);
+        org.assertj.core.api.Assertions.assertThat(requestStr)
+                .doesNotContain("expectedBaseSchemaId");
         AlterTableRequest parseData = RESTApi.fromJson(requestStr, AlterTableRequest.class);
-        assertEquals(parseData.getChanges().size(), parseData.getChanges().size());
+        assertEquals(request.getChanges().size(), parseData.getChanges().size());
+        assertEquals(null, parseData.getExpectedBaseSchemaId());
+
+        AlterTableRequest boundedRequest = new AlterTableRequest(request.getChanges(), 3L);
+        String boundedStr = RESTApi.toJson(boundedRequest);
+        org.assertj.core.api.Assertions.assertThat(boundedStr).contains("expectedBaseSchemaId");
+        AlterTableRequest parsedBounded = RESTApi.fromJson(boundedStr, AlterTableRequest.class);
+        assertEquals(Long.valueOf(3L), parsedBounded.getExpectedBaseSchemaId());
     }
 
     @Test
