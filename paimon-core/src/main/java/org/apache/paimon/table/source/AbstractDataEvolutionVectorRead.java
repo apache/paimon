@@ -380,7 +380,10 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 return null;
             }
             RoaringNavigableMap64 matched = evaluation.get().result().results();
-            if (evaluation.get().coveredRanges() != null) {
+            // FULL and DETAIL schedule uncovered ranges as raw splits. FAST must retain
+            // matches proved by a single OR arm even outside the common coverage.
+            if (scalarPrefilterMode != GlobalIndexSearchMode.FAST
+                    && evaluation.get().coveredRanges() != null) {
                 matched =
                         RoaringNavigableMap64.and(
                                 matched, bitmapOf(evaluation.get().coveredRanges()));

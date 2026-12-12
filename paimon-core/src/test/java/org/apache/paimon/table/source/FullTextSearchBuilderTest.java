@@ -2459,6 +2459,19 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                 assertThat(searchWithFilter(table, filter, 10).results()).containsExactly(0L, 1L);
             }
         }
+
+        Predicate key = builder.arrayContains("tags.key", 1);
+        Predicate missingKey = builder.arrayContains("tags.key", 99);
+        Predicate missingValue = builder.arrayContains("tags.value", 99);
+        for (Predicate filter :
+                new Predicate[] {
+                    PredicateBuilder.or(key, missingValue),
+                    PredicateBuilder.or(missingValue, key),
+                    PredicateBuilder.or(key, PredicateBuilder.and(missingKey, missingValue)),
+                    PredicateBuilder.or(key, PredicateBuilder.and(missingValue, missingKey))
+                }) {
+            assertThat(searchWithFilter(table, filter, 10).results()).containsExactly(0L, 1L);
+        }
     }
 
     @ParameterizedTest
