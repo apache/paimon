@@ -28,8 +28,10 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.apache.flink.api.common.functions.util.ListCollector;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -87,6 +89,40 @@ public class MaxwellRecordParserTest {
         CdcRecord cdcRecord = records.get(0).toRichCdcRecord().toCdcRecord();
         assertThat(cdcRecord.kind()).isEqualTo(RowKind.INSERT);
         assertThat(cdcRecord.data()).containsEntry("id", "101");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"bootstrap-start", "bootstrap-complete"})
+    public void testBootstrapMarker(String type) throws Exception {
+        CdcSourceRecord marker =
+                toRecord(
+                        "{\"database\":\"test\",\"table\":\"product\",\"type\":\""
+                                + type
+                                + "\",\"data\":{}}");
+        MaxwellRecordParser parser =
+                new MaxwellRecordParser(TypeMapping.defaultMapping(), Collections.emptyList());
+        List<RichCdcMultiplexRecord> records = new ArrayList<>();
+
+        assertThat(parser.buildSchema(marker)).isNull();
+        parser.flatMap(marker, new ListCollector<>(records));
+        assertThat(records).isEmpty();
+    }
+
+    @Test
+    public void testBootstrapInsert() throws Exception {
+        CdcSourceRecord snapshotRow =
+                toRecord(INSERT_EVENT.replace("\"insert\"", "\"bootstrap-insert\""));
+        CdcSourceRecord insert = toRecord(INSERT_EVENT);
+        MaxwellRecordParser parser =
+                new MaxwellRecordParser(TypeMapping.defaultMapping(), Collections.emptyList());
+        List<RichCdcMultiplexRecord> records = new ArrayList<>();
+
+        assertThat(parser.buildSchema(snapshotRow)).isEqualTo(parser.buildSchema(insert));
+        parser.flatMap(snapshotRow, new ListCollector<>(records));
+        assertThat(records).hasSize(1);
+        CdcRecord row = records.get(0).toRichCdcRecord().toCdcRecord();
+        assertThat(row.kind()).isEqualTo(RowKind.INSERT);
+        assertThat(row.data()).containsEntry("id", "101");
     }
 
     private static CdcSourceRecord toRecord(String json) throws Exception {
