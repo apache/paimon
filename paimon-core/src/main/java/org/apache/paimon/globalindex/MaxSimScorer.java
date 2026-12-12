@@ -26,22 +26,60 @@ import javax.annotation.Nullable;
 
 import java.util.Arrays;
 
-/** Scores complete embedding lists in one raw-data scan. */
+/**
+ * Scores complete embedding lists in one raw-data scan.
+ *
+ * <p>Instances reuse internal scratch buffers ({@code storedBuffer}, {@code maxima}) and are not
+ * thread-safe.
+ */
 public final class MaxSimScorer {
 
     private final InternalArray.ElementGetter childGetter;
-    private final float[][] queries;
-    private final double[] queryNorms;
+    private final double[][] normalizedQueries;
+    private final int dimension;
+    private final double[] storedBuffer;
     private final double[] maxima;
 
     public MaxSimScorer(ArrayType column, float[][] queries) {
-        this.queries = VectorIndexUtils.copyAndValidateQuery(queries);
-        VectorIndexUtils.validateQueryDimension(column, this.queries[0].length);
+        if (queries == null || queries.length == 0) {
+            throw new IllegalArgumentException(
+                    "A multivector query requires at least one non-empty vector.");
+        }
+        float[] first = queries[0];
+        if (first == null || first.length == 0) {
+            throw new IllegalArgumentException(
+                    "A multivector query requires at least one non-empty vector.");
+        }
+        this.dimension = first.length;
+        VectorIndexUtils.validateQueryDimension(column, this.dimension);
         this.childGetter = InternalArray.createElementGetter(column.getElementType());
-        this.queryNorms = new double[queries.length];
+        this.normalizedQueries = new double[queries.length][this.dimension];
+        this.storedBuffer = new double[this.dimension];
         this.maxima = new double[queries.length];
         for (int i = 0; i < queries.length; i++) {
-            queryNorms[i] = norm(this.queries[i]);
+            float[] query = i == 0 ? first : queries[i];
+            if (query == null || query.length != this.dimension) {
+                throw new IllegalArgumentException("Multivector query dimensions must match.");
+            }
+            double[] target = normalizedQueries[i];
+            double squared = 0;
+            for (int d = 0; d < this.dimension; d++) {
+                float value = query[d];
+                if (!Float.isFinite(value)) {
+                    throw new IllegalArgumentException(
+                            "Multivector query coordinates must be finite.");
+                }
+                target[d] = value;
+                squared += (double) value * value;
+            }
+            if (squared > 0) {
+                double invNorm = 1.0 / Math.sqrt(squared);
+                for (int d = 0; d < this.dimension; d++) {
+                    target[d] *= invNorm;
+                }
+            } else {
+                Arrays.fill(target, 0.0);
+            }
         }
     }
 
@@ -58,42 +96,52 @@ public final class MaxSimScorer {
     /** Writes each selected query's best cosine in selection order. Null selects all queries. */
     public void bestMatches(
             InternalArray children, @Nullable IntArrayList selected, double[] scores) {
-        int count = selected == null ? queries.length : selected.size();
+        int count = selected == null ? normalizedQueries.length : selected.size();
         Arrays.fill(scores, 0, count, Double.NEGATIVE_INFINITY);
         for (int j = 0; j < children.size(); j++) {
             if (children.isNullAt(j)) {
                 continue;
             }
-            float[] stored =
-                    VectorIndexUtils.toFloatArray(childGetter.getElementOrNull(children, j));
-            if (stored.length != queries[0].length) {
-                throw new IllegalArgumentException(
-                        "Query vector dimension mismatch: expected "
-                                + stored.length
-                                + ", got "
-                                + queries[0].length);
-            }
-            double storedNorm = norm(stored);
+            double storedNorm = readAndNormStored(childGetter.getElementOrNull(children, j));
+            double invStoredNorm = storedNorm == 0 ? 0.0 : 1.0 / storedNorm;
             for (int pos = 0; pos < count; pos++) {
                 int i = selected == null ? pos : selected.get(pos);
+                double[] query = normalizedQueries[i];
                 double dot = 0;
-                for (int d = 0; d < stored.length; d++) {
-                    dot += (double) queries[i][d] * stored[d];
+                for (int d = 0; d < dimension; d++) {
+                    dot += query[d] * storedBuffer[d];
                 }
-                double denominator = queryNorms[i] * storedNorm;
-                scores[pos] = Math.max(scores[pos], denominator == 0 ? 0 : dot / denominator);
+                scores[pos] = Math.max(scores[pos], dot * invStoredNorm);
             }
         }
     }
 
-    private static double norm(float[] vector) {
+    private double readAndNormStored(Object element) {
+        InternalArray array = (InternalArray) element;
+        checkDimension(array.size());
         double squared = 0;
-        for (float value : vector) {
-            if (!Float.isFinite(value)) {
-                throw new IllegalArgumentException("Multivector coordinates must be finite.");
+        for (int d = 0; d < dimension; d++) {
+            if (array.isNullAt(d)) {
+                throw new IllegalArgumentException("Vector element cannot be null.");
             }
-            squared += (double) value * value;
+            double value = validateFinite(array.getFloat(d));
+            storedBuffer[d] = value;
+            squared += value * value;
         }
         return Math.sqrt(squared);
+    }
+
+    private void checkDimension(int length) {
+        if (length != dimension) {
+            throw new IllegalArgumentException(
+                    "Query vector dimension mismatch: expected " + length + ", got " + dimension);
+        }
+    }
+
+    private static float validateFinite(float value) {
+        if (!Float.isFinite(value)) {
+            throw new IllegalArgumentException("Multivector coordinates must be finite.");
+        }
+        return value;
     }
 }
