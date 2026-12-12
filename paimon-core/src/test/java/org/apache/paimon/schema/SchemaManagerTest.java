@@ -1223,6 +1223,46 @@ public class SchemaManagerTest {
     }
 
     @Test
+    public void testMergeSchemaCommitConflictWithExpectedBaseSchemaId() throws Exception {
+        Path tableRoot = new Path(tempDir.toString(), "merge-conflict-bounded");
+        FileSystemSchemaManager otherManager =
+                new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
+        otherManager.createTable(Schema.newBuilder().column("id", DataTypes.INT()).build());
+        LocalFileIO fileIO =
+                new LocalFileIO() {
+                    @Override
+                    public boolean tryToWriteAtomic(Path schemaPath, String content)
+                            throws IOException {
+                        if (schemaPath.getName().equals("schema-1")) {
+                            try {
+                                otherManager.commitChanges(
+                                        SchemaChange.addColumn("other", DataTypes.INT()));
+                            } catch (Exception e) {
+                                throw new IOException(e);
+                            }
+                        }
+                        return super.tryToWriteAtomic(schemaPath, content);
+                    }
+                };
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, tableRoot);
+        RowType incoming =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.STRING()},
+                        new String[] {"id", "requested"});
+
+        assertThatThrownBy(() -> table.store().mergeSchema(incoming, false, false, true, 0L))
+                .isInstanceOf(SchemaEvolutionConflictException.class)
+                .satisfies(
+                        t -> {
+                            SchemaEvolutionConflictException conflict =
+                                    (SchemaEvolutionConflictException) t;
+                            assertThat(conflict.expectedBaseSchemaId()).isEqualTo(0L);
+                            assertThat(conflict.actualSchemaId()).isEqualTo(1L);
+                        });
+        assertThat(otherManager.latest().get().fieldNames()).containsExactly("id", "other");
+    }
+
+    @Test
     public void testMergeSchemaCommitAndNoOp() throws Exception {
         Path tableRoot = new Path(tempDir.toString(), "merge-no-op");
         FileSystemSchemaManager localManager =

@@ -260,6 +260,14 @@ abstract class AbstractFileStore<T> implements FileStore<T> {
             boolean caseSensitive,
             @Nullable Long expectedBaseSchemaId) {
         try (SchemaModification schemaModification = catalogEnvironment.schemaModification()) {
+            if (expectedBaseSchemaId == null) {
+                return schemaManager.mergeSchema(
+                        rowType,
+                        typeWidening,
+                        allowExplicitCast,
+                        caseSensitive,
+                        schemaModification);
+            }
             return schemaManager.mergeSchema(
                     rowType,
                     typeWidening,

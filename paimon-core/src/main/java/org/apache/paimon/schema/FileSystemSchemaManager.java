@@ -320,7 +320,11 @@ public class FileSystemSchemaManager implements SchemaManager {
             if (schemaModification != null) {
                 List<SchemaChange> changes =
                         SchemaMergingUtils.diffSchemaChanges(current, update, caseSensitive);
-                schemaModification.alterSchema(changes, expectedBaseSchemaId);
+                if (expectedBaseSchemaId == null) {
+                    schemaModification.alterSchema(changes);
+                } else {
+                    schemaModification.alterSchema(changes, expectedBaseSchemaId);
+                }
                 return true;
             } else {
                 boolean committed = commit(update);
@@ -335,8 +339,6 @@ public class FileSystemSchemaManager implements SchemaManager {
                 return true;
             }
         } catch (SchemaEvolutionConflictException e) {
-            throw e;
-        } catch (IllegalStateException e) {
             throw e;
         } catch (Catalog.ColumnAlreadyExistException e) {
             if (expectedBaseSchemaId != null) {

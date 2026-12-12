@@ -727,7 +727,11 @@ public class JdbcCatalog extends AbstractCatalog {
         try {
             runWithLock(
                     identifier,
-                    () -> schemaManager.commitChanges(changes, true, expectedBaseSchemaId));
+                    () ->
+                            expectedBaseSchemaId == null
+                                    ? schemaManager.commitChanges(changes)
+                                    : schemaManager.commitChanges(
+                                            changes, true, expectedBaseSchemaId));
             if (syncTableProperties()) {
                 TableSchema updatedSchema = schemaManager.latest().get();
                 execute(

@@ -730,7 +730,11 @@ public class RESTCatalog implements Catalog {
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
         checkNotSystemTable(identifier, "alterTable");
         try {
-            api.alterTable(identifier, changes, expectedBaseSchemaId);
+            if (expectedBaseSchemaId == null) {
+                api.alterTable(identifier, changes);
+            } else {
+                api.alterTable(identifier, changes, expectedBaseSchemaId);
+            }
         } catch (NoSuchResourceException e) {
             if (!ignoreIfNotExists) {
                 if (StringUtils.equals(e.resourceType(), ErrorResponse.RESOURCE_TYPE_TABLE)) {

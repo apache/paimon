@@ -1519,8 +1519,10 @@ public class HiveCatalog extends AbstractCatalog {
                     runWithLock(
                             identifier,
                             () ->
-                                    schemaManager.commitChanges(
-                                            changes, !isMainBranch, expectedBaseSchemaId));
+                                    expectedBaseSchemaId == null
+                                            ? schemaManager.commitChanges(changes, !isMainBranch)
+                                            : schemaManager.commitChanges(
+                                                    changes, !isMainBranch, expectedBaseSchemaId));
         } catch (TableNotExistException
                 | ColumnAlreadyExistException
                 | ColumnNotExistException

@@ -192,7 +192,11 @@ public class FileSystemCatalog extends AbstractCatalog {
         try {
             runWithLock(
                     identifier,
-                    () -> schemaManager.commitChanges(changes, true, expectedBaseSchemaId));
+                    () ->
+                            expectedBaseSchemaId == null
+                                    ? schemaManager.commitChanges(changes)
+                                    : schemaManager.commitChanges(
+                                            changes, true, expectedBaseSchemaId));
         } catch (TableNotExistException
                 | ColumnAlreadyExistException
                 | ColumnNotExistException

@@ -192,7 +192,11 @@ public abstract class DelegateCatalog implements Catalog {
             boolean ignoreIfNotExists,
             @Nullable Long expectedBaseSchemaId)
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
-        wrapped.alterTable(identifier, changes, ignoreIfNotExists, expectedBaseSchemaId);
+        if (expectedBaseSchemaId == null) {
+            wrapped.alterTable(identifier, changes, ignoreIfNotExists);
+        } else {
+            wrapped.alterTable(identifier, changes, ignoreIfNotExists, expectedBaseSchemaId);
+        }
     }
 
     @Override

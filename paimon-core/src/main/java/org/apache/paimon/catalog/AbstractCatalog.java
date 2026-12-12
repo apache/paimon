@@ -533,7 +533,11 @@ public abstract class AbstractCatalog implements Catalog {
             throw new TableNotExistException(identifier);
         }
 
-        alterTableImpl(identifier, changes, expectedBaseSchemaId);
+        if (expectedBaseSchemaId == null) {
+            alterTableImpl(identifier, changes);
+        } else {
+            alterTableImpl(identifier, changes, expectedBaseSchemaId);
+        }
     }
 
     protected abstract void alterTableImpl(Identifier identifier, List<SchemaChange> changes)

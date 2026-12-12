@@ -47,7 +47,11 @@ public interface SchemaModification extends AutoCloseable {
             @Override
             public void alterSchema(List<SchemaChange> changes, @Nullable Long expectedBaseSchemaId)
                     throws Exception {
-                catalog.alterTable(identifier, changes, false, expectedBaseSchemaId);
+                if (expectedBaseSchemaId == null) {
+                    catalog.alterTable(identifier, changes, false);
+                } else {
+                    catalog.alterTable(identifier, changes, false, expectedBaseSchemaId);
+                }
             }
 
             @Override
