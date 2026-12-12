@@ -44,11 +44,20 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Maps;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
+import java.io.ObjectInputStream;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import static org.apache.paimon.options.CatalogOptions.FILE_IO_ALLOW_CACHE;
 import static org.apache.paimon.rest.RESTApi.TOKEN_EXPIRATION_SAFE_TIME_MILLIS;
@@ -67,7 +76,10 @@ public class RESTTokenFileIO implements FileIO {
                     .defaultValue(false)
                     .withDescription("Whether to support data token provided by the REST server.");
 
-    private static final Cache<RESTToken, FileIO> FILE_IO_CACHE =
+    // Keyed by the cache scope of the catalog context, the table root path and the (possibly
+    // transformed) token the FileIO is created from. FileIO.get chooses the loader by checking
+    // access to the table path, so tables only share a FileIO with themselves.
+    private static final Cache<FileIOCacheKey, FileIO> FILE_IO_CACHE =
             Caffeine.newBuilder()
                     .maximumSize(1000)
                     .expireAfterAccess(10, TimeUnit.HOURS)
@@ -79,6 +91,12 @@ public class RESTTokenFileIO implements FileIO {
                                             ThreadUtils.newDaemonThreadFactory(
                                                     "rest-token-file-io-scheduler"))))
                     .build();
+
+    // One FileIO cache scope per CatalogContext instance. A cached FileIO is created from the
+    // context's options, Hadoop configuration and prefer/fallback loaders, which cannot all be
+    // compared by value, so FileIOs are only shared within the context that created them.
+    private static final Map<CatalogContext, String> FILE_IO_CACHE_SCOPES =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     private static final Logger LOG = LoggerFactory.getLogger(RESTTokenFileIO.class);
 
@@ -104,9 +122,25 @@ public class RESTTokenFileIO implements FileIO {
     private final Identifier identifier;
     private final Path path;
 
+    // Serialized, so deserialized copies on workers keep sharing FileIOs with each other.
+    private final String fileIOCacheScope;
+
     // Api instance before serialization, it will become null after serialization, then we should
     // create RESTApi from catalogContext
     private transient volatile RESTApi apiInstance;
+
+    // Token transformers discovered from catalogContext options; transient because transformed
+    // tokens are serialized with RESTTokenFileIO and transformers are re-created lazily if a
+    // worker ever needs to load or refresh the token.
+    private transient volatile List<RESTTokenTransformer> tokenTransformers;
+
+    // Job class loader for transformer discovery: the context class loader when this object is
+    // created or deserialized. Engines may later load or refresh the token on threads whose context
+    // class loader is Paimon's own (for example Flink async lookup), which cannot see job plugins.
+    @Nullable private transient volatile ClassLoader jobClassLoader;
+
+    // FileIO cache key for the current token, rebuilt only when the token changes.
+    private transient volatile FileIOCacheKey fileIOCacheKey;
 
     // the latest token from REST Server, serializable in order to avoid loading token from the REST
     // Server again after serialization
@@ -118,6 +152,18 @@ public class RESTTokenFileIO implements FileIO {
         this.apiInstance = apiInstance;
         this.identifier = identifier;
         this.path = path;
+        this.fileIOCacheScope =
+                FILE_IO_CACHE_SCOPES.computeIfAbsent(
+                        catalogContext, context -> UUID.randomUUID().toString());
+        this.jobClassLoader = Thread.currentThread().getContextClassLoader();
+        this.tokenTransformers =
+                RESTTokenTransformerFactory.createTokenTransformers(
+                        catalogContext.options(), jobClassLoader);
+    }
+
+    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+        jobClassLoader = Thread.currentThread().getContextClassLoader();
     }
 
     @Override
@@ -250,13 +296,14 @@ public class RESTTokenFileIO implements FileIO {
                             + "REST credential lifetime after refresh.");
         }
 
-        FileIO fileIO = FILE_IO_CACHE.getIfPresent(currentToken);
+        FileIOCacheKey cacheKey = fileIOCacheKey(currentToken);
+        FileIO fileIO = FILE_IO_CACHE.getIfPresent(cacheKey);
         if (fileIO != null) {
             return new FileIOWithToken(fileIO, currentToken);
         }
 
         synchronized (FILE_IO_CACHE) {
-            fileIO = FILE_IO_CACHE.getIfPresent(currentToken);
+            fileIO = FILE_IO_CACHE.getIfPresent(cacheKey);
             if (fileIO != null) {
                 return new FileIOWithToken(fileIO, currentToken);
             }
@@ -271,9 +318,18 @@ public class RESTTokenFileIO implements FileIO {
                             catalogContext.preferIO(),
                             catalogContext.fallbackIO());
             fileIO = FileIO.get(path, context);
-            FILE_IO_CACHE.put(currentToken, fileIO);
+            FILE_IO_CACHE.put(cacheKey, fileIO);
             return new FileIOWithToken(fileIO, currentToken);
         }
+    }
+
+    private FileIOCacheKey fileIOCacheKey(RESTToken currentToken) {
+        FileIOCacheKey key = fileIOCacheKey;
+        if (key == null || key.token != currentToken) {
+            key = new FileIOCacheKey(fileIOCacheScope, path.toString(), currentToken);
+            fileIOCacheKey = key;
+        }
+        return key;
     }
 
     private boolean hasRemainingLifetime(RESTToken signingToken, long minimumValidityMillis) {
@@ -300,9 +356,46 @@ public class RESTTokenFileIO implements FileIO {
     }
 
     private boolean shouldRefresh(long minimumValidityMillis) {
-        return token == null
-                || token.expireAtMillis() - currentTimeMillis()
+        RESTToken currentToken = token;
+        return currentToken == null
+                || currentToken.expireAtMillis() - currentTimeMillis()
                         < Math.max(TOKEN_EXPIRATION_SAFE_TIME_MILLIS, minimumValidityMillis);
+    }
+
+    private static final class FileIOCacheKey {
+
+        // null only for instances serialized before cache scopes existed
+        @Nullable private final String scope;
+        private final String tablePath;
+        private final RESTToken token;
+        private final int hash;
+
+        private FileIOCacheKey(@Nullable String scope, String tablePath, RESTToken token) {
+            this.scope = scope;
+            this.tablePath = tablePath;
+            this.token = token;
+            this.hash = Objects.hash(scope, tablePath, token);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof FileIOCacheKey)) {
+                return false;
+            }
+            FileIOCacheKey that = (FileIOCacheKey) o;
+            return hash == that.hash
+                    && token.equals(that.token)
+                    && Objects.equals(scope, that.scope)
+                    && tablePath.equals(that.tablePath);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
     }
 
     private static class FileIOWithToken {
@@ -335,10 +428,74 @@ public class RESTTokenFileIO implements FileIO {
                 identifier,
                 response.getExpiresAtMillis());
 
-        token =
+        RESTToken loadedToken =
                 new RESTToken(
                         mergeTokenWithCatalogOptions(response.getToken()),
                         response.getExpiresAtMillis());
+        token = applyTokenTransformers(tableIdentifier, loadedToken);
+    }
+
+    private RESTToken applyTokenTransformers(Identifier tableIdentifier, RESTToken loadedToken) {
+        // Plugins run with the job class loader as context class loader, so their own service
+        // lookups see the job jars even when the token is loaded on an engine thread that switched
+        // the context class loader to Paimon's own.
+        return withJobClassLoader(
+                () -> {
+                    if (tokenTransformers == null) {
+                        tokenTransformers =
+                                RESTTokenTransformerFactory.createTokenTransformers(
+                                        catalogContext.options(), jobClassLoader);
+                    }
+                    if (tokenTransformers.isEmpty()) {
+                        return loadedToken;
+                    }
+                    Map<String, String> current = loadedToken.token();
+                    for (RESTTokenTransformer transformer : tokenTransformers) {
+                        current =
+                                checkTransformedToken(
+                                        transformer,
+                                        transformer.transform(tableIdentifier, path, current));
+                    }
+                    // The expiration always comes from the REST server so a transformer cannot
+                    // extend it.
+                    return new RESTToken(current, loadedToken.expireAtMillis());
+                });
+    }
+
+    private <T> T withJobClassLoader(Supplier<T> action) {
+        ClassLoader loader = jobClassLoader;
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        if (loader == null || loader == previous) {
+            return action.get();
+        }
+        thread.setContextClassLoader(loader);
+        try {
+            return action.get();
+        } finally {
+            thread.setContextClassLoader(previous);
+        }
+    }
+
+    private static Map<String, String> checkTransformedToken(
+            RESTTokenTransformer transformer, @Nullable Map<String, String> transformed) {
+        if (transformed == null) {
+            throw new IllegalStateException(
+                    String.format(
+                            "RESTTokenTransformer '%s' returned a null token.",
+                            transformer.getClass().getName()));
+        }
+        for (Map.Entry<String, String> entry : transformed.entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null) {
+                // Never include the value, it may hold credentials.
+                throw new IllegalStateException(
+                        String.format(
+                                "RESTTokenTransformer '%s' returned a null key or value "
+                                        + "for key '%s'.",
+                                transformer.getClass().getName(), entry.getKey()));
+            }
+        }
+        return ImmutableMap.copyOf(transformed);
     }
 
     private Map<String, String> mergeTokenWithCatalogOptions(Map<String, String> token) {

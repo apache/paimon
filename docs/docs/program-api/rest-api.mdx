@@ -143,6 +143,68 @@ To use the full table API, add the [Java bundle](java-api#dependency) and create
 [REST catalog configuration](../concepts/rest/) for an example. Loading table metadata and reading
 its data files are separate operations, so configure storage access as required by the catalog.
 
+## Transform data tokens
+
+When `data-token.enabled` is true, `RESTTokenFileIO` loads table data tokens from the server. Set
+`data-token.transformer` to a comma-separated list of `RESTTokenTransformerFactory` identifiers to
+rewrite the token properties before the file system is created, for example to add proxy or
+routing options that only the compute side knows. Transformers run in order after the built-in
+`dlf.oss-endpoint` and `io-cache.enabled` overrides, and receive the base table identifier and
+table path.
+
+```java
+public class ProxyTransformerFactory implements RESTTokenTransformerFactory {
+
+    @Override
+    public String identifier() {
+        return "my-proxy";
+    }
+
+    @Override
+    public RESTTokenTransformer create(Options options) {
+        String host = options.get("my-proxy.host");
+        String port = options.get("my-proxy.port");
+        return (identifier, path, token) -> {
+            Map<String, String> updated = new HashMap<>(token);
+            updated.put("fs.oss.proxy.host", host);
+            updated.put("fs.oss.proxy.port", port);
+            return updated;
+        };
+    }
+}
+```
+
+Register the factory in `META-INF/services/org.apache.paimon.factories.Factory` and enable it
+with catalog options. Each factory receives a copy of the catalog options, so it can read its own
+settings such as `my-proxy.host` and `my-proxy.port`:
+
+```sql
+CREATE CATALOG rest_catalog WITH (
+    'type' = 'paimon',
+    'metastore' = 'rest',
+    'uri' = '<catalog server url>',
+    'warehouse' = 'my_instance_name',
+    'token.provider' = 'bear',
+    'token' = '<token>',
+    'data-token.enabled' = 'true',
+    'data-token.transformer' = 'my-proxy',
+    'my-proxy.host' = '10.0.0.1',
+    'my-proxy.port' = '80'
+);
+```
+
+Paimon looks the factory up with its own class loader first and then with the job class loader
+(the context class loader of the thread that created or deserialized the file IO), so the factory
+can ship with Paimon or with the job. Transformers can only change the token properties; the
+expiration time always comes from the server.
+
+Transformers run wherever the token is loaded or refreshed. If the token was loaded before the
+file IO is serialized and is more than one hour from expiring, workers reuse the transformed
+token. Otherwise, for example when the engine ships the file IO before any file access, each
+worker loads the token and runs the transformers itself, so the implementation must also be on the
+worker classpath. Only the Java `RESTTokenFileIO` applies transformers; native engines that call
+`validToken()` receive the transformed token.
+
 ## Semantic view definitions
 
 `RESTApi` exposes `upsertSemanticView`, `getSemanticView`, `listSemanticViews`,
