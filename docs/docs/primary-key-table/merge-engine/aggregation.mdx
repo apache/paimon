@@ -187,8 +187,14 @@ count of distinct event IDs.
 
   With `distinct=true`, the limit counts distinct elements: positive limits retain the first occurrence of each element,
   while negative limits retain the last occurrence. The retained elements keep their original order.
-  For example, collecting `[1, 2, 1, 3]` with `distinct=true` produces `[1, 2]` for `count-limit=2`
+  For example, when the aggregate function runs, collecting `[1, 2, 1, 3]` with `distinct=true` produces `[1, 2]` for `count-limit=2`
   and `[1, 3]` for `count-limit=-2`.
+
+  A key with a single input row can bypass aggregation. For example, inserting
+  `['A', 'B', 'A']` for a new key can return that array unchanged even with `distinct=true`.
+  With the default count limit, writers that need distinct elements from the first read can
+  apply `ARRAY_DISTINCT` to each input array before inserting it. Keep `distinct=true` to
+  deduplicate elements across rows when they are merged.
 
 ### merge_map
   The merge_map function merge input maps. It only supports MAP type.
