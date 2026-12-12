@@ -554,11 +554,12 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
             ],
         )
 
-        evaluator.evaluate(predicate)
-
-        self.assertGreater(max_concurrency[0], 1)
-        evaluator.close()
-        executor.shutdown(wait=False)
+        try:
+            evaluator.evaluate(predicate)
+            self.assertGreater(max_concurrency[0], 1)
+        finally:
+            evaluator.close()
+            executor.shutdown(wait=False)
 
     def test_mixed_nested_same_field_accessed_concurrently(self):
         fields = _make_fields()
@@ -622,11 +623,12 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
             ],
         )
 
-        evaluator.evaluate(predicate)
-
-        self.assertGreater(max_concurrency_a[0], 1)
-        evaluator.close()
-        executor.shutdown(wait=False)
+        try:
+            evaluator.evaluate(predicate)
+            self.assertGreater(max_concurrency_a[0], 1)
+        finally:
+            evaluator.close()
+            executor.shutdown(wait=False)
 
     def test_internally_locked_reader_serializes_access(self):
         fields = _make_fields()
