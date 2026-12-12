@@ -54,6 +54,7 @@ import org.apache.paimon.operation.commit.CommitRollback;
 import org.apache.paimon.operation.commit.CommitScanner;
 import org.apache.paimon.operation.commit.ConflictDetection;
 import org.apache.paimon.operation.commit.DataEvolutionChangesProvider;
+import org.apache.paimon.operation.commit.DataEvolutionConflictDetection;
 import org.apache.paimon.operation.commit.DataEvolutionRowRangeConflictException;
 import org.apache.paimon.operation.commit.DiscardingCompactChangesProvider;
 import org.apache.paimon.operation.commit.ManifestEntryChanges;
@@ -104,6 +105,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -126,6 +128,7 @@ import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.emptyMap;
+import static org.apache.paimon.errors.ErrorMessages.DATA_EVOLUTION_ROW_ID_CONFLICT_MESSAGE;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.manifest.ManifestEntry.nullableRecordCount;
 import static org.apache.paimon.manifest.ManifestEntry.recordCountAdd;
@@ -197,6 +200,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     private boolean appendCommitCheckConflict = false;
     private RowIdCheck rowIdCheck = RowIdCheck.DEFAULT;
     @Nullable private RuntimeException rangeSortConflict;
+    @Nullable private Snapshot requiredSnapshot;
     private long lastCommittedSnapshotId = -1L;
     private long lastCommittedSchemaId = -1L;
     @Nullable private Snapshot.Operation operation;
@@ -323,6 +327,14 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     @Override
     public boolean isRangeSortConflict(RuntimeException failure) {
         return rangeSortConflict != null && rangeSortConflict == failure;
+    }
+
+    public void requireSnapshot(Snapshot snapshot) {
+        checkArgument(
+                conflictDetection instanceof DataEvolutionConflictDetection,
+                "A required planning snapshot is supported only for Data Evolution commits.");
+        requiredSnapshot = snapshot;
+        ((DataEvolutionConflictDetection) conflictDetection).useUncachedSnapshotHistory();
     }
 
     @Override
@@ -1153,6 +1165,35 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 entry -> RowRangeIndex.create(entry.getValue())));
     }
 
+    private Snapshot readSnapshotWithoutCache(long snapshotId) {
+        return SnapshotManager.fromPath(fileIO, snapshotManager.snapshotPath(snapshotId));
+    }
+
+    private void checkSnapshotInHistory(Snapshot expected, @Nullable Snapshot head) {
+        if (head != null && head.id() >= expected.id()) {
+            try {
+                // A cache keyed by snapshot path may still hold the snapshot from before rollback.
+                Snapshot current =
+                        SnapshotManager.tryFromPath(
+                                fileIO, snapshotManager.snapshotPath(expected.id()));
+                // Older snapshots can lack a UUID. Their complete metadata identifies them.
+                boolean matches =
+                        expected.uuid() == null
+                                ? expected.equals(current)
+                                : expected.uuid().equals(current.uuid());
+                if (matches) {
+                    return;
+                }
+            } catch (FileNotFoundException ignored) {
+                // Without the snapshot file we cannot establish that it is in this history.
+            }
+        }
+        throw new IllegalStateException(
+                String.format(
+                        "%s Snapshot %s is no longer in the current snapshot history.",
+                        DATA_EVOLUTION_ROW_ID_CONFLICT_MESSAGE, expected.id()));
+    }
+
     private int tryCommit(
             CommitChangesProvider changesProvider,
             Map<Pair<BinaryRow, Integer>, Long> compactionBaselines,
@@ -1370,7 +1411,9 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                     latestSnapshotSupplier.get(),
                                     detectConflicts,
                                     newStatsFileName),
-                    retryResult == null ? AcquireMode.OPTIMISTIC_ALLOWED : AcquireMode.REQUIRED);
+                    retryResult == null && requiredSnapshot == null
+                            ? AcquireMode.OPTIMISTIC_ALLOWED
+                            : AcquireMode.REQUIRED);
         } catch (Lock.AcquisitionException | RuntimeException e) {
             throw e;
         } catch (Exception e) {
@@ -1393,6 +1436,17 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             @Nullable String newStatsFileName) {
         long startMillis = System.currentTimeMillis();
 
+        if (requiredSnapshot != null) {
+            checkSnapshotInHistory(requiredSnapshot, latestSnapshot);
+            if (retryResult instanceof CommitFailRetryResult) {
+                Snapshot previousHead = ((CommitFailRetryResult) retryResult).latestSnapshot;
+                if (previousHead != null && previousHead.id() != requiredSnapshot.id()) {
+                    // Retry state can contain scans and merged manifests from the previous head.
+                    checkSnapshotInHistory(previousHead, latestSnapshot);
+                }
+            }
+        }
+
         // Resolve an uncertain successful commit before preparing changes, which may refer
         // to inputs removed by that successful commit.
         boolean hasOverwriteSinceLastAttempt = false;
@@ -1407,7 +1461,12 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 startCheckSnapshot = commitFailRetry.latestSnapshot.id() + 1;
             }
             for (long i = startCheckSnapshot; i <= latestSnapshot.id(); i++) {
-                Snapshot snapshot = snapshotCache.computeIfAbsent(i, snapshotManager::snapshot);
+                Snapshot snapshot =
+                        snapshotCache.computeIfAbsent(
+                                i,
+                                requiredSnapshot == null
+                                        ? snapshotManager::snapshot
+                                        : this::readSnapshotWithoutCache);
                 hasOverwriteSinceLastAttempt |= snapshot.commitKind() == CommitKind.OVERWRITE;
                 if (snapshot.commitUser().equals(commitUser)
                         && snapshot.commitIdentifier() == identifier
@@ -1750,6 +1809,9 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         commitPreCallbacks.forEach(
                 callback ->
                         callback.call(finalBaseFiles, finalDeltaFiles, indexFiles, newSnapshot));
+        if (requiredSnapshot != null && latestSnapshot != null) {
+            checkSnapshotInHistory(latestSnapshot, latestSnapshot);
+        }
         try {
             success = commitSnapshotImpl(latestSnapshot, newSnapshot, deltaPartitionEntries);
         } catch (Exception e) {

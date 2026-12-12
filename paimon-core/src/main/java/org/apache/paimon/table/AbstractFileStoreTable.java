@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.FileStore;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
@@ -740,8 +741,12 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             snapshotManager.rollback(Instant.snapshot(snapshotId));
         } catch (UnsupportedOperationException e) {
             try {
-                Snapshot snapshot = snapshotManager.tryGetSnapshot(snapshotId);
-                rollbackHelper().cleanLargerThan(snapshot);
+                runWithRollbackLock(
+                        snapshotManager,
+                        () -> {
+                            Snapshot snapshot = snapshotManager.tryGetSnapshot(snapshotId);
+                            rollbackHelper().cleanLargerThan(snapshot);
+                        });
             } catch (FileNotFoundException ex) {
                 // try to get snapshot from tag
                 TagManager tagManager = tagManager();
@@ -765,10 +770,14 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         try {
             snapshotManager.rollback(Instant.tag(tagName));
         } catch (UnsupportedOperationException e) {
-            Snapshot taggedSnapshot = tagManager().getOrThrow(tagName).trimToSnapshot();
-            RollbackHelper rollbackHelper = rollbackHelper();
-            rollbackHelper.cleanLargerThan(taggedSnapshot);
-            rollbackHelper.createSnapshotFileIfNeeded(taggedSnapshot);
+            runWithRollbackLock(
+                    snapshotManager,
+                    () -> {
+                        Snapshot taggedSnapshot = tagManager().getOrThrow(tagName).trimToSnapshot();
+                        RollbackHelper rollbackHelper = rollbackHelper();
+                        rollbackHelper.cleanLargerThan(taggedSnapshot);
+                        rollbackHelper.createSnapshotFileIfNeeded(taggedSnapshot);
+                    });
         }
     }
 
@@ -992,6 +1001,31 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                 branchSchema,
                 new Options(),
                 newCatalogEnvironment(targetBranch));
+    }
+
+    private interface RollbackAction<E extends Exception> {
+        void run() throws E;
+    }
+
+    private <E extends Exception> void runWithRollbackLock(
+            SnapshotManager snapshotManager, RollbackAction<E> action) throws E {
+        try (SnapshotCommit snapshotCommit =
+                catalogEnvironment.snapshotCommit(snapshotManager, coreOptions(), null)) {
+            snapshotCommit.runWithLock(
+                    () -> {
+                        action.run();
+                        return null;
+                    });
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Exception e) {
+            if (e instanceof FileNotFoundException) {
+                @SuppressWarnings("unchecked")
+                E checked = (E) e;
+                throw checked;
+            }
+            throw new RuntimeException(e);
+        }
     }
 
     private RollbackHelper rollbackHelper() {
