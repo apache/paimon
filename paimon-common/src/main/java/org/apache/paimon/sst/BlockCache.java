@@ -39,11 +39,25 @@ public class BlockCache implements Closeable {
     private final Path filePath;
     private final SeekableInputStream input;
     private final CacheManager cacheManager;
+    private final boolean invalidateOnClose;
 
     public BlockCache(Path filePath, SeekableInputStream input, CacheManager cacheManager) {
+        this(filePath, input, cacheManager, true);
+    }
+
+    /**
+     * @param invalidateOnClose whether to drop this file's pages on close. Readers of immutable
+     *     files backed by a shared cache can keep them for later readers of the same file.
+     */
+    public BlockCache(
+            Path filePath,
+            SeekableInputStream input,
+            CacheManager cacheManager,
+            boolean invalidateOnClose) {
         this.filePath = filePath;
         this.input = input;
         this.cacheManager = cacheManager;
+        this.invalidateOnClose = invalidateOnClose;
     }
 
     private byte[] readFrom(long offset, int length) throws IOException {
@@ -98,6 +112,8 @@ public class BlockCache implements Closeable {
 
     @Override
     public void close() throws IOException {
-        cacheManager.invalidFile(filePath);
+        if (invalidateOnClose) {
+            cacheManager.invalidFile(filePath);
+        }
     }
 }
