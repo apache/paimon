@@ -24,14 +24,21 @@ import org.apache.paimon.options.ConfigOption;
 import org.apache.flink.table.catalog.CatalogMaterializedTable.LogicalRefreshMode;
 import org.apache.flink.table.catalog.CatalogMaterializedTable.RefreshMode;
 import org.apache.flink.table.catalog.CatalogMaterializedTable.RefreshStatus;
-import org.apache.flink.table.catalog.IntervalFreshness.TimeUnit;
 
 import static org.apache.paimon.options.ConfigOptions.key;
 
-/** Flink materialized table freshness and refresh metadata. */
+/** Flink materialized table original query, freshness and refresh metadata. */
 public final class FlinkMaterializedTableOptions {
 
     private FlinkMaterializedTableOptions() {}
+
+    @ExcludeFromDocumentation("Only used internally to support materialized table")
+    public static final ConfigOption<String> MATERIALIZED_TABLE_ORIGINAL_QUERY =
+            key("materialized-table.original-query")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "The original query text of materialized table, text is not expanded in contrast to the definition query.");
 
     @ExcludeFromDocumentation("Only used internally to support materialized table")
     public static final ConfigOption<String> MATERIALIZED_TABLE_INTERVAL_FRESHNESS =
@@ -83,4 +90,16 @@ public final class FlinkMaterializedTableOptions {
                     .stringType()
                     .noDefaultValue()
                     .withDescription("The serialized refresh handler of materialized table.");
+
+    /**
+     * The time unit of materialized table freshness. Flink 2.3 moved its enum from {@code
+     * IntervalFreshness.TimeUnit} to {@code Interval.TimeUnit}, so this class cannot name either of
+     * them.
+     */
+    public enum TimeUnit {
+        SECOND,
+        MINUTE,
+        HOUR,
+        DAY
+    }
 }
