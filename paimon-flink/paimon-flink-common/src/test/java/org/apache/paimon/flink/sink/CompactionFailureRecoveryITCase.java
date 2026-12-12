@@ -30,16 +30,20 @@ import org.apache.paimon.flink.utils.InternalTypeInfo;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.memory.MemoryPoolFactory;
 import org.apache.paimon.mergetree.SortedRun;
 import org.apache.paimon.mergetree.compact.CompactRewriter;
+import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.CloseableIterator;
 
 import org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors;
 
@@ -59,6 +63,7 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -77,6 +82,7 @@ class CompactionFailureRecoveryITCase {
                             .setNumberSlotsPerTaskManager(1)
                             .build());
 
+    private static final String COMMIT_USER = "writer";
     private static final AtomicInteger FAILED_COMPACTIONS = new AtomicInteger();
     private static final AtomicInteger SUCCESSFUL_ATTEMPT = new AtomicInteger(-1);
 
@@ -86,7 +92,7 @@ class CompactionFailureRecoveryITCase {
     @Timeout(45)
     void retryAfterFailedCompactionDuringTaskCleanup() throws Exception {
         LocalFileIO fileIO = new LocalFileIO();
-        Path path = new Path(tempDir.toString());
+        Path path = new Path(tempDir.resolve("table").toString());
         Schema schema =
                 Schema.newBuilder()
                         .column("k", DataTypes.INT())
@@ -98,13 +104,15 @@ class CompactionFailureRecoveryITCase {
                         .build();
         new FileSystemSchemaManager(fileIO, path).createTable(schema);
         FileStoreTable table = FileStoreTableFactory.create(fileIO, path);
-        try (IOManagerImpl ioManager = new IOManagerImpl(tempDir.toString());
+        String spillDir = Files.createDirectory(tempDir.resolve("spill")).toString();
+        try (IOManagerImpl ioManager = new IOManagerImpl(spillDir);
                 TableWriteImpl<?> writer = table.newWrite("seed").withIOManager(ioManager);
                 TableCommitImpl commit = table.newCommit("seed")) {
             writer.write(GenericRow.of(1, 10));
             commit.commit(0, writer.prepareCommit(false, 0));
         }
 
+        List<Split> seedSplits = table.newReadBuilder().newScan().plan().splits();
         FAILED_COMPACTIONS.set(0);
         SUCCESSFUL_ATTEMPT.set(-1);
         Configuration configuration = new Configuration();
@@ -118,11 +126,38 @@ class CompactionFailureRecoveryITCase {
                 new InternalRowSerializer(table.rowType()).toBinaryRow(GenericRow.of(1, 20));
         env.fromData(InternalTypeInfo.fromRowType(table.rowType()), row)
                 .transform("writer", new CommittableTypeInfo(), new FailingWriterFactory(table))
+                .transform(
+                        "committer",
+                        new CommittableTypeInfo(),
+                        new CommitterOperatorFactory<Committable, ManifestCommittable>(
+                                false,
+                                true,
+                                COMMIT_USER,
+                                context ->
+                                        new StoreCommitter(
+                                                table,
+                                                table.newCommit(context.commitUser()),
+                                                context),
+                                new NoopCommittableStateManager()))
                 .sinkTo(new DiscardingSink<>());
         env.execute();
 
         assertThat(FAILED_COMPACTIONS.get()).isEqualTo(1);
         assertThat(SUCCESSFUL_ATTEMPT.get()).isEqualTo(1);
+        assertRow(table, seedSplits, 10);
+        assertRow(table, table.newReadBuilder().newScan().plan().splits(), 20);
+    }
+
+    private static void assertRow(FileStoreTable table, List<Split> splits, int value)
+            throws Exception {
+        try (CloseableIterator<InternalRow> rows =
+                new RecordReaderIterator<>(table.newReadBuilder().newRead().createReader(splits))) {
+            assertThat(rows.hasNext()).isTrue();
+            InternalRow row = rows.next();
+            assertThat(row.getInt(0)).isEqualTo(1);
+            assertThat(row.getInt(1)).isEqualTo(value);
+            assertThat(rows.hasNext()).isFalse();
+        }
     }
 
     private static class FailingWriterFactory extends RowDataStoreWriteOperator.Factory {
@@ -130,7 +165,7 @@ class CompactionFailureRecoveryITCase {
         private static final long serialVersionUID = 1L;
 
         private FailingWriterFactory(FileStoreTable table) {
-            super(table, FailingCompactionWrite::new, "writer");
+            super(table, FailingCompactionWrite::new, COMMIT_USER);
         }
 
         @Override

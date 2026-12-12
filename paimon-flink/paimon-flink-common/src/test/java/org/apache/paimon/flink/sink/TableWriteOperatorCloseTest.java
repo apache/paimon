@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.sink;
 
 import org.apache.paimon.compact.CompactionExecutionException;
+import org.apache.paimon.flink.utils.CompactionWriteCleanup;
 import org.apache.paimon.table.FileStoreTable;
 
 import org.apache.flink.configuration.Configuration;
@@ -33,6 +34,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Collections;
 import java.util.concurrent.ExecutionException;
 
@@ -98,6 +100,42 @@ class TableWriteOperatorCloseTest {
                 compactionFailure(new AssertionError(new IOException("compaction read failed")));
 
         assertThat(closeWithFailure(true, false, failure)).isSameAs(failure);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false", "false,true"})
+    void errorSuppressedByInnerCauseStillPropagates(boolean failing, boolean canceled)
+            throws Exception {
+        IOException io = new IOException("compaction read failed");
+        io.addSuppressed(new AssertionError("lookup reader close failed"));
+        CompactionExecutionException failure = compactionFailure(new UncheckedIOException(io));
+
+        assertThat(closeWithFailure(failing, canceled, failure)).isSameAs(failure);
+    }
+
+    @Test
+    void cyclicCauseWithoutIoStillPropagates() throws Exception {
+        IllegalStateException cause = new IllegalStateException("compaction bug");
+        cause.initCause(new IllegalStateException(cause));
+        CompactionExecutionException failure = compactionFailure(cause);
+
+        assertThat(closeWithFailure(true, false, failure)).isSameAs(failure);
+    }
+
+    @Test
+    void missingTaskStillPropagatesOriginalFailure() {
+        CompactionExecutionException failure =
+                compactionFailure(new IOException("compaction read failed"));
+
+        assertThat(
+                        catchThrowable(
+                                () ->
+                                        CompactionWriteCleanup.close(
+                                                null,
+                                                () -> {
+                                                    throw failure;
+                                                })))
+                .isSameAs(failure);
     }
 
     private static CompactionExecutionException compactionFailure(Throwable cause) {

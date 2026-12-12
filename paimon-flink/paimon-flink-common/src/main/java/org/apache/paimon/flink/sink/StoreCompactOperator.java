@@ -30,6 +30,7 @@ import org.apache.paimon.operation.WriteRestore;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.ChannelComputer;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
 
@@ -202,10 +203,7 @@ public class StoreCompactOperator extends PrepareCommitOperator<RowData, Committ
 
     @Override
     public void close() throws Exception {
-        super.close();
-        if (write != null) {
-            write.close();
-        }
+        IOUtils.closeAll(super::close, () -> closeStoreSinkWrite(write));
     }
 
     @VisibleForTesting

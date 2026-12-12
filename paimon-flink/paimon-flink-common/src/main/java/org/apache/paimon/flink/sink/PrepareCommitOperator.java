@@ -21,10 +21,12 @@ package org.apache.paimon.flink.sink;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.flink.memory.FlinkMemorySegmentPool;
 import org.apache.paimon.flink.memory.MemorySegmentAllocator;
+import org.apache.paimon.flink.utils.CompactionWriteCleanup;
 import org.apache.paimon.memory.HeapMemorySegmentPool;
 import org.apache.paimon.memory.MemoryPoolFactory;
 import org.apache.paimon.memory.MemorySegmentPool;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.utils.IOUtils;
 
 import org.apache.flink.runtime.memory.MemoryManager;
 import org.apache.flink.streaming.api.graph.StreamConfig;
@@ -43,7 +45,9 @@ import org.apache.flink.streaming.runtime.tasks.StreamTask;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.apache.paimon.flink.FlinkConnectorOptions.SINK_USE_MANAGED_MEMORY;
 import static org.apache.paimon.flink.utils.ManagedMemoryUtils.computeManagedMemory;
@@ -108,6 +112,23 @@ public abstract class PrepareCommitOperator<IN, OUT> extends AbstractStreamOpera
         super.close();
         if (memoryAllocator != null) {
             memoryAllocator.release();
+        }
+    }
+
+    protected final void closeStoreSinkWrite(@Nullable StoreSinkWrite write) throws Exception {
+        if (write != null) {
+            CompactionWriteCleanup.close(getContainingTask(), write::close);
+        }
+    }
+
+    protected final void closeStoreSinkWrites(@Nullable Map<?, StoreSinkWrite> writes)
+            throws Exception {
+        if (writes != null) {
+            List<AutoCloseable> closeables = new ArrayList<>(writes.size());
+            for (StoreSinkWrite write : writes.values()) {
+                closeables.add(() -> closeStoreSinkWrite(write));
+            }
+            IOUtils.closeAll(closeables);
         }
     }
 

@@ -23,6 +23,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.flink.utils.BoundedTwoInputOperator;
+import org.apache.paimon.flink.utils.CompactionWriteCleanup;
 import org.apache.paimon.flink.utils.RuntimeContextUtils;
 import org.apache.paimon.operation.FileSystemWriteRestore;
 import org.apache.paimon.table.FileStoreTable;
@@ -30,6 +31,7 @@ import org.apache.paimon.table.PostponeUtils.CompactBucket;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.FixedBucketRowKeyExtractor;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Pair;
 
 import org.apache.flink.streaming.api.operators.InputSelection;
@@ -120,15 +122,11 @@ public class PostponeBucketCompactOperator
 
     @Override
     public void close() throws Exception {
-        try {
-            if (write != null) {
-                write.close();
-            }
-        } finally {
-            if (ioManager != null) {
-                ioManager.close();
-            }
-            super.close();
-        }
+        IOUtils.closeAll(
+                write == null
+                        ? null
+                        : () -> CompactionWriteCleanup.close(getContainingTask(), write),
+                ioManager,
+                super::close);
     }
 }

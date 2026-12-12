@@ -54,7 +54,9 @@ public abstract class CompactFutureManager implements CompactManager {
                 } catch (CancellationException e) {
                     return Optional.empty();
                 } catch (ExecutionException e) {
-                    throw new CompactionExecutionException(e);
+                    throw e instanceof CompactionExecutionException
+                            ? e
+                            : new CompactionExecutionException(e);
                 } finally {
                     taskFuture = null;
                 }
