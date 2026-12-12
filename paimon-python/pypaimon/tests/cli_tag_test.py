@@ -253,9 +253,53 @@ class CliTagTest(unittest.TestCase):
     # -- bad input -----------------------------------------------------------
 
     def test_invalid_identifier(self):
-        _, err, code = self._run('tag', 'create', 'nodot', 'v1')
-        self.assertEqual(1, code)
-        self.assertIn("Invalid table identifier", err)
+        invalid_identifiers = (
+            'nodot',
+            '.t',
+            'db.',
+            ' .t',
+            'db. ',
+            'db.t.extra',
+            'db. $snapshots',
+            'db.$snapshots',
+            'db.t$',
+            'db.t$branch_',
+            'db.t$ ',
+            'db.t$branch_ ',
+            'db.` `',
+            'db.``',
+            '` `.t',
+            '``.t',
+            'db.`unclosed',
+            '`a`.`b`.`c`',
+            'db.`a`.',
+        )
+        commands = (
+            lambda ident: ('tag', 'create', ident, 'v1'),
+            lambda ident: ('tag', 'list', ident),
+            lambda ident: ('tag', 'get', ident, 'v1'),
+            lambda ident: ('tag', 'delete', ident, 'v1'),
+            lambda ident: ('tag', 'rename', ident, 'v1', 'v2'),
+            lambda ident: ('tag', 'replace', ident, 'v1'),
+        )
+        with patch('pypaimon.CatalogFactory.create',
+                   side_effect=AssertionError('catalog opened')):
+            for make_args in commands:
+                for ident in invalid_identifiers:
+                    argv = make_args(ident)
+                    with self.subTest(argv=argv):
+                        out, err, code = self._run(*argv)
+                        self.assertEqual(('', 1), (out, code))
+                        self.assertIn("Invalid table identifier", err)
+                        self.assertIn("Expected format: 'database.table'", err)
+                        self.assertIn(ident, err)
+
+    def test_quoted_identifier(self):
+        _, err, code = self._run('tag', 'create', '`db`.`t`', 'v1')
+        self.assertEqual((0, ''), (code, err))
+        out, err, code = self._run('tag', 'list', '`db`.`t`')
+        self.assertEqual((0, ''), (code, err))
+        self.assertIn('v1', out)
 
 
 if __name__ == "__main__":
