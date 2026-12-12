@@ -603,7 +603,7 @@ class GlobalIndexQuery {
     Optional<Evaluation> evaluateWithCoverage(
             FileIO fileIO,
             Options options,
-            List<Range> ranges,
+            @Nullable List<Range> ranges,
             @Nullable RoaringNavigableMap64 eligibleRows)
             throws IOException {
         ExecutorService executor =
@@ -614,7 +614,7 @@ class GlobalIndexQuery {
     private Optional<Evaluation> evaluateWithExecutor(
             FileIO fileIO,
             Options options,
-            List<Range> ranges,
+            @Nullable List<Range> ranges,
             ExecutorService executor,
             boolean allowUnsupported,
             @Nullable RoaringNavigableMap64 eligibleRows)
@@ -751,9 +751,11 @@ class GlobalIndexQuery {
                         new Evaluation(
                                 result,
                                 fields,
-                                Range.and(
-                                        Range.sortAndMergeOverlap(coverage, true),
-                                        Range.sortAndMergeOverlap(ranges, true)),
+                                ranges == null
+                                        ? Range.sortAndMergeOverlap(coverage, true)
+                                        : Range.and(
+                                                Range.sortAndMergeOverlap(coverage, true),
+                                                Range.sortAndMergeOverlap(ranges, true)),
                                 complete,
                                 result.results().isEmpty()
                                         ? Collections.emptyList()
@@ -794,7 +796,12 @@ class GlobalIndexQuery {
                         upper.function() instanceof LessOrEqual);
     }
 
-    private static GlobalIndexResult localSplitRows(List<Range> ranges, Range groupRange) {
+    private static GlobalIndexResult localSplitRows(
+            @Nullable List<Range> ranges, Range groupRange) {
+        // An unrestricted scan already owns the entire group, regardless of other shards.
+        if (ranges == null) {
+            return GlobalIndexResult.fromRange(new Range(0, groupRange.count() - 1));
+        }
         List<Range> localRanges = new ArrayList<>();
         for (Range range : ranges) {
             long from = Math.max(range.from, groupRange.from);
