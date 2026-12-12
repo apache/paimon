@@ -56,6 +56,7 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.StreamTableScan;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
@@ -777,6 +778,86 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                 .isEqualTo(4);
     }
 
+    @ParameterizedTest
+    @CsvSource({"json, false", "json, true", "parquet, false", "parquet, true"})
+    public void testVectorOnlyDeltaWithRequiredProjection(String format, boolean deletionVectors)
+            throws Exception {
+        createTableWithEmbeddingV2(
+                vectorSchema(format, DataTypes.VECTOR(2, DataTypes.FLOAT()).notNull())
+                        .option(
+                                CoreOptions.DELETION_VECTORS_ENABLED.key(),
+                                String.valueOf(deletionVectors)));
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        RowType readType = RowType.of(SpecialFields.ROW_ID, table.rowType().getField("embedding"));
+        ReadBuilder builder = table.newReadBuilder().withReadType(readType);
+        StreamTableScan scan = builder.newStreamScan();
+        assertThat(readRowIdAndVector(builder.newRead().createReader(scan.plan())))
+                .containsExactly("0=1.0", "1=1.0", "2=1.0", "3=1.0");
+
+        List<CommitMessage> messages =
+                new ArrayList<>(
+                        writeVectors(
+                                0, Collections.singletonList("embedding"), vectorRows(3, 300)));
+        messages.addAll(
+                writeVectors(2, Collections.singletonList("embedding_v2"), vectorRows(2, 200)));
+        commitVectors(messages);
+
+        TableScan.Plan delta = scan.plan();
+        assertThat(readRowIdAndVector(builder.newRead().createReader(delta)))
+                .containsExactly("0=300.0", "1=300.0", "2=300.0", "3=null");
+        ReadBuilder vectorOnly = table.newReadBuilder().withProjection(new int[] {1});
+        assertThat(readVectorValues(vectorOnly.newRead().createReader(delta)))
+                .containsExactly(300F, 300F, 300F, null);
+
+        ReadBuilder bounded = rowIdsBetween(base, base + 1).withReadType(readType);
+        TableScan.Plan boundedPlan = bounded.newScan().plan();
+        assertThat(readRowIdAndVector(bounded.newRead().createReader(boundedPlan)))
+                .containsExactly("0=300.0", "1=300.0", "2=300.0", "3=null");
+        assertThat(boundedPlan.splits()).hasSize(1);
+        DataSplit changes = (DataSplit) boundedPlan.splits().get(0);
+        IndexedSplit indexed =
+                new IndexedSplit(changes, Collections.singletonList(new Range(2, 3)), null);
+        assertThat(readRowIdAndVector(bounded.newRead().createReader(indexed)))
+                .containsExactly("2=300.0", "3=null");
+
+        // The same incomplete group is invalid as a full snapshot.
+        DataSplit incompleteSnapshot =
+                DataSplit.builder()
+                        .withPartition(changes.partition())
+                        .withBucket(changes.bucket())
+                        .withBucketPath(changes.bucketPath())
+                        .withDataFiles(changes.dataFiles())
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                readRowIdAndVector(
+                                        builder.newRead().createReader(incompleteSnapshot)))
+                .hasMessageContaining("is not null but can't find any file contains it");
+
+        updateVectors(2, Collections.singletonList("embedding_v2"), vectorRows(2, 400));
+        assertThat(readRowIdAndVector(builder.newRead().createReader(scan.plan())))
+                .containsExactly("2=null", "3=null");
+        assertThat(readRowIdAndVector(builder.newRead().createReader(builder.newScan().plan())))
+                .containsExactly("0=300.0", "1=300.0", "2=300.0", "3=1.0");
+    }
+
+    private static List<String> readRowIdAndVector(RecordReader<InternalRow> reader)
+            throws IOException {
+        List<String> result = new ArrayList<>();
+        try (RecordReader<InternalRow> closeable = reader) {
+            closeable.forEachRemaining(
+                    row ->
+                            result.add(
+                                    row.getLong(0)
+                                            + "="
+                                            + (row.isNullAt(1)
+                                                    ? null
+                                                    : row.getVector(1).toFloatArray()[0])));
+        }
+        return result;
+    }
+
     @Test
     public void testFileCreationTimeScanOfVectorOnlyChangesWithDeletionVectorsFailsToPlan()
             throws Exception {
@@ -1152,9 +1233,13 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
     }
 
     private Schema.Builder vectorSchema(String format) {
+        return vectorSchema(format, DataTypes.VECTOR(2, DataTypes.FLOAT()));
+    }
+
+    private Schema.Builder vectorSchema(String format, DataType embeddingType) {
         return Schema.newBuilder()
                 .column("id", DataTypes.INT())
-                .column("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                .column("embedding", embeddingType)
                 .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
                 .option(CoreOptions.VECTOR_FILE_FORMAT.key(), format)

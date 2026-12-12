@@ -270,11 +270,17 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         // already taken by the caller
         List<Predicate> filters = readTypeFilters(this.filters, outputRowType);
 
+        RowType vectorDeltaReadType =
+                dataSplit.isStreaming() ? nullableDataFields(readRowType) : readRowType;
         List<List<DataFileMeta>> splitByRowId = mergeRangesAndSort(files);
         for (List<DataFileMeta> needMergeFiles : splitByRowId) {
+            boolean vectorOnly =
+                    needMergeFiles.stream().allMatch(file -> isVectorStoreFile(file.fileName()));
+            boolean vectorOnlyDelta = dataSplit.isStreaming() && vectorOnly;
+            RowType groupReadType = vectorOnlyDelta ? vectorDeltaReadType : readRowType;
             if (needMergeFiles.size() == 1
-                    || (readRowType.getFields().isEmpty()
-                            && firstFileCoversGroup(needMergeFiles))) {
+                    || (groupReadType.getFields().isEmpty()
+                            && (!vectorOnly || firstFileCoversGroup(needMergeFiles)))) {
                 // No need to merge fields, just create a single file reader
                 suppliers.add(
                         () -> {
@@ -311,9 +317,10 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                     file,
                                     filters,
                                     rowRanges,
-                                    readRowType,
+                                    groupReadType,
                                     deletionVector,
-                                    fileIndexResult);
+                                    fileIndexResult,
+                                    vectorOnlyDelta);
                         });
 
             } else {
@@ -373,7 +380,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                     partition,
                                     dataFilePathFactory,
                                     rowRanges,
-                                    readRowType,
+                                    groupReadType,
                                     deletionVector,
                                     groupSelection,
                                     metadataCache);
@@ -390,16 +397,25 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         return reader;
     }
 
+    /** Fields omitted from a vector-only delta represent unchanged values and read as NULL. */
+    private static RowType nullableDataFields(RowType rowType) {
+        return new RowType(
+                rowType.getFields().stream()
+                        .map(
+                                field ->
+                                        SpecialFields.isSystemField(field.id())
+                                                        || field.type().isNullable()
+                                                ? field
+                                                : field.newType(field.type().nullable()))
+                        .collect(Collectors.toList()));
+    }
+
     /**
      * Whether the first file of a group holds every row of it. An empty projection reads only that
      * file to count rows, which fails to count a group of vector-store files that no single file
      * spans, so such a group goes through the range planner.
      */
     private static boolean firstFileCoversGroup(List<DataFileMeta> files) {
-        if (files.stream().noneMatch(file -> isVectorStoreFile(file.fileName()))
-                || files.stream().anyMatch(file -> !isVectorStoreFile(file.fileName()))) {
-            return true;
-        }
         Range first = files.get(0).nonNullRowIdRange();
         return files.stream()
                 .map(DataFileMeta::nonNullRowIdRange)
@@ -875,7 +891,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                 rowRanges,
                 readRowType,
                 deletionVector,
-                null);
+                null,
+                false);
     }
 
     private FileRecordReader<InternalRow> createFileReader(
@@ -886,7 +903,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             List<Range> rowRanges,
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
-            @Nullable FileIndexResult precomputedFileIndexResult)
+            @Nullable FileIndexResult precomputedFileIndexResult,
+            boolean vectorOnlyDelta)
             throws IOException {
         long schemaId = file.schemaId();
         TableSchema fileSchema = schemaId == schema.id() ? schema : schemaFetcher.apply(schemaId);
@@ -929,7 +947,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                 positionalRowFormat
                         ? positionalRowFormatBuilder(readRowType, fileFilters, nestedFieldEnabled)
                         : formatBuilder(readRowType, fileFilters, nestedFieldEnabled);
-        TableSchema readerDataSchema = positionalRowFormat ? physicalDataSchema : fileSchema;
+        boolean usePhysicalSchema = positionalRowFormat || vectorOnlyDelta;
+        TableSchema readerDataSchema = usePhysicalSchema ? physicalDataSchema : fileSchema;
         FormatReaderMapping formatReaderMapping =
                 singleFileReaderMappings.computeIfAbsent(
                         new SingleFileKey(
@@ -937,7 +956,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                 formatIdentifier,
                                 file.writeCols(),
                                 readRowType,
-                                nestedFieldEnabled),
+                                nestedFieldEnabled,
+                                usePhysicalSchema),
                         key ->
                                 targetFormatBuilder.build(
                                         formatIdentifier, schema, readerDataSchema));
@@ -1321,7 +1341,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                     formatIdentifier,
                                     file.writeCols(),
                                     readType,
-                                    false),
+                                    false,
+                                    true),
                             key ->
                                     formatBuilder(readType, fileFilters, false)
                                             .build(
@@ -1939,7 +1960,8 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
      * IndexedSplitRecordReader#readInfo} adds a row id to the read type when the split carries
      * scores. The columns the file wrote are part of the key as well, they decide which filters the
      * file can answer. The effective nested mode can change for a retained reader after a persisted
-     * false-to-true table-option update, and it changes the schema-evolution mapping.
+     * false-to-true table-option update, and it changes the schema-evolution mapping. Vector-only
+     * deltas use the physical write schema even for non-positional formats.
      */
     private static class SingleFileKey {
 
@@ -1948,18 +1970,21 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         @Nullable private final List<String> writeCols;
         private final RowType readRowType;
         private final boolean nestedFieldEnabled;
+        private final boolean usePhysicalSchema;
 
         private SingleFileKey(
                 long schemaId,
                 String formatIdentifier,
                 @Nullable List<String> writeCols,
                 RowType readRowType,
-                boolean nestedFieldEnabled) {
+                boolean nestedFieldEnabled,
+                boolean usePhysicalSchema) {
             this.schemaId = schemaId;
             this.formatIdentifier = formatIdentifier;
             this.writeCols = writeCols;
             this.readRowType = readRowType;
             this.nestedFieldEnabled = nestedFieldEnabled;
+            this.usePhysicalSchema = usePhysicalSchema;
         }
 
         @Override
@@ -1973,6 +1998,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             SingleFileKey that = (SingleFileKey) o;
             return schemaId == that.schemaId
                     && nestedFieldEnabled == that.nestedFieldEnabled
+                    && usePhysicalSchema == that.usePhysicalSchema
                     && Objects.equals(formatIdentifier, that.formatIdentifier)
                     && Objects.equals(writeCols, that.writeCols)
                     && Objects.equals(readRowType, that.readRowType);
@@ -1981,7 +2007,12 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         @Override
         public int hashCode() {
             return Objects.hash(
-                    schemaId, formatIdentifier, writeCols, readRowType, nestedFieldEnabled);
+                    schemaId,
+                    formatIdentifier,
+                    writeCols,
+                    readRowType,
+                    nestedFieldEnabled,
+                    usePhysicalSchema);
         }
     }
 

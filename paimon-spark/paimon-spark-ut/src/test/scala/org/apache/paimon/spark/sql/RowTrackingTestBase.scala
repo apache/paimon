@@ -1220,18 +1220,20 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
   test("Data Evolution: vector-only delta keeps sequence metadata and pushed counts") {
     withTable("t") {
       sql("""
-            |CREATE TABLE t (id INT) TBLPROPERTIES (
+            |CREATE TABLE t (id INT NOT NULL, embedding ARRAY<FLOAT> NOT NULL) TBLPROPERTIES (
             |  'row-tracking.enabled' = 'true',
             |  'data-evolution.enabled' = 'true',
-            |  'vector.file.format' = 'parquet')
+            |  'vector.file.format' = 'parquet',
+            |  'vector-field' = 'embedding',
+            |  'field.embedding.vector-dim' = '2')
             |""".stripMargin)
-      sql("INSERT INTO t SELECT /*+ REPARTITION(1) */ CAST(id AS INT) FROM range(0, 4)")
+      sql("""
+            |INSERT INTO t SELECT /*+ REPARTITION(1) */ CAST(id AS INT), array(1.0f, 0.0f)
+            |FROM range(0, 4)
+            |""".stripMargin)
       paimonCatalog.alterTable(
         Identifier.create(dbName0, "t"),
-        Seq(
-          SchemaChange.addColumn("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT())),
-          SchemaChange.addColumn("embedding_v2", DataTypes.VECTOR(2, DataTypes.FLOAT()))
-        ).asJava,
+        Seq(SchemaChange.addColumn("embedding_v2", DataTypes.VECTOR(2, DataTypes.FLOAT()))).asJava,
         false
       )
       val start = loadTable("t").latestSnapshot().get().id()
@@ -1254,6 +1256,52 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
           Row(2L, start + 2, 12f),
           Row(3L, start + 2, null)))
 
+      assert(delta.schema("embedding").nullable)
+      assert(!spark.table("t").schema("embedding").nullable)
+      checkAnswer(delta.filter(delta("embedding").isNull).selectExpr("_ROW_ID"), Row(3L))
+      checkAnswer(delta.selectExpr("COUNT(embedding)", "COUNT(id)"), Row(3L, 0L))
+
+      val incremental = s"paimon_incremental_query('t', $start, ${start + 2})"
+      checkAnswer(
+        sql(s"WITH d AS (SELECT embedding FROM $incremental) SELECT COUNT(embedding) FROM d"),
+        Row(3L))
+      checkAnswer(sql(s"SELECT (SELECT COUNT(embedding) FROM $incremental)"), Row(3L))
+
+      val projected = sql(s"WITH d AS (SELECT embedding FROM $incremental) SELECT embedding FROM d")
+      assert(projected.schema("embedding").nullable)
+      val vectors = Seq(Row(Seq(10f, 10f)), Row(Seq(11f, 11f)), Row(Seq(12f, 12f)), Row(null))
+      checkAnswer(projected, vectors)
+
+      sql(s"""ALTER TABLE t SET TBLPROPERTIES (
+             |  'incremental-between' = '$start,${start + 2}',
+             |  'incremental-between-scan-mode' = 'delta')
+             |""".stripMargin)
+      val chained = sql("""
+                          |WITH d AS (SELECT embedding FROM t),
+                          |     e AS (SELECT embedding AS vector FROM d)
+                          |SELECT vector FROM e
+                          |""".stripMargin)
+      assert(chained.schema("vector").nullable)
+      checkAnswer(chained, vectors)
+      sql(
+        "ALTER TABLE t UNSET TBLPROPERTIES ('incremental-between', 'incremental-between-scan-mode')")
+
+      val tracking = sql(
+        s"SELECT * FROM paimon_incremental_query('`t$$row_tracking`', " +
+          s"$start, ${start + 2})")
+      val snapshotTracking = sql("SELECT * FROM `t$row_tracking`").schema
+      Seq("_ROW_ID", "_SEQUENCE_NUMBER").foreach {
+        name => assert(tracking.schema(name).nullable == snapshotTracking(name).nullable)
+      }
+
+      val table = loadTable("t")
+      table.createTag("4242", start)
+      table.createTag("4243", start + 2)
+      val tagged = spark.read.format("paimon").option("incremental-between", "4242,4243")
+      assert(!tagged.table("t").schema("embedding").nullable)
+      val taggedDelta = tagged.option("incremental-between-tag-to-snapshot", "true").table("t")
+      checkAnswer(taggedDelta.selectExpr("COUNT(embedding)"), Row(3L))
+
       val count = delta.selectExpr("COUNT(*)")
       checkAnswer(count, Row(4L))
       if (gteqSpark3_3) {
@@ -1261,6 +1309,38 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
           case scan: LocalTableScanExec => scan
         }.size == 1)
       }
+
+      withTempDir {
+        checkpoint =>
+          val stream = spark.readStream.format("paimon").option("scan.mode", "latest").table("t")
+          assert(stream.schema("embedding").nullable)
+          val query = stream
+            .filter(stream("embedding").isNull)
+            .selectExpr("embedding_v2[0]")
+            .writeStream
+            .format("memory")
+            .queryName("vector_only_delta_stream")
+            .option("checkpointLocation", checkpoint.getCanonicalPath)
+            .start()
+          try {
+            query.processAllAvailable()
+            val initial = sql("SELECT * FROM vector_only_delta_stream").collect().toSeq
+            backfillVectors(loadTable("t"), "embedding_v2", 2L, Seq(32f, 33f))
+            query.processAllAvailable()
+            checkAnswer(
+              sql("SELECT * FROM vector_only_delta_stream"),
+              initial ++ Seq(Row(32f), Row(33f)))
+          } finally {
+            query.stop()
+          }
+      }
+
+      val latest = spark.read.format("paimon").option("scan.mode", "latest-delta").table("t")
+      checkAnswer(latest.selectExpr("COUNT(embedding)", "COUNT(*)"), Row(0L, 2L))
+      checkAnswer(latest.selectExpr("_ROW_ID", "embedding"), Seq(Row(2L, null), Row(3L, null)))
+      checkAnswer(
+        latest.filter(latest("embedding").isNull).selectExpr("_ROW_ID"),
+        Seq(Row(2L), Row(3L)))
     }
   }
 
