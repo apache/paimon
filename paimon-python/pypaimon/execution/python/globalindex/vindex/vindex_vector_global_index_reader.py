@@ -60,6 +60,8 @@ class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
         options = query_options or {}
         params = _search_params(self._search_params_type, options, effective_k)
         filter_bytes = _filter_bytes(include_row_ids)
+        metric = self._metadata.metric
+        index_type = getattr(self._metadata, "index_type", None)
 
         if hasattr(self._reader, "search_batch"):
             # The batch ABI pads short results; the scalar ABI requires exactly K.
@@ -68,13 +70,13 @@ class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
                 params,
                 filter_bytes=filter_bytes,
             )
-            return _batch_results(batch_result, n, effective_k, self._metadata.metric)
+            return _batch_results(batch_result, n, effective_k, metric, index_type)
 
         results = []
         for query in queries:
             ids, distances = self._reader.search(
                 query, params, filter_bytes=filter_bytes)
-            results.append(_result_from_scores(ids, distances, self._metadata.metric))
+            results.append(_result_from_scores(ids, distances, metric, index_type))
         return results
 
     def _validate_queries(self, vectors):
@@ -120,30 +122,34 @@ class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
         reader.optimize_for_search()
 
 
-def _build_scores(ids, distances, metric):
+def _build_scores(ids, distances, metric, index_type=None):
+    # Native IVF-PQ top-K search returns the squared L2 distance of normalized vectors for
+    # cosine, which is twice the cosine distance returned by other index types.
+    scale = 0.5 if metric == "cosine" and index_type == "ivf_pq" else 1.0
     id_to_scores = {}
     for row_id, distance in zip(ids, distances):
         row_id = int(row_id)
         if row_id < 0:
             continue
-        id_to_scores[row_id] = _convert_distance_to_score(float(distance), metric)
+        id_to_scores[row_id] = _convert_distance_to_score(scale * float(distance), metric)
     return id_to_scores
 
 
-def _result_from_scores(ids, distances, metric):
-    id_to_scores = _build_scores(ids, distances, metric)
+def _result_from_scores(ids, distances, metric, index_type=None):
+    id_to_scores = _build_scores(ids, distances, metric, index_type)
     if not id_to_scores:
         return None
     return DictBasedScoredIndexResult(id_to_scores)
 
 
-def _batch_results(batch_result, vector_count, effective_k, metric):
+def _batch_results(batch_result, vector_count, effective_k, metric, index_type=None):
     if hasattr(batch_result, "ids_for_query"):
         return [
             _result_from_scores(
                 batch_result.ids_for_query(i),
                 batch_result.distances_for_query(i),
                 metric,
+                index_type,
             )
             for i in range(vector_count)
         ]
@@ -154,6 +160,7 @@ def _batch_results(batch_result, vector_count, effective_k, metric):
             _values_for_query(ids, i, effective_k),
             _values_for_query(distances, i, effective_k),
             metric,
+            index_type,
         )
         for i in range(vector_count)
     ]

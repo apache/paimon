@@ -74,6 +74,7 @@ import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
 import static org.apache.paimon.predicate.VectorDistanceRange.closed;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
 
 /** Tests for {@link NativeVectorGlobalIndexWriter} and {@link NativeVectorGlobalIndexReader}. */
 public class NativeVectorGlobalIndexTest {
@@ -1082,6 +1083,67 @@ public class NativeVectorGlobalIndexTest {
             ScoredGlobalIndexResult result = reader.visitVectorSearch(vectorSearch).join().get();
             assertThat(result.results().getLongCardinality()).isEqualTo(2);
             assertThat(result.results().contains(0L)).isTrue();
+        }
+    }
+
+    @Test
+    public void testIvfPqCosineTopKScoreIsCosineSimilarity() throws IOException {
+        Assumptions.assumeTrue(isNativeAvailable(), "Vector index native library not available");
+
+        Options options = new Options();
+        options.setInteger("ivf-pq.dimension", 2);
+        options.setString("ivf-pq.metric", "cosine");
+        float[][] vectors = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}};
+        List<ResultEntry> files;
+        try (NativeVectorGlobalIndexWriter writer =
+                createIvfPqWriter(createFileWriter(indexPath), vectorType, options)) {
+            writeVectors(writer, vectors);
+            files = writer.finish();
+        }
+
+        float[] query = {1, 0};
+        try (NativeVectorGlobalIndexReader reader =
+                new NativeVectorGlobalIndexReader(
+                        createFileReader(), toIOMetas(files), vectorType, executor)) {
+            Map<Long, Float> rangeScores = new HashMap<>();
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            new float[][] {query},
+                                            atMost(2),
+                                            Collections.emptyMap(),
+                                            null),
+                                    (index, rowIds, scores) -> {
+                                        for (int i = 0; i < rowIds.length; i++) {
+                                            rangeScores.put(rowIds[i], scores[i]);
+                                        }
+                                    }))
+                    .isTrue();
+            assertThat(rangeScores).hasSize(vectors.length);
+
+            ScoredGlobalIndexResult single =
+                    reader.visitVectorSearch(new VectorSearch(query, vectors.length, fieldName))
+                            .join()
+                            .get();
+            ScoredGlobalIndexResult batch =
+                    reader.visitBatchVectorSearch(
+                                    new BatchVectorSearch(
+                                            new float[][] {vectors[1], query},
+                                            vectors.length,
+                                            fieldName))
+                            .join()
+                            .get(1)
+                            .get();
+            for (ScoredGlobalIndexResult result : Arrays.asList(single, batch)) {
+                assertThat(result.results().getLongCardinality()).isEqualTo(vectors.length);
+                for (long rowId : result.results()) {
+                    float[] vector = vectors[(int) rowId];
+                    float cosine = (float) (vector[0] / Math.hypot(vector[0], vector[1]));
+                    assertThat(result.scoreGetter().score(rowId))
+                            .isCloseTo(cosine, within(0.01f))
+                            .isCloseTo(rangeScores.get(rowId), within(0.01f));
+                }
+            }
         }
     }
 

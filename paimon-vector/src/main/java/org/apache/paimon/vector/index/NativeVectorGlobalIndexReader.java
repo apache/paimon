@@ -377,7 +377,9 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
         for (int i = 0; i < n; i++) {
             Optional<ScoredGlobalIndexResult> found =
                     buildScoredResult(
-                            batchResult.idsForQuery(i), batchResult.distancesForQuery(i), metric);
+                            batchResult.idsForQuery(i),
+                            topKDistances(batchResult.distancesForQuery(i)),
+                            metric);
             if (joint && incomplete(found, batchVectorSearch.limit())) {
                 found = Optional.ofNullable(search(batchVectorSearch.forIndex(i), false, scope));
             }
@@ -403,7 +405,7 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
                         queryVector, searchParams(options, scope.effectiveK), scope.filterBytes);
 
         Optional<ScoredGlobalIndexResult> found =
-                buildScoredResult(result.ids(), result.distances(), metric);
+                buildScoredResult(result.ids(), topKDistances(result.distances()), metric);
         return joint && incomplete(found, limit)
                 ? search(vectorSearch, false, scope)
                 : found.orElse(null);
@@ -503,6 +505,19 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
         Map<String, String> widened = new HashMap<>(options);
         widened.put(NPROBE_PARAMETER, String.valueOf(JOINT_INNER_PROBES));
         return widened;
+    }
+
+    // Native IVF-PQ top-K search returns the squared L2 distance of normalized vectors for
+    // cosine, which is twice the cosine distance returned by range search and other index types.
+    private float[] topKDistances(float[] distances) {
+        if (!"cosine".equals(nativeMeta.metric()) || !"ivf_pq".equals(nativeMeta.indexType())) {
+            return distances;
+        }
+        float[] cosineDistances = new float[distances.length];
+        for (int i = 0; i < distances.length; i++) {
+            cosineDistances[i] = 0.5f * distances[i];
+        }
+        return cosineDistances;
     }
 
     static Optional<ScoredGlobalIndexResult> buildScoredResult(
