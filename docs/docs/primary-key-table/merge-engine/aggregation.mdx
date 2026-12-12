@@ -160,6 +160,15 @@ count of distinct event IDs.
   The first_non_null_value function selects the first non-null value in a data set.
   It supports all data types.
 
+When using `sequence.field`, an out-of-order write after compaction can change which
+value `first_value` and `first_non_null_value` retain. For example, consider three
+writes for one key with sequence numbers 4, 2, and 3 and field values 'four', 'two',
+and 'three'. Reading the three input records together returns 'two'. If the first two
+writes are compacted before the third arrives, the compacted row contains 'two' with
+sequence number 4. The next merge sees 'three' at sequence number 3 first and returns
+'three'. Applications that rely on the earliest value should supply each key's writes
+in sequence order across commits.
+
 ## Strings and Booleans
 
 ### listagg
