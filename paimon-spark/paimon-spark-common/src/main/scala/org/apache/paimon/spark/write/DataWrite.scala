@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark.write
 
+import org.apache.paimon.CoreOptions
 import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.table.sink._
 
@@ -111,6 +112,14 @@ trait InnerTableV1DataWrite extends InnerTableDataWrite[Row] with V1DataWrite
 
 /** DataWrite used for DSv2 with paimon inner table. */
 trait InnerTableV2DataWrite extends InnerTableDataWrite[InternalRow] with V2DataWrite
+
+object InnerTableDataWrite {
+
+  /** A write-only writer cannot compact, so it ignores `full-compaction.delta-commits`. */
+  def fullCompactionDeltaCommits(options: CoreOptions): Option[Int] =
+    if (options.writeOnly()) None
+    else Option(options.fullCompactionDeltaCommits()).map(_.intValue())
+}
 
 abstract class abstractInnerTableDataWrite[T] extends InnerTableDataWrite[T] with Logging {
 

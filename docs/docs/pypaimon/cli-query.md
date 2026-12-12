@@ -496,6 +496,56 @@ Output (selected fields):
 }
 ```
 
+## Table List Indexes
+
+List the index files referenced by the latest or a specific retained snapshot.
+
+```shell
+paimon table list-indexes mydb.orders
+paimon table list-indexes mydb.orders --snapshot-id 2 --format json
+paimon table list-indexes mydb.orders --snapshot-id 2 --limit 20
+```
+
+**Options:**
+
+- `--snapshot-id`: Positive snapshot ID. Omit it to use the latest snapshot.
+- `--limit, -l`: Positive maximum number of index files to display. Omit it to show all.
+- `--format, -f`: Output format: `table` (default) or `json`.
+
+JSON output contains `table`, `snapshot_id`, and an `indexes` array.
+
+Output:
+```text
+snapshot_id partition bucket index_type                                                     file_name file_size row_count dv_ranges row_range_start row_range_end index_field_id index_field_name
+          2        {}      0      btree btree-global-index-942da0ae-7145-41a9-842a-f5744d81b2fd.index       120         3         -               0             2              0               id
+```
+
+## Table List File Key Ranges
+
+List the recorded key bounds and first row ID of each live data file in the latest or a specific
+retained snapshot.
+
+```shell
+paimon table list-file-key-ranges mydb.orders
+paimon table list-file-key-ranges mydb.orders --snapshot-id 2 --format json
+paimon table list-file-key-ranges mydb.orders --snapshot-id 2 --limit 20
+```
+
+**Options:**
+
+- `--snapshot-id`: Positive snapshot ID. Omit it to use the latest snapshot.
+- `--limit, -l`: Positive maximum number of data files to display. Omit it to show all.
+- `--format, -f`: Output format: `table` (default) or `json`.
+
+JSON output contains `table`, `snapshot_id`, and a `file_key_ranges` array.
+Tables with `query-auth.enabled=true` do not support this command because it exposes raw file statistics.
+
+Output:
+```text
+snapshot_id partition bucket                                                                              file_path file_format schema_id level record_count file_size_in_bytes min_key max_key first_row_id
+          2        {}      0 /warehouse/mydb.db/orders/bucket-0/data-dae2b679-f133-4b02-b54d-8affc2e18a4c-0.parquet     parquet         0     0            3               1128       -       -            0
+```
+
 ## Table List Partitions
 
 List partitions of a Paimon table. Supports optional pattern filtering to match specific partitions.

@@ -122,11 +122,30 @@ print(added_files)
 
 </Tabs>
 
-Bitmap indexes share the sorted index build path with BTree indexes. Use
-`sorted-index.records-per-file` to control the expected records per generated index
-file, and `sorted-index.build.max-parallelism` to cap Flink or Spark build
-parallelism. The legacy `btree-index.records-per-range` and
-`btree-index.build.max-parallelism` keys are still recognized as fallback keys.
+Spark builds bitmap files in globally aligned Row ID shards. The shard width
+defaults to `100000`. To choose a different width, set `global-index.row-count-per-shard`:
+
+```sql
+CALL sys.create_global_index(
+    table => 'db.my_table',
+    index_column => 'tag',
+    index_type => 'bitmap',
+    options => 'global-index.row-count-per-shard=50000'
+);
+```
+
+Spark groups rows by `_ROW_ID DIV global-index.row-count-per-shard`
+and sorts the values within each shard. Each file covers one contiguous part of a
+shard. An incremental build that starts halfway through a shard can add another
+file for that shard. Changing the shard width affects subsequent builds of new
+or refreshed ranges. Queries can read sharded files and existing sorted files
+in the same snapshot.
+
+Flink and PyPaimon build bitmap files with the sorted layout, whose target file
+size in records is controlled by `sorted-index.records-per-file`. To cap Flink
+or Spark build parallelism, use `sorted-index.build.max-parallelism`. The legacy
+`btree-index.records-per-range` and `btree-index.build.max-parallelism` keys are
+still recognized as fallback keys.
 
 PyPaimon bitmap index build currently supports `bitmap-index.compression` set to
 `none`, which is also the default. Use SQL if you need to build bitmap index files
@@ -179,7 +198,8 @@ query unions multiple bitmap index files.
 
 | Option | Default | Description |
 |---|---|---|
-| `sorted-index.records-per-file` | `25000000` | Expected number of records per sorted global index file for BTree, Bitmap, and Multivalue builds. |
+| `global-index.row-count-per-shard` | `100000` | Width of a globally aligned Row ID shard for Spark bitmap builds. Must be positive. |
+| `sorted-index.records-per-file` | `25000000` | Expected number of records per bitmap global index file built by Flink or PyPaimon. |
 | `sorted-index.build.max-parallelism` | `4096` | Maximum Flink or Spark parallelism for building sorted global indexes. |
 | `bitmap-index.dictionary-block-size` | `16 kb` | Target size of dictionary blocks in bitmap global index files. Smaller blocks reduce dictionary read amplification for high-cardinality columns; larger blocks reduce dictionary block index size. |
 | `bitmap-index.compression` | `none` | Compression algorithm for bitmap dictionary blocks and the dictionary block index. Supported values are the same block codecs as BTree index, such as `none`, `lz4`, `lzo`, and `zstd`. |

@@ -74,6 +74,12 @@ public class ExpireSnapshotsProcedure extends ProcedureBase {
         Table table = table(tableId);
         HashMap<String, String> dynamicOptions = new HashMap<>();
         ProcedureUtils.putAllOptions(dynamicOptions, options);
+        String branch = dynamicOptions.get(CoreOptions.BRANCH.key());
+        if (branch != null) {
+            // read the stored lifecycle of the branch being expired, not the one of the table
+            table = ((FileStoreTable) table).switchToBranch(branch);
+        }
+        CoreOptions persistedOptions = ((FileStoreTable) table).coreOptions();
 
         table = table.copy(dynamicOptions);
         ExpireSnapshots expireSnapshots = table.newExpireSnapshots();
@@ -81,7 +87,12 @@ public class ExpireSnapshotsProcedure extends ProcedureBase {
         CoreOptions tableOptions = ((FileStoreTable) table).store().options();
         ExpireConfig.Builder builder =
                 ProcedureUtils.fillInSnapshotOptions(
-                        tableOptions, retainMax, retainMin, olderThanStr, maxDeletes);
+                        persistedOptions,
+                        tableOptions,
+                        retainMax,
+                        retainMin,
+                        olderThanStr,
+                        maxDeletes);
         return new String[] {expireSnapshots.config(builder.build()).expire() + ""};
     }
 }

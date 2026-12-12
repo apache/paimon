@@ -496,6 +496,19 @@ CREATE TABLE t2 (
 );
 
 -- ################################################################################
+--  testMetadataColumnNamedLikePhysicalColumnRejectedBeforeCreatingTables
+-- ################################################################################
+
+CREATE DATABASE metadata_column_collision;
+USE metadata_column_collision;
+
+CREATE TABLE t1 (
+    k INT,
+    database_name VARCHAR(10),
+    PRIMARY KEY (k)
+);
+
+-- ################################################################################
 --  testSpecifyKeys
 -- ################################################################################
 
@@ -510,6 +523,36 @@ CREATE TABLE t1 (
 );
 
 CREATE TABLE t2 (
+    k INT,
+    v1 VARCHAR(10),
+    PRIMARY KEY (k)
+);
+
+-- ################################################################################
+--  testMetadataColumnNamedLikePhysicalColumnRejectedInCombinedMode
+-- ################################################################################
+
+CREATE DATABASE metadata_column_collision_combined;
+USE metadata_column_collision_combined;
+
+-- A valid table so that the eager initialization of combined mode succeeds. The test creates the
+-- conflicting table after the job has started, to cover the late discovery path.
+CREATE TABLE t1 (
+    k INT,
+    v1 VARCHAR(10),
+    PRIMARY KEY (k)
+);
+
+-- ################################################################################
+--  testMetadataComputedColumnRejectedForExistingKeyedDestination
+-- ################################################################################
+
+CREATE DATABASE existing_keyed_destination;
+USE existing_keyed_destination;
+
+-- The test creates the Paimon destination with PRIMARY KEY (k, dt) in advance, so a
+-- metadata-derived computed column used as a key or partition must be rejected.
+CREATE TABLE t1 (
     k INT,
     v1 VARCHAR(10),
     PRIMARY KEY (k)

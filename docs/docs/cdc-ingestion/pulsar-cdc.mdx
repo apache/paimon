@@ -65,7 +65,7 @@ Check the event metadata before choosing a synchronization mode:
 
 ## Synchronizing Tables
 
-By using [PulsarSyncTableAction](https://paimon.apache.org/docs/master/api/java/org/apache/paimon/flink/action/cdc/pulsar/PulsarSyncTableAction.html) in a Flink DataStream job or directly through `flink run`, users can synchronize one or multiple tables from Pulsar's one topic into one Paimon table.
+By using [PulsarSyncTableAction](https://github.com/apache/paimon/blob/master/paimon-flink/paimon-flink-cdc/src/main/java/org/apache/paimon/flink/action/cdc/pulsar/PulsarSyncTableAction.java) in a Flink DataStream job or directly through `flink run`, users can synchronize one or multiple tables from Pulsar's one topic into one Paimon table.
 
 If the target does not exist, the action creates it from the first usable data record found during
 schema discovery. It then evolves the schema as records arrive. For an existing target, it checks
@@ -151,7 +151,7 @@ Command syntax (square brackets indicate optional arguments):
 
 ## Synchronizing Databases
 
-By using [PulsarSyncDatabaseAction](https://paimon.apache.org/docs/master/api/java/org/apache/paimon/flink/action/cdc/pulsar/PulsarSyncDatabaseAction.html) in a Flink DataStream job or directly through `flink run`, users can route source tables from one or more topics into a Paimon database.
+By using [PulsarSyncDatabaseAction](https://github.com/apache/paimon/blob/master/paimon-flink/paimon-flink-cdc/src/main/java/org/apache/paimon/flink/action/cdc/pulsar/PulsarSyncDatabaseAction.java) in a Flink DataStream job or directly through `flink run`, users can route source tables from one or more topics into a Paimon database.
 
 The action uses a shared sink for the selected tables. It creates each missing target from that
 source table's records and applies supported schema changes to existing targets. Source tables

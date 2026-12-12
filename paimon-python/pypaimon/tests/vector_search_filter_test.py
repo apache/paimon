@@ -1081,15 +1081,17 @@ class VectorSearchFilterTest(unittest.TestCase):
                                      [f.file_name for f in raw[0].scalar_index_files])
 
     def test_read_threads_prefilter_bitmap_as_include_row_ids(self):
-        """preFilter bitmap from scanner.scan(filter) must reach each split's
-        VectorSearch, offset-rebased to local coords by OffsetGlobalIndexReader.
-        Also: the vector reader's io_meta carries external_path."""
+        for first_id, expected in ((5, None), (6, [1, 2, 3, 4])):
+            with self.subTest(first_id=first_id):
+                self._check_prefilter_bitmap_as_include_row_ids(first_id, expected)
+
+    def _check_prefilter_bitmap_as_include_row_ids(self, first_id, expected):
         filter_pred = Predicate(method="greaterOrEqual", index=0, field="id",
-                                literals=[5])
+                                literals=[first_id])
         scan_plan = self._builder(filter_pred).new_vector_search_scan().scan()
 
         bitmap = RoaringBitmap64()
-        for rid in range(5, 10):
+        for rid in range(first_id, 10):
             bitmap.add(rid)
         scanner = mock.MagicMock()
         scanner.scan.return_value = GlobalIndexResult.create(bitmap)
@@ -1136,22 +1138,16 @@ class VectorSearchFilterTest(unittest.TestCase):
         self.assertEqual(1, scanner.scan.call_count)
         self.assertIs(filter_pred, scanner.scan.call_args[0][0])
 
-        # [0,4] sees empty local bitmap; [5,9] is fully included and stays None.
-        include_summary = sorted(
-            ("all", None)
-            if vs.include_row_ids is None
-            else ("bitmap", vs.include_row_ids.cardinality())
-            for vs in captured_searches
-        )
-        self.assertEqual([("all", None), ("bitmap", 0)], include_summary)
+        # Skip [0,4] and pass no bitmap when [5,9] is fully included.
+        self.assertEqual(1, len(captured_searches))
+        include = captured_searches[0].include_row_ids
+        self.assertEqual(expected, None if include is None else include.to_list())
 
         # Vector reader io_meta carries external_path from IndexFileMeta.
         seen_paths = {meta.external_path
                       for metas in captured_io_metas
                       for meta in metas}
-        self.assertEqual(
-            {"oss://bucket/vec-0.index", "oss://bucket/vec-1.index"},
-            seen_paths)
+        self.assertEqual({"oss://bucket/vec-1.index"}, seen_paths)
 
     def test_indexed_vector_search_filters_deleted_rows(self):
         from pypaimon.globalindex.vector_search_result import (

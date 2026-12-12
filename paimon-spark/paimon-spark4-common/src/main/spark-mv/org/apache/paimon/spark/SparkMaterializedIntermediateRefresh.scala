@@ -21,23 +21,31 @@ package org.apache.paimon.spark
 import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, FILE_FORMAT, ROW_TRACKING_ENABLED, TYPE}
 import org.apache.paimon.TableType
 import org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH
+import org.apache.paimon.fs.local.LocalFileIO
 import org.apache.paimon.spark.utils.CatalogUtils.toIdentifier
 import org.apache.paimon.table.{FileStoreTable, SpecialFields}
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedQueryRefresh
 import org.apache.paimon.table.materialized.MaterializedTableFields.DISTINCT_MEMBER_COUNT
 
+import org.apache.spark.SparkContext
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, AttributeSet, Cast, Expression, Literal, NamedExpression, RowNumber, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count}
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, InferFiltersFromConstraints, PushDownPredicates}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, GlobalLimit, Join, LocalRelation, LogicalPlan, Project, Window}
+import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteNameParts
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, Table, TableCatalog, TableChange}
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{StructField, StructType}
 
+import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
 import scala.collection.JavaConverters._
+import scala.util.control.NonFatal
 
 /** Persists query results that a downstream query can refresh from committed snapshots. */
 private[spark] object SparkMaterializedIntermediateRefresh {
@@ -47,6 +55,13 @@ private[spark] object SparkMaterializedIntermediateRefresh {
   private val GroupsSuffix = "__mv_groups"
   private val LatestSuffix = "__mv_latest"
   private val CandidatesSuffix = "__mv_candidates"
+  private val stageCacheStates =
+    new WeakHashMap[SparkContext, ConcurrentHashMap[StageCacheKey, StageCacheState]]()
+  private val cacheInvalidationFailureGen = new AtomicLong()
+
+  private case class StageCacheKey(catalogName: String, tableId: String)
+  private case class StageVersion(snapshotId: Option[Long], schemaId: Long)
+  private case class StageCacheState(baseline: StageVersion, active: Int, pendingFailureGen: Long)
 
   def supportsDistinctCount(query: LogicalPlan): Boolean = distinctCount(query).nonEmpty
 
@@ -55,7 +70,22 @@ private[spark] object SparkMaterializedIntermediateRefresh {
       query: LogicalPlan,
       catalog: StagingTableCatalog,
       identifier: Identifier,
-      creating: Boolean): FileStoreTable => Unit = {
+      creating: Boolean): FileStoreTable => Unit =
+    bind(
+      spark,
+      query,
+      catalog,
+      identifier,
+      creating,
+      (session, nameParts) => session.catalog.refreshTable(quoteNameParts(nameParts)))
+
+  private[spark] def bind(
+      spark: SparkSession,
+      query: LogicalPlan,
+      catalog: StagingTableCatalog,
+      identifier: Identifier,
+      creating: Boolean,
+      invalidateCache: (SparkSession, Seq[String]) => Unit): FileStoreTable => Unit = {
     if (query.subqueriesAll.nonEmpty) return SparkMaterializedQueryRefresh.bind(spark, query)
     val stages = planStages(query)
     // Keep ordered operators from the original query for direct refresh, even if storage is rejected.
@@ -116,21 +146,71 @@ private[spark] object SparkMaterializedIntermediateRefresh {
             def refresh(): Unit = {
               catalog.invalidateTable(stage)
               val loaded = stageTable(stage, catalog.loadTable(stage))
-              if (!creating) {
-                val stageSnapshot = Option(loaded.snapshotManager().latestSnapshot())
-                require(
-                  committedSources.contains(stage.name()) && stageSnapshot.exists(
-                    _.refreshState() != null),
-                  s"Intermediate table $stage does not match the view's source snapshot."
-                )
+              val initialSnapshotId =
+                if (!creating) {
+                  val stageSnapshot = Option(loaded.snapshotManager().latestSnapshot())
+                  require(
+                    committedSources.contains(stage.name()) && stageSnapshot.exists(
+                      _.refreshState() != null),
+                    s"Intermediate table $stage does not match the view's source snapshot."
+                  )
+                  stageSnapshot.map(_.id())
+                } else {
+                  None
+                }
+              val initialSchemaId = loaded.schema().id()
+              var currentStage = loaded
+              var schemaAlterInProgress = false
+              val stageKey =
+                if (!creating) {
+                  val key = stageCacheKey(catalog.name(), loaded)
+                  // Track active refreshes from the pre-refresh baseline so overlapping refreshes
+                  // still invalidate snapshots or schemas published before invalidation finishes.
+                  beginStageCacheRefresh(
+                    spark,
+                    key,
+                    StageVersion(initialSnapshotId, initialSchemaId))
+                  Some(key)
+                } else {
+                  None
+                }
+              var cacheRefreshFinished = false
+
+              def refreshCacheIfNeeded(): Unit = {
+                if (!cacheRefreshFinished) {
+                  cacheRefreshFinished = true
+                  stageKey.foreach {
+                    key =>
+                      val nameParts = (catalog.name() +: stage.namespace().toSeq) :+ stage.name()
+                      finishStageCacheRefresh(
+                        spark,
+                        key,
+                        currentStageVersion(currentStage, checkLatestSchema = schemaAlterInProgress)
+                      ) {
+                        invalidateCache(spark, nameParts)
+                      }
+                  }
+                }
               }
-              val intermediate = withOutputSchema(catalog, stage, loaded, schema, creating)
-              // Keep the resolved IDs used by the downstream query.
-              val relation = DataSourceV2Relation
-                .create(SparkTable(intermediate), None, None)
-                .copy(output = output)
-              val refreshConsumer = SparkMaterializedQueryRefresh.bind(spark, consumer(relation))
-              refreshIntermediate(intermediate)
+
+              // The intermediate snapshot or schema is published independently of the consumer.
+              // Refresh caches separately on success. Failure cleanup attaches any cache refresh
+              // error as suppressed to the original schema-alter or publish exception, which
+              // try/finally could mask.
+              val refreshConsumer = PaimonUtils.withFailureCleanup {
+                currentStage = withOutputSchema(catalog, stage, loaded, schema, creating) {
+                  schemaAlterInProgress = true
+                }
+                schemaAlterInProgress = false
+                // Keep the resolved IDs used by the downstream query.
+                val relation = DataSourceV2Relation
+                  .create(SparkTable(currentStage), None, None)
+                  .copy(output = output)
+                val consumerRefresh = SparkMaterializedQueryRefresh.bind(spark, consumer(relation))
+                refreshIntermediate(currentStage)
+                consumerRefresh
+              }(refreshCacheIfNeeded())
+              refreshCacheIfNeeded()
               refreshConsumer(target)
             }
 
@@ -179,12 +259,142 @@ private[spark] object SparkMaterializedIntermediateRefresh {
     case _ => throw new IllegalArgumentException(s"$stage must be a Paimon table.")
   }
 
+  private def stageCacheStatesFor(
+      spark: SparkSession): ConcurrentHashMap[StageCacheKey, StageCacheState] =
+    stageCacheStates.synchronized {
+      stageCacheStates.computeIfAbsent(
+        spark.sparkContext,
+        _ => new ConcurrentHashMap[StageCacheKey, StageCacheState]())
+    }
+
+  private def stageCacheKey(catalogName: String, table: FileStoreTable): StageCacheKey = {
+    val tableId = Option(table.catalogEnvironment()).flatMap(env => Option(env.uuid())) match {
+      case Some(uuid) => s"uuid:$uuid"
+      case None =>
+        val location =
+          if (table.fileIO().isInstanceOf[LocalFileIO]) {
+            try {
+              LocalFileIO.INSTANCE.toFile(table.location()).toPath.toRealPath().toString
+            } catch {
+              case NonFatal(_) => table.location().toString
+            }
+          } else {
+            table.location().toString
+          }
+        s"location:$location"
+    }
+    StageCacheKey(catalogName, tableId)
+  }
+
+  private def currentStageVersion(
+      stage: FileStoreTable,
+      checkLatestSchema: Boolean): StageVersion = {
+    val schemaId =
+      if (checkLatestSchema) {
+        val latestSchema = stage.schemaManager().latest()
+        if (latestSchema.isPresent) latestSchema.get().id() else stage.schema().id()
+      } else {
+        stage.schema().id()
+      }
+    val snapshotId = Option(stage.snapshotManager().latestSnapshot()).map(_.id())
+    StageVersion(snapshotId, schemaId)
+  }
+
+  private def coversVersion(target: StageVersion, existing: StageVersion): Boolean =
+    target.schemaId >= existing.schemaId &&
+      target.snapshotId.getOrElse(-1L) >= existing.snapshotId.getOrElse(-1L)
+
+  private def beginStageCacheRefresh(
+      spark: SparkSession,
+      stageKey: StageCacheKey,
+      initialVersion: StageVersion): Unit = {
+    stageCacheStatesFor(spark).compute(
+      stageKey,
+      (_, existing) =>
+        if (existing == null) StageCacheState(initialVersion, active = 1, pendingFailureGen = 0L)
+        else existing.copy(active = existing.active + 1))
+  }
+
+  private def releaseActiveStageRefresh(
+      states: ConcurrentHashMap[StageCacheKey, StageCacheState],
+      stageKey: StageCacheKey): Unit = {
+    states.computeIfPresent(
+      stageKey,
+      (_, existing) => {
+        val remaining = math.max(0, existing.active - 1)
+        if (remaining == 0 && existing.pendingFailureGen == 0L) null
+        else existing.copy(active = remaining)
+      }
+    )
+  }
+
+  private def finishStageCacheRefresh(
+      spark: SparkSession,
+      stageKey: StageCacheKey,
+      currentVersion: => StageVersion)(refreshCache: => Unit): Unit = {
+    val states = stageCacheStatesFor(spark)
+    val before = states.get(stageKey)
+    val observed =
+      try {
+        Some(currentVersion)
+      } catch {
+        case NonFatal(_) => None
+        case fatal: Throwable =>
+          releaseActiveStageRefresh(states, stageKey)
+          throw fatal
+      }
+    val needsRefresh =
+      before == null || before.pendingFailureGen != 0L || observed.isEmpty ||
+        observed.get != before.baseline
+    if (!needsRefresh) {
+      releaseActiveStageRefresh(states, stageKey)
+      return
+    }
+
+    try {
+      refreshCache
+    } catch {
+      case failure: Throwable =>
+        val failureGen = cacheInvalidationFailureGen.incrementAndGet()
+        states.compute(
+          stageKey,
+          (_, existing) => {
+            val baseline =
+              if (existing != null) existing.baseline
+              else observed.getOrElse(StageVersion(None, -1L))
+            val remaining = if (existing != null) math.max(0, existing.active - 1) else 0
+            StageCacheState(baseline, remaining, failureGen)
+          }
+        )
+        throw failure
+    }
+
+    states.computeIfPresent(
+      stageKey,
+      (_, existing) => {
+        val remaining = math.max(0, existing.active - 1)
+        val pendingGen =
+          if (before != null && existing.pendingFailureGen == before.pendingFailureGen) 0L
+          else existing.pendingFailureGen
+        val baseline = observed match {
+          case Some(target)
+              if before == null || existing.baseline == before.baseline ||
+                coversVersion(target, existing.baseline) =>
+            target
+          case _ => existing.baseline
+        }
+        if (remaining == 0 && pendingGen == 0L) null
+        else StageCacheState(baseline, remaining, pendingGen)
+      }
+    )
+  }
+
   private def withOutputSchema(
       catalog: StagingTableCatalog,
       stage: Identifier,
       table: FileStoreTable,
       output: StructType,
-      creating: Boolean): FileStoreTable = {
+      creating: Boolean)(beforeAlter: => Unit): FileStoreTable = {
     val existing = SparkTypeUtils.fromPaimonRowType(table.rowType())
     if (PaimonUtils.equalsIgnoreCompatibleNullability(output, existing)) return table
 
@@ -210,6 +420,7 @@ private[spark] object SparkMaterializedIntermediateRefresh {
         widenType.toSeq ++ relaxNullability.toSeq
     }
     // Keep the table identity and field IDs. The snapshot schema change requests a recompute.
+    beforeAlter
     stageTable(stage, catalog.alterTable(stage, changes: _*))
   }
 

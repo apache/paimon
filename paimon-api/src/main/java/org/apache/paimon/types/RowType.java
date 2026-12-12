@@ -264,7 +264,8 @@ public final class RowType extends DataType {
         }
         RowType rowType = (RowType) o;
         for (DataField field : fields) {
-            if (!field.isPrunedFrom(rowType.getField(field.id()))) {
+            DataField targetField = rowType.fieldIdToField().get(field.id());
+            if (targetField == null || !field.isPrunedFrom(targetField)) {
                 return false;
             }
         }

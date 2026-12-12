@@ -126,14 +126,15 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
       targetOutput: Seq[Attribute]): MergeIntoTable = {
     val mergeSchemaEnabled = OptionUtils.writeMergeSchemaEnabled()
     val shim = SparkShimLoader.shim
+    val resolver = new PaimonAssignmentUtils(
+      PaimonRelation.getPaimonRelation(m.targetTable).table.name())
     shim.createMergeIntoTable(
       m.targetTable,
       m.sourceTable,
       m.mergeCondition,
-      PaimonAssignmentUtils.alignActions(m.matchedActions, targetOutput, mergeSchemaEnabled),
-      PaimonAssignmentUtils.alignActions(m.notMatchedActions, targetOutput, mergeSchemaEnabled),
-      PaimonAssignmentUtils
-        .alignActions(shim.notMatchedBySourceActions(m), targetOutput, mergeSchemaEnabled),
+      resolver.alignActions(m.matchedActions, targetOutput, mergeSchemaEnabled),
+      resolver.alignActions(m.notMatchedActions, targetOutput, mergeSchemaEnabled),
+      resolver.alignActions(shim.notMatchedBySourceActions(m), targetOutput, mergeSchemaEnabled),
       withSchemaEvolution = false
     )
   }

@@ -21,6 +21,8 @@ package org.apache.paimon.flink.sink.cdc;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogLoader;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Table;
 
 import org.apache.flink.api.common.functions.OpenContext;
 import org.apache.flink.api.common.typeinfo.TypeHint;
@@ -32,6 +34,10 @@ import org.apache.flink.util.Collector;
 import org.apache.flink.util.OutputTag;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
 
 /**
  * A {@link ProcessFunction} to parse CDC change event to either a {@link CdcSchema}s or {@link
@@ -98,10 +104,10 @@ public class CdcDynamicTableParsingProcessFunction<T> extends ProcessFunction<T,
         String tableName = parser.parseTableName();
 
         // check for newly added table
-        parser.parseNewTable()
+        Identifier identifier = new Identifier(database, tableName);
+        parser.parseNewTable(() -> existingPrimaryKeys(identifier))
                 .ifPresent(
                         schema -> {
-                            Identifier identifier = new Identifier(database, tableName);
                             try {
                                 catalog.createTable(identifier, schema, true);
                             } catch (Exception e) {
@@ -129,6 +135,24 @@ public class CdcDynamicTableParsingProcessFunction<T> extends ProcessFunction<T,
 
     private CdcMultiplexRecord wrapRecord(String databaseName, String tableName, CdcRecord record) {
         return CdcMultiplexRecord.fromCdcRecord(databaseName, tableName, record);
+    }
+
+    /**
+     * An existing destination table keeps its own primary keys, because it is created with {@code
+     * ignoreIfExists}. Metadata-derived computed columns must be validated against them. An empty
+     * result means the table doesn't exist, while an empty key list means it exists without primary
+     * keys.
+     */
+    private Optional<List<String>> existingPrimaryKeys(Identifier identifier) {
+        try {
+            Table table = catalog.getTable(identifier);
+            if (table instanceof FileStoreTable) {
+                return Optional.of(((FileStoreTable) table).schema().primaryKeys());
+            }
+            return Optional.of(Collections.emptyList());
+        } catch (Catalog.TableNotExistException e) {
+            return Optional.empty();
+        }
     }
 
     @Override

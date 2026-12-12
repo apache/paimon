@@ -402,8 +402,13 @@ class ScanQuery:
         if self._predicate is not None:
             read_builder = read_builder.with_filter(self._predicate)
         projection = self._blob_read_projection(blob_cols)
-        if projection is not None:
-            read_builder = read_builder.with_projection(projection)
+        unique_projection = list(dict.fromkeys(projection))
+        # _scalar_columns restores repeated top-level selections. Nested
+        # aliases depend on earlier duplicates in the projection.
+        if len(unique_projection) < len(projection) and all(
+                len(path) == 1 for path in read_builder._resolve_projection_paths(unique_projection)):
+            projection = unique_projection
+        read_builder = read_builder.with_projection(projection)
         if self._limit is not None:
             read_builder = read_builder.with_limit(self._limit)
         return read_builder, read_table.file_io
