@@ -145,6 +145,27 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
             @Nullable byte[] filterBytes,
             BatchVectorRangeSearch.Consumer consumer)
             throws IOException {
+        return searchRange(search, queries, filterBytes, null, consumer::accept);
+    }
+
+    @Override
+    public boolean visitBatchVectorRangeSearchWithDistances(
+            BatchVectorRangeSearch search,
+            String metric,
+            BatchVectorRangeSearch.DistanceConsumer consumer)
+            throws IOException {
+        checkArgument(metric != null, "Distance metric must be set.");
+        return searchRange(search, new RangeQueries(search.vectors()), null, metric, consumer);
+    }
+
+    // A null distance metric requests the original scored results, including for routed shards.
+    private boolean searchRange(
+            BatchVectorRangeSearch search,
+            RangeQueries queries,
+            @Nullable byte[] filterBytes,
+            @Nullable String distanceMetric,
+            BatchVectorRangeSearch.DistanceConsumer consumer)
+            throws IOException {
         if (multiVector) {
             return false;
         }
@@ -157,6 +178,11 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
             return false;
         }
         String metric = nativeMeta.metric();
+        checkArgument(
+                distanceMetric == null || metric.equals(distanceMetric),
+                "Index metric %s differs from requested distance metric %s.",
+                metric,
+                distanceMetric);
         VectorDistanceRange distanceRange = search.distanceRange();
         VectorDistanceBand band = rawDistanceBand(metric, distanceRange);
         if (band == null) {
@@ -198,10 +224,13 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
                                                         + " computed for row "
                                                         + id));
                             }
-                            if (distanceRange.contains(rangeDistance(metric, rawDistance))) {
-                                float score = convertDistanceToScore(rawDistance, metric);
+                            float distance = rangeDistance(metric, rawDistance);
+                            if (distanceRange.contains(distance)) {
                                 labels[size] = id;
-                                distances[size++] = score;
+                                distances[size++] =
+                                        distanceMetric == null
+                                                ? convertDistanceToScore(rawDistance, metric)
+                                                : distance;
                             }
                         }
                         if (size > 0) {

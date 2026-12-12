@@ -81,6 +81,17 @@ public interface VectorSearchBuilder extends Serializable {
         throw new UnsupportedOperationException("This table does not support vector range search.");
     }
 
+    /**
+     * Creates a range read for a configured primary-key vector column. Pass the queries to {@link
+     * PrimaryKeyVectorRangeRead#searchBatch} or set {@link #withLimit(int)} and use {@link
+     * PrimaryKeyVectorRangeRead#searchTopK}. Results identify physical file positions.
+     */
+    default PrimaryKeyVectorRangeRead newPrimaryKeyVectorRangeRead(
+            VectorDistanceRange distanceRange) {
+        throw new UnsupportedOperationException(
+                "This table does not support primary-key vector range search.");
+    }
+
     /** Execute vector index search in local. */
     default GlobalIndexResult executeLocal() {
         return newVectorRead().read(newVectorScan().scan());

@@ -24,6 +24,7 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
@@ -33,7 +34,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
@@ -203,28 +204,13 @@ public class PrimaryKeyVectorBucketSearch {
         checkArgument(indexedLimit > 0, "Vector indexed search limit must be positive.");
         checkArgument(exactLimit > 0, "Vector exact search limit must be positive.");
 
-        Map<String, DataFileMeta> filesByName = new HashMap<>();
-        for (DataFileMeta file : activeFiles) {
-            checkArgument(filesByName.put(file.fileName(), file) == null, "Duplicate data file.");
-        }
-        Set<String> activeSourceFiles = new HashSet<>(filesByName.keySet());
-        Set<String> covered = new HashSet<>();
+        Sources sources = planSources(state, activeFiles, deletionVectors, rowRangesByFile);
         List<CompletableFuture<List<List<PkVectorSearchResult>>>> indexedFutures =
                 new ArrayList<>();
-        for (IndexFileMeta ann : state.annSegments()) {
-            PrimaryKeyIndexSourceMeta sourceMeta = PrimaryKeyIndexSourceMeta.fromIndexFile(ann);
-            for (PrimaryKeyIndexSourceFile source : sourceMeta.sourceFiles()) {
-                DataFileMeta file = filesByName.get(source.fileName());
-                if (file == null) {
-                    continue;
-                }
-                checkArgument(
-                        file.rowCount() == source.rowCount(),
-                        "ANN source %s does not match the active data file.",
-                        source.fileName());
-                covered.add(source.fileName());
-            }
-            checkArgument(annSearcher != null, "ANN search is not configured.");
+        for (Map.Entry<IndexFileMeta, PrimaryKeyIndexSourceMeta> entry :
+                sources.indexed.entrySet()) {
+            IndexFileMeta ann = entry.getKey();
+            PrimaryKeyIndexSourceMeta sourceMeta = entry.getValue();
             if (queries.length == 1) {
                 indexedFutures.add(
                         annSearcher
@@ -234,7 +220,7 @@ public class PrimaryKeyVectorBucketSearch {
                                         queries[0],
                                         indexedLimit,
                                         deletionVectors,
-                                        activeSourceFiles,
+                                        sources.activeFiles,
                                         rowRangesByFile,
                                         searchOptions)
                                 .thenApply(Collections::singletonList));
@@ -246,32 +232,19 @@ public class PrimaryKeyVectorBucketSearch {
                                 queries,
                                 indexedLimit,
                                 deletionVectors,
-                                activeSourceFiles,
+                                sources.activeFiles,
                                 rowRangesByFile,
                                 searchOptions));
             }
         }
 
         List<CompletableFuture<List<List<PkVectorSearchResult>>>> exactFutures = new ArrayList<>();
-        if (searchMode != GlobalIndexSearchMode.FAST) {
-            for (DataFileMeta file : activeFiles) {
-                if (covered.contains(file.fileName())) {
-                    continue;
-                }
-                DeletionVector dv = deletionVectors.get(file.fileName());
-                List<Range> rowRanges = rowRangesByFile.get(file.fileName());
-                if (rowRanges != null && rowRanges.isEmpty()) {
-                    continue;
-                }
-                LongPredicate excluded =
-                        position ->
-                                (dv != null && dv.isDeleted(position))
-                                        || (rowRanges != null && !contains(rowRanges, position));
-                exactFutures.add(
-                        CompletableFuture.supplyAsync(
-                                () -> exactSearch(file, queries, exactLimit, excluded), executor));
-            }
-        }
+        sources.uncovered.forEach(
+                (file, excluded) ->
+                        exactFutures.add(
+                                CompletableFuture.supplyAsync(
+                                        () -> exactSearch(file, queries, exactLimit, excluded),
+                                        executor)));
         List<CompletableFuture<?>> futures = new ArrayList<>();
         futures.addAll(indexedFutures);
         futures.addAll(exactFutures);
@@ -315,6 +288,105 @@ public class PrimaryKeyVectorBucketSearch {
                             }
                             return Collections.unmodifiableList(results);
                         });
+    }
+
+    /** Receives a bounded batch of physical positions for a single query. */
+    @FunctionalInterface
+    public interface RangeConsumer {
+        void accept(int query, List<PkVectorSearchResult> hits) throws IOException;
+    }
+
+    public void searchRange(
+            PkVectorBucketIndexState state,
+            List<DataFileMeta> activeFiles,
+            Map<String, DeletionVector> deletionVectors,
+            Map<String, List<Range>> rowRangesByFile,
+            float[][] queries,
+            VectorDistanceRange range,
+            RangeConsumer consumer)
+            throws IOException {
+        Sources sources = planSources(state, activeFiles, deletionVectors, rowRangesByFile);
+        for (Map.Entry<IndexFileMeta, PrimaryKeyIndexSourceMeta> entry :
+                sources.indexed.entrySet()) {
+            annSearcher.searchRange(
+                    entry.getKey(),
+                    entry.getValue(),
+                    queries,
+                    range,
+                    deletionVectors,
+                    sources.activeFiles,
+                    rowRangesByFile,
+                    searchOptions,
+                    consumer);
+        }
+        for (Map.Entry<DataFileMeta, LongPredicate> entry : sources.uncovered.entrySet()) {
+            DataFileMeta file = entry.getKey();
+            try (PkVectorReader reader = vectorReaderFactory.create(file)) {
+                PkVectorExactSearcher.searchRange(
+                        file.fileName(),
+                        reader,
+                        queries,
+                        metric,
+                        range,
+                        entry.getValue(),
+                        consumer);
+            }
+        }
+    }
+
+    private Sources planSources(
+            PkVectorBucketIndexState state,
+            List<DataFileMeta> activeFiles,
+            Map<String, DeletionVector> deletionVectors,
+            Map<String, List<Range>> rowRangesByFile) {
+        Map<String, DataFileMeta> filesByName = new HashMap<>();
+        for (DataFileMeta file : activeFiles) {
+            checkArgument(filesByName.put(file.fileName(), file) == null, "Duplicate data file.");
+        }
+        Sources sources = new Sources(filesByName.keySet());
+        for (IndexFileMeta ann : state.annSegments()) {
+            PrimaryKeyIndexSourceMeta sourceMeta = PrimaryKeyIndexSourceMeta.fromIndexFile(ann);
+            for (PrimaryKeyIndexSourceFile source : sourceMeta.sourceFiles()) {
+                DataFileMeta file = filesByName.get(source.fileName());
+                if (file == null) {
+                    continue;
+                }
+                checkArgument(
+                        file.rowCount() == source.rowCount(),
+                        "ANN source %s does not match the active data file.",
+                        source.fileName());
+            }
+            checkArgument(annSearcher != null, "ANN search is not configured.");
+            sources.indexed.put(ann, sourceMeta);
+        }
+        if (searchMode != GlobalIndexSearchMode.FAST) {
+            for (DataFileMeta file : activeFiles) {
+                if (state.sourceFileToAnnSegment().containsKey(file.fileName())) {
+                    continue;
+                }
+                DeletionVector dv = deletionVectors.get(file.fileName());
+                List<Range> rowRanges = rowRangesByFile.get(file.fileName());
+                if (rowRanges != null && rowRanges.isEmpty()) {
+                    continue;
+                }
+                LongPredicate excluded =
+                        position ->
+                                (dv != null && dv.isDeleted(position))
+                                        || (rowRanges != null && !contains(rowRanges, position));
+                sources.uncovered.put(file, excluded);
+            }
+        }
+        return sources;
+    }
+
+    private static class Sources {
+        private final Set<String> activeFiles;
+        private final Map<IndexFileMeta, PrimaryKeyIndexSourceMeta> indexed = new LinkedHashMap<>();
+        private final Map<DataFileMeta, LongPredicate> uncovered = new LinkedHashMap<>();
+
+        private Sources(Set<String> activeFiles) {
+            this.activeFiles = activeFiles;
+        }
     }
 
     private List<List<PkVectorSearchResult>> exactSearch(

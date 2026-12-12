@@ -122,7 +122,7 @@ public final class VectorRangeRead implements Serializable {
         this.snapshot = snapshot;
     }
 
-    private static void validateScanOptions(Options effective, @Nullable Snapshot pinnedSnapshot) {
+    static void validateScanOptions(Options effective, @Nullable Snapshot pinnedSnapshot) {
         if (pinnedSnapshot != null) {
             return;
         }
@@ -307,7 +307,7 @@ public final class VectorRangeRead implements Serializable {
         checkNotNull(task, "Vector range task must not be null.");
         checkState(limit == 0, "Use searchTopK() when withLimit() is set.");
         checkNotNull(consumer, "Vector range consumer must not be null.");
-        validateQueries(queries);
+        validateQueries(queries, vectorColumn);
         new EvolutionRead(task).searchBatch(queries, consumer);
     }
 
@@ -317,7 +317,7 @@ public final class VectorRangeRead implements Serializable {
      */
     public TopKResult searchTopK(float[][] queries) throws IOException {
         checkState(limit > 0, "Set withLimit() before calling searchTopK().");
-        validateQueries(queries);
+        validateQueries(queries, vectorColumn);
         List<Task> tasks = plan();
         List<PriorityQueue<long[]>> heaps = new ArrayList<>(queries.length);
         for (int i = 0; i < queries.length; i++) {
@@ -388,16 +388,16 @@ public final class VectorRangeRead implements Serializable {
                 .createReader(task.selectRows(table, partitionFilter, result));
     }
 
-    private void validateQueries(float[][] queries) {
+    static void validateQueries(float[][] queries, DataField vectorColumn) {
         checkArgument(
                 queries != null && queries.length > 0, "Vector query batch must not be empty.");
         for (float[] query : queries) {
-            validateQuery(query);
+            validateQuery(query, vectorColumn);
             checkArgument(query.length == queries[0].length, "Query vector dimensions must match.");
         }
     }
 
-    private void validateQuery(float[] query) {
+    private static void validateQuery(float[] query, DataField vectorColumn) {
         checkArgument(query != null && query.length > 0, "Query vector must not be empty.");
         for (float value : query) {
             checkArgument(Float.isFinite(value), "Query vector values must be finite.");

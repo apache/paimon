@@ -87,13 +87,16 @@ public class PrimaryKeyVectorScan implements VectorScan {
                         || (table.coreOptions().deletionVectorsEnabled()
                                 && !table.coreOptions().deletionVectorsMergeOnRead()),
                 "Primary-key vector pre-filter requires deletion vectors without merge-on-read.");
-        FileStoreTable scanTable = scanTable();
-        SnapshotReader snapshotReader = scanTable.newSnapshotReader().keepStats();
-        DataTableScan dataScan = scanTable.newScan(ignored -> snapshotReader);
+        SnapshotReader snapshotReader = table.newSnapshotReader().keepStats();
+        DataTableScan dataScan = table.newScan(ignored -> snapshotReader);
         checkArgument(
                 dataScan instanceof PrimaryKeyBatchScan,
                 "Primary-key vector search requires a primary-key batch scan.");
         PrimaryKeyBatchScan batchScan = (PrimaryKeyBatchScan) dataScan;
+        if (pinnedSnapshot != null) {
+            // Predicates use the table's field positions even when the snapshot schema differs.
+            batchScan.withStartingSnapshot(pinnedSnapshot);
+        }
         if (partitionFilter != null) {
             batchScan.withPartitionFilter(partitionFilter);
         }
@@ -111,10 +114,11 @@ public class PrimaryKeyVectorScan implements VectorScan {
         if (snapshotPlan.snapshotId() == null) {
             return new Plan(0, Collections.emptyList());
         }
-        Snapshot snapshot =
-                pinnedSnapshot == null
-                        ? snapshotReader.snapshotManager().snapshot(snapshotPlan.snapshotId())
-                        : pinnedSnapshot;
+        // A tag can retain the snapshot after the numbered snapshot file has expired.
+        Snapshot snapshot = pinnedSnapshot == null ? snapshotPlan.snapshot() : pinnedSnapshot;
+        if (snapshot == null) {
+            snapshot = snapshotReader.snapshotManager().snapshot(snapshotPlan.snapshotId());
+        }
         checkArgument(snapshot != null, "Primary-key vector snapshot does not exist.");
         checkArgument(
                 snapshot.id() == snapshotPlan.snapshotId(),
@@ -136,17 +140,6 @@ public class PrimaryKeyVectorScan implements VectorScan {
                                         && (partitionFilter == null
                                                 || partitionFilter.test(entry.partition())));
         return plan(snapshot.id(), snapshotPlan.splits(), vectorIndexEntries);
-    }
-
-    private FileStoreTable scanTable() {
-        if (pinnedSnapshot == null) {
-            return table;
-        }
-        return (FileStoreTable)
-                table.copy(
-                        Collections.singletonMap(
-                                CoreOptions.SCAN_SNAPSHOT_ID.key(),
-                                String.valueOf(pinnedSnapshot.id())));
     }
 
     static Plan plan(
@@ -215,13 +208,21 @@ public class PrimaryKeyVectorScan implements VectorScan {
         private final long snapshotId;
         private final List<VectorSearchSplit> splits;
 
-        private Plan(long snapshotId, List<BucketVectorSearchSplit> splits) {
+        Plan(long snapshotId, List<BucketVectorSearchSplit> splits) {
             this.snapshotId = snapshotId;
             this.splits = Collections.unmodifiableList(new ArrayList<VectorSearchSplit>(splits));
         }
 
         public long snapshotId() {
             return snapshotId;
+        }
+
+        List<BucketVectorSearchSplit> bucketSplits() {
+            List<BucketVectorSearchSplit> buckets = new ArrayList<>(splits.size());
+            for (VectorSearchSplit split : splits) {
+                buckets.add((BucketVectorSearchSplit) split);
+            }
+            return buckets;
         }
 
         @Override

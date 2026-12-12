@@ -194,6 +194,45 @@ public class NativeVectorGlobalIndexTest {
     }
 
     @Test
+    public void testRangeDistancesPreserveScoreTies() throws IOException {
+        Assumptions.assumeTrue(isNativeAvailable());
+        float a = 0.0002F;
+        float b = 0.0001F;
+        List<ResultEntry> files = writeIvfFlatIndex(new float[][] {{a, 0}, {b, 0}}, "l2");
+        try (GlobalIndexReader reader =
+                new NativeVectorGlobalIndexReader(
+                        createFileReader(), toIOMetas(files), vectorType, executor)) {
+            BatchVectorRangeSearch search =
+                    new BatchVectorRangeSearch(
+                            new float[][] {{0, 0}},
+                            closed(b * b, a * a),
+                            Collections.emptyMap(),
+                            null);
+            Map<Long, Float> distances = new HashMap<>();
+            assertThat(
+                            reader.visitBatchVectorRangeSearchWithDistances(
+                                    search,
+                                    "l2",
+                                    (q, ids, values) -> {
+                                        for (int i = 0; i < ids.length; i++) {
+                                            distances.put(ids[i], values[i]);
+                                        }
+                                    }))
+                    .isTrue();
+            assertThat(distances).hasSize(2).containsEntry(0L, a * a).containsEntry(1L, b * b);
+            List<Float> scores = new ArrayList<>();
+            reader.visitBatchVectorRangeSearch(
+                    search,
+                    (q, ids, values) -> {
+                        for (float score : values) {
+                            scores.add(score);
+                        }
+                    });
+            assertThat(scores).containsExactly(1F, 1F);
+        }
+    }
+
+    @Test
     public void testRawDistanceBandKeepsClampedEndpointsAndNegativeInnerProduct() {
         assertThat(NativeVectorGlobalIndexReader.rawDistanceBand("l2", closed(0, 0)).rawLower())
                 .isNull();
@@ -221,7 +260,7 @@ public class NativeVectorGlobalIndexTest {
             throws IOException {
         Assumptions.assumeTrue(isNativeAvailable());
         float[] indexed = {1, 0, 4, 6};
-        List<ResultEntry> files = writeCosineIvfFlatIndex(new float[][] {indexed});
+        List<ResultEntry> files = writeIvfFlatIndex(new float[][] {indexed}, "cosine");
         float[] query = new float[indexed.length];
         for (int i = 0; i < indexed.length; i++) {
             query[i] = Math.scalb(indexed[i], exponent);
@@ -248,11 +287,12 @@ public class NativeVectorGlobalIndexTest {
         assertThat(hits).containsExactly(0L);
     }
 
-    private List<ResultEntry> writeCosineIvfFlatIndex(float[][] vectors) throws IOException {
+    private List<ResultEntry> writeIvfFlatIndex(float[][] vectors, String metric)
+            throws IOException {
         Options options = new Options();
         options.setInteger("ivf-flat.dimension", vectors[0].length);
         options.setInteger("ivf-flat.nlist", 1);
-        options.setString("ivf-flat.metric", "cosine");
+        options.setString("ivf-flat.metric", metric);
         Map<String, String> nativeOptions =
                 NativeVectorGlobalIndexerFactory.nativeOptions(
                         vectorType, options, "ivf-flat", fieldName);
