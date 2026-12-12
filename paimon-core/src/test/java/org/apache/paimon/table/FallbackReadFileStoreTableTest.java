@@ -31,10 +31,13 @@ import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.Equal;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FieldTransform;
+import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.Transform;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -89,6 +92,35 @@ public class FallbackReadFileStoreTableTest {
                         DataTypes.INT(), DataTypes.INT(),
                     },
                     new String[] {"pt", "a"});
+
+    /** A partition transform that is not an identity field reference. */
+    private static final Transform NON_IDENTITY_TRANSFORM =
+            new Transform() {
+                @Override
+                public String name() {
+                    return "test_non_identity";
+                }
+
+                @Override
+                public List<Object> inputs() {
+                    return Collections.emptyList();
+                }
+
+                @Override
+                public DataType outputType() {
+                    return DataTypes.INT();
+                }
+
+                @Override
+                public Object transform(InternalRow row) {
+                    return row.getInt(0);
+                }
+
+                @Override
+                public Transform copyWithNewInputs(List<Object> inputs) {
+                    return this;
+                }
+            };
 
     @TempDir java.nio.file.Path tempDir;
 
@@ -1059,6 +1091,205 @@ public class FallbackReadFileStoreTableTest {
         assertThat(readAndCollect(table, scan -> scan.withPartitionFilter(null, null)))
                 .containsExactlyInAnyOrder(
                         Pair.of(1, 10), Pair.of(2, 20), Pair.of(3, 300), Pair.of(4, 400));
+    }
+
+    // ============================================================================================
+    // Regression tests for chain-table fallback-last reads.
+    // ============================================================================================
+
+    @Test
+    public void testFallbackLastUnsatisfiablePredicates() throws Exception {
+        ChainTableFileStoreTable table =
+                createChainTable(Collections.emptyMap(), rowData(20250813, 1));
+        PredicateBuilder builder = new PredicateBuilder(ROW_TYPE);
+
+        // An inverted range is empty and must not be widened.
+        assertThat(
+                        readAndCollect(
+                                table,
+                                scan ->
+                                        scan.withFilter(
+                                                PredicateBuilder.and(
+                                                        builder.greaterOrEqual(0, 20250820),
+                                                        builder.lessOrEqual(0, 20250813)))))
+                .isEmpty();
+
+        // Mutually exclusive equalities are empty and must not be widened.
+        assertThat(
+                        readAndCollect(
+                                table,
+                                scan ->
+                                        scan.withFilter(
+                                                PredicateBuilder.and(
+                                                        builder.equal(0, 20250812),
+                                                        builder.equal(0, 20250813)))))
+                .isEmpty();
+    }
+
+    @Test
+    public void testFallbackLastWithIsNotNull() throws Exception {
+        ChainTableFileStoreTable table =
+                createChainTable(Collections.emptyMap(), rowData(20250813, 1));
+        PredicateBuilder builder = new PredicateBuilder(ROW_TYPE);
+
+        // IS NOT NULL is trivially true and must not disable the fallback.
+        assertThat(
+                        readAndCollect(
+                                table,
+                                scan ->
+                                        scan.withFilter(
+                                                PredicateBuilder.and(
+                                                        builder.isNotNull(0),
+                                                        builder.equal(0, 20250820)))))
+                .containsExactly(Pair.of(20250813, 1));
+    }
+
+    @Test
+    public void testFallbackLastWithNonIdentityTransform() throws Exception {
+        ChainTableFileStoreTable table =
+                createChainTable(Collections.emptyMap(), rowData(20250813, 1));
+
+        // A non-identity partition transform cannot be widened or ordered by raw value.
+        PartitionPredicate predicate =
+                PartitionPredicate.fromPredicate(
+                        partitionType(),
+                        new LeafPredicate(
+                                NON_IDENTITY_TRANSFORM,
+                                Equal.INSTANCE,
+                                Collections.singletonList(20250820)));
+
+        assertThat(readAndCollect(table, scan -> scan.withPartitionFilter(predicate))).isEmpty();
+    }
+
+    @Test
+    public void testFallbackLastWithMultiplePartitionPredicate() throws Exception {
+        ChainTableFileStoreTable table =
+                createChainTable(Collections.emptyMap(), rowData(20250813, 1));
+
+        List<BinaryRow> partitions =
+                Arrays.asList(BinaryRow.singleColumn(20250820), BinaryRow.singleColumn(20250821));
+
+        // The largest requested partition becomes the upper bound, so the latest existing
+        // partition not later than it (20250813) is read.
+        assertThat(readAndCollect(table, scan -> scan.withPartitionFilter(partitions)))
+                .containsExactly(Pair.of(20250813, 1));
+    }
+
+    @Test
+    public void testWithFilterKeepsPartitionPredicateForFallbackLast() throws Exception {
+        ChainTableFileStoreTable table =
+                createChainTable(Collections.emptyMap(), rowData(20250813, 1));
+        PartitionPredicate missingPartition =
+                PartitionPredicate.fromPredicate(
+                        partitionType(), new PredicateBuilder(partitionType()).equal(0, 20250820));
+
+        // A data-column filter must not clear the partition predicate, otherwise the missing
+        // partition is no longer widened to the last existing one.
+        assertThat(
+                        readAndCollect(
+                                table,
+                                scan -> {
+                                    scan.withPartitionFilter(missingPartition);
+                                    scan.withFilter(
+                                            new PredicateBuilder(ROW_TYPE).lessOrEqual(1, 100));
+                                }))
+                .containsExactly(Pair.of(20250813, 1));
+    }
+
+    @Test
+    public void testFallbackLastIgnoredForNonChainTable() throws Exception {
+        AppendOnlyFileStoreTable main =
+                createTableWithOptions(
+                        Collections.singletonMap(
+                                CoreOptions.CHAIN_TABLE_FALLBACK_LAST_ENABLED.key(), "true"));
+        writeDataIntoTable(main, 0, rowData(20250813, 1));
+        main.createBranch("bc");
+        FileStoreTable branch = createTableFromBranch(main, "bc");
+        writeDataIntoTable(branch, 0, rowData(20250814, 2));
+
+        FallbackReadFileStoreTable table = new FallbackReadFileStoreTable(main, branch, true);
+        PartitionPredicate missingPartition =
+                PartitionPredicate.fromPredicate(
+                        partitionType(), new PredicateBuilder(partitionType()).equal(0, 20250820));
+
+        // fallback-last only applies to chain tables.
+        assertThat(readAndCollect(table, scan -> scan.withPartitionFilter(missingPartition)))
+                .isEmpty();
+    }
+
+    private static RowType partitionType() {
+        return RowType.of(new DataType[] {DataTypes.INT()}, new String[] {"pt"});
+    }
+
+    private ChainTableFileStoreTable createChainTable(
+            Map<String, String> extraOptions, InternalRow... snapshotRows) throws Exception {
+        FileStoreTable main = createPrimaryKeyTableWithOptions(extraOptions);
+        main.createBranch("snapshot");
+        main.createBranch("delta");
+        FileStoreTable snapshot = createBranchTableFrom(main, "snapshot");
+        FileStoreTable delta = createBranchTableFrom(main, "delta");
+        if (snapshotRows.length > 0) {
+            writeDataIntoTable(snapshot, 0, snapshotRows);
+        }
+        Options options = new Options(main.options());
+        options.set(CoreOptions.CHAIN_TABLE_ENABLED, true);
+        options.set(CoreOptions.CHAIN_TABLE_FALLBACK_LAST_ENABLED, true);
+        options.set(CoreOptions.SCAN_FALLBACK_SNAPSHOT_BRANCH, "snapshot");
+        options.set(CoreOptions.SCAN_FALLBACK_DELTA_BRANCH, "delta");
+        return new ChainTableFileStoreTable(
+                main.copy(options.toMap()), new ChainGroupReadTable(snapshot, delta));
+    }
+
+    private FileStoreTable createPrimaryKeyTableWithOptions(Map<String, String> extraOptions)
+            throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.DATA_EVOLUTION_ENABLED, false);
+        options.set(CoreOptions.ROW_TRACKING_ENABLED, false);
+        options.set(CoreOptions.BUCKET, 1);
+        options.set(CoreOptions.SEQUENCE_FIELD, "a");
+        options.set(CoreOptions.PARTITION_TIMESTAMP_PATTERN, "$pt");
+        options.set(CoreOptions.PARTITION_TIMESTAMP_FORMATTER, "yyyyMMdd");
+        options.set(CoreOptions.SCAN_FALLBACK_SNAPSHOT_BRANCH, "snapshot");
+        options.set(CoreOptions.SCAN_FALLBACK_DELTA_BRANCH, "delta");
+        extraOptions.forEach(options::set);
+        TableSchema tableSchema =
+                SchemaUtils.forceCommit(
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
+                        new Schema(
+                                ROW_TYPE.getFields(),
+                                Collections.singletonList("pt"),
+                                Arrays.asList("pt", "a"),
+                                options.toMap(),
+                                ""));
+        return new PrimaryKeyFileStoreTable(fileIO, tablePath, tableSchema);
+    }
+
+    private FileStoreTable createBranchTableFrom(FileStoreTable baseTable, String branchName) {
+        Options options = new Options(baseTable.options());
+        options.set(CoreOptions.BRANCH, branchName);
+        return new PrimaryKeyFileStoreTable(
+                        fileIO,
+                        tablePath,
+                        new FileSystemSchemaManager(fileIO, tablePath, branchName).latest().get())
+                .copy(options.toMap());
+    }
+
+    private AppendOnlyFileStoreTable createTableWithOptions(Map<String, String> extraOptions)
+            throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.DATA_EVOLUTION_ENABLED, false);
+        options.set(CoreOptions.ROW_TRACKING_ENABLED, false);
+        extraOptions.forEach(options::set);
+        TableSchema tableSchema =
+                SchemaUtils.forceCommit(
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
+                        new Schema(
+                                ROW_TYPE.getFields(),
+                                Collections.singletonList("pt"),
+                                Collections.emptyList(),
+                                options.toMap(),
+                                ""));
+        return new AppendOnlyFileStoreTable(fileIO, tablePath, tableSchema);
     }
 
     private List<Pair<Integer, Integer>> readAndCollect(

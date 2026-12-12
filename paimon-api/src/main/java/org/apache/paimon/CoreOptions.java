@@ -356,6 +356,21 @@ public class CoreOptions implements Serializable {
                                     + "snapshot and delta branches are merged together. Set to false "
                                     + "to fall back to one split per bucket.");
 
+    public static final ConfigOption<Boolean> CHAIN_TABLE_FALLBACK_LAST_ENABLED =
+            key("chain-table.fallback-last-enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "If true, when a batch read on a chain table matches no partition in "
+                                    + "either branch, the reader falls back to the latest existing "
+                                    + "partition that is not later than the queried value of a "
+                                    + "single partition key. An equality or IN filter on that key "
+                                    + "is widened to less-or-equal (IN uses its largest value), "
+                                    + "and a range filter keeps only its upper bound. This lets a "
+                                    + "query on a partition that has not been written yet return "
+                                    + "the newest available data instead of no rows. When false "
+                                    + "(default), the read returns no rows for such partitions.");
+
     public static final String FILE_FORMAT_ORC = "orc";
     public static final String FILE_FORMAT_AVRO = "avro";
     public static final String FILE_FORMAT_PARQUET = "parquet";
@@ -5080,6 +5095,10 @@ public class CoreOptions implements Serializable {
 
     public boolean chainTableKeyRangeSplitEnabled() {
         return options.get(CHAIN_TABLE_KEY_RANGE_SPLIT_ENABLED);
+    }
+
+    public boolean chainTableFallbackLastEnabled() {
+        return options.get(CHAIN_TABLE_FALLBACK_LAST_ENABLED);
     }
 
     public boolean formatTableImplementationIsPaimon() {

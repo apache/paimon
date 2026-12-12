@@ -2578,4 +2578,416 @@ public class SparkChainTableITCase {
         spark.sql("DROP TABLE IF EXISTS `my_db1`.`chain_dv_t1`;");
         spark.close();
     }
+
+    @Test
+    public void testChainTableFallbackLast(@TempDir java.nio.file.Path tempDir) throws IOException {
+        Path warehousePath = new Path(tempDir.toUri().toString());
+        SparkSession.Builder builder = createSparkSessionBuilder(warehousePath);
+        SparkSession spark = builder.getOrCreate();
+        spark.sql("CREATE DATABASE IF NOT EXISTS my_db1");
+        spark.sql("USE spark_catalog.my_db1");
+
+        spark.sql(
+                "CREATE TABLE IF NOT EXISTS `my_db1`.`chain_fallback_last_test` (\n"
+                        + "  `t1` BIGINT COMMENT 't1',\n"
+                        + "  `t2` BIGINT COMMENT 't2',\n"
+                        + "  `t3` STRING COMMENT 't3'\n"
+                        + ") USING paimon\n"
+                        + "PARTITIONED BY (`dt` STRING COMMENT 'dt')\n"
+                        + "TBLPROPERTIES (\n"
+                        + "  'bucket-key' = 't1',\n"
+                        + "  'primary-key' = 'dt,t1',\n"
+                        + "  'partition.timestamp-pattern' = '$dt',\n"
+                        + "  'partition.timestamp-formatter' = 'yyyyMMdd',\n"
+                        + "  'chain-table.enabled' = 'true',\n"
+                        + "  'chain-table.fallback-last-enabled' = 'true',\n"
+                        + "  'bucket' = '1',\n"
+                        + "  'merge-engine' = 'deduplicate',\n"
+                        + "  'sequence.field' = 't2'\n"
+                        + ")");
+        setupChainTableBranches(spark, "chain_fallback_last_test");
+
+        // Snapshot branch holds the compacted partitions.
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_last_test$branch_snapshot` "
+                        + "PARTITION (dt = '20250810') VALUES (1, 1, 's1'), (2, 1, 's2')");
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_last_test$branch_snapshot` "
+                        + "PARTITION (dt = '20250812') VALUES (1, 1, 's1'), (2, 1, 's2')");
+
+        // Delta branch holds the newer incremental partitions.
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_last_test$branch_delta` "
+                        + "PARTITION (dt = '20250811') VALUES (1, 2, 'd1')");
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_last_test$branch_delta` "
+                        + "PARTITION (dt = '20250813') VALUES (3, 1, 'd3'), (4, 1, 'd4')");
+
+        // Reading an existing partition keeps the plain chain view of that partition.
+        assertThat(
+                        spark
+                                .sql(
+                                        "SELECT * FROM `my_db1`.`chain_fallback_last_test` where dt = '20250813'")
+                                .collectAsList().stream()
+                                .map(Row::toString)
+                                .collect(Collectors.toList()))
+                .containsExactlyInAnyOrder(
+                        "[1,1,s1,20250813]",
+                        "[2,1,s2,20250813]",
+                        "[3,1,d3,20250813]",
+                        "[4,1,d4,20250813]");
+
+        // A partition that has not been written yet falls back to the latest partition <= query.
+        assertThat(
+                        spark
+                                .sql(
+                                        "SELECT * FROM `my_db1`.`chain_fallback_last_test` where dt = '20250820'")
+                                .collectAsList().stream()
+                                .map(Row::toString)
+                                .collect(Collectors.toList()))
+                .containsExactlyInAnyOrder(
+                        "[1,1,s1,20250813]",
+                        "[2,1,s2,20250813]",
+                        "[3,1,d3,20250813]",
+                        "[4,1,d4,20250813]");
+
+        // No partition is earlier than the query, so there is nothing to fall back to.
+        assertThat(
+                        spark.sql(
+                                        "SELECT * FROM `my_db1`.`chain_fallback_last_test` where dt = '20250809'")
+                                .collectAsList())
+                .isEmpty();
+
+        // IN with only missing values falls back to the latest partition <= the largest value.
+        assertThat(
+                        spark
+                                .sql(
+                                        "SELECT * FROM `my_db1`.`chain_fallback_last_test` "
+                                                + "where dt in ('20250820', '20250821')")
+                                .collectAsList().stream()
+                                .map(Row::toString)
+                                .collect(Collectors.toList()))
+                .containsExactlyInAnyOrder(
+                        "[1,1,s1,20250813]",
+                        "[2,1,s2,20250813]",
+                        "[3,1,d3,20250813]",
+                        "[4,1,d4,20250813]");
+
+        // A mixed IN query keeps only the existing partitions and does not fall back.
+        long existing0812 =
+                spark.sql("SELECT * FROM `my_db1`.`chain_fallback_last_test` where dt = '20250812'")
+                        .count();
+        assertThat(
+                        spark.sql(
+                                        "SELECT * FROM `my_db1`.`chain_fallback_last_test` "
+                                                + "where dt in ('20250812', '20250820')")
+                                .collectAsList())
+                .hasSize((int) existing0812);
+
+        // Partition filters still fall back when combined with data filters.
+        assertThat(
+                        spark
+                                .sql(
+                                        "SELECT * FROM `my_db1`.`chain_fallback_last_test` "
+                                                + "where dt = '20250820' and t1 = 1")
+                                .collectAsList().stream()
+                                .map(Row::toString)
+                                .collect(Collectors.toList()))
+                .containsExactly("[1,1,s1,20250813]");
+        assertThat(
+                        spark
+                                .sql(
+                                        "SELECT * FROM `my_db1`.`chain_fallback_last_test` "
+                                                + "where dt in ('20250820', '20250821') and t1 = 3")
+                                .collectAsList().stream()
+                                .map(Row::toString)
+                                .collect(Collectors.toList()))
+                .containsExactly("[3,1,d3,20250813]");
+
+        // A lower bound alone has no upper bound to fall back to.
+        assertThat(
+                        spark.sql(
+                                        "SELECT * FROM `my_db1`.`chain_fallback_last_test` "
+                                                + "where dt > '20250813'")
+                                .collectAsList())
+                .isEmpty();
+
+        // An upper bound before every partition still has nothing to fall back to.
+        assertThat(
+                        spark.sql(
+                                        "SELECT * FROM `my_db1`.`chain_fallback_last_test` "
+                                                + "where dt < '20250809'")
+                                .collectAsList())
+                .isEmpty();
+
+        // A range without any existing partition keeps only its upper bound.
+        assertThat(
+                        spark
+                                .sql(
+                                        "SELECT * FROM `my_db1`.`chain_fallback_last_test` "
+                                                + "where dt between '20250814' and '20250820'")
+                                .collectAsList().stream()
+                                .map(Row::toString)
+                                .collect(Collectors.toList()))
+                .containsExactlyInAnyOrder(
+                        "[1,1,s1,20250813]",
+                        "[2,1,s2,20250813]",
+                        "[3,1,d3,20250813]",
+                        "[4,1,d4,20250813]");
+
+        // A range ending before the first existing partition still has nothing to fall back to.
+        assertThat(
+                        spark.sql(
+                                        "SELECT * FROM `my_db1`.`chain_fallback_last_test` "
+                                                + "where dt between '20250801' and '20250809'")
+                                .collectAsList())
+                .isEmpty();
+
+        // Disabling the option restores the default behavior.
+        spark.sql(
+                "ALTER TABLE `my_db1`.`chain_fallback_last_test` SET tblproperties ("
+                        + "'chain-table.fallback-last-enabled' = 'false')");
+        spark.close();
+        spark = builder.getOrCreate();
+        assertThat(
+                        spark.sql(
+                                        "SELECT * FROM `my_db1`.`chain_fallback_last_test` where dt = '20250820'")
+                                .collectAsList())
+                .isEmpty();
+
+        spark.sql("DROP TABLE IF EXISTS `my_db1`.`chain_fallback_last_test`;");
+        spark.close();
+    }
+
+    // ============================================================================================
+    // Regression tests for chain-table fallback-last reads.
+    // ============================================================================================
+
+    @Test
+    public void testChainTableFallbackRowLevelDeleteDoesNotFallBack(
+            @TempDir java.nio.file.Path tempDir) throws IOException {
+        Path warehousePath = new Path("file:" + tempDir.toString());
+        SparkSession.Builder builder = createSparkSessionBuilder(warehousePath);
+        SparkSession spark = builder.getOrCreate();
+        spark.sql("CREATE DATABASE IF NOT EXISTS my_db1");
+        spark.sql("USE spark_catalog.my_db1");
+
+        createFallbackLastTable(spark, "chain_fallback_delete");
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_delete$branch_snapshot` "
+                        + "PARTITION (dt = '20250813') VALUES (1, 1, 's1'), (2, 1, 's2')");
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_delete$branch_delta` "
+                        + "PARTITION (dt = '20250814') VALUES (3, 1, 'd3'), (4, 1, 'd4')");
+
+        // A row-level DELETE must only touch rows matching the original partition predicate.
+        // The missing partition must not be widened to the historical 20250813 partition.
+        spark.sql(
+                "DELETE FROM `my_db1`.`chain_fallback_delete` "
+                        + "WHERE dt = '20250820' AND t1 = 1");
+
+        assertThat(fallbackRows(spark, "chain_fallback_delete", "dt = '20250813'"))
+                .containsExactlyInAnyOrder("[1,1,s1,20250813]", "[2,1,s2,20250813]");
+        // A chain-table read of a delta partition also returns the snapshot anchor partition and
+        // relabels all partition columns to the queried value, so 20250814 contains both branches.
+        // Before the fix the DELETE widened to this partition and removed the t1 = 1 row from it.
+        assertThat(fallbackRows(spark, "chain_fallback_delete", "dt = '20250814'"))
+                .containsExactlyInAnyOrder(
+                        "[1,1,s1,20250814]",
+                        "[2,1,s2,20250814]",
+                        "[3,1,d3,20250814]",
+                        "[4,1,d4,20250814]");
+
+        spark.sql("DROP TABLE IF EXISTS `my_db1`.`chain_fallback_delete`;");
+        spark.close();
+    }
+
+    @Test
+    public void testChainTableFallbackUsesMainBranchOverwrite(@TempDir java.nio.file.Path tempDir)
+            throws IOException {
+        Path warehousePath = new Path("file:" + tempDir.toString());
+        SparkSession.Builder builder = createSparkSessionBuilder(warehousePath);
+        SparkSession spark = builder.getOrCreate();
+        spark.sql("CREATE DATABASE IF NOT EXISTS my_db1");
+        spark.sql("USE spark_catalog.my_db1");
+
+        createFallbackLastTable(spark, "chain_fallback_main_overwrite");
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_main_overwrite$branch_snapshot` "
+                        + "PARTITION (dt = '20250813') VALUES (1, 1, 's1'), (2, 1, 's2')");
+
+        // The main branch overwrites the same partition with a newer sequence value.
+        spark.sql(
+                "INSERT OVERWRITE TABLE `my_db1`.`chain_fallback_main_overwrite` "
+                        + "PARTITION (dt = '20250813') VALUES (1, 9, 'm1'), (2, 9, 'm2')");
+
+        // An exact read already sees the main-branch overwrite.
+        assertThat(fallbackRows(spark, "chain_fallback_main_overwrite", "dt = '20250813'"))
+                .containsExactlyInAnyOrder("[1,9,m1,20250813]", "[2,9,m2,20250813]");
+
+        // A fallback read must resolve 20250813 through the main branch as well.
+        assertThat(fallbackRows(spark, "chain_fallback_main_overwrite", "dt = '20250820'"))
+                .containsExactlyInAnyOrder("[1,9,m1,20250813]", "[2,9,m2,20250813]");
+
+        spark.sql("DROP TABLE IF EXISTS `my_db1`.`chain_fallback_main_overwrite`;");
+        spark.close();
+    }
+
+    @Test
+    public void testChainTableFallbackPicksMainOnlyLatestPartition(
+            @TempDir java.nio.file.Path tempDir) throws IOException {
+        Path warehousePath = new Path("file:" + tempDir.toString());
+        SparkSession.Builder builder = createSparkSessionBuilder(warehousePath);
+        SparkSession spark = builder.getOrCreate();
+        spark.sql("CREATE DATABASE IF NOT EXISTS my_db1");
+        spark.sql("USE spark_catalog.my_db1");
+
+        createFallbackLastTable(spark, "chain_fallback_main_only");
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_main_only$branch_snapshot` "
+                        + "PARTITION (dt = '20250813') VALUES (1, 1, 's1')");
+
+        // The newest partition only exists in the main branch.
+        spark.sql(
+                "INSERT OVERWRITE TABLE `my_db1`.`chain_fallback_main_only` "
+                        + "PARTITION (dt = '20250814') VALUES (5, 5, 'm14')");
+
+        // Falling back from 20250820 must pick 20250814, not the older 20250813.
+        assertThat(fallbackRows(spark, "chain_fallback_main_only", "dt = '20250820'"))
+                .containsExactly("[5,5,m14,20250814]");
+
+        spark.sql("DROP TABLE IF EXISTS `my_db1`.`chain_fallback_main_only`;");
+        spark.close();
+    }
+
+    @Test
+    public void testChainTableFallbackUnsatisfiablePredicates(@TempDir java.nio.file.Path tempDir)
+            throws IOException {
+        Path warehousePath = new Path("file:" + tempDir.toString());
+        SparkSession.Builder builder = createSparkSessionBuilder(warehousePath);
+        SparkSession spark = builder.getOrCreate();
+        spark.sql("CREATE DATABASE IF NOT EXISTS my_db1");
+        spark.sql("USE spark_catalog.my_db1");
+
+        createFallbackLastTable(spark, "chain_fallback_unsatisfiable");
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_unsatisfiable$branch_snapshot` "
+                        + "PARTITION (dt = '20250813') VALUES (1, 1, 's1')");
+
+        // An inverted BETWEEN is empty and must not be widened.
+        assertThat(
+                        fallbackRows(
+                                spark,
+                                "chain_fallback_unsatisfiable",
+                                "dt between '20250820' and '20250810'"))
+                .isEmpty();
+
+        // Mutually exclusive equalities are empty and must not be widened.
+        assertThat(
+                        fallbackRows(
+                                spark,
+                                "chain_fallback_unsatisfiable",
+                                "dt = '20250812' and dt = '20250813'"))
+                .isEmpty();
+
+        // A lower bound above the upper bound is empty and must not be widened.
+        assertThat(
+                        fallbackRows(
+                                spark,
+                                "chain_fallback_unsatisfiable",
+                                "dt > '20250815' and dt <= '20250815'"))
+                .isEmpty();
+
+        spark.sql("DROP TABLE IF EXISTS `my_db1`.`chain_fallback_unsatisfiable`;");
+        spark.close();
+    }
+
+    @Test
+    public void testChainTableFallbackWithIsNotNull(@TempDir java.nio.file.Path tempDir)
+            throws IOException {
+        Path warehousePath = new Path("file:" + tempDir.toString());
+        SparkSession.Builder builder = createSparkSessionBuilder(warehousePath);
+        SparkSession spark = builder.getOrCreate();
+        spark.sql("CREATE DATABASE IF NOT EXISTS my_db1");
+        spark.sql("USE spark_catalog.my_db1");
+
+        createFallbackLastTable(spark, "chain_fallback_is_not_null");
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_is_not_null$branch_snapshot` "
+                        + "PARTITION (dt = '20250813') VALUES (1, 1, 's1'), (2, 1, 's2')");
+
+        // IsNotNull is trivially true here and must not disable the fallback.
+        assertThat(
+                        fallbackRows(
+                                spark,
+                                "chain_fallback_is_not_null",
+                                "dt is not null and dt = '20250820'"))
+                .containsExactlyInAnyOrder("[1,1,s1,20250813]", "[2,1,s2,20250813]");
+
+        spark.sql("DROP TABLE IF EXISTS `my_db1`.`chain_fallback_is_not_null`;");
+        spark.close();
+    }
+
+    @Test
+    public void testChainTableFallbackRowLevelUpdateAndMerge(@TempDir java.nio.file.Path tempDir)
+            throws IOException {
+        Path warehousePath = new Path("file:" + tempDir.toString());
+        SparkSession.Builder builder = createSparkSessionBuilder(warehousePath);
+        SparkSession spark = builder.getOrCreate();
+        spark.sql("CREATE DATABASE IF NOT EXISTS my_db1");
+        spark.sql("USE spark_catalog.my_db1");
+
+        createFallbackLastTable(spark, "chain_fallback_row_level_write");
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_row_level_write$branch_snapshot` "
+                        + "PARTITION (dt = '20250813') VALUES (1, 1, 's1'), (2, 1, 's2')");
+
+        // UPDATE / MERGE must not fall back to 20250813 when 20250820 does not exist.
+        spark.sql(
+                "UPDATE `my_db1`.`chain_fallback_row_level_write` SET t3 = 'updated' "
+                        + "WHERE dt = '20250820' AND t1 = 1");
+        spark.sql(
+                "MERGE INTO `my_db1`.`chain_fallback_row_level_write` t "
+                        + "USING (SELECT 1L AS t1, 9L AS t2, 'merged' AS t3) s "
+                        + "ON t.dt = '20250820' AND t.t1 = s.t1 "
+                        + "WHEN MATCHED THEN UPDATE SET t.t3 = s.t3");
+
+        assertThat(fallbackRows(spark, "chain_fallback_row_level_write", "dt = '20250813'"))
+                .containsExactlyInAnyOrder("[1,1,s1,20250813]", "[2,1,s2,20250813]");
+
+        spark.sql("DROP TABLE IF EXISTS `my_db1`.`chain_fallback_row_level_write`;");
+        spark.close();
+    }
+
+    private void createFallbackLastTable(SparkSession spark, String tableName) {
+        spark.sql(
+                "CREATE TABLE IF NOT EXISTS `my_db1`.`"
+                        + tableName
+                        + "` (\n"
+                        + "  `t1` BIGINT COMMENT 't1',\n"
+                        + "  `t2` BIGINT COMMENT 't2',\n"
+                        + "  `t3` STRING COMMENT 't3'\n"
+                        + ") USING paimon\n"
+                        + "PARTITIONED BY (`dt` STRING COMMENT 'dt')\n"
+                        + "TBLPROPERTIES (\n"
+                        + "  'bucket-key' = 't1',\n"
+                        + "  'primary-key' = 'dt,t1',\n"
+                        + "  'partition.timestamp-pattern' = '$dt',\n"
+                        + "  'partition.timestamp-formatter' = 'yyyyMMdd',\n"
+                        + "  'chain-table.enabled' = 'true',\n"
+                        + "  'chain-table.fallback-last-enabled' = 'true',\n"
+                        + "  'bucket' = '1',\n"
+                        + "  'merge-engine' = 'deduplicate',\n"
+                        + "  'sequence.field' = 't2'\n"
+                        + ")");
+        setupChainTableBranches(spark, tableName);
+    }
+
+    private static java.util.List<String> fallbackRows(
+            SparkSession spark, String tableName, String predicate) {
+        return spark.sql("SELECT * FROM `my_db1`.`" + tableName + "` where " + predicate)
+                .collectAsList().stream()
+                .map(Row::toString)
+                .collect(Collectors.toList());
+    }
 }
