@@ -580,7 +580,7 @@ abstract class AnalyzeTableTestBase extends PaimonSparkTestBase with AdaptiveSpa
             |TBLPROPERTIES ('file.format' = 'parquet', 'file.compression' = 'zstd')
             |""".stripMargin)
 
-      sql("INSERT INTO fact_t SELECT id, id % 10000 FROM range(50000)")
+      sql("INSERT INTO fact_t SELECT id, id % 10000 FROM range(100000)")
       sql("INSERT INTO item_t SELECT id, repeat('a', 100) FROM range(10000)")
 
       sql("ANALYZE TABLE fact_t COMPUTE STATISTICS FOR ALL COLUMNS")
@@ -611,7 +611,7 @@ abstract class AnalyzeTableTestBase extends PaimonSparkTestBase with AdaptiveSpa
         assert(
           collect(initialPlan) { case j: SortMergeJoinExec => j }.nonEmpty,
           s"Expected SortMergeJoinExec for wide in-memory table:\n$initialPlan")
-        checkAnswer(df, Row(50000L) :: Nil)
+        checkAnswer(df, Row(100000L) :: Nil)
       }
     }
   }
