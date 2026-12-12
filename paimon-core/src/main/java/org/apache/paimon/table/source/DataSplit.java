@@ -40,6 +40,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.FunctionWithIOException;
 import org.apache.paimon.utils.InternalRowUtils;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RangeHelper;
 import org.apache.paimon.utils.SerializationUtils;
 
@@ -57,6 +58,7 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.io.DataFilePathFactory.INDEX_PATH_SUFFIX;
+import static org.apache.paimon.utils.DataEvolutionUtils.groupRowRangeWithoutNormalFile;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Input splits. Needed by most batch computation engines. */
@@ -190,6 +192,11 @@ public class DataSplit implements Split {
         RangeHelper<DataFileMeta> rangeHelper = new RangeHelper<>(DataFileMeta::nonNullRowIdRange);
         List<List<DataFileMeta>> ranges = rangeHelper.mergeOverlappingRanges(dataFiles);
         for (List<DataFileMeta> group : ranges) {
+            Range dedicatedRange = groupRowRangeWithoutNormalFile(group);
+            if (dedicatedRange != null) {
+                sum += dedicatedRange.count();
+                continue;
+            }
             long maxCount = 0;
             for (DataFileMeta file : group) {
                 maxCount = Math.max(maxCount, file.rowCount());

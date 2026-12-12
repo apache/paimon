@@ -25,12 +25,15 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.operation.DataEvolutionSplitRead.FieldBunch;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
@@ -43,11 +46,13 @@ import org.apache.paimon.table.source.StreamTableScan;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -256,6 +261,242 @@ public class MultipleBlobTableTest extends TableTestBase {
         assertThat(delta.get(0)[1]).isEqualTo(blobBytes2);
         assertThat(delta.get(1)[0]).isEqualTo(blobBytes2);
         assertThat(delta.get(1)[1]).isEqualTo(blobBytes1);
+
+        ReadBuilder rowIdOnly =
+                table.newReadBuilder().withReadType(RowType.of(SpecialFields.ROW_ID));
+        assertRowIds(rowIdOnly.newRead().createReader(deltaPlan), 0, 1);
+    }
+
+    @Test
+    public void testStreamScanReadsSingleBlobDelta() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        commitDefault(writeDataDefault(2, 1));
+        RowType rowType = table.rowType();
+        ReadBuilder readBuilder =
+                table.newReadBuilder().withReadType(rowType.project(Arrays.asList("f2", "f3")));
+        StreamTableScan streamScan = readBuilder.newStreamScan();
+        streamScan.plan();
+
+        writeBlobColumn("f3", blobBytes2, 1, 1);
+        TableScan.Plan deltaPlan = streamScan.plan();
+        assertThat(deltaPlan.splits().size()).isEqualTo(1);
+        assertThat(((DataSplit) deltaPlan.splits().get(0)).dataFiles().size()).isEqualTo(1);
+        List<byte[][]> delta = readBlobs(readBuilder, deltaPlan);
+        assertThat(delta.size()).isEqualTo(1);
+        assertThat(delta.get(0)[0]).isNull();
+        assertThat(delta.get(0)[1]).isEqualTo(blobBytes2);
+
+        ReadBuilder rowIdOnly =
+                table.newReadBuilder().withReadType(RowType.of(SpecialFields.ROW_ID));
+        assertRowIds(rowIdOnly.newRead().createReader(deltaPlan), 1);
+    }
+
+    @Test
+    public void testStreamScanReadsPartiallyBackfilledBlobDelta() throws Exception {
+        createTableDefault();
+        RowType rowType = getTableDefault().rowType();
+
+        // normal file writes f0/f1 over row ids [0, 3]
+        BatchWriteBuilder builder = getTableDefault().newBatchWriteBuilder();
+        try (BatchTableWrite write =
+                        builder.newWrite()
+                                .withWriteType(rowType.project(Arrays.asList("f0", "f1")));
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int i = 0; i < 4; i++) {
+                write.write(GenericRow.of(i, BinaryString.fromString("row-" + i)));
+            }
+            commit.commit(write.prepareCommit());
+        }
+
+        FileStoreTable table = getTableDefault();
+        ReadBuilder readBuilder =
+                table.newReadBuilder()
+                        .withReadType(
+                                RowType.of(
+                                        rowType.getField("f2"),
+                                        rowType.getField("f3"),
+                                        SpecialFields.ROW_ID));
+        StreamTableScan streamScan = readBuilder.newStreamScan();
+        assertThat(readBlobs(readBuilder, streamScan.plan()).size()).isEqualTo(4);
+        // Projecting only f3 must still emit the rows the f2 file covers.
+        ReadBuilder f3Only =
+                table.newReadBuilder()
+                        .withReadType(RowType.of(rowType.getField("f3"), SpecialFields.ROW_ID));
+        StreamTableScan f3Scan = f3Only.newStreamScan();
+        f3Scan.plan();
+
+        // One commit backfills f2 for rows [0, 3] and f3 for rows [2, 3]. Its delta holds only
+        // blob files, so no normal file tells the reader the group's row ids.
+        builder = getTableDefault().newBatchWriteBuilder();
+        List<CommitMessage> messages = new ArrayList<>();
+        try (BatchTableWrite write =
+                builder.newWrite()
+                        .withWriteType(rowType.project(Collections.singletonList("f2")))) {
+            for (int i = 0; i < 4; i++) {
+                write.write(GenericRow.of(new BlobData(blobBytes1)));
+            }
+            List<CommitMessage> f2Messages = write.prepareCommit();
+            assignFirstRowId(f2Messages, 0L);
+            messages.addAll(f2Messages);
+        }
+        try (BatchTableWrite write =
+                builder.newWrite()
+                        .withWriteType(rowType.project(Collections.singletonList("f3")))) {
+            for (int i = 0; i < 2; i++) {
+                write.write(GenericRow.of(new BlobData(blobBytes2)));
+            }
+            List<CommitMessage> f3Messages = write.prepareCommit();
+            assignFirstRowId(f3Messages, 2L);
+            messages.addAll(f3Messages);
+        }
+        try (BatchTableCommit commit = builder.newCommit()) {
+            commit.commit(messages);
+        }
+
+        TableScan.Plan deltaPlan = streamScan.plan();
+        assertThat(
+                        deltaPlan.splits().stream()
+                                .flatMap(split -> ((DataSplit) split).dataFiles().stream())
+                                .allMatch(file -> isBlobFile(file.fileName())))
+                .isTrue();
+        assertBlobColumnsBackfilledForPartOfTheRange(readBuilder, deltaPlan, 0, 1, 2, 3);
+
+        List<String> f3Rows = new ArrayList<>();
+        f3Only.newRead()
+                .createReader(f3Scan.plan())
+                .forEachRemaining(
+                        row ->
+                                f3Rows.add(
+                                        (row.isNullAt(0)
+                                                        ? null
+                                                        : new String(
+                                                                row.getBlob(0).toData(),
+                                                                StandardCharsets.UTF_8))
+                                                + "@"
+                                                + row.getLong(1)));
+        String expectedF3 = new String(blobBytes2, StandardCharsets.UTF_8);
+        assertThat(f3Rows.toArray(new String[0]))
+                .containsExactly("null@0", "null@1", expectedF3 + "@2", expectedF3 + "@3");
+
+        ReadBuilder rowIdOnly =
+                table.newReadBuilder().withReadType(RowType.of(SpecialFields.ROW_ID));
+        assertRowIds(rowIdOnly.newRead().createReader(deltaPlan), 0, 1, 2, 3);
+        assertThat(deltaPlan.splits().size()).isEqualTo(1);
+        DataSplit delta = (DataSplit) deltaPlan.splits().get(0);
+        IndexedSplit selected =
+                new IndexedSplit(delta, Arrays.asList(new Range(1, 1), new Range(3, 4)), null);
+        assertRowIds(rowIdOnly.newRead().createReader(selected), 1, 3);
+    }
+
+    private static void assertRowIds(RecordReader<InternalRow> reader, long... expected)
+            throws Exception {
+        List<Long> rowIds = new ArrayList<>();
+        reader.forEachRemaining(row -> rowIds.add(row.getLong(0)));
+        assertThat(rowIds.stream().mapToLong(Long::longValue).toArray()).containsExactly(expected);
+    }
+
+    @Test
+    public void testIncrementalCountsOverlappingBlobFiles() throws Exception {
+        createTableDefault();
+        commitDefault(writeDataDefault(5, 1));
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        writeBlobColumn("f2", blobBytes1, 3, 0);
+        writeBlobColumn("f3", blobBytes2, 3, 2);
+        ReadBuilder builder =
+                table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.INCREMENTAL_BETWEEN.key(),
+                                        base + "," + (base + 2)))
+                        .newReadBuilder()
+                        .withProjection(new int[0]);
+        TableScan.Plan plan = builder.newScan().plan();
+        assertThat(plan.splits().size()).isEqualTo(1);
+        assertThat(plan.splits().get(0).mergedRowCount()).hasValue(5);
+
+        AtomicInteger rowCount = new AtomicInteger();
+        builder.newRead().createReader(plan).forEachRemaining(row -> rowCount.incrementAndGet());
+        assertThat(rowCount.get()).isEqualTo(5);
+
+        List<Long> sequences = new ArrayList<>();
+        builder.withReadType(RowType.of(SpecialFields.SEQUENCE_NUMBER))
+                .newRead()
+                .createReader(plan)
+                .forEachRemaining(row -> sequences.add(row.getLong(0)));
+        assertThat(sequences.toArray(new Long[0]))
+                .containsExactly(base + 1, base + 1, base + 2, base + 2, base + 2);
+    }
+
+    @Test
+    public void testIncrementalReadOfBlobColumnsBackfilledForPartOfARange() throws Exception {
+        createTableDefault();
+        RowType rowType = getTableDefault().rowType();
+
+        // normal file writes f0/f1 over row ids [0, 3]
+        BatchWriteBuilder builder = getTableDefault().newBatchWriteBuilder();
+        try (BatchTableWrite write =
+                        builder.newWrite()
+                                .withWriteType(rowType.project(Arrays.asList("f0", "f1")));
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int i = 0; i < 4; i++) {
+                write.write(GenericRow.of(i, BinaryString.fromString("row-" + i)));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        long base = getTableDefault().latestSnapshot().get().id();
+        writeBlobColumn("f2", blobBytes1, 4, 0);
+        writeBlobColumn("f3", blobBytes2, 2, 2);
+
+        // The delta holds only the two blob files: no normal file covers its row ids.
+        ReadBuilder readBuilder =
+                getTableDefault()
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.INCREMENTAL_BETWEEN.key(),
+                                        base + "," + (base + 2)))
+                        .newReadBuilder()
+                        .withReadType(
+                                RowType.of(
+                                        rowType.getField("f2"),
+                                        rowType.getField("f3"),
+                                        SpecialFields.ROW_ID));
+        TableScan.Plan deltaPlan = readBuilder.newScan().plan();
+        assertThat(
+                        deltaPlan.splits().stream()
+                                .flatMap(split -> ((DataSplit) split).dataFiles().stream())
+                                .allMatch(file -> isBlobFile(file.fileName())))
+                .isTrue();
+        assertBlobColumnsBackfilledForPartOfTheRange(readBuilder, deltaPlan, 0, 1, 2, 3);
+
+        // A narrow range still emits the selected rows at their own row ids.
+        ReadBuilder ranged = readBuilder.withRowRanges(Collections.singletonList(new Range(1, 2)));
+        assertBlobColumnsBackfilledForPartOfTheRange(ranged, ranged.newScan().plan(), 1, 2);
+    }
+
+    private void assertBlobColumnsBackfilledForPartOfTheRange(
+            ReadBuilder readBuilder, TableScan.Plan plan, long... expectedRowIds) throws Exception {
+        List<byte[][]> blobs = new ArrayList<>();
+        List<Long> rowIds = new ArrayList<>();
+        readBuilder
+                .newRead()
+                .createReader(plan)
+                .forEachRemaining(
+                        row -> {
+                            blobs.add(
+                                    new byte[][] {
+                                        row.isNullAt(0) ? null : row.getBlob(0).toData(),
+                                        row.isNullAt(1) ? null : row.getBlob(1).toData()
+                                    });
+                            rowIds.add(row.getLong(2));
+                        });
+        assertThat(rowIds.stream().mapToLong(Long::longValue).toArray())
+                .containsExactly(expectedRowIds);
+        for (int i = 0; i < expectedRowIds.length; i++) {
+            long rowId = expectedRowIds[i];
+            assertThat(blobs.get(i)[0]).isEqualTo(blobBytes1);
+            assertThat(blobs.get(i)[1]).isEqualTo(rowId >= 2 ? blobBytes2 : null);
+        }
     }
 
     @ParameterizedTest

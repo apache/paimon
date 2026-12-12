@@ -35,11 +35,13 @@ import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.operation.DataEvolutionSplitRead;
+import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.DataEvolutionTestBase;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
@@ -62,6 +64,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -75,6 +78,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.DataEvolutionUtils.retrieveAnchorFile;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for table with vector-store and data evolution. */
 public class VectorStoreTableTest extends DataEvolutionTestBase {
@@ -839,6 +843,368 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
 
     private static BinaryVector vector(float value) {
         return BinaryVector.fromPrimitiveArray(new float[] {value, 0});
+    }
+
+    @Test
+    public void testIncrementalReadOfABlobColumnNextToAVectorColumn() throws Exception {
+        // A delta that writes b for rows [2, 3] and u for [0, 3] has no normal file. The blob
+        // reader must cover the whole group, or the vector values land on the wrong row ids.
+        createTableWithBlobAndVector();
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("u"), vectors(10, 4));
+        updateVectors(2, Collections.singletonList("b"), blobs("b2", "b3"));
+
+        ReadBuilder readBuilder = incrementalBlobAndVectorRead(table, base, base + 2);
+        assertBlobAndVectorRows(
+                readBuilder.newRead().createReader(readBuilder.newScan().plan()),
+                "null@10.0@0",
+                "null@11.0@1",
+                "b2@12.0@2",
+                "b3@13.0@3");
+
+        ReadBuilder ranged = readBuilder.withRowRanges(Collections.singletonList(new Range(0, 3)));
+        assertBlobAndVectorRows(
+                ranged.newRead().createReader(ranged.newScan().plan()),
+                "null@10.0@0",
+                "null@11.0@1",
+                "b2@12.0@2",
+                "b3@13.0@3");
+
+        for (List<String> columns :
+                Arrays.asList(Arrays.asList("b", "u"), Collections.singletonList("u"))) {
+            List<DataField> fields = new ArrayList<>(table.rowType().project(columns).getFields());
+            fields.add(SpecialFields.SEQUENCE_NUMBER);
+            ReadBuilder withSequence =
+                    incrementalRead(table, base, base + 2).withReadType(new RowType(fields));
+            assertThat(readProjected(withSequence, row -> row.getLong(columns.size())))
+                    .containsExactly(base + 1, base + 1, base + 2, base + 2);
+        }
+    }
+
+    @Test
+    public void testIncrementalReadOfABlobColumnWithAPartialVectorColumn() throws Exception {
+        // u is rewritten for rows [1, 2] after covering [0, 3], so the vector read is planned by
+        // range. The blob file covers only [2, 3] and must still span the group's rows.
+        createTableWithBlobAndVector();
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("u"), vectors(10, 4));
+        updateVectors(1, Collections.singletonList("u"), vectors(100, 2));
+        updateVectors(2, Collections.singletonList("b"), blobs("b2", "b3"));
+
+        ReadBuilder readBuilder = incrementalBlobAndVectorRead(table, base, base + 3);
+        assertBlobAndVectorRows(
+                readBuilder.newRead().createReader(readBuilder.newScan().plan()),
+                "null@10.0@0",
+                "null@100.0@1",
+                "b2@101.0@2",
+                "b3@13.0@3");
+
+        ReadBuilder ranged = readBuilder.withRowRanges(Collections.singletonList(new Range(1, 2)));
+        assertBlobAndVectorRows(
+                ranged.newRead().createReader(ranged.newScan().plan()),
+                "null@100.0@1",
+                "b2@101.0@2");
+    }
+
+    @Test
+    public void testIncrementalVectorOnlyReadKeepsRowsWithoutAVectorProvider() throws Exception {
+        // b covers [0, 3] and u only [2, 3]. Projecting u keeps b in the scan to span rows 0 and
+        // 1, but the reader must return those rows with a NULL vector without opening b.
+        createTableWithBlobAndVector();
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("b"), blobs("b0", "b1", "b2", "b3"));
+        updateVectors(2, Collections.singletonList("u"), vectors(12, 2));
+
+        ReadBuilder readBuilder =
+                table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.INCREMENTAL_BETWEEN.key(),
+                                        base + "," + (base + 2)))
+                        .newReadBuilder()
+                        .withReadType(
+                                RowType.of(table.rowType().getField("u"), SpecialFields.ROW_ID));
+        assertVectorRows(
+                readBuilder.newRead().createReader(readBuilder.newScan().plan()),
+                "null@0",
+                "null@1",
+                "12.0@2",
+                "13.0@3");
+
+        ReadBuilder ranged = readBuilder.withRowRanges(Collections.singletonList(new Range(1, 2)));
+        assertVectorRows(
+                ranged.newRead().createReader(ranged.newScan().plan()), "null@1", "12.0@2");
+
+        ReadBuilder withSequence =
+                incrementalRead(table, base, base + 2)
+                        .withReadType(
+                                RowType.of(
+                                        table.rowType().getField("u"),
+                                        SpecialFields.SEQUENCE_NUMBER));
+        assertThat(readProjected(withSequence, row -> row.getLong(1)))
+                .containsExactly(base + 1, base + 1, base + 2, base + 2);
+    }
+
+    @Test
+    public void testVectorDeltaRetainsFileMetadataWithoutVectorProjection() throws Exception {
+        createTableWithBlobAndVector();
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("u"), vectors(10, 4));
+
+        ReadBuilder singleFile = incrementalRead(table, base, base + 1);
+        assertFileMetadata(singleFile.withReadType(RowType.of(SpecialFields.ROW_ID)));
+        assertFileMetadata(singleFile.withProjection(new int[0]));
+
+        updateVectors(0, Collections.singletonList("u"), vectors(20, 4));
+        assertFileMetadata(incrementalRead(table, base, base + 2).withProjection(new int[0]));
+    }
+
+    private static void assertFileMetadata(ReadBuilder builder) throws IOException {
+        List<Split> splits = builder.newScan().plan().splits();
+        assertThat(splits).hasSize(1);
+        try (RecordReader<InternalRow> reader = builder.newRead().createReader(splits.get(0))) {
+            RecordReader.RecordIterator<InternalRow> batch = reader.readBatch();
+            assertThat(batch).isInstanceOf(FileRecordIterator.class);
+            batch.releaseBatch();
+        }
+    }
+
+    @Test
+    public void testIncrementalReadWithoutVectorProjectionKeepsAllRowIds() throws Exception {
+        createTableWithBlobAndVector();
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("b"), blobs("b0", "b1", "b2", "b3"));
+        updateVectors(2, Collections.singletonList("u"), vectors(12, 2));
+
+        ReadBuilder builder = incrementalRead(table, base, base + 2);
+        assertThat(
+                        readProjected(
+                                builder.withReadType(
+                                        RowType.of(
+                                                table.rowType().getField("id"),
+                                                SpecialFields.ROW_ID)),
+                                row -> {
+                                    assertThat(row.isNullAt(0)).isTrue();
+                                    return row.getLong(1);
+                                }))
+                .containsExactly(0L, 1L, 2L, 3L);
+        assertThat(
+                        readProjected(
+                                builder.withReadType(RowType.of(SpecialFields.ROW_ID)),
+                                row -> row.getLong(0)))
+                .containsExactly(0L, 1L, 2L, 3L);
+    }
+
+    @Test
+    public void testIncrementalBlobReadWithUnprojectedVectorAndNoNormalFile() throws Exception {
+        createTableWithBlobAndVector();
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("u"), vectors(10, 3));
+        updateVectors(1, Collections.singletonList("b"), blobs("b1", "b2", "b3"));
+
+        ReadBuilder builder = incrementalRead(table, base, base + 2);
+        assertThat(
+                        readProjected(
+                                builder.withReadType(
+                                        RowType.of(
+                                                table.rowType().getField("b"),
+                                                SpecialFields.ROW_ID)),
+                                row ->
+                                        (row.isNullAt(0)
+                                                        ? null
+                                                        : new String(
+                                                                row.getBlob(0).toData(),
+                                                                StandardCharsets.UTF_8))
+                                                + "@"
+                                                + row.getLong(1)))
+                .containsExactly("null@0", "b1@1", "b2@2", "b3@3");
+        assertThat(readProjected(builder.withProjection(new int[0]), row -> true)).hasSize(4);
+    }
+
+    @Test
+    public void testIncrementalReadDoesNotAlignUnprojectedVectorWithFullRangeVector()
+            throws Exception {
+        createTableWithBlobAndVector();
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.addColumn("v", DataTypes.VECTOR(2, DataTypes.FLOAT())),
+                false);
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("u"), vectors(10, 4));
+        updateVectors(2, Collections.singletonList("v"), vectors(22, 2));
+
+        ReadBuilder builder = incrementalRead(table, base, base + 2);
+        List<Split> splits =
+                builder.withReadType(
+                                RowType.of(
+                                        table.rowType().getField("u"),
+                                        table.rowType().getField("v")))
+                        .newScan()
+                        .plan()
+                        .splits();
+        assertThat(splits).hasSize(1);
+        assertVectorRows(
+                builder.withReadType(
+                                RowType.of(table.rowType().getField("u"), SpecialFields.ROW_ID))
+                        .newRead()
+                        .createReader(splits.get(0)),
+                "10.0@0",
+                "11.0@1",
+                "12.0@2",
+                "13.0@3");
+    }
+
+    @Test
+    public void testIncrementalReadRejectsMissingRequiredFieldWithoutAProvider() throws Exception {
+        createTableWithBlobAndVector(true);
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("b"), blobs("b0", "b1", "b2", "b3"));
+        updateVectors(2, Collections.singletonList("u"), vectors(12, 2));
+
+        ReadBuilder builder =
+                incrementalRead(table, base, base + 2)
+                        .withReadType(
+                                RowType.of(
+                                        table.rowType().getField("id"),
+                                        table.rowType().getField("u"),
+                                        SpecialFields.ROW_ID));
+        List<Split> splits = builder.newScan().plan().splits();
+        assertThat(splits).hasSize(1);
+        IndexedSplit prefix =
+                new IndexedSplit(
+                        (DataSplit) splits.get(0),
+                        Collections.singletonList(new Range(0, 1)),
+                        null);
+        assertThatThrownBy(
+                        () -> {
+                            try (RecordReader<InternalRow> reader =
+                                    builder.newRead().createReader(prefix)) {
+                                reader.forEachRemaining(row -> {});
+                            }
+                        })
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("id")
+                .hasMessageContaining("is not null but can't find any file contains it");
+    }
+
+    private static <T> List<T> readProjected(ReadBuilder builder, Function<InternalRow, T> project)
+            throws IOException {
+        List<T> rows = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                builder.newRead().createReader(builder.newScan().plan())) {
+            reader.forEachRemaining(row -> rows.add(project.apply(row)));
+        }
+        return rows;
+    }
+
+    private static void assertVectorRows(RecordReader<InternalRow> reader, String... expected)
+            throws IOException {
+        List<String> rows = new ArrayList<>();
+        try (RecordReader<InternalRow> closeable = reader) {
+            closeable.forEachRemaining(
+                    row ->
+                            rows.add(
+                                    (row.isNullAt(0) ? null : row.getVector(0).toFloatArray()[0])
+                                            + "@"
+                                            + row.getLong(1)));
+        }
+        assertThat(rows).containsExactly(expected);
+    }
+
+    /** Creates a table (id, b BLOB, u VECTOR) and writes id for rows [0, 3]. */
+    private void createTableWithBlobAndVector() throws Exception {
+        createTableWithBlobAndVector(false);
+    }
+
+    private void createTableWithBlobAndVector(boolean idRequired) throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT().copy(!idRequired))
+                        .column("b", DataTypes.BLOB())
+                        .column("u", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.VECTOR_FILE_FORMAT.key(), "json")
+                        .option(CoreOptions.FILE_COMPRESSION.key(), "none")
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        try (BatchTableWrite write =
+                        table.newBatchWriteBuilder()
+                                .newWrite()
+                                .withWriteType(
+                                        table.rowType().project(Collections.singletonList("id")));
+                BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            for (int i = 0; i < 4; i++) {
+                write.write(GenericRow.of(i));
+            }
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    private static ReadBuilder incrementalBlobAndVectorRead(
+            FileStoreTable table, long fromSnapshot, long toSnapshot) {
+        return incrementalRead(table, fromSnapshot, toSnapshot)
+                .withReadType(
+                        RowType.of(
+                                table.rowType().getField("b"),
+                                table.rowType().getField("u"),
+                                SpecialFields.ROW_ID));
+    }
+
+    private static ReadBuilder incrementalRead(
+            FileStoreTable table, long fromSnapshot, long toSnapshot) {
+        return table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.INCREMENTAL_BETWEEN.key(),
+                                fromSnapshot + "," + toSnapshot))
+                .newReadBuilder();
+    }
+
+    private static InternalRow[] vectors(float start, int count) {
+        InternalRow[] rows = new InternalRow[count];
+        for (int i = 0; i < count; i++) {
+            rows[i] = GenericRow.of(vector(start + i));
+        }
+        return rows;
+    }
+
+    private static InternalRow[] blobs(String... values) {
+        InternalRow[] rows = new InternalRow[values.length];
+        for (int i = 0; i < values.length; i++) {
+            rows[i] = GenericRow.of(new BlobData(values[i].getBytes(StandardCharsets.UTF_8)));
+        }
+        return rows;
+    }
+
+    private static void assertBlobAndVectorRows(
+            RecordReader<InternalRow> reader, String... expected) throws IOException {
+        List<String> rows = new ArrayList<>();
+        try (RecordReader<InternalRow> closeable = reader) {
+            closeable.forEachRemaining(
+                    row ->
+                            rows.add(
+                                    (row.isNullAt(0)
+                                                    ? null
+                                                    : new String(
+                                                            row.getBlob(0).toData(),
+                                                            StandardCharsets.UTF_8))
+                                            + "@"
+                                            + (row.isNullAt(1)
+                                                    ? null
+                                                    : row.getVector(1).toFloatArray()[0])
+                                            + "@"
+                                            + row.getLong(2)));
+        }
+        assertThat(rows).containsExactly(expected);
     }
 
     private void updateVectors(long firstRowId, List<String> columns, InternalRow... rows)
