@@ -29,6 +29,8 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.partition.PartitionStatistics;
+import org.apache.paimon.rest.exceptions.BadRequestException;
+import org.apache.paimon.rest.exceptions.RESTException;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
@@ -51,6 +53,7 @@ import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Cach
 import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
 
 import org.assertj.core.api.Assertions;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -187,6 +190,123 @@ class CachingCatalogTest extends CatalogTestBase {
                 .hasMessage("Table db.tbl$branch_b1 does not exist.");
         assertThatThrownBy(() -> catalog.getTable(branchSysIdent))
                 .hasMessage("Table db.tbl$branch_b1 does not exist.");
+    }
+
+    @Test
+    public void testDropBranchInvalidatesOnlyTargetBranch() throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        TestableCachingCatalog catalog =
+                new TestableCachingCatalog(wrapped, EXPIRATION_TTL, ticker);
+        Identifier main = new Identifier("db", "orders");
+        Identifier branch = new Identifier("db", "orders$branch_MAIN");
+        Identifier other = new Identifier("db", "orders", "other");
+        for (Identifier identifier : new Identifier[] {main, branch, other}) {
+            when(wrapped.getTable(identifier)).thenReturn(Mockito.mock(Table.class));
+            when(wrapped.listPartitions(identifier)).thenReturn(emptyList());
+            catalog.getTable(identifier);
+            catalog.listPartitions(identifier);
+        }
+
+        Catalog.BranchNotExistException mainFailure =
+                new Catalog.BranchNotExistException(main, "main");
+        Mockito.doThrow(mainFailure).when(wrapped).dropBranch(main, "main");
+        assertThatThrownBy(() -> catalog.dropBranch(main, "main")).isSameAs(mainFailure);
+        assertThat(catalog.tableCache().asMap()).containsKey(main);
+        assertThat(catalog.partitionCache().asMap()).containsKey(main);
+
+        BadRequestException failure = new BadRequestException("drop rejected");
+        Mockito.doThrow(failure).doNothing().when(wrapped).dropBranch(main, "MAIN");
+        assertThatThrownBy(() -> catalog.dropBranch(main, "MAIN")).isSameAs(failure);
+        assertThat(catalog.tableCache().asMap()).containsOnlyKeys(main, other);
+        assertThat(catalog.partitionCache().asMap()).containsOnlyKeys(main, other);
+        RESTException timeout = new RESTException("HTTP 504");
+        Mockito.doThrow(timeout).when(wrapped).createBranch(main, "MAIN", null);
+        Mockito.doThrow(timeout).when(wrapped).createBranch(main, "MAIN", null, true);
+        for (ThrowingCallable create :
+                new ThrowingCallable[] {
+                    () -> catalog.createBranch(main, "MAIN", null),
+                    () -> catalog.createBranch(main, "MAIN", null, true)
+                }) {
+            catalog.getTable(branch);
+            catalog.listPartitions(branch);
+            assertThatThrownBy(create).isSameAs(timeout);
+            assertThat(catalog.tableCache().asMap()).containsOnlyKeys(main, other);
+            assertThat(catalog.partitionCache().asMap()).containsOnlyKeys(main, other);
+        }
+
+        catalog.getTable(branch);
+        catalog.listPartitions(branch);
+
+        when(wrapped.getTable(branch)).thenThrow(new Catalog.TableNotExistException(branch));
+        when(wrapped.listPartitions(branch)).thenThrow(new Catalog.TableNotExistException(branch));
+        catalog.dropBranch(main, "MAIN");
+
+        assertThat(catalog.tableCache().asMap()).containsOnlyKeys(main, other);
+        assertThat(catalog.partitionCache().asMap()).containsOnlyKeys(main, other);
+        assertThatThrownBy(() -> catalog.getTable(branch))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+        assertThatThrownBy(() -> catalog.listPartitions(branch))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+        testDropBranchDuringPartitionLoad(false, false);
+        testDropBranchDuringPartitionLoad(true, false);
+        testDropBranchDuringPartitionLoad(true, true);
+    }
+
+    private void testDropBranchDuringPartitionLoad(boolean refresh, boolean invalidateTable)
+            throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        TestableCachingCatalog catalog =
+                new TestableCachingCatalog(wrapped, EXPIRATION_TTL, ticker);
+        Identifier main = new Identifier("db", "orders");
+        Identifier audit = new Identifier("db", "orders", "audit");
+        List<Partition> oldPartitions =
+                singletonList(new Partition(singletonMap("pt", "old"), 0, 0, 0, 0, -1, false));
+        List<Partition> newPartitions =
+                singletonList(new Partition(singletonMap("pt", "new"), 0, 0, 0, 0, -1, false));
+        if (refresh) {
+            when(wrapped.listPartitions(audit)).thenReturn(oldPartitions);
+            catalog.listPartitions(audit);
+        }
+        CountDownLatch loadStarted = new CountDownLatch(1);
+        CountDownLatch releaseLoad = new CountDownLatch(1);
+        when(wrapped.listPartitions(audit))
+                .thenAnswer(
+                        invocation -> {
+                            loadStarted.countDown();
+                            assertThat(releaseLoad.await(10, TimeUnit.SECONDS)).isTrue();
+                            return oldPartitions;
+                        })
+                .thenReturn(newPartitions);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> pending =
+                    executor.submit(
+                            () -> {
+                                if (refresh) {
+                                    catalog.refreshPartitions(audit);
+                                } else {
+                                    catalog.listPartitions(audit);
+                                }
+                                return null;
+                            });
+            assertThat(loadStarted.await(10, TimeUnit.SECONDS)).isTrue();
+            if (invalidateTable) {
+                // Engine procedures delete the branch before explicitly invalidating the catalog.
+                wrapped.dropBranch(main, "audit");
+                catalog.invalidateTable(audit);
+            } else {
+                catalog.dropBranch(main, "audit");
+            }
+            wrapped.createBranch(main, "audit", null);
+            assertThat(catalog.listPartitions(audit)).isEqualTo(newPartitions);
+            releaseLoad.countDown();
+            pending.get(10, TimeUnit.SECONDS);
+            assertThat(catalog.listPartitions(audit)).isEqualTo(newPartitions);
+            Mockito.verify(wrapped, Mockito.times(refresh ? 3 : 2)).listPartitions(audit);
+        } finally {
+            releaseLoad.countDown();
+            executor.shutdownNow();
+        }
     }
 
     @Test
