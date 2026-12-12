@@ -19,6 +19,7 @@
 package org.apache.paimon.spark;
 
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.AbstractCatalog;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.catalog.StagedTableReplace;
@@ -30,6 +31,7 @@ import org.apache.paimon.spark.write.WriteHelper;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.types.RowType;
 
@@ -42,9 +44,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.List;
-import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Driver-side coordinator for a staged {@code REPLACE TABLE} or {@code REPLACE TABLE AS SELECT}
@@ -192,8 +194,9 @@ final class StagedReplaceContext {
                     commitUser = buffered.commitUser;
                 }
                 if (buffered.operation != null
-                        && (buffered.operation != Snapshot.Operation.WRITE
-                                || defaultOperation == null)) {
+                        && (defaultOperation == null
+                                || (buffered.operation != Snapshot.Operation.WRITE
+                                        && buffered.operation != Snapshot.Operation.OVERWRITE))) {
                     operation = buffered.operation;
                 }
             }
@@ -203,41 +206,88 @@ final class StagedReplaceContext {
             Snapshot.Operation effectiveOperation =
                     operation != null ? operation : defaultOperation;
 
-            FileStoreTable replacedTable = null;
-            Long expectedPreDataSnapshotId = null;
+            final String finalCommitUser = commitUser;
+            final SparkMetricRegistry metricRegistry = new SparkMetricRegistry();
+            final AtomicReference<FileStoreTable> publishedTableRef = new AtomicReference<>();
+            final AtomicReference<Long> expectedPreDataSnapshotIdRef = new AtomicReference<>();
+            final AtomicReference<List<CommitMessage>> rebasedMessagesRef =
+                    new AtomicReference<>(allMessages);
+
+            Catalog.StagedDataPublisher dataPublisher =
+                    new Catalog.StagedDataPublisher() {
+                        @Override
+                        public String commitUser() {
+                            return finalCommitUser;
+                        }
+
+                        @Override
+                        public void publish(
+                                FileStoreTable replacedTable,
+                                @Nullable Long expectedPreDataSnapshotId)
+                                throws Exception {
+                            publishedTableRef.set(replacedTable);
+                            expectedPreDataSnapshotIdRef.set(expectedPreDataSnapshotId);
+                            List<CommitMessage> rebasedMessages =
+                                    rebaseCommitMessages(allMessages, expectedPreDataSnapshotId);
+                            rebasedMessagesRef.set(rebasedMessages);
+
+                            TableCommitImpl realCommit = replacedTable.newCommit(finalCommitUser);
+                            try {
+                                realCommit.withOperation(effectiveOperation);
+                                realCommit.withExpectedLatestSnapshot(expectedPreDataSnapshotId);
+                                realCommit.withMetricRegistry(metricRegistry);
+                                // Always commit an RTAS snapshot, even for 0-row queries, so the
+                                // replacement snapshot records the RTAS operation and resets
+                                // manifests, index manifests, and statistics when replacing a
+                                // previously populated table.
+                                realCommit.ignoreEmptyCommit(false);
+                                publicationState = PublicationState.PUBLISHING_DATA;
+                                realCommit.commit(rebasedMessages);
+                                publicationState = PublicationState.PUBLISHED;
+                            } finally {
+                                realCommit.close();
+                            }
+                        }
+                    };
+
             try {
-                catalog.commitStagedReplace(tableIdent, stagedReplace);
-                replacedTable = verifyCatalogReplacePublished();
-                Snapshot afterCatalogReplace = replacedTable.snapshotManager().latestSnapshot();
-                expectedPreDataSnapshotId =
-                        afterCatalogReplace == null ? null : afterCatalogReplace.id();
-
-                SparkMetricRegistry metricRegistry = new SparkMetricRegistry();
-                TableCommitImpl realCommit = replacedTable.newCommit(commitUser);
-                try {
-                    realCommit.withOperation(effectiveOperation);
-                    realCommit.withExpectedLatestSnapshot(expectedPreDataSnapshotId);
-                    realCommit.withMetricRegistry(metricRegistry);
-                    // Always commit an RTAS snapshot, even for 0-row queries, so the replacement
-                    // snapshot records the RTAS operation and resets manifests, index manifests,
-                    // and statistics when replacing a previously populated table.
-                    realCommit.ignoreEmptyCommit(false);
-                    publicationState = PublicationState.PUBLISHING_DATA;
-                    realCommit.commit(allMessages);
-                    publicationState = PublicationState.PUBLISHED;
-                } finally {
-                    realCommit.close();
+                catalog.commitStagedReplace(tableIdent, stagedReplace, dataPublisher);
+                FileStoreTable publishedTable = publishedTableRef.get();
+                if (publishedTable != null) {
+                    WriteHelper.runPostCommit(
+                            publishedTable, rebasedMessagesRef.get(), metricRegistry);
                 }
-
-                WriteHelper.runPostCommit(replacedTable, allMessages, metricRegistry);
             } catch (Exception e) {
                 cleanupIfUnpublished(
-                        replacedTable, expectedPreDataSnapshotId, commitUser, allMessages);
+                        publishedTableRef.get(),
+                        expectedPreDataSnapshotIdRef.get(),
+                        finalCommitUser,
+                        rebasedMessagesRef.get());
                 throw e;
             }
         } finally {
             ACTIVE_CONTEXTS.remove(stageId);
         }
+    }
+
+    static List<CommitMessage> rebaseCommitMessages(
+            List<CommitMessage> messages, @Nullable Long expectedPreDataSnapshotId) {
+        long rebasedCheckFromSnapshot =
+                expectedPreDataSnapshotId != null
+                        ? expectedPreDataSnapshotId
+                        : Snapshot.FIRST_SNAPSHOT_ID - 1;
+        List<CommitMessage> rebased = new ArrayList<>(messages.size());
+        for (CommitMessage message : messages) {
+            if (message instanceof CommitMessageImpl
+                    && ((CommitMessageImpl) message).checkFromSnapshot() != null) {
+                rebased.add(
+                        ((CommitMessageImpl) message)
+                                .withCheckFromSnapshot(rebasedCheckFromSnapshot));
+            } else {
+                rebased.add(message);
+            }
+        }
+        return rebased;
     }
 
     private FileStoreTable verifyCatalogReplacePublished() throws Exception {
@@ -327,25 +377,15 @@ final class StagedReplaceContext {
         }
         cleanupDone = true;
         if (publicationState == PublicationState.PUBLISHING_DATA) {
-            if (replacedTable == null) {
-                return;
-            }
-            try {
-                Long currentLatestId = replacedTable.snapshotManager().latestSnapshotId();
-                if (!Objects.equals(currentLatestId, expectedPreDataSnapshotId)) {
-                    // Data snapshot may have already been published; never delete its data files.
-                    LOG.warn(
-                            "Skipping staged file cleanup for {} because snapshot advanced from {} to {}.",
-                            tableIdent.getFullName(),
-                            expectedPreDataSnapshotId,
-                            currentLatestId);
-                    return;
-                }
-            } catch (Exception checkError) {
+            if (replacedTable == null
+                    || AbstractCatalog.hasPublishedDataSnapshotSafely(
+                            replacedTable, expectedPreDataSnapshotId, commitUser)) {
+                // Data snapshot may have already been published by this commitUser; never delete
+                // its data files.
                 LOG.warn(
-                        "Failed to inspect latest snapshot after staged commit error for {}; skipping file cleanup to avoid deleting published files.",
+                        "Skipping staged file cleanup for {} because a snapshot by commitUser {} may have been published.",
                         tableIdent.getFullName(),
-                        checkError);
+                        commitUser);
                 return;
             }
         }

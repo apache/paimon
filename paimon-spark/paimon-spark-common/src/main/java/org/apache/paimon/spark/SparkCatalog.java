@@ -580,6 +580,17 @@ public class SparkCatalog extends SparkBaseCatalog
                             catalog.getClass().getName(), tableIdent.getFullName()));
         }
         Schema targetSchema = toInitialSchema(schema, partitions, properties);
+        String targetPath = targetSchema.options().get(CoreOptions.PATH.key());
+        if (targetPath != null
+                && !new org.apache.hadoop.fs.Path(targetPath).isAbsolute()
+                && SparkSession.getActiveSession().isDefined()) {
+            targetSchema
+                    .options()
+                    .put(
+                            CoreOptions.PATH.key(),
+                            org.apache.spark.sql.execution.PaimonTableAsSelectHelper$.MODULE$
+                                    .makeQualifiedDBObjectPath(SparkSession.active(), targetPath));
+        }
 
         final Optional<StagedTableReplace> preparedOpt;
         try {
@@ -743,10 +754,19 @@ public class SparkCatalog extends SparkBaseCatalog
         List<String> fieldNames =
                 Arrays.stream(schema.fields()).map(StructField::name).collect(Collectors.toList());
         primaryKeys = resolveColumnNames(primaryKeys, fieldNames);
+        List<String> partitionKeys = convertPartitionTransforms(partitions);
+        if (!fieldNames.isEmpty()) {
+            partitionKeys = resolveColumnNames(partitionKeys, fieldNames);
+        }
         String bucketKey = normalizedProperties.get(CoreOptions.BUCKET_KEY.key());
         if (bucketKey != null) {
             normalizedProperties.put(
                     CoreOptions.BUCKET_KEY.key(), resolveColumnNameList(bucketKey, fieldNames));
+        }
+        String partitionProp = normalizedProperties.get(CoreOptions.PARTITION.key());
+        if (partitionProp != null && !fieldNames.isEmpty()) {
+            normalizedProperties.put(
+                    CoreOptions.PARTITION.key(), resolveColumnNameList(partitionProp, fieldNames));
         }
         Set<String> vectorFields = CoreOptions.vectorField(properties, fieldNames);
 
@@ -754,7 +774,7 @@ public class SparkCatalog extends SparkBaseCatalog
                 Schema.newBuilder()
                         .options(normalizedProperties)
                         .primaryKey(primaryKeys)
-                        .partitionKeys(convertPartitionTransforms(partitions))
+                        .partitionKeys(partitionKeys)
                         .comment(properties.getOrDefault(TableCatalog.PROP_COMMENT, null));
 
         for (StructField field : schema.fields()) {

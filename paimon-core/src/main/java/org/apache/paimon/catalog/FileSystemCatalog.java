@@ -18,7 +18,6 @@
 
 package org.apache.paimon.catalog;
 
-import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.operation.Lock;
@@ -28,7 +27,6 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
-import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.ExceptionUtils;
 
 import org.slf4j.Logger;
@@ -190,41 +188,6 @@ public class FileSystemCatalog extends AbstractCatalog {
             throw e;
         } catch (Exception e) {
             throw new RuntimeException(e);
-        }
-    }
-
-    @Override
-    protected void replaceTableImpl(
-            Identifier identifier, FileStoreTable existingTable, Schema newSchema) {
-        buildAndValidateReplacementSchema(existingTable, newSchema);
-        Snapshot preTruncateSnapshot = existingTable.snapshotManager().latestSnapshot();
-        truncateTable(existingTable);
-        try {
-            runWithLock(identifier, () -> appendNewSchema(existingTable, newSchema));
-        } catch (RuntimeException e) {
-            rollbackTruncateQuietly(existingTable, preTruncateSnapshot, e);
-            throw e;
-        } catch (Exception e) {
-            RuntimeException wrapped = new RuntimeException(e);
-            rollbackTruncateQuietly(existingTable, preTruncateSnapshot, wrapped);
-            throw wrapped;
-        }
-    }
-
-    @Override
-    protected void commitStagedReplaceImpl(
-            Identifier identifier, FileStoreTable currentTable, StagedTableReplace staged) {
-        Snapshot preTruncateSnapshot =
-                truncateTableAtExpectedSnapshot(identifier, currentTable, staged);
-        try {
-            runWithLock(identifier, () -> commitExpectedSchema(identifier, currentTable, staged));
-        } catch (RuntimeException e) {
-            rollbackTruncateQuietly(currentTable, preTruncateSnapshot, e);
-            throw e;
-        } catch (Exception e) {
-            RuntimeException wrapped = new RuntimeException(e);
-            rollbackTruncateQuietly(currentTable, preTruncateSnapshot, wrapped);
-            throw wrapped;
         }
     }
 

@@ -484,6 +484,31 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             int lastColumnIdFloor,
             long nextRowIdFloor)
             throws IOException {
+        IcebergMetadata metadata =
+                writeMetadataWithoutBase(
+                        snapshotId, inheritUuid, lastColumnIdFloor, nextRowIdFloor);
+        Path metadataPath = pathFactory.toMetadataPath(snapshotId);
+        // a delayed callback may still write its metadata (a newer commit extends it), but
+        // only the current head may move the hint and the external catalog
+        Long latestAtPublish = table.snapshotManager().latestSnapshotId();
+        if (latestAtPublish != null && latestAtPublish == snapshotId) {
+            table.fileIO()
+                    .overwriteFileUtf8(
+                            new Path(pathFactory.metadataDirectory(), VERSION_HINT_FILENAME),
+                            String.valueOf(snapshotId));
+            commitToExternalCatalog(metadata, metadataPath, null, null);
+            // cleanup only after the catalog serves the new head: a skipped or failed
+            // publication must not delete files an external pointer still references
+            expireAllBefore(snapshotId);
+        }
+    }
+
+    private IcebergMetadata writeMetadataWithoutBase(
+            long snapshotId,
+            @Nullable String inheritUuid,
+            int lastColumnIdFloor,
+            long nextRowIdFloor)
+            throws IOException {
         SnapshotReader snapshotReader = table.newSnapshotReader().withSnapshot(snapshotId);
         Snapshot paimonSnapshot = table.snapshotManager().snapshot(snapshotId);
         SchemaCache schemaCache = new SchemaCache();
@@ -642,19 +667,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                             + " for table "
                             + table.name());
         }
-        // a delayed callback may still write its metadata (a newer commit extends it), but
-        // only the current head may move the hint and the external catalog
-        Long latestAtPublish = table.snapshotManager().latestSnapshotId();
-        if (latestAtPublish != null && latestAtPublish == snapshotId) {
-            table.fileIO()
-                    .overwriteFileUtf8(
-                            new Path(pathFactory.metadataDirectory(), VERSION_HINT_FILENAME),
-                            String.valueOf(snapshotId));
-            commitToExternalCatalog(metadata, metadataPath, null, null);
-            // cleanup only after the catalog serves the new head: a skipped or failed
-            // publication must not delete files an external pointer still references
-            expireAllBefore(snapshotId);
-        }
+        return metadata;
     }
 
     private void dataSplitToManifestEntries(
@@ -846,6 +859,62 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             }
         } catch (Exception e) {
             // best-effort: the commit-time suspicion gate still covers the common cases
+        }
+    }
+
+    public static void rollbackMetadataForTruncate(
+            FileStoreTable table, long retainedSnapshotId, long truncatedSnapshotId) {
+        IcebergOptions.StorageType storageType =
+                table.coreOptions().toConfiguration().get(IcebergOptions.METADATA_ICEBERG_STORAGE);
+        if (storageType == IcebergOptions.StorageType.DISABLED) {
+            return;
+        }
+        markRetirePendingForRollback(table);
+        try (IcebergCommitCallback callback =
+                new IcebergCommitCallback(table, "rollback-truncate")) {
+            Path retainedPath = callback.pathFactory.toMetadataPath(retainedSnapshotId);
+            Path truncatedPath = callback.pathFactory.toMetadataPath(truncatedSnapshotId);
+            IcebergMetadata truncatedMeta =
+                    table.fileIO().exists(truncatedPath)
+                            ? callback.tryReadMetadata(truncatedPath)
+                            : null;
+            IcebergMetadata retainedMeta;
+            if (table.fileIO().exists(retainedPath)) {
+                retainedMeta = IcebergMetadata.fromPath(table.fileIO(), retainedPath);
+            } else {
+                retainedMeta =
+                        callback.writeMetadataWithoutBase(
+                                retainedSnapshotId,
+                                truncatedMeta == null ? null : truncatedMeta.tableUuid(),
+                                truncatedMeta == null ? 0 : truncatedMeta.lastColumnId(),
+                                truncatedMeta != null && truncatedMeta.nextRowId() != null
+                                        ? truncatedMeta.nextRowId()
+                                        : 0L);
+            }
+            Path hintPath =
+                    new Path(callback.pathFactory.metadataDirectory(), VERSION_HINT_FILENAME);
+            table.fileIO().overwriteFileUtf8(hintPath, String.valueOf(retainedSnapshotId));
+            callback.commitToExternalCatalog(
+                    retainedMeta,
+                    retainedPath,
+                    truncatedMeta,
+                    truncatedMeta == null ? null : truncatedPath);
+            if (table.fileIO().exists(truncatedPath)) {
+                table.fileIO().deleteQuietly(truncatedPath);
+            }
+            if (callback.newestExistingMetadataVersion() <= retainedSnapshotId) {
+                table.fileIO()
+                        .deleteQuietly(
+                                new Path(
+                                        callback.pathFactory.metadataDirectory(),
+                                        RETIRE_PENDING_FILENAME));
+            }
+        } catch (Exception e) {
+            LOG.warn(
+                    "Best-effort Iceberg metadata rollback to snapshot {} failed for table {}.",
+                    retainedSnapshotId,
+                    table.fullName(),
+                    e);
         }
     }
 

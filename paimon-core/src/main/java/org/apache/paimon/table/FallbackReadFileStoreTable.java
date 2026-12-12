@@ -170,6 +170,12 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
     }
 
     @Override
+    public FileStoreTable copyWithHeldLock(org.apache.paimon.operation.Lock heldLock) {
+        return new FallbackReadFileStoreTable(
+                wrapped.copyWithHeldLock(heldLock), other, wrappedFirst);
+    }
+
+    @Override
     public FileStoreTable switchToBranch(String branchName) {
         return new FallbackReadFileStoreTable(
                 switchWrappedToBranch(branchName), other, wrappedFirst);

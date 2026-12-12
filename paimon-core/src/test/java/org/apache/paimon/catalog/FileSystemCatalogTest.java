@@ -632,6 +632,70 @@ public class FileSystemCatalogTest extends CatalogTestBase {
                 .containsExactly(42);
     }
 
+    @Test
+    public void testCommitStagedReplaceDataPublisherFailureRollsBackTruncateSchemaAndIceberg()
+            throws Exception {
+        catalog.createDatabase("pub_rollback_db", true);
+        Identifier identifier = Identifier.create("pub_rollback_db", "t");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option(
+                                IcebergOptions.METADATA_ICEBERG_STORAGE.key(),
+                                IcebergOptions.StorageType.TABLE_LOCATION.toString())
+                        .build(),
+                false);
+        FileStoreTable initialTable = (FileStoreTable) catalog.getTable(identifier);
+        BatchWriteBuilder writeBuilder = initialTable.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(42));
+            commit.commit(write.prepareCommit());
+        }
+
+        Path versionHint = new Path(initialTable.location(), "metadata/version-hint.text");
+        assertThat(fileIO.readFileUtf8(versionHint).trim()).isEqualTo("1");
+
+        Schema newSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("extra", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option("bucket", "2")
+                        .option(
+                                IcebergOptions.METADATA_ICEBERG_STORAGE.key(),
+                                IcebergOptions.StorageType.TABLE_LOCATION.toString())
+                        .build();
+        StagedTableReplace staged = catalog.prepareStagedReplace(identifier, newSchema).get();
+
+        assertThatThrownBy(
+                        () ->
+                                catalog.commitStagedReplace(
+                                        identifier,
+                                        staged,
+                                        (targetTable, expectedPreDataSnapshotId) -> {
+                                            assertThat(expectedPreDataSnapshotId).isEqualTo(2L);
+                                            assertThat(fileIO.readFileUtf8(versionHint).trim())
+                                                    .isEqualTo("2");
+                                            throw new RuntimeException(
+                                                    "simulated data publisher failure");
+                                        }))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("simulated data publisher failure");
+
+        FileStoreTable afterFailure = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(afterFailure.schema().id()).isEqualTo(0L);
+        assertThat(afterFailure.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+        assertThat(afterFailure.snapshotManager().snapshotExists(2L)).isFalse();
+        assertThat(fileIO.readFileUtf8(versionHint).trim()).isEqualTo("1");
+        assertThat(read(afterFailure, null, null, null, null))
+                .extracting(row -> row.getInt(0))
+                .containsExactly(42);
+    }
+
     private FileSystemSchemaManager createLegacyTable(Identifier identifier, boolean cacheEnabled)
             throws Exception {
         return createLegacyTable(identifier, cacheEnabled, false);

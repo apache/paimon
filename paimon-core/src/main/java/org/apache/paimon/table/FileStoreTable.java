@@ -153,6 +153,10 @@ public interface FileStoreTable extends DataTable {
     /** TODO: this method is weird, old options will overwrite new options. */
     FileStoreTable copyWithLatestSchema();
 
+    default FileStoreTable copyWithHeldLock(org.apache.paimon.operation.Lock heldLock) {
+        return this;
+    }
+
     @Override
     TableWriteImpl<?> newWrite(String commitUser);
 

@@ -744,6 +744,66 @@ public class JdbcUtils {
                         insertedRecords, properties.size()));
     }
 
+    public static void replaceTableProperties(
+            JdbcClientPool connections,
+            String storeKey,
+            String databaseName,
+            String tableName,
+            Map<String, String> properties)
+            throws SQLException, InterruptedException {
+        connections.run(
+                conn -> {
+                    boolean origAutoCommit = conn.getAutoCommit();
+                    conn.setAutoCommit(false);
+                    try {
+                        try (PreparedStatement deleteStmt =
+                                conn.prepareStatement(JdbcUtils.DELETE_ALL_TABLE_PROPERTIES_SQL)) {
+                            deleteStmt.setString(1, storeKey);
+                            deleteStmt.setString(2, databaseName);
+                            deleteStmt.setString(3, tableName);
+                            deleteStmt.executeUpdate();
+                        }
+                        if (!properties.isEmpty()) {
+                            try (PreparedStatement insertStmt =
+                                    conn.prepareStatement(
+                                            JdbcUtils.insertTablePropertiesStatement(
+                                                    properties.size()))) {
+                                int idx = 1;
+                                for (Map.Entry<String, String> entry : properties.entrySet()) {
+                                    insertStmt.setString(idx++, storeKey);
+                                    insertStmt.setString(idx++, databaseName);
+                                    insertStmt.setString(idx++, tableName);
+                                    insertStmt.setString(idx++, entry.getKey());
+                                    insertStmt.setString(idx++, entry.getValue());
+                                }
+                                int insertedRecords = insertStmt.executeUpdate();
+                                if (insertedRecords != properties.size()) {
+                                    throw new IllegalStateException(
+                                            String.format(
+                                                    "Failed to insert: %d of %d succeeded",
+                                                    insertedRecords, properties.size()));
+                                }
+                            }
+                        }
+                        conn.commit();
+                        return null;
+                    } catch (SQLException | RuntimeException | Error e) {
+                        try {
+                            conn.rollback();
+                        } catch (SQLException rollbackEx) {
+                            e.addSuppressed(rollbackEx);
+                        }
+                        throw e;
+                    } finally {
+                        try {
+                            conn.setAutoCommit(origAutoCommit);
+                        } catch (SQLException resetEx) {
+                            LOG.warn("Failed to restore autoCommit on JDBC connection.", resetEx);
+                        }
+                    }
+                });
+    }
+
     private static String insertTablePropertiesStatement(int size) {
         StringBuilder sqlStatement = new StringBuilder(JdbcUtils.INSERT_TABLE_PROPERTIES_SQL);
         for (int i = 0; i < size; i++) {

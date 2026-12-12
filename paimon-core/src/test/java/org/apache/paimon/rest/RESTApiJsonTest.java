@@ -36,6 +36,8 @@ import org.apache.paimon.rest.requests.CreateViewRequest;
 import org.apache.paimon.rest.requests.DropPartitionsRequest;
 import org.apache.paimon.rest.requests.ListPartitionsByFilterRequest;
 import org.apache.paimon.rest.requests.RenameTableRequest;
+import org.apache.paimon.rest.requests.ReplaceTableRequest;
+import org.apache.paimon.rest.requests.RollbackStagedReplaceRequest;
 import org.apache.paimon.rest.requests.RollbackTableRequest;
 import org.apache.paimon.rest.responses.AlterDatabaseResponse;
 import org.apache.paimon.rest.responses.AuthTableQueryResponse;
@@ -677,5 +679,29 @@ public class RESTApiJsonTest {
                 RESTApi.fromJson(responseStr, AuthTableQueryResponse.class);
         assertEquals(response.filter(), parseData.filter());
         assertEquals(response.columnMasking(), parseData.columnMasking());
+    }
+
+    @Test
+    public void stagedReplaceRequestsParseTest() throws Exception {
+        CreateTableRequest createRequest = MockRESTMessage.createTableRequest("t1");
+        ReplaceTableRequest replaceRequest =
+                new ReplaceTableRequest(createRequest.getSchema(), "uuid-1", 2L, 5L, Boolean.TRUE);
+        String replaceJson = RESTApi.toJson(replaceRequest);
+        ReplaceTableRequest parsedReplace =
+                RESTApi.fromJson(replaceJson, ReplaceTableRequest.class);
+        assertEquals("uuid-1", parsedReplace.getExpectedTableUuid());
+        assertEquals(Long.valueOf(2L), parsedReplace.getExpectedSchemaId());
+        assertEquals(Long.valueOf(5L), parsedReplace.getExpectedSnapshotId());
+        assertEquals(Boolean.TRUE, parsedReplace.getCheckExpectedSnapshot());
+
+        RollbackStagedReplaceRequest rollbackRequest =
+                new RollbackStagedReplaceRequest("uuid-1", 2L, 5L, 3L);
+        String rollbackJson = RESTApi.toJson(rollbackRequest);
+        RollbackStagedReplaceRequest parsedRollback =
+                RESTApi.fromJson(rollbackJson, RollbackStagedReplaceRequest.class);
+        assertEquals("uuid-1", parsedRollback.getExpectedTableUuid());
+        assertEquals(2L, parsedRollback.getPreviousSchemaId());
+        assertEquals(Long.valueOf(5L), parsedRollback.getPreviousSnapshotId());
+        assertEquals(3L, parsedRollback.getReplacedSchemaId());
     }
 }

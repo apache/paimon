@@ -791,7 +791,7 @@ public class RESTCatalog implements Catalog {
 
     @Override
     public boolean supportsStagedReplace() {
-        return true;
+        return context.options().get(RESTCatalogInternalOptions.STAGED_REPLACE_SUPPORTED);
     }
 
     @Override
@@ -802,6 +802,9 @@ public class RESTCatalog implements Catalog {
     @Override
     public Optional<StagedTableReplace> prepareStagedReplace(
             Identifier identifier, Schema newSchema) throws TableNotExistException {
+        if (!supportsStagedReplace()) {
+            return Optional.empty();
+        }
         checkNotBranch(identifier, "replaceTable");
         checkNotSystemTable(identifier, "replaceTable");
         Schema normalizedSchema =
@@ -888,8 +891,106 @@ public class RESTCatalog implements Catalog {
     @Override
     public void commitStagedReplace(Identifier identifier, StagedTableReplace staged)
             throws TableNotExistException {
+        commitStagedReplace(identifier, staged, null);
+    }
+
+    @Override
+    public void commitStagedReplace(
+            Identifier identifier,
+            StagedTableReplace staged,
+            @Nullable StagedDataPublisher dataPublisher)
+            throws TableNotExistException {
+        if (!supportsStagedReplace()) {
+            throw new UnsupportedOperationException(
+                    "REST server does not support conditional staged replaceTable.");
+        }
         checkNotBranch(identifier, "replaceTable");
         checkNotSystemTable(identifier, "replaceTable");
+        if (dataPublisher == null) {
+            commitStagedReplaceMetadata(identifier, staged);
+            return;
+        }
+        String lockCommitUser =
+                dataPublisher.commitUser() != null
+                        ? dataPublisher.commitUser()
+                        : "replace-table-" + java.util.UUID.randomUUID();
+        try (Lock lock =
+                createLock(
+                        identifier,
+                        staged.expectedUuid(),
+                        lockCommitUser,
+                        staged.existingTable().coreOptions().toConfiguration())) {
+            lock.runWithLock(
+                    () -> {
+                        commitStagedReplaceMetadata(identifier, staged);
+                        Long expectedPostTruncateId =
+                                staged.expectedSnapshotId() == null
+                                        ? null
+                                        : staged.expectedSnapshotId() + 1;
+                        FileStoreTable replacedTable = null;
+                        boolean dataPublishStarted = false;
+                        try {
+                            Table reloaded = getTable(identifier);
+                            if (!(reloaded instanceof FileStoreTable)) {
+                                throw new IllegalStateException(
+                                        "Expected FileStoreTable after replacing "
+                                                + identifier.getFullName()
+                                                + ", but got "
+                                                + reloaded.getClass().getName());
+                            }
+                            replacedTable = ((FileStoreTable) reloaded).copyWithHeldLock(lock);
+                            if (!Objects.equals(replacedTable.uuid(), staged.expectedUuid())
+                                    || replacedTable.schema().id()
+                                            != staged.candidateTableSchema().id()) {
+                                throw new ConcurrentModificationException(
+                                        "Table "
+                                                + identifier.getFullName()
+                                                + " changed concurrently after staged replace.");
+                            }
+                            replacedTable.snapshotManager().invalidateCache();
+                            Long actualSnapshotId =
+                                    replacedTable.snapshotManager().latestSnapshotId();
+                            if (!Objects.equals(actualSnapshotId, expectedPostTruncateId)) {
+                                throw new ConcurrentModificationException(
+                                        String.format(
+                                                "Table %s snapshot changed concurrently after staged replace (expected=%s, actual=%s).",
+                                                identifier.getFullName(),
+                                                expectedPostTruncateId,
+                                                actualSnapshotId));
+                            }
+                            dataPublishStarted = true;
+                            dataPublisher.publish(replacedTable, expectedPostTruncateId);
+                            return null;
+                        } catch (Throwable t) {
+                            boolean dataSnapshotPublished =
+                                    dataPublishStarted
+                                            && replacedTable != null
+                                            && org.apache.paimon.catalog.AbstractCatalog
+                                                    .hasPublishedDataSnapshotSafely(
+                                                            replacedTable,
+                                                            expectedPostTruncateId,
+                                                            dataPublisher.commitUser());
+                            if (!dataSnapshotPublished) {
+                                rollbackStagedReplaceQuietly(identifier, staged, t);
+                            }
+                            if (t instanceof Error) {
+                                throw (Error) t;
+                            }
+                            if (t instanceof Exception) {
+                                throw (Exception) t;
+                            }
+                            throw new RuntimeException(t);
+                        }
+                    });
+        } catch (TableNotExistException | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private void commitStagedReplaceMetadata(Identifier identifier, StagedTableReplace staged)
+            throws TableNotExistException {
         ReplaceTableRequest request =
                 new ReplaceTableRequest(
                         staged.newSchema(),
@@ -898,17 +999,36 @@ public class RESTCatalog implements Catalog {
                         staged.expectedSnapshotId(),
                         Boolean.TRUE);
         try {
-            api.replaceTable(request, identifier);
+            api.commitStagedReplace(request, identifier);
         } catch (NoSuchResourceException e) {
+            if (e.resourceType() == null) {
+                throw new UnsupportedOperationException(
+                        "REST server does not support conditional staged replaceTable.", e);
+            }
             throw new TableNotExistException(identifier);
         } catch (AlreadyExistsException e) {
             throw new ConcurrentModificationException(e.getMessage(), e);
         } catch (NotImplementedException e) {
-            throw new UnsupportedOperationException(e.getMessage());
+            throw new UnsupportedOperationException(e.getMessage(), e);
         } catch (ForbiddenException e) {
             throw new TableNoPermissionException(identifier, e);
         } catch (BadRequestException e) {
-            throw new IllegalArgumentException(e.getMessage());
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
+    }
+
+    private void rollbackStagedReplaceQuietly(
+            Identifier identifier, StagedTableReplace staged, Throwable primaryError) {
+        try {
+            api.rollbackStagedReplace(
+                    new org.apache.paimon.rest.requests.RollbackStagedReplaceRequest(
+                            staged.expectedUuid(),
+                            staged.expectedSchemaId(),
+                            staged.expectedSnapshotId(),
+                            staged.candidateTableSchema().id()),
+                    identifier);
+        } catch (Throwable rollbackError) {
+            primaryError.addSuppressed(rollbackError);
         }
     }
 

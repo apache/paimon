@@ -152,7 +152,8 @@ abstract class AbstractFileStore<T> implements FileStore<T> {
                 options.externalPathStrategy(),
                 options.externalPathWeights(),
                 options.indexFileInDataFileDir(),
-                options.globalIndexExternalPaths());
+                options.globalIndexExternalPaths(),
+                options.pathFactoryUuidPrefix());
     }
 
     @Override

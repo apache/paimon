@@ -30,6 +30,7 @@ import org.apache.paimon.fs.cache.CachingFileIO;
 import org.apache.paimon.fs.cache.LocalCacheManager;
 import org.apache.paimon.function.Function;
 import org.apache.paimon.function.FunctionChange;
+import org.apache.paimon.iceberg.IcebergCommitCallback;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
@@ -52,6 +53,7 @@ import org.apache.paimon.table.system.SystemTableLoader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.FileSystemBranchManager;
+import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.SnapshotNotExistException;
 
 import org.slf4j.Logger;
@@ -641,21 +643,98 @@ public abstract class AbstractCatalog implements Catalog {
                         candidate));
     }
 
+    /** Action executed while holding a catalog table lock. */
+    @FunctionalInterface
+    protected interface LockScopedCallable<T> {
+        T call(Lock heldLock) throws Exception;
+    }
+
+    protected <T> T runWithTableLock(
+            Identifier identifier,
+            @Nullable String tableUuid,
+            @Nullable String commitUser,
+            Options tableOptions,
+            LockScopedCallable<T> callable)
+            throws Exception {
+        try (Lock lock = createLock(identifier, tableUuid, commitUser, tableOptions)) {
+            return lock.runWithLock(() -> callable.call(lock));
+        }
+    }
+
+    @Nullable
+    protected Object beforeReplaceUnderLock(Identifier identifier, FileStoreTable currentTable)
+            throws TableNotExistException {
+        return null;
+    }
+
+    protected void syncReplacedCatalogMetadataUnderLock(
+            Identifier identifier,
+            FileStoreTable currentTable,
+            long newSchemaId,
+            @Nullable Object preReplaceCatalogState)
+            throws Exception {}
+
+    protected void rollbackReplacedCatalogMetadataUnderLock(
+            Identifier identifier,
+            FileStoreTable currentTable,
+            TableSchema preReplaceSchema,
+            @Nullable Object preReplaceCatalogState,
+            Throwable primaryError) {}
+
     @Override
     public void commitStagedReplace(Identifier identifier, StagedTableReplace staged)
             throws TableNotExistException {
+        commitStagedReplace(identifier, staged, null);
+    }
+
+    @Override
+    public void commitStagedReplace(
+            Identifier identifier,
+            StagedTableReplace staged,
+            @Nullable StagedDataPublisher dataPublisher)
+            throws TableNotExistException {
         checkNotBranch(identifier, "replaceTable");
         checkNotSystemTable(identifier, "replaceTable");
-        Table existing = getTable(identifier);
-        checkNotLakeStreamTable(existing, identifier, "replaceTable");
-        if (!(existing instanceof FileStoreTable)) {
-            throw new ConcurrentModificationException(
-                    "Table " + identifier.getFullName() + " changed type during staged replace.");
+        Options lockOptions = staged.existingTable().coreOptions().toConfiguration();
+        String lockCommitUser =
+                dataPublisher != null && dataPublisher.commitUser() != null
+                        ? dataPublisher.commitUser()
+                        : "replace-table-" + java.util.UUID.randomUUID();
+        try {
+            runWithTableLock(
+                    identifier,
+                    staged.expectedUuid(),
+                    lockCommitUser,
+                    lockOptions,
+                    heldLock -> {
+                        Table existing = getTable(identifier);
+                        checkNotLakeStreamTable(existing, identifier, "replaceTable");
+                        if (!(existing instanceof FileStoreTable)) {
+                            throw new ConcurrentModificationException(
+                                    "Table "
+                                            + identifier.getFullName()
+                                            + " changed type during staged replace.");
+                        }
+                        FileStoreTable lockedTable =
+                                ((FileStoreTable) existing).copyWithHeldLock(heldLock);
+                        verifyStagedReplacePreconditions(identifier, lockedTable, staged);
+                        Object preReplaceCatalogState =
+                                beforeReplaceUnderLock(identifier, lockedTable);
+                        lockedTable.schemaManager().validateSchema(staged.candidateTableSchema());
+                        executeStagedReplaceUnderLock(
+                                identifier,
+                                lockedTable,
+                                staged,
+                                heldLock,
+                                preReplaceCatalogState,
+                                dataPublisher);
+                        return null;
+                    });
+        } catch (TableNotExistException | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
         }
-        FileStoreTable currentTable = (FileStoreTable) existing;
-        verifyStagedReplacePreconditions(identifier, currentTable, staged);
-        currentTable.schemaManager().validateSchema(staged.candidateTableSchema());
-        commitStagedReplaceImpl(identifier, currentTable, staged);
     }
 
     protected boolean canStageReplaceInPlace(
@@ -726,35 +805,177 @@ public abstract class AbstractCatalog implements Catalog {
     protected void replaceTableImpl(
             Identifier identifier, FileStoreTable existingTable, Schema newSchema)
             throws TableNotExistException {
-        buildAndValidateReplacementSchema(existingTable, newSchema);
-        Snapshot preTruncateSnapshot = existingTable.snapshotManager().latestSnapshot();
-        truncateTable(existingTable);
+        String lockCommitUser = "replace-table-" + java.util.UUID.randomUUID();
         try {
-            appendNewSchema(existingTable, newSchema);
-        } catch (RuntimeException e) {
-            rollbackTruncateQuietly(existingTable, preTruncateSnapshot, e);
+            runWithTableLock(
+                    identifier,
+                    existingTable.uuid(),
+                    lockCommitUser,
+                    existingTable.coreOptions().toConfiguration(),
+                    heldLock -> {
+                        Table current = getTable(identifier);
+                        checkNotLakeStreamTable(current, identifier, "replaceTable");
+                        if (!(current instanceof FileStoreTable)) {
+                            throw new UnsupportedOperationException(
+                                    "Only FileStoreTable supports in-place replaceTable.");
+                        }
+                        FileStoreTable lockedTable =
+                                ((FileStoreTable) current).copyWithHeldLock(heldLock);
+                        Object preReplaceCatalogState =
+                                beforeReplaceUnderLock(identifier, lockedTable);
+                        TableSchema preReplaceSchema = lockedTable.schema();
+                        buildAndValidateReplacementSchema(lockedTable, newSchema);
+                        Snapshot preTruncateSnapshot =
+                                lockedTable.snapshotManager().latestSnapshot();
+                        String truncateCommitUser = "replace-table-" + java.util.UUID.randomUUID();
+                        Long expectedPostTruncateSnapshotId =
+                                preTruncateSnapshot == null ? null : preTruncateSnapshot.id() + 1;
+                        Long newSchemaId = null;
+                        boolean catalogSynced = false;
+                        try {
+                            if (preTruncateSnapshot != null) {
+                                truncateTableWithUser(
+                                        lockedTable, preTruncateSnapshot.id(), truncateCommitUser);
+                            }
+                            verifyPostTruncateHead(
+                                    identifier,
+                                    lockedTable,
+                                    preTruncateSnapshot,
+                                    truncateCommitUser);
+                            newSchemaId = appendNewSchema(lockedTable, newSchema);
+                            verifyPostTruncateHead(
+                                    identifier,
+                                    lockedTable,
+                                    preTruncateSnapshot,
+                                    truncateCommitUser);
+                            syncReplacedCatalogMetadataUnderLock(
+                                    identifier, lockedTable, newSchemaId, preReplaceCatalogState);
+                            catalogSynced = true;
+                        } catch (Throwable t) {
+                            RuntimeException primary =
+                                    t instanceof RuntimeException
+                                            ? (RuntimeException) t
+                                            : new RuntimeException(
+                                                    "Failed to replace table "
+                                                            + identifier.getFullName(),
+                                                    t);
+                            if (catalogSynced) {
+                                rollbackReplacedCatalogMetadataUnderLock(
+                                        identifier,
+                                        lockedTable,
+                                        preReplaceSchema,
+                                        preReplaceCatalogState,
+                                        primary);
+                            }
+                            if (newSchemaId != null) {
+                                rollbackSchemaUnderLockQuietly(
+                                        lockedTable, preReplaceSchema.id(), primary);
+                            }
+                            rollbackTruncateUnderLockQuietly(
+                                    lockedTable, preTruncateSnapshot, truncateCommitUser, primary);
+                            if (t instanceof Error) {
+                                throw (Error) t;
+                            }
+                            throw primary;
+                        }
+                        return null;
+                    });
+        } catch (TableNotExistException | RuntimeException e) {
             throw e;
         } catch (Exception e) {
-            RuntimeException wrapped = new RuntimeException(e);
-            rollbackTruncateQuietly(existingTable, preTruncateSnapshot, wrapped);
-            throw wrapped;
+            throw new RuntimeException(e);
         }
     }
 
-    protected void commitStagedReplaceImpl(
-            Identifier identifier, FileStoreTable currentTable, StagedTableReplace staged)
-            throws TableNotExistException {
+    protected void executeStagedReplaceUnderLock(
+            Identifier identifier,
+            FileStoreTable lockedTable,
+            StagedTableReplace staged,
+            Lock heldLock,
+            @Nullable Object preReplaceCatalogState,
+            @Nullable StagedDataPublisher dataPublisher)
+            throws Exception {
+        TableSchema preReplaceSchema = lockedTable.schema();
         Snapshot preTruncateSnapshot =
-                truncateTableAtExpectedSnapshot(identifier, currentTable, staged);
+                staged.expectedSnapshotId() == null
+                        ? null
+                        : lockedTable.snapshotManager().latestSnapshot();
+        String truncateCommitUser = "replace-table-" + java.util.UUID.randomUUID();
+        Long expectedPostTruncateSnapshotId =
+                staged.expectedSnapshotId() == null ? null : staged.expectedSnapshotId() + 1;
+        Long committedSchemaId = null;
+        boolean catalogSynced = false;
+        boolean dataPublishStarted = false;
         try {
-            commitExpectedSchema(identifier, currentTable, staged);
-        } catch (RuntimeException e) {
-            rollbackTruncateQuietly(currentTable, preTruncateSnapshot, e);
-            throw e;
-        } catch (Exception e) {
-            RuntimeException wrapped = new RuntimeException(e);
-            rollbackTruncateQuietly(currentTable, preTruncateSnapshot, wrapped);
-            throw wrapped;
+            truncateTableAtExpectedSnapshot(identifier, lockedTable, staged, truncateCommitUser);
+            verifyPostTruncateHead(
+                    identifier, lockedTable, preTruncateSnapshot, truncateCommitUser);
+            committedSchemaId = commitExpectedSchema(identifier, lockedTable, staged);
+            verifyPostTruncateHead(
+                    identifier, lockedTable, preTruncateSnapshot, truncateCommitUser);
+            syncReplacedCatalogMetadataUnderLock(
+                    identifier, lockedTable, committedSchemaId, preReplaceCatalogState);
+            catalogSynced = true;
+
+            if (dataPublisher != null) {
+                Table reloaded = getTable(identifier);
+                if (!(reloaded instanceof FileStoreTable)) {
+                    throw new IllegalStateException(
+                            "Expected FileStoreTable after replacing "
+                                    + identifier.getFullName()
+                                    + ", but got "
+                                    + reloaded.getClass().getName());
+                }
+                FileStoreTable replacedTable =
+                        ((FileStoreTable) reloaded).copyWithHeldLock(heldLock);
+                if (!Objects.equals(replacedTable.uuid(), staged.expectedUuid())) {
+                    throw new ConcurrentModificationException(
+                            "Table "
+                                    + identifier.getFullName()
+                                    + " was dropped or recreated concurrently during staged replace.");
+                }
+                if (replacedTable.schema().id() != committedSchemaId) {
+                    throw new ConcurrentModificationException(
+                            String.format(
+                                    "Table %s schema changed concurrently after staged replace (expected schemaId=%d, actual=%d).",
+                                    identifier.getFullName(),
+                                    committedSchemaId,
+                                    replacedTable.schema().id()));
+                }
+                verifyPostTruncateHead(
+                        identifier, replacedTable, preTruncateSnapshot, truncateCommitUser);
+                dataPublishStarted = true;
+                dataPublisher.publish(replacedTable, expectedPostTruncateSnapshotId);
+            }
+        } catch (Throwable t) {
+            boolean dataSnapshotPublished =
+                    dataPublishStarted
+                            && dataPublisher != null
+                            && hasPublishedDataSnapshotSafely(
+                                    lockedTable,
+                                    expectedPostTruncateSnapshotId,
+                                    dataPublisher.commitUser());
+            if (!dataSnapshotPublished) {
+                if (catalogSynced) {
+                    rollbackReplacedCatalogMetadataUnderLock(
+                            identifier, lockedTable, preReplaceSchema, preReplaceCatalogState, t);
+                }
+                if (committedSchemaId != null
+                        || lockedTable
+                                .schemaManager()
+                                .schemaExists(staged.candidateTableSchema().id())) {
+                    rollbackSchemaUnderLockQuietly(lockedTable, preReplaceSchema.id(), t);
+                }
+                rollbackTruncateUnderLockQuietly(
+                        lockedTable, preTruncateSnapshot, truncateCommitUser, t);
+            }
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
+            if (t instanceof Exception) {
+                throw (Exception) t;
+            }
+            throw new RuntimeException(t);
         }
     }
 
@@ -769,14 +990,14 @@ public abstract class AbstractCatalog implements Catalog {
                             "Table %s schema changed concurrently during staged replace (expected=%d, actual=%d).",
                             identifier.getFullName(), staged.expectedSchemaId(), latest.id()));
         }
-        if (staged.expectedSnapshotId() == null) {
-            Long actualSnapshotId = currentTable.snapshotManager().latestSnapshotId();
-            if (actualSnapshotId != null) {
-                throw new ConcurrentModificationException(
-                        String.format(
-                                "Table %s data changed concurrently during staged replace (expectedSnapshot=null, actualSnapshot=%s).",
-                                identifier.getFullName(), actualSnapshotId));
-            }
+        Long expectedPostTruncateId =
+                staged.expectedSnapshotId() == null ? null : staged.expectedSnapshotId() + 1;
+        Long actualSnapshotId = currentTable.snapshotManager().latestSnapshotId();
+        if (!Objects.equals(actualSnapshotId, expectedPostTruncateId)) {
+            throw new ConcurrentModificationException(
+                    String.format(
+                            "Table %s data changed concurrently during staged replace (expectedSnapshot=%s, actualSnapshot=%s).",
+                            identifier.getFullName(), expectedPostTruncateId, actualSnapshotId));
         }
         TableSchema candidate = staged.candidateTableSchema();
         if (!sm.commit(candidate)) {
@@ -785,23 +1006,17 @@ public abstract class AbstractCatalog implements Catalog {
                             + identifier.getFullName()
                             + " due to concurrent schema modification.");
         }
-        if (staged.expectedSnapshotId() == null) {
-            Long actualSnapshotId = currentTable.snapshotManager().latestSnapshotId();
-            if (actualSnapshotId != null) {
-                sm.deleteSchema(candidate.id());
-                throw new ConcurrentModificationException(
-                        String.format(
-                                "Table %s data changed concurrently during staged replace (expectedSnapshot=null, actualSnapshot=%s).",
-                                identifier.getFullName(), actualSnapshotId));
-            }
-        }
         return candidate.id();
     }
 
     @Nullable
     protected Snapshot truncateTableAtExpectedSnapshot(
-            Identifier identifier, FileStoreTable currentTable, StagedTableReplace staged) {
+            Identifier identifier,
+            FileStoreTable currentTable,
+            StagedTableReplace staged,
+            String truncateCommitUser) {
         Long expectedSnapshotId = staged.expectedSnapshotId();
+        currentTable.snapshotManager().invalidateCache();
         if (expectedSnapshotId == null) {
             Long actualSnapshotId = currentTable.snapshotManager().latestSnapshotId();
             if (actualSnapshotId != null) {
@@ -821,8 +1036,13 @@ public abstract class AbstractCatalog implements Catalog {
                             expectedSnapshotId,
                             preTruncateSnapshot == null ? null : preTruncateSnapshot.id()));
         }
-        try (TableCommitImpl commit =
-                currentTable.newCommit("replace-table-" + java.util.UUID.randomUUID())) {
+        truncateTableWithUser(currentTable, expectedSnapshotId, truncateCommitUser);
+        return preTruncateSnapshot;
+    }
+
+    private void truncateTableWithUser(
+            FileStoreTable table, long expectedSnapshotId, String truncateCommitUser) {
+        try (TableCommitImpl commit = table.newCommit(truncateCommitUser)) {
             commit.withExpectedLatestSnapshot(expectedSnapshotId);
             commit.truncateTable();
         } catch (RuntimeException e) {
@@ -830,22 +1050,117 @@ public abstract class AbstractCatalog implements Catalog {
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
-        return preTruncateSnapshot;
     }
 
-    protected void rollbackTruncateQuietly(
-            FileStoreTable table, @Nullable Snapshot preTruncateSnapshot, Throwable primaryError) {
+    protected void verifyPostTruncateHead(
+            Identifier identifier,
+            FileStoreTable table,
+            @Nullable Snapshot preTruncateSnapshot,
+            String truncateCommitUser) {
+        SnapshotManager sm = table.snapshotManager();
+        sm.invalidateCache();
+        if (preTruncateSnapshot == null) {
+            Long actualSnapshotId = sm.latestSnapshotId();
+            if (actualSnapshotId != null) {
+                throw new ConcurrentModificationException(
+                        String.format(
+                                "Table %s data changed concurrently during replaceTable (expectedSnapshot=null, actualSnapshot=%s).",
+                                identifier.getFullName(), actualSnapshotId));
+            }
+            return;
+        }
+        long expectedTruncateId = preTruncateSnapshot.id() + 1;
+        Snapshot actual = sm.latestSnapshot();
+        if (actual == null
+                || actual.id() != expectedTruncateId
+                || actual.operation() != Snapshot.Operation.TRUNCATE
+                || !Objects.equals(actual.commitUser(), truncateCommitUser)
+                || sm.snapshotExists(expectedTruncateId + 1)) {
+            throw new ConcurrentModificationException(
+                    String.format(
+                            "Table %s data changed concurrently during replaceTable (expected TRUNCATE snapshot %d, actual=%s).",
+                            identifier.getFullName(),
+                            expectedTruncateId,
+                            actual == null ? "null" : actual.id() + ":" + actual.operation()));
+        }
+    }
+
+    public static boolean hasPublishedDataSnapshotSafely(
+            FileStoreTable table, @Nullable Long preDataSnapshotId, @Nullable String commitUser) {
+        try {
+            SnapshotManager snapshotManager = table.snapshotManager();
+            snapshotManager.invalidateCache();
+            Long latestId = snapshotManager.latestSnapshotId();
+            if (latestId == null) {
+                return false;
+            }
+            long minDataSnapshotId =
+                    preDataSnapshotId == null ? Snapshot.FIRST_SNAPSHOT_ID : preDataSnapshotId + 1;
+            if (latestId < minDataSnapshotId) {
+                return false;
+            }
+            if (commitUser == null) {
+                return true;
+            }
+            return snapshotManager
+                    .latestSnapshotOfUser(commitUser, latestId, minDataSnapshotId)
+                    .isPresent();
+        } catch (Exception checkError) {
+            LOG.warn(
+                    "Failed to inspect latest snapshot after staged data publish failure for {}; assuming published to avoid rolling back committed data.",
+                    table.fullName(),
+                    checkError);
+            return true;
+        }
+    }
+
+    protected void rollbackTruncateUnderLockQuietly(
+            FileStoreTable table,
+            @Nullable Snapshot preTruncateSnapshot,
+            String truncateCommitUser,
+            Throwable primaryError) {
         if (preTruncateSnapshot == null) {
             return;
         }
         try {
-            Long latestId = table.snapshotManager().latestSnapshotId();
-            if (latestId != null && latestId == preTruncateSnapshot.id() + 1) {
-                Snapshot latest = table.snapshotManager().latestSnapshot();
-                if (latest != null && latest.operation() == Snapshot.Operation.TRUNCATE) {
-                    table.rollbackTo(preTruncateSnapshot.id());
-                }
+            SnapshotManager snapshotManager = table.snapshotManager();
+            snapshotManager.invalidateCache();
+            long truncatedId = preTruncateSnapshot.id() + 1;
+            Long latestId = snapshotManager.latestSnapshotId();
+            if (latestId == null
+                    || latestId != truncatedId
+                    || snapshotManager.snapshotExists(truncatedId + 1)) {
+                return;
             }
+            Snapshot latest = snapshotManager.latestSnapshot();
+            if (latest == null
+                    || latest.id() != truncatedId
+                    || latest.operation() != Snapshot.Operation.TRUNCATE
+                    || !Objects.equals(latest.commitUser(), truncateCommitUser)) {
+                return;
+            }
+            IcebergCommitCallback.markRetirePendingForRollback(table);
+            snapshotManager.commitLatestHint(preTruncateSnapshot.id());
+            snapshotManager.deleteSnapshot(truncatedId);
+            snapshotManager.invalidateCache();
+            IcebergCommitCallback.rollbackMetadataForTruncate(
+                    table.copyWithLatestSchema(), preTruncateSnapshot.id(), truncatedId);
+        } catch (Throwable rollbackError) {
+            primaryError.addSuppressed(rollbackError);
+        }
+    }
+
+    protected void rollbackSchemaUnderLockQuietly(
+            FileStoreTable table, long targetSchemaId, Throwable primaryError) {
+        try {
+            SnapshotManager snapshotManager = table.snapshotManager();
+            snapshotManager.invalidateCache();
+            table.schemaManager()
+                    .rollbackTo(
+                            targetSchemaId,
+                            snapshotManager,
+                            table.tagManager(),
+                            table.changelogManager());
         } catch (Throwable rollbackError) {
             primaryError.addSuppressed(rollbackError);
         }

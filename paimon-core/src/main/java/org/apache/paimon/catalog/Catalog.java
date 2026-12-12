@@ -405,10 +405,34 @@ public interface Catalog extends AutoCloseable {
     }
 
     /**
+     * Callback invoked while holding the catalog replace lock to publish staged replacement data.
+     */
+    @FunctionalInterface
+    interface StagedDataPublisher {
+        @Nullable
+        default String commitUser() {
+            return null;
+        }
+
+        void publish(
+                org.apache.paimon.table.FileStoreTable replacedTable,
+                @Nullable Long expectedPreDataSnapshotId)
+                throws Exception;
+    }
+
+    /**
      * Publish a previously prepared staged table replacement after verifying its optimistic
      * concurrency preconditions.
      */
     default void commitStagedReplace(Identifier identifier, StagedTableReplace staged)
+            throws TableNotExistException {
+        commitStagedReplace(identifier, staged, null);
+    }
+
+    default void commitStagedReplace(
+            Identifier identifier,
+            StagedTableReplace staged,
+            @javax.annotation.Nullable StagedDataPublisher dataPublisher)
             throws TableNotExistException {
         throw new UnsupportedOperationException(
                 "Catalog " + getClass().getName() + " does not support commitStagedReplace.");

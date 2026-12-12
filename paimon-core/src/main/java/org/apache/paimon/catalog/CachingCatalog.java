@@ -268,9 +268,18 @@ public class CachingCatalog extends DelegateCatalog {
     @Override
     public void commitStagedReplace(Identifier identifier, StagedTableReplace staged)
             throws TableNotExistException {
+        commitStagedReplace(identifier, staged, null);
+    }
+
+    @Override
+    public void commitStagedReplace(
+            Identifier identifier,
+            StagedTableReplace staged,
+            @Nullable StagedDataPublisher dataPublisher)
+            throws TableNotExistException {
         invalidateTable(identifier);
         try {
-            super.commitStagedReplace(identifier, staged);
+            super.commitStagedReplace(identifier, staged, dataPublisher);
         } finally {
             invalidateTable(identifier);
         }

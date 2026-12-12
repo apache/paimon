@@ -20,7 +20,6 @@ package org.apache.paimon.jdbc;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.PagedList;
-import org.apache.paimon.Snapshot;
 import org.apache.paimon.TableType;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.catalog.AbstractCatalog;
@@ -32,7 +31,6 @@ import org.apache.paimon.catalog.CatalogUtils;
 import org.apache.paimon.catalog.Database;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.catalog.PropertyChange;
-import org.apache.paimon.catalog.StagedTableReplace;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.jdbc.JdbcUtils.JdbcViewConflictException;
@@ -63,6 +61,8 @@ import org.apache.paimon.shade.guava30.com.google.common.util.concurrent.Striped
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.sql.DatabaseMetaData;
@@ -746,82 +746,72 @@ public class JdbcCatalog extends AbstractCatalog {
     }
 
     @Override
-    protected void replaceTableImpl(
-            Identifier identifier, FileStoreTable existingTable, Schema newSchema) {
-        assertMainBranch(identifier);
-        buildAndValidateReplacementSchema(existingTable, newSchema);
-        Snapshot preTruncateSnapshot = existingTable.snapshotManager().latestSnapshot();
-        truncateTable(existingTable);
-        long newSchemaId;
+    protected <T> T runWithTableLock(
+            Identifier identifier,
+            @Nullable String tableUuid,
+            @Nullable String commitUser,
+            Options tableOptions,
+            LockScopedCallable<T> callable)
+            throws Exception {
+        java.util.concurrent.locks.Lock localLock = LOCAL_LOCKS.get(lockKey(identifier));
+        localLock.lock();
         try {
-            newSchemaId = runWithLock(identifier, () -> appendNewSchema(existingTable, newSchema));
-        } catch (RuntimeException e) {
-            rollbackTruncateQuietly(existingTable, preTruncateSnapshot, e);
-            throw e;
-        } catch (Exception e) {
-            RuntimeException wrapped =
-                    new RuntimeException("Failed to replace table " + identifier.getFullName(), e);
-            rollbackTruncateQuietly(existingTable, preTruncateSnapshot, wrapped);
-            throw wrapped;
+            return super.runWithTableLock(
+                    identifier, tableUuid, commitUser, tableOptions, callable);
+        } finally {
+            localLock.unlock();
         }
-        syncReplacedTablePropertiesToJdbc(
-                identifier, existingTable, newSchemaId, preTruncateSnapshot);
+    }
+
+    @Nullable
+    @Override
+    protected Object beforeReplaceUnderLock(Identifier identifier, FileStoreTable currentTable) {
+        assertMainBranch(identifier);
+        return null;
     }
 
     @Override
-    protected void commitStagedReplaceImpl(
-            Identifier identifier, FileStoreTable currentTable, StagedTableReplace staged) {
-        assertMainBranch(identifier);
-        Snapshot preTruncateSnapshot =
-                truncateTableAtExpectedSnapshot(identifier, currentTable, staged);
-        long newSchemaId;
-        try {
-            newSchemaId =
-                    runWithLock(
-                            identifier,
-                            () -> commitExpectedSchema(identifier, currentTable, staged));
-        } catch (RuntimeException e) {
-            rollbackTruncateQuietly(currentTable, preTruncateSnapshot, e);
-            throw e;
-        } catch (Exception e) {
-            RuntimeException wrapped =
-                    new RuntimeException("Failed to replace table " + identifier.getFullName(), e);
-            rollbackTruncateQuietly(currentTable, preTruncateSnapshot, wrapped);
-            throw wrapped;
-        }
-        syncReplacedTablePropertiesToJdbc(
-                identifier, currentTable, newSchemaId, preTruncateSnapshot);
-    }
-
-    private void syncReplacedTablePropertiesToJdbc(
+    protected void syncReplacedCatalogMetadataUnderLock(
             Identifier identifier,
-            FileStoreTable table,
+            FileStoreTable currentTable,
             long newSchemaId,
-            Snapshot preTruncateSnapshot) {
+            @Nullable Object preReplaceCatalogState) {
         if (!syncTableProperties()) {
             return;
         }
-        SchemaManager schemaManager = table.schemaManager();
         try {
-            TableSchema updatedSchema = schemaManager.schema(newSchemaId);
-            execute(
-                    connections,
-                    JdbcUtils.DELETE_ALL_TABLE_PROPERTIES_SQL,
-                    catalogKey,
-                    identifier.getDatabaseName(),
-                    identifier.getTableName());
-            JdbcUtils.insertTableProperties(
+            TableSchema updatedSchema = currentTable.schemaManager().schema(newSchemaId);
+            JdbcUtils.replaceTableProperties(
                     connections,
                     catalogKey,
                     identifier.getDatabaseName(),
                     identifier.getTableName(),
                     collectTableProperties(updatedSchema));
         } catch (Exception e) {
-            schemaManager.deleteSchema(newSchemaId);
-            RuntimeException wrapped =
-                    new RuntimeException("Failed to replace table " + identifier.getFullName(), e);
-            rollbackTruncateQuietly(table, preTruncateSnapshot, wrapped);
-            throw wrapped;
+            throw new RuntimeException("Failed to replace table " + identifier.getFullName(), e);
+        }
+    }
+
+    @Override
+    protected void rollbackReplacedCatalogMetadataUnderLock(
+            Identifier identifier,
+            FileStoreTable currentTable,
+            TableSchema preReplaceSchema,
+            @Nullable Object preReplaceCatalogState,
+            Throwable primaryError) {
+        if (!syncTableProperties()) {
+            return;
+        }
+        try {
+            TableSchema onDiskSchema = currentTable.schemaManager().schema(preReplaceSchema.id());
+            JdbcUtils.replaceTableProperties(
+                    connections,
+                    catalogKey,
+                    identifier.getDatabaseName(),
+                    identifier.getTableName(),
+                    collectTableProperties(onDiskSchema));
+        } catch (Throwable rollbackError) {
+            primaryError.addSuppressed(rollbackError);
         }
     }
 

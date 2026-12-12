@@ -1640,13 +1640,16 @@ public class JdbcCatalogTest extends CatalogTestBase {
         org.apache.paimon.catalog.StagedTableReplace staged =
                 syncCatalog.prepareStagedReplace(identifier, newSchema).get();
 
-        assertThat(fetchTableProperties(syncCatalog, "sync_rollback_db", "t")).isNotEmpty();
+        Map<String, String> initialProps =
+                fetchTableProperties(syncCatalog, "sync_rollback_db", "t");
+        assertThat(initialProps).isNotEmpty();
 
-        // Break JDBC property sync with a SQLite trigger so insertTableProperties fails after
-        // schema-1 & TRUNCATE
+        // Break JDBC property sync on INSERT (after DELETE has already run inside
+        // replaceTableProperties) to verify single-transaction property rollback as well as
+        // schema-1 & TRUNCATE rollback.
         JdbcUtils.execute(
                 syncCatalog.getConnections(),
-                "CREATE TRIGGER fail_prop_sync BEFORE DELETE ON "
+                "CREATE TRIGGER fail_prop_sync BEFORE INSERT ON "
                         + JdbcUtils.TABLE_PROPERTIES_TABLE_NAME
                         + " BEGIN SELECT RAISE(ABORT, 'simulated property sync failure'); END");
 
@@ -1654,10 +1657,37 @@ public class JdbcCatalogTest extends CatalogTestBase {
                 .isInstanceOf(RuntimeException.class)
                 .hasStackTraceContaining("simulated property sync failure");
 
+        assertThat(fetchTableProperties(syncCatalog, "sync_rollback_db", "t"))
+                .isEqualTo(initialProps);
+
         FileStoreTable afterFailure = (FileStoreTable) syncCatalog.getTable(identifier);
         assertThat(afterFailure.schema().id()).isEqualTo(0L);
         assertThat(afterFailure.snapshotManager().latestSnapshotId()).isEqualTo(1L);
         assertThat(read(afterFailure, null, null, null, null))
+                .extracting(row -> row.getInt(0))
+                .containsExactly(7);
+
+        // Also verify rollback compensation when StagedDataPublisher fails after JDBC metadata
+        // sync has already committed under the table lock.
+        JdbcUtils.execute(syncCatalog.getConnections(), "DROP TRIGGER fail_prop_sync");
+        assertThatThrownBy(
+                        () ->
+                                syncCatalog.commitStagedReplace(
+                                        identifier,
+                                        staged,
+                                        (targetTable, expectedSnap) -> {
+                                            throw new RuntimeException(
+                                                    "simulated staged data publish failure");
+                                        }))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("simulated staged data publish failure");
+
+        assertThat(fetchTableProperties(syncCatalog, "sync_rollback_db", "t"))
+                .isEqualTo(initialProps);
+        FileStoreTable afterPublishFailure = (FileStoreTable) syncCatalog.getTable(identifier);
+        assertThat(afterPublishFailure.schema().id()).isEqualTo(0L);
+        assertThat(afterPublishFailure.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+        assertThat(read(afterPublishFailure, null, null, null, null))
                 .extracting(row -> row.getInt(0))
                 .containsExactly(7);
     }

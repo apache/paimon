@@ -78,7 +78,6 @@ import org.apache.paimon.rest.requests.ListPartitionsByNamesRequest;
 import org.apache.paimon.rest.requests.MarkDonePartitionsRequest;
 import org.apache.paimon.rest.requests.PolicyRequest;
 import org.apache.paimon.rest.requests.RenameTableRequest;
-import org.apache.paimon.rest.requests.ReplaceTableRequest;
 import org.apache.paimon.rest.requests.ResetConsumerRequest;
 import org.apache.paimon.rest.requests.RevokePermissionRequest;
 import org.apache.paimon.rest.requests.RollbackSchemaRequest;
@@ -231,13 +230,13 @@ public class RESTCatalogServer {
     private final String permissionUri;
 
     private final CatalogContext catalogContext;
-    private final RESTFileSystemCatalog catalog;
+    final RESTFileSystemCatalog catalog;
     private final MockWebServer server;
 
     private final Map<String, Database> databaseStore = new ConcurrentHashMap<>();
-    private final Map<String, TableMetadata> tableMetadataStore = new ConcurrentHashMap<>();
-    private final RESTPermissionStore permissionStore = new RESTPermissionStore();
-    private final Map<PolicyKey, DataPolicy> policyStore = new ConcurrentHashMap<>();
+    final Map<String, TableMetadata> tableMetadataStore = new ConcurrentHashMap<>();
+    final RESTPermissionStore permissionStore = new RESTPermissionStore();
+    final Map<PolicyKey, DataPolicy> policyStore = new ConcurrentHashMap<>();
     private final Map<String, Object> tablePolicyLocks = new ConcurrentHashMap<>();
     private final Map<String, Object> databaseLifecycleLocks = new ConcurrentHashMap<>();
     private final TableLifecycleLocks tableLifecycleLocks = new TableLifecycleLocks();
@@ -252,10 +251,10 @@ public class RESTCatalogServer {
     private final Queue<ListPartitionsResponse> scriptedListPartitionsByFilterResponses =
             new ConcurrentLinkedQueue<>();
 
-    private final Map<String, List<Partition>> tablePartitionsStore = new ConcurrentHashMap<>();
+    final Map<String, List<Partition>> tablePartitionsStore = new ConcurrentHashMap<>();
     private final Map<String, View> viewStore = new ConcurrentHashMap<>();
-    private final Map<String, TableSnapshot> tableLatestSnapshotStore = new HashMap<>();
-    private final Map<String, TableSnapshot> tableWithSnapshotId2SnapshotStore = new HashMap<>();
+    final Map<String, TableSnapshot> tableLatestSnapshotStore = new HashMap<>();
+    final Map<String, TableSnapshot> tableWithSnapshotId2SnapshotStore = new HashMap<>();
     private final List<String> noPermissionDatabases = new ArrayList<>();
     private final List<String> noPermissionTables = new ArrayList<>();
     private final List<String> noPermissionViews = new ArrayList<>();
@@ -277,6 +276,8 @@ public class RESTCatalogServer {
     private volatile boolean partitionListingSupported = true;
     private volatile boolean partitionOptionsCreateSupported = true;
     private volatile boolean schemaEndpointsSupported = true;
+    private volatile boolean stagedReplaceSupported = true;
+    final Map<String, List<Partition>> previousReplacedPartitionsStore = new ConcurrentHashMap<>();
 
     public RESTCatalogServer(
             String dataPath, AuthProvider authProvider, ConfigResponse config, String warehouse) {
@@ -358,6 +359,10 @@ public class RESTCatalogServer {
 
     public void setSchemaEndpointsSupported(boolean schemaEndpointsSupported) {
         this.schemaEndpointsSupported = schemaEndpointsSupported;
+    }
+
+    public void setStagedReplaceSupported(boolean stagedReplaceSupported) {
+        this.stagedReplaceSupported = stagedReplaceSupported;
     }
 
     public void clearReceivedListPartitionsByFilterRequests() {
@@ -472,7 +477,17 @@ public class RESTCatalogServer {
                             && request.getRequestUrl()
                                     .queryParameter(WAREHOUSE.key())
                                     .equals(warehouse)) {
-                        return mockResponse(configResponse, 200);
+                        Map<String, String> effectiveDefaults =
+                                new HashMap<>(configResponse.getDefaults());
+                        if (stagedReplaceSupported) {
+                            effectiveDefaults.putIfAbsent(
+                                    RESTCatalogInternalOptions.STAGED_REPLACE_SUPPORTED.key(),
+                                    "true");
+                        }
+                        return mockResponse(
+                                new ConfigResponse(
+                                        effectiveDefaults, configResponse.getOverrides()),
+                                200);
                     } else if (permissionUri.equals(resourcePath)
                             || request.getPath().startsWith(permissionUri + "/")) {
                         return permissionsApiHandler(
@@ -588,6 +603,14 @@ public class RESTCatalogServer {
                                 resources.length == 4
                                         && ResourcePaths.TABLES.equals(resources[1])
                                         && "replace".equals(resources[3]);
+                        boolean isStagedReplaceTable =
+                                resources.length == 4
+                                        && ResourcePaths.TABLES.equals(resources[1])
+                                        && "staged-replace".equals(resources[3]);
+                        boolean isRollbackStagedReplaceTable =
+                                resources.length == 4
+                                        && ResourcePaths.TABLES.equals(resources[1])
+                                        && "staged-replace-rollback".equals(resources[3]);
                         boolean isPartitions =
                                 resources.length == 4
                                         && ResourcePaths.TABLES.equals(resources[1])
@@ -634,6 +657,10 @@ public class RESTCatalogServer {
                                         ? Identifier.create(
                                                 databaseName, RESTUtil.decodeString(resources[2]))
                                         : null;
+                        if ((isStagedReplaceTable || isRollbackStagedReplaceTable)
+                                && !stagedReplaceSupported) {
+                            return new MockResponse().setResponseCode(404);
+                        }
                         if (identifier != null && ResourcePaths.TABLES.equals(resources[1])) {
                             if (!identifier.isSystemTable()
                                     && !tableMetadataStore.containsKey(identifier.getFullName())) {
@@ -757,8 +784,20 @@ public class RESTCatalogServer {
                             }
                         } else if (isRollbackSchema) {
                             return rollbackSchemaHandle(identifier, restAuthParameter.data());
-                        } else if (isReplaceTable) {
-                            return replaceTableHandle(identifier, restAuthParameter.data());
+                        } else if (isReplaceTable || isStagedReplaceTable) {
+                            synchronized (tableLifecycleLocks.lock(identifier.getFullName())) {
+                                return RESTCatalogServerReplaceUtil.handleReplace(
+                                        RESTCatalogServer.this,
+                                        identifier,
+                                        restAuthParameter.data());
+                            }
+                        } else if (isRollbackStagedReplaceTable) {
+                            synchronized (tableLifecycleLocks.lock(identifier.getFullName())) {
+                                return RESTCatalogServerReplaceUtil.handleRollbackStagedReplace(
+                                        RESTCatalogServer.this,
+                                        identifier,
+                                        restAuthParameter.data());
+                            }
                         } else if (isTable) {
                             return tableHandle(
                                     restAuthParameter.method(),
@@ -1986,7 +2025,7 @@ public class RESTCatalogServer {
         return tables;
     }
 
-    private boolean isFormatTable(Schema schema) {
+    boolean isFormatTable(Schema schema) {
         return Options.fromMap(schema.options()).get(TYPE) == FORMAT_TABLE;
     }
 
@@ -2080,70 +2119,6 @@ public class RESTCatalogServer {
             default:
                 return new MockResponse().setResponseCode(404);
         }
-    }
-
-    private MockResponse replaceTableHandle(Identifier identifier, String data) throws Exception {
-        ReplaceTableRequest requestBody = parseRequest(data, ReplaceTableRequest.class);
-        Schema newSchema = requestBody.getSchema();
-        TableMetadata tableMetadata = tableMetadataStore.get(identifier.getFullName());
-        if (tableMetadata == null) {
-            ErrorResponse conflict =
-                    RESTCatalogServerReplaceUtil.checkPreconditions(
-                            identifier, requestBody, null, null, catalog);
-            return mockResponse(conflict, 409);
-        }
-        synchronized (policyLock(tableMetadata.uuid())) {
-            TableMetadata current = tableMetadataStore.get(identifier.getFullName());
-            ErrorResponse conflict =
-                    RESTCatalogServerReplaceUtil.checkPreconditions(
-                            identifier, requestBody, tableMetadata, current, catalog);
-            if (conflict != null) {
-                return mockResponse(conflict, 409);
-            }
-            TableSchema replacementSchema =
-                    createTableMetadata(
-                                    identifier,
-                                    current.schema().id() + 1,
-                                    newSchema,
-                                    current.uuid(),
-                                    current.isExternal())
-                            .schema();
-            validatePoliciesForSchema(identifier, current.uuid(), replacementSchema, policyStore);
-            validatePermissionsForSchema(
-                    identifier, current.schema(), replacementSchema, permissionStore);
-            if (isFormatTable(current.schema().toSchema()) || isFormatTable(newSchema)) {
-                throw new UnsupportedOperationException(
-                        "replaceTable does not support format tables.");
-            }
-            ErrorResponse commitConflict =
-                    RESTCatalogServerReplaceUtil.executeReplace(
-                            catalog,
-                            identifier,
-                            current,
-                            newSchema,
-                            replacementSchema,
-                            requestBody);
-            if (commitConflict != null) {
-                return mockResponse(commitConflict, 409);
-            }
-            TableSchema replacedSchema = catalog.loadTableSchema(identifier);
-            permissionStore.evolveTableColumns(identifier, current.schema(), replacedSchema);
-            TableMetadata newTableMetadata =
-                    createTableMetadata(
-                            identifier, replacedSchema, current.uuid(), current.isExternal());
-            tableMetadataStore.put(identifier.getFullName(), newTableMetadata);
-            FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
-            Snapshot truncateSnapshot = table.snapshotManager().latestSnapshot();
-            if (truncateSnapshot != null) {
-                tableLatestSnapshotStore.put(
-                        identifier.getFullName(),
-                        new TableSnapshot(truncateSnapshot, 0L, 0L, 0L, 0L));
-            } else {
-                tableLatestSnapshotStore.remove(identifier.getFullName());
-            }
-            tablePartitionsStore.remove(identifier.getFullName());
-        }
-        return new MockResponse().setResponseCode(200);
     }
 
     private MockResponse renameTableHandle(String data) throws Exception {
@@ -3259,7 +3234,7 @@ public class RESTCatalogServer {
         }
     }
 
-    private String geTableFullNameWithSnapshotId(Identifier identifier, long snapshotId) {
+    String geTableFullNameWithSnapshotId(Identifier identifier, long snapshotId) {
         return String.format("%s-%d", identifier.getFullName(), snapshotId);
     }
 
@@ -3443,7 +3418,7 @@ public class RESTCatalogServer {
         }
     }
 
-    private MockResponse mockResponse(RESTResponse response, int httpCode) {
+    MockResponse mockResponse(RESTResponse response, int httpCode) {
         try {
             return new MockResponse()
                     .setResponseCode(httpCode)
@@ -3454,13 +3429,13 @@ public class RESTCatalogServer {
         }
     }
 
-    private TableMetadata createTableMetadata(
+    TableMetadata createTableMetadata(
             Identifier identifier, long schemaId, Schema schema, String uuid, boolean isExternal) {
         return createTableMetadata(
                 identifier, TableSchema.create(schemaId, schema), uuid, isExternal);
     }
 
-    private TableMetadata createTableMetadata(
+    TableMetadata createTableMetadata(
             Identifier identifier, TableSchema schema, String uuid, boolean isExternal) {
         Map<String, String> options = new HashMap<>(schema.options());
         Path path =
@@ -3891,7 +3866,7 @@ public class RESTCatalogServer {
                 Identifier.create(resource.getDatabase(), resource.getTable()).getFullName());
     }
 
-    private Object policyLock(String tableUuid) {
+    Object policyLock(String tableUuid) {
         return tablePolicyLocks.computeIfAbsent(tableUuid, ignored -> new Object());
     }
 

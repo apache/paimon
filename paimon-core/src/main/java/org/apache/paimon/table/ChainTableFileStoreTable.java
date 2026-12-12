@@ -150,6 +150,11 @@ public class ChainTableFileStoreTable extends FallbackReadFileStoreTable {
     }
 
     @Override
+    public FileStoreTable copyWithHeldLock(org.apache.paimon.operation.Lock heldLock) {
+        return new ChainTableFileStoreTable(wrapped.copyWithHeldLock(heldLock), other());
+    }
+
+    @Override
     public FileStoreTable switchToBranch(String branchName) {
         return new ChainTableFileStoreTable(switchWrappedToBranch(branchName), other());
     }

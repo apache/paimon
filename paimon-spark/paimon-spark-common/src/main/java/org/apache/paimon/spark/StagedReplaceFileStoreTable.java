@@ -129,6 +129,7 @@ public final class StagedReplaceFileStoreTable extends DelegatedFileStoreTable {
         stagingOptions.put(
                 CoreOptions.CHANGELOG_FILE_PREFIX.key(),
                 baseOptions.changelogFilePrefix() + "rtas-" + stageId + "-");
+        stagingOptions.put(CoreOptions.PATH_FACTORY_UUID_PREFIX.key(), "rtas-" + stageId + "-");
         return stagingOptions;
     }
 
@@ -200,6 +201,11 @@ public final class StagedReplaceFileStoreTable extends DelegatedFileStoreTable {
         List<Path> externalPaths = wrapped.store().pathFactory().getExternalPaths();
         if (externalPaths != null) {
             roots.addAll(externalPaths);
+        }
+        List<Path> globalIndexExternalPaths =
+                wrapped.store().pathFactory().getGlobalIndexExternalPaths();
+        if (globalIndexExternalPaths != null) {
+            roots.addAll(globalIndexExternalPaths);
         }
         FileIO io = wrapped.fileIO();
         for (Path root : roots) {
@@ -302,6 +308,9 @@ public final class StagedReplaceFileStoreTable extends DelegatedFileStoreTable {
         wrappedOverrides.put(
                 CoreOptions.CHANGELOG_FILE_PREFIX.key(),
                 stagedOpts.get(CoreOptions.CHANGELOG_FILE_PREFIX.key()));
+        wrappedOverrides.put(
+                CoreOptions.PATH_FACTORY_UUID_PREFIX.key(),
+                stagedOpts.get(CoreOptions.PATH_FACTORY_UUID_PREFIX.key()));
 
         FileStoreTable copiedWrapped = wrapped.copy(wrappedOverrides);
         copiedWrapped = attachUserSchemaIfNeeded(copiedWrapped, updatedUserSchema);
@@ -326,6 +335,9 @@ public final class StagedReplaceFileStoreTable extends DelegatedFileStoreTable {
         wrappedOverrides.put(
                 CoreOptions.CHANGELOG_FILE_PREFIX.key(),
                 stagedOpts.get(CoreOptions.CHANGELOG_FILE_PREFIX.key()));
+        wrappedOverrides.put(
+                CoreOptions.PATH_FACTORY_UUID_PREFIX.key(),
+                stagedOpts.get(CoreOptions.PATH_FACTORY_UUID_PREFIX.key()));
 
         FileStoreTable copiedWrapped = wrapped.copyWithoutTimeTravel(wrappedOverrides);
         copiedWrapped = attachUserSchemaIfNeeded(copiedWrapped, updatedUserSchema);

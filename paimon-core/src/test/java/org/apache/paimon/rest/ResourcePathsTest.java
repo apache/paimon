@@ -71,4 +71,18 @@ public class ResourcePathsTest {
                 "/v1/catalog%2Fid/databases/sales+db/tables/orders%2Fall/policies/drop",
                 paths.dropPolicy(table));
     }
+
+    @Test
+    public void testReplaceAndStagedReplaceTablePaths() {
+        ResourcePaths paths = new ResourcePaths("paimon");
+        assertEquals(
+                "/v1/paimon/databases/test_db/tables/test_table/replace",
+                paths.replaceTable("test_db", "test_table"));
+        assertEquals(
+                "/v1/paimon/databases/test_db/tables/test_table/staged-replace",
+                paths.stagedReplaceTable("test_db", "test_table"));
+        assertEquals(
+                "/v1/paimon/databases/test_db/tables/test_table/staged-replace-rollback",
+                paths.rollbackStagedReplaceTable("test_db", "test_table"));
+    }
 }

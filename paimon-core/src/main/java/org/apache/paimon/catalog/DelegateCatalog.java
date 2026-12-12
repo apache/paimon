@@ -213,11 +213,20 @@ public abstract class DelegateCatalog implements Catalog {
     @Override
     public void commitStagedReplace(Identifier identifier, StagedTableReplace staged)
             throws TableNotExistException {
+        commitStagedReplace(identifier, staged, null);
+    }
+
+    @Override
+    public void commitStagedReplace(
+            Identifier identifier,
+            StagedTableReplace staged,
+            @Nullable StagedDataPublisher dataPublisher)
+            throws TableNotExistException {
         if (!supportsStagedReplace()) {
             throw new UnsupportedOperationException(
                     getClass().getName() + " does not support staged replaceTable.");
         }
-        wrapped.commitStagedReplace(identifier, staged);
+        wrapped.commitStagedReplace(identifier, staged, dataPublisher);
     }
 
     @Override

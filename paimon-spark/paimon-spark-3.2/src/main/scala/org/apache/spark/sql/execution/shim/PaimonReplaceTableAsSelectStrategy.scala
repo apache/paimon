@@ -26,7 +26,7 @@ import org.apache.paimon.spark.write.PaimonWriteOptions
 import org.apache.spark.sql.{SparkSession, Strategy}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, ReplaceTable, ReplaceTableAsSelect}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, TableCatalog}
-import org.apache.spark.sql.execution.PaimonTableAsSelectHelper.{canStageReplace, checkNonAtomicSelfReference, makeQualifiedDBObjectPath, pinSnapshotInQuery, supportsCatalog}
+import org.apache.spark.sql.execution.PaimonTableAsSelectHelper.{canStageReplace, checkNonAtomicSelfReference, isV1SaveAsTableOverwrite, makeQualifiedDBObjectPath, pinSnapshotInQuery, rewriteToOverwrite, splitTableAndWriteOptions, supportsCatalog}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.v2.{AtomicReplaceTableAsSelectExec, AtomicReplaceTableExec, DataSourceV2Strategy, PaimonTableAsSelectWriteExec, ReplaceTableAsSelectExec, ReplaceTableExec}
 
@@ -43,12 +43,21 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession) extends Strat
             parts,
             query,
             props,
-            writeOptions,
+            options,
             orCreate) if supportsCatalog(catalog, props.get(TableCatalog.PROP_PROVIDER).orNull) =>
-        val qualifiedProps = props.get(TableCatalog.PROP_LOCATION) match {
+        if (isV1SaveAsTableOverwrite) {
+          val overwrite = rewriteToOverwrite(spark, catalog, ident, query, options)
+          if (overwrite.isDefined) {
+            val qe = spark.sessionState.executePlan(overwrite.get)
+            return qe.sparkPlan :: Nil
+          }
+        }
+        val (tableOptions, writeOptions) = splitTableAndWriteOptions(options)
+        val mergedProps = props ++ tableOptions
+        val qualifiedProps = mergedProps.get(TableCatalog.PROP_LOCATION) match {
           case Some(loc) =>
-            props.updated(TableCatalog.PROP_LOCATION, makeQualifiedDBObjectPath(spark, loc))
-          case None => props
+            mergedProps.updated(TableCatalog.PROP_LOCATION, makeQualifiedDBObjectPath(spark, loc))
+          case None => mergedProps
         }
         val properties = CatalogV2Util.withDefaultOwnership(qualifiedProps)
         val providerOpt = properties.get(TableCatalog.PROP_PROVIDER)
@@ -62,12 +71,14 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession) extends Strat
           case _ =>
         }
         val stageable = canStageReplace(
+          spark,
           catalog,
           ident,
           providerOpt,
           properties,
           properties.get(TableCatalog.PROP_LOCATION),
-          parts)
+          parts,
+          query.output.map(_.name))
         if (!stageable) {
           checkNonAtomicSelfReference(catalog, ident, query)
         }
@@ -110,7 +121,7 @@ case class PaimonReplaceTableStrategy(spark: SparkSession) extends Strategy {
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
     plan match {
-      case ReplaceTable(catalog: SparkBaseCatalog, ident, columns, parts, props, orCreate)
+      case replace @ ReplaceTable(catalog: SparkBaseCatalog, ident, columns, parts, props, orCreate)
           if supportsCatalog(catalog, props.get(TableCatalog.PROP_PROVIDER).orNull) =>
         val qualifiedProps = props.get(TableCatalog.PROP_LOCATION) match {
           case Some(loc) =>
@@ -119,12 +130,15 @@ case class PaimonReplaceTableStrategy(spark: SparkSession) extends Strategy {
         }
         val properties = CatalogV2Util.withDefaultOwnership(qualifiedProps)
         val stageable = canStageReplace(
+          spark,
           catalog,
           ident,
           properties.get(TableCatalog.PROP_PROVIDER),
           properties,
           properties.get(TableCatalog.PROP_LOCATION),
-          parts)
+          parts,
+          replace.tableSchema.fieldNames.toSeq
+        )
         val updatedPlan = ReplaceTable(catalog, ident, columns, parts, qualifiedProps, orCreate)
         if (!stageable) {
           return new DataSourceV2Strategy(spark)

@@ -222,4 +222,95 @@ class ReplaceTableWithRestCatalogTest extends PaimonSparkTestWithRestCatalogBase
         Seq((1L, "old"), (77L, "concurrent_rest")).toDF())
     }
   }
+
+  test(
+    "Replace table with REST catalog: server without staged-replace capability falls back to non-atomic RTAS") {
+    assume(gteqSpark3_4)
+    restCatalogServer.setStagedReplaceSupported(false)
+    try {
+      withSparkSQLConf(
+        "spark.sql.catalog.legacy_rest" -> classOf[org.apache.paimon.spark.SparkCatalog].getName,
+        "spark.sql.catalog.legacy_rest.metastore" -> org.apache.paimon.rest.RESTCatalogFactory.IDENTIFIER,
+        "spark.sql.catalog.legacy_rest.uri" -> spark.conf.get("spark.sql.catalog.paimon.uri"),
+        "spark.sql.catalog.legacy_rest.token" -> spark.conf.get("spark.sql.catalog.paimon.token"),
+        "spark.sql.catalog.legacy_rest.warehouse" -> warehouse,
+        "spark.sql.catalog.legacy_rest.token.provider" -> spark.conf.get(
+          "spark.sql.catalog.paimon.token.provider")
+      ) {
+        sql("CREATE DATABASE IF NOT EXISTS legacy_rest.legacy_db")
+        try {
+          sql("""
+                |CREATE TABLE legacy_rest.legacy_db.t (id BIGINT, data STRING)
+                |TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '2')
+                |""".stripMargin)
+          sql("INSERT INTO legacy_rest.legacy_db.t VALUES (1, 'old')")
+
+          val legacySparkCatalog = spark.sessionState.catalogManager
+            .catalog("legacy_rest")
+            .asInstanceOf[org.apache.paimon.spark.catalog.SparkBaseCatalog]
+          Assertions.assertFalse(legacySparkCatalog.paimonCatalog().supportsStagedReplace())
+          val ident = org.apache.spark.sql.connector.catalog.Identifier.of(Array("legacy_db"), "t")
+          Assertions.assertFalse(
+            org.apache.spark.sql.execution.PaimonTableAsSelectHelper
+              .canStageReplace(legacySparkCatalog, ident, None, Map.empty, None, Seq.empty))
+
+          sql("""
+                |REPLACE TABLE legacy_rest.legacy_db.t
+                |TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '3')
+                |AS SELECT 10L AS id, 'fallback_ok' AS data
+                |""".stripMargin)
+          checkAnswer(
+            sql("SELECT * FROM legacy_rest.legacy_db.t"),
+            Seq((10L, "fallback_ok")).toDF())
+        } finally {
+          sql("DROP TABLE IF EXISTS legacy_rest.legacy_db.t")
+          sql("DROP DATABASE IF EXISTS legacy_rest.legacy_db")
+        }
+      }
+    } finally {
+      restCatalogServer.setStagedReplaceSupported(true)
+    }
+  }
+
+  test("Replace table with REST catalog: data publish failure rolls back server replace") {
+    assume(gteqSpark3_4)
+    withTable("t") {
+      sql("""
+            |CREATE TABLE t (id BIGINT, data STRING)
+            |TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '2')
+            |""".stripMargin)
+      sql("INSERT INTO t VALUES (1, 'old')")
+      val oldSnapshotId = loadTable("t").snapshotManager().latestSnapshotId()
+
+      val restSparkCatalog = spark.sessionState.catalogManager.currentCatalog
+        .asInstanceOf[org.apache.paimon.spark.catalog.SparkBaseCatalog]
+      val paimonIdent = org.apache.paimon.catalog.Identifier
+        .create(spark.sessionState.catalogManager.currentNamespace.head, "t")
+      val newSchema = org.apache.paimon.schema.Schema
+        .newBuilder()
+        .column("id", org.apache.paimon.types.DataTypes.BIGINT())
+        .column("extra", org.apache.paimon.types.DataTypes.STRING())
+        .primaryKey("id")
+        .option("bucket", "4")
+        .build()
+      val staged =
+        restSparkCatalog.paimonCatalog().prepareStagedReplace(paimonIdent, newSchema).get()
+
+      val ex = intercept[RuntimeException] {
+        restSparkCatalog
+          .paimonCatalog()
+          .commitStagedReplace(
+            paimonIdent,
+            staged,
+            (_, _) => throw new RuntimeException("simulated rest data publish failure"))
+      }
+      Assertions.assertTrue(ex.getMessage.contains("simulated rest data publish failure"))
+
+      val after = loadTable("t")
+      Assertions.assertEquals(0L, after.schema().id())
+      Assertions.assertEquals("2", after.options().get("bucket"))
+      Assertions.assertEquals(oldSnapshotId, after.snapshotManager().latestSnapshotId())
+      checkAnswer(sql("SELECT * FROM t"), Seq((1L, "old")).toDF())
+    }
+  }
 }

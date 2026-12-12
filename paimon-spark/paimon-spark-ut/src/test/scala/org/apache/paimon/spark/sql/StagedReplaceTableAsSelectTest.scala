@@ -26,7 +26,8 @@ import org.apache.paimon.schema.SchemaChange
 import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog}
 import org.apache.paimon.table.FileStoreTable
 
-import org.apache.spark.sql.Row
+import org.apache.spark.TaskContext
+import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.PaimonTableAsSelectHelper
@@ -43,11 +44,37 @@ import scala.collection.JavaConverters._
 
 object StagedReplaceTestHooks {
   @volatile var task0FinishedLatch: CountDownLatch = new CountDownLatch(1)
+  @volatile var stagedTableRoot: Path = _
+  val task0ListenerRegistered = new AtomicBoolean(false)
+  val observedStagedFilesBeforeFailure = new AtomicBoolean(false)
+  val observedSidecarFilesBeforeFailure = new AtomicBoolean(false)
   val sideEffectTriggered = new AtomicBoolean(false)
   @volatile var sideEffectAction: () => Unit = () => ()
 
-  def resetLatch(): Unit = {
+  def resetLatch(tableRoot: Path = null): Unit = {
     task0FinishedLatch = new CountDownLatch(1)
+    stagedTableRoot = tableRoot
+    task0ListenerRegistered.set(false)
+    observedStagedFilesBeforeFailure.set(false)
+    observedSidecarFilesBeforeFailure.set(false)
+  }
+
+  def recordStagedFilesIfPresent(): Unit = {
+    val root = stagedTableRoot
+    if (root != null && Files.exists(root)) {
+      val stream = Files.walk(root)
+      try {
+        val names = stream.iterator().asScala.map(_.getFileName.toString).toSeq
+        if (names.exists(_.contains("rtas-"))) {
+          observedStagedFilesBeforeFailure.set(true)
+        }
+        if (names.exists(n => n.startsWith("data-rtas-") && n.endsWith(".index"))) {
+          observedSidecarFilesBeforeFailure.set(true)
+        }
+      } finally {
+        stream.close()
+      }
+    }
   }
 
   def resetSideEffect(action: () => Unit): Unit = {
@@ -81,7 +108,28 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
     LocalFileIO.create().toFile(table.location()).toPath
   }
 
-  private def assertNoStagedArtifacts(tableRoot: Path, expectedMaxSchemaId: Long): Unit = {
+  private def snapshotRelativeFiles(tableRoot: Path): Set[String] = {
+    if (!Files.exists(tableRoot)) {
+      return Set.empty
+    }
+    val stream = Files.walk(tableRoot)
+    try {
+      stream
+        .iterator()
+        .asScala
+        .filter(Files.isRegularFile(_))
+        .filterNot(_.getFileName.toString.endsWith(".crc"))
+        .map(p => tableRoot.relativize(p).toString.replace("\\", "/"))
+        .toSet
+    } finally {
+      stream.close()
+    }
+  }
+
+  private def assertNoStagedArtifacts(
+      tableRoot: Path,
+      expectedMaxSchemaId: Long,
+      expectedFilesOpt: Option[Set[String]] = None): Unit = {
     val stream = Files.walk(tableRoot)
     try {
       val paths = stream.iterator().asScala.toSeq
@@ -112,6 +160,16 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
     } finally {
       stream.close()
     }
+
+    expectedFilesOpt.foreach {
+      expectedFiles =>
+        val actualFiles = snapshotRelativeFiles(tableRoot)
+        val extraFiles = actualFiles -- expectedFiles
+        Assertions.assertTrue(
+          extraFiles.isEmpty,
+          s"Found unexpected files remaining under $tableRoot: ${extraFiles.toSeq.sorted.mkString(", ")}"
+        )
+    }
   }
 
   private def hasExceptionContaining(err: Throwable, snippet: String): Boolean = {
@@ -136,6 +194,18 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
     false
   }
 
+  private def readVersionAsOf(tableName: String, snapshotId: Long, cols: String*): DataFrame = {
+    if (gteqSpark3_3) {
+      val projection = if (cols.isEmpty) "*" else cols.mkString(", ")
+      sql(s"SELECT $projection FROM $tableName VERSION AS OF $snapshotId")
+    } else {
+      val location = loadTable(tableName).location().toString
+      val df =
+        spark.read.format("paimon").option("scan.snapshot-id", snapshotId.toString).load(location)
+      if (cols.isEmpty) df else df.select(cols.head, cols.tail: _*)
+    }
+  }
+
   test("Staged RTAS: mid-write task failure preserves live table and cleans up staged files") {
     val tableSpecs = Seq(
       ("append", "'bucket' = '-1'", "'bucket' = '-1'"),
@@ -146,7 +216,7 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
         "'primary-key' = 'id', 'bucket' = '-1'")
     )
 
-    for (useV2Write <- Seq("true", "false"); (_, createProps, replaceProps) <- tableSpecs) {
+    for (useV2Write <- Seq("true", "false"); (specName, createProps, replaceProps) <- tableSpecs) {
       withSparkSQLConf("spark.paimon.write.use-v2-write" -> useV2Write) {
         withTable("t") {
           sql(s"CREATE TABLE t (id INT, data STRING) TBLPROPERTIES ($createProps)")
@@ -156,15 +226,22 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
           val oldSchemaId = beforeTable.schema().id()
           val oldSnapshotId = beforeTable.snapshotManager().latestSnapshotId()
           val tableRoot = localTableRoot(beforeTable)
+          val beforeFiles = snapshotRelativeFiles(tableRoot)
 
-          // Partition 0 finishes writing staged files first; partition 1 waits for partition 0
-          // and then throws so partial-task staged files must be cleaned up.
+          // Partition 0 finishes writing and closing its staged writer first; its task completion
+          // listener verifies flushed rtas-* files exist on disk and unblocks partition 1, which
+          // then throws so partial-task staged files must be cleaned up.
           spark.udf.register(
             "maybe_fail_rtas",
-            (partId: Int, v: Int) => {
-              if (partId == 0) {
-                if (v == 14) {
-                  StagedReplaceTestHooks.task0FinishedLatch.countDown()
+            (v: Int) => {
+              val tc = TaskContext.get()
+              if (tc != null && tc.partitionId() == 0) {
+                if (StagedReplaceTestHooks.task0ListenerRegistered.compareAndSet(false, true)) {
+                  tc.addTaskCompletionListener[Unit] {
+                    _ =>
+                      StagedReplaceTestHooks.recordStagedFilesIfPresent()
+                      StagedReplaceTestHooks.task0FinishedLatch.countDown()
+                  }
                 }
                 s"new_$v"
               } else {
@@ -176,29 +253,34 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
 
           spark
             .range(10, 20, 1, 2)
-            .selectExpr(
-              "CAST(id AS INT) AS id",
-              "CASE WHEN id < 15 THEN 0 ELSE 1 END AS part_id"
-            )
-            .repartition(2, $"part_id")
+            .selectExpr("CAST(id AS INT) AS id")
+            .repartitionByRange(2, $"id")
             .createOrReplaceTempView("failing_src")
 
           for (ddlPrefix <- Seq("REPLACE TABLE", "CREATE OR REPLACE TABLE")) {
-            StagedReplaceTestHooks.resetLatch()
+            StagedReplaceTestHooks.resetLatch(tableRoot)
             val ex = intercept[Exception] {
               sql(s"""
                      |$ddlPrefix t
                      |TBLPROPERTIES ($replaceProps)
-                     |AS SELECT id, maybe_fail_rtas(part_id, id) AS data FROM failing_src
+                     |AS SELECT id, maybe_fail_rtas(id) AS data FROM failing_src
                      |""".stripMargin)
             }
             Assertions.assertTrue(hasExceptionContaining(ex, "simulated executor failure"))
+            if (specName == "append") {
+              // Unbucketed append has no shuffle before the writer, so task 0 flushes staged
+              // rtas-* files before task 1 fails.
+              Assertions.assertTrue(
+                StagedReplaceTestHooks.observedStagedFilesBeforeFailure.get(),
+                "Expected partition 0 to flush staged rtas-* files before partition 1 failed"
+              )
+            }
 
             val afterFail = loadTable("t")
             Assertions.assertEquals(oldSchemaId, afterFail.schema().id())
             Assertions.assertEquals(oldSnapshotId, afterFail.snapshotManager().latestSnapshotId())
             checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(1, "keep1"), Row(2, "keep2")))
-            assertNoStagedArtifacts(tableRoot, oldSchemaId)
+            assertNoStagedArtifacts(tableRoot, oldSchemaId, Some(beforeFiles))
           }
 
           // Subsequent valid RTAS succeeds cleanly and preserves old snapshots for time travel
@@ -209,7 +291,7 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
                  |""".stripMargin)
           checkAnswer(sql("SELECT * FROM t"), Seq(Row(100, "replaced")))
           checkAnswer(
-            sql(s"SELECT * FROM t VERSION AS OF $oldSnapshotId ORDER BY id"),
+            readVersionAsOf("t", oldSnapshotId).orderBy("id"),
             Seq(Row(1, "keep1"), Row(2, "keep2")))
         }
       }
@@ -361,11 +443,34 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
             replaced.snapshotManager().latestSnapshot().operation())
           checkAnswer(sql("SELECT * FROM t"), Seq.empty[Row])
           checkAnswer(
-            sql(s"SELECT id, data FROM t VERSION AS OF $oldSnapshotId ORDER BY id"),
+            readVersionAsOf("t", oldSnapshotId, "id", "data").orderBy("id"),
             Seq(Row(1, "v2"), Row(2, "v1")))
 
           sql("INSERT INTO t VALUES (50, 'fresh')")
           checkAnswer(sql("SELECT * FROM t"), Seq(Row(50, "fresh")))
+
+          // Non-empty staged RTAS on a populated PK + deletion-vectors table
+          sql("INSERT INTO t VALUES (51, 'v1'), (50, 'updated')")
+          val preNonEmptyReplaceSnapshotId = loadTable("t").snapshotManager().latestSnapshotId()
+          sql("""
+                |REPLACE TABLE t
+                |TBLPROPERTIES (
+                |  'primary-key' = 'id',
+                |  'bucket' = '1',
+                |  'deletion-vectors.enabled' = 'true'
+                |)
+                |AS SELECT * FROM VALUES (100, 'dv_new1'), (200, 'dv_new2') AS v(id, data)
+                |""".stripMargin)
+          checkAnswer(
+            sql("SELECT * FROM t ORDER BY id"),
+            Seq(Row(100, "dv_new1"), Row(200, "dv_new2")))
+          checkAnswer(
+            readVersionAsOf("t", preNonEmptyReplaceSnapshotId, "id", "label").orderBy("id"),
+            Seq(Row(50, "updated"), Row(51, "v1")))
+          sql("INSERT INTO t VALUES (100, 'dv_new1_updated')")
+          checkAnswer(
+            sql("SELECT * FROM t ORDER BY id"),
+            Seq(Row(100, "dv_new1_updated"), Row(200, "dv_new2")))
         }
       }
     }
@@ -463,7 +568,7 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
             |""".stripMargin)
       checkAnswer(sql("SELECT * FROM t"), Seq(Row(10, "new10")))
       checkAnswer(
-        sql(s"SELECT * FROM t VERSION AS OF $oldSnapshotId ORDER BY id"),
+        readVersionAsOf("t", oldSnapshotId).orderBy("id"),
         Seq(Row(1, "old1"), Row(2, "old2")))
     }
   }
@@ -647,7 +752,7 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
                 |AS SELECT 2 AS id, 'p2' AS pt
                 |""".stripMargin)
           checkAnswer(sql("SELECT * FROM t"), Seq(Row(2, "p2")))
-          checkAnswer(sql(s"SELECT * FROM t VERSION AS OF $oldSnapshotId"), Seq(Row(1, "p1")))
+          checkAnswer(readVersionAsOf("t", oldSnapshotId), Seq(Row(1, "p1")))
 
           // Matching partition via SQL OPTIONS ('partition' = 'pt') also stages in place and keeps snapshots
           sql("""
@@ -656,7 +761,7 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
                 |AS SELECT 20 AS id, 'p20' AS pt
                 |""".stripMargin)
           checkAnswer(sql("SELECT * FROM t"), Seq(Row(20, "p20")))
-          checkAnswer(sql(s"SELECT * FROM t VERSION AS OF $oldSnapshotId"), Seq(Row(1, "p1")))
+          checkAnswer(readVersionAsOf("t", oldSnapshotId), Seq(Row(1, "p1")))
 
           // Changing partition via SQL OPTIONS ('partition' = 'id') routes to drop-and-create,
           // and self-referencing RTAS with changed OPTIONS partition fails at planning time.
@@ -758,6 +863,214 @@ class StagedReplaceTableAsSelectTest extends PaimonSparkTestBase {
             Seq(Row(10, "ten"), Row(20, "twenty")))
         }
       }
+    }
+  }
+
+  test(
+    "Staged RTAS: row-tracking and data-evolution tables replace populated tables and preserve time travel") {
+    val modes = Seq(
+      ("row-tracking", "'bucket' = '-1', 'row-tracking.enabled' = 'true'"),
+      (
+        "data-evolution",
+        "'bucket' = '-1', 'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true'")
+    )
+    for (useV2Write <- Seq("true", "false"); (_, props) <- modes) {
+      withSparkSQLConf("spark.paimon.write.use-v2-write" -> useV2Write) {
+        withTable("t") {
+          sql(s"CREATE TABLE t (id INT, data STRING) TBLPROPERTIES ($props)")
+          sql("INSERT INTO t VALUES (1, 'old1'), (2, 'old2')")
+          sql("INSERT INTO t VALUES (3, 'old3')")
+          val oldSnapshotId = loadTable("t").snapshotManager().latestSnapshotId()
+          val tableRoot = localTableRoot(loadTable("t"))
+
+          spark.udf.register(
+            "fail_row_tracking_rtas",
+            (v: Int) => throw new RuntimeException(s"row-tracking rtas fail $v")
+          )
+          intercept[Exception] {
+            sql(s"""
+                   |REPLACE TABLE t
+                   |TBLPROPERTIES ($props)
+                   |AS SELECT 99 AS id, fail_row_tracking_rtas(99) AS data
+                   |""".stripMargin)
+          }
+          Assertions.assertEquals(
+            oldSnapshotId,
+            loadTable("t").snapshotManager().latestSnapshotId())
+          assertNoStagedArtifacts(tableRoot, 0L)
+
+          sql(s"""
+                 |CREATE OR REPLACE TABLE t
+                 |TBLPROPERTIES ($props)
+                 |AS SELECT 10 AS id, 'new10' AS data, 100 AS extra
+                 |""".stripMargin)
+
+          checkAnswer(sql("SELECT id, data, extra FROM t"), Seq(Row(10, "new10", 100)))
+          val rowIds = sql("SELECT _ROW_ID FROM t").collect().map(_.getLong(0)).toSeq
+          Assertions.assertEquals(1, rowIds.size)
+          checkAnswer(
+            readVersionAsOf("t", oldSnapshotId, "id", "data").orderBy("id"),
+            Seq(Row(1, "old1"), Row(2, "old2"), Row(3, "old3")))
+        }
+      }
+    }
+  }
+
+  test(
+    "Staged RTAS: failed write and concurrent publish conflict sweep staged data and file-index files") {
+    for (indexInDataDir <- Seq("false", "true")) {
+      withTable("t", "t_dyn") {
+        // 1. Mid-write task failure after partition 0 flushed both data-rtas-* and spilled
+        // data-rtas-*.index file-index sidecars.
+        val sidecarProps =
+          s"'bucket' = '-1', 'file-index.bloom-filter.columns' = 'data', 'file-index.in-manifest-threshold' = '0 b', 'index-file-in-data-file-dir' = '$indexInDataDir'"
+        sql(s"CREATE TABLE t (id INT, data STRING) TBLPROPERTIES ($sidecarProps)")
+        sql("INSERT INTO t VALUES (1, 'initial')")
+        val tableRoot = localTableRoot(loadTable("t"))
+        val beforeFiles = snapshotRelativeFiles(tableRoot)
+
+        spark.udf.register(
+          "fail_with_file_index",
+          (v: Int) => {
+            val tc = TaskContext.get()
+            if (tc != null && tc.partitionId() == 0) {
+              if (StagedReplaceTestHooks.task0ListenerRegistered.compareAndSet(false, true)) {
+                tc.addTaskCompletionListener[Unit] {
+                  _ =>
+                    StagedReplaceTestHooks.recordStagedFilesIfPresent()
+                    StagedReplaceTestHooks.task0FinishedLatch.countDown()
+                }
+              }
+              s"idx_$v"
+            } else {
+              StagedReplaceTestHooks.task0FinishedLatch.await(10, TimeUnit.SECONDS)
+              throw new RuntimeException("index task failure")
+            }
+          }
+        )
+
+        spark
+          .range(10, 20, 1, 2)
+          .selectExpr("CAST(id AS INT) AS id")
+          .repartitionByRange(2, $"id")
+          .createOrReplaceTempView("index_failing_src")
+
+        StagedReplaceTestHooks.resetLatch(tableRoot)
+        val failEx = intercept[Exception] {
+          sql(s"""
+                 |REPLACE TABLE t
+                 |TBLPROPERTIES ($sidecarProps)
+                 |AS SELECT id, fail_with_file_index(id) AS data FROM index_failing_src
+                 |""".stripMargin)
+        }
+        Assertions.assertTrue(hasExceptionContaining(failEx, "index task failure"))
+        Assertions.assertTrue(
+          StagedReplaceTestHooks.observedSidecarFilesBeforeFailure.get(),
+          s"Expected staged data-rtas-*.index sidecar before failure (indexInDataDir=$indexInDataDir)"
+        )
+        assertNoStagedArtifacts(tableRoot, 0L, Some(beforeFiles))
+        checkAnswer(sql("SELECT * FROM t"), Seq(Row(1, "initial")))
+
+        // 2. Dynamic-bucket PK table writes bucket-level index-rtas-* HashIndexFile (under
+        // <tableRoot>/index/ when indexInDataDir=false and <tableRoot>/bucket-0/ when true);
+        // concurrent commit from another commitUser causes publish conflict, and cleanup sweeps
+        // staged data-rtas-* and index-rtas-* while preserving the concurrent live index-* file.
+        val dynProps =
+          s"'primary-key' = 'id', 'bucket' = '-1', 'index-file-in-data-file-dir' = '$indexInDataDir'"
+        sql(s"CREATE TABLE t_dyn (id INT, data STRING) TBLPROPERTIES ($dynProps)")
+        sql("INSERT INTO t_dyn VALUES (1, 'initial')")
+        val dynRoot = localTableRoot(loadTable("t_dyn"))
+        @volatile var filesAfterConcurrentInsert: Set[String] = Set.empty
+
+        StagedReplaceTestHooks.resetSideEffect(
+          () => {
+            val liveTable = loadTable("t_dyn")
+            val wb = liveTable.newBatchWriteBuilder()
+            val write = wb.newWrite()
+            val commit = wb.newCommit()
+            try {
+              write.write(
+                GenericRow.of(Integer.valueOf(88), BinaryString.fromString("concurrent")),
+                0)
+              commit.commit(write.prepareCommit())
+            } finally {
+              write.close()
+              commit.close()
+            }
+            paimonCatalog.invalidateTable(PaimonIdentifier.create(dbName0, "t_dyn"))
+            filesAfterConcurrentInsert = snapshotRelativeFiles(dynRoot)
+          })
+
+        spark.udf.register(
+          "trigger_concurrent_with_index",
+          (v: Int) => {
+            if (StagedReplaceTestHooks.sideEffectTriggered.compareAndSet(false, true)) {
+              StagedReplaceTestHooks.sideEffectAction()
+            }
+            s"rtas_idx_$v"
+          }
+        )
+
+        val conflictEx = intercept[Exception] {
+          sql(s"""
+                 |REPLACE TABLE t_dyn
+                 |TBLPROPERTIES ($dynProps)
+                 |AS SELECT CAST(id AS INT) AS id, trigger_concurrent_with_index(CAST(id AS INT)) AS data
+                 |FROM RANGE(50, 51)
+                 |""".stripMargin)
+        }
+        Assertions.assertTrue(
+          hasExceptionType(conflictEx, classOf[java.util.ConcurrentModificationException]))
+        Assertions.assertTrue(filesAfterConcurrentInsert.nonEmpty)
+        assertNoStagedArtifacts(dynRoot, 0L, Some(filesAfterConcurrentInsert))
+        checkAnswer(
+          sql("SELECT * FROM t_dyn ORDER BY id"),
+          Seq(Row(1, "initial"), Row(88, "concurrent")))
+      }
+    }
+  }
+
+  test("Staged RTAS: case-insensitive partition columns, path precedence, and V1 saveAsTable") {
+    withTable("t") {
+      sql("""
+            |CREATE TABLE t (id INT, pt STRING)
+            |PARTITIONED BY (pt)
+            |TBLPROPERTIES ('bucket' = '-1')
+            |""".stripMargin)
+      sql("INSERT INTO t VALUES (1, 'p1')")
+      val oldSnapshotId = loadTable("t").snapshotManager().latestSnapshotId()
+
+      // Case-insensitive PARTITIONED BY (PT) and TBLPROPERTIES ('partition' = 'PT') stage in place
+      // and canonicalize partition keys to lowercase column name 'pt'.
+      sql("""
+            |REPLACE TABLE t
+            |PARTITIONED BY (PT)
+            |TBLPROPERTIES ('bucket' = '-1')
+            |AS SELECT 2 AS id, 'p2' AS pt
+            |""".stripMargin)
+      Assertions.assertEquals(Seq("pt"), loadTable("t").partitionKeys().asScala.toSeq)
+      checkAnswer(sql("SELECT * FROM t"), Seq(Row(2, "p2")))
+      checkAnswer(readVersionAsOf("t", oldSnapshotId), Seq(Row(1, "p1")))
+
+      sql("""
+            |REPLACE TABLE t
+            |TBLPROPERTIES ('partition' = 'PT', 'bucket' = '-1')
+            |AS SELECT 3 AS id, 'p3' AS pt
+            |""".stripMargin)
+      Assertions.assertEquals(Seq("pt"), loadTable("t").partitionKeys().asScala.toSeq)
+      checkAnswer(sql("SELECT * FROM t"), Seq(Row(3, "p3")))
+      checkAnswer(readVersionAsOf("t", oldSnapshotId), Seq(Row(1, "p1")))
+
+      // V1 DataFrameWriter.mode("overwrite").saveAsTable rewrites to overwrite and preserves snapshots
+      Seq((4, "p4"))
+        .toDF("id", "pt")
+        .write
+        .format("paimon")
+        .mode("overwrite")
+        .option("write-only", "true")
+        .saveAsTable("t")
+      checkAnswer(sql("SELECT * FROM t"), Seq(Row(4, "p4")))
+      checkAnswer(readVersionAsOf("t", oldSnapshotId), Seq(Row(1, "p1")))
     }
   }
 }

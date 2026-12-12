@@ -23,7 +23,8 @@ import org.apache.paimon.table.FileStoreTable
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.plans.logical.{AppendData, LogicalPlan}
+import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.catalyst.plans.logical.{AppendData, LogicalPlan, OverwriteByExpression}
 import org.apache.spark.sql.connector.catalog.{Identifier, StagedTable, Table, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -55,8 +56,13 @@ object PaimonTableAsSelectWrite {
             case _ => query
           }
           val relation = DataSourceV2Relation.create(writeTable, Some(catalog), Some(ident))
+          val writeOpts = options.asCaseSensitiveMap().asScala.toMap
           val command =
-            AppendData.byPosition(relation, writeQuery, options.asCaseSensitiveMap().asScala.toMap)
+            if (target.getTable.isInstanceOf[StagedReplaceFileStoreTable]) {
+              OverwriteByExpression.byPosition(relation, writeQuery, Literal(true), writeOpts)
+            } else {
+              AppendData.byPosition(relation, writeQuery, writeOpts)
+            }
           PaimonUtils.createDataset(spark, command).collect()
           table match {
             case staged: StagedTable => staged.commitStagedChanges()

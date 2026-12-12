@@ -24,9 +24,9 @@ import org.apache.paimon.catalog.StagedTableReplace
 import org.apache.paimon.fs.Path
 import org.apache.paimon.iceberg.IcebergOptions
 import org.apache.paimon.options.Options
-import org.apache.paimon.spark.{SparkCatalog, SparkGenericCatalog, SparkSource, SparkTable}
+import org.apache.paimon.spark.{PaimonScan, SparkCatalog, SparkGenericCatalog, SparkSource, SparkTable}
 import org.apache.paimon.spark.catalog.SparkBaseCatalog
-import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.table.{FileStoreTable, InnerTable}
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil
 
 import org.apache.spark.sql.SparkSession
@@ -35,8 +35,8 @@ import org.apache.spark.sql.catalyst.catalog.CatalogUtils
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, TableSpec}
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Identifier, TableCatalog}
-import org.apache.spark.sql.connector.expressions.Transform
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.connector.expressions.{IdentityTransform, Transform}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.internal.SQLConf.PartitionOverwriteMode
 import org.apache.spark.sql.internal.StaticSQLConf.WAREHOUSE_PATH
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
@@ -122,6 +122,21 @@ object PaimonTableAsSelectHelper {
             SparkShimLoader.shim.copyDataSourceV2Relation(r, SparkTable.of(pinnedTable), r.output)
           case _ => r
         }
+      case s: DataSourceV2ScanRelation
+          if s.relation.catalog.contains(catalog) && s.relation.identifier.contains(ident) =>
+        s.scan match {
+          case paimonScan: PaimonScan
+              if !TimeTravelUtil.hasTimeTravelOptions(
+                Options.fromMap(paimonScan.table.options())) =>
+            val pinnedTable = paimonScan.table.copy(
+              java.util.Collections
+                .singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), snapshotId.toString))
+            SparkShimLoader.shim.createDataSourceV2ScanRelation(
+              s,
+              paimonScan.copy(table = pinnedTable.asInstanceOf[InnerTable]),
+              s.output)
+          case _ => s
+        }
     }
   }
 
@@ -129,11 +144,13 @@ object PaimonTableAsSelectHelper {
       catalog: TableCatalog,
       ident: Identifier,
       query: LogicalPlan): Unit = {
-    val referencesTarget = query.exists {
+    val referencesTarget = query.find {
       case r: DataSourceV2Relation =>
         r.catalog.contains(catalog) && r.identifier.contains(ident)
+      case s: DataSourceV2ScanRelation =>
+        s.relation.catalog.contains(catalog) && s.relation.identifier.contains(ident)
       case _ => false
-    }
+    }.isDefined
     if (referencesTarget) {
       throw new UnsupportedOperationException(
         s"Cannot replace table $ident because the replacement query reads from the same table " +
@@ -186,6 +203,26 @@ object PaimonTableAsSelectHelper {
       targetProps: Map[String, String],
       targetLocationOpt: Option[String],
       parts: Seq[Transform]): Boolean = {
+    canStageReplace(
+      SparkSession.active,
+      catalog,
+      ident,
+      targetProviderOpt,
+      targetProps,
+      targetLocationOpt,
+      parts,
+      Seq.empty)
+  }
+
+  def canStageReplace(
+      spark: SparkSession,
+      catalog: SparkBaseCatalog,
+      ident: Identifier,
+      targetProviderOpt: Option[String],
+      targetProps: Map[String, String],
+      targetLocationOpt: Option[String],
+      parts: Seq[Transform],
+      targetFieldNames: Seq[String] = Seq.empty): Boolean = {
     if (!catalog.paimonCatalog().supportsStagedReplace()) {
       return false
     }
@@ -207,32 +244,74 @@ object PaimonTableAsSelectHelper {
       val targetType = Options.fromMap(targetProps.asJava).get(TYPE)
       if (existingType != targetType || targetType != TableType.TABLE) return false
       if (catalog.paimonCatalog().supportsCustomTablePath()) {
-        val propLocations = targetProps.collect {
-          case (k, v)
-              if k.equalsIgnoreCase(CoreOptions.PATH.key()) ||
-                k.equalsIgnoreCase(TableCatalog.PROP_LOCATION) =>
-            v
-        }
-        val candidateLocations = targetLocationOpt.toSeq ++ propLocations
+        // Match SparkCatalog.toInitialSchema precedence: SQL LOCATION / PROP_LOCATION overrides
+        // TBLPROPERTIES('path'=...).
+        val effectiveLocationOpt = targetLocationOpt
+          .orElse(targetProps.get(TableCatalog.PROP_LOCATION))
+          .orElse(targetProps.get(CoreOptions.PATH.key()))
         if (
-          candidateLocations.exists(
-            loc => !StagedTableReplace.isSameLocation(existingStoreTable.location(), new Path(loc)))
+          effectiveLocationOpt.exists {
+            loc =>
+              val qualifiedLoc =
+                if (new org.apache.hadoop.fs.Path(loc).isAbsolute) loc
+                else makeQualifiedDBObjectPath(spark, loc)
+              !StagedTableReplace.isSameLocation(
+                existingStoreTable.location(),
+                new Path(qualifiedLoc))
+          }
         ) {
           return false
         }
       }
+      val resolver = spark.sessionState.conf.resolver
+      val existingPartKeys = existingStoreTable.partitionKeys().asScala.toSeq
+
+      def matchesExistingPartitionKeys(rawPartCols: Seq[String]): Boolean = {
+        if (targetFieldNames.nonEmpty) {
+          val resolved = rawPartCols.map {
+            partCol =>
+              val matches = targetFieldNames.filter(f => resolver(f, partCol))
+              if (matches.size != 1) {
+                // Invalid or ambiguous partition column: return true so stageReplace fails fast
+                // during schema validation before running the query.
+                return true
+              }
+              matches.head
+          }
+          existingPartKeys == resolved
+        } else {
+          existingPartKeys.size == rawPartCols.size &&
+          existingPartKeys.zip(rawPartCols).forall { case (a, b) => resolver(a, b) }
+        }
+      }
+
       targetProps.get(CoreOptions.PARTITION.key()) match {
         case Some(partProp) if parts.isEmpty =>
           val propParts = partProp.split(",").map(_.trim).filter(_.nonEmpty).toSeq
-          existingStoreTable.partitionKeys().asScala.toSeq == propParts
+          matchesExistingPartitionKeys(propParts)
         case Some(_) =>
           // Both PARTITIONED BY and TBLPROPERTIES('partition'=...) were specified; let Schema
           // validation fail deterministically during stageReplace before query execution.
           true
         case None =>
-          val existingParts = existing.partitioning().toSeq
-          existingParts.size == parts.size &&
-          existingParts.zip(parts).forall { case (a, b) => a.toString == b.toString }
+          val identityColsOpt: Option[Seq[String]] =
+            if (
+              parts.forall {
+                case t: IdentityTransform => t.ref.fieldNames().length == 1
+                case _ => false
+              }
+            ) {
+              Some(parts.map(_.asInstanceOf[IdentityTransform].ref.fieldNames()(0)))
+            } else {
+              None
+            }
+          identityColsOpt match {
+            case Some(rawPartCols) => matchesExistingPartitionKeys(rawPartCols)
+            case None =>
+              // Non-identity partition transform: let SparkCatalog.convertPartitionTransforms fail
+              // fast during stageReplace before running the query.
+              true
+          }
       }
     } catch {
       case _: NoSuchTableException => true
@@ -240,19 +319,23 @@ object PaimonTableAsSelectHelper {
   }
 
   def canAtomicReplace(
+      spark: SparkSession,
       catalog: SparkBaseCatalog,
       ident: Identifier,
       tableSpec: TableSpec,
-      parts: Seq[Transform]): Boolean = {
+      parts: Seq[Transform],
+      targetFieldNames: Seq[String] = Seq.empty): Boolean = {
     // SQL `OPTIONS (...)` populates `tableSpec.options`, which Spark's
     // `CatalogV2Util.convertTableProperties` merges over `tableSpec.properties` before calling
     // `SparkCatalog.stageReplace`.
     canStageReplace(
+      spark,
       catalog,
       ident,
       tableSpec.provider,
       tableSpec.properties ++ tableSpec.options,
       tableSpec.location,
-      parts)
+      parts,
+      targetFieldNames)
   }
 }
