@@ -568,7 +568,7 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
         lock = threading.Lock()
 
         executor = ThreadPoolExecutor(max_workers=4)
-        # All 2 calls must be in flight together, otherwise the barrier times out.
+        # Both calls must be in flight together, otherwise the barrier times out.
         barrier = threading.Barrier(2, timeout=10)
 
         class ConcurrencyDetectingReader(GlobalIndexReader):
