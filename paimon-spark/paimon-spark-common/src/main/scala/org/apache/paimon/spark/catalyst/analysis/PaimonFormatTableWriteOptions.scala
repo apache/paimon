@@ -34,15 +34,26 @@ import java.util.Locale
  */
 object PaimonFormatTableWriteOptions extends Rule[LogicalPlan] {
 
+  private val csvOptionAliases =
+    Map("codec" -> "compression", "delimiter" -> "sep", "charset" -> "encoding")
+
   override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperators {
     case c: InsertIntoHadoopFsRelationCommand
         if c.fileFormat.isInstanceOf[CSVFileFormat] || c.fileFormat.isInstanceOf[TextFileFormat] =>
       c.fileIndex match {
         case Some(index: FormatTableFileIndex) =>
-          // a statement option overrides the table option of the same key, case-insensitively
-          val statementKeys = c.options.keySet.map(_.toLowerCase(Locale.ROOT))
-          val tableOptions = index.tableOptions.filter {
-            case (k, _) => !statementKeys.contains(k.toLowerCase(Locale.ROOT))
+          val aliases: Map[String, String] =
+            if (c.fileFormat.isInstanceOf[CSVFileFormat]) csvOptionAliases else Map.empty
+
+          def optionKey(key: String): String = {
+            val lowerKey = key.toLowerCase(Locale.ROOT)
+            aliases.getOrElse(lowerKey, lowerKey)
+          }
+
+          // Only canonicalize keys when comparing layers. Spark resolves aliases within each layer.
+          val statementKeys = c.options.keySet.map(optionKey)
+          val tableOptions = index.tableOptions.filterNot {
+            case (key, _) => statementKeys.contains(optionKey(key))
           }
           if (tableOptions.isEmpty) c else c.copy(options = tableOptions ++ c.options)
         case _ => c
