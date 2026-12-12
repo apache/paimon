@@ -397,6 +397,46 @@ public class DataEvolutionMaterializedTableRefreshTest {
     }
 
     @Test
+    void testRefreshRejectsOverlappingImportedFilesWithStreamingMetadata() throws Exception {
+        target =
+                createTable(
+                        "aligned_poses",
+                        dataEvolutionSchema()
+                                .column("id", DataTypes.INT().notNull())
+                                .column("pose_200", DataTypes.ARRAY(DataTypes.FLOAT()))
+                                .option(CoreOptions.FILE_FORMAT.key(), "row")
+                                .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "false")
+                                .option(
+                                        CoreOptions.DATA_EVOLUTION_METADATA_MEMORY_OPTIMIZATION_MODE
+                                                .key(),
+                                        "streaming"));
+        Snapshot before =
+                append(target, project(event(10, 100, true)), project(event(11, 110, true)));
+        BatchWriteBuilder builder = target.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableWrite secondWrite = builder.newWrite();
+                TableCommitImpl commit = (TableCommitImpl) builder.newCommit()) {
+            write.write(project(event(12, 120, true)));
+            write.write(project(event(13, 130, true)));
+            secondWrite.write(project(event(14, 140, true)));
+            List<CommitMessage> messages = new ArrayList<>(write.prepareCommit());
+            messages.addAll(secondWrite.prepareCommit());
+            // Both imports start beyond the existing rows, but their ranges overlap.
+            for (int i = 0; i < messages.size(); i++) {
+                List<DataFileMeta> files =
+                        ((CommitMessageImpl) messages.get(i)).newFilesIncrement().newFiles();
+                files.set(0, files.get(0).assignFirstRowId(before.nextRowId() + i));
+            }
+
+            RefreshState state = new RefreshState(Collections.singletonMap(sourceId(), 1L));
+            assertThatThrownBy(() -> commit.commitRefresh(messages, state))
+                    .isInstanceOf(DataEvolutionRowRangeConflictException.class);
+            commit.abort(messages);
+        }
+        assertThat(latest(target)).isEqualTo(before);
+    }
+
+    @Test
     void testSkipsSchemaOnlyChangeUntilSourceSnapshotAdvances() throws Exception {
         source =
                 createTable(

@@ -603,6 +603,24 @@ under the License.
             <td>Whether to push filters down into a row-id range whose columns are merged from several data files. The rows which may match are computed from the file statistics and page indexes of the files holding the latest values of the filtered columns, then every file of the range reads only these rows. Only Parquet files are supported.</td>
         </tr>
         <tr>
+            <td><h5>data-evolution.metadata-memory-optimization.commit-max-encoded-size</h5></td>
+            <td style="word-wrap: break-word;">1 gb</td>
+            <td>MemorySize</td>
+            <td>Maximum cumulative encoded bytes of input and survivor rows across both sorters in a streaming commit conflict check. Counts in-memory and spilled rows before compression; does not limit replay-store size or physical spill disk usage.</td>
+        </tr>
+        <tr>
+            <td><h5>data-evolution.metadata-memory-optimization.max-disk-size</h5></td>
+            <td style="word-wrap: break-word;">1 gb</td>
+            <td>MemorySize</td>
+            <td>Maximum encoded data and offset-index bytes per metadata replay store in streaming mode. Excludes external-sort spill files, filesystem allocation overhead and other concurrent plans.</td>
+        </tr>
+        <tr>
+            <td><h5>data-evolution.metadata-memory-optimization.mode</h5></td>
+            <td style="word-wrap: break-word;">off</td>
+            <td><p>Enum</p></td>
+            <td>Metadata memory mode for Spark data evolution operations: off, lightweight or streaming. Enable manually for tables with many files. Repeated decoding, sorting and disk I/O may increase execution time.<br /><br />Possible values:<ul><li>"off": Use the ordinary metadata path.</li><li>"lightweight": Reduce metadata copies and retained decoded objects.</li><li>"streaming": Incrementally produce and replay file metadata.</li></ul></td>
+        </tr>
+        <tr>
             <td><h5>data-evolution.nested-field.enabled</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
