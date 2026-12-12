@@ -173,21 +173,22 @@ public interface SinkWriter<T> {
             List<DataFileMeta> flushedFiles = new ArrayList<>();
             if (writeBuffer != null) {
                 RollingFileWriter<T, DataFileMeta> writer = writerSupplier.get();
-                IOException exception = null;
                 try (RowBuffer.RowBufferIterator iterator = writeBuffer.newIterator()) {
                     while (iterator.advanceNext()) {
                         writer.write(fromRow.apply(iterator.getRow()));
                     }
-                } catch (IOException e) {
-                    exception = e;
-                } finally {
-                    if (exception != null) {
-                        IOUtils.closeQuietly(writer);
-                        // cleanup code that might throw another exception
-                        throw exception;
+                } catch (Throwable e) {
+                    // Abort partial files without replacing the original failure.
+                    try {
+                        writer.abort();
+                    } catch (Throwable abortException) {
+                        if (abortException != e) {
+                            e.addSuppressed(abortException);
+                        }
                     }
-                    writer.close();
+                    throw e;
                 }
+                writer.close();
                 flushedFiles.addAll(writer.result());
                 // reuse writeBuffer
                 writeBuffer.reset();

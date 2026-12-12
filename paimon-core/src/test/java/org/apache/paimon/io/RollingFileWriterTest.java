@@ -179,8 +179,92 @@ public class RollingFileWriterTest {
         assertThat(LocalFileIO.create().exists(path)).isFalse();
         assertThatCode(writer::abort).doesNotThrowAnyException();
         assertThatCode(writer::close).doesNotThrowAnyException();
-        assertThatThrownBy(writer::result).isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(writer::drainAbortExecutors).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(writer::result)
+                .isInstanceOf(IllegalStateException.class)
+                .hasCause(expected);
+        assertThatThrownBy(writer::drainAbortExecutors)
+                .isInstanceOf(IllegalStateException.class)
+                .hasCause(expected);
+        assertThatThrownBy(() -> writer.write(GenericRow.of(2))).hasCause(expected);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testAbortRejectsResultAndReuse(boolean closeBeforeAbort) throws IOException {
+        initialize("parquet", false, Long.MAX_VALUE, 2L);
+        try {
+            rollingFileWriter.write(GenericRow.of(0));
+            rollingFileWriter.write(GenericRow.of(1));
+            List<DataFileMeta> results = null;
+            if (closeBeforeAbort) {
+                rollingFileWriter.close();
+                results = rollingFileWriter.result();
+                assertThat(results).hasSize(1);
+                assertThatThrownBy(() -> rollingFileWriter.write(GenericRow.of(2)))
+                        .isInstanceOf(IllegalStateException.class);
+                assertThatThrownBy(() -> rollingFileWriter.writeBundle(bundle(0)))
+                        .isInstanceOf(IllegalStateException.class);
+                assertThat(rollingFileWriter.result()).hasSize(1);
+            }
+            rollingFileWriter.abort();
+            if (results != null) {
+                assertThat(results).isEmpty();
+            }
+            assertThatThrownBy(rollingFileWriter::result).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(rollingFileWriter::drainAbortExecutors)
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> rollingFileWriter.write(GenericRow.of(2)))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> rollingFileWriter.writeBundle(bundle(0)))
+                    .isInstanceOf(IllegalStateException.class);
+            rollingFileWriter.close();
+            rollingFileWriter.close();
+            assertThatThrownBy(rollingFileWriter::result).isInstanceOf(IllegalStateException.class);
+            assertFileNum(0);
+        } finally {
+            rollingFileWriter.abort();
+        }
+    }
+
+    @Test
+    public void testAbortRetriesFailedDeletion() throws IOException {
+        Path path = new Path(tempDir.resolve("rolled-file").toString());
+        LocalFileIO fileIO =
+                new LocalFileIO() {
+                    private boolean failDelete = true;
+
+                    @Override
+                    public boolean delete(Path file, boolean recursive) throws IOException {
+                        if (file.equals(path) && failDelete) {
+                            failDelete = false;
+                            throw new IOException("Injected temporary delete failure");
+                        }
+                        return super.delete(file, recursive);
+                    }
+                };
+        FormatWriterFactory writerFactory =
+                FileFormat.fromIdentifier("avro", new Options()).createWriterFactory(SCHEMA);
+        RollingFileWriterImpl<InternalRow, Void> writer =
+                new RollingFileWriterImpl<>(
+                        () ->
+                                new TestSingleFileWriter(
+                                        fileIO,
+                                        (out, compression) -> writerFactory.create(out, "null"),
+                                        path),
+                        Long.MAX_VALUE,
+                        2L);
+        try {
+            writer.write(GenericRow.of(0));
+            writer.write(GenericRow.of(1));
+            assertThat(fileIO.exists(path)).isTrue();
+            writer.abort();
+            assertThat(fileIO.exists(path)).isTrue();
+            assertThatThrownBy(writer::result).isInstanceOf(IllegalStateException.class);
+            writer.abort();
+            assertThat(fileIO.exists(path)).isFalse();
+        } finally {
+            writer.abort();
+        }
     }
 
     @Test

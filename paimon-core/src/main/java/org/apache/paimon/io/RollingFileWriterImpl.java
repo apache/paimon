@@ -24,6 +24,8 @@ import org.apache.paimon.utils.Preconditions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -50,6 +52,7 @@ public class RollingFileWriterImpl<T, R> implements RollingFileWriter<T, R> {
     private long currentFileRecordCount = 0;
     private boolean closed = false;
     private boolean aborted = false;
+    private @Nullable Throwable failure;
 
     public RollingFileWriterImpl(
             Supplier<? extends SingleFileWriter<T, R>> writerFactory,
@@ -79,6 +82,7 @@ public class RollingFileWriterImpl<T, R> implements RollingFileWriter<T, R> {
 
     @Override
     public void write(T row) throws IOException {
+        checkWritable();
         try {
             beforeWrite(row);
             // Open the current writer if write the first record or roll over happen before.
@@ -95,18 +99,14 @@ public class RollingFileWriterImpl<T, R> implements RollingFileWriter<T, R> {
                 onRollingCondition(row);
             }
         } catch (Throwable e) {
-            LOG.warn(
-                    "Exception occurs when writing file "
-                            + (currentWriter == null ? null : currentWriter.path())
-                            + ". Cleaning up.",
-                    e);
-            abort();
+            handleException(e);
             throw e;
         }
     }
 
     @Override
     public void writeBundle(BundleRecords bundle) throws IOException {
+        checkWritable();
         try {
             // Open the current writer if write the first record or roll over happen before.
             if (currentWriter == null) {
@@ -122,12 +122,7 @@ public class RollingFileWriterImpl<T, R> implements RollingFileWriter<T, R> {
                 closeCurrentWriter();
             }
         } catch (Throwable e) {
-            LOG.warn(
-                    "Exception occurs when writing file "
-                            + (currentWriter == null ? null : currentWriter.path())
-                            + ". Cleaning up.",
-                    e);
-            abort();
+            handleException(e);
             throw e;
         }
     }
@@ -181,10 +176,12 @@ public class RollingFileWriterImpl<T, R> implements RollingFileWriter<T, R> {
         SingleFileWriter<T, R> writer = currentWriter;
         currentWriter = null;
         aborted = true;
+        results.clear();
 
         if (writer != null) {
             writer.abort();
         }
+        // Retain executors so another abort can retry failed best-effort deletions.
         for (FileWriterAbortExecutor abortExecutor : closedWriters) {
             abortExecutor.abort();
         }
@@ -192,12 +189,16 @@ public class RollingFileWriterImpl<T, R> implements RollingFileWriter<T, R> {
 
     @Override
     public List<R> result() {
+        checkNotFailed();
+        Preconditions.checkState(!aborted, "Cannot access the results of an aborted writer.");
         Preconditions.checkState(closed, "Cannot access the results unless close all writers.");
         return results;
     }
 
     /** Transfers ownership of abort executors for closed files to the caller. */
     public List<FileWriterAbortExecutor> drainAbortExecutors() {
+        checkNotFailed();
+        Preconditions.checkState(!aborted, "Cannot drain abort executors from an aborted writer.");
         Preconditions.checkState(closed, "Cannot drain abort executors unless close all writers.");
         List<FileWriterAbortExecutor> abortExecutors = new ArrayList<>(closedWriters);
         closedWriters.clear();
@@ -206,20 +207,44 @@ public class RollingFileWriterImpl<T, R> implements RollingFileWriter<T, R> {
 
     @Override
     public void close() throws IOException {
-        if (closed || aborted) {
+        if (closed || aborted || failure != null) {
             return;
         }
 
         try {
             closeCurrentWriter();
-        } catch (IOException e) {
-            LOG.warn(
-                    "Exception occurs when writing file " + currentWriter.path() + ". Cleaning up.",
-                    e);
-            abort();
+        } catch (Throwable e) {
+            handleException(e);
             throw e;
         } finally {
             closed = true;
+        }
+    }
+
+    private void handleException(Throwable e) {
+        failure = e;
+        LOG.warn(
+                "Exception occurs when writing file {}. Cleaning up.",
+                currentWriter == null ? null : currentWriter.path(),
+                e);
+        try {
+            abort();
+        } catch (Throwable cleanupFailure) {
+            if (cleanupFailure != e) {
+                e.addSuppressed(cleanupFailure);
+            }
+        }
+    }
+
+    private void checkWritable() {
+        checkNotFailed();
+        Preconditions.checkState(
+                !closed && !aborted, "Cannot write to a closed or aborted writer.");
+    }
+
+    private void checkNotFailed() {
+        if (failure != null) {
+            throw new IllegalStateException("Cannot reuse a failed rolling file writer.", failure);
         }
     }
 }
