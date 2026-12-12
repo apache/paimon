@@ -338,11 +338,13 @@ def test_release_before_callback(table, response_lost):
 
     catalog.commit_snapshot.side_effect = attempt
     catalog.rest_api.acquire_commit_lock.side_effect = acquire
-    catalog.rest_api.release_commit_lock.side_effect = lambda *args: events.append('release')
+    catalog.rest_api.release_commit_lock.side_effect = lambda *args, **kwargs: events.append('release')
     callback = Mock()
     callback.call.side_effect = lambda context: events.append('callback')
     publish(table, catalog, callback)
     assert events == ['acquire', 'release', 'callback']
+    assert (catalog.rest_api.release_commit_lock.call_args[1]['deadline']
+            == catalog.rest_api.acquire_commit_lock.call_args[1]['deadline'])
 
 
 @pytest.mark.parametrize('elapsed', [1.1, 0.9995])
@@ -399,14 +401,15 @@ def test_renewal_rejects_string_false():
         lease.close()
 
 
-@pytest.mark.parametrize('late_grant', [False, True])
-def test_slow_acquire_respects_commit_timeout(table, late_grant):
+@pytest.mark.parametrize('slow', ['acquire', 'stream', 'release'])
+def test_lease_rpc_respects_commit_timeout(table, slow):
     import time
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from pypaimon.api.client import HttpClient
 
     requested = threading.Event()
     releasing = threading.Event()
+    returned = threading.Event()
     resume = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
@@ -421,17 +424,19 @@ def test_slow_acquire_respects_commit_timeout(table, late_grant):
                     return
 
                 requested.set()
-                if not late_grant:
+                if slow == 'acquire':
                     resume.wait(1.5)
                 self.send_response(200)
                 self.end_headers()
-                if late_grant:
+                if slow == 'stream':
                     # Each read finishes within the socket timeout, but the
                     # complete grant arrives after the commit deadline.
-                    for _ in range(5):
+                    for _ in range(25):
                         self.wfile.write(b' ')
                         self.wfile.flush()
-                        time.sleep(0.03)
+                        if returned.wait(0.03):
+                            return
+                if slow != 'acquire':
                     self.wfile.write(json.dumps({
                         'acquired': True, 'commitUser': body['commitUser'], 'leaseMillis': 60000,
                     }).encode())
@@ -449,18 +454,52 @@ def test_slow_acquire_respects_commit_timeout(table, late_grant):
         api.resource_paths = ResourcePaths('warehouse')
         api.rest_auth_function = lambda params: {}
         catalog = Mock(rest_api=api)
-        catalog.commit_snapshot.return_value = False
+        catalog.commit_snapshot.side_effect = [False, True]
         try:
+            target = table.copy({'commit.timeout': '100 ms'})
             start = time.monotonic()
-            with pytest.raises(TimeoutError, match='Timed out acquiring'):
-                publish(table.copy({'commit.timeout': '100 ms'}), catalog)
+            if slow == 'release':
+                callback = Mock()
+                publish(target, catalog, callback)
+                callback.call.assert_called_once()
+            else:
+                with pytest.raises(TimeoutError, match='Timed out acquiring'):
+                    publish(target, catalog)
+            returned.set()
+            assert time.monotonic() - start < 0.6
             assert requested.is_set()
-            if late_grant:
+            if slow != 'acquire':
                 assert releasing.wait(0.5)
-            assert time.monotonic() - start < 1
-            assert catalog.commit_snapshot.call_count == 1
+            assert catalog.commit_snapshot.call_count == (2 if slow == 'release' else 1)
         finally:
             resume.set()
             server.shutdown()
             worker.join(timeout=3)
             api.client.session.close()
+
+
+@pytest.mark.parametrize('received, valid', [(0.31, True), (0.41, False)])
+def test_renewal_checks_new_deadline(received, valid):
+    api = Mock()
+    lease = RESTCommitLease(api, 't', 'uuid', 'writer')
+    lease._duration = 0.3
+    lease._deadline = 0.3
+    lease._stop = Mock()
+    lease._stop.wait.side_effect = [False, True]
+    lease._stop.is_set.return_value = False
+    clock = Mock(return_value=0.1)
+
+    def renew(*args, **kwargs):
+        clock.return_value = received
+        return CommitLockResponse(True, 'writer', 300)
+
+    api.acquire_commit_lock.side_effect = renew
+    with patch('pypaimon.catalog.rest.commit_lease.time') as timer:
+        timer.monotonic = clock
+        lease._renew()
+        if valid:
+            lease.check_valid()
+            assert lease._deadline == pytest.approx(0.4)
+        else:
+            with pytest.raises(RuntimeError, match='renewal failed'):
+                lease.check_valid()

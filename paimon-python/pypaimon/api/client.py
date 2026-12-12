@@ -18,9 +18,11 @@
 import json
 import logging
 import random
+import threading
 import time
 import urllib.parse
 from abc import ABC, abstractmethod
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from typing import Callable, Dict, Optional, Type, TypeVar
 
 import requests
@@ -349,14 +351,39 @@ class HttpClient(RESTClient):
             if not any(key.lower() == "content-type" for key in auth_headers):
                 auth_headers["Content-Type"] = "application/json"
             url = self._get_request_url(path, None)
-            return self._execute_request("POST", url, data=body_str, headers=auth_headers,
-                                         response_type=response_type,
-                                         encoded_dot_path=path if preserve_encoded_dots else None,
-                                         expected_status=expected_status, deadline=deadline)
+
+            def send():
+                return self._execute_request("POST", url, data=body_str, headers=auth_headers,
+                                             response_type=response_type,
+                                             encoded_dot_path=path if preserve_encoded_dots else None,
+                                             expected_status=expected_status, deadline=deadline)
+
+            if deadline is None or deadline - time.monotonic() > threading.TIMEOUT_MAX:
+                return send()
+            return self._send_before_deadline(send, deadline)
         except RESTException as e:
             raise e
         except Exception as e:
             raise RESTException("build request failed.", cause=e)
+
+    @staticmethod
+    def _send_before_deadline(send, deadline):
+        # Socket read timeouts apply to each read. A server can keep a request
+        # alive by trickling bytes. Limit the caller's wait independently and
+        # never use a late response to grant a lease.
+        result = Future()
+
+        def run():
+            try:
+                result.set_result(send())
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        threading.Thread(target=run, name="paimon-rest-deadline", daemon=True).start()
+        try:
+            return result.result(timeout=max(0, deadline - time.monotonic()))
+        except FutureTimeout as exc:
+            raise TimeoutError("REST request deadline exceeded") from exc
 
     def delete(self, path: str,
                rest_auth_function: Callable[[RESTAuthParameter], Dict[str, str]],
@@ -421,7 +448,8 @@ class HttpClient(RESTClient):
             start_time = int(time.time() * 1_000_000_000)
             payload = data.encode('utf-8') if data else None
             # Check the original response when the operation requires a specific status.
-            allow_redirects = expected_status is None
+            allow_redirects = expected_status is None and deadline is None
+            stream = method == "GET" or deadline is not None
             encoded_dot_segments = None
             if encoded_dot_path is not None:
                 encoded_dot_segments = {
@@ -459,14 +487,24 @@ class HttpClient(RESTClient):
                             segments[-offset] = segment
                         prepared.url = prepared_url._replace(path='/'.join(segments)).geturl()
                         settings = self.session.merge_environment_settings(
-                            prepared.url, {}, method == "GET", None, None)
+                            prepared.url, {}, stream, None, None)
                         response = self.session.send(prepared, timeout=timeout,
                                                      allow_redirects=allow_redirects, **settings)
                     else:
                         response = self.session.request(method=method, url=url, data=payload, headers=headers,
                                                         timeout=timeout, allow_redirects=allow_redirects,
-                                                        stream=method == "GET")
-                    if method == "GET":
+                                                        stream=stream)
+                    if deadline is not None:
+                        # Stop draining a trickling lease response even after
+                        # the caller has stopped waiting for this worker.
+                        with response:
+                            body = bytearray()
+                            for chunk in response.iter_content(chunk_size=1):
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError("REST response deadline exceeded")
+                                body.extend(chunk)
+                            response_body_str = body.decode("utf-8") if body else None
+                    elif method == "GET":
                         # urllib3 1.x otherwise accepts a truncated Content-Length body.
                         if response.raw is not None:
                             response.raw.enforce_content_length = True
@@ -522,7 +560,8 @@ class HttpClient(RESTClient):
                 response.status_code,
                 duration_ms
             )
-            response_body_str = response.text if response_body_complete and response.text else None
+            if deadline is None:
+                response_body_str = response.text if response_body_complete and response.text else None
 
             if not response.ok:
                 error = _parse_error_response(response_body_str, response.status_code)

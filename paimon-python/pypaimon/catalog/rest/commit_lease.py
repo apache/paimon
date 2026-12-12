@@ -36,10 +36,11 @@ class RESTCommitLease:
         self._stop = threading.Event()
         self._worker = None
         self._failure = None
+        self._commit_deadline = None
 
-    def acquire(self, timeout_seconds: Optional[float] = None) -> bool:
+    def acquire(self, *, deadline: Optional[float] = None) -> bool:
         started = time.monotonic()
-        deadline = None if timeout_seconds is None else started + timeout_seconds
+        self._commit_deadline = deadline
         try:
             grant = self.api.acquire_commit_lock(
                 self.identifier, self.table_uuid, self.commit_user, deadline=deadline)
@@ -56,7 +57,7 @@ class RESTCommitLease:
         except BaseException as exc:
             # The server may have granted the lease even if the response was lost.
             expired = deadline is not None and time.monotonic() >= deadline
-            self.close(deadline)
+            self.close()
             if expired and isinstance(exc, Exception):
                 raise TimeoutError("Timed out acquiring REST commit lease for {}".format(self.identifier)) from exc
             raise
@@ -68,17 +69,25 @@ class RESTCommitLease:
 
     def _renew(self):
         try:
-            while not self._stop.wait(self._duration / 3):
+            # A slow renewal leaves less than a full lease interval to renew again.
+            while not self._stop.wait(max(0, self._deadline - time.monotonic()) / 3):
                 self.check_valid()
                 started = time.monotonic()
-                grant = self.api.acquire_commit_lock(self.identifier, self.table_uuid, self.commit_user, renew=True)
+                new_deadline = started + self._duration
+                deadline = new_deadline
+                if self._commit_deadline is not None:
+                    deadline = min(deadline, self._commit_deadline)
+                grant = self.api.acquire_commit_lock(
+                    self.identifier, self.table_uuid, self.commit_user, renew=True, deadline=deadline)
                 if self._stop.is_set():
                     return
-                self.check_valid()
                 self._validate(grant)
                 if grant.lease_millis / 1000 != self._duration:
                     raise RuntimeError("REST commit lease duration changed.")
-                self._deadline = started + self._duration
+                # A successful renewal may arrive after the previous lease
+                # expired locally. Validate against the new request start.
+                self._deadline = new_deadline
+                self.check_valid()
         except Exception as exc:
             self._failure = exc
 
@@ -88,13 +97,14 @@ class RESTCommitLease:
         if time.monotonic() >= self._deadline:
             raise RuntimeError("REST commit lease expired.")
 
-    def close(self, deadline: Optional[float] = None):
+    def close(self):
         if self._stop.is_set():
             return
         self._stop.set()
         # Do not join a daemon blocked in a renewal RPC. Release immediately.
         # Renewal only extends an existing lease and cannot acquire a new one.
         try:
+            deadline = self._commit_deadline
             if deadline is None:
                 self.api.release_commit_lock(self.identifier, self.table_uuid, self.commit_user)
             else:
