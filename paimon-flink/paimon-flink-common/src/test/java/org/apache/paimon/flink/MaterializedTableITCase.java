@@ -83,6 +83,7 @@ import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
@@ -125,6 +126,10 @@ public class MaterializedTableITCase {
     private static final String USER_AMOUNTS_QUERY =
             "SELECT user_id, SUM(payment_amount_cents) AS amount"
                     + " FROM datagenSource GROUP BY user_id";
+    // the same query with a user_id that cannot be null
+    private static final String USER_AMOUNTS_NOT_NULL_QUERY =
+            "SELECT COALESCE(user_id, 0) AS user_id, SUM(payment_amount_cents) AS amount"
+                    + " FROM datagenSource GROUP BY COALESCE(user_id, 0)";
     // the same query with one more column at the end
     private static final String USER_AMOUNTS_AND_COUNTS_QUERY =
             "SELECT user_id, SUM(payment_amount_cents) AS amount, COUNT(*) AS order_count"
@@ -504,11 +509,61 @@ public class MaterializedTableITCase {
             String clause, @TempDir Path savepointDir) throws Exception {
         // Paimon stores neither the name of a primary key constraint nor a distribution. The
         // column of a primary key must not be null.
-        String query =
-                "SELECT COALESCE(user_id, 0) AS user_id, SUM(payment_amount_cents) AS amount"
-                        + " FROM datagenSource GROUP BY COALESCE(user_id, 0)";
         createOrAlterMaterializedTableTwice(
-                savepointDir, createOrAlterUserAmounts(clause, query), false);
+                savepointDir, createOrAlterUserAmounts(clause, USER_AMOUNTS_NOT_NULL_QUERY), false);
+    }
+
+    // If the statement has a column list, Flink compares it with the stored columns, including
+    // whether a column can be null. Paimon stores a column of the option primary-key as NOT NULL,
+    // unless primary-key.nullable is set.
+    @ParameterizedTest(name = "[{index}]")
+    @MethodSource("statementsWithPrimaryKeyOption")
+    @EnabledIf("supportsCreateOrAlterMaterializedTable")
+    @Timeout(180)
+    void testCreateOrAlterMaterializedTableTwiceWithPrimaryKeyOption(
+            String statement, @TempDir Path savepointDir) throws Exception {
+        createOrAlterMaterializedTableTwice(savepointDir, statement, false);
+    }
+
+    @SuppressWarnings("unused")
+    static List<String> statementsWithPrimaryKeyOption() {
+        return Arrays.asList(
+                createOrAlterUserAmounts(" WITH ('primary-key' = 'user_id')", USER_AMOUNTS_QUERY),
+                createOrAlterUserAmounts(
+                        " (user_id BIGINT NOT NULL, amount BIGINT)"
+                                + " WITH ('primary-key' = 'user_id')",
+                        USER_AMOUNTS_NOT_NULL_QUERY),
+                createOrAlterUserAmounts(
+                        " (user_id BIGINT, amount BIGINT)"
+                                + " WITH ('primary-key' = 'user_id', 'primary-key.nullable' = 'true')",
+                        USER_AMOUNTS_QUERY));
+    }
+
+    // Flink starts the refresh job of a statement that runs again from the beginning, so the job
+    // writes the rows of the query again.
+    @Test
+    @EnabledIf("supportsCreateOrAlterMaterializedTable")
+    @Timeout(180)
+    void testCreateOrAlterMaterializedTableTwiceWritesRowsAgain(@TempDir Path savepointDir)
+            throws Exception {
+        setSavepointDir(sessionHandle, savepointDir);
+        executeStatement("CREATE TABLE orders (user_id BIGINT, amount BIGINT)");
+        service.configureSession(sessionHandle, "SET 'table.dml-sync' = 'true'", -1);
+        try (ExecutionInBatchModeRunner ignore = new ExecutionInBatchModeRunner()) {
+            executeStatement("INSERT INTO orders VALUES (1, 10), (2, 20)");
+        }
+        service.configureSession(sessionHandle, "SET 'table.dml-sync' = 'false'", -1);
+        String statement =
+                "CREATE OR ALTER MATERIALIZED TABLE user_amounts"
+                        + " FRESHNESS = INTERVAL '1' SECOND AS SELECT user_id, amount FROM orders";
+
+        executeStatement(statement);
+        awaitUserIds(1L, 2L);
+
+        executeStatement(statement);
+        // the table has no primary key, so it has every row twice now
+        awaitUserIds(1L, 1L, 2L, 2L);
+        suspendUserAmounts();
     }
 
     @ParameterizedTest(name = "table of an older Flink version: {0}")
@@ -734,6 +789,26 @@ public class MaterializedTableITCase {
                         session,
                         ObjectIdentifier.of(
                                 paimonCatalogName, TEST_DEFAULT_DATABASE, "user_amounts"));
+    }
+
+    /** Waits until the materialized table user_amounts has rows with exactly these user ids. */
+    private void awaitUserIds(Long... userIds) throws Exception {
+        CommonTestUtils.waitUtil(
+                () -> {
+                    try (ExecutionInBatchModeRunner ignore = new ExecutionInBatchModeRunner()) {
+                        return fetchTableData(sessionHandle, "SELECT user_id FROM user_amounts")
+                                .stream()
+                                .map(row -> row.getLong(0))
+                                .sorted()
+                                .collect(Collectors.toList())
+                                .equals(Arrays.asList(userIds));
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                },
+                Duration.ofSeconds(60),
+                Duration.ofSeconds(1),
+                "The materialized table does not have the rows " + Arrays.toString(userIds));
     }
 
     /** The original and the definition query that are stored for the table user_amounts. */
