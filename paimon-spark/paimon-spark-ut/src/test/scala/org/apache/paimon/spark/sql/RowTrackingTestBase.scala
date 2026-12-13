@@ -19,8 +19,12 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.Snapshot.{CommitKind, Operation}
+import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.data.{BinaryVector, GenericRow}
 import org.apache.paimon.errors.ErrorMessages
 import org.apache.paimon.globalindex.IndexedSplit
+import org.apache.paimon.io.DataIncrement
+import org.apache.paimon.schema.SchemaChange
 import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog, SparkTable}
 import org.apache.paimon.spark.PaimonMetrics.RESULTED_TABLE_FILES
 import org.apache.paimon.spark.catalyst.analysis.PaimonRelation
@@ -28,7 +32,9 @@ import org.apache.paimon.spark.commands.{DataEvolutionPaimonWriter, DataEvolutio
 import org.apache.paimon.spark.read.PaimonSplitScan
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.table.sink.{CommitMessage, CommitMessageImpl}
 import org.apache.paimon.table.source.DataSplit
+import org.apache.paimon.types.DataTypes
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.SparkSession
@@ -36,6 +42,7 @@ import org.apache.spark.sql.catalyst.expressions.{EqualTo, Expression, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{Deduplicate, Join, LogicalPlan, MergeRows, RepartitionByExpression, Sort, SubqueryAlias}
 import org.apache.spark.sql.connector.catalog.SupportsRowLevelOperations
 import org.apache.spark.sql.connector.metric.CustomTaskMetric
+import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
@@ -1125,6 +1132,261 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
             Seq(Row(1, 11, 11, 2, 2), Row(2, 22, 2, 0, 2), Row(3, 3, 3, 1, 2))
           )
         }
+    }
+  }
+
+  test("Data Evolution: merge into keeps vector files that start inside a touched range") {
+    for (column <- Seq("x", "embedding"); on <- Seq("t._ROW_ID = s.id", "t.id = s.id")) {
+      withTable("s", "t") {
+        // The vector file rolls every 1000 rows, so one normal file covers four vector files.
+        sql("""
+              |CREATE TABLE t (id INT, x INT, embedding ARRAY<FLOAT>) TBLPROPERTIES (
+              |  'row-tracking.enabled' = 'true',
+              |  'data-evolution.enabled' = 'true',
+              |  'file.format' = 'parquet',
+              |  'vector.file.format' = 'parquet',
+              |  'vector-field' = 'embedding',
+              |  'field.embedding.vector-dim' = '8',
+              |  'vector.target-file-size' = '1 kb')
+              |""".stripMargin)
+        sql("""
+              |INSERT INTO t SELECT /*+ REPARTITION(1) */ CAST(id AS INT), 0,
+              |  array_repeat(CAST(id AS FLOAT), 8) FROM range(0, 4000)
+              |""".stripMargin)
+        val vectorFiles = loadTable("t")
+          .store()
+          .newScan()
+          .plan()
+          .files()
+          .asScala
+          .map(_.file())
+          .filter(_.fileName().contains(".vector."))
+        assert(vectorFiles.exists(_.firstRowId() == 1000L), vectorFiles)
+
+        // BIGINT keeps `t._ROW_ID = s.id` free of a cast, so MERGE takes the row-id shortcut.
+        sql("CREATE TABLE s (id BIGINT, x INT, embedding ARRAY<FLOAT>)")
+        sql("INSERT INTO s VALUES (1000, 7, array_repeat(CAST(-1 AS FLOAT), 8))")
+        sql(s"""
+               |MERGE INTO t USING s ON $on
+               |WHEN MATCHED THEN UPDATE SET t.$column = s.$column
+               |""".stripMargin)
+
+        checkAnswer(
+          sql("SELECT count(*) FROM t WHERE id <> 1000 AND embedding[0] = CAST(id AS FLOAT)"),
+          Seq(Row(3999)))
+        val expected = if (column == "x") Row(1000, 7, 1000.0f) else Row(1000, 0, -1.0f)
+        checkAnswer(sql("SELECT id, x, embedding[0] FROM t WHERE id = 1000"), Seq(expected))
+      }
+    }
+  }
+
+  test("Data Evolution: merge into a range whose vector column is backfilled from a later row") {
+    for (column <- Seq("x", "embedding"); on <- Seq("t._ROW_ID = s.id", "t.id = s.id")) {
+      withTable("s", "t") {
+        sql("""
+              |CREATE TABLE t (id INT, x INT) TBLPROPERTIES (
+              |  'row-tracking.enabled' = 'true',
+              |  'data-evolution.enabled' = 'true',
+              |  'vector.file.format' = 'parquet')
+              |""".stripMargin)
+        sql("INSERT INTO t SELECT /*+ REPARTITION(1) */ CAST(id AS INT), 0 FROM range(0, 4)")
+        paimonCatalog.alterTable(
+          Identifier.create(dbName0, "t"),
+          SchemaChange.addColumn("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT())),
+          false)
+        backfillVectors(loadTable("t"), "embedding", 2L, Seq(2f, 3f))
+        val files = loadTable("t").store().newScan().plan().files().asScala.map(_.file())
+        assert(
+          files
+            .map(f => (f.fileName().contains(".vector."), f.firstRowId().longValue(), f.rowCount()))
+            .toSet == Set((false, 0L, 4L), (true, 2L, 2L)),
+          files)
+
+        sql("CREATE TABLE s (id BIGINT, x INT, embedding ARRAY<FLOAT>)")
+        sql("INSERT INTO s VALUES (0, 7, array(CAST(-1 AS FLOAT), CAST(-1 AS FLOAT)))")
+        sql(s"""
+               |MERGE INTO t USING s ON $on
+               |WHEN MATCHED THEN UPDATE SET t.$column = s.$column
+               |""".stripMargin)
+
+        val first = if (column == "x") Row(0, 7, null) else Row(0, 0, -1.0f)
+        checkAnswer(
+          sql("SELECT id, x, embedding[0] FROM t"),
+          Seq(first, Row(1, 0, null), Row(2, 0, 2.0f), Row(3, 0, 3.0f)))
+      }
+    }
+  }
+
+  test("Data Evolution: vector-only delta keeps sequence metadata and pushed counts") {
+    withTable("t") {
+      sql("""
+            |CREATE TABLE t (id INT NOT NULL, embedding ARRAY<FLOAT> NOT NULL) TBLPROPERTIES (
+            |  'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true',
+            |  'vector.file.format' = 'parquet',
+            |  'vector-field' = 'embedding',
+            |  'field.embedding.vector-dim' = '2')
+            |""".stripMargin)
+      sql("""
+            |INSERT INTO t SELECT /*+ REPARTITION(1) */ CAST(id AS INT), array(1.0f, 0.0f)
+            |FROM range(0, 4)
+            |""".stripMargin)
+      paimonCatalog.alterTable(
+        Identifier.create(dbName0, "t"),
+        Seq(SchemaChange.addColumn("embedding_v2", DataTypes.VECTOR(2, DataTypes.FLOAT()))).asJava,
+        false
+      )
+      val start = loadTable("t").latestSnapshot().get().id()
+      backfillVectors(loadTable("t"), "embedding", 0L, Seq(10f, 11f, 12f))
+      backfillVectors(loadTable("t"), "embedding_v2", 2L, Seq(22f, 23f))
+
+      val delta = spark.read
+        .format("paimon")
+        .option("incremental-between", s"$start,${start + 2}")
+        .option("incremental-between-scan-mode", "delta")
+        .table("t")
+      checkAnswer(
+        delta.selectExpr("_ROW_ID", "_SEQUENCE_NUMBER"),
+        Seq(Row(0L, start + 1), Row(1L, start + 1), Row(2L, start + 2), Row(3L, start + 2)))
+      checkAnswer(
+        delta.selectExpr("_ROW_ID", "_SEQUENCE_NUMBER", "embedding[0]"),
+        Seq(
+          Row(0L, start + 1, 10f),
+          Row(1L, start + 1, 11f),
+          Row(2L, start + 2, 12f),
+          Row(3L, start + 2, null)))
+
+      assert(delta.schema("embedding").nullable)
+      assert(!spark.table("t").schema("embedding").nullable)
+      checkAnswer(delta.filter(delta("embedding").isNull).selectExpr("_ROW_ID"), Row(3L))
+      checkAnswer(delta.selectExpr("COUNT(embedding)", "COUNT(id)"), Row(3L, 0L))
+
+      val incremental = s"paimon_incremental_query('t', $start, ${start + 2})"
+      checkAnswer(
+        sql(s"WITH d AS (SELECT embedding FROM $incremental) SELECT COUNT(embedding) FROM d"),
+        Row(3L))
+      checkAnswer(sql(s"SELECT (SELECT COUNT(embedding) FROM $incremental)"), Row(3L))
+
+      val projected = sql(s"WITH d AS (SELECT embedding FROM $incremental) SELECT embedding FROM d")
+      assert(projected.schema("embedding").nullable)
+      val vectors = Seq(Row(Seq(10f, 10f)), Row(Seq(11f, 11f)), Row(Seq(12f, 12f)), Row(null))
+      checkAnswer(projected, vectors)
+
+      sql(s"""ALTER TABLE t SET TBLPROPERTIES (
+             |  'incremental-between' = '$start,${start + 2}',
+             |  'incremental-between-scan-mode' = 'delta')
+             |""".stripMargin)
+      val chained = sql("""
+                          |WITH d AS (SELECT embedding FROM t),
+                          |     e AS (SELECT embedding AS vector FROM d)
+                          |SELECT vector FROM e
+                          |""".stripMargin)
+      assert(chained.schema("vector").nullable)
+      checkAnswer(chained, vectors)
+      sql(
+        "ALTER TABLE t UNSET TBLPROPERTIES ('incremental-between', 'incremental-between-scan-mode')")
+
+      val tracking = sql(
+        s"SELECT * FROM paimon_incremental_query('`t$$row_tracking`', " +
+          s"$start, ${start + 2})")
+      val snapshotTracking = sql("SELECT * FROM `t$row_tracking`").schema
+      Seq("_ROW_ID", "_SEQUENCE_NUMBER").foreach {
+        name => assert(tracking.schema(name).nullable == snapshotTracking(name).nullable)
+      }
+
+      val table = loadTable("t")
+      table.createTag("4242", start)
+      table.createTag("4243", start + 2)
+      val tagged = spark.read.format("paimon").option("incremental-between", "4242,4243")
+      assert(!tagged.table("t").schema("embedding").nullable)
+      val taggedDelta = tagged.option("incremental-between-tag-to-snapshot", "true").table("t")
+      checkAnswer(taggedDelta.selectExpr("COUNT(embedding)"), Row(3L))
+
+      val count = delta.selectExpr("COUNT(*)")
+      checkAnswer(count, Row(4L))
+      if (gteqSpark3_3) {
+        assert(collect(count.queryExecution.executedPlan) {
+          case scan: LocalTableScanExec => scan
+        }.size == 1)
+      }
+
+      val latest = spark.read.format("paimon").option("scan.mode", "latest-delta").table("t")
+      checkAnswer(latest.selectExpr("COUNT(embedding)", "COUNT(*)"), Row(0L, 2L))
+      checkAnswer(latest.selectExpr("_ROW_ID", "embedding"), Seq(Row(2L, null), Row(3L, null)))
+      checkAnswer(
+        latest.filter(latest("embedding").isNull).selectExpr("_ROW_ID"),
+        Seq(Row(2L), Row(3L)))
+
+      // Paimon's micro-batch stream uses SupportsTriggerAvailableNow, added in Spark 3.3.
+      if (gteqSpark3_3) {
+        withTempDir {
+          checkpoint =>
+            val stream =
+              spark.readStream.format("paimon").option("scan.mode", "latest-full").table("t")
+            assert(stream.schema("embedding").nullable)
+            val query = stream
+              .selectExpr("id", "embedding[0]", "embedding_v2[0]", "embedding IS NULL")
+              .writeStream
+              .format("memory")
+              .queryName("vector_only_delta_stream")
+              .option("checkpointLocation", checkpoint.getCanonicalPath)
+              .start()
+            try {
+              query.processAllAvailable()
+              val initial = Seq(
+                Row(0, 10f, null, false),
+                Row(1, 11f, null, false),
+                Row(2, 12f, 22f, false),
+                Row(3, 1f, 23f, false))
+              checkAnswer(sql("SELECT * FROM vector_only_delta_stream"), initial)
+              backfillVectors(loadTable("t"), "embedding_v2", 2L, Seq(32f, 33f))
+              query.processAllAvailable()
+              checkAnswer(
+                sql("SELECT * FROM vector_only_delta_stream"),
+                initial ++ Seq(Row(null, null, 32f, true), Row(null, null, 33f, true)))
+            } finally {
+              query.stop()
+            }
+        }
+      }
+    }
+  }
+
+  /** Writes `values` to the vector column for consecutive row ids starting at `firstRowId`. */
+  private def backfillVectors(
+      table: FileStoreTable,
+      column: String,
+      firstRowId: Long,
+      values: Seq[Float]): Unit = {
+    val readSnapshot = table.latestSnapshot().get().id()
+    val builder = table.newBatchWriteBuilder()
+    val write = builder.newWrite().withWriteType(table.rowType().project(column))
+    val commit = builder.newCommit()
+    try {
+      values.foreach(v => write.write(GenericRow.of(BinaryVector.fromPrimitiveArray(Array(v, v)))))
+      val messages = write.prepareCommit().asScala.map {
+        message =>
+          val m = message.asInstanceOf[CommitMessageImpl]
+          val increment = m.newFilesIncrement()
+          val files = increment.newFiles().asScala.map(_.assignFirstRowId(firstRowId))
+          new CommitMessageImpl(
+            m.partition(),
+            m.bucket(),
+            m.totalBuckets(),
+            new DataIncrement(
+              files.asJava,
+              increment.deletedFiles(),
+              increment.changelogFiles(),
+              increment.newIndexFiles(),
+              increment.deletedIndexFiles()),
+            m.compactIncrement(),
+            Long.box(readSnapshot)
+          ): CommitMessage
+      }
+      commit.commit(messages.asJava)
+    } finally {
+      commit.close()
+      write.close()
     }
   }
 

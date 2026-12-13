@@ -23,6 +23,7 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.ReadBatchSizer;
+import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -55,6 +56,7 @@ class DataEvolutionTableReadTest {
                 new DataEvolutionTableRead(
                         Collections.emptyList(),
                         schema,
+                        mock(SchemaManager.class),
                         new CoreOptions(options),
                         CatalogContext.create(new Options()),
                         () -> prescanRead,

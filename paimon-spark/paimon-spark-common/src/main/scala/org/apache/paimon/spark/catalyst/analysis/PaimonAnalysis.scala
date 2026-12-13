@@ -18,6 +18,8 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
+import org.apache.paimon.CoreOptions
+import org.apache.paimon.CoreOptions.{IncrementalBetweenScanMode, StartupMode}
 import org.apache.paimon.options.Options
 import org.apache.paimon.spark.{PaimonSparkTableBase, SparkSource, SparkTable}
 import org.apache.paimon.spark.catalyst.Compatibility
@@ -27,21 +29,27 @@ import org.apache.paimon.spark.commands.{PaimonAnalyzeFormatTablePartitionsComma
 import org.apache.paimon.spark.format.PaimonFormatTable
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.spark.write.PaimonWriteRequirement
-import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.utils.GeneratedColumn
+import org.apache.paimon.table.{DataTable, FileStoreTable, SpecialFields}
+import org.apache.paimon.utils.{GeneratedColumn, TagManager}
 
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
-import org.apache.spark.sql.catalyst.analysis.ResolvedTable
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute}
+import org.apache.spark.sql.catalyst.analysis.{ResolvedTable, UpdateAttributeNullability}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, _}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.TableCapability
+import org.apache.spark.sql.connector.read.ScanBuilder
+import org.apache.spark.sql.connector.read.SupportsPushDownRequiredColumns
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Implicits, DataSourceV2Relation}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
+import org.apache.spark.sql.types.{StructField, StructType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import scala.collection.JavaConverters._
+import scala.util.Try
 
 class PaimonAnalysis(session: SparkSession) extends Rule[LogicalPlan] {
   import DataSourceV2Implicits._
@@ -52,7 +60,7 @@ class PaimonAnalysis(session: SparkSession) extends Rule[LogicalPlan] {
       plan.transformDown { case command: V2WriteCommand => resolveWrite(bindWriteOptions(command)) }
     }
 
-    withPaimonWrites.resolveOperatorsDown {
+    resolveDeltaReadNullability(withPaimonWrites).resolveOperatorsDown {
       case merge: MergeIntoTable
           if !merge.resolved && isPaimonTable(merge.targetTable) && merge.childrenResolved =>
         PaimonMergeIntoResolver(merge, session)
@@ -85,6 +93,97 @@ class PaimonAnalysis(session: SparkSession) extends Rule[LogicalPlan] {
           "ALTER TABLE ... REPLACE COLUMNS is not supported for Paimon tables. " +
             "Please use RENAME COLUMN, ALTER COLUMN TYPE, DROP COLUMN, and ADD COLUMN instead.")
     }
+  }
+
+  // Delta rows can omit data fields declared NOT NULL. Update relation output during resolution
+  // so Catalyst retains null checks when optimizing expressions over delta rows.
+  private def resolveDeltaReadNullability(plan: LogicalPlan): LogicalPlan = {
+    val rewritten = AnalysisHelper.allowInvokingTransformsInAnalyzer {
+      plan.transformUpWithSubqueries {
+        case relation: DataSourceV2Relation if relation.table.isInstanceOf[SparkTable] =>
+          withDeltaReadNullability(relation)
+        case relation: StreamingRelationV2 =>
+          relation.table match {
+            case sparkTable @ SparkTable(table: DataTable)
+                if sparkTable.coreOptions.dataEvolutionEnabled() =>
+              val fields = nullableDeltaFields(table)
+              val output = relation.output.map {
+                attr => if (fields.contains(attr.name)) attr.withNullability(true) else attr
+              }
+              if (output == relation.output) {
+                relation
+              } else {
+                // Older Spark micro-batch readers call build without first pruning columns.
+                // Seed the scan with the analyzed schema so its read type still allows NULLs.
+                val streamReadSchema = StructType(output.map {
+                  attr => StructField(attr.name, attr.dataType, attr.nullable, attr.metadata)
+                })
+                val streamTable = new SparkTable(table) {
+                  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+                    val scan = sparkTable.newScanBuilder(options)
+                    scan match {
+                      case projection: SupportsPushDownRequiredColumns =>
+                        projection.pruneColumns(streamReadSchema)
+                      case _ =>
+                    }
+                    scan
+                  }
+                }
+                relation.copy(table = streamTable, output = output)
+              }
+            case _ => relation
+          }
+      }
+    }
+    if (rewritten eq plan) plan
+    else {
+      AnalysisHelper.allowInvokingTransformsInAnalyzer {
+        UpdateAttributeNullability(rebindDeltaCteReferences(rewritten, Map.empty))
+      }
+    }
+  }
+
+  private def rebindDeltaCteReferences(
+      plan: LogicalPlan,
+      cteNullability: Map[Long, Seq[Boolean]]): LogicalPlan = plan match {
+    case withCte: WithCTE =>
+      var definitions = cteNullability
+      val ctes = withCte.cteDefs.map {
+        definition =>
+          // A CTE can depend on earlier definitions. Rebind those references before saving its
+          // output nullability for later definitions and the main query.
+          val updated =
+            UpdateAttributeNullability(rebindDeltaCteReferences(definition, definitions))
+              .asInstanceOf[CTERelationDef]
+          if (updated.resolved) {
+            definitions += updated.id -> updated.output.map(_.nullable)
+          }
+          updated
+      }
+      withCte.withNewChildren(ctes :+ rebindDeltaCteReferences(withCte.plan, definitions))
+    case reference: CTERelationRef =>
+      val nullableIds = cteNullability
+        .get(reference.cteId)
+        .toSeq
+        .flatMap {
+          nullability =>
+            reference.output.zip(nullability).collect {
+              case (attr, true) if !attr.nullable => attr.exprId
+            }
+        }
+        .toSet
+      // A Spark version may carry extra metadata on CTE references. Rewrite just the attributes.
+      reference.transformExpressions {
+        case attr: Attribute if nullableIds.contains(attr.exprId) => attr.withNullability(true)
+      }
+    case other =>
+      other
+        .mapChildren(child => rebindDeltaCteReferences(child, cteNullability))
+        .transformExpressionsUp {
+          case subquery: SubqueryExpression =>
+            subquery.withNewPlan(
+              UpdateAttributeNullability(rebindDeltaCteReferences(subquery.plan, cteNullability)))
+        }
   }
 
   private def resolveWrite(command: V2WriteCommand): LogicalPlan = command match {
@@ -376,6 +475,66 @@ class PaimonAnalysis(session: SparkSession) extends Rule[LogicalPlan] {
 
 object PaimonAnalysis {
   val PAIMON_WRITE_RESOLVED: TreeNodeTag[Unit] = TreeNodeTag[Unit]("paimon.write.resolved")
+
+  private def withDeltaReadNullability(relation: DataSourceV2Relation): DataSourceV2Relation =
+    relation.table match {
+      case sparkTable @ SparkTable(table: DataTable)
+          if sparkTable.coreOptions.dataEvolutionEnabled() =>
+        val fields = nullableDeltaFields(table)
+        val output = relation.output.map {
+          attr => if (fields.contains(attr.name)) attr.withNullability(true) else attr
+        }
+        if (output == relation.output || !canReadBoundedDelta(table, relation.options)) relation
+        else SparkShimLoader.shim.copyDataSourceV2Relation(relation, relation.table, output)
+      case _ => relation
+    }
+
+  private def nullableDeltaFields(table: DataTable): Set[String] = {
+    val partitionKeys = table.partitionKeys()
+    table
+      .rowType()
+      .getFields
+      .asScala
+      .iterator
+      .filter {
+        field =>
+          !field.`type`().isNullable && !SpecialFields.isSystemField(field.id()) &&
+          !partitionKeys.contains(field.name())
+      }
+      .map(_.name())
+      .toSet
+  }
+
+  private def canReadBoundedDelta(
+      table: DataTable,
+      readOptions: CaseInsensitiveStringMap): Boolean = {
+    val options = Options.fromMap(table.options())
+    readOptions.asCaseSensitiveMap().asScala.foreach {
+      case (key, value) => options.set(key, value)
+    }
+    val coreOptions = new CoreOptions(options)
+    val mode = coreOptions.startupMode()
+    if (mode == StartupMode.LATEST_DELTA) {
+      true
+    } else if (
+      mode != StartupMode.INCREMENTAL ||
+      coreOptions.incrementalBetweenScanMode() == IncrementalBetweenScanMode.DIFF
+    ) {
+      false
+    } else if (!options.contains(CoreOptions.INCREMENTAL_BETWEEN)) {
+      options.contains(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP)
+    } else if (coreOptions.incrementalBetweenTagToSnapshot()) {
+      true
+    } else {
+      // A pair of tags defaults to DIFF. Numeric tag names take precedence over snapshot IDs.
+      val bounds = coreOptions.incrementalBetween()
+      def isSnapshotId(value: String): Boolean = Try(java.lang.Long.parseLong(value)).isSuccess
+      isSnapshotId(bounds.getLeft) && isSnapshotId(bounds.getRight) && {
+        val tags = new TagManager(table.fileIO(), table.location(), coreOptions.branch())
+        !tags.tagExists(bounds.getLeft) || !tags.tagExists(bounds.getRight)
+      }
+    }
+  }
 }
 
 case class PaimonPostHocResolutionRules(session: SparkSession) extends Rule[LogicalPlan] {
@@ -421,6 +580,7 @@ case class PaimonPostHocResolutionRules(session: SparkSession) extends Rule[Logi
       case _ => withoutHiveDynamicPartitionMarkers
     }
   }
+
 }
 
 object PaimonV2WriteCommand {

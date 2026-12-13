@@ -36,7 +36,6 @@ import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.SnapshotNotExistPlan;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
-import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InternalRowUtils;
@@ -206,15 +205,25 @@ public class TableQueryAuthResult implements Serializable {
      */
     public Set<String> authFields(List<String> readFields, @Nullable Predicate filter) {
         Set<String> postMask = postMaskFilterFields(filter, extractColumnMasking().keySet());
-        // requiredAuthFields de-duplicates, so a plain concatenation is enough here
+        Set<String> fields = policyFieldsWithPostMaskOperands(readFields, postMask);
+        fields.addAll(postMask);
+        return fields;
+    }
+
+    /** Returns the fields whose values are needed by row filters and active column masks. */
+    public Set<String> policyFields(List<String> readFields, @Nullable Predicate filter) {
+        return policyFieldsWithPostMaskOperands(
+                readFields, postMaskFilterFields(filter, extractColumnMasking().keySet()));
+    }
+
+    private Set<String> policyFieldsWithPostMaskOperands(
+            List<String> readFields, Set<String> postMask) {
+        // requiredAuthFields de-duplicates the visible fields.
         List<String> visible =
                 postMask.isEmpty()
                         ? readFields
                         : ListUtils.union(readFields, new ArrayList<>(postMask));
-        Set<String> ruleFields = requiredAuthFields(visible);
-        // requiredAuthFields returns what the rules read, not the operands themselves
-        ruleFields.addAll(postMask);
-        return ruleFields;
+        return requiredAuthFields(visible);
     }
 
     @Nullable
@@ -456,17 +465,21 @@ public class TableQueryAuthResult implements Serializable {
             if (!tableType.containsField(name)) {
                 continue;
             }
-            // rules must not touch a nested-pruned column (partial value)
-            DataField tableField = tableType.getField(name);
-            if (!readType.getField(name).type().equals(tableField.type())) {
-                throw new IllegalStateException(
-                        String.format(
-                                "Query auth rules involve column '%s', which the query "
-                                        + "projects with a pruned type %s instead of its "
-                                        + "table type %s; cannot apply the rules to a "
-                                        + "partial column.",
-                                name, readType.getField(name).type(), tableField.type()));
+            DataType tableFieldType = tableType.getField(name).type();
+            DataType readFieldType = readType.getField(name).type();
+            // A nullable projection still contains the whole column. Its nested shape must match.
+            if (readFieldType.equals(tableFieldType)
+                    || (readFieldType.isNullable()
+                            && readFieldType.equalsIgnoreNullable(tableFieldType))) {
+                continue;
             }
+            throw new IllegalStateException(
+                    String.format(
+                            "Query auth rules involve column '%s', which the query "
+                                    + "projects with a pruned type %s instead of its "
+                                    + "table type %s; cannot apply the rules to a "
+                                    + "partial column.",
+                            name, readFieldType, tableFieldType));
         }
         for (String name : ruleFields) {
             if (resolvedBlobViewFields.contains(name) && !readType.containsField(name)) {

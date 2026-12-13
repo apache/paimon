@@ -160,7 +160,11 @@ abstract class PaimonBaseScan(table: InnerTable)
       throw new UnsupportedOperationException(
         "Option 'postpone.merge-on-read' is only supported for batch reads.")
     }
-    new PaimonMicroBatchStream(table.asInstanceOf[DataTable], readBuilder, checkpointLocation)
+    new PaimonMicroBatchStream(
+      table.asInstanceOf[DataTable],
+      readBuilder,
+      checkpointLocation,
+      snapshotReadBuilder)
   }
 
   override def estimateStatistics: Statistics = {

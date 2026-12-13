@@ -40,7 +40,8 @@ import scala.collection.mutable
 class PaimonMicroBatchStream(
     originTable: DataTable,
     readBuilder: ReadBuilder,
-    checkpointLocation: String)
+    checkpointLocation: String,
+    snapshotReadBuilder: Option[ReadBuilder] = None)
   extends MicroBatchStream
   with SupportsTriggerAvailableNow
   with StreamHelper
@@ -231,7 +232,9 @@ class PaimonMicroBatchStream(
       readBuilder,
       blobAsDescriptor = blobAsDescriptor,
       uriReaderFactory = uriReaderFactory,
-      blobDescriptorFieldIndices = blobDescriptorFieldIndices)
+      blobDescriptorFieldIndices = blobDescriptorFieldIndices,
+      snapshotReadBuilder = snapshotReadBuilder
+    )
   }
 
   override def initialOffset(): Offset = {

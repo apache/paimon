@@ -145,6 +145,33 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     TypeUtils.withMissingFields(tableRowType, readTableRowType, partitionFields.asJava)
   }
 
+  private lazy val requestedReadType: RowType = {
+    if (!coreOptions.dataEvolutionEnabled()) {
+      readRowTypeWithPartitions
+    } else {
+      val nullableFields = requiredSchema.fields.iterator.filter(_.nullable).map(_.name).toSet
+      val partitionKeys = table.partitionKeys()
+      readRowTypeWithPartitions.copy(readRowTypeWithPartitions.getFields.asScala.map {
+        field =>
+          if (
+            !field.`type`().isNullable && nullableFields.contains(field.name()) &&
+            !SpecialFields.isSystemField(field.id()) && !partitionKeys.contains(field.name())
+          ) {
+            field.copy(true)
+          } else {
+            field
+          }
+      }.asJava)
+    }
+  }
+
+  protected def snapshotReadBuilder: Option[ReadBuilder] = {
+    // A stream exposes a nullable schema across its full snapshot and subsequent deltas.
+    // Read the full snapshot with the storage nullability, without changing its Spark output.
+    if (requestedReadType == readRowTypeWithPartitions) None
+    else Some(buildReadBuilder(pushedPartitionFilters, readRowTypeWithPartitions))
+  }
+
   private lazy val initialReadBuilder: ReadBuilder = buildReadBuilder(pushedPartitionFilters)
 
   /**
@@ -154,8 +181,13 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   def readBuilder: ReadBuilder = initialReadBuilder
 
   /** Builds a ReadBuilder; runtime filtering rebuilds one instead of mutating the previous. */
-  protected def buildReadBuilder(partitionFilters: Seq[PartitionPredicate]): ReadBuilder = {
-    val _readBuilder = table.newReadBuilder().withReadType(readRowTypeWithPartitions)
+  protected def buildReadBuilder(partitionFilters: Seq[PartitionPredicate]): ReadBuilder =
+    buildReadBuilder(partitionFilters, requestedReadType)
+
+  private def buildReadBuilder(
+      partitionFilters: Seq[PartitionPredicate],
+      readType: RowType): ReadBuilder = {
+    val _readBuilder = table.newReadBuilder().withReadType(readType)
     if (partitionFilters.nonEmpty) {
       _readBuilder.withPartitionFilter(PartitionPredicate.and(partitionFilters.asJava))
     }
