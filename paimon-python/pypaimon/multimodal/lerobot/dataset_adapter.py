@@ -23,6 +23,7 @@ from contextlib import ExitStack
 from dataclasses import MISSING, fields
 from functools import partial
 from itertools import accumulate
+import copy
 import json
 import operator
 
@@ -93,8 +94,6 @@ class _DatasetInfo(dict):
         return getattr(DatasetInfo, name)
 
     def to_dict(self):
-        import copy
-
         result = copy.deepcopy(dict(self))
         for feature in result.get("features", {}).values():
             if isinstance(feature.get("shape"), tuple):
@@ -126,8 +125,8 @@ class _DatasetMetadata(_PaimonLeRobotMetadata, LeRobotDatasetMetadata):
         if pending and not self.__dict__.get("_depth_stats_scaling", False):
             self.__dict__["_depth_stats_pending"] = True
             self.__dict__["_depth_stats_scaling"] = True
-            self.__dict__["stats"] = None if stats is None else dict(stats)
             try:
+                self.__dict__["stats"] = copy.deepcopy(stats)
                 self.rescale_depth_stats(self._depth_output_unit)
             except BaseException:
                 self.__dict__["stats"] = stats

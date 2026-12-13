@@ -925,12 +925,14 @@ class _SourceEpisodeFrameReader:
 
 def _official_dataset_type(name):
     from importlib.metadata import PackageNotFoundError, version
-    from packaging.version import Version
 
     try:
-        if Version(version("lerobot")) < Version("0.7"):
-            return None
+        installed = version("lerobot")
     except PackageNotFoundError:
+        return None
+
+    from packaging.version import Version
+    if Version(installed).release < (0, 7):
         return None
     from pypaimon.multimodal.lerobot import dataset_adapter
 

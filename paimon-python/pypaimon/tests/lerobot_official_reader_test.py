@@ -132,6 +132,15 @@ def test_official_dataset_spawn_workers_and_pickle(tmp_path, combined, video):
             assert sum(len(batch["index"]) for batch in batches) == len(dataset)
 
 
+@pytest.mark.parametrize("version", ["0.7.0.dev0", "0.7.0rc1"])
+def test_prerelease_uses_07_readers(version):
+    from pypaimon.multimodal.lerobot.dataset import _official_dataset_type
+
+    with patch("importlib.metadata.version", return_value=version):
+        assert issubclass(_official_dataset_type("PaimonLeRobotDataset"), LeRobotDataset)
+        assert issubclass(_official_dataset_type("PaimonMultiLeRobotDataset"), MultiLeRobotDataset)
+
+
 def test_official_multi_dataset_rejects_source_selector(tmp_path):
     with pytest.raises(TypeError, match="dataset_index"):
         pm.PaimonMultiLeRobotDataset(None, dataset_index=0)
@@ -641,6 +650,7 @@ def test_official_depth_stats_retry_and_lazy_storage(tmp_path):
         rescale = meta.rescale_depth_stats
 
         def fail_after_scaling(unit):
+            meta.stats["depth"]["mean"][0][0][0] *= 1000
             rescale(unit)
             raise ValueError("injected scaling failure")
 
