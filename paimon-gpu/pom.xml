@@ -98,6 +98,15 @@ under the License.
             <artifactId>paimon-format</artifactId>
             <version>${project.version}</version>
             <scope>provided</scope>
+            <exclusions>
+                <!-- In a reactor build (-am), paimon-format brings orc-core -> orc-shims ->
+                     hadoop-client-api, which the enforcer below refuses: the module's Parquet
+                     tests use hadoop-common's Configuration instead. -->
+                <exclusion>
+                    <groupId>org.apache.hadoop</groupId>
+                    <artifactId>hadoop-client-api</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
 
         <!-- TornadoVM is supplied at run time by its SDK, which also holds the native libraries. -->

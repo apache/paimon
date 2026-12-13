@@ -30,6 +30,8 @@ import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 import uk.ac.manchester.tornado.cudf.Cudf;
 
+import javax.annotation.Nullable;
+
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.locks.ReentrantLock;
@@ -128,6 +130,65 @@ final class DeviceCompactor implements AutoCloseable {
         return (int) capacity;
     }
 
+    /** The per-column byte stride a batch's string column is read into. */
+    static long charsStride(long charsPerColumn) {
+        return Math.max(1024, Long.highestOneBit(Math.max(1, charsPerColumn - 1)) << 1);
+    }
+
+    /**
+     * Why a batch of {@code rows} rows, with up to {@code charsPerColumn} bytes per string column,
+     * cannot run on a plan for {@code layout}; null when it can. Every buffer and every slot offset
+     * the kernels compute is an int, so each flattened size must stay below 2^31.
+     */
+    @Nullable
+    static String unindexable(KvLayout layout, long rows, long charsPerColumn) {
+        long capacity = MIN_CAPACITY;
+        while (capacity < rows) {
+            capacity <<= 1;
+        }
+        if (capacity > (1 << 30)) {
+            return "a batch of " + rows + " rows";
+        }
+        return beyondIntIndexing(layout, capacity, charsStride(charsPerColumn));
+    }
+
+    @Nullable
+    private static String beyondIntIndexing(KvLayout layout, long capacity, long charsStride) {
+        int strings = layout.stringColumns.length;
+        long[] sizes = {
+            Math.max(1, layout.intSlots) * capacity,
+            layout.longSlots * capacity,
+            layout.doubleSlots * capacity,
+            layout.validColumns() * capacity,
+            Math.max(1, layout.outIntSlots) * capacity,
+            Math.max(1, layout.outLongSlots) * capacity,
+            layout.outDoubleSlots * capacity,
+            layout.fieldIds.length * capacity,
+            strings * (capacity + 1),
+            strings * charsStride
+        };
+        String[] names = {
+            "int columns",
+            "long columns",
+            "double columns",
+            "validity",
+            "output int columns",
+            "output long columns",
+            "output double columns",
+            "output validity",
+            "string offsets",
+            "string bytes"
+        };
+        for (int i = 0; i < sizes.length; i++) {
+            if (sizes[i] > Integer.MAX_VALUE) {
+                return String.format(
+                        "%s of %d elements at a capacity of %d rows, beyond int indexing",
+                        names[i], sizes[i], capacity);
+            }
+        }
+        return null;
+    }
+
     /**
      * Runs one batch.
      *
@@ -167,16 +228,19 @@ final class DeviceCompactor implements AutoCloseable {
             boolean dropDelete,
             int codec) {
         int capacity = capacityFor(rows);
-        long chars = Math.max(1024, Long.highestOneBit(Math.max(1, charsPerColumn - 1)) << 1);
+        long chars = charsStride(charsPerColumn);
         if (plan == null || plan.capacity < capacity || plan.charsStride < chars) {
+            int newCapacity = Math.max(capacity, plan == null ? 0 : plan.capacity);
+            long newChars = Math.max(chars, plan == null ? 0 : plan.charsStride);
+            // Refused before anything is allocated; the caller hands the compaction to Paimon.
+            String why = beyondIntIndexing(layout, newCapacity, newChars);
+            if (why != null) {
+                throw new IllegalArgumentException("No device plan for this batch: " + why);
+            }
             if (plan != null) {
                 plan.close();
             }
-            plan =
-                    new Plan(
-                            layout,
-                            Math.max(capacity, plan == null ? 0 : plan.capacity),
-                            Math.max(chars, plan == null ? 0 : plan.charsStride));
+            plan = new Plan(layout, newCapacity, newChars);
         }
         try {
             return plan.run(inputs, rows, output, dropDelete, codec);
@@ -248,19 +312,27 @@ final class DeviceCompactor implements AutoCloseable {
             this.capacity = capacity;
             this.charsStride = charsStride;
             int strings = layout.stringColumns.length;
-            IntArray ints = new IntArray(Math.max(1, layout.intSlots) * capacity);
+            IntArray ints =
+                    new IntArray(Math.toIntExact((long) Math.max(1, layout.intSlots) * capacity));
             LongArray longs = new LongArray((long) layout.longSlots * capacity);
-            DoubleArray doubles = new DoubleArray(Math.max(1, layout.doubleSlots * capacity));
+            DoubleArray doubles =
+                    new DoubleArray(
+                            Math.toIntExact(Math.max(1L, (long) layout.doubleSlots * capacity)));
             ByteArray valid = new ByteArray((long) layout.validColumns() * capacity);
             IntArray order = new IntArray(capacity);
             ByteArray mask = new ByteArray(capacity);
             IntArray selected = new IntArray(capacity);
             IntArray gatherMap = new IntArray(capacity);
-            IntArray outInts = new IntArray(Math.max(1, layout.outIntSlots) * capacity);
+            IntArray outInts =
+                    new IntArray(
+                            Math.toIntExact((long) Math.max(1, layout.outIntSlots) * capacity));
             LongArray outLongs = new LongArray((long) Math.max(1, layout.outLongSlots) * capacity);
-            DoubleArray outDoubles = new DoubleArray(Math.max(1, layout.outDoubleSlots * capacity));
+            DoubleArray outDoubles =
+                    new DoubleArray(
+                            Math.toIntExact(Math.max(1L, (long) layout.outDoubleSlots * capacity)));
             ByteArray outValid = new ByteArray((long) layout.fieldIds.length * capacity);
-            IntArray stringOffsets = new IntArray(Math.max(1, strings * (capacity + 1)));
+            IntArray stringOffsets =
+                    new IntArray(Math.toIntExact(Math.max(1L, (long) strings * (capacity + 1))));
             ByteArray stringChars = new ByteArray(Math.max(1, strings * charsStride));
             IntArray spec = IntArray.fromArray(layout.gatherSpec);
             int groups = capacity / CompactKernels.GROUP;

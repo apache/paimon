@@ -138,6 +138,54 @@ public class GpuCompactionITCase {
         }
     }
 
+    /**
+     * The factory is built on the table, but the compacting write runs on {@code
+     * table.copy(ignore-delete=true)}: the writer's options decide, and the device does not take a
+     * compaction whose retractions the writer ignores. Paimon keeps key 7; so must the factory.
+     * Needs no device.
+     */
+    @Test
+    public void testIgnoreDeleteOnTheWriterCompactsOnTheCpu() throws Exception {
+        assertWriterOverrideCompactsOnTheCpu(
+                Collections.singletonMap("ignore-delete", "true"), "ignore-delete");
+    }
+
+    /**
+     * A {@code file.format=orc} override on the compacting write: the device writes Parquet only,
+     * so the factory leaves the compaction to Paimon, which writes ORC. Needs no device.
+     */
+    @Test
+    public void testOrcOnTheWriterCompactsOnTheCpu() throws Exception {
+        assertWriterOverrideCompactsOnTheCpu(
+                Collections.singletonMap("file.format", "orc"), "a file format other than parquet");
+    }
+
+    private void assertWriterOverrideCompactsOnTheCpu(Map<String, String> override, String reason)
+            throws Exception {
+        java.nio.file.Path cpuDir = tempDir.resolve("cpu");
+        java.nio.file.Path gpuDir = tempDir.resolve("gpu");
+        FileStoreTable cpu = createTable(cpuDir);
+        writeRow(cpu, GenericRow.of(7L, 1, 1.0, 0L, 0, BinaryString.fromString("a")));
+        writeRow(cpu, GenericRow.ofKind(RowKind.DELETE, 7L, 1, 1.0, 0L, 0, null));
+        copy(cpuDir, gpuDir);
+        FileStoreTable gpu = load(gpuDir);
+
+        try (GpuCompactRewriterFactory factory = new GpuCompactRewriterFactory(gpu)) {
+            compact(cpu, null, true, override);
+            compact(gpu, factory, true, override);
+            assertSame(cpu, gpu);
+            assertThat(factory.stats()).startsWith("device batches=0 ").contains(reason);
+        }
+    }
+
+    /** Writes one row and commits it. */
+    private void writeRow(FileStoreTable table, InternalRow row) throws Exception {
+        try (TableWriteImpl<?> write = table.newWrite("test")) {
+            write.write(row);
+            commit(table, write);
+        }
+    }
+
     @Test
     public void testDeviceCompactionsMatchPaimons() throws Exception {
         assumeDevice();
@@ -376,7 +424,17 @@ public class GpuCompactionITCase {
 
     private void compact(FileStoreTable table, GpuCompactRewriterFactory factory, boolean full)
             throws Exception {
-        Map<String, String> dynamic = new HashMap<>();
+        compact(table, factory, full, Collections.emptyMap());
+    }
+
+    /** Compacts every bucket through a write on {@code table.copy(dynamic)}, as an engine would. */
+    private void compact(
+            FileStoreTable table,
+            GpuCompactRewriterFactory factory,
+            boolean full,
+            Map<String, String> extra)
+            throws Exception {
+        Map<String, String> dynamic = new HashMap<>(extra);
         dynamic.put("write-only", "false");
         if (!full) {
             dynamic.put("num-sorted-run.compaction-trigger", "2");

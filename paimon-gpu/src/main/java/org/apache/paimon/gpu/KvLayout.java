@@ -237,6 +237,11 @@ final class KvLayout {
         return readColumns.length + stringColumns.length;
     }
 
+    /** Whether a device plan built for this layout serves the other: both derive from the types. */
+    boolean sameAs(KvLayout other) {
+        return keyType.equals(other.keyType) && valueType.equals(other.valueType);
+    }
+
     /**
      * The layout for a table whose compactions the device can run exactly as Paimon's merge-tree
      * rewriter does, or null with the reason appended to {@code why}.

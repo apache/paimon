@@ -39,6 +39,43 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 public class DeviceCompactorTest {
 
+    /**
+     * A BIGINT key and 32 DOUBLE values: at 33,554,433 rows the capacity is 2^26, and 32 double
+     * slots of it are 2^31 elements, beyond the kernels' int offsets. The batch is refused before
+     * any buffer is sized; one row fewer fits. No buffer is allocated.
+     */
+    @Test
+    public void testRefusesABatchItsBuffersCannotIndex() {
+        java.util.List<DataField> values = new java.util.ArrayList<>();
+        values.add(new DataField(0, "k", DataTypes.BIGINT().notNull()));
+        for (int i = 1; i <= 32; i++) {
+            values.add(new DataField(i, "d" + i, DataTypes.DOUBLE()));
+        }
+        RowType key =
+                new RowType(
+                        Collections.singletonList(
+                                new DataField(
+                                        SpecialFields.KEY_FIELD_ID_START,
+                                        SpecialFields.KEY_FIELD_PREFIX + "k",
+                                        DataTypes.BIGINT().notNull())));
+        KvLayout layout = KvLayout.of(key, new RowType(values), options(), new StringBuilder());
+        assertThat(layout).isNotNull();
+
+        assertThat(DeviceCompactor.unindexable(layout, 33_554_433L, 0))
+                .contains("double columns of 2147483648 elements");
+        assertThat(DeviceCompactor.unindexable(layout, 33_554_432L, 0)).isNull();
+        // String bytes are bounded the same way: one string column of 3 GiB per batch.
+        RowType withString =
+                new RowType(
+                        java.util.Arrays.asList(
+                                new DataField(0, "k", DataTypes.BIGINT().notNull()),
+                                new DataField(1, "s", DataTypes.STRING())));
+        KvLayout strings = KvLayout.of(key, withString, options(), new StringBuilder());
+        assertThat(strings).isNotNull();
+        assertThat(DeviceCompactor.unindexable(strings, 1_000, 3L << 30)).contains("string bytes");
+        assertThat(DeviceCompactor.unindexable(strings, 1_000, 1L << 20)).isNull();
+    }
+
     @Test
     public void testClosedCompactorTakesNoBatch() {
         DeviceCompactor device = new DeviceCompactor(layout());
@@ -88,9 +125,13 @@ public class DeviceCompactorTest {
                 new RowType(
                         Collections.singletonList(
                                 new DataField(0, "k", DataTypes.BIGINT().notNull())));
+        return KvLayout.of(key, value, options(), new StringBuilder());
+    }
+
+    private static CoreOptions options() {
         Options options = new Options();
         options.set("file.format", "parquet");
         options.set("file.compression", "zstd");
-        return KvLayout.of(key, value, new CoreOptions(options), new StringBuilder());
+        return new CoreOptions(options);
     }
 }

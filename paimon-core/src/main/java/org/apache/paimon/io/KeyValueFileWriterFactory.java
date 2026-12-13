@@ -108,6 +108,16 @@ public class KeyValueFileWriterFactory {
         return valueType;
     }
 
+    /** The options this writer writes with: the table's, with any dynamic options applied. */
+    public CoreOptions options() {
+        return options;
+    }
+
+    /** The schema id written into the files' metadata. */
+    public long schemaId() {
+        return schemaId;
+    }
+
     public boolean hasBlobExternalizer() {
         return blobExternalizer != null;
     }

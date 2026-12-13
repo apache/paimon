@@ -125,6 +125,12 @@ final class GpuMergeTreeCompactRewriter extends AbstractCompactRewriter {
                     rows += file.rowCount();
                 }
                 long chars = layout.stringColumns.length == 0 ? 0 : stringBytes(files);
+                String unindexable = DeviceCompactor.unindexable(layout, rows, chars);
+                if (unindexable != null) {
+                    cpuReason = unindexable;
+                    LOG.debug("Compaction on the CPU: {}", cpuReason);
+                    break;
+                }
                 Path output = outputs.newPath();
                 written.add(output);
                 long t0 = System.nanoTime();

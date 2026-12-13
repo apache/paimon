@@ -58,19 +58,17 @@ public final class GpuCompactRewriterFactory implements CompactRewriterFactory, 
     private static final Logger LOG = LoggerFactory.getLogger(GpuCompactRewriterFactory.class);
 
     private final FileStoreTable table;
-    private final CoreOptions options;
     private final long maxBatchRows;
     private final GpuMergeTreeCompactRewriter.Stats stats = new GpuMergeTreeCompactRewriter.Stats();
+    /** The device plan, opened for the layout of the first writer the device can take. */
     private DeviceCompactor device;
+
     private KvLayout layout;
-    private Optional<SimpleStatsExtractor> extractor;
-    private boolean checked;
     /** Set by {@link #close()}, and never cleared: a closed factory opens no device plan. */
     private boolean closed;
 
     public GpuCompactRewriterFactory(FileStoreTable table) {
         this.table = table;
-        this.options = table.coreOptions();
         this.maxBatchRows =
                 Long.parseLong(
                         table.options().getOrDefault(MAX_BATCH_ROWS, Long.toString(64L << 20)));
@@ -89,37 +87,42 @@ public final class GpuCompactRewriterFactory implements CompactRewriterFactory, 
         }
         KeyValueFileWriterFactory writerFactory =
                 ((MergeTreeCompactRewriter) defaultRewriter).writerFactory();
-        if (!checked) {
-            checked = true;
-            StringBuilder why = new StringBuilder();
-            layout = KvLayout.of(writerFactory.keyType(), writerFactory.valueType(), options, why);
-            if (layout == null) {
-                LOG.info("Table {} compacts on the CPU: {}", table.name(), why);
-                stats.cpu(why.toString());
-            } else {
-                RowType writeRowType = KeyValue.schema(layout.keyType, layout.valueType);
-                extractor =
-                        FileFormat.fromIdentifier("parquet", options.toConfiguration())
-                                .createStatsExtractor(
-                                        writeRowType,
-                                        StatsCollectorFactories.createStatsFactories(
-                                                options.statsMode(),
-                                                options,
-                                                writeRowType.getFieldNames()));
-                device = new DeviceCompactor(layout);
-            }
-        }
-        if (layout == null) {
-            // Unsupported table.
+        // Eligibility, schema and output format come from the writer, not from the table this
+        // factory was built with: a write may run on table.copy(dynamicOptions), and an option
+        // such as ignore-delete or file.format changes what a compaction must produce.
+        CoreOptions options = writerFactory.options();
+        StringBuilder why = new StringBuilder();
+        KvLayout candidate =
+                KvLayout.of(writerFactory.keyType(), writerFactory.valueType(), options, why);
+        if (candidate == null) {
+            LOG.debug("Bucket {} of {} compacts on the CPU: {}", bucket, table.name(), why);
+            stats.cpu(why.toString());
             return defaultRewriter;
         }
+        if (layout == null) {
+            layout = candidate;
+            device = new DeviceCompactor(layout);
+        } else if (!layout.sameAs(candidate)) {
+            // One device plan per factory: a writer whose layout differs from it is left to Paimon.
+            stats.cpu("a writer whose layout differs from the device plan's");
+            return defaultRewriter;
+        }
+        RowType writeRowType = KeyValue.schema(layout.keyType, layout.valueType);
+        Optional<SimpleStatsExtractor> extractor =
+                FileFormat.fromIdentifier("parquet", options.toConfiguration())
+                        .createStatsExtractor(
+                                writeRowType,
+                                StatsCollectorFactories.createStatsFactories(
+                                        options.statsMode(),
+                                        options,
+                                        writeRowType.getFieldNames()));
         return new GpuMergeTreeCompactRewriter(
                 defaultRewriter,
                 writerFactory,
                 layout,
                 device,
                 options,
-                table.schema().id(),
+                writerFactory.schemaId(),
                 extractor,
                 maxBatchRows,
                 stats);
