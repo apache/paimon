@@ -1532,8 +1532,30 @@ public class JdbcCatalogTest extends CatalogTestBase {
         catalog.alterView(identifier, ImmutableList.of(ViewChange.setOption("k", "v")), false);
         assertThat(catalog.getView(identifier).options()).containsEntry("k", "v");
 
+        ViewChange missingKey =
+                ViewChange.assertViewState(
+                        "spark",
+                        view.query(),
+                        view.dialects().get("spark"),
+                        Collections.singletonMap("k", null));
+        assertThatThrownBy(
+                        () ->
+                                catalog.alterView(
+                                        identifier,
+                                        ImmutableList.of(
+                                                ViewChange.setOption("side_effect", "value"),
+                                                missingKey),
+                                        false))
+                .isInstanceOf(Catalog.ViewChangedException.class);
+        assertThat(catalog.getView(identifier).options()).doesNotContainKey("side_effect");
+
         catalog.alterView(identifier, ImmutableList.of(ViewChange.removeOption("k")), false);
         assertThat(catalog.getView(identifier).options()).doesNotContainKey("k");
+        catalog.alterView(
+                identifier,
+                ImmutableList.of(missingKey, ViewChange.setOption("checked", "value")),
+                false);
+        assertThat(catalog.getView(identifier).options()).containsEntry("checked", "value");
 
         catalog.alterView(
                 identifier, ImmutableList.of(ViewChange.updateComment("new comment")), false);

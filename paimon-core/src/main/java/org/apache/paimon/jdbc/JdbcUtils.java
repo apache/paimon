@@ -27,11 +27,13 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Maps;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.util.Collections;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -640,21 +642,23 @@ public class JdbcUtils {
             String sql,
             String... args) {
         try {
-            return connections.run(
-                    conn -> {
-                        try (PreparedStatement preparedStatement = conn.prepareStatement(sql)) {
-                            for (int pos = 0; pos < args.length; pos++) {
-                                preparedStatement.setString(pos + 1, args[pos]);
-                            }
-                            return preparedStatement.executeUpdate();
-                        }
-                    });
+            return connections.run(conn -> executeUpdate(conn, sql, args));
         } catch (SQLException e) {
             sqlErrorHandler.accept(e);
             throw new RuntimeException(String.format("Failed to execute: %s", sql), e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RuntimeException("Interrupted in SQL command", e);
+        }
+    }
+
+    private static int executeUpdate(Connection connection, String sql, String... args)
+            throws SQLException {
+        try (PreparedStatement preparedStatement = connection.prepareStatement(sql)) {
+            for (int pos = 0; pos < args.length; pos++) {
+                preparedStatement.setString(pos + 1, args[pos]);
+            }
+            return preparedStatement.executeUpdate();
         }
     }
 
@@ -928,30 +932,53 @@ public class JdbcUtils {
         }
     }
 
-    /** Update view. */
-    public static void updateView(
+    /** Update a view only if its schema still matches the previous read. */
+    static boolean updateViewIfUnchanged(
             JdbcClientPool connections,
             String storeKey,
             String databaseName,
             String viewName,
-            String viewSchemaJson) {
-        int updatedRecords =
-                execute(
-                        connections,
-                        JdbcUtils.UPDATE_VIEW_SQL,
-                        viewSchemaJson,
-                        storeKey,
-                        databaseName,
-                        viewName);
+            String previousSchemaJson,
+            String updatedSchemaJson)
+            throws SQLException, InterruptedException {
+        return connections.run(
+                conn -> {
+                    String databaseProduct = conn.getMetaData().getDatabaseProductName();
+                    return executeUpdate(
+                                    conn,
+                                    UPDATE_VIEW_SQL
+                                            + " AND "
+                                            + exactViewSchemaComparison(databaseProduct),
+                                    updatedSchemaJson,
+                                    storeKey,
+                                    databaseName,
+                                    viewName,
+                                    previousSchemaJson)
+                            == 1;
+                });
+    }
 
-        if (updatedRecords == 0) {
-            throw new JdbcViewConflictException(
-                    JdbcViewConflictKind.NOT_EXISTS,
-                    String.format("View does not exist: %s.%s", databaseName, viewName));
-        } else if (updatedRecords != 1) {
-            LOG.warn(
-                    "Update operation affected {} rows: the view table's primary key assumption has been violated",
-                    updatedRecords);
+    // Compare the stored text exactly, even when the database uses a custom collation.
+    private static String exactViewSchemaComparison(String databaseProduct) {
+        switch (databaseProduct.toLowerCase(Locale.ROOT)) {
+            case "mysql":
+            case "mariadb":
+                return "CAST(CONVERT("
+                        + VIEW_SCHEMA
+                        + " USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY)";
+            case "postgresql":
+                return VIEW_SCHEMA + " COLLATE \"C\" = ?";
+            case "sqlite":
+                return VIEW_SCHEMA + " COLLATE BINARY = ?";
+            case "h2":
+                return "STRINGTOUTF8(" + VIEW_SCHEMA + ") = STRINGTOUTF8(?)";
+            case "microsoft sql server":
+                // The legacy TEXT column cannot be compared directly.
+                return "CONVERT(VARBINARY(MAX), CONVERT(NVARCHAR(MAX), CONVERT(VARCHAR(MAX), "
+                        + VIEW_SCHEMA
+                        + "))) = CONVERT(VARBINARY(MAX), CONVERT(NVARCHAR(MAX), ?))";
+            default:
+                return VIEW_SCHEMA + " = ?";
         }
     }
 

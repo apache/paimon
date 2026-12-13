@@ -196,6 +196,55 @@ abstract class PaimonViewTestBase extends PaimonHiveTestBase {
     }
   }
 
+  test("Paimon View: native time travel uses the deferred name rules") {
+    assume(gteqSpark3_3)
+    sql(s"USE $paimonHiveCatalogName")
+    withDatabase("view_db1", "view_db2") {
+      sql("CREATE DATABASE view_db1")
+      sql("CREATE DATABASE view_db2")
+      withTable("view_db1.orders", "view_db2.orders") {
+        sql("CREATE TABLE view_db1.orders (id INT) USING paimon")
+        sql("CREATE TABLE view_db2.orders (id INT) USING paimon")
+        sql("INSERT INTO view_db1.orders VALUES (17)")
+        sql("INSERT INTO view_db2.orders VALUES (23)")
+        val view = s"$paimonHiveCatalogName.view_db1.v_time_travel"
+        val query = "SELECT id FROM orders VERSION AS OF 1"
+        withView(view) {
+          sql(s"USE $paimonHiveCatalogName.view_db1")
+          sql(s"CREATE VIEW $view AS $query")
+          checkAnswer(sql(s"SELECT * FROM $view"), Row(17))
+          val properties = sql(s"SHOW CREATE TABLE $view").collect().head.getString(0)
+          assert(properties.contains("'spark.view.resolve-in-view-namespace' = 'false'"))
+          val explicit = intercept[UnsupportedOperationException] {
+            sql(
+              s"CREATE OR REPLACE VIEW $view TBLPROPERTIES " +
+                s"('spark.view.resolve-in-view-namespace' = 'true') AS $query")
+          }
+          assert(explicit.getMessage.contains("resolves some of its names later in analysis"))
+          sql(s"USE $paimonHiveCatalogName.view_db2")
+          checkAnswer(sql(s"SELECT * FROM $view"), Row(23))
+          sql(s"USE $paimonHiveCatalogName")
+        }
+      }
+    }
+  }
+
+  test("Paimon View: native change queries reject explicit namespace binding") {
+    assume(gteqSpark4_2)
+    sql(s"USE $paimonHiveCatalogName")
+    withDatabase("view_db1") {
+      sql("CREATE DATABASE view_db1")
+      val view = s"$paimonHiveCatalogName.view_db1.v_changes"
+      val error = intercept[UnsupportedOperationException] {
+        sql(
+          s"CREATE VIEW $view TBLPROPERTIES " +
+            "('spark.view.resolve-in-view-namespace' = 'true') " +
+            "AS SELECT * FROM orders CHANGES FROM VERSION 1")
+      }
+      assert(error.getMessage.contains("resolves some of its names later in analysis"))
+    }
+  }
+
   test("Paimon View: catalogs registered later do not change what a view reads") {
     sql(s"USE $paimonHiveCatalogName")
     withDatabase("review_sales", "review_app") {
@@ -360,6 +409,77 @@ abstract class PaimonViewTestBase extends PaimonHiveTestBase {
     }
   }
 
+  test("Paimon View: Spark session namespace references use the deferred name rules") {
+    assume(gteqSpark4_2)
+    sql(s"USE $paimonHiveCatalogName")
+    withDatabase("view_db1") {
+      sql("CREATE DATABASE view_db1")
+      val view = s"$paimonHiveCatalogName.view_db1.v_catalog"
+      val outer = s"$sparkCatalogName.$hiveDbName.v_session_catalog_file"
+      val table = "session.view_catalog_orders"
+      withView(view) {
+        val creator = spark.newSession()
+        creator.conf.set(
+          "spark.sql.catalog.session",
+          "org.apache.spark.sql.connector.catalog.InMemoryTableCatalog")
+        creator.sql(s"CREATE TABLE $table (id INT) USING parquet")
+        try {
+          creator.sql(s"INSERT INTO $table VALUES (17)")
+          creator.sql(s"CREATE VIEW $view AS SELECT id FROM $table")
+          checkAnswer(creator.sql(s"SELECT * FROM $view"), Row(17))
+          val properties = creator.sql(s"SHOW CREATE TABLE $view").collect().head.getString(0)
+          assert(properties.contains("'spark.view.resolve-in-view-namespace' = 'false'"))
+          creator.sql(s"CREATE VIEW $outer AS SELECT * FROM $view")
+
+          creator.sql("CREATE TEMP VIEW view_catalog_orders AS SELECT 99 AS id")
+          Seq(false -> Row(99), true -> Row(17)).foreach {
+            case (persistentFirst, expected) =>
+              creator.conf.set("spark.sql.legacy.persistentCatalogFirst", persistentFirst.toString)
+              checkAnswer(creator.sql(s"SELECT * FROM $view"), expected)
+              checkAnswer(creator.sql(s"SELECT * FROM $outer"), Row(17))
+          }
+          val error = intercept[UnsupportedOperationException] {
+            creator.sql(
+              s"CREATE OR REPLACE VIEW $view TBLPROPERTIES " +
+                s"('spark.view.resolve-in-view-namespace' = 'true') AS SELECT id FROM $table")
+          }
+          assert(error.getMessage.contains("resolves some of its names later in analysis"))
+        } finally {
+          creator.catalog.dropTempView("view_catalog_orders")
+          creator.sql(s"DROP VIEW IF EXISTS $outer")
+          creator.sql(s"DROP TABLE $table")
+        }
+      }
+    }
+  }
+
+  test("Paimon View: session remains a regular catalog on Spark before 4.2") {
+    assume(!gteqSpark4_2)
+    sql(s"USE $paimonHiveCatalogName")
+    withDatabase("view_db1") {
+      sql("CREATE DATABASE view_db1")
+      val view = s"$paimonHiveCatalogName.view_db1.v_catalog"
+      val table = "session.view_catalog_orders"
+      withView(view) {
+        val creator = spark.newSession()
+        creator.conf.set("spark.sql.legacy.persistentCatalogFirst", "false")
+        creator.conf.set(
+          "spark.sql.catalog.session",
+          "org.apache.spark.sql.connector.catalog.InMemoryTableCatalog")
+        creator.sql(s"CREATE TABLE $table (id INT) USING parquet")
+        try {
+          creator.sql(s"INSERT INTO $table VALUES (17)")
+          creator.sql(
+            s"CREATE VIEW $view TBLPROPERTIES " +
+              s"('spark.view.resolve-in-view-namespace' = 'true') AS SELECT id FROM $table")
+          checkAnswer(creator.sql(s"SELECT * FROM $view"), Row(17))
+        } finally {
+          creator.sql(s"DROP TABLE $table")
+        }
+      }
+    }
+  }
+
   test("Paimon View: databases named like data sources resolve in the view catalog") {
     // A view of paimon_hive is read from the catalog paimon. parquet and orc name file sources,
     // jdbc names a source that cannot read files. Only paimon_hive has orc.
@@ -455,26 +575,178 @@ abstract class PaimonViewTestBase extends PaimonHiveTestBase {
     }
   }
 
-  test("Paimon View: a direct file read does not record a same-named catalog") {
+  test("Paimon View: Spark 4 native views honor the live SQL-on-file setting") {
+    assume(gteqSpark4_0)
     sql(s"USE $paimonHiveCatalogName")
     withDatabase("view_db1") {
       sql("CREATE DATABASE view_db1")
       val view = s"$paimonHiveCatalogName.view_db1.v_file"
-      withView(view) {
+      val outer = s"$sparkCatalogName.$hiveDbName.v_native_file"
+      withView(view, outer) {
         withTempDir {
           dir =>
             val path = s"${dir.getCanonicalPath}/data"
             sql("SELECT 17 AS id").write.parquet(path)
+            withSQLConf("spark.sql.runSQLOnFiles" -> "true") {
+              sql(s"CREATE VIEW $view AS SELECT id FROM parquet.`$path`")
+              sql(s"CREATE VIEW $outer AS SELECT * FROM $view")
+              checkAnswer(sql(s"SELECT * FROM $outer"), Row(17))
+              withSQLConf("spark.sql.runSQLOnFiles" -> "false") {
+                Seq(view, outer).foreach {
+                  name =>
+                    val error = intercept[Exception](sql(s"SELECT * FROM $name").collect())
+                    assert(error.getMessage.contains("spark.sql.runSQLOnFiles"), error.getMessage)
+                }
+              }
+            }
+        }
+      }
+    }
+  }
+
+  test("Paimon View: stored file references survive a same-named table in the view catalog") {
+    val name = s"view_payload_${System.nanoTime()}"
+    val table = s"$paimonHiveCatalogName.parquet.$name"
+    val view = s"$paimonHiveCatalogName.view_db1.v_file"
+    val laterView = s"$paimonHiveCatalogName.view_db1.v_file_later"
+    val mixedView = s"$paimonHiveCatalogName.view_db1.v_mixed"
+    sql(s"USE $paimonHiveCatalogName")
+    try {
+      sql("SELECT 17 AS id").write.parquet(name)
+      withDatabase("view_db1", "parquet") {
+        sql("CREATE DATABASE view_db1")
+        sql("CREATE DATABASE parquet")
+        withTable(table) {
+          withView(view, laterView, mixedView) {
             val creator = spark.newSession()
             creator.conf.set(
               "spark.sql.catalog.parquet",
               "org.apache.spark.sql.connector.catalog.InMemoryTableCatalog")
-            val query = s"SELECT id FROM parquet.`$path`"
+            creator.sql(s"USE $paimonHiveCatalogName.view_db1")
+            val query = s"SELECT id FROM parquet.`$name`"
             checkAnswer(creator.sql(query), Row(17))
             creator.sql(s"CREATE VIEW $view AS $query")
-
             checkAnswer(creator.sql(s"SELECT * FROM $view"), Row(17))
             checkAnswer(sql(s"SELECT * FROM $view"), Row(17))
+
+            sql(s"CREATE TABLE $table (id INT) USING paimon")
+            sql(s"INSERT INTO $table VALUES (99)")
+            checkAnswer(creator.sql(query), Row(17))
+            checkAnswer(creator.sql(s"SELECT * FROM $view"), Row(17))
+            checkAnswer(sql(s"SELECT * FROM $view"), Row(17))
+
+            creator.sql(s"CREATE VIEW $laterView AS $query")
+            checkAnswer(sql(s"SELECT * FROM $laterView"), Row(17))
+            creator.sql("CREATE NAMESPACE parquet.external")
+            creator.sql("CREATE TABLE parquet.external.orders (id INT) USING parquet")
+            creator.sql("INSERT INTO parquet.external.orders VALUES (23)")
+            creator.sql(
+              s"CREATE VIEW $mixedView AS $query UNION ALL SELECT id FROM parquet.external.orders")
+            checkAnswer(creator.sql(s"SELECT * FROM $mixedView"), Seq(Row(17), Row(23)))
+
+            // A stored file is never replaced by the same-named table.
+            new scala.reflect.io.Directory(new java.io.File(name)).deleteRecursively()
+            val error = intercept[Exception](sql(s"SELECT * FROM $view").collect())
+            assert(error.getMessage.contains("Path does not exist"), error.getMessage)
+          }
+        }
+      }
+    } finally {
+      new scala.reflect.io.Directory(new java.io.File(name)).deleteRecursively()
+    }
+  }
+
+  test("Paimon View: a dropped table does not become a same-named file") {
+    val name = s"view_payload_${System.nanoTime()}"
+    val table = s"$paimonHiveCatalogName.parquet.$name"
+    val view = s"$paimonHiveCatalogName.view_db1.v_table"
+    sql(s"USE $paimonHiveCatalogName")
+    try {
+      sql("SELECT 17 AS id").write.parquet(name)
+      withDatabase("view_db1", "parquet") {
+        sql("CREATE DATABASE view_db1")
+        sql("CREATE DATABASE parquet")
+        withTable(table) {
+          withView(view) {
+            sql(s"CREATE TABLE $table (id INT) USING paimon")
+            sql(s"INSERT INTO $table VALUES (99)")
+            sql(s"CREATE VIEW $view AS SELECT id FROM parquet.`$name`")
+            checkAnswer(sql(s"SELECT * FROM $view"), Row(99))
+            sql(s"DROP TABLE $table")
+            val error = intercept[Exception](sql(s"SELECT * FROM $view").collect())
+            assert(error.getMessage.replace("`", "").contains(table), error.getMessage)
+          }
+        }
+      }
+    } finally {
+      new scala.reflect.io.Directory(new java.io.File(name)).deleteRecursively()
+    }
+  }
+
+  test("Paimon View: a dropped table in a provider-named catalog does not become a file") {
+    val name = s"view_payload_${System.nanoTime()}"
+    val table = s"parquet.`$name`"
+    val view = s"$paimonHiveCatalogName.view_db1.v_table"
+    sql(s"USE $paimonHiveCatalogName")
+    try {
+      sql("SELECT 17 AS id").write.parquet(name)
+      withDatabase("view_db1") {
+        sql("CREATE DATABASE view_db1")
+        withView(view) {
+          val creator = spark.newSession()
+          creator.conf.set(
+            "spark.sql.catalog.parquet",
+            "org.apache.spark.sql.connector.catalog.InMemoryTableCatalog")
+          creator.sql(s"CREATE TABLE $table (id INT) USING parquet")
+          creator.sql(s"INSERT INTO $table VALUES (99)")
+          creator.sql(s"CREATE VIEW $view AS SELECT id FROM $table")
+          checkAnswer(creator.sql(s"SELECT * FROM $view"), Row(99))
+          val outer = s"$sparkCatalogName.$hiveDbName.v_catalog_file"
+          val testCapturedConf = !gteqSpark4_0
+          try {
+            if (testCapturedConf) {
+              creator.sql(s"CREATE VIEW $outer AS SELECT * FROM $view")
+              checkAnswer(creator.sql(s"SELECT * FROM $outer"), Row(99))
+            }
+            creator.sql(s"DROP TABLE $table")
+            checkAnswer(creator.sql(s"SELECT * FROM $table"), Row(17))
+            val error = intercept[Exception](creator.sql(s"SELECT * FROM $view").collect())
+            assert(error.getMessage.contains(s"catalog relation parquet.$name"), error.getMessage)
+            if (testCapturedConf) {
+              creator.conf.set("spark.sql.runSQLOnFiles", "false")
+              // In Spark 3, resolution inside a native view uses its captured SQL configuration.
+              intercept[Exception](creator.sql(s"SELECT * FROM $outer").collect())
+            }
+          } finally {
+            if (testCapturedConf) {
+              creator.sql(s"DROP VIEW IF EXISTS $outer")
+            }
+          }
+        }
+      }
+    } finally {
+      new scala.reflect.io.Directory(new java.io.File(name)).deleteRecursively()
+    }
+  }
+
+  test("Paimon View: independent options for separate reads of the same file") {
+    assume(gteqSpark4_0)
+    sql(s"USE $paimonHiveCatalogName")
+    withDatabase("view_db1") {
+      sql("CREATE DATABASE view_db1")
+      val view = s"$paimonHiveCatalogName.view_db1.v_file_options"
+      withView(view) {
+        withTempDir {
+          dir =>
+            val path = s"${dir.getCanonicalPath}/data"
+            sql("SELECT '1' AS id").write.option("header", "true").csv(path)
+            val query =
+              s"SELECT id FROM csv.`$path` WITH (header = 'true') " +
+                s"UNION ALL SELECT _c0 AS id FROM csv.`$path` WITH (header = 'false')"
+            val expected = Seq(Row("1"), Row("1"), Row("id"))
+            checkAnswer(sql(query), expected)
+            sql(s"CREATE VIEW $view AS $query")
+            checkAnswer(sql(s"SELECT * FROM $view"), expected)
         }
       }
     }
@@ -752,6 +1024,7 @@ abstract class PaimonViewTestBase extends PaimonHiveTestBase {
                     |COMMENT 'test comment'
                     |TBLPROPERTIES \(
                     |  'k1' = 'v1',
+                    |  'spark.view.file-relations' = '\[\]',
                     |  'spark.view.referred-catalogs' = '\[\]',
                     |  'spark.view.resolve-in-view-namespace' = 'true',
                     |  'transient_lastDdlTime' = '\d+'\)

@@ -19,11 +19,15 @@
 package org.apache.paimon.flink.procedure;
 
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogLoader;
+import org.apache.paimon.catalog.DelegateCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.flink.FlinkCatalog;
 import org.apache.paimon.flink.RESTCatalogITCaseBase;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.view.View;
+import org.apache.paimon.view.ViewChange;
 import org.apache.paimon.view.ViewImpl;
 
 import org.apache.flink.types.Row;
@@ -165,5 +169,97 @@ public class AlterViewDialectITCase extends RESTCatalogITCaseBase {
         assertThat(catalog.getView(identifier).options())
                 .containsEntry("spark.view.referred-catalogs", "[]")
                 .doesNotContainKey("spark.view.default-referred-catalogs");
+    }
+
+    @Test
+    public void testUpdateSparkDialectWithoutDefaultQuery() throws Exception {
+        Catalog catalog = flinkCatalog().catalog();
+        Identifier identifier = Identifier.create(DATABASE_NAME, "spark_view_without_default");
+        catalog.createView(
+                identifier,
+                new ViewImpl(
+                        identifier,
+                        Collections.singletonList(new DataField(0, "a", DataTypes.STRING())),
+                        null,
+                        Collections.singletonMap("spark", "SELECT 'a' AS a"),
+                        null,
+                        Collections.emptyMap()),
+                false);
+
+        AlterViewDialectProcedure procedure = new AlterViewDialectProcedure();
+        procedure.withCatalog(catalog);
+        String query = "SELECT 'b' AS a";
+        assertThat(procedure.call(null, identifier.getFullName(), "update", "spark", query))
+                .containsExactly("Success");
+        View updated = catalog.getView(identifier);
+        assertThat(updated.query()).isNull();
+        assertThat(updated.query("spark")).isEqualTo(query);
+    }
+
+    @Test
+    public void testConcurrentSparkDialectUpdatesKeepTheDefaultBinding() throws Exception {
+        Catalog catalog = flinkCatalog().catalog();
+        Identifier identifier = Identifier.create(DATABASE_NAME, "concurrent_spark_view");
+        String original = "SELECT * FROM sales.orders";
+        String replacement = original + " WHERE a IS NOT NULL";
+        Map<String, String> options = new HashMap<>();
+        options.put("spark.view.resolve-in-view-namespace", "true");
+        options.put("spark.view.referred-catalogs", "[]");
+        options.put("spark.view.file-relations", "[]");
+        catalog.createView(
+                identifier,
+                new ViewImpl(
+                        identifier,
+                        Collections.singletonList(new DataField(0, "a", DataTypes.STRING())),
+                        original,
+                        Collections.singletonMap("spark", original),
+                        null,
+                        options),
+                false);
+
+        AlterViewDialectProcedure competing = new AlterViewDialectProcedure();
+        competing.withCatalog(catalog);
+        Catalog interleaved =
+                new DelegateCatalog(catalog) {
+                    private boolean firstUpdate = true;
+
+                    @Override
+                    public CatalogLoader catalogLoader() {
+                        return catalog.catalogLoader();
+                    }
+
+                    @Override
+                    public void alterView(
+                            Identifier view, List<ViewChange> changes, boolean ignoreIfNotExists)
+                            throws Catalog.ViewNotExistException,
+                                    Catalog.DialectAlreadyExistException,
+                                    Catalog.DialectNotExistException {
+                        if (firstUpdate) {
+                            firstUpdate = false;
+                            assertThat(
+                                            competing.call(
+                                                    null,
+                                                    identifier.getFullName(),
+                                                    "update",
+                                                    "spark",
+                                                    replacement))
+                                    .containsExactly("Success");
+                        }
+                        super.alterView(view, changes, ignoreIfNotExists);
+                    }
+                };
+
+        AlterViewDialectProcedure procedure = new AlterViewDialectProcedure();
+        procedure.withCatalog(interleaved);
+        assertThat(procedure.call(null, identifier.getFullName(), "update", "spark", original))
+                .containsExactly("Success");
+        View updated = catalog.getView(identifier);
+        assertThat(updated.query("spark")).isEqualTo(original);
+        assertThat(updated.options())
+                .containsEntry("spark.view.referred-catalogs", "[]")
+                .containsEntry("spark.view.file-relations", "[]")
+                .doesNotContainKeys(
+                        "spark.view.default-referred-catalogs",
+                        "spark.view.default-file-relations");
     }
 }

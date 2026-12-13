@@ -21,7 +21,7 @@ package org.apache.paimon.spark.execution
 import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.catalyst.analysis.PaimonViewDependencyChecker
 import org.apache.paimon.spark.leafnode.PaimonLeafV2CommandExec
-import org.apache.paimon.view.View
+import org.apache.paimon.view.{SparkViewOptions, View}
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
@@ -72,12 +72,17 @@ case class CreatePaimonViewExec(
       catalog.dropView(ident, true)
     }
 
+    val storedProperties = if (properties.contains(SparkViewOptions.FILE_RELATIONS)) {
+      properties + (SparkViewOptions.BINDING_QUERY -> SparkViewOptions.queryFingerprint(queryText))
+    } else {
+      properties
+    }
     catalog.createView(
       ident,
       finalSchema,
       queryText,
       comment.orNull,
-      properties.asJava,
+      storedProperties.asJava,
       allowExisting)
 
     Nil
@@ -194,11 +199,11 @@ case class ShowCreatePaimonViewExec(output: Seq[Attribute], catalog: SupportView
   }
 
   private def showProperties(view: View, builder: StringBuilder): Unit = {
-    if (!view.options().isEmpty) {
-      val props = view.options().asScala.toSeq.sortBy(_._1).map {
-        case (key, value) =>
-          s"'${escapeSingleQuotedString(key)}' = '${escapeSingleQuotedString(value)}'"
-      }
+    val props = (view.options().asScala - SparkViewOptions.BINDING_QUERY).toSeq.sortBy(_._1).map {
+      case (key, value) =>
+        s"'${escapeSingleQuotedString(key)}' = '${escapeSingleQuotedString(value)}'"
+    }
+    if (props.nonEmpty) {
       builder ++= s"TBLPROPERTIES ${concatByMultiLines(props)}"
     }
   }

@@ -49,10 +49,18 @@ class AlterViewDialectProcedureTest extends PaimonSparkTestWithRestCatalogBase {
         .isEqualTo(query)
 
     checkViewQuery(viewName, query)
+    val duplicate = intercept[Exception] {
+      spark.sql(s"CALL sys.alter_view_dialect('$viewName', 'add', 'spark', 'SELECT')")
+    }
+    assert(duplicate.getMessage.contains("already exists"), duplicate.getMessage)
 
     checkAnswer(
       spark.sql(s"CALL sys.alter_view_dialect('$viewName', 'drop', '${SupportView.DIALECT}')"),
       Row(true))
+    val missing = intercept[Exception] {
+      spark.sql(s"CALL sys.alter_view_dialect('$viewName', 'update', 'spark', 'SELECT')")
+    }
+    assert(missing.getMessage.contains("doesn't exist"), missing.getMessage)
 
     checkAnswer(
       spark.sql(
@@ -119,7 +127,7 @@ class AlterViewDialectProcedureTest extends PaimonSparkTestWithRestCatalogBase {
         withTempView("tmp") {
           spark.sql("SELECT 2 AS id").createOrReplaceTempView("tmp")
           val error = intercept[Exception] {
-            spark.sql("CALL sys.alter_view_dialect('v', 'update', 'spark', 'SELECT * FROM tmp')")
+            spark.sql("CALL sys.alter_view_dialect('v', 'add', 'spark', 'SELECT * FROM tmp')")
           }
           assert(error.getMessage.contains("cannot read the temporary view tmp"), error.getMessage)
         }
@@ -170,6 +178,101 @@ class AlterViewDialectProcedureTest extends PaimonSparkTestWithRestCatalogBase {
             intercept[UnsupportedOperationException](spark.sql("SELECT * FROM v").collect())
           assert(error.getMessage.contains("reads catalog extra"), error.getMessage)
       }
+    }
+  }
+
+  test("Spark dialect changes save and restore file bindings") {
+    withView("v") {
+      withTempDir {
+        dir =>
+          val defaultPath = s"${dir.getCanonicalPath}/default"
+          val overridePath = s"${dir.getCanonicalPath}/override"
+          spark.sql("SELECT 17 AS id").write.parquet(defaultPath)
+          spark.sql("SELECT 23 AS id").write.parquet(overridePath)
+          val defaultQuery = s"SELECT id FROM parquet.`$defaultPath`"
+          val overrideQuery = s"SELECT id FROM parquet.`$overridePath`"
+          spark.sql(s"CREATE VIEW v AS $defaultQuery")
+          val ident = Identifier.create(dbName0, "v")
+          val fileOption = "spark.view.file-relations"
+          def options = paimonCatalog.getView(ident).options()
+          val defaultBinding = options.get(fileOption)
+          assert(defaultBinding.contains(defaultPath), defaultBinding)
+
+          spark.sql(s"CALL sys.alter_view_dialect('v', 'update', 'spark', '$overrideQuery')")
+          assert(options.get(fileOption).contains(overridePath), options)
+          assert(options.get("spark.view.default-file-relations") == defaultBinding, options)
+          checkAnswer(spark.sql("SELECT * FROM v"), Row(23))
+
+          spark.sql(s"CALL sys.alter_view_dialect('v', 'update', 'spark', '$defaultQuery')")
+          assert(options.get(fileOption) == defaultBinding, options)
+          assert(!options.containsKey("spark.view.default-file-relations"), options)
+          spark.sql(s"CALL sys.alter_view_dialect('v', 'update', 'spark', '$overrideQuery')")
+          spark.sql("CALL sys.alter_view_dialect('v', 'drop', 'spark')")
+          assert(options.get(fileOption) == defaultBinding, options)
+          checkAnswer(spark.sql("SELECT * FROM v"), Row(17))
+      }
+    }
+  }
+
+  test("direct catalog dialect changes keep bindings associated with their SQL") {
+    withView("v") {
+      withTempDir {
+        dir =>
+          val creator = spark.newSession()
+          creator.conf.set("spark.sql.catalog.extra", classOf[SparkCatalog].getName)
+          creator.conf.set("spark.sql.catalog.extra.warehouse", dir.getCanonicalPath)
+          creator.sql("CREATE TABLE extra.default.orders (id INT)")
+          creator.sql("INSERT INTO extra.default.orders VALUES (23)")
+          creator.sql("USE paimon.test")
+          spark.sql("CREATE VIEW v AS SELECT 17 AS id")
+          val ident = Identifier.create(dbName0, "v")
+          val overrideQuery = "SELECT id FROM extra.default.orders"
+          paimonCatalog.alterView(
+            ident,
+            java.util.Collections.singletonList(ViewChange.updateDialect("spark", overrideQuery)),
+            false)
+          checkAnswer(creator.sql("SELECT * FROM v"), Row(23))
+          spark.sql(s"CALL sys.alter_view_dialect('v', 'update', 'spark', '$overrideQuery')")
+          checkAnswer(creator.sql("SELECT * FROM v"), Row(23))
+          spark.sql("CALL sys.alter_view_dialect('v', 'drop', 'spark')")
+          checkAnswer(spark.sql("SELECT * FROM v"), Row(17))
+          assert(paimonCatalog.getView(ident).options().get("spark.view.referred-catalogs") == "[]")
+
+          creator.sql(s"CALL sys.alter_view_dialect('v', 'add', 'spark', '$overrideQuery')")
+          paimonCatalog.alterView(
+            ident,
+            java.util.Collections.singletonList(ViewChange.dropDialect("spark")),
+            false)
+          checkAnswer(spark.sql("SELECT * FROM v"), Row(17))
+      }
+    }
+  }
+
+  test("Spark dialect procedures can repair a stored null override") {
+    withView("v") {
+      spark.sql("CREATE VIEW v AS SELECT 17 AS id")
+      val ident = Identifier.create(dbName0, "v")
+      paimonCatalog.alterView(
+        ident,
+        java.util.Collections.singletonList(
+          ViewChange.setOption("spark.view.file-relations", null)),
+        false)
+      checkAnswer(spark.sql("SELECT * FROM v"), Row(17))
+
+      def clearQuery(): Unit = {
+        paimonCatalog.alterView(
+          ident,
+          java.util.Collections.singletonList(ViewChange.updateDialect("spark", null)),
+          false)
+      }
+      clearQuery()
+      checkAnswer(
+        spark.sql("CALL sys.alter_view_dialect('v', 'update', 'spark', 'SELECT 23 AS id')"),
+        Row(true))
+      checkAnswer(spark.sql("SELECT * FROM v"), Row(23))
+      clearQuery()
+      checkAnswer(spark.sql("CALL sys.alter_view_dialect('v', 'drop', 'spark')"), Row(true))
+      checkAnswer(spark.sql("SELECT * FROM v"), Row(17))
     }
   }
 

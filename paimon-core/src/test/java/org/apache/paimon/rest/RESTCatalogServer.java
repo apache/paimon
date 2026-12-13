@@ -932,6 +932,11 @@ public class RESTCatalogServer {
                                     e.getMessage(),
                                     404);
                     return mockResponse(response, 404);
+                } catch (Catalog.ViewChangedException e) {
+                    response =
+                            new ErrorResponse(
+                                    ErrorResponse.RESOURCE_TYPE_VIEW, null, e.getMessage(), 409);
+                    return mockResponse(response, 409);
                 } catch (Catalog.ViewAlreadyExistException e) {
                     response =
                             new ErrorResponse(
@@ -3088,7 +3093,14 @@ public class RESTCatalogServer {
                         Map<String, String> newOptions = new HashMap<>(view.options());
                         String newComment = view.comment().orElse(null);
                         for (ViewChange viewChange : request.viewChanges()) {
-                            if (viewChange instanceof ViewChange.SetViewOption) {
+                            if (viewChange instanceof ViewChange.AssertViewState) {
+                                ViewChange.AssertViewState expected =
+                                        (ViewChange.AssertViewState) viewChange;
+                                if (!expected.matches(
+                                        view.query(), view.dialects(), view.options())) {
+                                    throw new Catalog.ViewChangedException(identifier);
+                                }
+                            } else if (viewChange instanceof ViewChange.SetViewOption) {
                                 ViewChange.SetViewOption setViewOption =
                                         (ViewChange.SetViewOption) viewChange;
                                 newOptions.put(setViewOption.key(), setViewOption.value());
