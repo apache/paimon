@@ -268,11 +268,14 @@ Use `staging_prefix="oss://my-bucket/tmp/video/"` to choose another private
 same-region prefix. Credentials must allow source reads, target writes, reads
 and deletion. The signed HTTPS endpoint is public by default. Set
 `internal=True` when the consumer has OSS intranet access.
-Context exit or `clip.close()` deletes each temporary copy. For versioned
-destinations, the reader deletes the exact version returned by the upload
-and needs `oss:DeleteObjectVersion` on the staging prefix. URL expiration
-alone does not remove objects. Configure a lifecycle rule for abandoned
-copies, including noncurrent versions when applicable.
+
+Context exit or `clip.close()` attempts to delete each temporary copy using
+current credentials. If multipart completion times out, the reader checks
+the destination's upload marker before deleting it. If ownership cannot be
+verified, the reader leaves the object in place. Versioned destinations
+require `oss:DeleteObjectVersion` on the staging prefix for cleanup.
+URL expiration alone does not remove objects. Configure a lifecycle rule
+for abandoned copies, including noncurrent versions when applicable.
 Do not log or persist signed URLs.
 
 ### Read with PyTorch DataLoader

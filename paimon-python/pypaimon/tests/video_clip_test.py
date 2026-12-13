@@ -29,7 +29,12 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from pypaimon.catalog.rest.rest_token import RESTToken
+from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+from pypaimon.common.options import Options
 from pypaimon.filesystem.oss_blob_presigner import presign_video
+from pypaimon.filesystem.oss_file_io import OssFileIO
+from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
 from pypaimon.multimodal import (
     NoSuchKey, VideoClip, VideoClipError, VideoFrameDescriptor, connect,
 )
@@ -263,8 +268,11 @@ def test_signed_endpoint_and_cleanup(monkeypatch, internal, version_id):
     assert key.startswith("table/_videourl_") and key.endswith(".mp4")
     assert factory.call_args[0][1] == endpoint
     signer.sign_url.assert_called_once_with("GET", key, 300, slash_safe=True)
+    marker = bucket.init_multipart_upload.call_args[1]["headers"]["x-oss-meta-paimon-video-upload-id"]
+    assert marker and marker not in key
     bucket.init_multipart_upload.assert_called_once_with(key, headers={
         "Content-Type": "video/mp4", "x-oss-object-acl": "private",
+        "x-oss-meta-paimon-video-upload-id": marker,
         "x-oss-server-side-encryption": "AES256",
     })
     bucket.upload_part.assert_not_called()
@@ -280,24 +288,109 @@ def test_signed_endpoint_and_cleanup(monkeypatch, internal, version_id):
         bucket.delete_object.assert_called_once_with(key, params={"versionId": version_id})
 
 
-def test_cleanup_uses_uploaded_version_when_verification_fails(monkeypatch):
+@pytest.fixture
+def oss_clip(monkeypatch):
     pytest.importorskip("oss2")
     bucket = MagicMock(bucket_name="bucket")
     bucket.head_object.side_effect = [
-        SimpleNamespace(content_length=1024, headers={"ETag": '"v1"'}), OSError("HEAD failed")]
+        SimpleNamespace(content_length=1024, headers={"ETag": '"v1"'}),
+        SimpleNamespace(content_length=500, content_type="video/mp4")]
     bucket.complete_multipart_upload.return_value = SimpleNamespace(versionid="created-version")
-    file_io = MagicMock()
-    file_io._extract_oss_bucket.return_value = "bucket"
-    file_io._create_oss_bucket.return_value = bucket
-    clip = MagicMock(table_root="oss://bucket/table", first_frame=VideoFrameDescriptor(
-        "oss://bucket/table/video", 57, 500, 0))
-    clip.plan.return_value = VideoCopyPlan(b"", 57, 500, 48, 320, 180)
-    monkeypatch.setattr("pypaimon.filesystem.oss_blob_presigner._video_signer", MagicMock())
+    file_io = OssFileIO.__new__(OssFileIO)
+    file_io.properties = Options({})
+    file_io._create_oss_bucket = MagicMock(return_value=bucket)
+    table = SimpleNamespace(table_path="oss://bucket/table", file_io=file_io)
+    clip = VideoClip(table, VideoFrameDescriptor("oss://bucket/table/video", 57, 500, 0), 48)
+    monkeypatch.setattr(clip, "plan", lambda **kw: VideoCopyPlan(b"", 57, 500, 48, 320, 180))
+    signer = MagicMock(endpoint="https://oss-cn-hangzhou.aliyuncs.com", bucket_name="bucket")
+    signer.sign_url.side_effect = lambda method, key, *a, **kw: "https://bucket.oss-cn-hangzhou.aliyuncs.com/" + key
+    monkeypatch.setattr("pypaimon.filesystem.oss_blob_presigner._video_signer", lambda *args: signer)
+    return clip, bucket
+
+
+def test_cleanup_uses_uploaded_version_when_verification_fails(oss_clip):
+    clip, bucket = oss_clip
+    bucket.head_object.side_effect = [
+        SimpleNamespace(content_length=1024, headers={"ETag": '"v1"'}), OSError("HEAD failed")]
     with pytest.raises(OSError, match="HEAD failed"):
-        presign_video(file_io, clip, timedelta(minutes=5), staging_prefix=None, internal=False,
-                      width=None, height=None, has_security_token=False)
+        clip.to_presigned_url()
     key = bucket.complete_multipart_upload.call_args[0][0]
     bucket.delete_object.assert_called_once_with(key, params={"versionId": "created-version"})
+
+
+@pytest.mark.parametrize("resolving", [False, True])
+def test_cleanup_refreshes_expired_rest_credentials(oss_clip, monkeypatch, resolving):
+    clip, original = oss_clip
+    now = 1700000000
+    old = RESTToken({}, (now + 2 * 3600) * 1000)
+    new = RESTToken({}, (now + 4 * 3600) * 1000)
+    rest = RESTTokenFileIO(None, clip.table_root)
+    rest.token = old
+    monkeypatch.setattr("pypaimon.catalog.rest.rest_token_file_io.time.time", lambda: now)
+    monkeypatch.setattr(rest, "_build_cache_key", lambda: "clip-test")
+    monkeypatch.setattr(rest, "_get_cached_token", lambda key: new)
+    refreshed = MagicMock()
+    for token, delegate in [(old, clip.file_io), (new, refreshed)]:
+        if resolving:
+            resolver = ResolvingFileIO(Options({}))
+            resolver._get_fileio = MagicMock(return_value=delegate)
+            delegate = resolver
+        monkeypatch.setitem(rest._FILE_IO_CACHE, (token, rest._get_file_io_scope()), delegate)
+    clip.file_io = rest
+    with clip:
+        key = urlsplit(clip.to_presigned_url()).path.lstrip("/")
+        now += 2 * 3600 + 1
+    assert rest.token is new
+    original.delete_object.assert_not_called()
+    refreshed._create_oss_bucket.return_value.delete_object.assert_called_once_with(
+        key, params={"versionId": "created-version"})
+
+
+@pytest.mark.parametrize("outcome", ["committed", "unversioned", "conflict", "missing_marker", "head_error"])
+def test_ambiguous_completion_only_deletes_our_upload(oss_clip, outcome):
+    clip, bucket = oss_clip
+    failure = TimeoutError("completion timed out")
+
+    def complete(key, *args, **kwargs):
+        headers = bucket.init_multipart_upload.call_args[1]["headers"].copy()
+        if outcome == "head_error":
+            bucket.head_object.side_effect = OSError("HEAD failed")
+        else:
+            marker = "x-oss-meta-paimon-video-upload-id"
+            if outcome == "conflict":
+                headers[marker] = "other-writer"
+            if outcome == "missing_marker":
+                headers.pop(marker, None)
+            version = None if outcome == "unversioned" else "published-version"
+            bucket.head_object.side_effect = [SimpleNamespace(headers=headers, versionid=version)]
+        raise failure
+
+    bucket.complete_multipart_upload.side_effect = complete
+    # The upload ID can already be gone when the completion response is lost.
+    bucket.abort_multipart_upload.side_effect = OSError("NoSuchUpload")
+    with pytest.raises(TimeoutError) as raised:
+        clip.to_presigned_url()
+    assert raised.value is failure
+    key = bucket.complete_multipart_upload.call_args[0][0]
+    bucket.abort_multipart_upload.assert_called_once()
+    assert bucket.head_object.call_args[0][0] == key
+    if outcome == "committed":
+        bucket.delete_object.assert_called_once_with(key, params={"versionId": "published-version"})
+    elif outcome == "unversioned":
+        bucket.delete_object.assert_called_once_with(key)
+    else:
+        bucket.delete_object.assert_not_called()
+
+
+def test_part_failure_does_not_probe_or_delete_destination(oss_clip):
+    clip, bucket = oss_clip
+    bucket.upload_part_copy.side_effect = TimeoutError("part failed")
+    with pytest.raises(TimeoutError, match="part failed"):
+        clip.to_presigned_url()
+    bucket.abort_multipart_upload.assert_called_once()
+    bucket.complete_multipart_upload.assert_not_called()
+    bucket.head_object.assert_called_once_with("table/video")
+    bucket.delete_object.assert_not_called()
 
 
 def test_generic_signed_urls_and_cleanup():

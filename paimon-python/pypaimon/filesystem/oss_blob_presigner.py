@@ -22,7 +22,9 @@ import logging
 import posixpath
 import re
 import uuid
+from contextlib import closing
 from datetime import timedelta
+from functools import partial
 from urllib.parse import unquote, urlparse, urlsplit
 
 from pypaimon.filesystem.uri_utils import normalize_uri_path, table_relative_path
@@ -32,6 +34,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _BLOB_FINGERPRINT_METADATA = "paimon-blob-descriptor-sha256"
 _BLOB_FINGERPRINT_HEADER = "x-oss-meta-" + _BLOB_FINGERPRINT_METADATA
+_VIDEO_UPLOAD_HEADER = "x-oss-meta-paimon-video-upload-id"
 _BLOB_CONTENT_TYPE = "application/octet-stream"
 _BLOB_COPY_MIN_PART_SIZE = 100 * 1024 * 1024
 _MAX_MULTIPART_UPLOAD_PARTS = 10_000
@@ -169,7 +172,8 @@ def _validate_range(descriptor, source_length):
 
 
 def _materialize(bucket, source_key, target_key, byte_range, headers, *,
-                 prefix=b"", source_bucket=None, source_etag=None, forbid_overwrite=False):
+                 prefix=b"", source_bucket=None, source_etag=None, forbid_overwrite=False,
+                 on_complete_error=None):
     """Copy a byte range on OSS, optionally prepending one locally built part."""
     import oss2
 
@@ -184,6 +188,7 @@ def _materialize(bucket, source_key, target_key, byte_range, headers, *,
     if forbid_overwrite:
         complete_options["headers"] = {"x-oss-forbid-overwrite": "true"}
     upload_id = bucket.init_multipart_upload(target_key, headers=headers).upload_id
+    completing = False
     try:
         parts = []
         if prefix:
@@ -200,6 +205,7 @@ def _materialize(bucket, source_key, target_key, byte_range, headers, *,
                 (start, min(start + part_size, end) - 1),
                 target_key, upload_id, part_number, **copy_options)
             parts.append(oss2.models.PartInfo(part_number, result.etag))
+        completing = True
         return bucket.complete_multipart_upload(target_key, upload_id, parts, **complete_options)
     except BaseException:
         try:
@@ -208,6 +214,8 @@ def _materialize(bucket, source_key, target_key, byte_range, headers, *,
             _LOGGER.warning(
                 "Failed to abort OSS BLOB multipart upload %s for %s",
                 upload_id, target_key, exc_info=True)
+        if completing and on_complete_error is not None:
+            on_complete_error()
         raise
 
 
@@ -252,8 +260,30 @@ def _video_signer(bucket, internal):
                        session=bucket.session, region=region)
 
 
+def _delete_video_copy(get_file_io, bucket_name, key, *, version_id=None, upload_marker=None):
+    import oss2
+
+    try:
+        session = oss2.Session()
+        with closing(session.session):
+            bucket = get_file_io()._create_oss_bucket(session, bucket_name)
+            if upload_marker is not None:
+                # Completion may have published the object before the client timed out.
+                # A key conflict alone does not establish ownership.
+                target = _head_object_if_exists(bucket, key)
+                if target is None or target.headers.get(_VIDEO_UPLOAD_HEADER) != upload_marker:
+                    return
+                version_id = target.versionid
+            if version_id is None:
+                bucket.delete_object(key)
+            else:
+                bucket.delete_object(key, params={"versionId": version_id})
+    except Exception:
+        _LOGGER.warning("Video cleanup failed. Check deletion permissions and the staging prefix lifecycle.")
+
+
 def presign_video(file_io, clip, validity, *, staging_prefix, internal,
-                  width, height, has_security_token):
+                  width, height, has_security_token, cleanup_file_io=None):
     """Give each reader its own temporary object so cleanup cannot invalidate other URLs."""
     import oss2
 
@@ -263,19 +293,8 @@ def presign_video(file_io, clip, validity, *, staging_prefix, internal,
     source_bucket = file_io._extract_oss_bucket(d.uri)
     bucket_name, prefix = _video_destination(staging_prefix, source_bucket, source_key)
     key = prefix + "_videourl_" + uuid.uuid4().hex + ".mp4"
-
-    def cleanup():
-        delete_session = oss2.Session()
-        try:
-            bucket = file_io._create_oss_bucket(delete_session, bucket_name)
-            if version_id is None:
-                bucket.delete_object(key)
-            else:
-                bucket.delete_object(key, params={"versionId": version_id})
-        except Exception:
-            _LOGGER.warning("Video cleanup failed. Check deletion permissions and the staging prefix lifecycle.")
-        finally:
-            delete_session.session.close()
+    marker = uuid.uuid4().hex
+    delete = partial(_delete_video_copy, cleanup_file_io or (lambda: file_io), bucket_name, key)
 
     session = oss2.Session()
     try:
@@ -291,11 +310,11 @@ def presign_video(file_io, clip, validity, *, staging_prefix, internal,
         if plan.offset < d.offset or plan.length <= 0 or plan.offset + plan.length > d.offset + d.length:
             raise ValueError("Copy plan is outside the video payload.")
         headers = dict(file_io._sse_headers())
-        headers.update({"Content-Type": "video/mp4", "x-oss-object-acl": "private"})
+        headers.update({"Content-Type": "video/mp4", "x-oss-object-acl": "private", _VIDEO_UPLOAD_HEADER: marker})
         upload = _materialize(dest, source_key, key, plan, headers, prefix=plan.header,
-                              source_bucket=source_bucket, source_etag=etag, forbid_overwrite=True)
-        # Only the write response identifies our version, even if a later HEAD fails.
-        version_id = upload.versionid
+                              source_bucket=source_bucket, source_etag=etag, forbid_overwrite=True,
+                              on_complete_error=partial(delete, upload_marker=marker))
+        cleanup = partial(delete, version_id=upload.versionid)
         try:
             result = dest.head_object(key)
             if (result.content_length != len(plan.header) + plan.length

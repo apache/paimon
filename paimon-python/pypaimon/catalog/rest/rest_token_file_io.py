@@ -256,7 +256,8 @@ class RESTTokenFileIO(FileIO):
             raise ValueError("Table root does not match RESTTokenFileIO bound table root.")
         lifetime = int(validity.total_seconds() * 1000)
         file_io, token = self._file_io_with_token(lifetime)
-        result = file_io._presign_video_clip(clip, validity, **options)
+        # A consumer can keep the clip open beyond the signing token's lifetime.
+        result = file_io._presign_video_clip(clip, validity, cleanup_file_io=self.file_io, **options)
         if not self._has_remaining_lifetime(token, lifetime):
             result[1]()
             raise ValueError("REST credential lifetime cannot cover the requested video URL.")
