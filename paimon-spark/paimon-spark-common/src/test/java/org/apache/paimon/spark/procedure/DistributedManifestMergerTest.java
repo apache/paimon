@@ -20,8 +20,11 @@ package org.apache.paimon.spark.procedure;
 
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileEntry.ReusableIdentifier;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.manifest.ManifestEntrySerializer;
+import org.apache.paimon.manifest.ProjectedManifestEntry;
 import org.apache.paimon.stats.SimpleStats;
 
 import org.junit.jupiter.api.Test;
@@ -31,14 +34,13 @@ import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Exact identity tests for the shuffle key, independent of file statistics or schema. */
+/** Exact identity tests for shuffled deletes, independent of file statistics or schema. */
 class DistributedManifestMergerTest {
     @Test
     void preservesCompleteFileIdentity() throws Exception {
         ManifestEntry baseline =
                 entry(0, 0, "f", Collections.singletonList("extra"), new byte[] {1}, null);
-        assertThat(DistributedManifestMerger.identifierBytes(baseline))
-                .isEqualTo(DistributedManifestMerger.identifierBytes(baseline));
+        assertThat(deleteIdentifier(baseline)).isEqualTo(deleteIdentifier(baseline));
         for (ManifestEntry changed :
                 Arrays.asList(
                         entry(1, 0, "f", Collections.singletonList("extra"), new byte[] {1}, null),
@@ -66,9 +68,19 @@ class DistributedManifestMergerTest {
                                 new byte[] {1},
                                 "external"))) {
             assertThat(baseline.identifier()).isNotEqualTo(changed.identifier());
-            assertThat(DistributedManifestMerger.identifierBytes(baseline))
-                    .isNotEqualTo(DistributedManifestMerger.identifierBytes(changed));
+            assertThat(deleteIdentifier(baseline)).isNotEqualTo(deleteIdentifier(changed));
         }
+    }
+
+    private byte[] deleteIdentifier(ManifestEntry entry) throws Exception {
+        ProjectedManifestEntry projected =
+                ProjectedManifestEntry.fullProjection()
+                        .createEntry()
+                        .replace(new ManifestEntrySerializer().toRow(entry));
+        return (byte[])
+                DistributedManifestMerger.toShuffleRow(
+                                projected, null, new ReusableIdentifier(), 0, 0)
+                        .get(0);
     }
 
     private ManifestEntry entry(
@@ -99,6 +111,6 @@ class DistributedManifestMergerTest {
                         external,
                         null,
                         null);
-        return ManifestEntry.create(FileKind.ADD, row, bucket, 2, file);
+        return ManifestEntry.create(FileKind.DELETE, row, bucket, 2, file);
     }
 }

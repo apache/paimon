@@ -25,6 +25,7 @@ import org.apache.paimon.data.serializer.InternalSerializers;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileEntry.ReusableIdentifier;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestAvroWriter;
 import org.apache.paimon.manifest.ManifestEntry;
@@ -42,6 +43,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.CloseableIterator;
+import org.apache.paimon.utils.Pair;
 
 import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.Test;
@@ -108,7 +110,11 @@ class DistributedManifestMergerFailureTest {
         ProjectedManifestEntry entry = nullableEntry(FileKind.ADD);
         Row add =
                 DistributedManifestMerger.toShuffleRow(
-                        entry, InternalSerializers.create(ManifestEntry.MANIFEST_ROW_TYPE));
+                        entry,
+                        InternalSerializers.create(ManifestEntry.MANIFEST_ROW_TYPE),
+                        new ReusableIdentifier(),
+                        0,
+                        0);
         FileStoreTable table = table(new LocalFileIO());
         ManifestFile file = table.store().manifestFileFactory().create();
         List<byte[]> outputs =
@@ -128,7 +134,11 @@ class DistributedManifestMergerFailureTest {
         Row delete =
                 DistributedManifestMerger.toShuffleRow(
                         nullableEntry(FileKind.DELETE),
-                        InternalSerializers.create(ManifestEntry.MANIFEST_ROW_TYPE));
+                        InternalSerializers.create(ManifestEntry.MANIFEST_ROW_TYPE),
+                        new ReusableIdentifier(),
+                        0,
+                        0);
+        assertThat(add.isNullAt(0)).isTrue();
         assertThat(delete.isNullAt(2)).isTrue();
         assertThat(
                         DistributedManifestMerger.mergeEntries(
@@ -167,7 +177,8 @@ class DistributedManifestMergerFailureTest {
                             };
                         });
         ManifestFileMeta meta = cleanManifest("m", 1);
-        byte[] description = new ManifestFileMetaSerializer().serializeToBytes(meta);
+        Pair<Integer, byte[]> description =
+                Pair.of(0, new ManifestFileMetaSerializer().serializeToBytes(meta));
         try (DistributedManifestMerger.ManifestReadIterator iterator =
                 new DistributedManifestMerger.ManifestReadIterator(
                         Collections.nCopies(1024, description).iterator(), file)) {
@@ -201,7 +212,10 @@ class DistributedManifestMergerFailureTest {
         Row row =
                 DistributedManifestMerger.toShuffleRow(
                         nullableEntry(FileKind.ADD),
-                        InternalSerializers.create(ManifestEntry.MANIFEST_ROW_TYPE));
+                        InternalSerializers.create(ManifestEntry.MANIFEST_ROW_TYPE),
+                        new ReusableIdentifier(),
+                        0,
+                        0);
         OutOfMemoryError failure = new OutOfMemoryError("Injected failure while reading shuffle");
         RuntimeException cleanup = new RuntimeException("Injected cleanup failure");
         if (failCleanup) {

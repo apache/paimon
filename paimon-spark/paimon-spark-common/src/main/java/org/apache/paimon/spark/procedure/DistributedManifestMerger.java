@@ -20,6 +20,7 @@ package org.apache.paimon.spark.procedure;
 
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.data.serializer.InternalSerializers;
+import org.apache.paimon.manifest.FileEntry.ReusableIdentifier;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestAvroWriter;
 import org.apache.paimon.manifest.ManifestEntry;
@@ -30,7 +31,7 @@ import org.apache.paimon.manifest.ProjectedManifestEntry;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.CloseableIterator;
-import org.apache.paimon.utils.SerializationUtils;
+import org.apache.paimon.utils.Pair;
 
 import org.apache.spark.TaskContext;
 import org.apache.spark.api.java.JavaRDD;
@@ -43,15 +44,15 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.util.TaskCompletionListener;
 
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -79,9 +80,10 @@ public final class DistributedManifestMerger {
         }
         try {
             ManifestFileMetaSerializer metaSerializer = new ManifestFileMetaSerializer();
-            List<byte[]> descriptions = new ArrayList<>();
+            List<Pair<Integer, byte[]>> descriptions = new ArrayList<>(inputs.size());
             for (ManifestFileMeta meta : inputs) {
-                descriptions.add(metaSerializer.serializeToBytes(meta));
+                descriptions.add(
+                        Pair.of(descriptions.size(), metaSerializer.serializeToBytes(meta)));
             }
             JavaRDD<Row> rows =
                     JavaSparkContext.fromSparkContext(spark.sparkContext())
@@ -102,19 +104,23 @@ public final class DistributedManifestMerger {
                                     });
             StructType schema =
                     new StructType()
-                            .add("identifier", DataTypes.BinaryType, false)
+                            .add("deleteIdentifier", DataTypes.BinaryType, true)
                             .add("kind", DataTypes.IntegerType, false)
                             .add("entry", DataTypes.BinaryType, true)
                             .add("partition", DataTypes.BinaryType, false)
-                            .add("bucket", DataTypes.IntegerType, false);
+                            .add("bucket", DataTypes.IntegerType, false)
+                            .add("manifestIndex", DataTypes.IntegerType, false)
+                            .add("entryIndex", DataTypes.LongType, false);
             // Keep a table partition together. Without partition columns, distribute buckets
             // across tasks instead of sending every entry to the same shuffle partition.
             String shuffleKey = table.partitionKeys().isEmpty() ? "bucket" : "partition";
+            // Collect deletes first, then keep ADDs in scan order for tied primary-key versions.
             Dataset<Row> sorted =
                     spark.createDataFrame(rows, schema)
                             .repartition(
                                     parallelism, org.apache.spark.sql.functions.col(shuffleKey))
-                            .sortWithinPartitions("partition", "identifier", "kind");
+                            .sortWithinPartitions(
+                                    "partition", "bucket", "kind", "manifestIndex", "entryIndex");
             List<byte[]> outputs =
                     sorted.javaRDD()
                             .mapPartitions(
@@ -153,22 +159,36 @@ public final class DistributedManifestMerger {
         InternalRowSerializer serializer =
                 InternalSerializers.create(ManifestEntry.MANIFEST_ROW_TYPE);
         ProjectedManifestEntry entry = ProjectedManifestEntry.fullProjection().createEntry();
-        byte[] previous = null;
-        boolean deleted = false;
+        ReusableIdentifier identifier = new ReusableIdentifier();
+        byte[] partition = null;
+        int bucket = 0;
+        Set<ByteBuffer> deletes = new HashSet<>();
         try {
             while (records.hasNext()) {
                 Row record = records.next();
-                byte[] key = (byte[]) record.get(0);
-                if (!Arrays.equals(previous, key)) {
-                    previous = key;
-                    deleted = false;
+                byte[] currentPartition = (byte[]) record.get(3);
+                int currentBucket = record.getInt(4);
+                if (currentBucket != bucket || !Arrays.equals(partition, currentPartition)) {
+                    partition = currentPartition;
+                    bucket = currentBucket;
+                    // Release the backing array as well when leaving a delete-heavy bucket.
+                    if (!deletes.isEmpty()) {
+                        deletes = new HashSet<>();
+                    }
                 }
                 if (record.getInt(1) == 0) {
-                    deleted = true;
-                } else if (!deleted) {
-                    writer.write(
-                            entry.replace(serializer.deserializeFromBytes((byte[]) record.get(2))));
+                    deletes.add(ByteBuffer.wrap((byte[]) record.get(0)));
+                    continue;
                 }
+                entry.replace(serializer.deserializeFromBytes((byte[]) record.get(2)));
+                if (!deletes.isEmpty()) {
+                    identifier.replaceWithPartition(entry);
+                    if (deletes.contains(
+                            ByteBuffer.wrap(identifier.bytes(), 0, identifier.length()))) {
+                        continue;
+                    }
+                }
+                writer.write(entry);
             }
             writer.close();
             List<byte[]> result = new ArrayList<>();
@@ -183,29 +203,43 @@ public final class DistributedManifestMerger {
         }
     }
 
-    static Row toShuffleRow(ProjectedManifestEntry entry, InternalRowSerializer serializer)
+    static Row toShuffleRow(
+            ProjectedManifestEntry entry,
+            InternalRowSerializer serializer,
+            ReusableIdentifier identifier,
+            int manifestIndex,
+            long entryIndex)
             throws IOException {
-        byte[] partition = SerializationUtils.serializeBinaryRow(entry.partition());
         boolean deleted = entry.kind() == FileKind.DELETE;
+        byte[] deleteIdentifier = null;
+        if (deleted) {
+            identifier.replaceWithPartition(entry);
+            deleteIdentifier = Arrays.copyOf(identifier.bytes(), identifier.length());
+        }
         return RowFactory.create(
-                identifierBytes(entry, partition),
+                deleteIdentifier,
                 deleted ? 0 : 1,
                 deleted ? null : serializer.serializeToBytes(entry.fullRow()),
-                partition,
-                entry.bucket());
+                entry.partitionBytes(),
+                entry.bucket(),
+                manifestIndex,
+                entryIndex);
     }
 
     /** One task listener owns only the current reader, never all previously consumed readers. */
     static class ManifestReadIterator implements Iterator<Row>, AutoCloseable {
-        private final Iterator<byte[]> descriptions;
+        private final Iterator<Pair<Integer, byte[]>> descriptions;
         private final ManifestFile file;
         private final ManifestFileMetaSerializer metaSerializer = new ManifestFileMetaSerializer();
         private final InternalRowSerializer rowSerializer =
                 InternalSerializers.create(ManifestEntry.MANIFEST_ROW_TYPE);
         private CloseableIterator<ProjectedManifestEntry> entries;
+        private final ReusableIdentifier identifier = new ReusableIdentifier();
+        private int manifestIndex;
+        private long entryIndex;
         private boolean closed;
 
-        ManifestReadIterator(Iterator<byte[]> descriptions, ManifestFile file) {
+        ManifestReadIterator(Iterator<Pair<Integer, byte[]>> descriptions, ManifestFile file) {
             this.descriptions = descriptions;
             this.file = file;
         }
@@ -221,8 +255,11 @@ public final class DistributedManifestMerger {
                     return false;
                 }
                 try {
+                    Pair<Integer, byte[]> description = descriptions.next();
+                    manifestIndex = description.getLeft();
+                    entryIndex = 0;
                     ManifestFileMeta meta =
-                            metaSerializer.deserializeFromBytes(descriptions.next());
+                            metaSerializer.deserializeFromBytes(description.getRight());
                     entries = file.scan(meta.fileName(), ProjectedManifestEntry.fullProjection());
                 } catch (IOException e) {
                     throw new RuntimeException(e);
@@ -237,7 +274,8 @@ public final class DistributedManifestMerger {
                 throw new NoSuchElementException();
             }
             try {
-                return toShuffleRow(entries.next(), rowSerializer);
+                return toShuffleRow(
+                        entries.next(), rowSerializer, identifier, manifestIndex, entryIndex++);
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
@@ -259,43 +297,6 @@ public final class DistributedManifestMerger {
         public void close() {
             closed = true;
             closeCurrent();
-        }
-    }
-
-    // Length framing avoids collisions between names, nulls, extra files and embedded indexes.
-    static byte[] identifierBytes(ManifestEntry entry) throws IOException {
-        return identifierBytes(entry, SerializationUtils.serializeBinaryRow(entry.partition()));
-    }
-
-    private static byte[] identifierBytes(ManifestEntry entry, byte[] partition)
-            throws IOException {
-        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        DataOutputStream out = new DataOutputStream(buffer);
-        writeBytes(out, partition);
-        out.writeInt(entry.bucket());
-        out.writeInt(entry.level());
-        writeBytes(out, entry.fileName().getBytes(StandardCharsets.UTF_8));
-        if (entry.extraFiles() == null) {
-            out.writeInt(-1);
-        } else {
-            out.writeInt(entry.extraFiles().size());
-            for (String extra : entry.extraFiles()) {
-                writeBytes(out, extra.getBytes(StandardCharsets.UTF_8));
-            }
-        }
-        writeBytes(out, entry.file().embeddedIndex());
-        writeBytes(
-                out,
-                entry.externalPath() == null
-                        ? null
-                        : entry.externalPath().getBytes(StandardCharsets.UTF_8));
-        return buffer.toByteArray();
-    }
-
-    private static void writeBytes(DataOutputStream out, byte[] bytes) throws IOException {
-        out.writeInt(bytes == null ? -1 : bytes.length);
-        if (bytes != null) {
-            out.write(bytes);
         }
     }
 }

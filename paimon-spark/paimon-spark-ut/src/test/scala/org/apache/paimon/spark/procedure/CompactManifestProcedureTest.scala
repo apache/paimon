@@ -18,12 +18,13 @@
 
 package org.apache.paimon.spark.procedure
 
-import org.apache.paimon.data.{BinaryRow, BinaryRowWriter}
+import org.apache.paimon.data.{BinaryRow, BinaryRowWriter, BinaryString, GenericRow}
 import org.apache.paimon.io.DataFileMeta
 import org.apache.paimon.manifest.{FileKind, ManifestEntry}
 import org.apache.paimon.spark.{PaimonSparkTestBase, SparkTable}
 import org.apache.paimon.stats.SimpleStats
 import org.apache.paimon.table.FormatTable
+import org.apache.paimon.table.sink.CommitMessageImpl
 
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
 import org.apache.spark.sql.connector.catalog.Identifier
@@ -80,8 +81,8 @@ class CompactManifestProcedureTest extends PaimonSparkTestBase with StreamTest {
         entry =>
           ManifestEntry.create(FileKind.DELETE, entry.partition(), entry.bucket(), 8, entry.file()))
       val expected = entries.filterNot(entry => deleted.contains(entry))
-      val inputs = (entries ++ deletes)
-        .sortBy(e => (e.fileName().split("-").last, e.fileName()))
+      val ordered = entries.reverse ++ deletes
+      val inputs = ordered
         .grouped(16)
         .flatMap(es => manifest.write(es.asJava).asScala)
         .toList
@@ -101,7 +102,11 @@ class CompactManifestProcedureTest extends PaimonSparkTestBase with StreamTest {
           }
       }
       assert(contents.flatten.size == expected.size)
-      assert(contents.flatten.map(_.identifier()).toSet == expected.map(_.identifier()).toSet)
+      def byBucket(files: Seq[ManifestEntry]) =
+        files.groupBy(e => (e.partition(), e.bucket())).map {
+          case (key, group) => key -> group.map(_.identifier())
+        }
+      assert(byBucket(contents.flatten.toSeq) == byBucket(expected.reverse))
       // Input and target file sizes ensure one small output per nonempty merge task.
       assert(outputs.size > 1)
       val groupedFiles = contents.zipWithIndex
@@ -156,6 +161,48 @@ class CompactManifestProcedureTest extends PaimonSparkTestBase with StreamTest {
     assert(spark.sql("SELECT sum(num_deleted_files) FROM `T$manifests`").head().getLong(0) == 0)
     // With a large manifest target size, multiple tiny outputs mean multiple nonempty merge tasks.
     assert(spark.sql("SELECT * FROM `T$manifests`").collect().length > 1)
+  }
+
+  test("Paimon Procedure: preserve fixed-bucket precedence for tied sequence numbers") {
+    spark.sql("""
+                |CREATE TABLE T (id INT, value STRING) USING paimon
+                |TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+                |'file.format'='avro')
+                |""".stripMargin)
+    val table = loadTable("T")
+    // Prepare both writers against the empty table so their L0 sequence numbers tie.
+    val pending = Seq("alpha", "beta").map {
+      value =>
+        val builder = table.newBatchWriteBuilder()
+        val writer = builder.newWrite()
+        try {
+          writer.write(GenericRow.of(Int.box(1), BinaryString.fromString(value)))
+          val messages = writer.prepareCommit()
+          val file =
+            messages.get(0).asInstanceOf[CommitMessageImpl].newFilesIncrement().newFiles().get(0)
+          assert(file.level() == 0 && file.maxSequenceNumber() == 0)
+          (file.fileName(), builder, messages)
+        } finally {
+          writer.close()
+        }
+    }
+    // Commit in the opposite order to the file names.
+    pending.sortBy(_._1).reverse.foreach {
+      case (_, builder, messages) =>
+        val commit = builder.newCommit()
+        try {
+          commit.commit(messages)
+        } finally {
+          commit.close()
+        }
+    }
+    val before = spark.sql("SELECT * FROM T").collect().toSeq
+    assert(before.size == 1)
+    val snapshot = table.snapshotManager().latestSnapshotId()
+    spark.sql(
+      "CALL sys.compact_manifest(table => 'T', distributed => true, options => 'parallelism=1')")
+    assert(table.snapshotManager().latestSnapshotId() == snapshot + 1)
+    checkAnswer(spark.sql("SELECT * FROM T"), before)
   }
 
   test("Paimon Procedure: reject postpone compaction without changing its snapshot or data") {
