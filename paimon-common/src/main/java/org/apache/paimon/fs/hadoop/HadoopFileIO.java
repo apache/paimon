@@ -27,12 +27,15 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.RemoteIterator;
 import org.apache.paimon.fs.SeekableInputStream;
-import org.apache.paimon.fs.SupportsHadoopWriteOptions;
+import org.apache.paimon.fs.SupportsHadoopOptions;
 import org.apache.paimon.hadoop.SerializableConfiguration;
 import org.apache.paimon.utils.FileIOUtils;
 import org.apache.paimon.utils.FunctionWithException;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.ReflectionUtils;
+
+import org.apache.paimon.shade.guava30.com.google.common.base.FinalizablePhantomReference;
+import org.apache.paimon.shade.guava30.com.google.common.base.FinalizableReferenceQueue;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FSDataInputStream;
@@ -47,11 +50,12 @@ import java.lang.reflect.Method;
 import java.net.URI;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Hadoop {@link FileIO}. */
-public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHadoopWriteOptions {
+public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHadoopOptions {
 
     private static final long serialVersionUID = 1L;
 
@@ -62,7 +66,8 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHado
     protected transient volatile Map<Pair<String, String>, FileSystem> fsMap;
 
     private final Path path;
-    private Map<String, String> writeOptions;
+    private Map<String, String> overrides;
+    private transient ClientCleanup cleanup;
 
     public HadoopFileIO(Path path) {
         this.path = path;
@@ -86,23 +91,28 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHado
     }
 
     @Override
-    public FileIO withHadoopWriteOptions(Map<String, String> overrides) {
-        if (writeOptions == null ? overrides.isEmpty() : writeOptions.equals(overrides)) {
+    public FileIO withHadoopOptions(Map<String, String> overrides) {
+        if (this.overrides == null ? overrides.isEmpty() : this.overrides.equals(overrides)) {
             return this;
         }
         HadoopFileIO copy = new HadoopFileIO(path);
         copy.hadoopConf = hadoopConf;
         copy.options = options;
-        copy.writeOptions = overrides.isEmpty() ? null : overrides;
+        copy.overrides = overrides.isEmpty() ? null : overrides;
         return copy;
     }
 
     public Configuration hadoopConf() {
-        return hadoopConf.get();
+        if (overrides == null) {
+            return hadoopConf.get();
+        }
+        Configuration conf = new Configuration(hadoopConf.get());
+        overrides.forEach(conf::set);
+        return conf;
     }
 
     public org.apache.paimon.options.Options hadoopOptions() {
-        return new org.apache.paimon.options.Options(hadoopConf.get());
+        return new org.apache.paimon.options.Options(hadoopConf());
     }
 
     @Override
@@ -119,42 +129,8 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHado
     @Override
     public PositionOutputStream newOutputStream(Path path, boolean overwrite) throws IOException {
         org.apache.hadoop.fs.Path hadoopPath = path(path);
-        FileSystem fs = getFileSystem(hadoopPath);
-        if (writeOptions == null) {
-            return new HadoopPositionOutputStream(fs.create(hadoopPath, overwrite));
-        }
-        // Replication alone can be passed to create without opening another DFSClient.
-        if (writeOptions.size() == 1
-                && writeOptions.containsKey("dfs.replication")
-                && "hdfs".equalsIgnoreCase(hadoopPath.toUri().getScheme())) {
-            return new HadoopPositionOutputStream(
-                    fs.create(
-                            hadoopPath,
-                            overwrite,
-                            fs.getConf().getInt("io.file.buffer.size", 4096),
-                            Short.parseShort(writeOptions.get("dfs.replication").trim()),
-                            fs.getDefaultBlockSize(hadoopPath)));
-        }
-
-        // Hadoop clients capture settings at construction. Never mutate the shared client.
-        if (fs instanceof HadoopSecuredFileSystem) {
-            return ((HadoopSecuredFileSystem) fs)
-                    .callAsLoginUser(() -> newIsolatedOutputStream(hadoopPath, overwrite));
-        }
-        return newIsolatedOutputStream(hadoopPath, overwrite);
-    }
-
-    private PositionOutputStream newIsolatedOutputStream(
-            org.apache.hadoop.fs.Path hadoopPath, boolean overwrite) throws IOException {
-        Configuration conf = new Configuration(hadoopConf());
-        writeOptions.forEach(conf::set);
-        FileSystem client = FileSystem.newInstance(hadoopPath.toUri(), conf);
-        try {
-            return new HadoopPositionOutputStream(client.create(hadoopPath, overwrite), client);
-        } catch (Throwable failure) {
-            org.apache.paimon.utils.IOUtils.closeQuietly(client);
-            throw failure;
-        }
+        return new HadoopPositionOutputStream(
+                getFileSystem(hadoopPath).create(hadoopPath, overwrite));
     }
 
     @Override
@@ -260,20 +236,68 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHado
         Pair<String, String> key = Pair.of(scheme, authority);
         FileSystem fs = map.get(key);
         if (fs == null) {
-            fs = creator.apply(path);
-            map.put(key, fs);
+            synchronized (this) {
+                fs = map.get(key);
+                if (fs == null) {
+                    fs = creator.apply(path);
+                    map.put(key, fs);
+                }
+            }
         }
         return fs;
     }
 
     protected FileSystem createFileSystem(org.apache.hadoop.fs.Path path) throws IOException {
         Configuration conf = hadoopConf.get();
+        if (overrides != null) {
+            // Hadoop's shared cache key does not include the configuration.
+            if (cleanup == null) {
+                cleanup = new ClientCleanup(this);
+            }
+            FileSystem client =
+                    HadoopSecuredFileSystem.newInstance(path.toUri(), options, conf, hadoopConf());
+            cleanup.clients.add(
+                    client instanceof HadoopSecuredFileSystem
+                            ? ((HadoopSecuredFileSystem) client).unwrap()
+                            : client);
+            return client;
+        }
         FileSystem fileSystem = path.getFileSystem(conf);
         fileSystem = HadoopSecuredFileSystem.trySecureFileSystem(fileSystem, options, conf);
         return fileSystem;
     }
 
-    private static class HadoopSeekableInputStream extends SeekableInputStream {
+    @Override
+    public synchronized void close() {
+        if (cleanup != null) {
+            cleanup.finalizeReferent();
+            cleanup = null;
+            fsMap = null;
+        }
+    }
+
+    // Flink may discard serialized table copies without explicitly closing their FileIO.
+    // Keep the cleanup independent of the owner, and retain the owner from open streams.
+    private static final class ClientCleanup extends FinalizablePhantomReference<HadoopFileIO> {
+        private static final FinalizableReferenceQueue QUEUE = new FinalizableReferenceQueue();
+        private static final Set<ClientCleanup> LIVE = ConcurrentHashMap.newKeySet();
+        private final Set<FileSystem> clients = ConcurrentHashMap.newKeySet();
+
+        private ClientCleanup(HadoopFileIO owner) {
+            super(owner, QUEUE);
+            LIVE.add(this);
+        }
+
+        @Override
+        public void finalizeReferent() {
+            if (LIVE.remove(this)) {
+                org.apache.paimon.utils.IOUtils.closeAllQuietly(clients);
+                clients.clear();
+            }
+        }
+    }
+
+    private class HadoopSeekableInputStream extends SeekableInputStream {
 
         /**
          * Minimum amount of bytes to skip forward before we issue a seek instead of discarding
@@ -361,19 +385,12 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHado
         }
     }
 
-    private static class HadoopPositionOutputStream extends PositionOutputStream {
+    private class HadoopPositionOutputStream extends PositionOutputStream {
 
         private final FSDataOutputStream out;
 
-        private final FileSystem ownedClient;
-
         private HadoopPositionOutputStream(FSDataOutputStream out) {
-            this(out, null);
-        }
-
-        private HadoopPositionOutputStream(FSDataOutputStream out, FileSystem ownedClient) {
             this.out = out;
-            this.ownedClient = ownedClient;
         }
 
         @Override
@@ -403,9 +420,7 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHado
 
         @Override
         public void close() throws IOException {
-            try (FileSystem ignored = ownedClient) {
-                out.close();
-            }
+            out.close();
         }
     }
 

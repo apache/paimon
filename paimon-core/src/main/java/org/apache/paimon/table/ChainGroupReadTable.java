@@ -167,9 +167,9 @@ public class ChainGroupReadTable extends FallbackReadFileStoreTable {
     }
 
     @Override
-    public FileStoreTable copyWithHadoopWriteOptions() {
+    public FileStoreTable copyWithHadoopOptions() {
         return new ChainGroupReadTable(
-                wrapped.copyWithHadoopWriteOptions(), other().copyWithHadoopWriteOptions());
+                wrapped.copyWithHadoopOptions(), other().copyWithHadoopOptions());
     }
 
     @Override

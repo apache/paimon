@@ -27,16 +27,16 @@ import java.util.Map;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
-/** Optional support for table-scoped Hadoop writes without changing a shared catalog FileIO. */
-public interface SupportsHadoopWriteOptions {
+/** Optional support for table-scoped Hadoop options without changing a shared catalog FileIO. */
+public interface SupportsHadoopOptions {
 
     String PREFIX = "hadoop.";
 
     /** Replace the previous overrides with an immutable map of unprefixed Hadoop keys. */
-    FileIO withHadoopWriteOptions(Map<String, String> overrides);
+    FileIO withHadoopOptions(Map<String, String> overrides);
 
     static FileIO apply(FileIO io, Map<String, String> options) {
-        if (!(io instanceof SupportsHadoopWriteOptions)) {
+        if (!(io instanceof SupportsHadoopOptions)) {
             return io;
         }
         Map<String, String> overrides = OptionsUtils.convertToPropertiesPrefixKey(options, PREFIX);
@@ -49,10 +49,10 @@ public interface SupportsHadoopWriteOptions {
                             && !normalized.endsWith(".class")
                             && !normalized.startsWith("hadoop.security.")
                             && !SensitiveConfigUtils.isSensitive(key),
-                    "Unsupported Hadoop write option: %s",
+                    "Unsupported Hadoop option: %s",
                     PREFIX + key);
         }
-        return ((SupportsHadoopWriteOptions) io)
-                .withHadoopWriteOptions(Collections.unmodifiableMap(overrides));
+        return ((SupportsHadoopOptions) io)
+                .withHadoopOptions(Collections.unmodifiableMap(overrides));
     }
 }

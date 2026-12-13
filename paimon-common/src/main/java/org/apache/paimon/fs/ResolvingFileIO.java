@@ -36,24 +36,32 @@ import static org.apache.paimon.options.CatalogOptions.RESOLVING_FILE_IO_ENABLED
  * An implementation of {@link FileIO} that supports multiple file system schemas. It dynamically
  * selects the appropriate {@link FileIO} based on the URI scheme of the given path.
  */
-public class ResolvingFileIO implements FileIO, SupportsHadoopWriteOptions {
+public class ResolvingFileIO implements FileIO, SupportsHadoopOptions {
 
     private static final long serialVersionUID = 1L;
 
     private final Map<CacheKey, FileIO> fileIOMap = new ConcurrentHashMap<>();
 
     private CatalogContext context;
-    private Map<String, String> writeOptions;
+    private Map<String, String> overrides;
 
     @Override
-    public FileIO withHadoopWriteOptions(Map<String, String> overrides) {
-        if (writeOptions == null ? overrides.isEmpty() : writeOptions.equals(overrides)) {
+    public FileIO withHadoopOptions(Map<String, String> overrides) {
+        if (this.overrides == null ? overrides.isEmpty() : this.overrides.equals(overrides)) {
             return this;
         }
         ResolvingFileIO copy = new ResolvingFileIO();
         copy.context = context;
-        copy.writeOptions = overrides.isEmpty() ? null : overrides;
+        copy.overrides = overrides.isEmpty() ? null : overrides;
         return copy;
+    }
+
+    @Override
+    public void close() {
+        if (overrides != null) {
+            org.apache.paimon.utils.IOUtils.closeAllQuietly(fileIOMap.values());
+            fileIOMap.clear();
+        }
     }
 
     // TODO, how to decide the real fileio is object store or not?
@@ -183,9 +191,8 @@ public class ResolvingFileIO implements FileIO, SupportsHadoopWriteOptions {
                 k -> {
                     try {
                         FileIO io = FileIO.get(path, context);
-                        if (io instanceof SupportsHadoopWriteOptions && writeOptions != null) {
-                            return ((SupportsHadoopWriteOptions) io)
-                                    .withHadoopWriteOptions(writeOptions);
+                        if (io instanceof SupportsHadoopOptions && overrides != null) {
+                            return ((SupportsHadoopOptions) io).withHadoopOptions(overrides);
                         }
                         return io;
                     } catch (IOException e) {
