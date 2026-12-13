@@ -830,6 +830,31 @@ public class SchemaManagerTest {
                 .containsEntry("fields.metrics.map.shared-shredding.max-columns", "2");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"sum", "product"})
+    public void testRenameColumnWithAggregateOverflowCheck(String function) throws Exception {
+        String overflowSuffix = "." + function + ".fail-on-overflow";
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amount", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.amount.aggregate-function", function)
+                        .option("fields.amount" + overflowSuffix, "true")
+                        .build();
+        retryArtificialException(() -> manager.createTable(schema));
+
+        TableSchema renamed =
+                retryArtificialException(
+                        () -> manager.commitChanges(SchemaChange.renameColumn("amount", "total")));
+        assertThat(renamed.options())
+                .containsEntry("fields.total.aggregate-function", function)
+                .containsEntry("fields.total" + overflowSuffix, "true")
+                .doesNotContainKeys(
+                        "fields.amount.aggregate-function", "fields.amount" + overflowSuffix);
+    }
+
     @Test
     public void testChangeMapStorageLayoutByRenameColumn() throws Exception {
         retryArtificialException(() -> manager.createTable(mapStorageLayoutSchema(null)));
