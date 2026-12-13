@@ -25,7 +25,7 @@ Supported operators:
   IS NULL, IS NOT NULL,
   IN (...), NOT IN (...),
   BETWEEN ... AND ...,
-  LIKE '...'
+  LIKE '...', NOT LIKE '...'
 
 Supported connectors: AND, OR (AND has higher precedence than OR).
 Parenthesized grouping is supported.
@@ -331,11 +331,11 @@ def _parse_primary(
         else:
             raise ValueError(f"Expected 'NULL' or 'NOT NULL' after 'IS' for field '{field_name}'")
 
-    # NOT IN / NOT BETWEEN
+    # NOT IN / NOT BETWEEN / NOT LIKE
     if operator_token == 'NOT':
         tokens = tokens[1:]  # consume 'NOT'
         if not tokens:
-            raise ValueError(f"Expected 'IN' or 'BETWEEN' after 'NOT' for field '{field_name}'")
+            raise ValueError(f"Expected 'IN' or 'BETWEEN' or 'LIKE' after 'NOT' for field '{field_name}'")
         next_keyword = tokens[0].upper()
         if next_keyword == 'IN':
             tokens = tokens[1:]  # consume 'IN'
@@ -351,8 +351,13 @@ def _parse_primary(
             upper_str, tokens = _consume_literal(tokens)
             upper_value = _cast_literal(upper_str, field_type)
             return builder.not_between(field_name, lower_value, upper_value), tokens
+        elif next_keyword == 'LIKE':
+            if len(tokens) > 1 and tokens[1].upper() == 'NULL':
+                return builder.not_like(field_name, None), tokens[2:]
+            pattern_str, tokens = _consume_literal(tokens[1:])
+            return builder.not_like(field_name, pattern_str), tokens
         else:
-            raise ValueError(f"Expected 'IN' or 'BETWEEN' after 'NOT' for field '{field_name}'")
+            raise ValueError(f"Expected 'IN', 'BETWEEN' or 'LIKE' after 'NOT' for field '{field_name}'")
 
     # IN (...)
     if operator_token == 'IN':
@@ -389,7 +394,7 @@ def _parse_primary(
 
     raise ValueError(
         f"Unsupported operator '{tokens[0]}' for field '{field_name}'. "
-        f"Supported: =, !=, <>, <, <=, >, >=, IS NULL, IS NOT NULL, IN, NOT IN, BETWEEN, LIKE"
+        f"Supported: =, !=, <>, <, <=, >, >=, IS NULL, IS NOT NULL, IN, NOT IN, BETWEEN, NOT BETWEEN, LIKE, NOT LIKE"
     )
 
 

@@ -18,6 +18,8 @@
 
 package org.apache.paimon.metrics;
 
+import org.apache.paimon.catalog.Identifier;
+
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
@@ -27,20 +29,24 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Tests for the {@link MetricGroup}. */
 public class MetricGroupTest {
 
+    private static final Identifier TABLE_IDENTIFIER =
+            Identifier.create(Identifier.UNKNOWN_DATABASE, "myTable");
+
     @Test
     public void testGroupRegisterMetrics() {
         TestMetricRegistry registry = new TestMetricRegistry();
-        MetricGroup group = registry.createTableMetricGroup("commit", "myTable");
+        MetricGroup group = registry.createTableMetricGroup("commit", TABLE_IDENTIFIER);
 
         // these will fail is the registration is propagated
         group.counter("testcounter");
         group.gauge("testgauge", () -> null);
         assertThat(group.getGroupName()).isEqualTo("commit");
-        assertThat(group.getAllVariables().size()).isEqualTo(1);
+        assertThat(group.getAllVariables().size()).isEqualTo(2);
         assertThat(group.getAllVariables())
                 .containsExactlyEntriesOf(
                         new HashMap<String, String>() {
                             {
+                                put("database", Identifier.UNKNOWN_DATABASE);
                                 put("table", "myTable");
                             }
                         });
@@ -48,10 +54,23 @@ public class MetricGroupTest {
     }
 
     @Test
+    public void testTableIdentifierVariables() {
+        MetricGroup group =
+                new TestMetricRegistry()
+                        .createTableMetricGroup(
+                                "scan", Identifier.create("myDatabase", "my.Table$branch_dev"));
+
+        assertThat(group.getAllVariables())
+                .containsEntry("database", "myDatabase")
+                .containsEntry("table", "my.Table$branch_dev")
+                .hasSize(2);
+    }
+
+    @Test
     public void testTolerateMetricNameCollisions() {
         final String name = "abctestname";
         TestMetricRegistry registry = new TestMetricRegistry();
-        MetricGroup group = registry.createTableMetricGroup("commit", "myTable");
+        MetricGroup group = registry.createTableMetricGroup("commit", TABLE_IDENTIFIER);
 
         Counter counter = group.counter(name);
         // return the old one with the metric name collision

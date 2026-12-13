@@ -24,5 +24,10 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 /** Reader that can apply an exact, range-relative row-ID filter before opening each shard. */
 public interface CentroidShardFilterReader extends GlobalIndexReader {
 
-    void withShardFilter(IOFunction<Integer, RoaringNavigableMap64> filter);
+    default void withShardFilter(IOFunction<Integer, RoaringNavigableMap64> filter) {
+        withShardFileFilter(shard -> shard.localRowIds(filter.apply(shard.centroid())));
+    }
+
+    /** Applies a filter in each physical shard's local row IDs. */
+    void withShardFileFilter(IOFunction<CentroidIndexFile, RoaringNavigableMap64> filter);
 }

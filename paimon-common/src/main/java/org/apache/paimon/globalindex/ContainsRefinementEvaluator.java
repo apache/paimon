@@ -94,6 +94,7 @@ final class ContainsRefinementEvaluator {
                 groups.put(contains.fieldId, group);
             }
             group.literals.add(contains.literal);
+            group.predicates.add(child);
         }
         if (containsCount == 0 || children.size() == 1) {
             return null;
@@ -132,7 +133,9 @@ final class ContainsRefinementEvaluator {
                                                     new GlobalIndexEvaluator.Evaluation(
                                                             GlobalIndexResult.createEmpty(),
                                                             emptyResultFields,
-                                                            null)));
+                                                            null,
+                                                            true,
+                                                            Collections.emptyList())));
                                 }
                             }
                             List<ContainsGroup> groupedContains = new ArrayList<>(groups.values());
@@ -171,7 +174,10 @@ final class ContainsRefinementEvaluator {
                                                                                 GlobalIndexResult
                                                                                         .createEmpty(),
                                                                                 emptyResultFields,
-                                                                                null)));
+                                                                                null,
+                                                                                true,
+                                                                                Collections
+                                                                                        .emptyList())));
                                                     }
                                                 }
 
@@ -201,8 +207,7 @@ final class ContainsRefinementEvaluator {
                                                                                             exactFutures
                                                                                                             .size()
                                                                                                     + 1);
-                                                                    if (remainingEvaluation
-                                                                            .isPresent()) {
+                                                                    if (!remaining.isEmpty()) {
                                                                         results.add(
                                                                                 remainingEvaluation);
                                                                     }
@@ -272,7 +277,11 @@ final class ContainsRefinementEvaluator {
                                                 new GlobalIndexEvaluator.Evaluation(
                                                         value,
                                                         Collections.singleton(group.fieldId),
-                                                        null)));
+                                                        null,
+                                                        true,
+                                                        value.results().isEmpty()
+                                                                ? Collections.emptyList()
+                                                                : group.predicates)));
     }
 
     private CompletableFuture<Optional<GlobalIndexResult>> intersectReaderResults(
@@ -324,6 +333,7 @@ final class ContainsRefinementEvaluator {
         private final FieldRef fieldRef;
         private final Collection<GlobalIndexReader> readers;
         private final List<Object> literals = new ArrayList<>();
+        private final List<Predicate> predicates = new ArrayList<>();
 
         private ContainsGroup(
                 int fieldId, FieldRef fieldRef, Collection<GlobalIndexReader> readers) {

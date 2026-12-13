@@ -26,16 +26,18 @@ files.
 """
 
 import re
+from datetime import datetime
 from typing import Any, Iterator, List, Optional, TYPE_CHECKING
 
 import pandas
 import pyarrow
+from pyarrow import compute as pyarrow_compute
+from pyarrow import dataset as pyarrow_dataset
 
-from pypaimon.common.predicate import Like, Predicate
+from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_field_units
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import (
     AtomicType, DataField, PyarrowFieldParser)
-from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.system.system_table_scan import SystemSplit
 
 if TYPE_CHECKING:  # pragma: no cover - type-only import
@@ -43,12 +45,23 @@ if TYPE_CHECKING:  # pragma: no cover - type-only import
 
 
 _PREDICATE_NOT_SUPPORTED = "This predicate is not supported on system tables"
-_STRING_PREDICATES = ("startsWith", "endsWith", "contains", "like")
+_STRING_PREDICATES = ("startsWith", "endsWith", "contains", "like", "notLike")
+_ENCODED_SCALAR_TYPES = (pyarrow.DictionaryScalar, pyarrow.UnionScalar, pyarrow.ExtensionScalar)
+if hasattr(pyarrow, "RunEndEncodedScalar"):
+    _ENCODED_SCALAR_TYPES += (pyarrow.RunEndEncodedScalar,)
 
 # Value comparisons (equal / greater-than / is-in / ...) have no PyArrow
 # compute kernel for nested columns such as ``$files.write_cols`` or
 # ``$table_indexes.dv_ranges``; only null checks work there.
 _COMPARISON_NEEDS_SCALAR = ("isNull", "isNotNull")
+
+
+def _unwrap_encoded_scalar(value):
+    # as_py() can turn a valid encoded timestamp into pandas.NaT.
+    # Custom extension scalar classes can give their storage a different meaning.
+    while type(value) in _ENCODED_SCALAR_TYPES and value.is_valid:
+        value = value.value
+    return value
 
 
 class SystemTableRead:
@@ -111,23 +124,18 @@ class SystemTableRead:
             # arrow_filter dereferences ``.method`` and would otherwise leak
             # an internal AttributeError.
             raise NotImplementedError(_PREDICATE_NOT_SUPPORTED)
-        has_string_filter = self._validate_filter(predicate) if predicate is not None else False
-        if predicate is not None and not has_string_filter and not predicate_supports_arrow_filter(
-            predicate
-        ):
-            raise NotImplementedError(_PREDICATE_NOT_SUPPORTED)
+        requires_row_filter = predicate is not None and (
+            self._validate_filter(predicate) or not predicate_supports_arrow_filter(predicate)
+        )
 
         if not splits:
             return self._empty_table()
 
         row_predicate = None
-        arrow_predicate = None
-        if has_string_filter:
+        if requires_row_filter:
             predicate_fields = predicate_field_names(predicate)
             filter_fields = [f for f in self.system_table.row_type().fields if f.name in predicate_fields]
             row_predicate = rewrite_predicate_indices(predicate, filter_fields)
-        elif predicate is not None:
-            arrow_predicate = predicate.to_arrow()
 
         projected_names = [f.name for f in self.read_type]
         slices: List[pyarrow.Table] = []
@@ -142,8 +150,10 @@ class SystemTableRead:
             # reference columns that are not part of the projection.
             if row_predicate is not None:
                 arrow_table = self._filter_rows(arrow_table, row_predicate, filter_fields)
-            elif arrow_predicate is not None:
-                arrow_table = arrow_table.filter(arrow_predicate)
+            elif predicate is not None:
+                arrow_predicate = predicate.to_arrow(arrow_table.schema)
+                # PyArrow 6 accepts expressions in Dataset scans, not Table.filter.
+                arrow_table = pyarrow_dataset.dataset(arrow_table).to_table(filter=arrow_predicate)
             if projected_names:
                 arrow_table = arrow_table.select(projected_names)
             slices.append(arrow_table)
@@ -156,26 +166,110 @@ class SystemTableRead:
     def _filter_rows(
         self, arrow_table: pyarrow.Table, predicate: Predicate, fields: List[DataField]
     ) -> pyarrow.Table:
-        # String to_arrow() conversions may silently fall back to True or None.
-        # Evaluate the whole tree locally, including AND / OR.
-        columns = [arrow_table.column(f.name).to_pylist() for f in fields]
+        # Keep timestamps as scalars until their comparison is reached.
+        columns = []
+        for field in fields:
+            column = arrow_table.column(field.name)
+            columns.append(column if pyarrow.types.is_timestamp(column.type) else column.to_pylist())
+        literal_cache = {}
         mask = pyarrow.array([
-            self._test_row(predicate, GenericRow(list(values), fields))
-            for values in zip(*columns)
+            self._test_row(predicate, row, literal_cache) for row in zip(*columns)
         ], type=pyarrow.bool_())
         return arrow_table.filter(mask)
 
-    def _test_row(self, predicate: Predicate, row: GenericRow) -> bool:
-        if predicate.method in ("and", "or"):
-            results = (self._test_row(child, row) for child in predicate.literals)
-            return all(results) if predicate.method == "and" else any(results)
+    def _test_row(self, predicate: Predicate, row: tuple, literal_cache: dict) -> bool:
+        # Each iterator resumes at the next sibling. AND continues on true, OR on false.
+        matched = True
+        parents = [(True, iter((predicate,)))]
+        while parents:
+            continue_on, children = parents[-1]
+            child = next(children, None) if matched == continue_on else None
+            if child is None:
+                parents.pop()
+            elif child.method in ("and", "or"):
+                matched = child.method == "and"
+                parents.append((matched, iter(child.literals)))
+            else:
+                matched = bool(self._test_leaf(child, row, literal_cache))
+        return matched
+
+    def _test_leaf(self, predicate: Predicate, row: tuple, literal_cache: dict) -> bool:
+        value = row[predicate.index]
         if predicate.method == "like":
-            value = row.get_field(predicate.index)
             # SQL '_' matches a newline too, as in Java's Like predicate.
             return value is not None and re.fullmatch(
                 Like._sql_like_to_regex(predicate.literals[0]), value, flags=re.DOTALL
             ) is not None
-        return predicate.test(row)
+
+        # Leaves on the same field can need different representations.
+        key = id(predicate)
+        if key not in literal_cache:
+            literal_cache[key] = self._prepare_literals(value, predicate)
+        nanos, literals = literal_cache[key]
+        tester = Predicate.testers[predicate.method]
+        if nanos is not None:
+            matches = tester.test_by_value(_timestamp_literal_in_field_units(value, "ns"), nanos)
+            if not literals:
+                return matches
+            # Only mixed membership lists also need a Python comparison.
+            if predicate.method == "in":
+                return matches or tester.test_by_value(value.as_py(), literals)
+            return matches and tester.test_by_value(value.as_py(), literals)
+        if isinstance(value, pyarrow.TimestampScalar):
+            value = value.as_py()
+        return tester.test_by_value(value, literals)
+
+    def _prepare_literals(self, value, predicate):
+        literals = predicate.literals or []
+        nanos = None
+        if isinstance(value, pyarrow.TimestampScalar):
+            membership = predicate.method in ("in", "notIn")
+            if membership and literals and all(lit is None or isinstance(lit, str) for lit in literals):
+                if predicate.method == "notIn" and None in literals:
+                    return [None], []
+                strings = pyarrow.array(literals, type=pyarrow.string())
+                # Use the same type checks as Arrow's set lookup before converting the candidates.
+                pyarrow_compute.is_in(pyarrow.array([], type=value.type), value_set=strings)
+                literals = strings.cast(value.type)
+            nanos, literals = self._timestamp_literals(value.type, literals, membership)
+        # Keep valid TimestampScalars on the original comparison path.
+        return nanos, [
+            v.as_py() if isinstance(v, pyarrow.Scalar) and (
+                not isinstance(v, pyarrow.TimestampScalar) or not v.is_valid) else v
+            for v in literals]
+
+    @staticmethod
+    def _timestamp_literals(field_type, literals, membership):
+        """Return exact nanoseconds and the literals that still need Python comparison."""
+        nanos = []
+        fallback = []
+        for value in literals:
+            try:
+                value = _unwrap_encoded_scalar(value)
+                if value is None or (isinstance(value, pyarrow.Scalar) and not value.is_valid):
+                    nanos.append(None)
+                    continue
+                if isinstance(value, pyarrow.TimestampScalar):
+                    naive = value.type.tz is None
+                elif isinstance(value, datetime) and value is not pandas.NaT:
+                    naive = value.utcoffset() is None
+                else:
+                    naive = None
+                if naive == (field_type.tz is None):
+                    if isinstance(value, pandas.Timestamp):
+                        value = pyarrow.scalar(value.asm8)
+                    nanos.append(_timestamp_literal_in_field_units(value, "ns"))
+                    continue
+                if membership and naive is not None:
+                    # A timestamp with opposite timezone awareness cannot be equal.
+                    continue
+            except (OverflowError, ValueError):
+                # A datetime's UTC offset can be unrepresentable at a calendar boundary.
+                pass
+            if not membership:
+                return None, [_unwrap_encoded_scalar(v) for v in literals]
+            fallback.append(value)
+        return nanos, fallback
 
     def _validate_filter(self, predicate: Predicate) -> bool:
         """Validate operands and report whether exact row evaluation is needed.
@@ -190,7 +284,7 @@ class SystemTableRead:
         field_types = {
             f.name: f.type for f in self.system_table.row_type().fields
         }
-        has_string_filter = False
+        requires_row_filter = False
         pending: List[Predicate] = [predicate]
         while pending:
             current = pending.pop()
@@ -199,6 +293,9 @@ class SystemTableRead:
                 continue
             if current.method not in Predicate.testers:
                 raise ValueError("Unsupported predicate method: " + current.method)
+            if current.method == "isNaN":
+                requires_row_filter = True
+                continue
             if current.method in _COMPARISON_NEEDS_SCALAR:
                 continue
             field_type = field_types.get(current.field)
@@ -219,14 +316,15 @@ class SystemTableRead:
                 if not pyarrow.types.is_string(PyarrowFieldParser.from_paimon_type(field_type)):
                     raise NotImplementedError(
                         "String predicates require a string system-table column: " + repr(current.field))
+                pattern_types = (str, type(None)) if current.method == "notLike" else str
                 if (not current.literals or len(current.literals) != 1
-                        or not isinstance(current.literals[0], str)):
+                        or not isinstance(current.literals[0], pattern_types)):
                     raise ValueError("String predicates require a single string literal")
-                if current.method == "like":
+                if current.method in ("like", "notLike") and current.literals[0] is not None:
                     # Validate even when input is empty or another branch matches.
                     Like._sql_like_to_regex(current.literals[0])
-                has_string_filter = True
-        return has_string_filter
+                requires_row_filter = True
+        return requires_row_filter
 
     def _empty_table(self) -> pyarrow.Table:
         target_schema = PyarrowFieldParser.from_paimon_schema(self.read_type)

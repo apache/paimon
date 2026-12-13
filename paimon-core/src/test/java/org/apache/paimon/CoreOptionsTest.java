@@ -521,8 +521,7 @@ public class CoreOptionsTest {
     @Test
     public void testBlobCopyBufferSize() {
         Options conf = new Options();
-        // default preserves the historical 4 KiB buffer.
-        assertThat(new CoreOptions(conf).blobCopyBufferSize()).isEqualTo(4 * 1024);
+        assertThat(new CoreOptions(conf).blobCopyBufferSize()).isEqualTo(256 * 1024);
 
         conf.set(CoreOptions.BLOB_COPY_BUFFER_SIZE, MemorySize.parse("64 kb"));
         assertThat(new CoreOptions(conf).blobCopyBufferSize()).isEqualTo(64 * 1024);

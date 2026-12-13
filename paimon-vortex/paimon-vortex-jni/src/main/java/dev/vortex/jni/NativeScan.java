@@ -38,13 +38,17 @@ public final class NativeScan {
             long dataSourcePtr,
             long projectionExprPtr,
             long filterExprPtr,
+            boolean hasRowRangeBegin,
             long rowRangeBegin,
+            boolean hasRowRangeEnd,
             long rowRangeEnd,
             long[] selectionIndices,
             byte[] selectionRoaringBitmap,
             byte selectionModeCode,
+            boolean hasLimit,
             long limit,
-            boolean ordered);
+            boolean ordered,
+            int splitConcurrency);
 
     public static native void free(long scanPtr);
 
