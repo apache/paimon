@@ -118,14 +118,14 @@ def build_plan(view, descriptor, count, width=None, height=None):
 
 def _build(v, d, n, width, height):
     first = d.frame_index
-    pts, durations, scale, _, (moov_pos, moov_len), keys = _timeline(v, d.length, with_index=True)
+    pts, durations, scale, video_index, (moov_pos, moov_len), keys = _timeline(v, d.length, with_index=True)
     if n is None:
         n = len(pts) - first
     _require(0 <= first < first + n <= len(pts), "bad_frame_range")
-    _require(np.any(keys[:, 0] == first), "not_keyframe")
     kind, moov = next(_boxes(_read_at(v, moov_pos, moov_len)))
     _require(kind == b"moov", "missing_moov")
-    track = _child(moov, b"trak")  # requires exactly one track
+    tracks = [body for name, body in _boxes(moov) if name == b"trak"]
+    track = tracks[video_index]
     mdia = _child(track, b"mdia")
     minf = _child(mdia, b"minf")
     stbl = _child(minf, b"stbl")
@@ -139,6 +139,15 @@ def _build(v, d, n, width, height):
         w > 0 and h > 0 and ((width, height) == (None, None) or (w, h) == (width, height)),
         "resize_needed",
     )
+
+    # Copy the entire payload verbatim, including other tracks and variable timing.
+    # The descriptor excludes the enclosing object's prefix and footer.
+    if first == 0 and n == len(pts):
+        _require(_read_at(v, 4, 4) == b"ftyp", "missing_ftyp")
+        return VideoCopyPlan(b"", d.offset, d.length, n, w, h)
+
+    _require(len(tracks) == 1, "multiple_tracks")
+    _require(np.any(keys[:, 0] == first), "not_keyframe")
     _require(
         all(
             k
@@ -184,11 +193,6 @@ def _build(v, d, n, width, height):
     start = int(offsets[lo])
     length = int(sizes.sum())
     _require(0 < length < 2**32 - 8 and 0 <= start < start + length <= d.length, "bad_byte_extent")
-
-    # A complete MP4 payload needs no new header even if the .video object has a footer.
-    if first == 0 and n == len(pts):
-        _require(_read_at(v, 4, 4) == b"ftyp", "missing_ftyp")
-        return VideoCopyPlan(b"", d.offset, d.length, n, w, h)
 
     _check_idr(v, entry, start, int(sizes[0]))
 

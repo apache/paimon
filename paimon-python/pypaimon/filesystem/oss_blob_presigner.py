@@ -175,8 +175,7 @@ def _materialize(bucket, source_key, target_key, byte_range, headers, *,
 
     offset, length = byte_range.offset, byte_range.length
     if length == 0:
-        bucket.put_object(target_key, prefix, headers=headers)
-        return
+        return bucket.put_object(target_key, prefix, headers=headers)
 
     copy_options = {}
     if source_etag is not None:
@@ -201,7 +200,7 @@ def _materialize(bucket, source_key, target_key, byte_range, headers, *,
                 (start, min(start + part_size, end) - 1),
                 target_key, upload_id, part_number, **copy_options)
             parts.append(oss2.models.PartInfo(part_number, result.etag))
-        bucket.complete_multipart_upload(target_key, upload_id, parts, **complete_options)
+        return bucket.complete_multipart_upload(target_key, upload_id, parts, **complete_options)
     except BaseException:
         try:
             bucket.abort_multipart_upload(target_key, upload_id)
@@ -268,9 +267,13 @@ def presign_video(file_io, clip, validity, *, staging_prefix, internal,
     def cleanup():
         delete_session = oss2.Session()
         try:
-            file_io._create_oss_bucket(delete_session, bucket_name).delete_object(key)
+            bucket = file_io._create_oss_bucket(delete_session, bucket_name)
+            if version_id is None:
+                bucket.delete_object(key)
+            else:
+                bucket.delete_object(key, params={"versionId": version_id})
         except Exception:
-            _LOGGER.warning("Video cleanup failed. Check the staging prefix lifecycle.")
+            _LOGGER.warning("Video cleanup failed. Check deletion permissions and the staging prefix lifecycle.")
         finally:
             delete_session.session.close()
 
@@ -289,8 +292,10 @@ def presign_video(file_io, clip, validity, *, staging_prefix, internal,
             raise ValueError("Copy plan is outside the video payload.")
         headers = dict(file_io._sse_headers())
         headers.update({"Content-Type": "video/mp4", "x-oss-object-acl": "private"})
-        _materialize(dest, source_key, key, plan, headers, prefix=plan.header,
-                     source_bucket=source_bucket, source_etag=etag, forbid_overwrite=True)
+        upload = _materialize(dest, source_key, key, plan, headers, prefix=plan.header,
+                              source_bucket=source_bucket, source_etag=etag, forbid_overwrite=True)
+        # Only the write response identifies our version, even if a later HEAD fails.
+        version_id = upload.versionid
         try:
             result = dest.head_object(key)
             if (result.content_length != len(plan.header) + plan.length

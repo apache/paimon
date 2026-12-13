@@ -20,6 +20,7 @@
 import hashlib
 import io
 from datetime import timedelta
+from fractions import Fraction
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from urllib.parse import urlsplit
@@ -36,17 +37,28 @@ from pypaimon.multimodal._video_clip_mp4 import HEADER_FLOOR, VideoCopyPlan, bui
 from pypaimon.table.row.blob import BlobDescriptor
 
 
-def sample_mp4():
+def sample_mp4(*, vfr=False, audio=False):
     av = pytest.importorskip("av")
     if "libx264" not in av.codecs_available:
         pytest.skip("libx264 required for the test video")
     buf = io.BytesIO()
     with av.open(buf, "w", format="mp4") as mux:
+        if audio:
+            if "aac" not in av.codecs_available:
+                pytest.skip("AAC required for the audio track")
+            # Put audio first to check that dimensions come from the video track.
+            a = mux.add_stream("aac", rate=48000)
+            a.layout = "mono"
         s = mux.add_stream("libx264", rate=12)
         s.width = 320
         s.height = 180
         s.pix_fmt = "yuv420p"
         s.options = {"g": "24", "preset": "fast"}
+        if audio:
+            silence = av.AudioFrame.from_ndarray(np.zeros((1, 1024), dtype=np.float32), format="fltp", layout="mono")
+            silence.sample_rate = 48000
+            for packet in a.encode(silence) + a.encode():
+                mux.mux(packet)
         for n in range(96):
             data = np.full((180, 320, 3), 250, dtype=np.uint8)
             if n < 48:
@@ -55,6 +67,8 @@ def sample_mp4():
                 offset = 15 + 5 * (n - 48)
                 data[65:115, offset:offset + 50] = [224, 15, 16]
             frame = av.VideoFrame.from_ndarray(data, format="rgb24")
+            if vfr:
+                frame.pts, frame.time_base = n + n // 2, Fraction(1, 12)
             for packet in s.encode(frame):
                 mux.mux(packet)
         for packet in s.encode():
@@ -121,6 +135,45 @@ def test_video_store_frame_ranges_and_ranged_blobs(tmp_path, monkeypatch):
         store.get_object(key="video_001", range="frames=0-96").plan()
 
 
+def test_frame_rows_require_explicit_payload_selection(tmp_path):
+    conn = connect(options={"warehouse": str(tmp_path)})
+    table = conn.create_table(
+        "frames", schema=pa.schema([("id", pa.int64()), ("video", pa.large_binary())]),
+        options={"file.format": "parquet", "video-frame-field": "video", "blob-as-descriptor": "true"})
+    path = tmp_path / "input.mp4"
+    path.write_bytes(sample_mp4())
+    table.add_video(str(path), [{"id": i} for i in range(96)])
+    blobs = table.blobs(column="video", key_column="id")
+    row = blobs.get_object(key=48)
+    with pytest.raises(VideoClipError, match="frame rows"):
+        table.videos(column="video", key_column="id").get_object(key=48)
+    for value in (row, row.descriptor, blobs.get_object(key=48, range="bytes=0-")):
+        with pytest.raises(VideoClipError, match="frame rows"):
+            VideoClip.from_blob(table, value)
+        with pytest.raises(VideoClipError, match="frame rows"):
+            VideoClip.from_blob(table, value, frame_count=1)
+    with VideoClip.from_frames(table, [row]) as clip:
+        assert clip.first_frame.frame_index == 48
+        assert clip.plan().frames == 1
+    with VideoClip.from_blob(table, row.descriptor.payload_descriptor) as clip:
+        assert clip.plan().frames == 96
+
+
+@pytest.mark.parametrize("error", ["variable_frame_rate", "multiple_tracks"])
+def test_whole_payload_preserves_timing_and_tracks(error):
+    data = sample_mp4(vfr=error == "variable_frame_rate", audio=error == "multiple_tracks")
+    d = descriptor(data, first=0)
+    for count in (None, 96):
+        plan = build_plan(io.BytesIO(data), d, count)
+        assert plan == VideoCopyPlan(b"", d.offset, len(data), 96, 320, 180)
+    with pytest.raises(VideoClipError, match=error):
+        build_plan(io.BytesIO(data), d, 24)
+    with pytest.raises(VideoClipError, match="resize_needed"):
+        build_plan(io.BytesIO(data), d, None, 640, 360)
+    with pytest.raises(VideoClipError, match="bad_frame_range"):
+        build_plan(io.BytesIO(data), d, 97)
+
+
 @pytest.mark.parametrize("first,count", [(0, 24), (24, 24), (48, 48), (72, 24), (0, 96)])
 def test_exact_copy(first, count):
     data = sample_mp4()
@@ -176,8 +229,8 @@ def test_copy_only_needs_metadata():
     assert sum(n for pos, n in logs if p.offset <= pos < p.offset + p.length) < 80
 
 
-@pytest.mark.parametrize("internal", [False, True])
-def test_signed_endpoint_and_cleanup(monkeypatch, internal):
+@pytest.mark.parametrize("internal,version_id", [(False, None), (True, "version-1"), (False, "null")])
+def test_signed_endpoint_and_cleanup(monkeypatch, internal, version_id):
     oss2 = pytest.importorskip("oss2")
     bucket = MagicMock(bucket_name="bucket", region="cn-hangzhou")
     bucket.head_object.side_effect = [
@@ -189,6 +242,7 @@ def test_signed_endpoint_and_cleanup(monkeypatch, internal):
     file_io._sse_headers.return_value = {"x-oss-server-side-encryption": "AES256"}
     bucket.init_multipart_upload.return_value.upload_id = "upload-id"
     bucket.upload_part_copy.return_value.etag = "part-etag"
+    bucket.complete_multipart_upload.return_value = SimpleNamespace(versionid=version_id)
     file_io._create_oss_bucket.return_value = bucket
     table = SimpleNamespace(table_path="oss://bucket/table", file_io=file_io)
     d = VideoFrameDescriptor("oss://bucket/table/video", 57, 500, 0)
@@ -220,7 +274,30 @@ def test_signed_endpoint_and_cleanup(monkeypatch, internal):
     assert bucket.complete_multipart_upload.call_args[1]["headers"] == {"x-oss-forbid-overwrite": "true"}
     bucket.delete_object.assert_not_called()
     cleanup()
-    bucket.delete_object.assert_called_once_with(key)
+    if version_id is None:
+        bucket.delete_object.assert_called_once_with(key)
+    else:
+        bucket.delete_object.assert_called_once_with(key, params={"versionId": version_id})
+
+
+def test_cleanup_uses_uploaded_version_when_verification_fails(monkeypatch):
+    pytest.importorskip("oss2")
+    bucket = MagicMock(bucket_name="bucket")
+    bucket.head_object.side_effect = [
+        SimpleNamespace(content_length=1024, headers={"ETag": '"v1"'}), OSError("HEAD failed")]
+    bucket.complete_multipart_upload.return_value = SimpleNamespace(versionid="created-version")
+    file_io = MagicMock()
+    file_io._extract_oss_bucket.return_value = "bucket"
+    file_io._create_oss_bucket.return_value = bucket
+    clip = MagicMock(table_root="oss://bucket/table", first_frame=VideoFrameDescriptor(
+        "oss://bucket/table/video", 57, 500, 0))
+    clip.plan.return_value = VideoCopyPlan(b"", 57, 500, 48, 320, 180)
+    monkeypatch.setattr("pypaimon.filesystem.oss_blob_presigner._video_signer", MagicMock())
+    with pytest.raises(OSError, match="HEAD failed"):
+        presign_video(file_io, clip, timedelta(minutes=5), staging_prefix=None, internal=False,
+                      width=None, height=None, has_security_token=False)
+    key = bucket.complete_multipart_upload.call_args[0][0]
+    bucket.delete_object.assert_called_once_with(key, params={"versionId": "created-version"})
 
 
 def test_generic_signed_urls_and_cleanup():

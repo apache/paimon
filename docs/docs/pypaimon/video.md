@@ -246,16 +246,21 @@ with VideoClip.from_frames(table, ordered_frames) as clip:
 ```
 
 `MultimodalTable.video_clip(ordered_frames)` is the equivalent table method.
-For a complete MP4 BLOB use
+Both `table.videos()` and `VideoClip.from_blob()` reject frame rows, including
+rows with a byte range. To select the underlying MP4 explicitly, pass
+`row.descriptor.payload_descriptor` for a frame row returned by `table.blobs()`.
+To select frames within a complete MP4 BLOB use
 `VideoClip.from_blob(table, blob, start_frame=0, frame_count=120)`.
 `clip.plan()` inspects the MP4 index and the initial sample headers without
 writing objects or decoding frames. The plan reports the byte offset, byte
 length, output frame count and native dimensions.
 
-The OSS implementation uploads a small MP4 header and copies encoded packets
-with UploadPartCopy. An entire payload can be copied verbatim. Subranges
-require a single unfragmented constant-rate AVC or HEVC video track, a
-decodable IDR start and contiguous samples. A cut that would add or omit
+The reader requires a non-fragmented MP4 with one video track and a readable
+sample index. For the full frame range, OSS copies the exact MP4 payload,
+preserving variable frame timing and any audio tracks. For a subrange, the
+reader uploads a small MP4 header and copies encoded packets with UploadPartCopy.
+Subranges require a single constant-rate AVC or HEVC track, no other tracks,
+a decodable IDR start and contiguous samples. A cut that would add or omit
 frames raises `VideoClipError`. No re-encoding or automatic resizing occurs.
 
 The default placement is a unique `_videourl_*.mp4` object beside the source.
@@ -263,8 +268,11 @@ Use `staging_prefix="oss://my-bucket/tmp/video/"` to choose another private
 same-region prefix. Credentials must allow source reads, target writes, reads
 and deletion. The signed HTTPS endpoint is public by default. Set
 `internal=True` when the consumer has OSS intranet access.
-Context exit or `clip.close()` removes the temporary objects. URL expiration
-alone does not remove them. Configure an expiration rule for abandoned copies.
+Context exit or `clip.close()` deletes each temporary copy. For versioned
+destinations, the reader deletes the exact version returned by the upload
+and needs `oss:DeleteObjectVersion` on the staging prefix. URL expiration
+alone does not remove objects. Configure a lifecycle rule for abandoned
+copies, including noncurrent versions when applicable.
 Do not log or persist signed URLs.
 
 ### Read with PyTorch DataLoader

@@ -60,8 +60,6 @@ class VideoStore:
                 if count <= 0:
                     raise ValueError("Frame range end must be at least the start.")
         blob = self._blobs.get_object(key=key, columns=[])
-        if isinstance(blob.descriptor, VideoFrameDescriptor):
-            raise VideoClipError("For frame rows use table.video_clip(ordered_frames).")
         return VideoClip.from_blob(self._table, blob, start_frame=start, frame_count=count)
 
 
@@ -112,11 +110,12 @@ class VideoClip:
 
     @classmethod
     def from_blob(cls, table, blob, *, start_frame=0, frame_count=None):
-        """Select frames within an MP4. A ranged BlobObject must contain a complete MP4."""
-        if hasattr(blob, "to_descriptor"):
-            blob = blob.to_descriptor()
-        elif hasattr(blob, "descriptor"):
-            blob = blob.descriptor
+        """Select frames within a complete MP4 BLOB. Use from_frames for frame rows."""
+        # A byte range can turn a frame descriptor into a plain BlobDescriptor.
+        original = getattr(blob, "descriptor", blob)
+        blob = blob.to_descriptor() if hasattr(blob, "to_descriptor") else original
+        if isinstance(original, VideoFrameDescriptor) or isinstance(blob, VideoFrameDescriptor):
+            raise VideoClipError("For frame rows use table.video_clip(ordered_frames).")
         if not isinstance(blob, BlobDescriptor):
             raise TypeError("Expected a descriptor-backed BLOB.")
         return cls(table, VideoFrameDescriptor(
