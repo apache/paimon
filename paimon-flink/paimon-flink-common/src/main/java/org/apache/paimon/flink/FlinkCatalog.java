@@ -403,15 +403,7 @@ public class FlinkCatalog extends AbstractCatalog {
         }
         Table table;
         try {
-            table = catalog.getTable(toIdentifier(tablePath));
-            if (MaterializedTableUtils.supportsCreateOrAlter() && isMaterializedTable(table)) {
-                // Flink decides from the stored refresh status and refresh handler what it does
-                // with the refresh job, and another catalog object can have changed them. So on
-                // Flink 2.3 and later a materialized table is not taken from the cache of the
-                // catalog.
-                catalog.invalidateTable(toIdentifier(tablePath));
-                table = catalog.getTable(toIdentifier(tablePath));
-            }
+            table = loadTable(tablePath);
         } catch (Catalog.TableNotExistException e) {
             Optional<CatalogBaseTable> view = getView(tablePath, timestamp);
             if (view.isPresent()) {
@@ -441,6 +433,21 @@ public class FlinkCatalog extends AbstractCatalog {
         } else {
             return new SystemCatalogTable(table);
         }
+    }
+
+    /**
+     * Flink decides from the stored refresh status and refresh handler what it does with the
+     * refresh job, and another catalog object can have changed them. So on Flink 2.3 and later a
+     * materialized table is not taken from the cache of the catalog.
+     */
+    private Table loadTable(ObjectPath tablePath) throws Catalog.TableNotExistException {
+        Identifier identifier = toIdentifier(tablePath);
+        Table table = catalog.getTable(identifier);
+        if (MaterializedTableUtils.supportsCreateOrAlter() && isMaterializedTable(table)) {
+            catalog.invalidateTable(identifier);
+            table = catalog.getTable(identifier);
+        }
+        return table;
     }
 
     private static boolean isMaterializedTable(Table table) {
@@ -885,7 +892,9 @@ public class FlinkCatalog extends AbstractCatalog {
      * suspended table as it was and without changes, and starts the old job again. A query change
      * stores nothing but the two queries, so these two are put back. A table of an older Flink
      * version has no original query and Flink gets its definition query as one, so that table has
-     * none again.
+     * none again. A table of Flink 2.3 whose two queries have the same text loses its stored
+     * original query here as well: the stored table already has the new queries, so the two cases
+     * cannot be told apart. Flink still gets the same text.
      */
     private static void restoreQueries(
             CatalogMaterializedTable storedTable,
@@ -974,7 +983,7 @@ public class FlinkCatalog extends AbstractCatalog {
 
         Table table;
         try {
-            table = catalog.getTable(toIdentifier(tablePath));
+            table = loadTable(tablePath);
         } catch (Catalog.TableNotExistException e) {
             throw new TableNotExistException(getName(), tablePath);
         }
