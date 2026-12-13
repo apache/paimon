@@ -77,8 +77,20 @@ public class ExpireChangelogsProcedure extends ProcedureBase {
         checkArgument(
                 olderThanStr == null || !StringUtils.isNullOrWhitespaceOnly(olderThanStr),
                 "older_than must not be empty or whitespace-only when specified.");
+        if (Boolean.TRUE.equals(deleteAll)) {
+            checkArgument(
+                    retainMax == null
+                            && retainMin == null
+                            && olderThanStr == null
+                            && maxDeletes == null,
+                    "delete_all cannot be used with retain_max, retain_min, older_than or max_deletes.");
+        }
         Table table = table(tableId);
         ExpireChangelogImpl expireChangelogs = (ExpireChangelogImpl) table.newExpireChangelog();
+        if (Boolean.TRUE.equals(deleteAll)) {
+            expireChangelogs.expireAll();
+            return new String[] {"Delete all separated changelogs success."};
+        }
         ExpireConfig.Builder builder =
                 ProcedureUtils.fillInChangelogOptions(
                         ((FileStoreTable) table).store().options(),
@@ -86,10 +98,6 @@ public class ExpireChangelogsProcedure extends ProcedureBase {
                         retainMin,
                         olderThanStr,
                         maxDeletes);
-        if (deleteAll != null && deleteAll) {
-            expireChangelogs.expireAll();
-            return new String[] {"Delete all separated changelogs success."};
-        }
         return new String[] {expireChangelogs.config(builder.build()).expire() + ""};
     }
 }

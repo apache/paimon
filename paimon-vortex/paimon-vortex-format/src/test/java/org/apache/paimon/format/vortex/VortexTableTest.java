@@ -18,6 +18,8 @@
 
 package org.apache.paimon.format.vortex;
 
+import org.apache.paimon.append.AppendCompactCoordinator;
+import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
@@ -29,27 +31,36 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.operation.BaseAppendFileStoreWrite;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -207,6 +218,225 @@ class VortexTableTest {
             expected.add(i + ":" + i * 100L);
         }
         assertThat(rows).containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    void testAppendTableRowTrackingWithNestedProjectionAndCompaction() throws Exception {
+        Identifier identifier = Identifier.create("db", "append_row_tracking");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("label", DataTypes.STRING())
+                        .column(
+                                "payload",
+                                DataTypes.ROW(
+                                        DataTypes.FIELD(0, "a", DataTypes.INT()),
+                                        DataTypes.FIELD(1, "b", DataTypes.INT())))
+                        .option("file.format", "vortex")
+                        .option("row-tracking.enabled", "true")
+                        .option("bucket", "-1")
+                        .option("compaction.min.file-num", "2")
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(0, BinaryString.fromString("r0"), GenericRow.of(11, 22)));
+            write.write(GenericRow.of(1, BinaryString.fromString("r1"), GenericRow.of(33, 44)));
+            commit.commit(write.prepareCommit());
+        }
+
+        // Uncompacted Vortex file has no physical _ROW_ID or _SEQUENCE_NUMBER.
+        DataField payloadField = table.rowType().getField("payload");
+        DataField projectedPayload =
+                payloadField.newType(
+                        ((RowType) payloadField.type()).project(Collections.singletonList("b")));
+        RowType nestedWithTracking =
+                RowType.of(projectedPayload, SpecialFields.ROW_ID, SpecialFields.SEQUENCE_NUMBER);
+        assertThat(readPayloadAndTracking(table, nestedWithTracking))
+                .containsExactly("22:0:1", "44:1:1");
+
+        // Projecting only _ROW_ID reads zero physical data columns and still synthesizes row IDs.
+        List<Long> rowIds = new ArrayList<>();
+        ReadBuilder rowIdOnlyRead =
+                table.newReadBuilder().withReadType(RowType.of(SpecialFields.ROW_ID));
+        try (RecordReader<InternalRow> reader =
+                        rowIdOnlyRead.newRead().createReader(rowIdOnlyRead.newScan().plan());
+                RecordReaderIterator<InternalRow> iterator = new RecordReaderIterator<>(reader)) {
+            while (iterator.hasNext()) {
+                rowIds.add(iterator.next().getLong(0));
+            }
+        }
+        assertThat(rowIds).containsExactly(0L, 1L);
+
+        // Dropping nested field payload.a and reading the older Vortex file with _ROW_ID.
+        catalog.alterTable(
+                identifier,
+                Collections.singletonList(SchemaChange.dropColumn(new String[] {"payload", "a"})),
+                false);
+        table = (FileStoreTable) catalog.getTable(identifier);
+        DataField evolvedPayload = table.rowType().getField("payload");
+        RowType evolvedTracking =
+                RowType.of(evolvedPayload, SpecialFields.ROW_ID, SpecialFields.SEQUENCE_NUMBER);
+        assertThat(readPayloadAndTracking(table, evolvedTracking))
+                .containsExactly("22:0:1", "44:1:1");
+
+        // Write a second file and compact so the compacted Vortex file stores physical _ROW_ID
+        // and _SEQUENCE_NUMBER with per-row values from snapshots 1 and 2.
+        BatchWriteBuilder secondWriteBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = secondWriteBuilder.newWrite();
+                BatchTableCommit commit = secondWriteBuilder.newCommit()) {
+            write.write(GenericRow.of(2, BinaryString.fromString("r2"), GenericRow.of(66)));
+            commit.commit(write.prepareCommit());
+        }
+
+        AppendCompactCoordinator coordinator = new AppendCompactCoordinator(table, false);
+        List<AppendCompactTask> tasks = coordinator.run();
+        assertThat(tasks).hasSize(1);
+        BaseAppendFileStoreWrite storeWrite =
+                ((AppendOnlyFileStoreTable) table).store().newWrite("compact");
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            storeWrite.withWriteType(SpecialFields.rowTypeWithRowTracking(table.rowType()));
+            List<CommitMessage> compacted = new ArrayList<>();
+            for (AppendCompactTask task : tasks) {
+                compacted.add(task.doCompact(table, storeWrite));
+            }
+            commit.commit(compacted);
+        } finally {
+            storeWrite.close();
+        }
+
+        List<DataSplit> compactedSplits = table.newSnapshotReader().read().dataSplits();
+        assertThat(compactedSplits).hasSize(1);
+        assertThat(compactedSplits.get(0).dataFiles()).hasSize(1);
+        assertThat(readPayloadAndTracking(table, evolvedTracking))
+                .containsExactlyInAnyOrder("22:0:1", "44:1:1", "66:2:2");
+    }
+
+    @Test
+    void testDataEvolutionTableWithNestedProjectionAndRowTracking() throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "de_nested_row_tracking",
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT())
+                                .column(
+                                        "payload",
+                                        DataTypes.ROW(
+                                                DataTypes.FIELD(0, "a", DataTypes.INT()),
+                                                DataTypes.FIELD(1, "b", DataTypes.INT())))
+                                .column("extra", DataTypes.STRING())
+                                .option("file.format", "vortex")
+                                .option("row-tracking.enabled", "true")
+                                .option("data-evolution.enabled", "true")
+                                .option("bucket", "-1")
+                                .build());
+
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(0, GenericRow.of(11, 22), BinaryString.fromString("e0")));
+            write.write(GenericRow.of(1, GenericRow.of(33, 44), BinaryString.fromString("e1")));
+            write.write(GenericRow.of(2, GenericRow.of(55, 66), BinaryString.fromString("e2")));
+            commit.commit(write.prepareCommit());
+        }
+
+        // Partial-column update on 'extra' covering the same row-ID range [0, 2].
+        RowType extraWriteType = table.rowType().project(Collections.singletonList("extra"));
+        try (BatchTableWrite write = writeBuilder.newWrite().withWriteType(extraWriteType);
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(BinaryString.fromString("u0")));
+            write.write(GenericRow.of(BinaryString.fromString("u1")));
+            write.write(GenericRow.of(BinaryString.fromString("u2")));
+            List<CommitMessage> messages = write.prepareCommit();
+            reassignFirstRowId(messages, 0L);
+            commit.commit(messages);
+        }
+
+        DataField idField = table.rowType().getField("id");
+        DataField payloadField = table.rowType().getField("payload");
+        DataField projectedPayload =
+                payloadField.newType(
+                        ((RowType) payloadField.type()).project(Collections.singletonList("b")));
+        DataField extraField = table.rowType().getField("extra");
+
+        // Multi-file Data Evolution merge read with nested projection and row tracking.
+        RowType mergeReadType =
+                RowType.of(
+                        projectedPayload,
+                        extraField,
+                        SpecialFields.ROW_ID,
+                        SpecialFields.SEQUENCE_NUMBER);
+        ReadBuilder mergeRead = table.newReadBuilder().withReadType(mergeReadType);
+        List<String> mergedRows = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                        mergeRead.newRead().createReader(mergeRead.newScan().plan());
+                RecordReaderIterator<InternalRow> iterator = new RecordReaderIterator<>(reader)) {
+            while (iterator.hasNext()) {
+                InternalRow row = iterator.next();
+                mergedRows.add(
+                        row.getRow(0, 1).getInt(0)
+                                + ":"
+                                + row.getString(1)
+                                + ":"
+                                + row.getLong(2)
+                                + ":"
+                                + row.getLong(3));
+            }
+        }
+        assertThat(mergedRows).containsExactly("22:u0:0:2", "44:u1:1:2", "66:u2:2:2");
+
+        // Single-file Data Evolution read with pushed filter, nested projection, and _ROW_ID.
+        PredicateBuilder predicateBuilder = new PredicateBuilder(table.rowType());
+        RowType filteredReadType = RowType.of(idField, projectedPayload, SpecialFields.ROW_ID);
+        ReadBuilder filteredRead =
+                table.newReadBuilder()
+                        .withReadType(filteredReadType)
+                        .withFilter(predicateBuilder.greaterOrEqual(0, 1));
+        List<String> filteredRows = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                        filteredRead
+                                .newRead()
+                                .executeFilter()
+                                .createReader(filteredRead.newScan().plan());
+                RecordReaderIterator<InternalRow> iterator = new RecordReaderIterator<>(reader)) {
+            while (iterator.hasNext()) {
+                InternalRow row = iterator.next();
+                filteredRows.add(
+                        row.getInt(0) + ":" + row.getRow(1, 1).getInt(0) + ":" + row.getLong(2));
+            }
+        }
+        assertThat(filteredRows).containsExactly("1:44:1", "2:66:2");
+    }
+
+    private static List<String> readPayloadAndTracking(FileStoreTable table, RowType readType)
+            throws Exception {
+        ReadBuilder readBuilder = table.newReadBuilder().withReadType(readType);
+        List<String> result = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                        readBuilder.newRead().createReader(readBuilder.newScan().plan());
+                RecordReaderIterator<InternalRow> iterator = new RecordReaderIterator<>(reader)) {
+            while (iterator.hasNext()) {
+                InternalRow row = iterator.next();
+                result.add(
+                        row.getRow(0, 1).getInt(0) + ":" + row.getLong(1) + ":" + row.getLong(2));
+            }
+        }
+        return result;
+    }
+
+    private static void reassignFirstRowId(List<CommitMessage> messages, long firstRowId) {
+        for (CommitMessage message : messages) {
+            CommitMessageImpl impl = (CommitMessageImpl) message;
+            List<DataFileMeta> newFiles = new ArrayList<>(impl.newFilesIncrement().newFiles());
+            impl.newFilesIncrement().newFiles().clear();
+            for (DataFileMeta file : newFiles) {
+                impl.newFilesIncrement().newFiles().add(file.assignFirstRowId(firstRowId));
+            }
+        }
     }
 
     private FileStoreTable createTable(String name, Schema schema) throws Exception {

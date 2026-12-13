@@ -28,6 +28,7 @@ import org.apache.paimon.spark.execution.adaptive.DisablePostponeCarrierShuffleC
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.paimon.PrunePaimonExistsProjection
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 
 /** Spark session extension to extends the syntax and adds the rules. */
@@ -55,6 +56,9 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     extensions.injectResolutionRule(spark => PaimonFunctionResolver(spark))
     extensions.injectResolutionRule(spark => SparkShimLoader.shim.createCustomResolution(spark))
     extensions.injectResolutionRule(spark => PaimonIncompatibleResolutionRules(spark))
+    if (PrunePaimonExistsProjection.needed) {
+      extensions.injectPostHocResolutionRule(_ => PrunePaimonExistsProjection)
+    }
     extensions.injectPostHocResolutionRule(spark => ReplacePaimonFunctions(spark))
     extensions.injectPostHocResolutionRule(spark => PaimonPostHocResolutionRules(spark))
 
@@ -75,7 +79,7 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     // Three companion rules in `paimon-spark4-common` fix each case:
     //   - `Spark41UpdateTableRewrite`  — transcribes `RewriteUpdateTable` output (ReplaceData)
     //   - `Spark41MergeIntoRewrite`    — transcribes `RewriteMergeIntoTable` output (non-delta)
-    //   - `Spark41DeleteMetadataRestore` — reverses Spark's ReplaceData back to
+    //   - `Spark41DeleteMetadataRestore` — reverses Spark's ReplaceData / WriteDelta back to
     //     `DeleteFromPaimonTableCommand` for metadata-only deletes so truncate folding kicks in
     //
     // All three use `transformDown` + `AnalysisHelper.allowInvokingTransformsInAnalyzer` to
@@ -125,6 +129,17 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
       spark =>
         RepartitionLargeBlobScan.register(spark)
         RepartitionLargeBlobScan
+    }
+    SparkShimLoader.shim.columnStatsOptimizerRule().foreach {
+      rule =>
+        extensions.injectOptimizerRule {
+          spark =>
+            val experimental = spark.experimental
+            if (!experimental.extraOptimizations.contains(rule)) {
+              experimental.extraOptimizations = experimental.extraOptimizations :+ rule
+            }
+            rule
+        }
     }
 
     // planner extensions

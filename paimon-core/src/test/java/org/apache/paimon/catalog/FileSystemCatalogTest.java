@@ -23,6 +23,7 @@ import org.apache.paimon.TableType;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.iceberg.IcebergOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -34,6 +35,7 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.SnapshotManager;
+import org.apache.paimon.utils.TraceableFileIO;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
 
@@ -264,6 +266,50 @@ public class FileSystemCatalogTest extends CatalogTestBase {
                 .containsExactlyInAnyOrder(tuple(1, 10, 100), tuple(2, 20, 200));
     }
 
+    @ParameterizedTest(name = "unchanged = {0}")
+    @ValueSource(booleans = {false, true})
+    public void testAlterTableValidatesHistoricalIcebergTypes(boolean unchanged) throws Exception {
+        catalog.createDatabase("test_db", false);
+        Identifier identifier = Identifier.create("test_db", "legacy_iceberg_table");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("payload", DataTypes.VECTOR(4, DataTypes.FLOAT()))
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.FILE_FORMAT.key(), "parquet")
+                        .build(),
+                false);
+        Path tablePath =
+                ((FileSystemCatalog) DelegateCatalog.rootCatalog(catalog))
+                        .getTableLocation(identifier);
+        FileSystemSchemaManager schemaManager = new FileSystemSchemaManager(fileIO, tablePath);
+        TableSchema original = schemaManager.latest().get();
+        catalog.alterTable(identifier, SchemaChange.dropColumn("payload"), false);
+        TableSchema updated = schemaManager.latest().get();
+
+        // Simulate a legacy table that enabled Iceberg metadata before historical type validation.
+        String icebergStorage = IcebergOptions.METADATA_ICEBERG_STORAGE.key();
+        for (TableSchema schema : Arrays.asList(original, updated)) {
+            Map<String, String> options = new HashMap<>(schema.options());
+            options.put(icebergStorage, "table-location");
+            writeLegacySchema(schemaManager, schema, schema.id(), options);
+        }
+        TableSchema latest = schemaManager.latest().get();
+        assertThat(latest.fieldNames()).containsExactly("id");
+
+        SchemaChange change =
+                unchanged
+                        ? SchemaChange.setOption(icebergStorage, "table-location")
+                        : SchemaChange.updateComment("changed");
+        assertThatThrownBy(() -> catalog.alterTable(identifier, change, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasStackTraceContaining("cannot be published as Iceberg metadata");
+        assertThat(schemaManager.latest().get()).isEqualTo(latest);
+        assertThat(schemaManager.listAllIds())
+                .containsExactlyInAnyOrder(original.id(), updated.id());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testAlterTableWithInvalidOptionsOnBranch(boolean cacheEnabled) throws Exception {
@@ -289,6 +335,52 @@ public class FileSystemCatalogTest extends CatalogTestBase {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    public void testDropTableWithMissingChainBranch() throws Exception {
+        catalog.createDatabase("chain_db", false);
+        Identifier identifier = Identifier.create("chain_db", "chained");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("k", DataTypes.BIGINT())
+                        .column("seq", DataTypes.BIGINT())
+                        .column("dt", DataTypes.STRING())
+                        .partitionKeys("dt")
+                        .primaryKey("dt", "k")
+                        .option(CoreOptions.BUCKET.key(), "1")
+                        .option(CoreOptions.BUCKET_KEY.key(), "k")
+                        .option(CoreOptions.SEQUENCE_FIELD.key(), "seq")
+                        .option(CoreOptions.CHAIN_TABLE_ENABLED.key(), "true")
+                        .option(CoreOptions.PARTITION_TIMESTAMP_PATTERN.key(), "$dt")
+                        .option(CoreOptions.PARTITION_TIMESTAMP_FORMATTER.key(), "yyyyMMdd")
+                        .option(CoreOptions.CHAIN_TABLE_CHAIN_PARTITION_KEYS.key(), "dt")
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        table.createBranch("snapshot");
+        table.createBranch("delta");
+        Path tablePath =
+                ((FileSystemCatalog) DelegateCatalog.rootCatalog(catalog))
+                        .getTableLocation(identifier);
+        for (String branch : Arrays.asList(Identifier.DEFAULT_MAIN_BRANCH, "snapshot", "delta")) {
+            new FileSystemSchemaManager(fileIO, tablePath, branch)
+                    .commitChanges(
+                            SchemaChange.setOption(
+                                    CoreOptions.SCAN_FALLBACK_SNAPSHOT_BRANCH.key(), "snapshot"),
+                            SchemaChange.setOption(
+                                    CoreOptions.SCAN_FALLBACK_DELTA_BRANCH.key(), "delta"));
+        }
+        // the chain loads while both branches are there
+        assertThat(catalog.getTable(identifier)).isNotNull();
+
+        table.branchManager().dropBranch("snapshot");
+
+        catalog.dropTable(identifier, false);
+
+        assertThatThrownBy(() -> catalog.getTable(identifier))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testDropTableWithInvalidOptions(boolean cacheEnabled) throws Exception {
@@ -309,6 +401,118 @@ public class FileSystemCatalogTest extends CatalogTestBase {
     }
 
     @ParameterizedTest
+    @EnumSource(
+            value = CoreOptions.ExternalPathStrategy.class,
+            names = {"NONE", "SPECIFIC_FS"})
+    public void testDropTableWithDynamicExternalPathStrategy(
+            CoreOptions.ExternalPathStrategy strategy) throws Exception {
+        Identifier identifier = Identifier.create("test_db", "dynamic_external_paths");
+        catalog.createDatabase(identifier.getDatabaseName(), false);
+        Path firstPath = new Path(tempFile.resolve("external-file").toUri().toString());
+        Path secondPath =
+                new Path(TraceableFileIO.SCHEME + "://" + tempFile.resolve("external-traceable"));
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(
+                                CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(),
+                                " " + firstPath + " , " + secondPath + " ")
+                        .option(
+                                CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(),
+                                strategy.toString())
+                        .option(CoreOptions.DATA_FILE_EXTERNAL_PATHS_SPECIFIC_FS.key(), "file")
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        if (strategy == CoreOptions.ExternalPathStrategy.NONE) {
+            assertThat(table.store().pathFactory().getExternalPaths()).isEmpty();
+        } else {
+            assertThat(table.store().pathFactory().getExternalPaths()).containsExactly(firstPath);
+        }
+
+        Map<String, String> dynamicOptions = new HashMap<>();
+        dynamicOptions.put(CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(), "specific-fs");
+        dynamicOptions.put(
+                CoreOptions.DATA_FILE_EXTERNAL_PATHS_SPECIFIC_FS.key(), TraceableFileIO.SCHEME);
+        FileStoreTable writerTable = table.copy(dynamicOptions);
+        assertThat(writerTable.store().pathFactory().getExternalPaths())
+                .containsExactly(secondPath);
+        BatchWriteBuilder writeBuilder = writerTable.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(1));
+            commit.commit(write.prepareCommit());
+        }
+        assertThat(fileIO.exists(secondPath)).isTrue();
+        FileSystemSchemaManager schemaManager =
+                new FileSystemSchemaManager(fileIO, table.location());
+        assertThat(schemaManager.listAll()).hasSize(1);
+        assertThat(schemaManager.latest().get().options())
+                .containsEntry(CoreOptions.DATA_FILE_EXTERNAL_PATHS_SPECIFIC_FS.key(), "file");
+
+        catalog.dropTable(identifier, false);
+        assertThat(fileIO.exists(secondPath)).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testMigrateLegacyGlobalIndexExternalPath(boolean removeLegacyOption)
+            throws Exception {
+        Identifier identifier = Identifier.create("test_db", "legacy_index_path");
+        java.nio.file.Path legacyRoot = tempFile.resolve("index,archive");
+        java.nio.file.Path firstRoot = tempFile.resolve("index-a");
+        java.nio.file.Path secondRoot = tempFile.resolve("index-b");
+        java.nio.file.Path unrelated = Files.createDirectory(tempFile.resolve("index"));
+        catalog.createDatabase(identifier.getDatabaseName(), false);
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("bucket", "-1")
+                        .option("global-index.external-path", legacyRoot.toUri().toString())
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        Path oldIndexPath = table.store().pathFactory().globalIndexFileFactory().newPath();
+        assertThat(oldIndexPath.getParent()).isEqualTo(new Path(legacyRoot.toUri()));
+        fileIO.mkdirs(oldIndexPath.getParent());
+        fileIO.overwriteFileUtf8(oldIndexPath, "legacy-index");
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(1));
+            commit.commit(write.prepareCommit());
+        }
+
+        List<SchemaChange> changes = new ArrayList<>();
+        changes.add(
+                SchemaChange.setOption(
+                        CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS.key(),
+                        firstRoot.toUri() + ", " + secondRoot.toUri()));
+        if (removeLegacyOption) {
+            changes.add(SchemaChange.removeOption("global-index.external-path"));
+        }
+        catalog.alterTable(identifier, changes, false);
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.coreOptions().globalIndexExternalPaths())
+                .containsExactly(new Path(firstRoot.toUri()), new Path(secondRoot.toUri()));
+        assertThat(read(table, null, null, null, null))
+                .extracting(row -> row.getInt(0))
+                .containsExactly(1);
+        assertThat(fileIO.readFileUtf8(oldIndexPath)).isEqualTo("legacy-index");
+        Files.createDirectories(firstRoot);
+        Files.createDirectories(secondRoot);
+
+        catalog.dropTable(identifier, false);
+        assertThat(legacyRoot).doesNotExist();
+        assertThat(firstRoot).doesNotExist();
+        assertThat(secondRoot).doesNotExist();
+        assertThat(unrelated).exists();
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testDropTableWithInvalidOptionsAndExternalPaths(boolean cacheEnabled)
             throws Exception {
@@ -318,7 +522,7 @@ public class FileSystemCatalogTest extends CatalogTestBase {
         java.nio.file.Path oldMainPath = Files.createDirectory(tempFile.resolve("old-main-data"));
         java.nio.file.Path newMainPath = Files.createDirectory(tempFile.resolve("new-main-data"));
         java.nio.file.Path oldBranchPath =
-                Files.createDirectory(tempFile.resolve("old-branch-index"));
+                Files.createDirectory(tempFile.resolve("old-branch-index,archive"));
         java.nio.file.Path newBranchPath =
                 Files.createDirectory(tempFile.resolve("new-branch-index"));
         java.nio.file.Path unrelatedPath = Files.createDirectory(tempFile.resolve("unrelated"));
@@ -331,11 +535,11 @@ public class FileSystemCatalogTest extends CatalogTestBase {
 
         FileSystemSchemaManager branchSchemaManager = schemaManager.copyWithBranch("dev");
         Map<String, String> branchOptions = new HashMap<>(legacySchema.options());
-        branchOptions.put(
-                CoreOptions.GLOBAL_INDEX_EXTERNAL_PATH.key(), oldBranchPath.toUri().toString());
+        branchOptions.put("global-index.external-path", oldBranchPath.toUri().toString());
         writeLegacySchema(branchSchemaManager, legacySchema, 0, branchOptions);
+        branchOptions.remove("global-index.external-path");
         branchOptions.put(
-                CoreOptions.GLOBAL_INDEX_EXTERNAL_PATH.key(), newBranchPath.toUri().toString());
+                CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS.key(), newBranchPath.toUri().toString());
         writeLegacySchema(branchSchemaManager, legacySchema, 1, branchOptions);
 
         assertThatThrownBy(() -> ((FileStoreTable) catalog.getTable(identifier)).newScan())

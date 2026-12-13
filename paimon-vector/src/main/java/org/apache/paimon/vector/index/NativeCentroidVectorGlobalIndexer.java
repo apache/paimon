@@ -18,6 +18,7 @@
 
 package org.apache.paimon.vector.index;
 
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidVectorGlobalIndexer;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
@@ -26,6 +27,7 @@ import org.apache.paimon.globalindex.GlobalIndexWriter;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.VectorGlobalModelTrainer;
 import org.apache.paimon.globalindex.VectorTrainingModel;
+import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.index.vector.CentroidRouter;
 import org.apache.paimon.index.vector.VectorIndexTrainer;
@@ -34,6 +36,8 @@ import org.apache.paimon.types.DataType;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -79,7 +83,7 @@ final class NativeCentroidVectorGlobalIndexer extends NativeVectorGlobalIndexer
     }
 
     @Override
-    public ResultEntry writeRoutingModel(GlobalIndexFileWriter io, String name, byte[] payload)
+    public ResultEntry writeRoutingModel(GlobalIndexFileWriter io, String filePath, byte[] payload)
             throws IOException {
         checkArgument(
                 "l2".equals(buildMetric)
@@ -87,10 +91,34 @@ final class NativeCentroidVectorGlobalIndexer extends NativeVectorGlobalIndexer
                         || "inner_product".equals(buildMetric),
                 "Unsupported distance metric: %s",
                 buildMetric);
-        try (OutputStream out = io.newOutputStream(name)) {
+        try (OutputStream out = io.newOutputStream(filePath)) {
             out.write(payload);
         }
-        return new ResultEntry(name, 0, metric().getBytes(StandardCharsets.UTF_8));
+        return new ResultEntry(filePath, 0, metric().getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Override
+    public byte[] readRoutingModel(GlobalIndexFileReader io, CentroidIndexFile file)
+            throws IOException {
+        if (file.nlist() == 0) {
+            return new byte[0];
+        }
+        try (SeekableInputStream input = io.getInputStream(file)) {
+            return VectorTrainingModelIO.read(input, file.fileSize());
+        }
+    }
+
+    @Override
+    public CentroidVectorGlobalIndexer forRoutingModel(byte[] payload, byte[] modelMetadata) {
+        Map<String, String> bound = new LinkedHashMap<>(options);
+        bound.put("metric", new String(modelMetadata, StandardCharsets.UTF_8));
+        if (payload.length > 0) {
+            // The native header stores the dimension directly after the eight-byte magic.
+            int dimension = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN).getInt(8);
+            bound.put("dimension", Integer.toString(dimension));
+        }
+        return new NativeCentroidVectorGlobalIndexer(
+                fieldType, bound, identifier, trainSampleRatio);
     }
 
     static String storedMetric(List<GlobalIndexIOMeta> files) {

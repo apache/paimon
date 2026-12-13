@@ -337,11 +337,13 @@ class CachePolicyFileIOTest(unittest.TestCase):
                 patch.object(vortex_utils, "_store_cache", {}), \
                 patch.object(vortex_utils, "_footer_cache", OrderedDict()), \
                 self.assertLogs("pypaimon.filesystem.cache_policy_file_io", level="WARNING"):
-            first = vortex_utils.open_vortex_file(io, path)
-            second = vortex_utils.open_vortex_file(io, path)
+            with vortex_utils.open_vortex_file(io, path) as first:
+                first_footer = first.footer
+            with vortex_utils.open_vortex_file(io, path) as second:
+                second_footer = second.footer
 
-        self.assertEqual("origin-footer", first.footer)
-        self.assertEqual("origin-footer", second.footer)
+        self.assertEqual("origin-footer", first_footer)
+        self.assertEqual("origin-footer", second_footer)
         self.assertEqual(
             ["https://test-bucket.cache-endpoint",
              "https://test-bucket.origin-endpoint",
@@ -370,7 +372,8 @@ class CachePolicyFileIOTest(unittest.TestCase):
                 patch.object(vortex_utils, "_store_cache", {}), \
                 patch.object(vortex_utils, "_footer_cache", OrderedDict()):
             with self.assertRaises(FileNotFoundError):
-                vortex_utils.open_vortex_file(io, path)
+                with vortex_utils.open_vortex_file(io, path):
+                    pass
 
         self.assertFalse(io._cache_unavailable)
         self.assertEqual("cache-endpoint", factory.calls[1][2].properties.get(

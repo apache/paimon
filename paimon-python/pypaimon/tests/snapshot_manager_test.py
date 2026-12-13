@@ -19,8 +19,15 @@
 Tests for SnapshotManager batch lookahead functionality.
 """
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
+
+from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
+from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.snapshot.snapshot_manager import SnapshotManager
 
 
 def _create_mock_snapshot(snapshot_id: int, commit_kind: str = "APPEND"):
@@ -242,9 +249,158 @@ class SnapshotManagerFilesystemHintTest(unittest.TestCase):
         present = {self.SNAP_DIR}
         file_io = Mock()
         file_io.exists.side_effect = lambda p: p in present
+        file_io.read_file_utf8.side_effect = FileNotFoundError(self.LATEST)
         file_io.list_status.return_value = []
         manager = _build_manager(file_io)
         self.assertIsNone(manager._get_latest_snapshot_from_filesystem())
+
+    def test_missing_directory_does_not_require_legacy_oss_listing(self):
+        from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
+
+        file_io = Mock()
+        file_io.read_file_utf8.side_effect = FileNotFoundError(self.LATEST)
+        file_io.exists.return_value = False
+        file_io.list_status.side_effect = LegacyOssDirectoryListingError('listing unsupported')
+        manager = _build_manager(file_io)
+        self.assertIsNone(manager.get_latest_snapshot())
+        file_io.exists.assert_called_once_with(self.SNAP_DIR)
+        file_io.list_status.assert_not_called()
+
+    def test_missing_hint_directory_probe_errors_propagate(self):
+        for error in (PermissionError('directory access denied'), TimeoutError('directory timeout')):
+            with self.subTest(error=type(error).__name__):
+                file_io = Mock()
+                file_io.read_file_utf8.side_effect = FileNotFoundError(self.LATEST)
+                file_io.exists.side_effect = error
+                file_io.list_status.return_value = []
+                manager = _build_manager(file_io)
+                with self.assertRaises(type(error)):
+                    manager.get_latest_snapshot()
+                file_io.list_status.assert_not_called()
+
+
+class SnapshotManagerLatestReadTest(unittest.TestCase):
+    """Latest resolution must observe commits and expiration even with cached bytes."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.file_io = LocalFileIO()
+        self.manager = SnapshotManager(self.file_io, str(self.root))
+        self.hint = Path(self.manager.latest_file)
+
+    def _write_snapshot(self, snapshot_id):
+        path = Path(self.manager.get_snapshot_path(snapshot_id))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            'version': 3, 'id': snapshot_id, 'schemaId': 0,
+            'baseManifestList': 'manifest-list-base-{}'.format(snapshot_id),
+            'deltaManifestList': 'manifest-list-delta-{}'.format(snapshot_id),
+            'totalRecordCount': snapshot_id * 10, 'deltaRecordCount': 10,
+            'commitUser': 'latest-read-test', 'commitIdentifier': snapshot_id,
+            'commitKind': 'APPEND', 'timeMillis': snapshot_id * 1000,
+        }), encoding='utf-8')
+        return path
+
+    def test_valid_hint_reads_without_directory_or_hint_preflight(self):
+        self._write_snapshot(1)
+        self.hint.write_text('1', encoding='utf-8')
+        with patch.object(self.file_io, 'exists', wraps=self.file_io.exists) as exists:
+            with patch.object(self.file_io, 'list_status', wraps=self.file_io.list_status) as listing:
+                snapshot = self.manager.get_latest_snapshot()
+        self.assertEqual(1, snapshot.id)
+        self.assertEqual(10, snapshot.total_record_count)
+        self.assertEqual('manifest-list-base-1', snapshot.base_manifest_list)
+        listing.assert_not_called()
+        self.assertEqual([self.manager.get_snapshot_path(1), self.manager.get_snapshot_path(2)],
+                         [call[0][0] for call in exists.call_args_list])
+
+    def test_same_manager_observes_commits_with_stale_hint(self):
+        self._write_snapshot(1)
+        self.hint.write_text('1', encoding='utf-8')
+        self.assertEqual(1, self.manager.get_latest_snapshot().id)
+        self._write_snapshot(2)
+        self._write_snapshot(3)
+        self.assertEqual(3, self.manager.get_latest_snapshot().id)
+
+    def test_cached_snapshot_bytes_do_not_resurrect_expired_snapshot(self):
+        expired = self._write_snapshot(1)
+        self.hint.write_text('1', encoding='utf-8')
+        cache = CachingFileIO(self.file_io, LocalMemoryCacheManager(1024 * 1024))
+        manager = SnapshotManager(cache, str(self.root))
+        self.assertEqual(1, manager.get_latest_snapshot().id)
+        cached_content = cache.read_file_utf8(str(expired))
+        # Delete outside the wrapper, as another process running snapshot GC would.
+        expired.unlink()
+        self.assertEqual(cached_content, cache.read_file_utf8(str(expired)))
+        with self.assertRaisesRegex(RuntimeError, 'none could be resolved'):
+            manager.get_latest_snapshot()
+        self._write_snapshot(3)
+        self.assertEqual(3, manager.get_latest_snapshot().id)
+
+    def test_missing_empty_and_corrupt_hints_reconcile_real_files(self):
+        self._write_snapshot(2)
+        for content in (None, '', 'not-an-id'):
+            with self.subTest(content=content):
+                if content is None:
+                    if self.hint.exists():
+                        self.hint.unlink()
+                else:
+                    self.hint.write_text(content, encoding='utf-8')
+                self.assertEqual(2, self.manager.get_latest_snapshot().id)
+
+    def test_empty_table_and_corrupt_hint_are_distinct(self):
+        self.assertIsNone(self.manager.get_latest_snapshot())
+        # Some FileIO implementations raise instead of returning an empty listing.
+        with patch.object(self.file_io, 'list_status', side_effect=FileNotFoundError('directory removed')):
+            self.assertIsNone(self.manager.get_latest_snapshot())
+        self.hint.parent.mkdir()
+        self.assertIsNone(self.manager.get_latest_snapshot())
+        self.hint.write_text('not-an-id', encoding='utf-8')
+        with self.assertRaisesRegex(RuntimeError, 'none could be resolved'):
+            self.manager.get_latest_snapshot()
+        with patch.object(self.file_io, 'list_status', side_effect=FileNotFoundError('directory removed')):
+            with self.assertRaisesRegex(RuntimeError, 'none could be resolved'):
+                self.manager.get_latest_snapshot()
+
+    def test_unreadable_hint_never_turns_an_unresolved_table_into_empty(self):
+        self._write_snapshot(1)
+        self.hint.write_text('1', encoding='utf-8')
+        real_read = self.file_io.read_file_utf8
+
+        def read(path):
+            if path == str(self.hint):
+                raise PermissionError('hint access denied')
+            return real_read(path)
+
+        with patch.object(self.file_io, 'read_file_utf8', side_effect=read):
+            # Existing behavior permits recovery using a readable listed snapshot.
+            self.assertEqual(1, self.manager.get_latest_snapshot().id)
+            with patch.object(self.file_io, 'list_status', return_value=[]):
+                with self.assertRaisesRegex(RuntimeError, 'hint access denied'):
+                    self.manager.get_latest_snapshot()
+
+    def test_snapshot_probe_and_listing_errors_propagate(self):
+        self._write_snapshot(1)
+        self.hint.write_text('1', encoding='utf-8')
+        real_exists = self.file_io.exists
+        for snapshot_id in (1, 2):
+            with self.subTest(snapshot_id=snapshot_id):
+                denied = self.manager.get_snapshot_path(snapshot_id)
+
+                def exists(path):
+                    if path == denied:
+                        raise PermissionError('snapshot access denied')
+                    return real_exists(path)
+
+                with patch.object(self.file_io, 'exists', side_effect=exists):
+                    with self.assertRaisesRegex(PermissionError, 'snapshot access denied'):
+                        self.manager.get_latest_snapshot()
+        self.hint.unlink()
+        with patch.object(self.file_io, 'list_status', side_effect=TimeoutError('listing timeout')):
+            with self.assertRaisesRegex(TimeoutError, 'listing timeout'):
+                self.manager.get_latest_snapshot()
 
 
 if __name__ == '__main__':

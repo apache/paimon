@@ -57,6 +57,7 @@ class MergeEngine(str, Enum):
     """
     DEDUPLICATE = "deduplicate"
     PARTIAL_UPDATE = "partial-update"
+    SPARSE_UPDATE = "sparse-update"
     AGGREGATE = "aggregation"
     FIRST_ROW = "first-row"
 
@@ -128,7 +129,6 @@ class CoreOptions:
         "merge-engine",
         "sequence.snapshot-ordering",
         "aggregation.remove-record-on-delete",
-        "partial-update.remove-record-on-delete",
         "partial-update.remove-record-on-sequence-group",
         "rowkind.field",
         "primary-key",
@@ -539,7 +539,7 @@ class CoreOptions:
     BLOB_COPY_BUFFER_SIZE: ConfigOption[MemorySize] = (
         ConfigOptions.key("blob.copy-buffer-size")
         .memory_type()
-        .default_value(MemorySize.of_kibi_bytes(4))
+        .default_value(MemorySize.of_kibi_bytes(256))
         .with_description("Buffer size used when copying BLOB payloads into BLOB files.")
     )
 
@@ -799,7 +799,7 @@ class CoreOptions:
         .enum_type(MergeEngine)
         .default_value(MergeEngine.DEDUPLICATE)
         .with_description("Specify the merge engine for table with primary key. "
-                          "Options: deduplicate, partial-update, aggregation, first-row.")
+                          "Options: deduplicate, partial-update, sparse-update, aggregation, first-row.")
     )
 
     IGNORE_DELETE: ConfigOption[bool] = (
@@ -841,6 +841,21 @@ class CoreOptions:
             "Whether to skip append commits without changes. "
             "PyPaimon defaults to true; false allows tagging an empty table."
         )
+    )
+
+    REST_COMMIT_LOCK_ENABLED: ConfigOption[bool] = (
+        ConfigOptions.key("rest.commit.lock-enabled")
+        .boolean_type()
+        .default_value(False)
+        .with_description("Whether the REST catalog supports commit leases for this table.")
+    )
+
+    REST_COMMIT_RETRY_ACQUIRE_LOCK: ConfigOption[bool] = (
+        ConfigOptions.key("rest.commit.retry-acquire-lock")
+        .boolean_type()
+        .default_value(False)
+        .with_description("Acquire a REST commit lease on publication retries. Requires "
+                          "rest.commit.lock-enabled on the table. The first attempt is optimistic.")
     )
 
     COMMIT_MAX_RETRIES: ConfigOption[int] = (
@@ -1027,14 +1042,11 @@ class CoreOptions:
         .with_description("Search mode for full-text index queries.")
     )
 
-    GLOBAL_INDEX_EXTERNAL_PATH: ConfigOption[str] = (
-        ConfigOptions.key("global-index.external-path")
+    GLOBAL_INDEX_EXTERNAL_PATHS: ConfigOption[str] = (
+        ConfigOptions.key("global-index.external-paths")
         .string_type()
         .no_default_value()
-        .with_description(
-            "Global index root directory. If not set, global index files are "
-            "stored under the table index directory."
-        )
+        .with_description("Comma-separated global index root directories.")
     )
 
     GLOBAL_INDEX_FILTER_REFINE_FROM_DATA: ConfigOption[bool] = (
@@ -1217,8 +1229,8 @@ class CoreOptions:
         .boolean_type()
         .default_value(False)
         .with_description(
-            "Copy each LeRobot Episode's video packets into a separate MP4 "
-            "payload without re-encoding. Requires PyAV.")
+            "Remux each LeRobot Episode without re-encoding. When false, "
+            "Ray copies task-exclusive MP4s and remuxes shared files by task.")
     )
 
     READ_VIDEO_MAX_OPEN_DECODERS: ConfigOption[int] = (
@@ -1228,6 +1240,13 @@ class CoreOptions:
         .with_description(
             "Maximum cached video decoders per video feature in a PyPaimon "
             "LeRobot DataLoader worker.")
+    )
+
+    READ_VIDEO_MAX_CACHED_FILES: ConfigOption[int] = (
+        ConfigOptions.key("read.video.max-cached-files")
+        .int_type()
+        .default_value(0)
+        .with_description("Maximum cached Arrow S3/OSS video file handles per collator. 0 disables pooling.")
     )
 
     READ_VIDEO_PREFETCH_MAX_BYTES: ConfigOption[int] = (
@@ -1828,6 +1847,12 @@ class CoreOptions:
     def snapshot_ignore_empty_commit(self) -> bool:
         return self.options.get(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
 
+    def rest_commit_retry_acquire_lock(self) -> bool:
+        return self.options.get(CoreOptions.REST_COMMIT_RETRY_ACQUIRE_LOCK)
+
+    def rest_commit_lock_enabled(self) -> bool:
+        return self.options.get(CoreOptions.REST_COMMIT_LOCK_ENABLED)
+
     def commit_max_retries(self) -> int:
         return self.options.get(CoreOptions.COMMIT_MAX_RETRIES)
 
@@ -1877,16 +1902,21 @@ class CoreOptions:
         global_mode = self.global_index_search_mode()
         return global_mode if global_mode is not None else self.options.get(option, default)
 
-    def global_index_external_path(self, default=None):
-        value = self.options.get(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATH, default)
+    def global_index_external_paths(self) -> List[str]:
+        """Return configured index roots, with a legacy single-URI fallback."""
+        if self.options.contains(self.GLOBAL_INDEX_EXTERNAL_PATHS):
+            values = (self.options.get(self.GLOBAL_INDEX_EXTERNAL_PATHS) or '').split(',')
+            return [path for path in map(str.strip, values) if path]
+
+        value = self.options.to_map().get("global-index.external-path")
         if value is None:
-            return None
+            return []
         value = str(value).strip()
         if not value:
-            return None
+            return []
         if not urlparse(value).scheme:
             raise ValueError("scheme should not be null: %s" % value)
-        return value
+        return [value]
 
     def global_index_thread_num(self) -> Optional[int]:
         return self.options.get(CoreOptions.GLOBAL_INDEX_THREAD_NUM)
@@ -1946,6 +1976,13 @@ class CoreOptions:
     def _index_columns(columns) -> List[str]:
         return [] if columns is None else [column.strip() for column in str(columns).split(',')]
 
+    @staticmethod
+    def _field_index_option_keys(index_type: str, column: str):
+        field = "fields.%s." % column
+        family = "vector" if CoreOptions._is_vector_index_type(index_type) else index_type
+        return (field + "index-options", field + "global-index.%s.index-options" % family,
+                field + "pk-%s.index.options" % family)
+
     def global_index_options(self, index_type: Optional[str], column: str) -> Options:
         """Resolve the same implementation and field options for either table mode."""
         values = dict(self.options.to_map())
@@ -1954,10 +1991,9 @@ class CoreOptions:
         vector = self._is_vector_index_type(index_type)
         prefix = index_type + ("." if vector or index_type == "full-text" else "-index.")
         field_prefix = "fields.%s." % column
-        shared_key = field_prefix + "index-options"
-        shared = values.get(shared_key) is not None
-        option_key = shared_key if shared else field_prefix + "pk-" + (
-            "vector" if vector else index_type) + ".index.options"
+        keys = self._field_index_option_keys(index_type, column)
+        option_key = next((key for key in keys if values.get(key) is not None), keys[-1])
+        shared = option_key == keys[0]
         serialized = values.get(option_key)
         if serialized is not None and str(serialized).strip():
             try:
@@ -1980,7 +2016,7 @@ class CoreOptions:
                 values[qualified] = str(value)
                 if vector and qualified.startswith(prefix):
                     short_key = qualified[len(prefix):]
-                    if shared:
+                    if shared or option_key == keys[1] or short_key == "sharding":
                         values[field_prefix + short_key] = str(value)
         return Options(values)
 
@@ -2056,6 +2092,9 @@ class CoreOptions:
 
     def read_video_max_open_decoders(self) -> int:
         return self._positive_video_option(CoreOptions.READ_VIDEO_MAX_OPEN_DECODERS)
+
+    def read_video_max_cached_files(self) -> int:
+        return self._non_negative_video_option(CoreOptions.READ_VIDEO_MAX_CACHED_FILES)
 
     def read_video_decode_parallelism(self) -> int:
         return self._positive_video_option(CoreOptions.READ_VIDEO_DECODE_PARALLELISM)

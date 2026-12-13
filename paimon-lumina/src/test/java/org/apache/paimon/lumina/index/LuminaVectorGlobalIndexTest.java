@@ -24,6 +24,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
+import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
@@ -45,6 +46,8 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -56,6 +59,8 @@ import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -108,26 +113,25 @@ public class LuminaVectorGlobalIndexTest {
     private GlobalIndexFileWriter createFileWriter(Path path) {
         return new GlobalIndexFileWriter() {
             @Override
-            public String newFileName(String prefix) {
-                return prefix + "-" + UUID.randomUUID();
+            public String newFilePath(String prefix) {
+                return new Path(path, prefix + "-" + UUID.randomUUID()).toString();
             }
 
             @Override
-            public PositionOutputStream newOutputStream(String fileName) throws IOException {
-                return fileIO.newOutputStream(new Path(path, fileName), false);
+            public PositionOutputStream newOutputStream(String filePath) throws IOException {
+                return fileIO.newOutputStream(new Path(filePath), false);
             }
         };
     }
 
-    private GlobalIndexFileReader createFileReader(Path path) {
-        return meta -> fileIO.newInputStream(new Path(path, meta.filePath()));
+    private GlobalIndexFileReader createFileReader() {
+        return meta -> fileIO.newInputStream(meta.filePath());
     }
 
-    private List<GlobalIndexIOMeta> toIOMetas(List<ResultEntry> results, Path path)
-            throws IOException {
+    private List<GlobalIndexIOMeta> toIOMetas(List<ResultEntry> results) throws IOException {
         assertThat(results).hasSize(1);
         ResultEntry result = results.get(0);
-        Path filePath = new Path(path, result.fileName());
+        Path filePath = new Path(result.filePath());
         return Collections.singletonList(
                 new GlobalIndexIOMeta(filePath, fileIO.getFileSize(filePath), result.meta()));
     }
@@ -156,9 +160,9 @@ public class LuminaVectorGlobalIndexTest {
             writeVectors(writer, testVectors);
 
             List<ResultEntry> results = writer.finish();
-            List<GlobalIndexIOMeta> metas = toIOMetas(results, metricIndexPath);
+            List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
-            GlobalIndexFileReader fileReader = createFileReader(metricIndexPath);
+            GlobalIndexFileReader fileReader = createFileReader();
             try (LuminaVectorGlobalIndexReader reader =
                     new LuminaVectorGlobalIndexReader(
                             fileReader, metas, vectorType, indexOptions, executor)) {
@@ -191,9 +195,9 @@ public class LuminaVectorGlobalIndexTest {
             writeVectors(writer, testVectors);
 
             List<ResultEntry> results = writer.finish();
-            List<GlobalIndexIOMeta> metas = toIOMetas(results, dimIndexPath);
+            List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
-            GlobalIndexFileReader fileReader = createFileReader(dimIndexPath);
+            GlobalIndexFileReader fileReader = createFileReader();
             try (LuminaVectorGlobalIndexReader reader =
                     new LuminaVectorGlobalIndexReader(
                             fileReader, metas, vectorType, indexOptions, executor)) {
@@ -242,9 +246,9 @@ public class LuminaVectorGlobalIndexTest {
         writeVectors(writer, vectors);
 
         List<ResultEntry> results = writer.finish();
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, indexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
-        GlobalIndexFileReader fileReader = createFileReader(indexPath);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vectorType, indexOptions, executor)) {
@@ -304,9 +308,9 @@ public class LuminaVectorGlobalIndexTest {
                 new LuminaVectorGlobalIndexWriter(fileWriter, vectorType, indexOptions);
         writeVectors(writer, vectors);
         List<ResultEntry> results = writer.finish();
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, indexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
-        GlobalIndexFileReader fileReader = createFileReader(indexPath);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vectorType, indexOptions, executor)) {
@@ -336,6 +340,61 @@ public class LuminaVectorGlobalIndexTest {
             assertThat(result.results().contains(1L)).isTrue();
             assertThat(result.results().contains(4L)).isTrue();
             assertThat(result.results().getLongCardinality()).isEqualTo(2);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, 0", "true, 0", "false, 2", "true, 2", "false,", "true,"})
+    public void testShardRowIdFilter(boolean batch, Long includedRowId) throws IOException {
+        float[] vector = {1.0f, 0.0f};
+        LuminaVectorIndexOptions options = new LuminaVectorIndexOptions(createDefaultOptions(2));
+        List<GlobalIndexIOMeta> metas;
+        try (LuminaVectorGlobalIndexWriter writer =
+                new LuminaVectorGlobalIndexWriter(
+                        createFileWriter(indexPath), vectorType, options)) {
+            writer.write(vector, 0);
+            metas = toIOMetas(writer.finish());
+        }
+
+        AtomicInteger fileOpens = new AtomicInteger();
+        GlobalIndexFileReader files =
+                meta -> {
+                    fileOpens.incrementAndGet();
+                    return fileIO.newInputStream(meta.filePath());
+                };
+        try (OffsetGlobalIndexReader reader =
+                new OffsetGlobalIndexReader(
+                        new LuminaVectorGlobalIndexReader(
+                                files, metas, vectorType, options, executor),
+                        2L,
+                        2L)) {
+            RoaringNavigableMap64 filter = null;
+            if (includedRowId != null) {
+                filter = new RoaringNavigableMap64();
+                filter.add(includedRowId);
+            }
+            List<Optional<ScoredGlobalIndexResult>> results;
+            if (batch) {
+                BatchVectorSearch search =
+                        new BatchVectorSearch(new float[][] {vector, vector}, 1, fieldName);
+                results = reader.visitBatchVectorSearch(search.withIncludeRowIds(filter)).join();
+            } else {
+                VectorSearch search = new VectorSearch(vector, 1, fieldName);
+                results =
+                        Collections.singletonList(
+                                reader.visitVectorSearch(search.withIncludeRowIds(filter)).join());
+            }
+            assertThat(results).hasSize(batch ? 2 : 1);
+            if (Long.valueOf(0).equals(includedRowId)) {
+                assertThat(results).containsOnly(Optional.empty());
+                assertThat(fileOpens.get()).isZero();
+                assertThat(((ThreadPoolExecutor) executor).getTaskCount()).isZero();
+            } else {
+                for (Optional<ScoredGlobalIndexResult> result : results) {
+                    assertThat(result.get().results()).containsExactly(2L);
+                }
+                assertThat(fileOpens.get()).isOne();
+            }
         }
     }
 
@@ -372,13 +431,13 @@ public class LuminaVectorGlobalIndexTest {
         writeVectors(writer, testVectors);
 
         List<ResultEntry> results = writer.finish();
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, indexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
-        Path filePath = new Path(indexPath, results.get(0).fileName());
+        Path filePath = new Path(results.get(0).filePath());
         assertThat(fileIO.exists(filePath)).isTrue();
         assertThat(fileIO.getFileSize(filePath)).isGreaterThan(0);
 
-        GlobalIndexFileReader fileReader = createFileReader(indexPath);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vectorType, indexOptions, executor)) {
@@ -422,7 +481,7 @@ public class LuminaVectorGlobalIndexTest {
                 new LuminaVectorGlobalIndexWriter(fileWriter, vectorType, writeIndexOptions);
         writeVectors(writer, vectors);
         List<ResultEntry> results = writer.finish();
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, indexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
         // Read with default options (dimension=128, the default) — simulates
         // the case where table options do not contain lumina.index.dimension.
@@ -434,7 +493,7 @@ public class LuminaVectorGlobalIndexTest {
         LuminaVectorIndexOptions readIndexOptions = new LuminaVectorIndexOptions(readOptions);
         assertThat(readIndexOptions.dimension()).isEqualTo(128);
 
-        GlobalIndexFileReader fileReader = createFileReader(indexPath);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vectorType, readIndexOptions, executor)) {
@@ -475,9 +534,9 @@ public class LuminaVectorGlobalIndexTest {
         }
 
         List<ResultEntry> results = writer.finish();
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, vecIndexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
-        GlobalIndexFileReader fileReader = createFileReader(vecIndexPath);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vecFieldType, indexOptions, executor)) {
@@ -562,8 +621,8 @@ public class LuminaVectorGlobalIndexTest {
         assertThat(results).hasSize(1);
         assertThat(results.get(0).rowCount()).isEqualTo(6);
 
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, indexPath);
-        GlobalIndexFileReader fileReader = createFileReader(indexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vectorType, indexOptions, executor)) {
@@ -629,9 +688,9 @@ public class LuminaVectorGlobalIndexTest {
         writer.write(vectors[3], 5); // row 5
 
         List<ResultEntry> results = writer.finish();
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, indexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
-        GlobalIndexFileReader fileReader = createFileReader(indexPath);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vectorType, indexOptions, executor)) {
@@ -689,8 +748,8 @@ public class LuminaVectorGlobalIndexTest {
         assertThat(results).hasSize(1);
         assertThat(results.get(0).rowCount()).isEqualTo(2);
 
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, indexPath);
-        GlobalIndexFileReader fileReader = createFileReader(indexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vectorType, indexOptions, executor)) {
@@ -719,8 +778,8 @@ public class LuminaVectorGlobalIndexTest {
         assertThat(results).hasSize(1);
         assertThat(results.get(0).rowCount()).isEqualTo(2);
 
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, indexPath);
-        GlobalIndexFileReader fileReader = createFileReader(indexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vectorType, indexOptions, executor)) {
@@ -795,9 +854,9 @@ public class LuminaVectorGlobalIndexTest {
         writeVectors(writer, vectors);
 
         List<ResultEntry> results = writer.finish();
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, indexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
-        GlobalIndexFileReader fileReader = createFileReader(indexPath);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vectorType, indexOptions, executor)) {
@@ -846,9 +905,9 @@ public class LuminaVectorGlobalIndexTest {
         writeVectors(writer, vectors);
 
         List<ResultEntry> results = writer.finish();
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, indexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
-        GlobalIndexFileReader fileReader = createFileReader(indexPath);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vectorType, indexOptions, executor)) {
@@ -889,9 +948,9 @@ public class LuminaVectorGlobalIndexTest {
         writeVectors(writer, testVectors);
 
         List<ResultEntry> results = writer.finish();
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, indexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
-        GlobalIndexFileReader fileReader = createFileReader(indexPath);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vectorType, indexOptions, executor)) {
@@ -935,9 +994,9 @@ public class LuminaVectorGlobalIndexTest {
         writeVectors(writer, testVectors);
 
         List<ResultEntry> results = writer.finish();
-        List<GlobalIndexIOMeta> metas = toIOMetas(results, indexPath);
+        List<GlobalIndexIOMeta> metas = toIOMetas(results);
 
-        GlobalIndexFileReader fileReader = createFileReader(indexPath);
+        GlobalIndexFileReader fileReader = createFileReader();
         try (LuminaVectorGlobalIndexReader reader =
                 new LuminaVectorGlobalIndexReader(
                         fileReader, metas, vectorType, indexOptions, executor)) {

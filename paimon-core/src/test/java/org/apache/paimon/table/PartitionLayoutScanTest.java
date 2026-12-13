@@ -111,6 +111,7 @@ public class PartitionLayoutScanTest extends TableTestBase {
                         null,
                         null,
                         null,
+                        null,
                         null);
         store.snapshotManager()
                 .fileIO()

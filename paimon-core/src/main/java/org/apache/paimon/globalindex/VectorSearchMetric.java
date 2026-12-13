@@ -18,6 +18,9 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.predicate.VectorDistanceRange;
+
+import java.io.IOException;
 import java.util.Locale;
 
 /** Common numerical semantics for vector search metrics. */
@@ -73,6 +76,48 @@ public final class VectorSearchMetric {
             return -score;
         }
         throw unknownMetric(metric);
+    }
+
+    /**
+     * Evaluates one exact range candidate in a single vector pass. Returns the higher-is-better
+     * score when the row matches {@code range}, or {@link Float#NaN} when excluded. Throws {@link
+     * IOException} if float evaluation overflows without a finite L2 upper bound that proves the
+     * row lies outside the range, matching the native range search policy.
+     */
+    public static float evaluateRangeScore(
+            float[] query, float[] stored, String metric, VectorDistanceRange range, long rowId)
+            throws IOException {
+        if ("l2".equals(metric)) {
+            float squared = squaredL2(query, stored);
+            if (!Float.isFinite(squared)) {
+                Double max = range.maxDistance();
+                if (max != null && max < Float.MAX_VALUE && squared == Float.POSITIVE_INFINITY) {
+                    return Float.NaN;
+                }
+                throw nonFiniteDistance(squared, rowId);
+            }
+            return range.contains(squared) ? 1.0f / (1.0f + squared) : Float.NaN;
+        } else if ("cosine".equals(metric)) {
+            float similarity = cosineSimilarity(query, stored);
+            float distance = cosineDistance(similarity);
+            if (!Float.isFinite(distance)) {
+                throw nonFiniteDistance(distance, rowId);
+            }
+            return range.contains(distance) ? similarity : Float.NaN;
+        } else if ("inner_product".equals(metric)) {
+            float dot = innerProduct(query, stored);
+            float distance = -dot;
+            if (!Float.isFinite(distance)) {
+                throw nonFiniteDistance(distance, rowId);
+            }
+            return range.contains(distance) ? dot : Float.NaN;
+        }
+        throw unknownMetric(metric);
+    }
+
+    private static IOException nonFiniteDistance(float distance, long rowId) {
+        return new IOException(
+                "Non-finite vector distance " + distance + " computed for row " + rowId);
     }
 
     private static float squaredL2(float[] query, float[] stored) {

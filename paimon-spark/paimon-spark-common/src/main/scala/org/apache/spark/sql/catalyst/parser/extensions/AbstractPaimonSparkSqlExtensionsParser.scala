@@ -49,7 +49,7 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
   extends Logging {
 
   private lazy val substitutor = new VariableSubstitution()
-  private lazy val astBuilder = new PaimonSqlExtensionsAstBuilder(delegate)
+  private lazy val astBuilder = new PaimonSqlExtensionsAstBuilder(delegate, delegate.parsePlan)
   private val nonReservedIdentifierTokenTypes = Set(
     PaimonSqlExtensionsParser.ALTER,
     PaimonSqlExtensionsParser.AS,
@@ -61,13 +61,16 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
     PaimonSqlExtensionsParser.HOURS,
     PaimonSqlExtensionsParser.IF,
     PaimonSqlExtensionsParser.LIKE,
+    PaimonSqlExtensionsParser.MATERIALIZED,
     PaimonSqlExtensionsParser.NOT,
     PaimonSqlExtensionsParser.OF,
     PaimonSqlExtensionsParser.OR,
     PaimonSqlExtensionsParser.TABLE,
+    PaimonSqlExtensionsParser.REFRESH,
     PaimonSqlExtensionsParser.REPLACE,
     PaimonSqlExtensionsParser.RETAIN,
     PaimonSqlExtensionsParser.VERSION,
+    PaimonSqlExtensionsParser.VIEW,
     PaimonSqlExtensionsParser.TAG,
     PaimonSqlExtensionsParser.TRUE,
     PaimonSqlExtensionsParser.FALSE,
@@ -88,7 +91,20 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
   )
 
   /** Parses a string to a LogicalPlan. */
-  def parsePlan(sqlText: String): LogicalPlan = {
+  def parsePlan(sqlText: String): LogicalPlan =
+    parsePlanWithDelegate(sqlText)(delegate.parsePlan)
+
+  /**
+   * Parses Paimon commands with the Paimon grammar and everything else with `delegateParse`, then
+   * applies the Paimon parser rules to the delegated plan.
+   */
+  protected def parsePlanWithDelegate(sqlText: String)(
+      delegateParse: String => LogicalPlan): LogicalPlan = {
+    if (isMaterializedViewCommand(sqlText)) {
+      // Keep the definition intact so binding can reject session variable substitution.
+      return parse(sqlText)(parser => astBuilder.visit(parser.singleStatement()))
+        .asInstanceOf[LogicalPlan]
+    }
     val sqlTextAfterSubstitution = substitutor.substitute(sqlText)
     if (isPaimonCommand(sqlTextAfterSubstitution)) {
       parse(sqlTextAfterSubstitution)(parser => astBuilder.visit(parser.singleStatement()))
@@ -96,10 +112,12 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
     } else {
       var plan =
         try {
-          delegate.parsePlan(sqlText)
+          delegateParse(sqlText)
         } catch {
           case _: ParseException if maybeCatalogCreateTableLike(sqlTextAfterSubstitution) =>
-            parse(sqlTextAfterSubstitution)(parser => astBuilder.visit(parser.singleStatement()))
+            // Rebuilds the statement for `delegateParse`, which keeps the caller's arguments.
+            val builder = new PaimonSqlExtensionsAstBuilder(delegate, delegateParse)
+            parse(sqlTextAfterSubstitution)(parser => builder.visit(parser.singleStatement()))
               .asInstanceOf[LogicalPlan]
         }
       val sparkSession = PaimonSparkSession.active
@@ -116,10 +134,36 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
       MarkHiveDynamicPartitionWrite,
       RewritePaimonViewCommands(sparkSession),
       RewritePaimonFunctionCommands(sparkSession),
-      SparkShimLoader.shim.rewritePaimonSQLFunctionCommands(sparkSession),
+      SparkShimLoader.shim.rewritePaimonSQLFunctionCommands(sparkSession)
+    ) ++ spark42CreateTableLikeRule.map(_.newInstance(sparkSession)) ++ Seq(
       RewriteCreateTableLikeCommand(sparkSession),
       RewriteSparkDDLCommands(sparkSession)
     )
+  }
+
+  /**
+   * Loaded by name because the class is compiled only for Spark 4.2 and later. Without it on the
+   * classpath CREATE TABLE LIKE is left to Spark.
+   */
+  private lazy val spark42CreateTableLikeRule
+      : Option[java.lang.reflect.Constructor[Rule[LogicalPlan]]] = {
+    if (org.apache.spark.SPARK_VERSION >= "4.2") {
+      val className =
+        "org.apache.spark.sql.catalyst.parser.extensions.Spark42RewriteCreateTableLike"
+      try {
+        Some(
+          Class
+            .forName(className)
+            .getConstructor(classOf[SparkSession])
+            .asInstanceOf[java.lang.reflect.Constructor[Rule[LogicalPlan]]])
+      } catch {
+        case _: ClassNotFoundException =>
+          logWarning(s"$className is not on the classpath; CREATE TABLE LIKE is left to Spark.")
+          None
+      }
+    } else {
+      None
+    }
   }
 
   /** Parses a string to an Expression. */
@@ -181,13 +225,27 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
     normalized.startsWith("copy into")
   }
 
+  private def isMaterializedViewCommand(sqlText: String): Boolean = {
+    val start = skipWhitespaceAndComments(sqlText, 0)
+    val verb =
+      if (matchesWord(sqlText, start, "create")) "create"
+      else if (matchesWord(sqlText, start, "refresh")) "refresh"
+      else return false
+    val materialized = skipWhitespaceAndComments(sqlText, start + verb.length)
+    matchesWord(sqlText, materialized, "materialized") &&
+    matchesWord(
+      sqlText,
+      skipWhitespaceAndComments(sqlText, materialized + "materialized".length),
+      "view")
+  }
+
   /**
    * Cheap token-level check for `CREATE TABLE [IF NOT EXISTS] x.y[.z] LIKE ...` shape. Used as a
    * gate for the Paimon parser fallback when the delegate parser rejects a catalog-qualified CREATE
-   * TABLE LIKE statement.
+   * TABLE LIKE statement. Spark 4.2 parses such names itself, into a plan the fallback cannot use.
    */
   private def maybeCatalogCreateTableLike(sqlText: String): Boolean = {
-    if (org.apache.spark.SPARK_VERSION < "3.4") {
+    if (org.apache.spark.SPARK_VERSION < "3.4" || org.apache.spark.SPARK_VERSION >= "4.2") {
       return false
     }
     if (!startsWithCreateTable(sqlText)) {

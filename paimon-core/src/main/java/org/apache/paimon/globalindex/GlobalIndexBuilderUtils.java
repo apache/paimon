@@ -34,6 +34,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.Pair;
@@ -59,7 +60,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
-import java.util.function.Supplier;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -91,7 +92,6 @@ public class GlobalIndexBuilderUtils {
 
     public static List<IndexFileMeta> toIndexFileMetas(
             FileIO fileIO,
-            IndexPathFactory indexPathFactory,
             CoreOptions options,
             Range range,
             int indexFieldId,
@@ -99,15 +99,7 @@ public class GlobalIndexBuilderUtils {
             List<ResultEntry> entries)
             throws IOException {
         return toIndexFileMetas(
-                fileIO,
-                indexPathFactory,
-                options,
-                range,
-                indexFieldId,
-                null,
-                indexType,
-                entries,
-                null);
+                fileIO, options, range, indexFieldId, null, indexType, entries, null);
     }
 
     /**
@@ -115,10 +107,11 @@ public class GlobalIndexBuilderUtils {
      * index column (e.g. the first column in {@code CREATE ... INDEX ON (a, b, c)}) and is stored
      * as {@code indexFieldId}; the remaining columns go into {@code extraFieldIds}. Callers must
      * pass {@code fields} in the intended column order.
+     *
+     * <p>The entries already contain their allocated full paths.
      */
     public static List<IndexFileMeta> toIndexFileMetas(
             FileIO fileIO,
-            IndexPathFactory indexPathFactory,
             CoreOptions options,
             Range range,
             List<DataField> fields,
@@ -128,7 +121,6 @@ public class GlobalIndexBuilderUtils {
             throws IOException {
         return toIndexFileMetas(
                 fileIO,
-                indexPathFactory,
                 options,
                 range,
                 fields.get(0).id(),
@@ -325,6 +317,17 @@ public class GlobalIndexBuilderUtils {
         return result;
     }
 
+    /** Splits each partition's build ranges into row-ID shards. */
+    public static Map<BinaryRow, Map<Range, List<Split>>> shardPartitionSplitsByRowRange(
+            Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits, long rowsPerShard) {
+        Map<BinaryRow, Map<Range, List<Split>>> partitionShards = new LinkedHashMap<>();
+        partitionRangeSplits.forEach(
+                (partition, ranges) ->
+                        partitionShards.put(
+                                partition, shardSplitsByRowRange(ranges, rowsPerShard)));
+        return partitionShards;
+    }
+
     /** Splits contiguous build ranges into globally aligned, source-row bounded shards. */
     public static Map<Range, List<Split>> shardSplitsByRowRange(
             Map<Range, List<Split>> rangeSplits, long rowsPerShard) {
@@ -379,21 +382,43 @@ public class GlobalIndexBuilderUtils {
         RangeHelper<DataFileMeta> rangeHelper = new RangeHelper<>(DataFileMeta::nonNullRowIdRange);
         List<List<DataFileMeta>> ranges = rangeHelper.mergeOverlappingRanges(input);
 
-        Supplier<DataSplit.Builder> builderSupplier =
-                () ->
-                        DataSplit.builder()
-                                .withSnapshot(split.snapshotId())
-                                .withPartition(split.partition())
-                                .withBucket(split.bucket())
-                                .withBucketPath(split.bucketPath())
-                                .withTotalBuckets(split.totalBuckets())
-                                .isStreaming(split.isStreaming())
-                                .rawConvertible(split.rawConvertible());
-        return packByContiguousRanges(builderSupplier, ranges);
+        List<DeletionFile> deletionFiles = split.deletionFiles().orElse(null);
+        Map<String, DeletionFile> deletionByFile =
+                deletionFiles == null ? Collections.emptyMap() : new HashMap<>();
+        if (deletionFiles != null) {
+            for (int i = 0; i < input.size(); i++) {
+                DeletionFile deletion = deletionFiles.get(i);
+                if (deletion != null) {
+                    deletionByFile.put(input.get(i).fileName(), deletion);
+                }
+            }
+        }
+
+        Function<List<DataFileMeta>, DataSplit> splitFactory =
+                files -> {
+                    DataSplit.Builder builder =
+                            DataSplit.builder()
+                                    .withSnapshot(split.snapshotId())
+                                    .withPartition(split.partition())
+                                    .withBucket(split.bucket())
+                                    .withBucketPath(split.bucketPath())
+                                    .withTotalBuckets(split.totalBuckets())
+                                    .withDataFiles(files)
+                                    .isStreaming(split.isStreaming())
+                                    .rawConvertible(split.rawConvertible());
+                    if (!deletionByFile.isEmpty()) {
+                        builder.withDataDeletionFiles(
+                                files.stream()
+                                        .map(file -> deletionByFile.get(file.fileName()))
+                                        .collect(Collectors.toList()));
+                    }
+                    return builder.build();
+                };
+        return packByContiguousRanges(splitFactory, ranges);
     }
 
     private static List<DataSplit> packByContiguousRanges(
-            Supplier<DataSplit.Builder> builderFactory, List<List<DataFileMeta>> ranges) {
+            Function<List<DataFileMeta>, DataSplit> splitFactory, List<List<DataFileMeta>> ranges) {
         if (ranges.isEmpty()) {
             return new ArrayList<>();
         }
@@ -409,17 +434,13 @@ public class GlobalIndexBuilderUtils {
                 currentSegment.addAll(rangeFiles);
                 currentMaxRowId = maxRowId;
             } else {
-                DataSplit.Builder builder = builderFactory.get();
-                builder.withDataFiles(currentSegment);
-                result.add(builder.build());
+                result.add(splitFactory.apply(currentSegment));
                 currentSegment = new ArrayList<>(rangeFiles);
                 currentMaxRowId = maxRowId;
             }
         }
 
-        DataSplit.Builder builder = builderFactory.get();
-        builder.withDataFiles(currentSegment);
-        result.add(builder.build());
+        result.add(splitFactory.apply(currentSegment));
         return result;
     }
 
@@ -615,7 +636,6 @@ public class GlobalIndexBuilderUtils {
 
     private static List<IndexFileMeta> toIndexFileMetas(
             FileIO fileIO,
-            IndexPathFactory indexPathFactory,
             CoreOptions options,
             Range range,
             int indexFieldId,
@@ -624,10 +644,12 @@ public class GlobalIndexBuilderUtils {
             List<ResultEntry> entries,
             @Nullable byte[] sourceMeta)
             throws IOException {
+        boolean isExternalPath = !options.globalIndexExternalPaths().isEmpty();
         List<IndexFileMeta> results = new ArrayList<>();
         for (ResultEntry entry : entries) {
-            String fileName = entry.fileName();
-            long fileSize = fileIO.getFileSize(indexPathFactory.toPath(fileName));
+            Path filePath = new Path(entry.filePath());
+            String fileName = filePath.getName();
+            long fileSize = fileIO.getFileSize(filePath);
             GlobalIndexMeta globalIndexMeta =
                     new GlobalIndexMeta(
                             range.from,
@@ -637,12 +659,7 @@ public class GlobalIndexBuilderUtils {
                             entry.meta(),
                             sourceMeta);
 
-            Path externalPathDir = options.globalIndexExternalPath();
-            String externalPathString = null;
-            if (externalPathDir != null) {
-                Path externalPath = new Path(externalPathDir, fileName);
-                externalPathString = externalPath.toString();
-            }
+            String externalPathString = isExternalPath ? filePath.toString() : null;
             IndexFileMeta indexFileMeta =
                     new IndexFileMeta(
                             indexType,
@@ -659,11 +676,21 @@ public class GlobalIndexBuilderUtils {
     public static GlobalIndexWriter createIndexWriter(
             FileStoreTable table, String indexType, List<DataField> indexFields, Options options)
             throws IOException {
-        GlobalIndexer globalIndexer = GlobalIndexer.create(indexType, indexFields, options);
-        return globalIndexer.createWriter(createGlobalIndexFileReadWrite(table));
+        return createIndexWriter(
+                createGlobalIndexFileReadWrite(table), indexType, indexFields, options);
     }
 
-    private static GlobalIndexFileReadWrite createGlobalIndexFileReadWrite(FileStoreTable table) {
+    public static GlobalIndexWriter createIndexWriter(
+            GlobalIndexFileReadWrite fileReadWrite,
+            String indexType,
+            List<DataField> indexFields,
+            Options options)
+            throws IOException {
+        GlobalIndexer globalIndexer = GlobalIndexer.create(indexType, indexFields, options);
+        return globalIndexer.createWriter(fileReadWrite);
+    }
+
+    public static GlobalIndexFileReadWrite createGlobalIndexFileReadWrite(FileStoreTable table) {
         IndexPathFactory indexPathFactory = table.store().pathFactory().globalIndexFileFactory();
         return new GlobalIndexFileReadWrite(table.fileIO(), indexPathFactory);
     }

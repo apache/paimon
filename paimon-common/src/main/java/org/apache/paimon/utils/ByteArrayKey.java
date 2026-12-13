@@ -18,6 +18,7 @@
 
 package org.apache.paimon.utils;
 
+import java.io.Serializable;
 import java.util.Arrays;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -28,7 +29,9 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  * <p>The byte array is not copied and must not be modified while this key is stored in a hash
  * collection. Use {@link ByteArrayLookupKey} for allocation-free lookups.
  */
-public final class ByteArrayKey {
+public final class ByteArrayKey implements Serializable {
+
+    private static final long serialVersionUID = 1L;
 
     private final byte[] bytes;
     private final int hash;

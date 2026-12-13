@@ -1,0 +1,209 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Resolved native tables retain FileIO across ordinary Python read copies."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pyarrow as pa
+import pytest
+
+from pypaimon import CatalogFactory, Schema
+from pypaimon.common.identifier import Identifier
+from pypaimon.common.options import Options
+from pypaimon.execution.native.runtime import native_runtime_available
+from pypaimon.execution.native.table import _native_table
+from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
+from pypaimon.schema.table_schema import TableSchema
+from pypaimon.table.file_store_table import FileStoreTable
+
+
+pytestmark = pytest.mark.native_plan
+native_required = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust required')
+
+
+def _append(table, sample_id):
+    writer_table = table.copy({'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+    builder = writer_table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.Table.from_pylist(
+            [{'id': sample_id, 'payload': ('image-%s' % sample_id).encode()}],
+            schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+
+
+@pytest.fixture
+def source(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('d', True)
+    catalog.create_table('d.t', Schema(fields=[
+        DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB'))
+    ], options={'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+                'file.format': 'parquet', 'read.native.enabled': 'true',
+                'scan.native-plan.enabled': 'true'}), False)
+    table = catalog.get_table('d.t')
+    _append(table, 1)
+    return table
+
+
+def _read(table, descriptors=False):
+    copied = table.copy({'blob-as-descriptor': str(descriptors).lower()})
+    builder = copied.new_read_builder()
+    with patch('pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
+               side_effect=AssertionError('native planning fell back')), \
+            patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
+                  side_effect=AssertionError('native reading fell back')):
+        plan = builder.new_scan().plan()
+        rows = builder.new_read().to_arrow(plan.splits()).sort_by('id').to_pylist()
+    return plan.snapshot_id, rows
+
+
+@native_required
+def test_ordinary_read_copies_reuse_one_resolved_native_table(source):
+    from pypaimon_rust.datafusion import Table
+    create = Mock(wraps=Table.from_resolved_schema)
+    with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
+        for _ in range(2):
+            assert _read(source) == (1, [{'id': 1, 'payload': b'image-1'}])
+    assert create.call_count == 1
+
+
+@pytest.mark.parametrize('path', ['file:///tmp/native-cache-table', 'oss://bucket/native-cache-table'])
+@pytest.mark.parametrize('impl', ['legacy', 'cpp', 'jindo'])
+def test_explicit_storage_binding_reuses_and_rotates_credentials(path, impl):
+    options = Options({'fs.oss.endpoint': 'https://oss.example.invalid',
+                       'fs.oss.accessKeyId': 'test-ak', 'fs.oss.accessKeySecret': 'test-sk',
+                       'fs.oss.securityToken': 'test-token', 'fs.oss.impl': impl})
+    table = FileStoreTable(LocalFileIO(catalog_options=options), Identifier('d', 't'), path, TableSchema())
+    create = Mock(side_effect=lambda *args, **kwargs: object())
+    with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
+        first = _native_table(table)
+        assert _native_table(table.copy_without_time_travel({})) is first
+        for key in ('fs.oss.accessKeyId', 'fs.oss.accessKeySecret', 'fs.oss.securityToken'):
+            options.to_map()[key] = 'rotated-' + key
+            changed = _native_table(table)
+            assert changed is not first
+            assert _native_table(table) is changed
+            first = changed
+    assert create.call_count == 4
+
+
+@native_required
+def test_reused_table_discovers_commits_without_contaminating_fixed_views(source):
+    assert _read(source)[0] == 1
+    fixed = source._copy_with_snapshot(source.snapshot_manager().get_latest_snapshot())
+    empty = source._copy_with_snapshot(None)
+    _append(source, 2)
+    expected = [{'id': 1, 'payload': b'image-1'}, {'id': 2, 'payload': b'image-2'}]
+    assert _read(source) == (2, expected)
+    assert _read(fixed) == (1, expected[:1])
+    assert _read(empty) == (None, [])
+    assert _read(source) == (2, expected)
+
+
+@native_required
+def test_branch_and_read_options_do_not_reuse_another_view(source):
+    catalog = source.catalog_environment.catalog_loader.load()
+    source.tag_manager().create_tag(source.snapshot_manager().get_latest_snapshot(), 'base')
+    catalog.create_branch(source.identifier, 'dev', tag_name='base')
+    branch = source.copy({'branch': 'dev'})
+    _append(branch, 2)
+    assert _read(source) == (1, [{'id': 1, 'payload': b'image-1'}])
+    assert _read(branch) == (2, [{'id': 1, 'payload': b'image-1'}, {'id': 2, 'payload': b'image-2'}])
+    _, described = _read(source, descriptors=True)
+    from pypaimon.table.row.blob import BlobDescriptor
+    descriptor = BlobDescriptor.deserialize(described[0]['payload'])
+    assert descriptor.length == len(b'image-1')
+    assert _read(source) == (1, [{'id': 1, 'payload': b'image-1'}])
+
+
+@native_required
+def test_warm_table_does_not_authorize_caller_supplied_query_auth(source):
+    from pypaimon.execution.native.read.builder import _native_read_builder
+
+    assert _read(source)[0] == 1
+    # Enter Core directly so Python's catalog rejection cannot hide reuse of
+    # a native table constructed without query authorization.
+    with pytest.raises(Exception, match='(?i)authoriz|query.auth'):
+        _native_read_builder(source.copy({'query-auth.enabled': 'true'})).new_scan().plan()
+
+
+@pytest.mark.parametrize('changed', ['path', 'identifier', 'schema', 'options', 'file_io'])
+def test_resolved_table_identity_changes_invalidate_cache(changed):
+    table = FileStoreTable(LocalFileIO(), Identifier('d', 't'), '/tmp/native-cache-table', TableSchema())
+    create = Mock(side_effect=lambda *args, **kwargs: object())
+    with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
+        first = _native_table(table)
+        assert _native_table(table) is first
+        if changed == 'path':
+            table.table_path += '-other'
+        elif changed == 'identifier':
+            table.identifier = Identifier('other', 't')
+        elif changed == 'schema':
+            table.table_schema = TableSchema(1, [DataField(0, 'new', AtomicType('INT'))])
+        elif changed == 'options':
+            table = table.copy_without_time_travel({'read.batch-size': '2'})
+        else:
+            table.file_io = LocalFileIO()
+        assert _native_table(table) is not first
+    assert create.call_count == 2
+
+
+@pytest.mark.parametrize('path, options', [
+    ('relative/table', {}), ('file://remote/share', {}), ('s3://bucket/table', {}),
+    ('oss://bucket/table', {}),
+    ('oss://bucket/table', {'fs.oss.endpoint': 'endpoint', 'fs.oss.accessKeyId': 'ak'}),
+])
+def test_implicit_or_unbound_storage_is_not_cached(path, options):
+    table = FileStoreTable(LocalFileIO(catalog_options=Options(options)), Identifier('d', 't'),
+                           path, TableSchema())
+    create = Mock(side_effect=lambda *args, **kwargs: object())
+    with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
+        assert _native_table(table) is not _native_table(table)
+    assert create.call_count == 2
+
+
+@pytest.mark.parametrize('path', [r'C:\warehouse\table', 'C:/warehouse/table'])
+def test_windows_absolute_paths_are_cacheable(path):
+    import ntpath
+    from pypaimon.execution.native.table import _resolved_table_cache_binding
+
+    with patch('pypaimon.execution.native.table.os.path.isabs', side_effect=ntpath.isabs):
+        assert _resolved_table_cache_binding(path, {}) == ()
+
+
+def test_jindo_environment_binding_is_not_reused_after_change(monkeypatch):
+    options = Options({'fs.oss.endpoint': 'endpoint', 'fs.oss.accessKeyId': 'ak',
+                       'fs.oss.accessKeySecret': 'sk', 'fs.oss.impl': 'jindo'})
+    table = FileStoreTable(LocalFileIO(catalog_options=options), Identifier('d', 't'),
+                           'oss://bucket/table', TableSchema())
+    create = Mock(side_effect=lambda *args, **kwargs: object())
+    with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
+        first = _native_table(table)
+        for name in ('JINDOSDK_LIBRARY_PATH', 'JINDOSDK_HOME'):
+            monkeypatch.setenv(name, '/tmp/changed-' + name)
+            changed = _native_table(table)
+            assert changed is not first
+            assert _native_table(table) is changed
+            first = changed
+    assert create.call_count == 3

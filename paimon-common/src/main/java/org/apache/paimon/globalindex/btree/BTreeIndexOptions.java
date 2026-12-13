@@ -85,10 +85,4 @@ public class BTreeIndexOptions {
                     .longType()
                     .defaultValue(10_000_000L)
                     .withDescription("The expected number of records per BTree Index File.");
-
-    public static final ConfigOption<Integer> BTREE_INDEX_BUILD_MAX_PARALLELISM =
-            ConfigOptions.key("btree-index.build.max-parallelism")
-                    .intType()
-                    .defaultValue(4096)
-                    .withDescription("The max parallelism of Flink/Spark for building BTreeIndex.");
 }

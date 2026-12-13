@@ -360,7 +360,7 @@ class FileStoreTable(Table):
             external_path_strategy=self.options.data_file_external_paths_strategy(),
             external_path_weights=self.options.data_file_external_paths_weights(),
             index_file_in_data_file_dir=self.options.index_file_in_data_file_dir(),
-            global_index_external_path=self.options.global_index_external_path(),
+            global_index_external_paths=self.options.global_index_external_paths(),
         )
 
     def new_snapshot_commit(self):
@@ -424,7 +424,7 @@ class FileStoreTable(Table):
 
     def create_global_index(self, index_column, index_type: str = "btree",
                             partition_filter=None, partitions=None,
-                            options: Optional[dict] = None, *, execution="local",
+                            options: Optional[dict] = None, *, extra_fields=None, execution="local",
                             concurrency=None, ray_remote_args=None) -> int:
         from pypaimon.globalindex.create_global_index import \
             create_global_index
@@ -435,6 +435,7 @@ class FileStoreTable(Table):
             partition_filter=partition_filter,
             partitions=partitions,
             options=options,
+            extra_fields=extra_fields,
             execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args,
         )
 
@@ -529,6 +530,13 @@ class FileStoreTable(Table):
             raise ValueError('Cannot change immutable option ' + directory_key)
         if CoreOptions.BUCKET.key() in options and int(options.get(CoreOptions.BUCKET.key())) != self.options.bucket():
             raise ValueError("Cannot change bucket number")
+        # Every reader and writer must agree on it, otherwise -D records written by one job make
+        # the merge of the others fail. Mirrors Java AbstractFileStoreTable#checkImmutability.
+        remove_key = "partial-update.remove-record-on-delete"
+        if remove_key in options and _parse_boolean(options[remove_key]) != _parse_boolean(
+                self.table_schema.options.get(remove_key)):
+            raise ValueError(
+                f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
         new_options = CoreOptions.copy(self.options).options.to_map()
         for k, v in options.items():
             if v is None:
@@ -668,3 +676,8 @@ class FileStoreTable(Table):
             raise ValueError("No valid external paths found after filtering")
 
         return paths
+
+
+def _parse_boolean(value) -> bool:
+    # Same as Java Boolean.parseBoolean, unset means false.
+    return value is not None and str(value).lower() == "true"

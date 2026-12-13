@@ -19,6 +19,7 @@
 package org.apache.paimon.operation;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
 import org.apache.paimon.index.DynamicBucketIndexMaintainer;
 import org.apache.paimon.index.pk.BucketedPrimaryKeyIndexMaintainer;
@@ -69,14 +70,14 @@ public abstract class MemoryFileStoreWrite<T> extends AbstractFileStoreWrite<T> 
             @Nullable DynamicBucketIndexMaintainer.Factory dbMaintainerFactory,
             @Nullable BucketedDvMaintainer.Factory dvMaintainerFactory,
             @Nullable BucketedPrimaryKeyIndexMaintainer.Factory primaryKeyIndexMaintainerFactory,
-            String tableName) {
+            Identifier tableIdentifier) {
         super(
                 snapshotManager,
                 scan,
                 dbMaintainerFactory,
                 dvMaintainerFactory,
                 primaryKeyIndexMaintainerFactory,
-                tableName,
+                tableIdentifier,
                 options,
                 partitionType);
         this.options = options;
@@ -146,7 +147,7 @@ public abstract class MemoryFileStoreWrite<T> extends AbstractFileStoreWrite<T> 
     private void registerWriterBufferMetric(MetricRegistry metricRegistry) {
         if (metricRegistry != null) {
             writerBufferMetric =
-                    new WriterBufferMetric(() -> writeBufferPool, metricRegistry, tableName);
+                    new WriterBufferMetric(() -> writeBufferPool, metricRegistry, tableIdentifier);
         }
     }
 

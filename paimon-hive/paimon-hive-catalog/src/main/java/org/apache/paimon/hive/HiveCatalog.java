@@ -334,7 +334,15 @@ public class HiveCatalog extends AbstractCatalog {
                                             client.tableExists(
                                                     identifier.getDatabaseName(),
                                                     identifier.getTableName()));
-            return inHms || super.tableExists(identifier);
+            if (inHms) {
+                return true;
+            }
+            // The table location is derived from the database location, which cannot be
+            // resolved when the database does not exist.
+            if (!databaseExists(identifier.getDatabaseName())) {
+                return false;
+            }
+            return super.tableExists(identifier);
         } catch (TException e) {
             throw new RuntimeException(
                     "Cannot determine if table " + identifier.getFullName() + " exists.", e);
@@ -342,6 +350,15 @@ public class HiveCatalog extends AbstractCatalog {
             Thread.currentThread().interrupt();
             throw new RuntimeException(
                     "Interrupted in call to tableExists " + identifier.getFullName(), e);
+        }
+    }
+
+    private boolean databaseExists(String databaseName) {
+        try {
+            getDatabase(databaseName);
+            return true;
+        } catch (DatabaseNotExistException e) {
+            return false;
         }
     }
 
@@ -1483,11 +1500,17 @@ public class HiveCatalog extends AbstractCatalog {
             throw new UnsupportedOperationException("Only data table support alter table.");
         }
 
-        SchemaManager schemaManager = schemaManager(identifier, getTableLocation(identifier));
+        boolean isMainBranch = DEFAULT_MAIN_BRANCH.equals(identifier.getBranchNameOrDefault());
+        FileSystemSchemaManager schemaManager =
+                schemaManager(identifier, getTableLocation(identifier));
         TableSchema schema;
         try {
             // first commit changes to underlying files
-            schema = runWithLock(identifier, () -> schemaManager.commitChanges(changes));
+            // Main-branch ALTERs need separate versions: a failed HMS update may delete this
+            // call's version after a concurrent ALTER has already completed successfully.
+            schema =
+                    runWithLock(
+                            identifier, () -> schemaManager.commitChanges(changes, !isMainBranch));
         } catch (TableNotExistException
                 | ColumnAlreadyExistException
                 | ColumnNotExistException
@@ -1498,7 +1521,7 @@ public class HiveCatalog extends AbstractCatalog {
         }
 
         // currently only changes to main branch affects metastore
-        if (!DEFAULT_MAIN_BRANCH.equals(identifier.getBranchNameOrDefault())) {
+        if (!isMainBranch) {
             return;
         }
 
@@ -1997,7 +2020,7 @@ public class HiveCatalog extends AbstractCatalog {
                 dataField.description());
     }
 
-    private SchemaManager schemaManager(Identifier identifier, Path location) {
+    private FileSystemSchemaManager schemaManager(Identifier identifier, Path location) {
         return new FileSystemSchemaManager(
                 fileIO(location), location, identifier.getBranchNameOrDefault());
     }

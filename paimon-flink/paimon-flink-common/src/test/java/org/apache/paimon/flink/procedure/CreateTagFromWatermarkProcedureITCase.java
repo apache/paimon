@@ -184,4 +184,27 @@ public class CreateTagFromWatermarkProcedureITCase extends CatalogITCaseBase {
                 .containsExactlyInAnyOrder(
                         String.format("+I[tag3, 2, %s, %s]", commitTime2, watermark2));
     }
+
+    @Test
+    public void testEarliestSnapshotWithEqualWatermarks() throws Exception {
+        sql("CREATE TABLE T (id INT)");
+        sql("INSERT INTO T /*+ OPTIONS('end-input.watermark'='1000') */ VALUES (1)");
+        sql("INSERT INTO T /*+ OPTIONS('end-input.watermark'='1000') */ VALUES (2)");
+        sql("CALL sys.create_tag('default.T', 'later', 2)");
+
+        // The earlier live snapshot wins over the later tag.
+        assertThat(sql("CALL sys.create_tag_from_watermark('default.T', 'before_expiry', 999)"))
+                .extracting(row -> row.getField(1))
+                .containsExactly(1L);
+
+        sql("CALL sys.expire_snapshots('default.T', 1, 1)");
+        assertThat(paimonTable("T").snapshotManager().snapshotExists(1)).isFalse();
+
+        // The same snapshot now survives only through the tag created above.
+        assertThat(sql("CALL sys.create_tag_from_watermark('default.T', 'after_expiry', 999)"))
+                .extracting(row -> row.getField(1))
+                .containsExactly(1L);
+        assertThat(sql("SELECT id FROM T /*+ OPTIONS('scan.tag-name'='after_expiry') */"))
+                .containsExactly(Row.of(1));
+    }
 }

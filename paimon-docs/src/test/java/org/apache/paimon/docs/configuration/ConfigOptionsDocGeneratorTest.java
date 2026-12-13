@@ -22,6 +22,7 @@ import org.apache.paimon.annotation.ConfigGroup;
 import org.apache.paimon.annotation.ConfigGroups;
 import org.apache.paimon.annotation.Documentation;
 import org.apache.paimon.docs.configuration.data.TestCommonOptions;
+import org.apache.paimon.docs.configuration.data.TestExcludedOptions;
 import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.ConfigOptions;
 import org.apache.paimon.options.MemorySize;
@@ -38,6 +39,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -551,6 +553,21 @@ class ConfigOptionsDocGeneratorTest {
                         .get(0)
                         .getRight();
         assertThat(htmlTable).isEqualTo(expectedTable);
+    }
+
+    @Test
+    void testExcludedOptionsAreNotInitialized() throws IOException, ClassNotFoundException {
+        List<Class<?>> optionsClasses = new ArrayList<>();
+        ConfigOptionsDocGenerator.processConfigOptions(
+                getProjectRootDir(),
+                "paimon-docs",
+                TestExcludedOptions.class.getPackage().getName(),
+                "src/test/java",
+                optionsClasses::add);
+
+        assertThat(optionsClasses).contains(TestExcludedOptions.class);
+        assertThat(ConfigOptionsDocGenerator.extractConfigOptions(TestExcludedOptions.class))
+                .isEmpty();
     }
 
     @ConfigGroups(groups = {@ConfigGroup(name = "firstGroup", keyPrefix = "first")})
