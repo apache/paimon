@@ -531,7 +531,7 @@ case class VectorSearchQuery(override val args: Seq[Expression])
 
     def evaluateArray(name: String): ArrayData = {
       require(
-        query.deterministic && !query.exists(_.isInstanceOf[Unevaluable]),
+        query.deterministic && query.find(_.isInstanceOf[Unevaluable]).isEmpty,
         s"$name must be a deterministic expression that Spark can evaluate during analysis."
       )
       val values = query.eval().asInstanceOf[ArrayData]
@@ -554,7 +554,7 @@ case class VectorSearchQuery(override val args: Seq[Expression])
       case ArrayType(elementType, _) if elementType == FloatType || elementType == DoubleType =>
         // Spark 3 cannot evaluate RuntimeReplaceable expressions before optimization.
         require(
-          SPARK_VERSION >= "4.0" || !query.exists(_.isInstanceOf[RuntimeReplaceable]),
+          SPARK_VERSION >= "4.0" || query.find(_.isInstanceOf[RuntimeReplaceable]).isEmpty,
           "Query vector contains an expression that Spark cannot evaluate during analysis."
         )
         val vector = readQueryVector(evaluateArray("Query vector"), elementType)
