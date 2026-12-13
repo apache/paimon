@@ -157,6 +157,9 @@ public abstract class AbstractFlinkTableFactory
             return new FlinkFormatTableSink(
                     context.getObjectIdentifier(), (FormatTable) table, context);
         } else {
+            if (table instanceof FileStoreTable) {
+                table = ((FileStoreTable) table).copyWithHadoopWriteOptions();
+            }
             return new FlinkTableSink(context.getObjectIdentifier(), table, context);
         }
     }

@@ -94,6 +94,28 @@ public class AbstractFlinkTableFactoryTest {
         assertThat(options).isEqualTo(ImmutableMap.of("k1", "v1", "k2", "v2", "k3", "v3"));
     }
 
+    @Test
+    public void testTableScopedHadoopOptions() {
+        Configuration configuration = new Configuration();
+        configuration.setString("hadoop.dfs.replication", "3");
+        configuration.setString("paimon.cat.db.orders.hadoop.dfs.replication", "2");
+        configuration.setString("paimon.cat.db.orders.hadoop.fs.test.mixedCase", "value");
+        configuration.setString("paimon.cat.db.other.hadoop.dfs.client.socket-timeout", "29000");
+        DynamicTableFactory.Context context =
+                new FactoryUtil.DefaultDynamicTableContext(
+                        ObjectIdentifier.of("cat", "db", "orders"),
+                        null,
+                        new HashMap<>(),
+                        configuration,
+                        getClass().getClassLoader(),
+                        false);
+
+        assertThat(AbstractFlinkTableFactory.getDynamicConfigOptions(context))
+                .containsEntry("hadoop.dfs.replication", "2")
+                .containsEntry("hadoop.fs.test.mixedCase", "value")
+                .doesNotContainKey("hadoop.dfs.client.socket-timeout");
+    }
+
     private void innerTest(RowType r1, RowType r2, boolean expectEquals) {
         assertThat(AbstractFlinkTableFactory.schemaEquals(r1, r2)).isEqualTo(expectEquals);
     }
