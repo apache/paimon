@@ -56,6 +56,91 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SchemaValidationTest {
 
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "global-index.multivalue.index-columns",
+                "global-index.multivalue.index-column",
+                "pk-multivalue.index.columns"
+            })
+    void testPrimaryKeyMultiValueIndexRejectsRowArrays(String option) {
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT().notNull()),
+                        new DataField(1, "labels", DataTypes.ARRAY(DataTypes.STRING())),
+                        new DataField(
+                                2,
+                                "tags",
+                                DataTypes.ARRAY(
+                                        DataTypes.ROW(
+                                                DataTypes.FIELD(3, "key", DataTypes.STRING())))));
+        Map<String, String> options = new HashMap<>();
+        options.put(BUCKET.key(), "1");
+        options.put(option, "labels,tags");
+        for (String selector : Arrays.asList("key", "key,key", null)) {
+            if (selector == null) {
+                options.remove("fields.tags.index-options");
+            } else {
+                options.put("fields.tags.index-options", "{\"fields\":\"" + selector + "\"}");
+            }
+            TableSchema schema =
+                    new TableSchema(1, fields, 3, emptyList(), singletonList("id"), options, "");
+            assertThatThrownBy(() -> validateTableSchema(schema))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("ARRAY<ROW>")
+                    .hasMessageContaining("primary-key tables")
+                    .hasMessageContaining("tags");
+        }
+        options.put(option, "labels");
+        validateTableSchema(
+                new TableSchema(2, fields, 3, emptyList(), singletonList("id"), options, ""));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "  ", "missing", "id, id", "nested", "id,"})
+    void testInvalidMultiValueChildSelector(String selector) {
+        Map<String, String> options = new HashMap<>();
+        options.put(BUCKET.key(), "-1");
+        options.put("fields.tags.index-options", "{\"fields\":\"" + selector + "\"}");
+        DataType tags =
+                DataTypes.ARRAY(
+                        DataTypes.ROW(
+                                DataTypes.FIELD(1, "id", DataTypes.INT()),
+                                DataTypes.FIELD(2, "nested", DataTypes.ARRAY(DataTypes.INT()))));
+        TableSchema schema =
+                new TableSchema(
+                        1,
+                        singletonList(new DataField(0, "tags", tags)),
+                        2,
+                        emptyList(),
+                        emptyList(),
+                        options,
+                        "");
+        assertThatThrownBy(() -> validateTableSchema(schema))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.tags.index-options");
+    }
+
+    @Test
+    void testMultiValueChildSelectorIsColumnScoped() {
+        Map<String, String> options = new HashMap<>();
+        options.put(BUCKET.key(), "-1");
+        options.put("fields.tags.pk-multivalue.index.options", "{\"fields\":\"ignored\"}");
+        options.put("multivalue-index.fields", "ignored");
+        List<DataField> fields =
+                singletonList(
+                        new DataField(
+                                0,
+                                "tags",
+                                DataTypes.ARRAY(
+                                        DataTypes.ROW(DataTypes.FIELD(1, "id", DataTypes.INT())))));
+        validateTableSchema(new TableSchema(1, fields, 2, emptyList(), emptyList(), options, ""));
+        options.put("fields.tags.index-options", "{\"fields\":\"id\"}");
+        validateTableSchema(new TableSchema(2, fields, 2, emptyList(), emptyList(), options, ""));
+        options.put("fields.tags.index-options", "{\"compression\":\"zstd\"}");
+        validateTableSchema(new TableSchema(3, fields, 2, emptyList(), emptyList(), options, ""));
+    }
+
     @Test
     void testNullablePrimaryKeyRequiresPrimaryKeyTable() {
         Map<String, String> options = new HashMap<>();

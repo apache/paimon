@@ -261,7 +261,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             GlobalIndexSearchMode searchMode,
             DataEvolutionIndexSchema schema) {
         List<IndexFileMeta> globalIndexFiles =
-                indexFiles.stream().filter(schema::isCompatible).collect(Collectors.toList());
+                indexFiles.stream().filter(schema::isReadable).collect(Collectors.toList());
         if (globalIndexFiles.isEmpty()) {
             return Optional.empty();
         }
@@ -407,7 +407,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                     GlobalIndexMeta globalIndex = entry.indexFile().globalIndexMeta();
                     return globalIndex != null
                             && filterFieldIds.contains(globalIndex.indexFieldId())
-                            && schema.isCompatible(entry.indexFile());
+                            && schema.isReadable(entry.indexFile());
                 };
         return indexFileFilter;
     }
