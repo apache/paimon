@@ -480,16 +480,6 @@ def _create_tag(catalog, identifier, tag_name, snapshot_id):
         raise error
 
 
-def _delete_tag(catalog, identifier, tag_name):
-    try:
-        try:
-            catalog.delete_tag(identifier, tag_name)
-        except NotImplementedError:
-            catalog.get_table(identifier).delete_tag(tag_name)
-    except TagNotExistException:
-        pass
-
-
 def _tag_snapshot_id(catalog, identifier, tag_name):
     snapshot = _tag_snapshot(catalog, identifier, tag_name)
     return None if snapshot is None else snapshot.id

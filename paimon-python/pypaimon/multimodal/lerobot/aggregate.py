@@ -106,7 +106,7 @@ def _next_dataset_uuid(previous=None):
     return str(uuid.UUID(int=value))
 
 
-def _recover_incomplete_append(connection, table_name, *, commits_resolved=False):
+def _recover_incomplete_append(connection, table_name):
     """Restore component snapshots to the Dataset table's committed counts."""
     from pypaimon.multimodal.lerobot.dataset import (
         _read_arrow, _source_dataset_ranges,
@@ -117,10 +117,12 @@ def _recover_incomplete_append(connection, table_name, *, commits_resolved=False
     datasets = connection.catalog.get_table(identifiers["datasets"])
     episodes = connection.catalog.get_table(identifiers["episodes"])
     components = dict(frames=frames, episodes=episodes, datasets=datasets)
-    pending = recovery.pending(datasets)
-    if pending:
-        return recovery.restore(connection.catalog, components, pending, commits_resolved)
-    recovery.cleanup_published(connection.catalog, components)
+    managed = connection.catalog.supports_version_management()
+    if managed:
+        current = datasets.snapshot_manager().get_latest_snapshot()
+        if current and (current.properties or {}).get(recovery.PENDING):
+            return recovery.restore(connection.catalog, components, current)
+        recovery.cleanup_published(connection.catalog, components)
     source_rows = _read_arrow(datasets, ["id", "info"]).sort_by("id").to_pylist()
     if not source_rows:
         rollbacks = _initial_append_rollbacks(frames, episodes, datasets)
@@ -140,12 +142,32 @@ def _recover_incomplete_append(connection, table_name, *, commits_resolved=False
             return [name for name, _, _ in rollbacks]
     ranges = _source_dataset_ranges(source_rows)
     expected = {"frames": ranges[-1][4], "episodes": ranges[-1][2]}
-    latest = {name: components[name].snapshot_manager().get_latest_snapshot() for name in expected}
-    if any(not latest[name] or latest[name].next_row_id < count for name, count in expected.items()):
-        raise RuntimeError("LeRobot components have fewer rows than Dataset metadata.")
-    if all(latest[name].next_row_id == count for name, count in expected.items()):
-        return []
-    return recovery.restore_legacy(connection.catalog, components, source_rows, ranges, commits_resolved)
+    if managed:
+        latest = {name: components[name].snapshot_manager().get_latest_snapshot() for name in expected}
+        if any(not latest[name] or latest[name].next_row_id < count for name, count in expected.items()):
+            raise RuntimeError("LeRobot components have fewer rows than Dataset metadata.")
+        if all(latest[name].next_row_id == count for name, count in expected.items()):
+            return []
+        return recovery.restore_legacy(connection.catalog, components, source_rows, ranges, current)
+    restored = []
+    for name, table in (("frames", frames), ("episodes", episodes)):
+        manager = table.snapshot_manager()
+        latest = manager.get_latest_snapshot()
+        if (latest.next_row_id if latest is not None else 0) == expected[name]:
+            continue
+        if latest is None or latest.next_row_id < expected[name]:
+            raise RuntimeError(
+                "LeRobot %s has fewer rows than Dataset metadata; rollback "
+                "cannot restore the group." % name)
+        previous = next((snapshot for snapshot in reversed(manager.list_snapshots())
+                         if snapshot.next_row_id == expected[name]), None)
+        if previous is None:
+            raise RuntimeError(
+                "LeRobot %s has no retained snapshot with %d rows."
+                % (name, expected[name]))
+        table.rollback_to(previous.id)
+        restored.append(name)
+    return restored
 
 
 def _initial_append_rollbacks(frames, episodes, datasets):
@@ -663,7 +685,7 @@ def _read_append_target(connection, table, options, tag_name):
     identifiers = _companion_table_identifiers(frames)
     tables = {name: connection.catalog.get_table(identifier)
               for name, identifier in identifiers.items()}
-    if recovery.pending(tables["datasets"]):
+    if connection.catalog.supports_version_management() and recovery.pending(tables["datasets"]):
         raise RuntimeError("LeRobot append is pending. Call recover_lerobot_append before retrying.")
     datasets_schema = _target_schema(tables["datasets"])
     if _READ_CONTROL_STATS_COLUMN in datasets_schema.names:
@@ -820,6 +842,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
         with (ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()) as executor:
             map_sources = executor.map if executor is not None else map
             plans = list(map_sources(load, sources, range(len(sources)), names, resources))
+        managed_append = False
         source_rows = ()
         if append:
             components, source_rows, ranges = _read_append_target(connection, table, options, tag_name)
@@ -883,7 +906,8 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                 plan["episode_offset"] += episode_offset
             metadata["datasets_table"] = pa.Table.from_pylist(
                 metadata["datasets_table"].to_pylist(), schema=_target_schema(tables["datasets"]))
-            if not source_rows:
+            managed_append = bool(source_rows) and connection.catalog.supports_version_management()
+            if not managed_append:
                 stack.enter_context(_recover_failed_append(connection, table_name))
         tables = _metadata_write_tables(tables)
         episode_schema = _target_schema(tables["episodes"])
@@ -919,7 +943,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                                        "merged Episodes", 0, "LeRobot")
                     episode_write.write_arrow(episodes)
                 episode_messages = episode_write.prepare_commit()
-                if append and source_rows:
+                if managed_append:
                     components = dict(tables, frames=table.raw_table)
                     pending = recovery.begin(connection.catalog, components, ranges)
                     commit_properties = recovery.commit_properties(pending)
@@ -957,12 +981,17 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                              frames_snapshot, episodes_snapshot)
         else:
             for column in ("dataset_id", "index"):
-                from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
-                index_messages = GlobalIndexBuilder(table.raw_table, column).build()
-                if not index_messages:
-                    raise RuntimeError("LeRobot append did not refresh %s index." % column)
-                with closing(table.raw_table.new_batch_write_builder().new_commit()) as index_commit:
-                    _commit_messages(index_commit, index_messages, snapshot_properties=commit_properties)
+                if commit_properties is None:
+                    if table.raw_table.create_global_index(column, index_type="btree") <= 0:
+                        raise RuntimeError("LeRobot append did not refresh %s index." % column)
+                else:
+                    from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
+
+                    index_messages = GlobalIndexBuilder(table.raw_table, column).build()
+                    if not index_messages:
+                        raise RuntimeError("LeRobot append did not refresh %s index." % column)
+                    with closing(table.raw_table.new_batch_write_builder().new_commit()) as index_commit:
+                        _commit_messages(index_commit, index_messages, snapshot_properties=commit_properties)
             kwargs = {}
             if pending:
                 kwargs["snapshot_properties"] = recovery.publication(

@@ -20,12 +20,12 @@ import json
 import uuid
 from contextlib import closing
 
-from pypaimon.multimodal.lerobot.loader import _commit_messages
-from pypaimon.multimodal.lerobot.metadata import _create_tag, _delete_tag, _tag_snapshot
+from pypaimon.multimodal.lerobot.metadata import _create_tag, _tag_snapshot
 
-_PENDING = "paimon.lerobot.append.pending"
+PENDING = "paimon.lerobot.append.pending"
 _PUBLICATION = "paimon.lerobot.append.published"
 _OWNER = "paimon.lerobot.append.id"
+_FENCED = "paimon.lerobot.append.restored"
 _COMPONENTS = ("frames", "episodes")
 
 
@@ -46,17 +46,18 @@ def _property(table, key):
 
 
 def pending(datasets):
-    return _property(datasets, _PENDING)
+    return _property(datasets, PENDING)
 
 
 def _tag(state):
     return "__paimon_lerobot_" + str(uuid.UUID(state["id"]))
 
 
-def _record(datasets, properties):
-    table = datasets.copy({"snapshot.ignore-empty-commit": "false"})
+def _record(table, properties, expected):
+    from pypaimon.write.backend_dispatch import python_commit
+
     with closing(table.new_batch_write_builder().new_commit()) as commit:
-        _commit_messages(commit, [], snapshot_properties=properties)
+        python_commit(commit).file_store_commit.commit_empty_if_current(expected, properties)
 
 
 def _pin(catalog, components, state):
@@ -69,7 +70,7 @@ def _cleanup(catalog, components, state):
         table = components[name]
         tag = _tag_snapshot(catalog, table.identifier, _tag(state))
         if tag is not None and _identity(tag) == state["base"][name]:
-            _delete_tag(catalog, table.identifier, _tag(state))
+            catalog.delete_tag(table.identifier, _tag(state))
 
 
 def cleanup_published(catalog, components):
@@ -84,7 +85,7 @@ def begin(catalog, components, ranges):
     state = {"id": str(uuid.uuid4()), "base": {k: _identity(v) for k, v in snapshots.items()}}
     if snapshots["frames"].next_row_id != ranges[-1][4] or snapshots["episodes"].next_row_id != ranges[-1][2]:
         raise RuntimeError("LeRobot components changed during preparation.")
-    _record(components["datasets"], {_PENDING: json.dumps(state)})
+    _record(components["datasets"], {PENDING: json.dumps(state)}, _latest(components["datasets"]))
     _pin(catalog, components, state)
     return state
 
@@ -111,23 +112,35 @@ def publication(catalog, components, state, plans, frames_snapshot, episodes_sna
     return {_PUBLICATION: json.dumps(dict(state, snapshots=result))}
 
 
-def _check_rollback(table, base_id):
-    for name in table.list_tags():
-        tag = table.tag_manager().get(name)
-        if tag and tag.id > base_id:
-            raise RuntimeError("Cannot roll back a tagged LeRobot snapshot.")
+def _check_rollback(catalog, table, base_id):
+    token = None
+    while True:
+        page = catalog.list_tags_paged(table.identifier, page_token=token)
+        for name in page.elements:
+            tag = _tag_snapshot(catalog, table.identifier, name)
+            if tag and tag.id > base_id:
+                raise RuntimeError("Cannot roll back a tagged LeRobot snapshot.")
+        token = page.next_page_token
+        if not token:
+            return
 
 
-def restore(catalog, components, state, commits_resolved):
-    if not commits_resolved:
-        raise RuntimeError("LeRobot append has an uncertain outcome. Resolve outstanding commits before "
-                           "calling recover_lerobot_append(commits_resolved=True).")
+def restore(catalog, components, current):
+    datasets = components["datasets"]
+    state = json.loads(current.properties[PENDING])
+    # Compete for the same snapshot as a delayed Dataset commit.
+    try:
+        _record(datasets, current.properties, current)
+    except Exception:
+        if pending(datasets) == state:
+            raise
+        return _check_publication(catalog, components, state)
     # Validate both targets before changing either table. A retry can skip a completed rollback.
     targets = {}
     for name in _COMPONENTS:
         table = components[name]
         latest = _latest(table)
-        if _identity(latest) == state["base"][name]:
+        if (latest.properties or {}).get(_FENCED) == state["id"] or _identity(latest) == state["base"][name]:
             continue
         if "legacy" in state:
             owned = _identity(latest) == state["legacy"][name]
@@ -146,26 +159,41 @@ def restore(catalog, components, state, commits_resolved):
                 _create_tag(catalog, table.identifier, _tag(state), tag.id)
         if _identity(tag) != state["base"][name]:
             raise RuntimeError("LeRobot recovery tag changed for %s." % name)
-        _check_rollback(table, tag.id)
+        _check_rollback(catalog, table, tag.id)
         targets[name] = table
-    for table in targets.values():
-        table.rollback_to(_tag(state))
+    for name in _COMPONENTS:
+        table = components[name]
+        if name in targets:
+            table.rollback_to(_tag(state))
+        latest = _latest(table)
+        if (latest.properties or {}).get(_FENCED) == state["id"]:
+            continue
+        if _identity(latest) != state["base"][name]:
+            raise RuntimeError("LeRobot %s changed during recovery. Retry recovery." % name)
+        # Rollback restores the old UUID. Advance it before admitting another append.
+        _record(table, {_FENCED: state["id"]}, latest)
     _cleanup(catalog, components, state)
-    _record(components["datasets"], {})
+    _record(datasets, {}, _latest(datasets))
     return list(targets)
 
 
-def restore_legacy(catalog, components, sources, ranges, commits_resolved):
-    if not commits_resolved:
-        raise RuntimeError("Resolve outstanding legacy commits before setting commits_resolved=True.")
-    state = {"id": str(uuid.uuid4()), "base": _legacy_targets(components, sources, ranges),
+def _check_publication(catalog, components, state):
+    published = _property(components["datasets"], _PUBLICATION)
+    if not published or published["id"] != state["id"]:
+        raise RuntimeError("LeRobot Dataset changed during recovery.")
+    _cleanup(catalog, components, published)
+    return []
+
+
+def restore_legacy(catalog, components, sources, ranges, current):
+    state = {"id": str(uuid.uuid4()), "base": _legacy_targets(catalog, components, sources, ranges),
              "legacy": {name: _identity(_latest(components[name])) for name in _COMPONENTS}}
-    _record(components["datasets"], {_PENDING: json.dumps(state)})
+    _record(components["datasets"], {PENDING: json.dumps(state)}, current)
     _pin(catalog, components, state)
-    return restore(catalog, components, state, commits_resolved)
+    return restore(catalog, components, _latest(components["datasets"]))
 
 
-def _legacy_targets(components, sources, ranges):
+def _legacy_targets(catalog, components, sources, ranges):
     """Validate an interrupted pre-tag Dataset append before rolling back either table."""
     from collections import Counter
 
@@ -187,7 +215,7 @@ def _legacy_targets(components, sources, ranges):
             snapshot = manager.get_snapshot_by_id(snapshot.id - 1)
         if snapshot is None or snapshot.next_row_id != expected or snapshot.id == latest.id:
             raise RuntimeError("Missing matching legacy LeRobot append boundary.")
-        _check_rollback(table, snapshot.id)
+        _check_rollback(catalog, table, snapshot.id)
         targets[name] = _identity(snapshot)
         counts = Counter()
         columns = ["dataset_id", "length"] if name == "episodes" else ["dataset_id"]
