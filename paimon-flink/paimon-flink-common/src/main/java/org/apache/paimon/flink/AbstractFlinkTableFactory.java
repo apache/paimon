@@ -157,9 +157,6 @@ public abstract class AbstractFlinkTableFactory
             return new FlinkFormatTableSink(
                     context.getObjectIdentifier(), (FormatTable) table, context);
         } else {
-            if (table instanceof FileStoreTable) {
-                table = ((FileStoreTable) table).copyWithHadoopWriteOptions();
-            }
             return new FlinkTableSink(context.getObjectIdentifier(), table, context);
         }
     }
@@ -250,7 +247,7 @@ public abstract class AbstractFlinkTableFactory
                     throw new RuntimeException(e);
                 }
             }
-            table = fileStoreTable.copyWithoutTimeTravel(newOptions);
+            table = fileStoreTable.copyWithoutTimeTravel(newOptions).copyWithHadoopOptions();
         }
         if (Options.fromMap(table.options()).get(FILESYSTEM_JOB_LEVEL_SETTINGS_ENABLED)) {
             Map<String, String> runtimeContext = getAllOptions(context);

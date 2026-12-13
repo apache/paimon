@@ -25,7 +25,7 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.fs.SupportsHadoopWriteOptions;
+import org.apache.paimon.fs.SupportsHadoopOptions;
 import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.iceberg.IcebergCommitCallback;
 import org.apache.paimon.iceberg.IcebergOptions;
@@ -552,8 +552,8 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     }
 
     @Override
-    public FileStoreTable copyWithHadoopWriteOptions() {
-        FileIO io = SupportsHadoopWriteOptions.apply(fileIO, options());
+    public FileStoreTable copyWithHadoopOptions() {
+        FileIO io = SupportsHadoopOptions.apply(fileIO, options());
         return io == fileIO ? this : copy(tableSchema, io);
     }
 

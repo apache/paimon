@@ -186,14 +186,16 @@ RESET 'paimon.*.default.T.scan.timestamp-millis';
 
 For symptom-based checks, start with [Troubleshooting](./troubleshooting).
 
-### Hadoop write options
+### Hadoop read and write options
 
 For a Paimon file store table backed by Hadoop FileIO, prefix a Hadoop key with
-`hadoop.` to configure new files written by the Flink SQL sink. Paimon removes
+`hadoop.` to configure the Flink SQL source or sink. Paimon removes
 the first `hadoop.` and preserves the case of the remaining key. For example,
 `hadoop.dfs.replication` sets `dfs.replication` on HDFS.
 
-Use an `OPTIONS` hint on the target table to override settings for one insert.
+Use an `OPTIONS` hint on each table reference to tune the source and sink independently.
+In this example, the source uses a 60-second socket timeout. The sink uses a 120-second
+timeout, including for reads that it performs during compaction.
 
 ```sql
 SET 'table.dynamic-table-options.enabled' = 'true';
@@ -203,11 +205,14 @@ INSERT INTO orders /*+ OPTIONS(
     'hadoop.dfs.client.block.write.retries' = '9',
     'hadoop.dfs.client.socket-timeout' = '120000'
 ) */
-SELECT * FROM incoming_orders;
+SELECT * FROM incoming_orders /*+ OPTIONS(
+    'hadoop.dfs.client.socket-timeout' = '60000',
+    'hadoop.dfs.client.max.block.acquire.failures' = '6'
+) */;
 ```
 
 To set a persistent default, use the same keys in the table's `WITH` clause.
-For subsequent writes to one table in the current session, use a table-scoped setting.
+For subsequent queries on one table in the current session, use a table-scoped setting.
 
 ```sql
 SET 'paimon.mycatalog.default.orders.hadoop.dfs.replication' = '2';
@@ -216,14 +221,13 @@ RESET 'paimon.mycatalog.default.orders.hadoop.dfs.replication';
 ```
 
 For the same key, table-scoped session settings take precedence over global session
-settings, followed by the target table hint, table properties and the underlying
+settings, followed by the table hint, table properties and the underlying
 Hadoop configuration. Changes apply when planning a new job. They leave running
-jobs, existing files and source reads unchanged.
+jobs and the replication of existing files unchanged.
 
-The Hadoop client determines which keys it supports. For HDFS replication alone,
-Paimon passes the value directly to file creation. Other overrides open a separate
-Hadoop file system per output stream, which can increase the cost of writing many
-small files. Keep credentials and security settings in the cluster configuration.
+The Hadoop client determines which keys it supports. With overrides, each Hadoop
+FileIO instance reuses its own client for the same file system scheme and authority.
+This isolates the settings from the shared Hadoop client. Keep credentials and security settings in the cluster configuration.
 Paimon rejects sensitive keys, keys starting with `hadoop.security.` and keys
 ending in `.impl` or `.class` after removing the prefix.
 
