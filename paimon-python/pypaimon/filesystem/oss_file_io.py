@@ -103,7 +103,7 @@ class OssFileIO(PyArrowFileIO):
             session.session.close()
 
     def _presign_video_clip(self, clip, validity, **options):
-        from pypaimon.filesystem.oss_video_presigner import presign_video
+        from pypaimon.filesystem.oss_blob_presigner import presign_video
         return presign_video(
             self, clip, validity, has_security_token=bool(
                 self.properties.get(OssOptions.OSS_SECURITY_TOKEN)), **options)

@@ -29,7 +29,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory
-from pypaimon.filesystem import oss_video_presigner as oss_copy
+from pypaimon.filesystem.oss_blob_presigner import presign_video
 from pypaimon.multimodal import VideoClip, VideoClipError, VideoFrameDescriptor, read_episode_urls
 from pypaimon.multimodal._video_clip_mp4 import HEADER_FLOOR, VideoCopyPlan, build_plan
 from pypaimon.schema.schema import Schema
@@ -130,53 +130,6 @@ def test_copy_only_needs_metadata():
     assert sum(n for pos, n in logs if p.offset <= pos < p.offset + p.length) < 80
 
 
-def test_oss_parts(monkeypatch):
-    pytest.importorskip("oss2")
-    data = sample_mp4()
-    p = build_plan(io.BytesIO(data), descriptor(data), 48)
-    payload = b"x" * 57 + data + b"footer"
-
-    class Bucket:
-        def __init__(self):
-            self.aborted = False
-            self.stored = []
-
-        def init_multipart_upload(self, key, headers):
-            assert (
-                headers["Content-Type"] == "video/mp4" and headers["x-oss-object-acl"] == "private"
-            )
-            return SimpleNamespace(upload_id="u")
-
-        def upload_part(self, key, upload_id, n, raw):
-            assert n == 1 and upload_id == "u" and raw == p.header
-            self.stored.append(raw)
-            return SimpleNamespace(etag="header")
-
-        def upload_part_copy(self, bucket, source, span, key, upload_id, n, headers):
-            assert n == len(self.stored) + 1
-            if headers["x-oss-copy-source-if-match"] != '"v1"':
-                raise OSError("source changed")
-            self.stored.append(payload[span[0]:span[1] + 1])
-            return SimpleNamespace(etag=str(n))
-
-        def complete_multipart_upload(self, key, upload_id, parts, headers):
-            assert [p.part_number for p in parts] == list(range(1, len(self.stored) + 1))
-            assert headers["x-oss-forbid-overwrite"] == "true"
-
-        def abort_multipart_upload(self, key, upload_id):
-            self.aborted = True
-
-    monkeypatch.setattr(oss_copy, "PART_BYTES", 2048)
-    b = Bucket()
-    oss_copy._copy_parts(b, "temp.mp4", "bucket", "data.video", '"v1"', p, {})
-    assert len(b.stored) > 2 and not b.aborted
-    assert b"".join(b.stored) == p.header + payload[p.offset:p.offset + p.length]
-    b = Bucket()
-    with pytest.raises(OSError, match="source changed"):
-        oss_copy._copy_parts(b, "temp.mp4", "bucket", "data.video", '"changed"', p, {})
-    assert b.aborted
-
-
 @pytest.mark.parametrize("internal", [False, True])
 def test_signed_endpoint_and_cleanup(monkeypatch, internal):
     oss2 = pytest.importorskip("oss2")
@@ -187,15 +140,15 @@ def test_signed_endpoint_and_cleanup(monkeypatch, internal):
     ]
     file_io = MagicMock()
     file_io._extract_oss_bucket.return_value = "bucket"
-    file_io._extract_oss_object_key.return_value = "table/video"
+    file_io._sse_headers.return_value = {"x-oss-server-side-encryption": "AES256"}
+    bucket.init_multipart_upload.return_value.upload_id = "upload-id"
+    bucket.upload_part_copy.return_value.etag = "part-etag"
     file_io._create_oss_bucket.return_value = bucket
     table = SimpleNamespace(table_path="oss://bucket/table", file_io=file_io)
     d = VideoFrameDescriptor("oss://bucket/table/video", 57, 500, 0)
     clip = VideoClip(table, d, 48)
     plan = VideoCopyPlan(b"", 57, 500, 48, 320, 180)
     monkeypatch.setattr(clip, "plan", lambda **kwargs: plan)
-    copy = MagicMock()
-    monkeypatch.setattr(oss_copy, "_copy_parts", copy)
     suffix = "-internal" if internal else ""
     endpoint = "https://oss-cn-hangzhou{}.aliyuncs.com".format(suffix)
     signer = MagicMock(endpoint=endpoint, bucket_name="bucket")
@@ -203,14 +156,22 @@ def test_signed_endpoint_and_cleanup(monkeypatch, internal):
         endpoint.replace("https://", "https://bucket.") + "/" + key + "?signature=test")
     factory = MagicMock(return_value=signer)
     monkeypatch.setattr(oss2, "Bucket", factory)
-    url, cleanup, _ = oss_copy.presign_video(
+    url, cleanup, _ = presign_video(
         file_io, clip, timedelta(minutes=5), staging_prefix=None, internal=internal,
         width=None, height=None, has_security_token=True)
     key = urlsplit(url).path.lstrip("/")
     assert key.startswith("table/_videourl_") and key.endswith(".mp4")
     assert factory.call_args[0][1] == endpoint
     signer.sign_url.assert_called_once_with("GET", key, 300, slash_safe=True)
-    copy.assert_called_once_with(bucket, key, "bucket", "table/video", '"v1"', plan, file_io._sse_headers())
+    bucket.init_multipart_upload.assert_called_once_with(key, headers={
+        "Content-Type": "video/mp4", "x-oss-object-acl": "private",
+        "x-oss-server-side-encryption": "AES256",
+    })
+    bucket.upload_part.assert_not_called()
+    bucket.upload_part_copy.assert_called_once_with(
+        "bucket", "table/video", (57, 556), key, "upload-id", 1,
+        headers={"x-oss-copy-source-if-match": '"v1"'})
+    assert bucket.complete_multipart_upload.call_args[1]["headers"] == {"x-oss-forbid-overwrite": "true"}
     bucket.delete_object.assert_not_called()
     cleanup()
     bucket.delete_object.assert_called_once_with(key)

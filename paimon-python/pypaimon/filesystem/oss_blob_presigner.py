@@ -20,6 +20,8 @@
 import hashlib
 import logging
 import posixpath
+import re
+import uuid
 from datetime import timedelta
 from urllib.parse import unquote, urlparse, urlsplit
 
@@ -43,13 +45,7 @@ def create_presigned_url(
     if endpoint.scheme.lower() != "https" or not endpoint.hostname:
         raise ValueError("OSS BLOB presigning requires an HTTPS endpoint.")
     validity_seconds = _validity_seconds(validity, has_security_token)
-    source = _validate_table_root(table_root, descriptor)
-    # Keep the compatibility URI rules in OssFileIO, which also owns bucket
-    # extraction for oss://AK:SK@endpoint/bucket/object-key URIs.
-    from pypaimon.filesystem.oss_file_io import OssFileIO
-    source_key = OssFileIO._extract_oss_object_key(source.geturl())
-    if not source_key:
-        raise ValueError("Blob descriptor URI must contain an OSS object key.")
+    source_key = _source_key(table_root, descriptor)
     sse_headers = dict(sse_headers or {})
     fingerprint = hashlib.sha256(descriptor.serialize()).hexdigest()
     parent_end = source_key.rfind('/') + 1
@@ -61,14 +57,12 @@ def create_presigned_url(
                 target, descriptor.length, fingerprint, sse_headers):
             source_metadata = bucket.head_object(source_key)
             _validate_range(descriptor, source_metadata.content_length)
-            _materialize(
-                bucket,
-                source_key,
-                target_key,
-                descriptor,
-                fingerprint,
-                sse_headers,
-            )
+            headers = dict(sse_headers)
+            headers.update({
+                'Content-Type': _BLOB_CONTENT_TYPE,
+                _BLOB_FINGERPRINT_HEADER: fingerprint,
+            })
+            _materialize(bucket, source_key, target_key, descriptor, headers)
             target = bucket.head_object(target_key)
             if not _matches(
                     target, descriptor.length, fingerprint, sse_headers):
@@ -76,10 +70,7 @@ def create_presigned_url(
                     "Materialized blob object metadata does not match "
                     "descriptor.")
 
-        url = bucket.sign_url(
-            'GET', target_key, validity_seconds, slash_safe=True)
-        _validate_presigned_url(bucket, url, target_key)
-        return url
+        return _signed_get(bucket, target_key, validity_seconds)
     except (OSError, ValueError):
         raise
     except Exception as error:
@@ -108,6 +99,15 @@ def _validate_table_root(table_root, descriptor):
     relative_path = table_relative_path(table_root, descriptor.uri)
     return blob._replace(
         path=posixpath.join(normalize_uri_path(root.path), relative_path))
+
+
+def _source_key(table_root, descriptor):
+    from pypaimon.filesystem.oss_file_io import OssFileIO
+    source = _validate_table_root(table_root, descriptor)
+    key = OssFileIO._extract_oss_object_key(source.geturl())
+    if not key:
+        raise ValueError("Blob descriptor URI must contain an OSS object key.")
+    return key
 
 
 def _head_object_if_exists(bucket, key):
@@ -168,60 +168,54 @@ def _validate_range(descriptor, source_length):
         raise ValueError("Blob descriptor range is outside the source object.")
 
 
-def _materialize(
-        bucket,
-        source_key,
-        target_key,
-        descriptor,
-        fingerprint,
-        sse_headers):
+def _materialize(bucket, source_key, target_key, byte_range, headers, *,
+                 prefix=b"", source_bucket=None, source_etag=None, forbid_overwrite=False):
+    """Copy a byte range on OSS, optionally prepending one locally built part."""
     import oss2
 
-    headers = dict(sse_headers)
-    headers.update({
-        'Content-Type': _BLOB_CONTENT_TYPE,
-        _BLOB_FINGERPRINT_HEADER: fingerprint,
-    })
-    if descriptor.length == 0:
-        bucket.put_object(target_key, b'', headers=headers)
+    offset, length = byte_range.offset, byte_range.length
+    if length == 0:
+        bucket.put_object(target_key, prefix, headers=headers)
         return
 
-    upload_id = None
+    copy_options = {}
+    if source_etag is not None:
+        copy_options["headers"] = {"x-oss-copy-source-if-match": source_etag}
+    complete_options = {}
+    if forbid_overwrite:
+        complete_options["headers"] = {"x-oss-forbid-overwrite": "true"}
+    upload_id = bucket.init_multipart_upload(target_key, headers=headers).upload_id
     try:
-        initiated = bucket.init_multipart_upload(target_key, headers=headers)
-        upload_id = initiated.upload_id
-        part_size = max(
-            _BLOB_COPY_MIN_PART_SIZE,
-            descriptor.length // _MAX_MULTIPART_UPLOAD_PARTS + 1,
-        )
         parts = []
-        copied = 0
-        part_number = 1
-        while copied < descriptor.length:
-            size = min(part_size, descriptor.length - copied)
+        if prefix:
+            result = bucket.upload_part(target_key, upload_id, 1, prefix)
+            parts.append(oss2.models.PartInfo(1, result.etag))
+        available = _MAX_MULTIPART_UPLOAD_PARTS - len(parts)
+        part_size = max(_BLOB_COPY_MIN_PART_SIZE, (length + available - 1) // available)
+        end = offset + length
+        for start in range(offset, end, part_size):
+            part_number = len(parts) + 1
             result = bucket.upload_part_copy(
-                bucket.bucket_name,
+                source_bucket or bucket.bucket_name,
                 source_key,
-                (descriptor.offset + copied,
-                 descriptor.offset + copied + size - 1),
-                target_key,
-                upload_id,
-                part_number,
-            )
+                (start, min(start + part_size, end) - 1),
+                target_key, upload_id, part_number, **copy_options)
             parts.append(oss2.models.PartInfo(part_number, result.etag))
-            copied += size
-            part_number += 1
-        bucket.complete_multipart_upload(target_key, upload_id, parts)
-        upload_id = None
-    except Exception:
-        if upload_id is not None:
-            try:
-                bucket.abort_multipart_upload(target_key, upload_id)
-            except Exception:
-                _LOGGER.warning(
-                    "Failed to abort OSS BLOB multipart upload %s for %s",
-                    upload_id, target_key, exc_info=True)
+        bucket.complete_multipart_upload(target_key, upload_id, parts, **complete_options)
+    except BaseException:
+        try:
+            bucket.abort_multipart_upload(target_key, upload_id)
+        except Exception:
+            _LOGGER.warning(
+                "Failed to abort OSS BLOB multipart upload %s for %s",
+                upload_id, target_key, exc_info=True)
         raise
+
+
+def _signed_get(bucket, key, seconds):
+    url = bucket.sign_url("GET", key, seconds, slash_safe=True)
+    _validate_presigned_url(bucket, url, key)
+    return url
 
 
 def _validate_presigned_url(bucket, url, target_key):
@@ -234,3 +228,77 @@ def _validate_presigned_url(bucket, url, target_key):
             or unquote(actual.path) != '/' + target_key):
         raise OSError(
             "OSS client generated a presigned URL for an invalid target.")
+
+
+def _video_destination(prefix, source_bucket, source_key):
+    if prefix is None:
+        return source_bucket, source_key[:source_key.rfind('/') + 1]
+    dest = urlsplit(prefix)
+    if (dest.scheme != "oss" or not re.fullmatch("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", dest.netloc)
+            or not dest.path.strip("/") or dest.query or dest.fragment
+            or ".." in dest.path.split("/")):
+        raise ValueError("Expected a private oss://bucket/staging-prefix directory.")
+    return dest.netloc, dest.path.strip("/") + "/"
+
+
+def _video_signer(bucket, internal):
+    """Use the consumer's endpoint while keeping the copy on the worker's endpoint."""
+    import oss2
+
+    region = bucket.region
+    if not region or not re.fullmatch(r"[a-z0-9-]+", region):
+        raise ValueError("Set a valid fs.oss.region to sign video URLs.")
+    endpoint = "https://oss-{}{}.aliyuncs.com".format(region, "-internal" if internal else "")
+    return oss2.Bucket(bucket.auth, endpoint, bucket.bucket_name,
+                       session=bucket.session, region=region)
+
+
+def presign_video(file_io, clip, validity, *, staging_prefix, internal,
+                  width, height, has_security_token):
+    """Give each reader its own temporary object so cleanup cannot invalidate other URLs."""
+    import oss2
+
+    d = clip.first_frame
+    seconds = _validity_seconds(validity, has_security_token)
+    source_key = _source_key(clip.table_root, d)
+    source_bucket = file_io._extract_oss_bucket(d.uri)
+    bucket_name, prefix = _video_destination(staging_prefix, source_bucket, source_key)
+    key = prefix + "_videourl_" + uuid.uuid4().hex + ".mp4"
+
+    def cleanup():
+        delete_session = oss2.Session()
+        try:
+            file_io._create_oss_bucket(delete_session, bucket_name).delete_object(key)
+        except Exception:
+            _LOGGER.warning("Video cleanup failed. Check the staging prefix lifecycle.")
+        finally:
+            delete_session.session.close()
+
+    session = oss2.Session()
+    try:
+        src = file_io._create_oss_bucket(session, source_bucket)
+        dest = src if bucket_name == source_bucket else file_io._create_oss_bucket(session, bucket_name)
+        signer = _video_signer(dest, internal)
+        head = src.head_object(source_key)
+        _validate_range(d, head.content_length)
+        etag = head.headers.get("ETag")
+        if not etag:
+            raise OSError("Missing source ETag for video range copy.")
+        plan = clip.plan(width=width, height=height)
+        if plan.offset < d.offset or plan.length <= 0 or plan.offset + plan.length > d.offset + d.length:
+            raise ValueError("Copy plan is outside the video payload.")
+        headers = dict(file_io._sse_headers())
+        headers.update({"Content-Type": "video/mp4", "x-oss-object-acl": "private"})
+        _materialize(dest, source_key, key, plan, headers, prefix=plan.header,
+                     source_bucket=source_bucket, source_etag=etag, forbid_overwrite=True)
+        try:
+            result = dest.head_object(key)
+            if (result.content_length != len(plan.header) + plan.length
+                    or result.content_type != "video/mp4"):
+                raise OSError("Temporary video size or type mismatch.")
+            return _signed_get(signer, key, seconds), cleanup, plan
+        except BaseException:
+            cleanup()
+            raise
+    finally:
+        session.session.close()
