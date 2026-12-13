@@ -24,6 +24,7 @@ from pypaimon.multimodal.lerobot.dataset import (
     PaimonLeRobotDataset,
 )
 from pypaimon.multimodal.lerobot.writer import PaimonLeRobotWriter
+from pypaimon.multimodal.lerobot.urls import read_episode_urls
 
 
 __all__ = [
@@ -33,4 +34,5 @@ __all__ = [
     "load_from_lerobot",
     "export_to_lerobot",
     "merge_lerobot_datasets",
+    "read_episode_urls",
 ]

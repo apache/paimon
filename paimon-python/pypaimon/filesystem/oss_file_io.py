@@ -102,6 +102,12 @@ class OssFileIO(PyArrowFileIO):
         finally:
             session.session.close()
 
+    def _presign_video_clip(self, clip, validity, **options):
+        from pypaimon.filesystem.oss_video_presigner import presign_video
+        return presign_video(
+            self, clip, validity, has_security_token=bool(
+                self.properties.get(OssOptions.OSS_SECURITY_TOKEN)), **options)
+
     def _supports_atomic_write(self, bucket):
         """Cache the publication mode for this instance; failed queries remain retryable."""
         import oss2

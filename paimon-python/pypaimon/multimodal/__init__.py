@@ -34,6 +34,7 @@ from pypaimon.multimodal.lerobot.dataset import (
     PaimonDatasetReader,
     PaimonLeRobotDataset,
 )
+from pypaimon.multimodal.lerobot.urls import read_episode_urls
 from pypaimon.multimodal.rosbag import (
     RosbagLoadResult,
     RosbagSource,
@@ -53,6 +54,7 @@ from pypaimon.multimodal.temporal import (
     join_window,
 )
 from pypaimon.multimodal.video import VideoFrameCollator, VideoMetadataCache
+from pypaimon.multimodal.video_clip import VideoClip, VideoClipError
 from pypaimon.table.row.blob import Blob, BlobDescriptor, VideoFrameDescriptor
 from pypaimon.table.data_evolution_merge_into import (
     lit,
@@ -82,13 +84,16 @@ __all__ = [
     "TextRoute",
     "TemporalAlignment",
     "VectorRoute",
+    "VideoClip",
+    "VideoClipError",
     "VideoFrameCollator",
-    "VideoMetadataCache",
     "VideoFrameDescriptor",
+    "VideoMetadataCache",
     "connect",
     "interpolate",
     "join_asof",
     "join_window",
+    "read_episode_urls",
     "lit",
     "source_col",
     "target_col",

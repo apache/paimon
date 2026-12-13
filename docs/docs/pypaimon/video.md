@@ -213,6 +213,43 @@ The generic `update()` API rejects assignments to the configured
 `video-frame-field`; use `replace_video()` so Paimon can preserve the complete
 video payload and its embedded row-to-frame mapping.
 
+### Create a temporary URL for a video clip
+
+With `pypaimon[oss]`, a table can expose a contiguous sequence of video frame
+descriptors as one private MP4. Read the column with `blob-as-descriptor=true`
+and order the frames by presentation index.
+
+```python
+from datetime import timedelta
+from pypaimon.multimodal import VideoClip
+
+with VideoClip.from_frames(table, ordered_frames) as clip:
+    url = clip.to_presigned_url(timedelta(minutes=15))
+    # The consumer must finish reading the URL before leaving this block.
+```
+
+`MultimodalTable.video_clip(ordered_frames)` is the equivalent table method.
+For a complete MP4 BLOB use
+`VideoClip.from_blob(table, blob, start_frame=0, frame_count=120)`.
+`clip.plan()` inspects the MP4 index and the initial sample headers without
+writing objects or decoding frames. The plan reports the byte offset, byte
+length, output frame count and native dimensions.
+
+The OSS implementation uploads a small MP4 header and copies encoded packets
+with UploadPartCopy. An entire payload can be copied verbatim. Subranges
+require a single unfragmented constant-rate AVC or HEVC video track, a
+decodable IDR start and contiguous samples. A cut that would add or omit
+frames raises `VideoClipError`. No re-encoding or automatic resizing occurs.
+
+The default placement is a unique `_videourl_*.mp4` object beside the source.
+Use `staging_prefix="oss://my-bucket/tmp/video/"` to choose another private
+same-region prefix. Credentials must allow source reads, target writes, reads
+and deletion. The signed HTTPS endpoint is public by default. Set
+`internal=True` when the consumer has OSS intranet access.
+Context exit or `clip.close()` removes the temporary objects. URL expiration
+alone does not remove them. Configure an expiration rule for abandoned copies.
+Do not log or persist signed URLs.
+
 ### Read with PyTorch DataLoader
 
 Install the PyTorch extra, then convert the multimodal scan directly. Unlike a

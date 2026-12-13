@@ -106,6 +106,10 @@ class ResolvingFileIO(FileIO):
         return self._get_fileio(descriptor.uri).create_blob_presigned_url(
             table_root, descriptor, validity)
 
+    def _presign_video_clip(self, clip, validity, **options):
+        return self._get_fileio(clip.first_frame.uri)._presign_video_clip(
+            clip, validity, **options)
+
     def get_file_size(self, path: str) -> int:
         return self._get_fileio(path).get_file_size(path)
 

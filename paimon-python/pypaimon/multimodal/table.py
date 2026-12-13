@@ -704,6 +704,11 @@ class MultimodalTable:
             raise KeyError("Row IDs not found: %s" % list(dict.fromkeys(missing)))
         return batch.take(positions).select(columns)
 
+    def video_clip(self, frames):
+        """Bind ordered video-frame descriptors to this table for clip URLs."""
+        from pypaimon.multimodal.video_clip import VideoClip
+        return VideoClip.from_frames(self, frames)
+
     def blobs(self, *, column: Optional[str] = None, key_column: Optional[str] = None):
         from pypaimon.multimodal.blob_store import BlobStore
         return BlobStore(self, column=column, key_column=key_column)

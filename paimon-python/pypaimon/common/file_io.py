@@ -570,6 +570,11 @@ class FileIO(ABC):
             "{} does not support creating blob presigned URLs.".format(
                 type(self).__name__))
 
+    def _presign_video_clip(self, clip, validity, **options):
+        """Return (URL, cleanup callback, copy plan) for a frame-bounded MP4."""
+        raise NotImplementedError(
+            "{} does not support video clip URLs.".format(type(self).__name__))
+
     def read_overwritten_file_utf8(self, path: str) -> Optional[str]:
         retry_number = 0
         exception = None
