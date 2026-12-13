@@ -50,31 +50,56 @@ class S3FileIOAtomicWriteTest {
 
     private static final String TABLE_PATH = "s3a://bucket/warehouse/table/";
 
-    @ParameterizedTest
-    @ValueSource(strings = {"snapshot/snapshot-42", "schema/schema-7"})
-    void testAtomicWritePreservesFirstMetadataFile(String key) throws IOException {
-        Path path = new Path(TABLE_PATH + key);
+    @Test
+    void testSnapshotWritePreservesFirstWriter() throws IOException {
+        Path path = new Path(TABLE_PATH + "snapshot/snapshot-42");
         ConditionalFileSystem fs = new ConditionalFileSystem(path);
         String first = "{\"writer\":\"first\"}";
         String second = "{\"writer\":\"second\"}";
 
-        assertThat(fileIO(fs).tryToWriteAtomic(path, first)).isTrue();
-        assertThat(fileIO(fs).tryToWriteAtomic(path, second)).isFalse();
+        assertThat(fileIO(fs).tryToWriteSnapshot(path, first)).isTrue();
+        assertThat(fileIO(fs).tryToWriteSnapshot(path, second)).isFalse();
         assertThat(fs.content).isEqualTo(first);
     }
 
-    @Test
-    void testAtomicWriteFallsBackWhenConditionalCreateIsUnavailable(@TempDir java.nio.file.Path dir)
-            throws IOException {
-        java.nio.file.Path target = dir.resolve("schema-7");
-        try (FileSystem fs = FileSystem.newInstanceLocal(new Configuration())) {
-            assertThat(fileIO(fs).tryToWriteAtomic(new Path(target.toUri()), "schema")).isTrue();
-        }
-        assertThat(new String(Files.readAllBytes(target), UTF_8)).isEqualTo("schema");
+    @ParameterizedTest
+    @ValueSource(strings = {"schema/schema-0", "schema/schema-1"})
+    void testAtomicWriteStagesSchemaBeforeRename(String key) throws IOException {
+        Path path = new Path(TABLE_PATH + key);
+        ConditionalFileSystem fs = new ConditionalFileSystem(path);
+
+        assertThat(fileIO(fs).tryToWriteAtomic(path, "schema")).isTrue();
+        assertThat(fs.temporaryPath).isNotNull();
+        assertThat(fs.content).isEqualTo("schema");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"schema/schema-0", "schema/schema-1"})
+    void testAtomicWriteLeavesSchemaUnpublishedAfterTemporaryUploadFails(String key) {
+        Path path = new Path(TABLE_PATH + key);
+        ConditionalFileSystem fs = new ConditionalFileSystem(path);
+        IOException failure = new IOException("Temporary upload failed");
+        fs.temporaryUploadFailure = failure;
+
+        assertThatThrownBy(() -> fileIO(fs).tryToWriteAtomic(path, "schema")).isSameAs(failure);
+        assertThat(fs.temporaryPath).isNotNull();
+        assertThat(fs.temporaryContent).isNull();
+        assertThat(fs.content).isNull();
     }
 
     @Test
-    void testAtomicWritePropagatesConditionalRequestConflict() {
+    void testSnapshotWriteFallsBackWhenConditionalCreateIsUnavailable(
+            @TempDir java.nio.file.Path dir) throws IOException {
+        java.nio.file.Path target = dir.resolve("snapshot-42");
+        try (FileSystem fs = FileSystem.newInstanceLocal(new Configuration())) {
+            assertThat(fileIO(fs).tryToWriteSnapshot(new Path(target.toUri()), "snapshot"))
+                    .isTrue();
+        }
+        assertThat(new String(Files.readAllBytes(target), UTF_8)).isEqualTo("snapshot");
+    }
+
+    @Test
+    void testSnapshotWritePropagatesConditionalRequestConflict() {
         Path path = new Path(TABLE_PATH + "snapshot/snapshot-42");
         ConditionalFileSystem fs = new ConditionalFileSystem(path);
         IOException failure =
@@ -82,18 +107,18 @@ class S3FileIOAtomicWriteTest {
                         "Conditional write failed", s3Error(409, "ConditionalRequestConflict"));
         fs.closeFailure = failure;
 
-        assertThatThrownBy(() -> fileIO(fs).tryToWriteAtomic(path, "snapshot")).isSameAs(failure);
+        assertThatThrownBy(() -> fileIO(fs).tryToWriteSnapshot(path, "snapshot")).isSameAs(failure);
         assertThat(fs.content).isNull();
     }
 
     @Test
-    void testAtomicWriteAbortsAfterPartialWriteFailure() {
+    void testSnapshotWriteAbortsAfterPartialWriteFailure() {
         Path path = new Path(TABLE_PATH + "snapshot/snapshot-42");
         ConditionalFileSystem fs = new ConditionalFileSystem(path);
         IOException failure = new IOException("Buffer write failed");
         fs.writeFailure = failure;
 
-        assertThatThrownBy(() -> fileIO(fs).tryToWriteAtomic(path, "snapshot")).isSameAs(failure);
+        assertThatThrownBy(() -> fileIO(fs).tryToWriteSnapshot(path, "snapshot")).isSameAs(failure);
         assertThat(fs.aborted).isTrue();
         assertThat(fs.content).isNull();
     }
@@ -118,6 +143,9 @@ class S3FileIOAtomicWriteTest {
 
         private final org.apache.hadoop.fs.Path finalPath;
         private String content;
+        private org.apache.hadoop.fs.Path temporaryPath;
+        private String temporaryContent;
+        private IOException temporaryUploadFailure;
         private IOException writeFailure;
         private IOException closeFailure;
         private boolean aborted;
@@ -146,12 +174,37 @@ class S3FileIOAtomicWriteTest {
 
         @Override
         public FSDataOutputStream create(org.apache.hadoop.fs.Path path, boolean overwrite) {
-            throw new AssertionError(
-                    "Expected conditional creation of " + finalPath + ", got create(" + path + ")");
+            assertThat(path.getParent()).isEqualTo(finalPath.getParent());
+            assertThat(path.getName()).startsWith("." + finalPath.getName() + ".");
+            assertThat(overwrite).isFalse();
+            temporaryPath = path;
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            return new FSDataOutputStream(buffer, null) {
+                @Override
+                public void close() throws IOException {
+                    temporaryContent = new String(buffer.toByteArray(), UTF_8);
+                    if (temporaryUploadFailure != null) {
+                        throw temporaryUploadFailure;
+                    }
+                }
+            };
+        }
+
+        @Override
+        public boolean rename(org.apache.hadoop.fs.Path src, org.apache.hadoop.fs.Path dst) {
+            assertThat(src).isEqualTo(temporaryPath);
+            assertThat(dst).isEqualTo(finalPath);
+            assertThat(temporaryContent).isNotNull();
+            assertThat(content).isNull();
+            content = temporaryContent;
+            temporaryContent = null;
+            return true;
         }
 
         @Override
         public boolean delete(org.apache.hadoop.fs.Path path, boolean recursive) {
+            assertThat(path).isEqualTo(temporaryPath);
+            temporaryContent = null;
             return true;
         }
 

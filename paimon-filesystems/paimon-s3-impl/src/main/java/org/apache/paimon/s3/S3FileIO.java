@@ -95,11 +95,11 @@ public class S3FileIO extends HadoopCompliantFileIO {
     }
 
     @Override
-    public boolean tryToWriteAtomic(Path path, String content) throws IOException {
+    public boolean tryToWriteSnapshot(Path path, String content) throws IOException {
         org.apache.hadoop.fs.Path target = path(path);
         FileSystem fs = getFileSystem(target);
         if (!fs.hasPathCapability(target, FS_OPTION_CREATE_CONDITIONAL_OVERWRITE)) {
-            return super.tryToWriteAtomic(path, content);
+            return tryToWriteAtomic(path, content);
         }
 
         byte[] bytes = content.getBytes(UTF_8);

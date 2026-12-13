@@ -191,6 +191,11 @@ public class RESTTokenFileIO implements FileIO {
     }
 
     @Override
+    public boolean tryToWriteSnapshot(Path path, String content) throws IOException {
+        return fileIO().tryToWriteSnapshot(path, content);
+    }
+
+    @Override
     public String createBlobPresignedUrl(
             Path tableRoot, BlobDescriptor descriptor, Duration validity) throws IOException {
         if (!path.equals(tableRoot)) {
