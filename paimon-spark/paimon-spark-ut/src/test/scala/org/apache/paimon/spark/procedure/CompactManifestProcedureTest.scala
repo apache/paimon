@@ -210,6 +210,29 @@ class CompactManifestProcedureTest extends PaimonSparkTestBase with StreamTest {
     assert(table.snapshotManager().latestSnapshotId() == snapshot)
   }
 
+  test("Paimon Procedure: skip distributed compaction of full ADD-only manifests") {
+    spark.sql("""
+                |CREATE TABLE T (id INT) USING paimon
+                |TBLPROPERTIES ('primary-key'='id', 'bucket'='8', 'write-only'='true',
+                |'manifest.target-file-size'='1 kb', 'file.format'='avro')
+                |""".stripMargin)
+    spark.sql("INSERT INTO T SELECT CAST(id AS INT) FROM range(128)")
+    spark.sql("INSERT OVERWRITE T SELECT CAST(id AS INT) FROM range(128)")
+    val compact =
+      "CALL sys.compact_manifest(table => 'T', distributed => true, options => 'parallelism=8')"
+    spark.sql(compact)
+    val table = loadTable("T")
+    val snapshot = table.snapshotManager().latestSnapshotId()
+    val manifests = spark.sql("SELECT * FROM `T$manifests`").collect().toSeq
+    assert(manifests.size > 1)
+    assert(
+      manifests.forall(
+        row => row.getAs[Long]("file_size") >= 1024 && row.getAs[Long]("num_deleted_files") == 0))
+    spark.sql(compact)
+    assert(table.snapshotManager().latestSnapshotId() == snapshot)
+    checkAnswer(spark.sql("SELECT * FROM `T$manifests`"), manifests)
+  }
+
   test("Paimon Procedure: format tables report an explicit unsupported table type") {
     // The filesystem test catalog cannot create FormatTables. Exercise the procedure with
     // the same loaded table type a supporting catalog would return.

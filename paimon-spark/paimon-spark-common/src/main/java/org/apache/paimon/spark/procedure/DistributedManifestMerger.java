@@ -68,9 +68,13 @@ public final class DistributedManifestMerger {
             throw new IllegalArgumentException("Manifest merge parallelism must be positive");
         }
         validateTable(table);
-        // A single ADD-only manifest cannot be consolidated. Preserve its identity so the
-        // normal commit path can detect the no-op without launching a Spark job.
-        if (inputs.size() <= 1 && inputs.stream().allMatch(meta -> meta.numDeletedFiles() == 0)) {
+        // Preserve the original manifests when there is nothing to consolidate or delete.
+        long targetSize = table.coreOptions().manifestTargetSize().getBytes();
+        if (inputs.stream()
+                .allMatch(
+                        meta ->
+                                meta.numDeletedFiles() == 0
+                                        && (inputs.size() <= 1 || meta.fileSize() >= targetSize))) {
             return inputs;
         }
         try {

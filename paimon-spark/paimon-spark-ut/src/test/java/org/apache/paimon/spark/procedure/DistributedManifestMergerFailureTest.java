@@ -71,30 +71,36 @@ class DistributedManifestMergerFailureTest {
     @TempDir java.nio.file.Path temp;
 
     @Test
-    void skipsSingleAddOnlyManifestBeforeAccessingSpark() {
+    void skipsCleanManifestsBeforeAccessingSpark() {
         FileStoreTable table = mock(FileStoreTable.class);
         when(table.bucketMode()).thenReturn(BucketMode.HASH_FIXED);
         when(table.coreOptions()).thenReturn(new CoreOptions(new Options()));
-        List<ManifestFileMeta> inputs =
-                Collections.singletonList(
-                        new ManifestFileMeta(
-                                "m",
-                                1,
-                                1,
-                                0,
-                                SimpleStats.EMPTY_STATS,
-                                0,
-                                0,
-                                0,
-                                0,
-                                0,
-                                null,
-                                null,
-                                2,
-                                Collections.emptyList()));
-        assertThat(DistributedManifestMerger.merge(null, table, inputs, 8)).isSameAs(inputs);
+        long targetSize = table.coreOptions().manifestTargetSize().getBytes();
+        List<ManifestFileMeta> small = Collections.singletonList(cleanManifest("m", 1));
+        List<ManifestFileMeta> full =
+                Arrays.asList(cleanManifest("a", targetSize), cleanManifest("b", targetSize + 1));
+        assertThat(DistributedManifestMerger.merge(null, table, small, 8)).isSameAs(small);
+        assertThat(DistributedManifestMerger.merge(null, table, full, 8)).isSameAs(full);
         assertThat(DistributedManifestMerger.merge(null, table, Collections.emptyList(), 8))
                 .isEmpty();
+    }
+
+    private ManifestFileMeta cleanManifest(String name, long size) {
+        return new ManifestFileMeta(
+                name,
+                size,
+                1,
+                0,
+                SimpleStats.EMPTY_STATS,
+                0,
+                0,
+                0,
+                0,
+                0,
+                null,
+                null,
+                2,
+                Collections.emptyList());
     }
 
     @Test
@@ -160,22 +166,7 @@ class DistributedManifestMergerFailureTest {
                                 }
                             };
                         });
-        ManifestFileMeta meta =
-                new ManifestFileMeta(
-                        "m",
-                        1,
-                        1,
-                        0,
-                        SimpleStats.EMPTY_STATS,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        null,
-                        null,
-                        2,
-                        Collections.emptyList());
+        ManifestFileMeta meta = cleanManifest("m", 1);
         byte[] description = new ManifestFileMetaSerializer().serializeToBytes(meta);
         try (DistributedManifestMerger.ManifestReadIterator iterator =
                 new DistributedManifestMerger.ManifestReadIterator(
