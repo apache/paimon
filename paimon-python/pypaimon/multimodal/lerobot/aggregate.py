@@ -120,7 +120,7 @@ def _recover_incomplete_append(connection, table_name):
     managed = connection.catalog.supports_version_management()
     if managed:
         current = datasets.snapshot_manager().get_latest_snapshot()
-        if current and (current.properties or {}).get(recovery.PENDING):
+        if recovery.pending(current):
             return recovery.restore(connection.catalog, components, current)
         recovery.cleanup_published(connection.catalog, components)
     source_rows = _read_arrow(datasets, ["id", "info"]).sort_by("id").to_pylist()
@@ -685,7 +685,8 @@ def _read_append_target(connection, table, options, tag_name):
     identifiers = _companion_table_identifiers(frames)
     tables = {name: connection.catalog.get_table(identifier)
               for name, identifier in identifiers.items()}
-    if connection.catalog.supports_version_management() and recovery.pending(tables["datasets"]):
+    if connection.catalog.supports_version_management() and recovery.pending(
+            tables["datasets"].snapshot_manager().get_latest_snapshot()):
         raise RuntimeError("LeRobot append is pending. Call recover_lerobot_append before retrying.")
     datasets_schema = _target_schema(tables["datasets"])
     if _READ_CONTROL_STATS_COLUMN in datasets_schema.names:

@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import sys
 from unittest.mock import patch
 
@@ -51,15 +52,29 @@ def test_lost_publication_response(tmp_path, native_rest_catalog, published):
 
     with patch.object(aggregate, "_append_arrow", interrupt), pytest.raises(TimeoutError):
         conn.append_to_lerobot("robot", incoming)
+
+    def marker(table):
+        props = recovery._latest(table).properties
+        assert [k for k in props if k.startswith("paimon.lerobot.append")] == ["paimon.lerobot.append"]
+        return json.loads(props["paimon.lerobot.append"])
+
+    state = marker(tables["datasets"])
+    assert state["status"] == ("published" if published else "pending")
+    for name in ("frames", "episodes"):
+        assert marker(tables[name]) == {"status": "written", "id": state["id"]}
     if not published:
         for name in ("frames", "episodes"):
             table = tables[name]
             table.file_io.delete(table.snapshot_manager().get_snapshot_path(before[name]), recursive=False)
     else:
-        recorded = recovery._property(tables["datasets"], recovery._PUBLICATION)["snapshots"]
+        recorded = state["snapshots"]
         for name in ("frames", "episodes"):
             assert recorded[name] == recovery._identity(recovery._latest(tables[name]))
     conn.recover_lerobot_append("robot")
+    if not published:
+        assert not recovery._state(recovery._latest(tables["datasets"]))
+        for name in ("frames", "episodes"):
+            assert marker(tables[name]) == {"status": "restored", "id": state["id"]}
     assert rows(conn, "robot_frames").num_rows == (12 if published else 5)
     assert rows(conn, "robot_episodes").num_rows == (4 if published else 2)
     assert rows(conn, "robot_datasets").num_rows == (2 if published else 1)
@@ -76,7 +91,7 @@ def test_retry_after_second_rollback_fails(tmp_path, native_rest_catalog, legacy
         conn.append_to_lerobot("robot", incoming)
     if legacy:
         # Model an old writer with no pending marker or tags.
-        recovery._cleanup(conn.catalog, tables, recovery.pending(tables["datasets"]))
+        recovery._cleanup(conn.catalog, tables, recovery.pending(recovery._latest(tables["datasets"])))
         recovery._record(tables["datasets"], {}, recovery._latest(tables["datasets"]))
     cls = type(tables["episodes"])
     rollback = cls.rollback_to
@@ -111,11 +126,11 @@ def test_delayed_rest_commit(tmp_path, native_rest_catalog, component, wins):
 
     def defer(catalog, *args):
         identifier, _, _, snapshot, _ = args
-        is_index = recovery._OWNER in (snapshot.properties or {}) and not snapshot.delta_record_count
+        is_index = recovery._state(snapshot).get("status") == "written" and not snapshot.delta_record_count
         if identifier.get_full_name() == name and (is_index if component == "index" else snapshot.delta_record_count):
             delayed.append((catalog, *args))
             raise TimeoutError("lost commit response")
-        if wins and delayed and recovery.PENDING in (snapshot.properties or {}):
+        if wins and delayed and recovery.pending(snapshot):
             if component != "datasets" or snapshot.id == delayed[0][4].id:
                 assert original(*delayed[0])
         return original(catalog, *args)

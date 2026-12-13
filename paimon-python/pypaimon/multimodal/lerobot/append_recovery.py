@@ -22,10 +22,7 @@ from contextlib import closing
 
 from pypaimon.multimodal.lerobot.metadata import _create_tag, _tag_snapshot
 
-PENDING = "paimon.lerobot.append.pending"
-_PUBLICATION = "paimon.lerobot.append.published"
-_OWNER = "paimon.lerobot.append.id"
-_FENCED = "paimon.lerobot.append.restored"
+_APPEND = "paimon.lerobot.append"
 _COMPONENTS = ("frames", "episodes")
 
 
@@ -39,14 +36,23 @@ def _latest(table):
     return table.snapshot_manager().get_latest_snapshot()
 
 
-def _property(table, key):
-    latest = _latest(table)
-    value = (latest.properties or {}).get(key) if latest else None
-    return json.loads(value) if value else None
+def _properties(state):
+    return {_APPEND: json.dumps(state)}
 
 
-def pending(datasets):
-    return _property(datasets, PENDING)
+def _state(snapshot):
+    props = (snapshot.properties or {}) if snapshot else {}
+    if _APPEND not in props:
+        return {}
+    state = json.loads(props[_APPEND])
+    if state["status"] not in ("pending", "published", "written", "restored") or not state["id"]:
+        raise RuntimeError("Invalid LeRobot append state.")
+    return state
+
+
+def pending(snapshot):
+    state = _state(snapshot)
+    return state if state.get("status") == "pending" else None
 
 
 def _tag(state):
@@ -83,28 +89,29 @@ def _cleanup(catalog, components, state):
 
 
 def cleanup_published(catalog, components):
-    state = _property(components["datasets"], _PUBLICATION)
-    if state:
+    state = _state(_latest(components["datasets"]))
+    if state.get("status") == "published":
         _cleanup(catalog, components, state)
 
 
 def begin(catalog, components, ranges):
     cleanup_published(catalog, components)
     snapshots = {name: _latest(components[name]) for name in _COMPONENTS}
-    state = {"id": str(uuid.uuid4()), "base": {k: _identity(v) for k, v in snapshots.items()}}
+    state = {"status": "pending", "id": str(uuid.uuid4()),
+             "base": {k: _identity(v) for k, v in snapshots.items()}}
     if snapshots["frames"].next_row_id != ranges[-1][4] or snapshots["episodes"].next_row_id != ranges[-1][2]:
         raise RuntimeError("LeRobot components changed during preparation.")
-    _record(components["datasets"], {PENDING: json.dumps(state)}, _latest(components["datasets"]))
+    _record(components["datasets"], _properties(state), _latest(components["datasets"]))
     _pin(catalog, components, state)
     return state
 
 
 def commit_properties(state):
-    return {_OWNER: state["id"]}
+    return _properties({"status": "written", "id": state["id"]})
 
 
 def publication(catalog, components, state, plans, frames_snapshot, episodes_snapshot):
-    if pending(components["datasets"]) != state:
+    if pending(_latest(components["datasets"])) != state:
         raise RuntimeError("LeRobot Dataset changed during append.")
     result = {}
     for name, committed, field in (("frames", frames_snapshot, "total_frames"),
@@ -115,10 +122,10 @@ def publication(catalog, components, state, plans, frames_snapshot, episodes_sna
         if (_identity(base) != state["base"][name] or committed != base.id + 1
                 or latest.id != committed + (2 if name == "frames" else 0)
                 or latest.next_row_id != base.next_row_id + sum(plan["info"][field] for plan in plans)
-                or (latest.properties or {}).get(_OWNER) != state["id"]):
+                or _state(latest) != {"status": "written", "id": state["id"]}):
             raise RuntimeError("LeRobot %s commit does not match the planned append." % name)
         result[name] = _identity(latest)
-    return {_PUBLICATION: json.dumps(dict(state, snapshots=result))}
+    return _properties(dict(state, status="published", snapshots=result))
 
 
 def _check_rollback(catalog, table, base_id):
@@ -136,20 +143,23 @@ def _check_rollback(catalog, table, base_id):
 
 def restore(catalog, components, current):
     datasets = components["datasets"]
-    state = json.loads(current.properties[PENDING])
+    state = pending(current)
+    if not state:
+        raise RuntimeError("Missing pending LeRobot append.")
     # Compete for the same snapshot as a delayed Dataset commit.
     try:
-        _record(datasets, current.properties, current)
+        _record(datasets, _properties(state), current)
     except Exception:
-        if pending(datasets) == state:
+        if pending(_latest(datasets)) == state:
             raise
         return _check_publication(catalog, components, state)
     # Validate both targets before changing either table. A retry can skip a completed rollback.
     targets = {}
+    restored = {"status": "restored", "id": state["id"]}
     for name in _COMPONENTS:
         table = components[name]
         latest = _latest(table)
-        if (latest.properties or {}).get(_FENCED) == state["id"] or _identity(latest) == state["base"][name]:
+        if _state(latest) == restored or _identity(latest) == state["base"][name]:
             continue
         if "legacy" in state:
             owned = _identity(latest) == state["legacy"][name]
@@ -157,7 +167,7 @@ def restore(catalog, components, current):
             base_id = state["base"][name][0]
             manager = table.snapshot_manager()
             owned = latest.id > base_id and all(
-                snapshot and (snapshot.properties or {}).get(_OWNER) == state["id"]
+                _state(snapshot) == {"status": "written", "id": state["id"]}
                 for snapshot in (manager.get_snapshot_by_id(i) for i in range(base_id + 1, latest.id + 1)))
         if not owned:
             raise RuntimeError("LeRobot recovery stopped at an independent %s write." % name)
@@ -175,29 +185,30 @@ def restore(catalog, components, current):
         if name in targets:
             table.rollback_to(_tag(state))
         latest = _latest(table)
-        if (latest.properties or {}).get(_FENCED) == state["id"]:
+        if _state(latest) == restored:
             continue
         if _identity(latest) != state["base"][name]:
             raise RuntimeError("LeRobot %s changed during recovery. Retry recovery." % name)
         # Rollback restores the old UUID. Advance it before admitting another append.
-        _record(table, {_FENCED: state["id"]}, latest)
+        _record(table, _properties(restored), latest)
     _cleanup(catalog, components, state)
     _record(datasets, {}, _latest(datasets))
     return list(targets)
 
 
 def _check_publication(catalog, components, state):
-    published = _property(components["datasets"], _PUBLICATION)
-    if not published or published["id"] != state["id"]:
+    published = _state(_latest(components["datasets"]))
+    if published.get("status") != "published" or published["id"] != state["id"]:
         raise RuntimeError("LeRobot Dataset changed during recovery.")
     _cleanup(catalog, components, published)
     return []
 
 
 def restore_legacy(catalog, components, sources, ranges, current):
-    state = {"id": str(uuid.uuid4()), "base": _legacy_targets(catalog, components, sources, ranges),
+    state = {"status": "pending", "id": str(uuid.uuid4()),
+             "base": _legacy_targets(catalog, components, sources, ranges),
              "legacy": {name: _identity(_latest(components[name])) for name in _COMPONENTS}}
-    _record(components["datasets"], {PENDING: json.dumps(state)}, current)
+    _record(components["datasets"], _properties(state), current)
     _pin(catalog, components, state)
     return restore(catalog, components, _latest(components["datasets"]))
 
@@ -207,7 +218,7 @@ def _legacy_targets(catalog, components, sources, ranges):
     from collections import Counter
 
     datasets = components["datasets"].snapshot_manager().get_latest_snapshot()
-    if _PUBLICATION in (datasets.properties or {}):
+    if _state(datasets).get("status") == "published":
         raise RuntimeError("LeRobot append is missing snapshot tags after a tagged publication.")
     targets = {}
     additions = {}
