@@ -451,6 +451,26 @@ public class FlinkCatalogMaterializedTableTest {
         assertThat(catalog.getTable(otherPath).getOptions()).doesNotContainKey("k");
     }
 
+    @Test
+    void testAlterDoesNotTakeMaterializedTableFromCatalogCache() throws Exception {
+        Catalog catalog = createCatalog();
+        catalog.createTable(TABLE_PATH, materializedTable(), false);
+        // the catalog has the table in its cache
+        assertThat(catalog.tableExists(TABLE_PATH)).isTrue();
+
+        alterInOtherSession(TABLE_PATH, SchemaChange.setOption("k", "other"));
+        alterCalls.clear();
+
+        // The statement declares the option as the other session stored it. The catalog compares
+        // it with the stored table and not with its cached copy, so there is nothing to change.
+        catalog.alterTable(
+                TABLE_PATH,
+                materializedTable().copy(Collections.singletonMap("k", "other")),
+                Arrays.asList(TableChange.reset("path"), TableChange.set("k", "other")),
+                false);
+        assertThat(alterCalls).isEmpty();
+    }
+
     private Catalog createCatalog() throws Exception {
         Options options = new Options();
         options.setString("warehouse", warehouse.toString());
