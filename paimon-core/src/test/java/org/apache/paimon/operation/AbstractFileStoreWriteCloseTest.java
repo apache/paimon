@@ -144,7 +144,7 @@ public class AbstractFileStoreWriteCloseTest {
                         };
         Field blobMetricField = BaseAppendFileStoreWrite.class.getDeclaredField("blobFetchMetrics");
         blobMetricField.setAccessible(true);
-        blobMetricField.set(write, new BlobFetchMetrics(metricRegistry, "test"));
+        blobMetricField.set(write, new BlobFetchMetrics(metricRegistry, write.tableIdentifier));
 
         assertThatThrownBy(write::close).hasMessage("close failed in bucket-0");
         assertThat(blobMetricClosed).isTrue();

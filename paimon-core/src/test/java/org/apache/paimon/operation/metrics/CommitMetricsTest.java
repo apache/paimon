@@ -18,6 +18,7 @@
 
 package org.apache.paimon.operation.metrics;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.metrics.Gauge;
@@ -38,7 +39,7 @@ import static org.assertj.core.api.Assertions.offset;
 /** Tests for {@link CommitMetrics}. */
 public class CommitMetricsTest {
 
-    private static final String TABLE_NAME = "myTable";
+    private static final Identifier TABLE_IDENTIFIER = Identifier.create("myDatabase", "myTable");
 
     /** Tests that the metrics are updated properly. */
     @SuppressWarnings("unchecked")
@@ -103,6 +104,8 @@ public class CommitMetricsTest {
         Gauge<Long> lastCommittedSnapshotId =
                 (Gauge<Long>)
                         registeredGenericMetrics.get(CommitMetrics.LAST_COMMITTED_SNAPSHOT_ID);
+        Gauge<Long> lastCommittedSchemaId =
+                (Gauge<Long>) registeredGenericMetrics.get(CommitMetrics.LAST_COMMITTED_SCHEMA_ID);
 
         assertThat(lastCommitDuration.getValue()).isEqualTo(0);
         assertThat(commitDuration.getCount()).isEqualTo(0);
@@ -122,6 +125,7 @@ public class CommitMetricsTest {
         assertThat(lastDeltaRecordsCompacted.getValue()).isEqualTo(0);
         assertThat(lastChangelogRecordsCompacted.getValue()).isEqualTo(0);
         assertThat(lastCommittedSnapshotId.getValue()).isEqualTo(-1);
+        assertThat(lastCommittedSchemaId.getValue()).isEqualTo(-1);
 
         // report once
         reportOnce(commitMetrics);
@@ -151,6 +155,7 @@ public class CommitMetricsTest {
         assertThat(lastDeltaRecordsCompacted.getValue()).isEqualTo(613);
         assertThat(lastChangelogRecordsCompacted.getValue()).isEqualTo(512);
         assertThat(lastCommittedSnapshotId.getValue()).isEqualTo(42);
+        assertThat(lastCommittedSchemaId.getValue()).isEqualTo(0);
 
         // report again
         reportAgain(commitMetrics);
@@ -180,6 +185,7 @@ public class CommitMetricsTest {
         assertThat(lastDeltaRecordsCompacted.getValue()).isEqualTo(506);
         assertThat(lastChangelogRecordsCompacted.getValue()).isEqualTo(601);
         assertThat(lastCommittedSnapshotId.getValue()).isEqualTo(99);
+        assertThat(lastCommittedSchemaId.getValue()).isEqualTo(3);
     }
 
     private void reportOnce(CommitMetrics commitMetrics) {
@@ -207,7 +213,8 @@ public class CommitMetricsTest {
                         200,
                         2,
                         1,
-                        42L);
+                        42L,
+                        0L);
 
         commitMetrics.reportCommit(commitStats);
     }
@@ -237,12 +244,13 @@ public class CommitMetricsTest {
                         500,
                         1,
                         2,
-                        99L);
+                        99L,
+                        3L);
 
         commitMetrics.reportCommit(commitStats);
     }
 
     private CommitMetrics getCommitMetrics() {
-        return new CommitMetrics(new TestMetricRegistry(), TABLE_NAME);
+        return new CommitMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER);
     }
 }

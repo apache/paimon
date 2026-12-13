@@ -43,6 +43,7 @@ from pypaimon.manifest.schema.manifest_entry import (MANIFEST_ENTRY_SCHEMA,
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType
+from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import (GenericRow,
                                             GenericRowDeserializer,
                                             GenericRowSerializer)
@@ -376,6 +377,8 @@ class ManifestFileManager:
         elif not file_dict['_VALUE_STATS_COLS']:
             fields = []
         else:
+            if isinstance(file_schema, TableSchema) and file_schema.primary_keys:
+                schema_fields = file_schema.data_file_fields(None)
             data_field_dict = {f.name: f for f in schema_fields}
             fields = [data_field_dict[col] for col in file_dict['_VALUE_STATS_COLS']]
         return fields

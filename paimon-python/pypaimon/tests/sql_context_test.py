@@ -21,6 +21,9 @@ import unittest
 import pyarrow as pa
 import pytest
 
+from pypaimon import CatalogFactory
+from pypaimon.schema.schema_change import SchemaChange
+
 SQLContext = pytest.importorskip('pypaimon_rust.datafusion').SQLContext
 
 pytestmark = pytest.mark.native_plan
@@ -92,6 +95,125 @@ class SQLContextTest(unittest.TestCase):
         batches = ctx.sql("SELECT count(*) AS cnt FROM default.sql_test_table")
         table = pa.Table.from_batches(batches)
         self.assertEqual(table.column("cnt").to_pylist(), [3])
+
+
+def _create_sequence_field_table(tmp_path, sequence_fields, other_column="other_ts", sequence_column="ts"):
+    options = {"warehouse": str(tmp_path)}
+    catalog = CatalogFactory.create(options)
+    catalog.create_database("db", False)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", options)
+    ctx.sql(
+        f'CREATE TABLE paimon.db.t (id INT, t0 INT, "{sequence_column}" INT, "{other_column}" INT, amount INT, '
+        "PRIMARY KEY (id)) "
+        f"WITH ('bucket'='1', 'merge-engine'='partial-update', 'sequence.field'='{sequence_fields}')"
+    )
+    ctx.sql("INSERT INTO paimon.db.t VALUES (1, 5, 10, 1, 100)")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (1, 5, 9, 99, 900)")
+    return catalog, options
+
+
+def _read_sequence_field_table(options, column):
+    reopened = SQLContext()
+    reopened.register_catalog("paimon", options)
+    batches = reopened.sql(f"SELECT {column}, amount FROM paimon.db.t")
+    return pa.Table.from_batches(batches).to_pylist()
+
+
+@pytest.mark.parametrize("sequence_fields,reuse_old_name", [
+    ("t0, ts", False), ("t0, ts", True), ("t0,ts", True),
+])
+def test_rename_sequence_field(tmp_path, sequence_fields, reuse_old_name):
+    catalog, options = _create_sequence_field_table(tmp_path, sequence_fields)
+    changes = [SchemaChange.rename_column("ts", "stamp")]
+    if reuse_old_name:
+        changes.append(SchemaChange.rename_column("other_ts", "ts"))
+    catalog.alter_table("db.t", changes)
+    assert _read_sequence_field_table(options, "stamp") == [{"stamp": 10, "amount": 100}]
+
+
+def test_rename_trailing_empty_sequence_field(tmp_path):
+    catalog, options = _create_sequence_field_table(tmp_path, "t0,", sequence_column="")
+    catalog.alter_table("db.t", [SchemaChange.rename_column("", "stamp")])
+    assert _read_sequence_field_table(options, "stamp") == [{"stamp": 10, "amount": 100}]
+    assert catalog.get_table("db.t").table_schema.options["sequence.field"] == "t0,stamp"
+
+
+def test_rename_sequence_field_to_trailing_empty_name(tmp_path):
+    catalog, options = _create_sequence_field_table(tmp_path, "t0, ts")
+    catalog.alter_table("db.t", [
+        SchemaChange.rename_column("ts", " ts"),
+        SchemaChange.rename_column(" ts", ""),
+    ])
+    assert _read_sequence_field_table(options, '""') == [{"": 10, "amount": 100}]
+    assert catalog.get_table("db.t").table_schema.options["sequence.field"] == "t0, "
+
+
+def test_rename_sequence_fields_reuses_temporary_name(tmp_path):
+    catalog, options = _create_sequence_field_table(tmp_path, "t0, ts")
+    catalog.alter_table("db.t", [
+        SchemaChange.rename_column("t0", "temporary"),
+        SchemaChange.rename_column("temporary", "t0"),
+        SchemaChange.rename_column("ts", "temporary"),
+        SchemaChange.rename_column("other_ts", "ts"),
+    ])
+    assert catalog.get_table("db.t").table_schema.options["sequence.field"] == "t0,temporary"
+    assert _read_sequence_field_table(options, "temporary") == [{"temporary": 10, "amount": 100}]
+
+
+@pytest.mark.parametrize("initial_sequence, updated_sequence, expected_sequence, expected_row", [
+    pytest.param("t0, other_ts", "t0, ts", "t0, ts", {"stamp": 9, "amount": 900}, id="changed"),
+    pytest.param("t0, ts", "t0, ts", "t0,stamp", {"stamp": 10, "amount": 100}, id="same-padded-value"),
+])
+def test_rename_sequence_field_and_set_reused_name(
+        tmp_path, initial_sequence, updated_sequence, expected_sequence, expected_row):
+    catalog, options = _create_sequence_field_table(tmp_path, initial_sequence)
+    catalog.alter_table("db.t", [
+        SchemaChange.rename_column("ts", "stamp"),
+        SchemaChange.rename_column("other_ts", "ts"),
+        SchemaChange.set_option("sequence.field", updated_sequence),
+    ])
+    assert _read_sequence_field_table(options, "stamp") == [expected_row]
+    assert catalog.get_table("db.t").table_schema.options["sequence.field"] == expected_sequence
+
+
+def test_rename_non_sequence_column_matching_padded_entry(tmp_path):
+    catalog, options = _create_sequence_field_table(tmp_path, "t0, ts", other_column=" ts")
+    catalog.alter_table("db.t", [SchemaChange.rename_column(" ts", "backup")])
+    assert _read_sequence_field_table(options, "ts") == [{"ts": 10, "amount": 100}]
+
+
+def test_rename_sequence_field_keeps_native_control_character(tmp_path):
+    other_column = "\x1cts"
+    catalog, options = _create_sequence_field_table(tmp_path, f"t0, {other_column}", other_column)
+    catalog.alter_table("db.t", [SchemaChange.rename_column("ts", "stamp")])
+    assert _read_sequence_field_table(options, "stamp") == [{"stamp": 9, "amount": 900}]
+
+
+def test_rename_control_character_column_preserves_python_sequence_order(tmp_path):
+    other_column = "\x1cts"
+    catalog, _ = _create_sequence_field_table(tmp_path, f"t0,{other_column}", other_column)
+    catalog.alter_table("db.t", [
+        SchemaChange.rename_column(other_column, " ts"),
+        SchemaChange.rename_column(" ts", "backup"),
+    ])
+    table = catalog.get_table("db.t").copy({
+        "scan.native-plan.enabled": "false",
+        "read.native.enabled": "false",
+    })
+    read = table.new_read_builder().with_projection(["ts", "amount"])
+    splits = read.new_scan().plan().splits()
+    assert read.new_read().to_arrow(splits).to_pylist() == [{"ts": 10, "amount": 100}]
+
+
+def test_rename_sequence_field_to_native_control_character(tmp_path):
+    catalog, options = _create_sequence_field_table(tmp_path, "t0, ts")
+    new_name = "\x1cstamp"
+    catalog.alter_table("db.t", [
+        SchemaChange.rename_column("ts", " ts"),
+        SchemaChange.rename_column(" ts", new_name),
+    ])
+    assert _read_sequence_field_table(options, f'"{new_name}"') == [{new_name: 10, "amount": 100}]
 
 
 if __name__ == "__main__":

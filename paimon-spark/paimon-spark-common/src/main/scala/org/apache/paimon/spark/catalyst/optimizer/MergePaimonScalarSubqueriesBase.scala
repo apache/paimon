@@ -18,7 +18,11 @@
 
 package org.apache.paimon.spark.catalyst.optimizer
 
+import org.apache.paimon.CoreOptions
+import org.apache.paimon.format.csv.CsvOptions
+import org.apache.paimon.format.json.JsonOptions
 import org.apache.paimon.spark.PaimonScan
+import org.apache.paimon.table.{FallbackReadFileStoreTable, Table}
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, CreateNamedStruct, Expression, ExprId, GetStructField, LeafExpression, Literal, NamedExpression, PredicateHelper, ScalarSubquery, Unevaluable}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
@@ -31,6 +35,7 @@ import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.types.{DataType, StructType}
 
 import scala.collection.mutable.ArrayBuffer
+import scala.util.Try
 
 /**
  * Most codes are copied from [[org.apache.spark.sql.catalyst.optimizer.MergeScalarSubqueries]].
@@ -274,14 +279,40 @@ trait MergePaimonScalarSubqueriesBase extends Rule[LogicalPlan] with PredicateHe
   protected def mergePaimonScan(scan1: PaimonScan, scan2: PaimonScan): Option[PaimonScan] = {
     if (scan1 == scan2) {
       Some(scan2)
-    } else if (scan1 == scan2.copy(requiredSchema = scan1.requiredSchema)) {
-      // Equals except `requiredSchema`
+    } else if (
+      readsSameRowsForAnyColumns(scan1.table) && readsSameRowsForAnyColumns(scan2.table) &&
+      scan1 == scan2.copy(requiredSchema = scan1.requiredSchema)
+    ) {
+      // Equals except `requiredSchema`. The merged scan reads the columns of both.
       val mergedRequiredSchema = StructType(
         (scan2.requiredSchema.fields.toSet ++ scan1.requiredSchema.fields.toSet).toArray)
       Some(scan2.copy(requiredSchema = mergedRequiredSchema))
     } else {
       None
     }
+  }
+
+  /**
+   * Whether a scan returns the same rows whatever columns it reads. Not if the options of the
+   * table, or recursively of the other branch of a `FallbackReadFileStoreTable` (a chain table
+   * nests its delta branch one level deeper), enable query auth, set the CSV mode to
+   * `dropmalformed`, ignore JSON parse errors, or ignore corrupt or lost files. A boolean that does
+   * not parse keeps the scans apart; a CSV mode that does not parse does not.
+   */
+  private def readsSameRowsForAnyColumns(table: Table): Boolean = {
+    val ownOptions = Try {
+      val options = CoreOptions.fromMap(table.options())
+      !options.queryAuthEnabled() &&
+      !Try(options.toConfiguration.get(CsvOptions.MODE)).toOption
+        .contains(CsvOptions.Mode.DROPMALFORMED) &&
+      !options.scanIgnoreCorruptFile() &&
+      !options.scanIgnoreLostFile() &&
+      !options.toConfiguration.get(JsonOptions.JSON_IGNORE_PARSE_ERRORS)
+    }.getOrElse(false)
+    ownOptions && (table match {
+      case t: FallbackReadFileStoreTable => readsSameRowsForAnyColumns(t.other())
+      case _ => true
+    })
   }
 
   private def createProject(attributes: Seq[Attribute], plan: LogicalPlan): Project = {

@@ -18,37 +18,47 @@
 
 package org.apache.paimon.globalindex.rtree;
 
+import org.apache.paimon.geo.BoundingBox;
+import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.GlobalIndexerFactory;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.BBoxIntersects;
+import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.IsNotNull;
 import org.apache.paimon.predicate.IsNull;
 import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypeRoot;
 
 import java.util.List;
+import java.util.stream.Collectors;
 
-import static org.apache.paimon.utils.Preconditions.checkArgument;
-
-/** Factory for an immutable packed R-tree on one GEOMETRY column. */
+/** Factory for the R-tree global index on one GEOMETRY column. */
 public class RTreeGlobalIndexerFactory implements GlobalIndexerFactory {
 
     public static final String IDENTIFIER = "rtree";
 
     /** The predicates whose matches the R-tree can determine from its envelopes and null rows. */
-    public static boolean canEvaluate(Predicate predicate) {
-        if (!(predicate instanceof LeafPredicate)) {
+    public static boolean canEvaluate(List<DataField> indexFields, Predicate predicate) {
+        if (indexFields.size() != 1 || !(predicate instanceof LeafPredicate)) {
             return false;
         }
         LeafPredicate leaf = (LeafPredicate) predicate;
         LeafFunction function = leaf.function();
-        return leaf.fieldRefOptional().isPresent()
-                && (function instanceof BBoxIntersects
+        DataField indexField = indexFields.get(0);
+        return (function instanceof BBoxIntersects
                         || function instanceof IsNull
-                        || function instanceof IsNotNull);
+                        || function instanceof IsNotNull)
+                && leaf.fieldRefOptional().filter(ref -> matchesField(indexField, ref)).isPresent();
+    }
+
+    static boolean matchesField(DataField indexField, FieldRef fieldRef) {
+        return indexField.type().is(DataTypeRoot.GEOMETRY)
+                && indexField.name().equals(fieldRef.name())
+                && indexField.type().equalsIgnoreNullable(fieldRef.type());
     }
 
     @Override
@@ -58,8 +68,39 @@ public class RTreeGlobalIndexerFactory implements GlobalIndexerFactory {
 
     @Override
     public GlobalIndexer create(List<DataField> indexFields, Options options) {
-        checkArgument(
-                indexFields.size() == 1, "R-tree index requires exactly one GEOMETRY column.");
+        if (indexFields.size() != 1) {
+            throw new UnsupportedOperationException("R-tree requires one GEOMETRY column.");
+        }
         return new RTreeGlobalIndexer(indexFields.get(0), options);
+    }
+
+    @Override
+    public List<GlobalIndexIOMeta> selectFiles(
+            List<DataField> indexFields, Predicate predicate, List<GlobalIndexIOMeta> files) {
+        if (!canEvaluate(indexFields, predicate)) {
+            return files;
+        }
+        LeafPredicate leaf = (LeafPredicate) predicate;
+        java.util.function.Predicate<RTreeIndexFile.Metadata> mayMatch;
+        if (leaf.function() instanceof BBoxIntersects) {
+            List<Object> bounds = leaf.literals();
+            BoundingBox query =
+                    BoundingBox.of(
+                            (double) bounds.get(0), (double) bounds.get(1),
+                            (double) bounds.get(2), (double) bounds.get(3));
+            mayMatch = meta -> query.intersects(meta.bounds);
+        } else if (leaf.function() instanceof IsNull) {
+            mayMatch = meta -> meta.nulls > 0;
+        } else {
+            mayMatch = meta -> meta.nonNulls > 0;
+        }
+        List<GlobalIndexIOMeta> selected =
+                files.stream()
+                        .filter(
+                                file ->
+                                        mayMatch.test(
+                                                RTreeIndexFile.Metadata.read(file, Long.MAX_VALUE)))
+                        .collect(Collectors.toList());
+        return selected.size() == files.size() ? files : selected;
     }
 }

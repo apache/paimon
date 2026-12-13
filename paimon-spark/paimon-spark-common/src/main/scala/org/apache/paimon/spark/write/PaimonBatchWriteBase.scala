@@ -18,15 +18,15 @@
 
 package org.apache.paimon.spark.write
 
-import org.apache.paimon.Snapshot
+import org.apache.paimon.{CoreOptions, Snapshot}
 import org.apache.paimon.io.{CompactIncrement, DataFileMeta, DataIncrement}
 import org.apache.paimon.spark.{PaimonDeletedRecordsTaskMetric, SparkTypeUtils}
 import org.apache.paimon.spark.commands.SparkDataFileMeta
 import org.apache.paimon.spark.metric.SparkMetricRegistry
 import org.apache.paimon.spark.rowops.PaimonCopyOnWriteScan
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.{FILE_PATH, ROW_ID, SEQUENCE_NUMBER}
-import org.apache.paimon.table.{FileStoreTable, SpecialFields}
-import org.apache.paimon.table.sink.{BatchWriteBuilder, CommitMessage, CommitMessageImpl}
+import org.apache.paimon.table.{BucketMode, FileStoreTable, SpecialFields}
+import org.apache.paimon.table.sink.{BatchWriteBuilder, CommitMessage, CommitMessageImpl, InnerTableCommit}
 import org.apache.paimon.utils.UriReaderFactory
 
 import org.apache.spark.sql.connector.metric.CustomTaskMetric
@@ -69,6 +69,22 @@ abstract class PaimonBatchWriteBase(
     builder
   }
 
+  /**
+   * Copy-on-write rewrites are written write-only, as in the V1 row-level commands: a compaction in
+   * the writer would also rewrite files that this commit deletes. Commits stay on `table`, so they
+   * still expire snapshots.
+   */
+  private val (dataWriteBuilder, writeOptions): (BatchWriteBuilder, CoreOptions) =
+    copyOnWriteScan match {
+      case Some(_) =>
+        val writeTable =
+          table.copyWithoutTimeTravel(
+            Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"))
+        (writeTable.newBatchWriteBuilder(), writeTable.coreOptions())
+      case None =>
+        (batchWriteBuilder, coreOptions)
+    }
+
   private val writeRowTracking: Boolean =
     coreOptions.rowTrackingEnabled() && copyOnWriteScan.isDefined
 
@@ -83,16 +99,20 @@ abstract class PaimonBatchWriteBase(
 
   protected def createPaimonDataWriterFactory(info: PhysicalWriteInfo): DataWriterFactory = {
     val uriReaderFactory = uriReaderFactoryForBlobDescriptor
+    val sparseWriteType = SparseUpdateSparkWrite.inputType(table, dataSchema)
+    val inputSchema =
+      sparseWriteType.map(SparkTypeUtils.fromPaimonRowType(_)).getOrElse(writeSchema)
     (_: Int, _: Long) => {
       if (writeRowTracking) {
         createPaimonMetadataAwareDataWriter(uriReaderFactory)
       } else {
         PaimonV2DataWriter(
-          batchWriteBuilder,
-          writeSchema,
+          dataWriteBuilder,
+          inputSchema,
           dataSchema,
-          coreOptions,
-          uriReaderFactory)
+          writeOptions,
+          uriReaderFactory,
+          paimonWriteType = sparseWriteType)
       }
     }
   }
@@ -100,12 +120,12 @@ abstract class PaimonBatchWriteBase(
   private def createPaimonMetadataAwareDataWriter(
       uriReaderFactory: UriReaderFactory): PaimonV2DataWriter = {
     new PaimonV2MetadataAwareDataWriter(
-      batchWriteBuilder,
+      dataWriteBuilder,
       writeSchema,
       rtWriteSchema,
       dataSchema,
       rtMetadataSchema,
-      coreOptions,
+      writeOptions,
       uriReaderFactory,
       rtPaimonWriteType)
   }
@@ -114,6 +134,11 @@ abstract class PaimonBatchWriteBase(
     commitStarted = true
     logInfo(s"Committing to table ${table.name()}")
     val batchTableCommit = batchWriteBuilder.newCommit()
+    if (copyOnWriteScan.isDefined && table.bucketMode() == BucketMode.HASH_FIXED) {
+      // A write-only writer of an unordered fixed-bucket append table restores no files, so it
+      // cannot check the bucket number. Check it when committing appended files.
+      batchTableCommit.asInstanceOf[InnerTableCommit].appendCommitCheckConflict(true)
+    }
     batchTableCommit.withMetricRegistry(metricRegistry)
     val operation = operationType.getOrElse(
       if (overwritePartitions.isDefined) Snapshot.Operation.OVERWRITE else Snapshot.Operation.WRITE)

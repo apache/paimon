@@ -47,7 +47,8 @@ public class DropPartitionAction extends TableActionBase implements LocalAction 
 
     @Override
     public void executeLocally() throws Exception {
-        BatchTableCommit commit = table.newBatchWriteBuilder().newCommit();
-        commit.truncatePartitions(partitions);
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.truncatePartitions(partitions);
+        }
     }
 }

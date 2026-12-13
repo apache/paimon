@@ -91,6 +91,9 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
     # A nested projection's alias may match an unrelated source column.
     video_field_ids = {field.id for field in query._table.fields if field.name in video_fields}
     for field in fields:
+        if "." in field.name:
+            raise ValueError(
+                "export_lance does not support '.' in top-level column %r; project it out." % field.name)
         if field.id in video_field_ids:
             raise ValueError("export_lance does not support video-frame column %r; project it out." % field.name)
         if _contains_type(field.type, "VARIANT"):

@@ -25,6 +25,8 @@ import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.VectorDistanceRange;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.InnerTable;
 import org.apache.paimon.types.DataField;
@@ -39,6 +41,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.apache.paimon.partition.PartitionPredicate.splitPartitionPredicatesAndDataPredicates;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** Implementation for {@link VectorSearchBuilder}. */
@@ -51,6 +54,7 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
     protected PartitionPredicate partitionFilter;
     protected Predicate filter;
     protected int limit;
+    private boolean limitSet;
     protected DataField vectorColumn;
     protected float[] vector;
     @Nullable protected float[][] multiVector;
@@ -101,6 +105,7 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
     @Override
     public VectorSearchBuilder withLimit(int limit) {
         this.limit = limit;
+        this.limitSet = true;
         return this;
     }
 
@@ -165,6 +170,36 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
                 && vectorColumn != null
                 && VectorIndexOptions.columns(table.coreOptions().toConfiguration())
                         .contains(vectorColumn.name());
+    }
+
+    @Override
+    public VectorRangeRead newVectorRangeRead(VectorDistanceRange distanceRange) {
+        validateSearch();
+        checkArgument(
+                !limitSet || limit > 0, "withLimit() must be positive for vector range search.");
+        checkArgument(
+                vector == null && multiVector == null,
+                "Pass query vectors to VectorRangeRead.searchBatch() or searchTopK(); do not set withVector() or withMultiVector().");
+        checkNotNull(distanceRange, "Vector distance range must be set.");
+        checkNotNull(vectorColumn, "Vector column must be set via withVectorColumn()");
+        checkArgument(
+                !VectorIndexUtils.isMultiVector(vectorColumn.type()),
+                "Vector range search requires a single-vector column.");
+        checkArgument(
+                table.coreOptions().dataEvolutionEnabled(),
+                "Vector range search requires a Data Evolution table.");
+        checkArgument(
+                !(table instanceof FallbackReadFileStoreTable),
+                "Vector range search does not support branch fallback reads.");
+        return new VectorRangeRead(
+                table,
+                vectorColumn,
+                distanceRange,
+                limitSet ? limit : 0,
+                options,
+                partitionFilter,
+                filter,
+                pinnedSnapshot);
     }
 
     public VectorSearchBuilderImpl withSnapshot(Snapshot snapshot) {

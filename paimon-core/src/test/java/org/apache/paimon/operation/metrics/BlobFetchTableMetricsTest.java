@@ -72,6 +72,9 @@ class BlobFetchTableMetricsTest extends TableTestBase {
             write.write(GenericRow.of(1, Blob.fromData(new byte[] {1, 2, 3})));
             commit.commit(write.prepareCommit());
             MetricGroup fetch = groups.get(BlobFetchMetrics.GROUP_NAME);
+            assertThat(fetch.getAllVariables())
+                    .containsEntry("database", database)
+                    .containsEntry("table", DEFAULT_TABLE_NAME);
             assertThat(fetch.getMetrics()).hasSize(enabled ? 18 : 13);
             assertThat(
                             ((Counter)

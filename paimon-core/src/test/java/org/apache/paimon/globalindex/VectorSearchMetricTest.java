@@ -18,14 +18,24 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.casting.CastElementGetter;
+import org.apache.paimon.casting.CastedVector;
+import org.apache.paimon.data.BinaryVector;
 import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.InternalArray;
+import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.FloatType;
+import org.apache.paimon.types.VectorType;
+import org.apache.paimon.utils.IntArrayList;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link VectorSearchMetric}. */
 class VectorSearchMetricTest {
@@ -62,6 +72,106 @@ class VectorSearchMetricTest {
         queries[0][0] = 3f;
         GenericArray row = new GenericArray(new Object[] {new GenericArray(new float[] {1f, 0f})});
         assertThat(scorer.score(row)).isEqualTo(1f);
+    }
+
+    @Test
+    void testMaxSimHandlesZeroVectorsAndNullCoordinates() {
+        ArrayType column = new ArrayType(new ArrayType(new FloatType()));
+        MaxSimScorer zeroQueryScorer = new MaxSimScorer(column, new float[][] {{0f, 0f}, {3f, 4f}});
+        GenericArray stored =
+                new GenericArray(
+                        new Object[] {
+                            new GenericArray(new float[] {0f, 0f}),
+                            new GenericArray(new float[] {6f, 8f})
+                        });
+        assertThat(zeroQueryScorer.score(stored)).isEqualTo(1f);
+
+        assertThatIllegalArgumentException()
+                .isThrownBy(
+                        () ->
+                                zeroQueryScorer.score(
+                                        new GenericArray(
+                                                new Object[] {
+                                                    new GenericArray(new Object[] {1f, null})
+                                                })));
+    }
+
+    @Test
+    void testMaxSimAllElementPathsSelectionAndValidation() {
+        float[][] queries = {{1f, 0f}, {0f, 1f}, {3f, 4f}};
+
+        // InternalVector path via ARRAY<VECTOR(2)>
+        ArrayType vectorArrayCol = new ArrayType(new VectorType(2, new FloatType()));
+        MaxSimScorer vectorScorer = new MaxSimScorer(vectorArrayCol, queries);
+        GenericArray vectorRow =
+                new GenericArray(
+                        new Object[] {
+                            BinaryVector.fromPrimitiveArray(new float[] {0f, 0f}),
+                            BinaryVector.fromPrimitiveArray(new float[] {0f, 5f}),
+                            BinaryVector.fromPrimitiveArray(new float[] {6f, 8f})
+                        });
+        IntArrayList selected = new IntArrayList(2);
+        selected.add(2);
+        selected.add(0);
+        double[] selectedScores = new double[2];
+        vectorScorer.bestMatches(vectorRow, selected, selectedScores);
+        assertThat(selectedScores[0]).isCloseTo(1.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(selectedScores[1]).isCloseTo(0.6, org.assertj.core.data.Offset.offset(1e-6));
+
+        // InternalArray path
+        ArrayType arrayCol = new ArrayType(new ArrayType(new FloatType()));
+        MaxSimScorer arrayScorer = new MaxSimScorer(arrayCol, queries);
+        GenericArray genericArrayRow =
+                new GenericArray(
+                        new Object[] {
+                            new GenericArray(new float[] {0f, 5f}),
+                            new GenericArray(new float[] {6f, 8f})
+                        });
+        double[] fullScores = new double[3];
+        arrayScorer.bestMatches(genericArrayRow, null, fullScores);
+        assertThat(fullScores[2]).isCloseTo(1.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(fullScores[0]).isCloseTo(0.6, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(fullScores[1]).isCloseTo(1.0, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(arrayScorer.score(genericArrayRow))
+                .isCloseTo(2.6f, org.assertj.core.data.Offset.offset(1e-6f));
+
+        // Nullable InternalVector wrappers must still reject null coordinates even when the
+        // underlying float slot is zeroed.
+        CastedVector nullableVector =
+                new CastedVector(
+                        new CastElementGetter(
+                                InternalArray.createElementGetter(new FloatType()), v -> v)) {
+                    @Override
+                    public boolean isNullAt(int pos) {
+                        return pos == 1;
+                    }
+                };
+        nullableVector.replaceVector(BinaryVector.fromPrimitiveArray(new float[] {1f, 0f}));
+        assertThatIllegalArgumentException()
+                .isThrownBy(
+                        () -> vectorScorer.score(new GenericArray(new Object[] {nullableVector})))
+                .withMessage("Vector element cannot be null.");
+
+        // Stored non-finite and mismatched-dimension vectors fail validation.
+        assertThatIllegalArgumentException()
+                .isThrownBy(
+                        () ->
+                                vectorScorer.score(
+                                        new GenericArray(
+                                                new Object[] {
+                                                    BinaryVector.fromPrimitiveArray(
+                                                            new float[] {
+                                                                1f, Float.POSITIVE_INFINITY
+                                                            })
+                                                })));
+        assertThatIllegalArgumentException()
+                .isThrownBy(
+                        () ->
+                                arrayScorer.score(
+                                        new GenericArray(
+                                                new Object[] {
+                                                    new GenericArray(new float[] {1f, 2f, 3f})
+                                                })));
     }
 
     @Test
@@ -133,5 +243,48 @@ class VectorSearchMetricTest {
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> VectorSearchMetric.scoreToDistance(1F, "manhattan"))
                 .withMessageContaining("Unknown vector search metric");
+    }
+
+    @Test
+    void testEvaluateRangeScoreAndOverflowPolicy() throws IOException {
+        float[] query = {2, 0};
+        float[] stored = {1, 0};
+        assertThat(
+                        VectorSearchMetric.evaluateRangeScore(
+                                query, stored, "l2", VectorDistanceRange.atMost(1.0), 7L))
+                .isEqualTo(0.5F);
+        assertThat(
+                        VectorSearchMetric.evaluateRangeScore(
+                                query, stored, "l2", VectorDistanceRange.atMost(0.5), 7L))
+                .isNaN();
+
+        float[] extreme = {1e20F, 0};
+        float[] opposite = {-1e20F, 0};
+        assertThat(
+                        VectorSearchMetric.evaluateRangeScore(
+                                extreme, opposite, "l2", VectorDistanceRange.atMost(10.0), 9L))
+                .isNaN();
+        assertThatThrownBy(
+                        () ->
+                                VectorSearchMetric.evaluateRangeScore(
+                                        extreme,
+                                        opposite,
+                                        "l2",
+                                        VectorDistanceRange.atLeast(0.0),
+                                        9L))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Non-finite vector distance")
+                .hasMessageContaining("row 9");
+        assertThatThrownBy(
+                        () ->
+                                VectorSearchMetric.evaluateRangeScore(
+                                        extreme,
+                                        extreme,
+                                        "inner_product",
+                                        VectorDistanceRange.atMost(10.0),
+                                        11L))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Non-finite vector distance")
+                .hasMessageContaining("row 11");
     }
 }

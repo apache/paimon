@@ -101,7 +101,7 @@ def check_supported(table) -> None:
         return
     check_sequence_field_supported(table)
     engine = table.options.merge_engine()
-    if engine == MergeEngine.DEDUPLICATE:
+    if engine in (MergeEngine.DEDUPLICATE, MergeEngine.SPARSE_UPDATE):
         return
     if engine == MergeEngine.FIRST_ROW:
         return
@@ -140,7 +140,7 @@ def check_supported(table) -> None:
         return
     raise NotImplementedError(
         "merge-engine '{}' is not implemented in pypaimon yet "
-        "(supported: deduplicate, first-row, partial-update, aggregation). "
+        "(supported: deduplicate, first-row, partial-update, sparse-update, aggregation). "
         "Open an issue to track support.".format(engine.value)
     )
 

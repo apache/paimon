@@ -105,7 +105,8 @@ Vector additionally requires:
 - `deletion-vectors.enabled = true`, except for `first-row`, where it must be `false`.
 - The configured ANN implementation on every writer and reader classpath.
 
-Exactly one vector column is currently supported per table.
+Multiple `VECTOR` columns can be indexed in one table. Each column keeps its own index
+definition and coverage, and a vector search targets one column at a time.
 
 </TabItem>
 
@@ -650,7 +651,6 @@ create a table with the desired definition and migrate the data.
 - Multivalue supports arrays of scalar element types accepted by the global-index key serializer.
   Null elements are not indexed. Higher array and element cardinality increases the expanded-sort
   I/O and index-file size.
-- Exactly one vector index column is currently supported per table.
 - Exactly one full-text index column is currently supported per table.
 - Only `FLOAT` vectors are supported.
 - Indexes are built from eligible compact output, not directly from Level-0 appends.

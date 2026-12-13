@@ -316,6 +316,13 @@ class WhereParserParseTest(unittest.TestCase):
                 predicate = parse_where_clause(f"name LIKE '{pattern}'", self.fields)
                 self.assertEqual(predicate, Predicate('like', 1, 'name', [pattern]))
 
+    def test_not_like(self):
+        predicate = parse_where_clause("name not LiKe 'pro-%' AND age > 0", self.fields)
+        self.assertEqual(predicate.literals[0].method, 'notLike')
+        self.assertEqual(predicate.literals[0].literals, ['pro-%'])
+        with self.assertRaisesRegex(ValueError, 'literal'):
+            parse_where_clause('name NOT LIKE', self.fields)
+
     def test_and_connector(self):
         predicate = parse_where_clause("age > 18 AND name = 'Alice'", self.fields)
         self.assertIsNotNone(predicate)
@@ -605,6 +612,10 @@ class ReadBuilderStringFilterTest(unittest.TestCase):
         self.assertEqual(self._scan_ids("age BETWEEN 10 AND 40"), [1, 2])
         self.assertEqual(self._scan_ids("city LIKE 'Bei%'"), [1, 3])
         self.assertEqual(self._scan_ids("name IS NULL"), [3])
+
+    def test_not_like_null_pattern(self):
+        self.assertEqual(self._scan_ids("name NOT LIKE nUlL"), [])
+        self.assertEqual(self._scan_ids("name NOT LIKE 'NULL'"), [1, 2, 4])
 
     def test_filter_on_unprojected_column(self):
         # Like PyIceberg's row_filter, the string binds to the table schema,

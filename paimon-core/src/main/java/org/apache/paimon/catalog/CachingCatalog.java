@@ -416,6 +416,7 @@ public class CachingCatalog extends DelegateCatalog {
                 tableCache.invalidate(i);
             }
         }
+        super.invalidateTable(identifier);
     }
 
     // ================================== Cache Public API

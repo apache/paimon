@@ -84,6 +84,10 @@ def _java_date_to_epoch_day(date):
     days = 29 if month == 2 and leap else 28 if month == 2 else 30 if month in (4, 6, 9, 11) else 31
     if not 1 <= month <= 12 or not 1 <= day <= days:
         raise ValueError('Invalid Java DATE conversion: {}-{}-{}'.format(year, month, day))
+    return _date_to_epoch_day(year, month, day)
+
+
+def _date_to_epoch_day(year, month, day):
     year -= month <= 2
     era, yoe = divmod(year, 400)
     march = month + (-3 if month > 2 else 9)
