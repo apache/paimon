@@ -654,7 +654,7 @@ multi-source group, select `dataset_id` (stored UUID) or `dataset_index` (positi
 in UUID order). On LeRobot 0.7, it uses `LeRobotDataset`;
 `PaimonMultiLeRobotDataset` uses `MultiLeRobotDataset`. Multi reads
 keep source-local IDs, add `dataset_index`, and emit only common features with
-matching data types and shapes.
+matching data types, shapes, and dimension names in the same order.
 `repo_id_to_index` maps stored Dataset UUIDs to these positions. LeRobot 0.4
 retains its legacy combined view.
 

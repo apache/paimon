@@ -497,6 +497,30 @@ def test_official_multi_disables_incompatible_shapes(tmp_path):
             assert child[0]["joints"].shape == (size,)
 
 
+def test_multi_excludes_reordered_action_dimensions(tmp_path):
+    inputs = [source(tmp_path / "a"), source(tmp_path / "b")]
+    path = tmp_path / "b/meta/info.json"
+    info = json.loads(path.read_text())
+    info["features"]["action"]["names"] = ["y", "x"]
+    path.write_text(json.dumps(info))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", inputs)
+    table = conn.get_table("robot_frames")
+    with closing(pm.PaimonMultiLeRobotDataset(table)) as dataset:
+        assert "action" not in dataset.features
+        assert "action" not in dataset.stats
+        assert "action" not in dataset[0]
+        batch = next(iter(dataset.to_dataloader(batch_size=10, num_workers=0)))
+        assert "action" not in batch
+        assert batch["observation.state"].shape == (10, 2)
+        assert batch["dataset_index"].tolist() == [0] * 5 + [1] * 5
+        for child, names in zip(dataset._datasets, (["x", "y"], ["y", "x"])):
+            assert child.meta.features["action"]["names"] == names
+            assert "action" in child[0]
+    with pytest.raises(ValueError, match="incompatible Multi features.*action"):
+        pm.PaimonMultiLeRobotDataset(table, delta_timestamps={"action": [0]})
+
+
 def test_official_multi_reads_legacy_episode_table(tmp_path):
     from pathlib import Path
 

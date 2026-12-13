@@ -54,6 +54,10 @@ from pypaimon.multimodal.lerobot.dataset import (
 BaseDatasetReader.register(PaimonDatasetReader)
 
 
+def _feature_contract(feature):
+    return feature["dtype"], tuple(feature["shape"]), feature.get("names")
+
+
 def _depth_definition(feature):
     info = feature.get("info")
     info = info if isinstance(info, dict) else {}
@@ -237,9 +241,8 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
             for name in tuple(common):
                 definitions = [child.meta.features.get(name) for child in self._datasets]
                 if all(definition is not None for definition in definitions):
-                    contracts = {(definition["dtype"], tuple(definition["shape"]))
-                                 for definition in definitions}
-                    if len(contracts) != 1:
+                    contract = _feature_contract(definitions[0])
+                    if any(_feature_contract(other) != contract for other in definitions[1:]):
                         common.remove(name)
             if any("dataset_index" in child.features for child in self._datasets):
                 raise ValueError("dataset_index is reserved by MultiLeRobotDataset; read sources separately.")
