@@ -48,6 +48,8 @@ public class ResourcePaths {
     protected static final String FUNCTIONS = "functions";
     protected static final String MODELS = "models";
     protected static final String FUNCTION_DETAILS = "function-details";
+    protected static final String RESOURCES = "resources";
+    protected static final String RESOURCE_DETAILS = "resource-details";
     protected static final String PERMISSIONS = "permissions";
     protected static final String POLICIES = "policies";
     protected static final String LABELS = "labels";
@@ -501,5 +503,65 @@ public class ResourcePaths {
                 encodeString(databaseName),
                 FUNCTIONS,
                 encodeString(functionName));
+    }
+
+    public String resourceVersions(String databaseName, String name) {
+        return resource(databaseName, name) + "/versions";
+    }
+
+    public String resourceVersion(String databaseName, String name, int version) {
+        org.apache.paimon.utils.Preconditions.checkArgument(
+                version >= 0, "Resource version must be non-negative.");
+        return resourceVersions(databaseName, name) + "/" + version;
+    }
+
+    public String resourceVersionByAlias(String databaseName, String name, String alias) {
+        org.apache.paimon.utils.Preconditions.checkArgument(
+                alias != null, "Resource version alias must not be null for querying or deleting.");
+        RESTUtil.validateResourceVersionAlias(alias);
+        return resource(databaseName, name) + "/aliases/" + encodeString(alias);
+    }
+
+    public String resourceVersionAlias(String databaseName, String name, int version) {
+        return resourceVersion(databaseName, name, version) + "/aliases";
+    }
+
+    public String resourceVersionFile(String databaseName, String name, int version) {
+        return resourceVersion(databaseName, name, version) + "/resource";
+    }
+
+    public String resources(String databaseName) {
+        validateResourceDatabase(databaseName);
+        return SLASH.join(V1, prefix, DATABASES, encodeString(databaseName), RESOURCES);
+    }
+
+    public String resources() {
+        return SLASH.join(V1, prefix, RESOURCES);
+    }
+
+    public String resourceDetails(String databaseName) {
+        validateResourceDatabase(databaseName);
+        return SLASH.join(V1, prefix, DATABASES, encodeString(databaseName), RESOURCE_DETAILS);
+    }
+
+    public String resource(String databaseName, String resourceName) {
+        validateResourceDatabase(databaseName);
+        RESTUtil.validateResourceName(resourceName);
+        return SLASH.join(
+                V1,
+                prefix,
+                DATABASES,
+                encodeString(databaseName),
+                RESOURCES,
+                encodeString(resourceName));
+    }
+
+    private static void validateResourceDatabase(String databaseName) {
+        org.apache.paimon.utils.Preconditions.checkArgument(
+                databaseName != null
+                        && !databaseName.trim().isEmpty()
+                        && !".".equals(databaseName)
+                        && !"..".equals(databaseName),
+                "Database name must not be empty, '.', or '..'.");
     }
 }

@@ -19,10 +19,13 @@ from abc import ABC
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
+from pypaimon.api.rest_util import RESTUtil
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import json_field, optional_json_field
 from pypaimon.function.function_change import FunctionChange
 from pypaimon.function.function_definition import FunctionDefinition
+from pypaimon.resource.resource_change import ResourceChange
+from pypaimon.resource.resource_version import ResourceFileSpec
 from pypaimon.management.column_mask import ColumnMask
 from pypaimon.management.data_policy import DataPolicy
 from pypaimon.management.java_string import is_blank
@@ -178,6 +181,52 @@ class AlterFunctionRequest(RESTRequest):
         }
 
 
+@dataclass
+class CreateResourceVersionRequest(RESTRequest):
+    uri: str = json_field("uri")
+    size: int = json_field("size")
+    last_modified_time: int = json_field("lastModifiedTime")
+    alias: Optional[str] = json_field("alias", default=None)
+
+    def __post_init__(self):
+        ResourceFileSpec(self.uri, self.size, self.last_modified_time)
+        RESTUtil.validate_resource_version_alias(self.alias)
+
+    def to_dict(self):
+        return {"alias": self.alias, "uri": self.uri,
+                "size": self.size, "lastModifiedTime": self.last_modified_time}
+
+
+@dataclass
+class CreateResourceRequest(RESTRequest):
+    FIELD_NAME = "name"
+    FIELD_COMMENT = "comment"
+    FIELD_RESOURCE_TYPE = "resourceType"
+
+    name: str = json_field(FIELD_NAME)
+    comment: Optional[str] = json_field(FIELD_COMMENT, default=None)
+    resource_type: Optional[str] = json_field(FIELD_RESOURCE_TYPE, default=None)
+
+    def to_dict(self) -> Dict:
+        return {
+            self.FIELD_NAME: self.name,
+            self.FIELD_COMMENT: self.comment,
+            self.FIELD_RESOURCE_TYPE: self.resource_type,
+        }
+
+
+@dataclass
+class AlterResourceRequest(RESTRequest):
+    FIELD_CHANGES = "changes"
+
+    changes: List[ResourceChange] = json_field(FIELD_CHANGES)
+
+    def to_dict(self) -> Dict:
+        return {
+            self.FIELD_CHANGES: [c.to_dict() for c in self.changes]
+        }
+
+
 # Wire DTO for ``POST /databases/{db}/tables/{tbl}/tags``. Mirrors Java
 # ``CreateTagRequest`` (paimon-api/.../rest/requests/CreateTagRequest.java) — only
 # three fields are serialized. ``ignoreIfExists`` is intentionally NOT included
@@ -222,6 +271,34 @@ class CreateBranchRequest(RESTRequest):
 class ForwardBranchRequest(RESTRequest):
     """Empty body request; serializes to ``{}`` per Java ForwardBranchRequest."""
     pass
+
+
+@dataclass
+class UpdateResourceVersionRequest(RESTRequest):
+    uri: str = json_field("uri")
+    size: int = json_field("size")
+    last_modified_time: int = json_field("lastModifiedTime")
+
+    def __post_init__(self):
+        ResourceFileSpec(self.uri, self.size, self.last_modified_time)
+
+    def to_dict(self):
+        result = {"uri": self.uri, "size": self.size,
+                  "lastModifiedTime": self.last_modified_time}
+        return result
+
+
+@dataclass
+class SetResourceVersionAliasRequest(RESTRequest):
+    alias: str = json_field("alias")
+
+    def __post_init__(self):
+        if self.alias is None:
+            raise ValueError("Resource version alias must not be None when setting")
+        RESTUtil.validate_resource_version_alias(self.alias)
+
+    def to_dict(self):
+        return {"alias": self.alias}
 
 
 class GrantPermissionRequest(RESTRequest):

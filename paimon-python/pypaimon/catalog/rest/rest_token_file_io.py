@@ -22,6 +22,7 @@ import time
 import weakref
 from datetime import timedelta
 from typing import Optional, Union
+from urllib.parse import urlparse
 
 from cachetools import TTLCache
 
@@ -35,12 +36,15 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions, OssOptions
 from pypaimon.common.uri_reader import UriReaderFactory
+from pypaimon.resource.resource import _ResourceFileIO
 
 
 class RESTTokenFileIO(FileIO):
     """
     A FileIO to support getting token from REST Server.
     """
+
+    _resource_scope = None
 
     _FILE_IO_CACHE_MAXSIZE = 1000
     _FILE_IO_CACHE_TTL = 36000  # 10 hours in seconds
@@ -56,6 +60,10 @@ class RESTTokenFileIO(FileIO):
     # Size of either dict at which expired tokens and idle locks are first dropped; doubles with the live set.
     _TOKEN_CACHE_PRUNE_SIZE = 1024
 
+    # URI-sensitive Resource entries must not grow the legacy process-wide dictionaries.
+    _RESOURCE_TOKEN_CACHE = TTLCache(maxsize=1000, ttl=3600)
+    _RESOURCE_TOKEN_LOCKS = tuple(threading.Lock() for _ in range(64))
+
     # Objects whose lock a forked child resets.
     _INSTANCES = weakref.WeakSet()
 
@@ -66,7 +74,8 @@ class RESTTokenFileIO(FileIO):
     _SHORT_TOKEN_STATS = {"count": 0, "next_log": 0.0}
 
     def __init__(self, identifier: Identifier, path: str,
-                 catalog_options: Optional[Union[dict, Options]] = None):
+                 catalog_options: Optional[Union[dict, Options]] = None, *, resource_scope=None):
+        self._resource_scope = resource_scope
         self.identifier = identifier
         self.path = path
         if catalog_options is None:
@@ -123,6 +132,7 @@ class RESTTokenFileIO(FileIO):
         cls._FILE_IO_CACHE_LOCK = threading.Lock()
         cls._TOKEN_LOCKS_LOCK = threading.Lock()
         cls._TOKEN_LOCKS = {}
+        cls._RESOURCE_TOKEN_LOCKS = tuple(threading.Lock() for _ in cls._RESOURCE_TOKEN_LOCKS)
         for file_io in list(cls._INSTANCES):
             file_io._token_lock = threading.Lock()
 
@@ -146,12 +156,16 @@ class RESTTokenFileIO(FileIO):
                 return (FileIO.get(
                     self.path, self.catalog_options or Options({})), None)
 
-            cache_key = (token, self._get_file_io_scope())
+            cache_key = self._backend_cache_key(token)
             with self._FILE_IO_CACHE_LOCK:
                 cache = self._FILE_IO_CACHE
                 file_io = cache.get(cache_key)
                 if file_io is None:
-                    file_io = FileIO.get(self.path, self._merged_options(token))
+                    options = self._merged_options(token)
+                    if self._resource_scope is not None and options.get(CatalogOptions.RESOLVING_FILE_IO_ENABLED):
+                        file_io = _ResourceFileIO(self.path, options)
+                    else:
+                        file_io = FileIO.get(self.path, options)
                     self._log_file_io_created(cache)
                 # Re-inserting on every access expires idle entries only, like expireAfterAccess.
                 cache[cache_key] = file_io
@@ -208,6 +222,15 @@ class RESTTokenFileIO(FileIO):
             if dlf_oss_endpoint and dlf_oss_endpoint.strip():
                 merged_properties[OssOptions.OSS_ENDPOINT.key()] = dlf_oss_endpoint
         return Options(merged_properties)
+
+    def _backend_cache_key(self, token: RESTToken):
+        if self._resource_scope is None:
+            return token, self._get_file_io_scope()
+        uri = urlparse(self.path)
+        file_system = (uri.scheme, uri.netloc)
+        if uri.scheme == "oss" and "@" in uri.netloc:
+            file_system += (uri.path.lstrip('/').split('/', 1)[0],)
+        return self._resource_scope, token, file_system
 
     def _merge_token_with_catalog_options(self, token: dict) -> dict:
         """Merge token with catalog options, DLF OSS endpoint should override the standard OSS endpoint."""
@@ -300,8 +323,10 @@ class RESTTokenFileIO(FileIO):
     def filesystem(self):
         return self.file_io().filesystem
 
-    def _build_cache_key(self) -> str:
+    def _build_cache_key(self) -> Union[str, tuple]:
         """Build cache key with user identity to isolate tokens across different credentials."""
+        if self._resource_scope is not None:
+            return self._resource_scope, self._get_user_identity(), self.identifier, self.path
         return f"{self._get_user_identity()}:{self.identifier}"
 
     def _get_user_identity(self) -> str:
@@ -346,10 +371,15 @@ class RESTTokenFileIO(FileIO):
 
     def _get_cached_token(self, identifier_str: str) -> Optional[RESTToken]:
         with self._TOKEN_LOCKS_LOCK:
+            if self._resource_scope is not None:
+                return self._RESOURCE_TOKEN_CACHE.get(identifier_str)
             return self._TOKEN_CACHE.get(identifier_str)
 
     def _set_cached_token(self, identifier_str: str, token: RESTToken):
         with self._TOKEN_LOCKS_LOCK:
+            if self._resource_scope is not None:
+                self._RESOURCE_TOKEN_CACHE[identifier_str] = token
+                return
             self._TOKEN_CACHE[identifier_str] = token
             self._prune_if_large()
 
@@ -386,6 +416,9 @@ class RESTTokenFileIO(FileIO):
                 >= minimum_validity_millis)
 
     def _get_global_token_lock(self, identifier_str: str) -> threading.Lock:
+        if self._resource_scope is not None:
+            # Fixed stripes remain valid while held, even if a cached URI is evicted.
+            return self._RESOURCE_TOKEN_LOCKS[hash(identifier_str) % len(self._RESOURCE_TOKEN_LOCKS)]
         with self._TOKEN_LOCKS_LOCK:
             if identifier_str not in self._TOKEN_LOCKS:
                 # Refreshes that keep failing add locks but no tokens.
@@ -399,7 +432,7 @@ class RESTTokenFileIO(FileIO):
             self.api_instance = RESTApi(self.properties, False)
 
         table_identifier = self.identifier
-        if self.identifier.is_system_table():
+        if self._resource_scope is None and self.identifier.is_system_table():
             # Strip the system-table suffix; preserve the branch so the token
             # request resolves against the correct branch backing.
             table_identifier = Identifier.create(
@@ -408,7 +441,9 @@ class RESTTokenFileIO(FileIO):
                 branch=self.identifier.get_branch_name(),
             )
 
-        response = self.api_instance.load_table_token(table_identifier)
+        response = (self.api_instance.load_table_token(table_identifier)
+                    if self._resource_scope is None
+                    else self.api_instance.load_resource_token(self.identifier))
         self.log.info(
             f"end refresh data token for identifier [{self.identifier}] expiresAtMillis [{response.expires_at_millis}]"
         )

@@ -97,6 +97,26 @@ class FileIOFactoryTest(unittest.TestCase):
 class FileIOTest(unittest.TestCase):
     """Test cases for FileIO.to_filesystem_path method."""
 
+    def test_local_listing_preserves_literal_percent_and_space(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            literal = root / 'a%20b'
+            literal.write_bytes(b'literal percent')
+            file_io = LocalFileIO()
+            self.assertEqual(['a%20b'], [Path(s.path).name for s in file_io.list_status(root.as_uri())])
+            (root / 'a b').write_bytes(b'space')
+            statuses = file_io.list_status(root.as_uri())
+            self.assertEqual({'a%20b', 'a b'}, {Path(s.path).name for s in statuses})
+            self.assertEqual({'a%2520b', 'a%20b'}, {s.base_name for s in statuses})
+            self.assertEqual({literal.as_uri(), (root / 'a b').as_uri()},
+                             {s.original_path for s in statuses})
+            self.assertEqual(2, len(statuses))
+            contents = {}
+            for status in statuses:
+                with file_io.new_input_stream(status.original_path) as stream:
+                    contents[Path(status.path).name] = stream.read()
+            self.assertEqual({'a%20b': b'literal percent', 'a b': b'space'}, contents)
+
     @patch('pypaimon.common.file_io.uuid.uuid4', return_value='test-uuid')
     def test_create_temp_path(self, _):
         self.assertEqual(

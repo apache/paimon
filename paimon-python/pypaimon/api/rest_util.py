@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import re
 from typing import Dict, Optional
 from urllib.parse import quote_plus, unquote_plus
 
@@ -22,6 +23,26 @@ from pypaimon.common.options import Options
 
 
 class RESTUtil:
+    FUNCTION_RESOURCE_NAME_PATTERN = re.compile(r'^(?=.*[A-Za-z])[A-Za-z0-9._-]+$')
+
+    @staticmethod
+    def is_valid_resource_name(name: str) -> bool:
+        return bool(name) and RESTUtil.FUNCTION_RESOURCE_NAME_PATTERN.fullmatch(name) is not None
+
+    @staticmethod
+    def validate_resource_name(name: str) -> None:
+        if not RESTUtil.is_valid_resource_name(name):
+            raise ValueError("Invalid resource name: " + str(name))
+
+    @staticmethod
+    def validate_resource_version_alias(alias: Optional[str]) -> None:
+        if alias is not None and (not isinstance(alias, str)
+                                  or re.fullmatch(r"[a-zA-Z0-9_.-]{1,255}", alias) is None):
+            raise ValueError("Resource version alias must be 1 to 255 characters and contain only "
+                             "letters, digits, '_', '-', or '.'.")
+        if alias in (".", ".."):
+            raise ValueError("Resource version alias must not be '.' or '..'.")
+
     @staticmethod
     def encode_string(value: str) -> str:
         # Java URLEncoder uses form encoding, including '+' for spaces and

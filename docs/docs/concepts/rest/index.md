@@ -33,6 +33,8 @@ Compute engines use the client to discover tables and perform catalog operations
 
 [![The engine sends catalog requests to a REST service, which manages catalog metadata. The engine reads and writes data files through the storage implementation.](/img/concepts-rest-catalog.svg)](/img/concepts-rest-catalog.svg)
 
+For file registration, version management, and file reading, see [Resources](../resources).
+
 <a id="key-features"></a>
 
 ## How It Works

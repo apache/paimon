@@ -18,7 +18,6 @@
 import logging
 from typing import Callable, Dict, List, Optional, Union
 
-import re
 
 from pypaimon.api.api_request import (AlterDatabaseRequest, AlterFunctionRequest,
                                       AlterTableRequest, CommitLockRequest,
@@ -30,7 +29,8 @@ from pypaimon.api.api_request import (AlterDatabaseRequest, AlterFunctionRequest
                                       GrantPermissionRequest, PolicyRequest,
                                       RenameTableRequest,
                                       RevokePermissionRequest,
-                                      RollbackTableRequest)
+                                      RollbackTableRequest, CreateResourceRequest,
+                                      AlterResourceRequest)
 from pypaimon.api.api_response import (CommitLockResponse,
                                        CommitTableResponse, ConfigResponse,
                                        ErrorResponse,
@@ -51,7 +51,10 @@ from pypaimon.api.api_response import (CommitLockResponse,
                                        ListTablesResponse, ListTagsResponse,
                                        PagedList,
                                        PagedResponse, GetTableSnapshotResponse,
-                                       Partition,
+                                       Partition, GetResourceResponse,
+                                       ListResourcesResponse,
+                                       ListResourceDetailsResponse,
+                                       ListResourcesGloballyResponse,
                                        AuthTableQueryRequest,
                                        AuthTableQueryResponse,
                                        SemanticViewDefinition)
@@ -78,6 +81,12 @@ from pypaimon.schema.schema import Schema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 
+from pypaimon.api.api_request import (
+    CreateResourceVersionRequest, UpdateResourceVersionRequest, SetResourceVersionAliasRequest)
+from pypaimon.resource.resource_type import ResourceType
+from pypaimon.resource.resource_version import ResourceFileSpec
+from pypaimon.api.api_response import GetResourceVersionResponse, ListResourceVersionsResponse
+
 
 class RESTApi:
     HEADER_PREFIX = "header."
@@ -88,13 +97,14 @@ class RESTApi:
     TABLE_NAME_PATTERN = "tableNamePattern"
     TABLE_TYPE = "tableType"
     FUNCTION_NAME_PATTERN = "functionNamePattern"
+    RESOURCE_NAME_PATTERN = "resourceNamePattern"
     MODEL_NAME_PATTERN = "modelNamePattern"
     PARTITION_NAME_PATTERN = "partitionNamePattern"
     TAG_NAME_PREFIX = "tagNamePrefix"
     TOKEN_EXPIRATION_SAFE_TIME_MILLIS = 3_600_000
 
     # Function name validation pattern
-    _FUNCTION_NAME_PATTERN = re.compile(r'^(?=.*[A-Za-z])[A-Za-z0-9._-]+$')
+    _FUNCTION_NAME_PATTERN = RESTUtil.FUNCTION_RESOURCE_NAME_PATTERN
 
     def __init__(self, options: Union[Options, Dict[str, str]], config_required: bool = True):
         if isinstance(options, dict):
@@ -172,6 +182,51 @@ class RESTApi:
 
             if response.data:
                 results.extend(response.data())
+
+            page_token = response.next_page_token
+
+            if not page_token:
+                break
+
+        return results
+
+    def _build_resource_paged_query_params(
+            self,
+            max_results: Optional[int],
+            page_token: Optional[str],
+            name_patterns: Dict[str, str],
+    ) -> Dict[str, str]:
+        query_params = {}
+        if max_results is not None and max_results > 0:
+            query_params[RESTApi.MAX_RESULTS] = str(max_results)
+
+        if page_token:
+            query_params[RESTApi.PAGE_TOKEN] = page_token
+
+        for key, value in name_patterns.items():
+            if key and value and key.strip() and value.strip():
+                query_params[key] = value
+
+        return query_params
+
+    def _list_resource_data_from_page_api(
+            self, page_api: Callable[[Dict[str, str]], PagedResponse[T]]
+    ) -> List[T]:
+        results = []
+        query_params = {}
+        page_token = None
+
+        while True:
+            if page_token:
+                query_params[RESTApi.PAGE_TOKEN] = page_token
+            elif RESTApi.PAGE_TOKEN in query_params:
+                del query_params[RESTApi.PAGE_TOKEN]
+
+            response = page_api(query_params)
+
+            data = response.data()
+            if data:
+                results.extend(data)
 
             page_token = response.next_page_token
 
@@ -376,6 +431,12 @@ class RESTApi:
             GetTableTokenResponse,
             self.rest_auth_function,
         )
+
+    def load_resource_token(self, identifier: Identifier) -> GetTableTokenResponse:
+        # Reuse the existing token endpoint with Resource path-segment encoding.
+        return self.client.get(
+            self.resource_paths.resource_token(identifier.get_database_name(), identifier.get_object_name()),
+            GetTableTokenResponse, self.rest_auth_function)
 
     def acquire_commit_lock(self, identifier: Identifier, table_uuid: str,
                             commit_user: str, *, renew: bool = False,
@@ -761,6 +822,187 @@ class RESTApi:
         request = AlterFunctionRequest(changes=changes)
         self.client.post(
             self.resource_paths.function(
+                identifier.get_database_name(), identifier.get_object_name()),
+            request,
+            self.rest_auth_function,
+        )
+
+    # ==================== Resources ==========================
+
+    def list_resources(self, database_name: str) -> List[str]:
+        return self._list_resource_data_from_page_api(
+            lambda query_params: self.client.get_with_params(
+                self.resource_paths.resources(database_name),
+                query_params,
+                ListResourcesResponse,
+                self.rest_auth_function,
+            )
+        )
+
+    def list_resources_paged(
+            self,
+            database_name: str,
+            max_results: Optional[int] = None,
+            page_token: Optional[str] = None,
+            resource_name_pattern: Optional[str] = None,
+    ) -> PagedList[str]:
+        response = self.client.get_with_params(
+            self.resource_paths.resources(database_name),
+            self._build_resource_paged_query_params(
+                max_results,
+                page_token,
+                {self.RESOURCE_NAME_PATTERN: resource_name_pattern},
+            ),
+            ListResourcesResponse,
+            self.rest_auth_function,
+        )
+        resources = response.resources if response.resources else []
+        return PagedList(resources, response.get_next_page_token())
+
+    def list_resource_details_paged(
+            self,
+            database_name: str,
+            max_results: Optional[int] = None,
+            page_token: Optional[str] = None,
+            resource_name_pattern: Optional[str] = None,
+    ) -> PagedList[GetResourceResponse]:
+        response = self.client.get_with_params(
+            self.resource_paths.resource_details(database_name),
+            self._build_resource_paged_query_params(
+                max_results,
+                page_token,
+                {self.RESOURCE_NAME_PATTERN: resource_name_pattern},
+            ),
+            ListResourceDetailsResponse,
+            self.rest_auth_function,
+        )
+        resource_details = response.data() if response.data() else []
+        return PagedList(resource_details, response.get_next_page_token())
+
+    def list_resources_paged_globally(
+            self,
+            database_name_pattern: Optional[str] = None,
+            resource_name_pattern: Optional[str] = None,
+            max_results: Optional[int] = None,
+            page_token: Optional[str] = None,
+    ) -> PagedList:
+        response = self.client.get_with_params(
+            self.resource_paths.resources_globally(),
+            self._build_resource_paged_query_params(
+                max_results,
+                page_token,
+                {
+                    self.DATABASE_NAME_PATTERN: database_name_pattern,
+                    self.RESOURCE_NAME_PATTERN: resource_name_pattern,
+                },
+            ),
+            ListResourcesGloballyResponse,
+            self.rest_auth_function,
+        )
+        resources = response.data() if response.data() else []
+        return PagedList(resources, response.get_next_page_token())
+
+    def get_resource(self, identifier: Identifier) -> GetResourceResponse:
+        return self.client.get(
+            self.resource_paths.resource(
+                identifier.get_database_name(), identifier.get_object_name()),
+            GetResourceResponse,
+            self.rest_auth_function,
+        )
+
+    def create_resource(
+            self,
+            identifier: Identifier,
+            comment: Optional[str],
+            resource_type: ResourceType,
+    ) -> None:
+        if identifier is None:
+            raise ValueError("Resource identifier must not be None")
+        RESTUtil.validate_resource_name(identifier.get_object_name())
+        if not isinstance(resource_type, ResourceType):
+            raise TypeError("resource_type must be a ResourceType")
+        resource_type.validate_name(identifier.get_object_name())
+        if comment is not None and not isinstance(comment, str):
+            raise TypeError("comment must be a string or None")
+        request = CreateResourceRequest(
+            name=identifier.get_object_name(),
+            comment=comment,
+            resource_type=resource_type.get_value(),
+        )
+        self.client.post_without_retry(
+            self.resource_paths.resources(identifier.get_database_name()),
+            request,
+            self.rest_auth_function,
+        )
+
+    def create_resource_version(self, identifier, file_spec: ResourceFileSpec, alias=None):
+        if not isinstance(file_spec, ResourceFileSpec):
+            raise TypeError("file_spec must be a ResourceFileSpec")
+        request = CreateResourceVersionRequest(
+            uri=file_spec.uri, size=file_spec.size, last_modified_time=file_spec.last_modified_time,
+            alias=alias)
+        path = self.resource_paths.resource_versions(
+            identifier.get_database_name(), identifier.get_object_name())
+        self.client.post_without_retry(path, request, self.rest_auth_function)
+
+    def get_resource_version(self, identifier, version):
+        path = self.resource_paths.resource_version(
+            identifier.get_database_name(), identifier.get_object_name(), version)
+        return self.client.get(path, GetResourceVersionResponse, self.rest_auth_function)
+
+    def get_resource_version_by_alias(self, identifier, alias):
+        path = self.resource_paths.resource_version_by_alias(
+            identifier.get_database_name(), identifier.get_object_name(), alias)
+        return self.client.get(path, GetResourceVersionResponse, self.rest_auth_function)
+
+    def list_resource_versions_paged(self, identifier, max_results=None, page_token=None):
+        response = self.client.get_with_params(
+            self.resource_paths.resource_versions(identifier.get_database_name(), identifier.get_object_name()),
+            self._build_resource_paged_query_params(max_results, page_token, {}),
+            ListResourceVersionsResponse, self.rest_auth_function)
+        return PagedList(response.data() or [], response.get_next_page_token())
+
+    def list_resource_versions(self, identifier):
+        return self._list_resource_data_from_page_api(
+            lambda query_params: self.client.get_with_params(
+                self.resource_paths.resource_versions(identifier.get_database_name(), identifier.get_object_name()),
+                query_params, ListResourceVersionsResponse, self.rest_auth_function))
+
+    def update_resource_version(self, identifier, version, spec: ResourceFileSpec):
+        if not isinstance(spec, ResourceFileSpec):
+            raise TypeError("spec must be a ResourceFileSpec")
+        path = self.resource_paths.resource_version_file(
+            identifier.get_database_name(), identifier.get_object_name(), version)
+        request = UpdateResourceVersionRequest(spec.uri, spec.size, spec.last_modified_time)
+        return self.client.post_without_retry(
+            path, request, self.rest_auth_function, GetResourceVersionResponse)
+
+    def set_resource_version_alias(self, identifier, version, alias):
+        path = self.resource_paths.resource_version_alias(
+            identifier.get_database_name(), identifier.get_object_name(), version)
+        self.client.post_without_retry(path, SetResourceVersionAliasRequest(alias), self.rest_auth_function)
+
+    def delete_resource_version_alias(self, identifier, alias):
+        path = self.resource_paths.resource_version_by_alias(
+            identifier.get_database_name(), identifier.get_object_name(), alias)
+        self.client.delete_without_retry(path, self.rest_auth_function)
+
+    def delete_resource_version(self, identifier, version):
+        path = self.resource_paths.resource_version(
+            identifier.get_database_name(), identifier.get_object_name(), version)
+        self.client.delete_without_retry(path, self.rest_auth_function)
+
+    def drop_resource(self, identifier: Identifier) -> None:
+        self.client.delete_without_retry(
+            self.resource_paths.resource(
+                identifier.get_database_name(), identifier.get_object_name()),
+            self.rest_auth_function,
+        )
+
+    def alter_resource(self, identifier: Identifier, changes: List) -> None:
+        request = AlterResourceRequest(changes=changes)
+        self.client.post_without_retry(
+            self.resource_paths.resource(
                 identifier.get_database_name(), identifier.get_object_name()),
             request,
             self.rest_auth_function,

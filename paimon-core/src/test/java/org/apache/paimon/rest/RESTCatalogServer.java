@@ -92,6 +92,7 @@ import org.apache.paimon.rest.responses.DropPartitionsResponse;
 import org.apache.paimon.rest.responses.ErrorResponse;
 import org.apache.paimon.rest.responses.GetDatabaseResponse;
 import org.apache.paimon.rest.responses.GetFunctionResponse;
+import org.apache.paimon.rest.responses.GetResourceResponse;
 import org.apache.paimon.rest.responses.GetTableResponse;
 import org.apache.paimon.rest.responses.GetTableSnapshotResponse;
 import org.apache.paimon.rest.responses.GetTableTokenResponse;
@@ -262,6 +263,9 @@ public class RESTCatalogServer {
     private final Map<String, Function> functionStore = new ConcurrentHashMap<>();
     private final RESTCatalogModelHandler modelHandler =
             new RESTCatalogModelHandler(databaseStore, databaseLifecycleLocks);
+    private final RESTCatalogResourceHandler resourceHandler =
+            new RESTCatalogResourceHandler(
+                    this, databaseStore.keySet(), tableMetadataStore.keySet());
     private final Map<String, List<String>> columnAuthHandler = new HashMap<>();
     private final Map<String, List<Predicate>> rowFilterAuthHandler = new HashMap<>();
     private final Map<String, Map<String, Transform>> columnMaskingAuthHandler = new HashMap<>();
@@ -498,12 +502,20 @@ public class RESTCatalogServer {
                     } else if (StringUtils.startsWith(
                             request.getPath(), resourcePaths.functions())) {
                         return functionsHandle(parameters);
+                    } else if (resourcePaths.resources().equals(resourcePath)) {
+                        return resourceHandler.listGlobally(parameters);
                     } else if (request.getPath().startsWith(databaseUri)) {
                         String[] resources =
                                 resourcePath.substring((databaseUri + "/").length()).split("/");
                         String databaseName = RESTUtil.decodeString(resources[0]);
                         if (noPermissionDatabases.contains(databaseName)) {
                             throw new Catalog.DatabaseNoPermissionException(databaseName);
+                        }
+                        if (RESTCatalogResourceHandler.matches(resources)) {
+                            synchronized (databaseLifecycleLock(databaseName)) {
+                                return resourceHandler.handle(
+                                        databaseName, resources, restAuthParameter, parameters);
+                            }
                         }
                         if (!databaseStore.containsKey(databaseName)) {
                             throw new Catalog.DatabaseNotExistException(databaseName);
@@ -1604,8 +1616,7 @@ public class RESTCatalogServer {
         return mockResponse(response, 200);
     }
 
-    private <T> PagedList<T> buildPagedEntities(
-            List<T> entities, int maxResults, String pageToken) {
+    <T> PagedList<T> buildPagedEntities(List<T> entities, int maxResults, String pageToken) {
         return buildPagedEntities(entities, maxResults, pageToken, false);
     }
 
@@ -1681,6 +1692,7 @@ public class RESTCatalogServer {
                                 removeDatabaseObjects(viewStore, databaseName);
                                 removeDatabaseObjects(functionStore, databaseName);
                                 modelHandler.removeDatabase(databaseName);
+                                resourceHandler.removeDatabase(databaseName);
                                 databaseStore.remove(databaseName);
                                 permissionStore.removeDatabase(databaseName);
                                 return null;
@@ -1787,6 +1799,9 @@ public class RESTCatalogServer {
                             throw new Catalog.DatabaseNotExistException(databaseName);
                         }
                         synchronized (tableLifecycleLocks.lock(identifier.getFullName())) {
+                            if (resourceHandler.exists(identifier)) {
+                                return resourceHandler.conflict(identifier);
+                            }
                             if (tableMetadataStore.containsKey(identifier.getFullName())) {
                                 throw new Catalog.TableAlreadyExistException(identifier);
                             }
@@ -1851,7 +1866,7 @@ public class RESTCatalogServer {
         return tables;
     }
 
-    private boolean matchNamePattern(String name, String pattern) {
+    boolean matchNamePattern(String name, String pattern) {
         RESTUtil.validatePrefixSqlPattern(pattern);
         String regex = sqlPatternToRegex(pattern);
         return Pattern.compile(regex).matcher(name).matches();
@@ -3427,7 +3442,7 @@ public class RESTCatalogServer {
         }
     }
 
-    private MockResponse mockResponse(RESTResponse response, int httpCode) {
+    MockResponse mockResponse(RESTResponse response, int httpCode) {
         try {
             return new MockResponse()
                     .setResponseCode(httpCode)
@@ -3494,7 +3509,7 @@ public class RESTCatalogServer {
         return table;
     }
 
-    private static int getMaxResults(Map<String, String> parameters) {
+    static int getMaxResults(Map<String, String> parameters) {
         String strMaxResults = parameters.get(MAX_RESULTS);
         Integer maxResults =
                 Objects.nonNull(strMaxResults) ? Integer.parseInt(strMaxResults) : null;
@@ -3928,6 +3943,8 @@ public class RESTCatalogServer {
         } else if (entity instanceof GetFunctionResponse) {
             GetFunctionResponse functionResponse = (GetFunctionResponse) entity;
             return functionResponse.name();
+        } else if (entity instanceof GetResourceResponse) {
+            return ((GetResourceResponse) entity).name();
         } else if (entity instanceof Identifier) {
             Identifier identifier = (Identifier) entity;
             return identifier.getFullName();
@@ -3936,7 +3953,7 @@ public class RESTCatalogServer {
         }
     }
 
-    private MockResponse handleInvalidMaxResults(Map<String, String> parameters) {
+    MockResponse handleInvalidMaxResults(Map<String, String> parameters) {
         String maxResults = parameters.get(MAX_RESULTS);
         LOG.error("Invalid maxResults value: {}", maxResults);
         return mockResponse(

@@ -40,6 +40,8 @@ from pypaimon.management.permission_resource import PermissionResource
 from pypaimon.management.policy_type import PolicyType
 from pypaimon.management.resource_type import ResourceType
 from pypaimon.management.row_filter import RowFilter
+from pypaimon.resource.resource_type import ResourceType as FileResourceType
+from pypaimon.resource.resource_version import ResourceFileSpec
 from pypaimon.schema.schema import Schema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
@@ -65,6 +67,10 @@ _ARGUMENTS = {
         ),
     ),
     SemanticViewDefinition: SemanticViewDefinition("ossie-yaml", "name: revenue"),
+    FileResourceType: FileResourceType.FILE,
+    ResourceFileSpec: ResourceFileSpec("file:///t", 1, 0),
+    "version": 0,
+    "alias": "stable",
     str: "SELECT",
     bool: False,
     Identifier: Identifier.create("db", "t"),

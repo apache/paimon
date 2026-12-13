@@ -28,6 +28,7 @@ const sidebars = {
           "concepts/data-types",
           "concepts/views",
           "concepts/functions",
+          "concepts/resources",
           "concepts/system-tables"
         ]
       },

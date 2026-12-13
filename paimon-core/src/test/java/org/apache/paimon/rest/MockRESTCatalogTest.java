@@ -45,6 +45,10 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.Transform;
 import org.apache.paimon.predicate.UpperTransform;
+import org.apache.paimon.resource.Resource;
+import org.apache.paimon.resource.ResourceFileNotAvailableException;
+import org.apache.paimon.resource.ResourceFileSpec;
+import org.apache.paimon.resource.ResourceVersion;
 import org.apache.paimon.rest.auth.AuthProvider;
 import org.apache.paimon.rest.auth.AuthProviderEnum;
 import org.apache.paimon.rest.auth.BearTokenAuthProvider;
@@ -88,7 +92,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -104,9 +112,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.catalog.Catalog.SYSTEM_DATABASE_NAME;
 import static org.apache.paimon.catalog.Catalog.TABLE_DEFAULT_OPTION_PREFIX;
+import static org.apache.paimon.resource.ResourceType.FILE;
 import static org.apache.paimon.rest.RESTApi.HEADER_PREFIX;
 import static org.apache.paimon.rest.RESTApi.READ_VIA_HEADER;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -2136,6 +2146,354 @@ class MockRESTCatalogTest extends RESTCatalogTest {
             } catch (Exception e) {
                 throw new RuntimeException("Failed to verify authorization header", e);
             }
+        }
+    }
+
+    @Test
+    void testTableAndResourceNameConflictsInBothCreationOrders() throws Exception {
+        Schema schema = Schema.newBuilder().column("id", DataTypes.INT()).build();
+        for (boolean tableFirst : new boolean[] {true, false}) {
+            Identifier id = Identifier.create("namespace_" + tableFirst, "shared");
+            catalog.createDatabase(id.getDatabaseName(), false);
+            Resource metadata = Resource.toResource(FILE, id, null, "/shared.bin", 1, 0);
+            if (tableFirst) {
+                catalog.createTable(id, schema, false);
+                assertThatThrownBy(
+                                () ->
+                                        catalog.createResource(
+                                                id,
+                                                metadata.resourceType(),
+                                                metadata.comment().orElse(null),
+                                                true))
+                        .isInstanceOf(Catalog.ResourceAlreadyExistException.class);
+                assertThat(catalog.listResources(id.getDatabaseName())).doesNotContain("shared");
+            } else {
+                catalog.createResource(
+                        id, metadata.resourceType(), metadata.comment().orElse(null), false);
+                catalog.createResourceVersion(
+                        id,
+                        new ResourceFileSpec(
+                                metadata.uri(), metadata.size(), metadata.lastModifiedTime()),
+                        null);
+                assertThatThrownBy(() -> catalog.createTable(id, schema, false))
+                        .isInstanceOf(Catalog.TableAlreadyExistException.class);
+                assertThat(catalog.listResourceVersions(id)).hasSize(1);
+            }
+        }
+    }
+
+    @Test
+    void testVersionCreationAcceptsOmittedNullAndLegacyZero() throws Exception {
+        catalog.createDatabase("raw_version_db", false);
+        String[] values = {null, "null", "0"};
+        for (int i = 0; i < values.length; i++) {
+            Identifier id = Identifier.create("raw_version_db", "weights" + i + ".bin");
+            restCatalog.api().createResource(id, null, FILE);
+            assertThat(postRawResourceVersion(id, values[i])).isEqualTo(200);
+            assertThat(postRawResourceVersion(id, values[i])).isEqualTo(200);
+            assertThat(catalog.listResourceVersions(id))
+                    .extracting(ResourceVersion::version)
+                    .containsExactly(0, 1);
+        }
+    }
+
+    @Test
+    void testInvalidRawVersionNumbersDoNotRegisterFiles() throws Exception {
+        catalog.createDatabase("invalid_raw_version_db", false);
+        for (boolean existing : new boolean[] {false, true}) {
+            Identifier id =
+                    Identifier.create("invalid_raw_version_db", "weights" + existing + ".bin");
+            restCatalog.api().createResource(id, null, FILE);
+            if (existing) {
+                catalog.createResourceVersion(id, new ResourceFileSpec("/original", 1, 1), null);
+            }
+            for (String value :
+                    new String[] {
+                        "1", "-1", "\"0\"", "true", "false", "0.0", "0.5", "4294967296"
+                    }) {
+                assertThat(postRawResourceVersion(id, value)).isEqualTo(400);
+                assertThat(catalog.listResourceVersions(id)).hasSize(existing ? 1 : 0);
+                if (existing) {
+                    assertThat(catalog.getResourceVersion(id, 0).uri()).isEqualTo("/original");
+                }
+            }
+        }
+    }
+
+    private int postRawResourceVersion(Identifier identifier, String versionValue)
+            throws Exception {
+        String versionField = versionValue == null ? "" : "\"version\":" + versionValue + ",";
+        String body =
+                "{" + versionField + "\"uri\":\"/uploaded\",\"size\":1,\"lastModifiedTime\":-1}";
+        return postRawResourceVersionFile(identifier, "/versions", body);
+    }
+
+    @Test
+    void testRawVersionFileMetadataIsRequiredAndIntegral() throws Exception {
+        Identifier id = Identifier.create("raw_file_metadata_db", "weights.bin");
+        catalog.createDatabase(id.getDatabaseName(), false);
+        restCatalog.api().createResource(id, null, FILE);
+        catalog.createResourceVersion(id, new ResourceFileSpec("/original", 1, 1), null);
+        for (String path : new String[] {"/versions", "/versions/0/resource"}) {
+            for (String field : new String[] {"size", "lastModifiedTime"}) {
+                for (String value :
+                        new String[] {
+                            null, "null", "true", "\"1\"", "0.5", "9223372036854775808", "-2"
+                        }) {
+                    String otherField = "size".equals(field) ? "lastModifiedTime" : "size";
+                    String body =
+                            "{\"uri\":\"/invalid\",\""
+                                    + otherField
+                                    + "\":1"
+                                    + (value == null ? "" : ",\"" + field + "\":" + value)
+                                    + "}";
+                    assertThat(postRawResourceVersionFile(id, path, body))
+                            .as("%s %s=%s", path, field, value)
+                            .isEqualTo(400);
+                    assertThat(catalog.listResourceVersions(id)).hasSize(1);
+                    assertThat(catalog.getResourceVersion(id, 0).uri()).isEqualTo("/original");
+                }
+            }
+            assertThat(postRawResourceVersionFile(id, path, "null"))
+                    .as("%s null body", path)
+                    .isEqualTo(400);
+            assertThat(
+                            postRawResourceVersionFile(
+                                    id, path, "{\"uri\":123,\"size\":0,\"lastModifiedTime\":0}"))
+                    .as("%s uri=123", path)
+                    .isEqualTo(400);
+            if ("/versions".equals(path)) {
+                assertThat(
+                                postRawResourceVersionFile(
+                                        id,
+                                        path,
+                                        "{\"alias\":false,\"uri\":\"/invalid\",\"size\":0,\"lastModifiedTime\":0}"))
+                        .as("%s alias=false", path)
+                        .isEqualTo(400);
+            }
+            assertThat(catalog.listResourceVersions(id)).hasSize(1);
+            assertThat(catalog.getResourceVersion(id, 0).uri()).isEqualTo("/original");
+            for (long number : new long[] {0, -1}) {
+                String body =
+                        "{\"uri\":\"/valid\",\"size\":"
+                                + number
+                                + ",\"lastModifiedTime\":"
+                                + number
+                                + "}";
+                assertThat(postRawResourceVersionFile(id, path, body)).isEqualTo(200);
+                ResourceVersion version =
+                        "/versions".equals(path)
+                                ? catalog.getResourceVersion(id, 1)
+                                : catalog.getResourceVersion(id, 0);
+                assertThat(version.size()).isEqualTo(number);
+                assertThat(version.lastModifiedTime()).isEqualTo(number);
+                if ("/versions".equals(path)) {
+                    catalog.deleteResourceVersion(id, 1);
+                }
+            }
+        }
+    }
+
+    private int postRawResourceVersionFile(Identifier identifier, String path, String body)
+            throws Exception {
+        String url =
+                restCatalogServer.getUrl()
+                        + "v1/paimon/databases/"
+                        + identifier.getDatabaseName()
+                        + "/resources/"
+                        + identifier.getObjectName()
+                        + path;
+        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            connection.setConnectTimeout(5000);
+            connection.setReadTimeout(5000);
+            connection.setRequestMethod("POST");
+            connection.setRequestProperty("Content-Type", "application/json");
+            connection.setRequestProperty("Authorization", "Bearer init_token");
+            connection.setRequestProperty(serverDefineHeaderName, serverDefineHeaderValue);
+            connection.setDoOutput(true);
+            try (OutputStream output = connection.getOutputStream()) {
+                output.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+            return connection.getResponseCode();
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    @Test
+    void testSettingAliasRejectsNullOrMissingWithoutClearingIt() throws Exception {
+        Identifier id = Identifier.create("required_alias_db", "weights.bin");
+        catalog.createDatabase(id.getDatabaseName(), false);
+        restCatalog.api().createResource(id, null, FILE);
+        catalog.createResourceVersion(id, new ResourceFileSpec("/file", 1, 1), "release-a");
+        for (String body :
+                new String[] {
+                    "null", "{}", "{\"alias\":null}", "{\"alias\":\"\"}", "{\"alias\":false}"
+                }) {
+            assertThat(postRawResourceVersionFile(id, "/versions/0/aliases", body)).isEqualTo(400);
+            assertThat(catalog.getResourceVersion(id, 0).alias()).contains("release-a");
+        }
+        catalog.deleteResourceVersionAlias(id, "release-a");
+        assertThat(catalog.getResourceVersion(id, 0).alias()).isEmpty();
+    }
+
+    @Test
+    void testLogicalResourceCreationDoesNotCreateVersion() throws Exception {
+        Identifier id = Identifier.create("logical_resource_db", "weights.bin");
+        catalog.createDatabase(id.getDatabaseName(), false);
+        catalog.createResource(id, FILE, "weights", false);
+        assertThat(catalog.listResources(id.getDatabaseName())).contains(id.getObjectName());
+        assertThat(catalog.listResourceVersions(id)).isEmpty();
+        assertThatThrownBy(() -> catalog.getResource(id))
+                .isInstanceOf(ResourceFileNotAvailableException.class);
+        Resource metadata = Resource.toResource(FILE, id, "weights", "/weights.bin", 100L, 10L);
+        catalog.createResource(id, metadata.resourceType(), metadata.comment().orElse(null), true);
+        assertThat(catalog.listResourceVersions(id)).isEmpty();
+        assertThatThrownBy(
+                        () ->
+                                catalog.createResource(
+                                        id,
+                                        metadata.resourceType(),
+                                        metadata.comment().orElse(null),
+                                        false))
+                .isInstanceOf(Catalog.ResourceAlreadyExistException.class);
+        catalog.createResourceVersion(
+                id,
+                new ResourceFileSpec(metadata.uri(), metadata.size(), metadata.lastModifiedTime()),
+                "release-a");
+        assertThat(catalog.listResourceVersions(id)).hasSize(1);
+        assertThat(catalog.getResourceVersionByAlias(id, "release-a").size()).isEqualTo(100L);
+    }
+
+    @Test
+    void testInvalidResourceAliasesDoNotWriteMetadata() throws Exception {
+        Identifier id = Identifier.create("invalid_alias_db", "weights.bin");
+        catalog.createDatabase(id.getDatabaseName(), false);
+        Resource metadata = Resource.toResource(FILE, id, null, "/weights.bin", 100L, 10L);
+        String tooLong = String.join("", Collections.nCopies(256, "a"));
+        List<String> invalidAliases =
+                java.util.Arrays.asList(
+                        "", ".", "..", "release+plus", "blue green", "版本一", "release/a", tooLong);
+        for (String alias : invalidAliases) {
+            assertThatThrownBy(
+                            () ->
+                                    catalog.createResourceVersion(
+                                            id,
+                                            new ResourceFileSpec(
+                                                    metadata.uri(),
+                                                    metadata.size(),
+                                                    metadata.lastModifiedTime()),
+                                            alias))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(catalog.listResources(id.getDatabaseName())).isEmpty();
+
+        catalog.createResource(id, metadata.resourceType(), metadata.comment().orElse(null), false);
+        catalog.createResourceVersion(
+                id,
+                new ResourceFileSpec(metadata.uri(), metadata.size(), metadata.lastModifiedTime()),
+                "Release_A-1.2");
+        ResourceVersion initial = catalog.getResourceVersionByAlias(id, "Release_A-1.2");
+        for (String alias : invalidAliases) {
+            assertThatThrownBy(
+                            () ->
+                                    catalog.createResourceVersion(
+                                            id,
+                                            new ResourceFileSpec(
+                                                    metadata.uri(),
+                                                    metadata.size(),
+                                                    metadata.lastModifiedTime()),
+                                            alias))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> catalog.setResourceVersionAlias(id, initial.version(), alias))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(catalog.listResourceVersions(id)).hasSize(1);
+        assertThat(catalog.getResourceVersion(id, initial.version()).alias())
+                .contains("Release_A-1.2");
+        String longestAlias = String.join("", Collections.nCopies(255, "a"));
+        catalog.setResourceVersionAlias(id, initial.version(), longestAlias);
+        assertThat(catalog.getResourceVersionByAlias(id, longestAlias).version())
+                .isEqualTo(initial.version());
+    }
+
+    @Test
+    void testLogicalCreationAndFirstVersionRegistrationAreIndependent() throws Exception {
+        Identifier id = Identifier.create("partial_resource_db", "weights.bin");
+        catalog.createDatabase(id.getDatabaseName(), false);
+        AtomicInteger attempts = new AtomicInteger();
+        IllegalArgumentException failure =
+                new IllegalArgumentException("DLF rejected first version");
+        RESTCatalog failingCatalog =
+                new RESTCatalog(CatalogContext.create(restCatalog.api().options()), false) {
+                    @Override
+                    public void createResourceVersion(
+                            Identifier identifier,
+                            org.apache.paimon.resource.ResourceFileSpec fileSpec,
+                            String alias) {
+                        attempts.incrementAndGet();
+                        try {
+                            assertThat(listResources(identifier.getDatabaseName()))
+                                    .contains(identifier.getObjectName());
+                            assertThat(listResourceVersions(identifier)).isEmpty();
+                        } catch (Catalog.DatabaseNotExistException
+                                | Catalog.ResourceNotExistException e) {
+                            throw new AssertionError(e);
+                        }
+                        throw failure;
+                    }
+                };
+        Resource metadata = Resource.toResource(FILE, id, "weights", "/weights.bin", 100L, 10L);
+        failingCatalog.createResource(
+                id, metadata.resourceType(), metadata.comment().orElse(null), false);
+        assertThat(attempts.get()).isZero();
+        assertThat(catalog.listResources(id.getDatabaseName())).contains(id.getObjectName());
+        assertThat(catalog.listResourceVersions(id)).isEmpty();
+        assertThatThrownBy(() -> catalog.getResource(id))
+                .isInstanceOf(ResourceFileNotAvailableException.class);
+        assertThatThrownBy(
+                        () ->
+                                failingCatalog.createResourceVersion(
+                                        id,
+                                        new ResourceFileSpec(
+                                                metadata.uri(),
+                                                metadata.size(),
+                                                metadata.lastModifiedTime()),
+                                        "release-a"))
+                .isSameAs(failure);
+        failingCatalog.createResource(
+                id, metadata.resourceType(), metadata.comment().orElse(null), true);
+        assertThatThrownBy(
+                        () ->
+                                failingCatalog.createResource(
+                                        id,
+                                        metadata.resourceType(),
+                                        metadata.comment().orElse(null),
+                                        false))
+                .isInstanceOf(Catalog.ResourceAlreadyExistException.class);
+        assertThat(attempts.get()).isEqualTo(1);
+        catalog.createResourceVersion(
+                id,
+                new ResourceFileSpec(metadata.uri(), metadata.size(), metadata.lastModifiedTime()),
+                "release-a");
+        assertThat(catalog.getResourceVersionByAlias(id, "release-a").uri())
+                .isEqualTo(metadata.uri());
+        assertThat(catalog.listResourceVersions(id)).hasSize(1);
+        failingCatalog.close();
+    }
+
+    @Test
+    void testResourceNamesMatchingTableSubroutes() throws Exception {
+        catalog.createDatabase("reserved_resource_names_db", false);
+        for (String name : new String[] {"rename", "commit"}) {
+            Identifier id = Identifier.create("reserved_resource_names_db", name);
+            catalog.createResource(id, FILE, name, false);
+            catalog.createResourceVersion(
+                    id, new ResourceFileSpec("file:///tmp/" + name, 10L, 20L), "v0");
+            assertThat(catalog.getResource(id).name()).isEqualTo(name);
+            assertThat(catalog.getResourceVersion(id, 0).alias()).contains("v0");
+            catalog.dropResource(id, false);
         }
     }
 }

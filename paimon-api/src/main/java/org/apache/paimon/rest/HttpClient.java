@@ -33,6 +33,8 @@ import org.apache.hc.client5.http.classic.methods.HttpDelete;
 import org.apache.hc.client5.http.classic.methods.HttpGet;
 import org.apache.hc.client5.http.classic.methods.HttpPost;
 import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.protocol.HttpClientContext;
 import org.apache.hc.core5.http.ClassicHttpResponse;
 import org.apache.hc.core5.http.ContentType;
 import org.apache.hc.core5.http.Header;
@@ -98,6 +100,35 @@ public class HttpClient implements RESTClient {
             RESTRequest body,
             Class<T> responseType,
             RESTAuthFunction restAuthFunction) {
+        return post(
+                path,
+                body,
+                responseType,
+                restAuthFunction,
+                body != null && !body.isRetrySafe()
+                        ? ExponentialHttpRequestRetryStrategy.retryUnsafeContext()
+                        : null);
+    }
+
+    /** Sends a non-idempotent POST without automatically replaying it. */
+    void postWithoutRetry(String path, RESTRequest body, RESTAuthFunction restAuthFunction) {
+        postWithoutRetry(path, body, null, restAuthFunction);
+    }
+
+    <T extends RESTResponse> T postWithoutRetry(
+            String path,
+            RESTRequest body,
+            Class<T> responseType,
+            RESTAuthFunction restAuthFunction) {
+        return post(path, body, responseType, restAuthFunction, noReplayContext());
+    }
+
+    private <T extends RESTResponse> T post(
+            String path,
+            RESTRequest body,
+            Class<T> responseType,
+            RESTAuthFunction restAuthFunction,
+            @Nullable HttpContext context) {
         HttpPost httpPost = HttpClientUtils.newHttpPost(getRequestUrl(path, null));
         String encodedBody = RESTUtil.encodedBody(body);
         if (encodedBody != null) {
@@ -105,13 +136,7 @@ public class HttpClient implements RESTClient {
         }
         Header[] authHeaders = getHeaders(path, "POST", encodedBody, restAuthFunction);
         httpPost.setHeaders(authHeaders);
-        // A POST the server cannot absorb twice is sent exactly once, whatever the status says.
-        return exec(
-                httpPost,
-                responseType,
-                body != null && !body.isRetrySafe()
-                        ? ExponentialHttpRequestRetryStrategy.retryUnsafeContext()
-                        : null);
+        return exec(httpPost, responseType, context);
     }
 
     @Override
@@ -122,6 +147,28 @@ public class HttpClient implements RESTClient {
     @Override
     public <T extends RESTResponse> T delete(
             String path, RESTRequest body, RESTAuthFunction restAuthFunction) {
+        return delete(path, body, restAuthFunction, null);
+    }
+
+    /** Deletes a resource without replaying the request against a potentially reused name. */
+    void deleteWithoutRetry(String path, RESTAuthFunction restAuthFunction) {
+        delete(path, null, restAuthFunction, noReplayContext());
+    }
+
+    private static HttpClientContext noReplayContext() {
+        HttpClientContext context = ExponentialHttpRequestRetryStrategy.retryUnsafeContext();
+        context.setRequestConfig(
+                RequestConfig.copy(HttpClientUtils.DEFAULT_REQUEST_CONFIG)
+                        .setRedirectsEnabled(false)
+                        .build());
+        return context;
+    }
+
+    private <T extends RESTResponse> T delete(
+            String path,
+            RESTRequest body,
+            RESTAuthFunction restAuthFunction,
+            @Nullable HttpContext context) {
         HttpDelete httpDelete = HttpClientUtils.newHttpDelete(getRequestUrl(path, null));
         String encodedBody = RESTUtil.encodedBody(body);
         if (encodedBody != null) {
@@ -129,7 +176,7 @@ public class HttpClient implements RESTClient {
         }
         Header[] authHeaders = getHeaders(path, "DELETE", encodedBody, restAuthFunction);
         httpDelete.setHeaders(authHeaders);
-        return exec(httpDelete, null);
+        return exec(httpDelete, null, context);
     }
 
     @VisibleForTesting

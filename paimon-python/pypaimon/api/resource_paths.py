@@ -33,6 +33,8 @@ class ResourcePaths:
     PARTITIONS = "partitions"
     FUNCTIONS = "functions"
     FUNCTION_DETAILS = "function-details"
+    RESOURCES = "resources"
+    RESOURCE_DETAILS = "resource-details"
     MODELS = "models"
     SEMANTIC_VIEWS = "semantic-views"
     TAGS = "tags"
@@ -122,6 +124,55 @@ class ResourcePaths:
     def function(self, database_name: str, function_name: str) -> str:
         return "{}/{}/{}/{}/{}".format(self.base_path, self.DATABASES, RESTUtil.encode_string(database_name),
                                        self.FUNCTIONS, RESTUtil.encode_string(function_name))
+
+    def resources_globally(self) -> str:
+        return "{}/{}".format(self.base_path, self.RESOURCES)
+
+    @staticmethod
+    def _validate_resource_database(database_name: str) -> None:
+        if (not isinstance(database_name, str)
+                or not database_name.strip()
+                or database_name in (".", "..")):
+            raise ValueError("Database name must not be empty, '.', or '..'")
+
+    def resources(self, database_name: str) -> str:
+        self._validate_resource_database(database_name)
+        return "{}/{}/{}/{}".format(self.base_path, self.DATABASES,
+                                    RESTUtil.encode_string(database_name), self.RESOURCES)
+
+    def resource_details(self, database_name: str) -> str:
+        self._validate_resource_database(database_name)
+        return "{}/{}/{}/{}".format(self.base_path, self.DATABASES,
+                                    RESTUtil.encode_string(database_name), self.RESOURCE_DETAILS)
+
+    def resource_token(self, database_name: str, resource_name: str) -> str:
+        self._validate_resource_database(database_name)
+        RESTUtil.validate_resource_name(resource_name)
+        return self.table_token(database_name, resource_name)
+
+    def resource_versions(self, database_name: str, resource_name: str) -> str:
+        return self.resource(database_name, resource_name) + "/versions"
+
+    def resource_version(self, database_name: str, resource_name: str, version: int) -> str:
+        if isinstance(version, bool) or not isinstance(version, int) or not 0 <= version <= 2**31 - 1:
+            raise ValueError("Resource version must be a non-negative 32-bit integer")
+        return self.resource_versions(database_name, resource_name) + "/" + str(version)
+
+    def resource_version_by_alias(self, database_name: str, resource_name: str, alias: str) -> str:
+        if alias is None:
+            raise ValueError("Resource version alias must not be None for querying or deleting")
+        RESTUtil.validate_resource_version_alias(alias)
+        return self.resource(database_name, resource_name) + "/aliases/" + RESTUtil.encode_string(alias)
+
+    def resource_version_alias(self, database_name: str, resource_name: str, version: int) -> str:
+        return self.resource_version(database_name, resource_name, version) + "/aliases"
+
+    def resource_version_file(self, database_name: str, resource_name: str, version: int) -> str:
+        return self.resource_version(database_name, resource_name, version) + "/resource"
+
+    def resource(self, database_name: str, resource_name: str) -> str:
+        RESTUtil.validate_resource_name(resource_name)
+        return self.resources(database_name) + "/" + RESTUtil.encode_string(resource_name)
 
     def models(self, database_name: str) -> str:
         return "{}/{}/{}/{}".format(

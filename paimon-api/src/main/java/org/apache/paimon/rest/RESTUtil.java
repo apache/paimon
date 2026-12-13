@@ -41,11 +41,14 @@ import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /** Util for REST. */
 public class RESTUtil {
 
     private static final Joiner.MapJoiner FORM_JOINER = Joiner.on("&").withKeyValueSeparator("=");
+    private static final Pattern RESOURCE_VERSION_ALIAS_PATTERN =
+            Pattern.compile("[a-zA-Z0-9_.-]{1,255}");
 
     public static Map<String, String> extractPrefixMap(Options options, String prefix) {
         return extractPrefixMap(options.toMap(), prefix);
@@ -97,6 +100,21 @@ public class RESTUtil {
         }
 
         return builder.build();
+    }
+
+    public static void validateResourceVersionAlias(String alias) {
+        Preconditions.checkArgument(
+                alias == null || RESOURCE_VERSION_ALIAS_PATTERN.matcher(alias).matches(),
+                "Resource version alias must be 1 to 255 characters and contain only "
+                        + "letters, digits, '_', '-', or '.'.");
+        Preconditions.checkArgument(
+                !".".equals(alias) && !"..".equals(alias),
+                "Resource version alias must not be '.' or '..'.");
+    }
+
+    public static void validateResourceName(String name) {
+        Preconditions.checkArgument(
+                RESTFunctionValidator.isValidFunctionName(name), "Invalid resource name: %s", name);
     }
 
     public static String encodeString(String toEncode) {

@@ -18,25 +18,35 @@
 
 package org.apache.paimon.rest;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.function.FunctionChange;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.resource.Resource;
+import org.apache.paimon.resource.ResourceType;
+import org.apache.paimon.resource.ResourceVersion;
 import org.apache.paimon.rest.requests.AlterDatabaseRequest;
 import org.apache.paimon.rest.requests.AlterFunctionRequest;
+import org.apache.paimon.rest.requests.AlterResourceRequest;
 import org.apache.paimon.rest.requests.AlterTableRequest;
 import org.apache.paimon.rest.requests.AlterViewRequest;
 import org.apache.paimon.rest.requests.CreateDatabaseRequest;
 import org.apache.paimon.rest.requests.CreateFunctionRequest;
 import org.apache.paimon.rest.requests.CreatePartitionsRequest;
+import org.apache.paimon.rest.requests.CreateResourceRequest;
+import org.apache.paimon.rest.requests.CreateResourceVersionRequest;
 import org.apache.paimon.rest.requests.CreateTableRequest;
 import org.apache.paimon.rest.requests.CreateViewRequest;
 import org.apache.paimon.rest.requests.DropPartitionsRequest;
 import org.apache.paimon.rest.requests.ListPartitionsByFilterRequest;
 import org.apache.paimon.rest.requests.RenameTableRequest;
 import org.apache.paimon.rest.requests.RollbackTableRequest;
+import org.apache.paimon.rest.requests.SetResourceVersionAliasRequest;
+import org.apache.paimon.rest.requests.UpdateResourceVersionRequest;
 import org.apache.paimon.rest.responses.AlterDatabaseResponse;
 import org.apache.paimon.rest.responses.AuthTableQueryResponse;
 import org.apache.paimon.rest.responses.ConfigResponse;
@@ -45,11 +55,14 @@ import org.apache.paimon.rest.responses.DropPartitionsResponse;
 import org.apache.paimon.rest.responses.ErrorResponse;
 import org.apache.paimon.rest.responses.GetDatabaseResponse;
 import org.apache.paimon.rest.responses.GetFunctionResponse;
+import org.apache.paimon.rest.responses.GetResourceResponse;
+import org.apache.paimon.rest.responses.GetResourceVersionResponse;
 import org.apache.paimon.rest.responses.GetTableResponse;
 import org.apache.paimon.rest.responses.GetTableTokenResponse;
 import org.apache.paimon.rest.responses.GetViewResponse;
 import org.apache.paimon.rest.responses.ListDatabasesResponse;
 import org.apache.paimon.rest.responses.ListPartitionsResponse;
+import org.apache.paimon.rest.responses.ListResourceVersionsResponse;
 import org.apache.paimon.rest.responses.ListTablesResponse;
 import org.apache.paimon.rest.responses.ListViewsResponse;
 import org.apache.paimon.schema.SchemaChange;
@@ -667,6 +680,149 @@ public class RESTApiJsonTest {
         String requestStr = RESTApi.toJson(request);
         AlterFunctionRequest parseData = RESTApi.fromJson(requestStr, AlterFunctionRequest.class);
         assertEquals(parseData.changes().size(), request.changes().size());
+    }
+
+    @Test
+    public void getResourceResponseParseTest() throws Exception {
+        GetResourceResponse response = MockRESTMessage.getResourceResponse();
+        String responseStr = RESTApi.toJson(response);
+        GetResourceResponse parseData = RESTApi.fromJson(responseStr, GetResourceResponse.class);
+        assertEquals(response.name(), parseData.name());
+        assertEquals(response.comment(), parseData.comment());
+        assertEquals(response.uri(), parseData.uri());
+        assertEquals(response.size(), parseData.size());
+        assertEquals(response.lastModifiedTime(), parseData.lastModifiedTime());
+        assertEquals(response.resourceType(), parseData.resourceType());
+    }
+
+    @Test
+    public void createResourceRequestParseTest() throws JsonProcessingException {
+        CreateResourceRequest request = MockRESTMessage.createResourceRequest();
+        String requestStr = RESTApi.toJson(request);
+        CreateResourceRequest parseData = RESTApi.fromJson(requestStr, CreateResourceRequest.class);
+        assertEquals(request.name(), parseData.name());
+        assertEquals(request.comment(), parseData.comment());
+        assertEquals(request.resourceType(), parseData.resourceType());
+    }
+
+    @Test
+    public void alterResourceRequestParseTest() throws JsonProcessingException {
+        AlterResourceRequest request = MockRESTMessage.alterResourceRequest();
+        String requestStr = RESTApi.toJson(request);
+        AlterResourceRequest parseData = RESTApi.fromJson(requestStr, AlterResourceRequest.class);
+        assertEquals(request.changes().size(), parseData.changes().size());
+        for (int i = 0; i < request.changes().size(); i++) {
+            assertEquals(request.changes().get(i), parseData.changes().get(i));
+        }
+    }
+
+    @Test
+    public void resourceVersionProtocolCompatibilityTest() throws Exception {
+        CreateResourceRequest old =
+                RESTApi.fromJson(
+                        "{\"name\":\"weights.bin\",\"comment\":null,\"uri\":\"/a\",\"resourceType\":\"file\"}",
+                        CreateResourceRequest.class);
+        assertEquals("weights.bin", old.name());
+        CreateResourceRequest create = new CreateResourceRequest("weights.bin", "c", "file");
+        org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode encoded =
+                RESTApi.OBJECT_MAPPER.readTree(RESTApi.toJson(create));
+        assertEquals(3, encoded.size());
+        assertFalse(encoded.has("uri"));
+        assertFalse(encoded.has("size"));
+        assertFalse(encoded.has("lastModifiedTime"));
+        assertFalse(encoded.has("alias"));
+        CreateResourceVersionRequest version =
+                RESTApi.fromJson(
+                        RESTApi.toJson(
+                                new CreateResourceVersionRequest("release-b", "/b", 11L, 20L)),
+                        CreateResourceVersionRequest.class);
+        assertFalse(RESTApi.OBJECT_MAPPER.readTree(RESTApi.toJson(version)).has("version"));
+        assertEquals("release-b", version.alias());
+        UpdateResourceVersionRequest file =
+                RESTApi.fromJson(
+                        RESTApi.toJson(new UpdateResourceVersionRequest("/b", -1, -1)),
+                        UpdateResourceVersionRequest.class);
+        assertEquals(-1, file.size());
+        assertEquals(
+                RESTApi.OBJECT_MAPPER.readTree(
+                        "{\"uri\":\"/b\",\"size\":-1,\"lastModifiedTime\":-1}"),
+                RESTApi.OBJECT_MAPPER.readTree(RESTApi.toJson(file)));
+        assertEquals("/b", version.uri());
+        assertEquals(11L, version.size());
+        assertFalse(RESTApi.toJson(version).contains("requestId"));
+        assertFalse(RESTApi.toJson(create).contains("requestId"));
+        assertFalse(RESTApi.toJson(file).contains("requestId"));
+        GetResourceVersionResponse response =
+                new GetResourceVersionResponse(
+                        "weights.bin",
+                        "c",
+                        "/a",
+                        42,
+                        10,
+                        "file",
+                        "owner",
+                        1,
+                        "owner",
+                        1,
+                        "owner",
+                        7,
+                        "release-a");
+        GetResourceVersionResponse roundTrip =
+                RESTApi.fromJson(RESTApi.toJson(response), GetResourceVersionResponse.class);
+        assertEquals(7, roundTrip.version());
+        assertEquals("release-a", roundTrip.alias());
+        GetResourceResponse legacy =
+                RESTApi.fromJson(RESTApi.toJson(response), GetResourceResponse.class);
+        assertEquals("/a", legacy.uri());
+        ListResourceVersionsResponse page =
+                new ListResourceVersionsResponse(
+                        java.util.Collections.singletonList(response), "7");
+        ListResourceVersionsResponse result =
+                RESTApi.fromJson(RESTApi.toJson(page), ListResourceVersionsResponse.class);
+        assertEquals(7, result.data().get(0).version());
+        assertEquals("7", result.getNextPageToken());
+    }
+
+    @Test
+    public void resourceVersionOptionalAliasTest() throws Exception {
+        CreateResourceVersionRequest request =
+                RESTApi.fromJson(
+                        "{\"uri\":\"/a\",\"size\":5,\"lastModifiedTime\":10}",
+                        CreateResourceVersionRequest.class);
+        assertNull(request.alias());
+        Identifier id = Identifier.create("demo", "weights.bin");
+        Resource file =
+                Resource.toResource(
+                        ResourceType.FILE, id, "comment", "/a", 5L, 10L, LocalFileIO.create());
+        ResourceVersion version = new ResourceVersion(id, 0, null, file);
+        GetResourceVersionResponse parsed =
+                RESTApi.fromJson(RESTApi.toJson(version), GetResourceVersionResponse.class);
+        assertNull(parsed.alias());
+        assertEquals(0, parsed.version());
+        assertThrows(
+                org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.JsonProcessingException
+                        .class,
+                () ->
+                        RESTApi.fromJson(
+                                "{\"uri\":\"/a\",\"resourceType\":\"file\"}",
+                                GetResourceVersionResponse.class));
+        assertEquals("/a", parsed.uri());
+        assertEquals(5L, parsed.size());
+        assertEquals(10L, parsed.lastModifiedTime());
+        assertEquals("file", parsed.resourceType());
+        assertEquals("comment", parsed.comment());
+        SetResourceVersionAliasRequest alias =
+                RESTApi.fromJson(
+                        RESTApi.toJson(new SetResourceVersionAliasRequest("release-a")),
+                        SetResourceVersionAliasRequest.class);
+        assertEquals("release-a", alias.alias());
+        ResourcePaths paths = new ResourcePaths("demo");
+        assertTrue(
+                paths.resourceVersionByAlias("db", "weights.bin", "release-a")
+                        .endsWith("/resources/weights.bin/aliases/release-a"));
+        assertTrue(
+                paths.resourceVersionAlias("db", "weights.bin", 7)
+                        .endsWith("/resources/weights.bin/versions/7/aliases"));
     }
 
     @Test

@@ -30,6 +30,11 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.resource.Resource;
+import org.apache.paimon.resource.ResourceChange;
+import org.apache.paimon.resource.ResourceFileSpec;
+import org.apache.paimon.resource.ResourceType;
+import org.apache.paimon.resource.ResourceVersion;
 import org.apache.paimon.rest.responses.GetTagResponse;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -1335,6 +1340,207 @@ public interface Catalog extends AutoCloseable {
             throws FunctionNotExistException, DefinitionAlreadyExistException,
                     DefinitionNotExistException;
 
+    // ==================== Resources ==========================
+
+    /**
+     * Get the names of all resources in a database.
+     *
+     * @param databaseName the database name
+     * @return a list of the names of all resources
+     * @throws DatabaseNotExistException if the database does not exist
+     */
+    default List<String> listResources(String databaseName) throws DatabaseNotExistException {
+        throw new UnsupportedOperationException(
+                "Resource management is not supported by this catalog");
+    }
+
+    /**
+     * Get paged list names of resources under this database.
+     *
+     * @param databaseName Name of the database to list resources.
+     * @param maxResults Optional parameter indicating the maximum number of results.
+     * @param pageToken Optional parameter indicating the next page token.
+     * @param resourceNamePattern A sql LIKE pattern (%) for resource names.
+     * @return a list of the names of resources with provided page size and next page token.
+     * @throws DatabaseNotExistException if the database does not exist
+     */
+    default PagedList<String> listResourcesPaged(
+            String databaseName,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken,
+            @Nullable String resourceNamePattern)
+            throws DatabaseNotExistException {
+        return new PagedList<>(listResources(databaseName), null);
+    }
+
+    /**
+     * Gets an array of resource identifiers for a catalog.
+     *
+     * @param databaseNamePattern A sql LIKE pattern (%) for database names.
+     * @param resourceNamePattern A sql LIKE pattern (%) for resource names.
+     * @param maxResults Optional parameter indicating the maximum number of results.
+     * @param pageToken Optional parameter indicating the next page token.
+     * @return a list of the resource identifiers with provided page size and next page token.
+     */
+    default PagedList<Identifier> listResourcesPagedGlobally(
+            @Nullable String databaseNamePattern,
+            @Nullable String resourceNamePattern,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken) {
+        throw new UnsupportedOperationException(
+                "Current Catalog does not support listResourcesPagedGlobally");
+    }
+
+    /**
+     * Get paged list resource details under this database.
+     *
+     * <p>For compatibility, the default implementation returns an empty page even for catalogs
+     * without Resource support. This exception for details enumeration does not imply support for
+     * other Resource operations.
+     *
+     * @param databaseName Name of the database to list resource details.
+     * @param maxResults Optional parameter indicating the maximum number of results.
+     * @param pageToken Optional parameter indicating the next page token.
+     * @param resourceNamePattern A sql LIKE pattern (%) for resource names.
+     * @return a list of the resource details with provided page size and next page token.
+     * @throws DatabaseNotExistException if the database does not exist
+     */
+    default PagedList<Resource> listResourceDetailsPaged(
+            String databaseName,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken,
+            @Nullable String resourceNamePattern)
+            throws DatabaseNotExistException {
+        return new PagedList<>(Collections.emptyList(), null);
+    }
+
+    /**
+     * Get resource by identifier.
+     *
+     * @param identifier path of the resource to get
+     * @return the requested resource
+     * @throws ResourceNotExistException if the resource does not exist
+     */
+    default Resource getResource(Identifier identifier) throws ResourceNotExistException {
+        throw new UnsupportedOperationException(
+                "Resource management is not supported by this catalog");
+    }
+
+    /**
+     * Creates a logical resource without a file or version. Register its first file, and subsequent
+     * versions, using {@link #createResourceVersion(Identifier, ResourceFileSpec, String)}.
+     *
+     * @param identifier path of the resource to be created
+     * @param resourceType the logical resource type
+     * @param comment optional logical resource comment
+     * @param ignoreIfExists whether to skip an existing logical resource without changing its
+     *     versions, including when it has no versions
+     * @throws ResourceAlreadyExistException if resource already exists and ignoreIfExists is false
+     * @throws DatabaseNotExistException if the database in identifier doesn't exist
+     */
+    default void createResource(
+            Identifier identifier,
+            ResourceType resourceType,
+            @Nullable String comment,
+            boolean ignoreIfExists)
+            throws ResourceAlreadyExistException, DatabaseNotExistException {
+        throw new UnsupportedOperationException(
+                "Resource management is not supported by this catalog");
+    }
+
+    /**
+     * Drop resource.
+     *
+     * @param identifier path of the resource to be dropped
+     * @param ignoreIfNotExists Flag to specify behavior when the resource does not exist
+     * @throws ResourceNotExistException if the resource doesn't exist
+     */
+    default void dropResource(Identifier identifier, boolean ignoreIfNotExists)
+            throws ResourceNotExistException {
+        throw new UnsupportedOperationException(
+                "Resource management is not supported by this catalog");
+    }
+
+    /**
+     * Alter a resource.
+     *
+     * @param identifier path of the resource to be altered
+     * @param changes the changes to apply to the resource
+     * @param ignoreIfNotExists flag to specify behavior when the resource does not exist
+     * @throws ResourceNotExistException if the resource doesn't exist and ignoreIfNotExists is
+     *     false
+     */
+    default void alterResource(
+            Identifier identifier, List<ResourceChange> changes, boolean ignoreIfNotExists)
+            throws ResourceNotExistException {
+        throw new UnsupportedOperationException(
+                "Resource management is not supported by this catalog");
+    }
+
+    /** Registers an uploaded file as a new version; the server allocates the number. */
+    default void createResourceVersion(
+            Identifier identifier, ResourceFileSpec fileSpec, @Nullable String alias)
+            throws ResourceNotExistException, ResourceVersionAlreadyExistException {
+        throw new UnsupportedOperationException(
+                "Current Catalog does not support resource versions");
+    }
+
+    /** Gets one version; its Resource methods read the version's current file. */
+    default ResourceVersion getResourceVersion(Identifier identifier, int version)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        throw new UnsupportedOperationException(
+                "Current Catalog does not support resource versions");
+    }
+
+    default ResourceVersion getResourceVersionByAlias(Identifier identifier, String alias)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        throw new UnsupportedOperationException(
+                "Current Catalog does not support resource versions");
+    }
+
+    default List<ResourceVersion> listResourceVersions(Identifier identifier)
+            throws ResourceNotExistException {
+        throw new UnsupportedOperationException(
+                "Current Catalog does not support resource versions");
+    }
+
+    default PagedList<ResourceVersion> listResourceVersionsPaged(
+            Identifier identifier, @Nullable Integer maxResults, @Nullable String pageToken)
+            throws ResourceNotExistException {
+        throw new UnsupportedOperationException(
+                "Current Catalog does not support resource versions");
+    }
+
+    /** Replaces an existing version's file metadata. The caller performs all file operations. */
+    default ResourceVersion updateResourceVersion(
+            Identifier identifier, int version, ResourceFileSpec spec)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        throw new UnsupportedOperationException(
+                "Current Catalog does not support resource versions");
+    }
+
+    /** Sets or replaces the alias of an existing version. */
+    default void setResourceVersionAlias(Identifier identifier, int version, String alias)
+            throws ResourceNotExistException, ResourceVersionNotExistException,
+                    ResourceVersionAlreadyExistException {
+        throw new UnsupportedOperationException(
+                "Current Catalog does not support resource versions");
+    }
+
+    /** Removes the alias without deleting the version or its file. */
+    default void deleteResourceVersionAlias(Identifier identifier, String alias)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        throw new UnsupportedOperationException(
+                "Current Catalog does not support resource versions");
+    }
+
+    /** Deletes version metadata only; file deletion belongs to the caller's storage integration. */
+    default void deleteResourceVersion(Identifier identifier, int version)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        throw new UnsupportedOperationException(
+                "Current Catalog does not support resource versions");
+    }
+
     // ==================== Table Auth ==========================
 
     /**
@@ -2031,6 +2237,116 @@ public interface Catalog extends AutoCloseable {
 
         public String name() {
             return name;
+        }
+    }
+
+    /** Exception for trying to create a resource that already exists. */
+    class ResourceAlreadyExistException extends Exception {
+
+        private static final String MSG = "Resource %s already exists.";
+
+        private final Identifier identifier;
+
+        public ResourceAlreadyExistException(Identifier identifier) {
+            this(identifier, null);
+        }
+
+        public ResourceAlreadyExistException(Identifier identifier, Throwable cause) {
+            this(identifier, String.format(MSG, identifier.getFullName()), cause);
+        }
+
+        public ResourceAlreadyExistException(
+                Identifier identifier, String message, Throwable cause) {
+            super(message, cause);
+            this.identifier = identifier;
+        }
+
+        public Identifier identifier() {
+            return identifier;
+        }
+    }
+
+    /** Exception for trying to get a resource that doesn't exist. */
+    class ResourceNotExistException extends Exception {
+
+        private static final String MSG = "Resource %s doesn't exist.";
+
+        private final Identifier identifier;
+
+        public ResourceNotExistException(Identifier identifier) {
+            this(identifier, null);
+        }
+
+        public ResourceNotExistException(Identifier identifier, Throwable cause) {
+            super(String.format(MSG, identifier), cause);
+            this.identifier = identifier;
+        }
+
+        public Identifier identifier() {
+            return identifier;
+        }
+    }
+
+    /** Exception for a resource version that does not exist. */
+    class ResourceVersionNotExistException extends Exception {
+        private static final long serialVersionUID = 1L;
+        private final Identifier identifier;
+        private final String versionOrAlias;
+
+        public ResourceVersionNotExistException(Identifier identifier, String versionOrAlias) {
+            this(identifier, versionOrAlias, null);
+        }
+
+        public ResourceVersionNotExistException(
+                Identifier identifier, String versionOrAlias, Throwable cause) {
+            super(
+                    "Resource version "
+                            + identifier.getFullName()
+                            + ":"
+                            + versionOrAlias
+                            + " does not exist.",
+                    cause);
+            this.identifier = identifier;
+            this.versionOrAlias = versionOrAlias;
+        }
+
+        public Identifier identifier() {
+            return identifier;
+        }
+
+        public String versionOrAlias() {
+            return versionOrAlias;
+        }
+    }
+
+    /** Exception for a resource version that already exists. */
+    class ResourceVersionAlreadyExistException extends Exception {
+        private static final long serialVersionUID = 1L;
+        private final Identifier identifier;
+        private final String alias;
+
+        public ResourceVersionAlreadyExistException(Identifier identifier, String alias) {
+            this(identifier, alias, null);
+        }
+
+        public ResourceVersionAlreadyExistException(
+                Identifier identifier, String alias, Throwable cause) {
+            super(
+                    "Resource version "
+                            + identifier.getFullName()
+                            + (alias == null ? "" : ":" + alias)
+                            + " already exists.",
+                    cause);
+            this.identifier = identifier;
+            this.alias = alias;
+        }
+
+        public Identifier identifier() {
+            return identifier;
+        }
+
+        public String alias() {
+            return alias;
         }
     }
 }

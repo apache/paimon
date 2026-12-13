@@ -16,6 +16,7 @@
 # under the License.
 
 import logging
+import uuid
 from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Union
 from pypaimon.api.api_response import (
@@ -45,6 +46,7 @@ from pypaimon.catalog.catalog_exception import (
     DefinitionAlreadyExistException, DefinitionNotExistException,
     TagNotExistException, TagAlreadyExistException,
     BranchNotExistException, BranchAlreadyExistException,
+    ResourceNotExistException, ResourceAlreadyExistException,
 )
 from pypaimon.catalog.database import Database
 from pypaimon.catalog.model import Model, ModelDefinition
@@ -56,7 +58,9 @@ from pypaimon.common.options.config import CatalogOptions, FuseOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.file_io import FileIO
 from pypaimon.filesystem.caching_file_io import CachingFileIO
+from pypaimon.resource.resource import _ResourceFileIO
 from pypaimon.common.identifier import Identifier
+from pypaimon.resource.resource_type import ResourceType
 from pypaimon.common.json_util import JSON
 from pypaimon.management.permission_management import PermissionManagement
 from pypaimon.management.policy_management import PolicyManagement
@@ -81,6 +85,13 @@ FORMAT_TABLE_TYPE = "format-table"
 ICEBERG_TABLE_TYPE = "iceberg-table"
 OBJECT_TABLE_TYPE = "object-table"
 
+from pypaimon.catalog.catalog_exception import (
+    ResourceVersionNotExistException,
+    ResourceVersionAlreadyExistException,
+    ResourceFileNotAvailableException,
+)
+from pypaimon.resource.resource_version import ResourceVersion, ResourceFileSpec
+
 
 class RESTCatalog(Catalog):
     def __init__(self, context: CatalogContext, config_required: Optional[bool] = True):
@@ -89,6 +100,7 @@ class RESTCatalog(Catalog):
         self.context = context.with_options(self.rest_api.options)
         self.data_token_enabled = self.rest_api.options.get(CatalogOptions.DATA_TOKEN_ENABLED)
         self._cache_manager = CachingFileIO.create_cache_manager(self.context.options)
+        self._resource_file_io_scope = uuid.uuid4()
 
         # FUSE support (lazy import only when enabled)
         self.fuse_enabled = self.context.options.get(FuseOptions.FUSE_ENABLED, False)
@@ -632,6 +644,245 @@ class RESTCatalog(Catalog):
         except NoSuchResourceException as e:
             raise DatabaseNotExistException(database_name) from e
 
+    # Resource CRUD: mirrors Java RESTCatalog resource handlers.
+    def list_resources(self, database_name: str) -> List[str]:
+        try:
+            return self.rest_api.list_resources(database_name)
+        except NoSuchResourceException as e:
+            raise DatabaseNotExistException(database_name) from e
+        except ForbiddenException as e:
+            raise DatabaseNoPermissionException(database_name) from e
+
+    def get_resource(self, identifier: Union[str, Identifier]) -> 'Resource':
+        if not isinstance(identifier, Identifier):
+            identifier = Identifier.from_string(identifier)
+        try:
+            response = self.rest_api.get_resource(identifier)
+        except NoSuchResourceException as e:
+            if e.resource_type == ErrorResponse.RESOURCE_TYPE_RESOURCE_FILE:
+                raise ResourceFileNotAvailableException(identifier) from e
+            raise ResourceNotExistException(identifier) from e
+        except ForbiddenException as e:
+            raise DatabaseNoPermissionException(identifier.get_database_name()) from e
+
+        return self._to_resource(identifier, response)
+
+    def create_resource(self, identifier: Union[str, Identifier],
+                        resource_type: ResourceType, comment: Optional[str] = None,
+                        ignore_if_exists: bool = False) -> None:
+        if not isinstance(identifier, Identifier):
+            identifier = Identifier.from_string(identifier)
+        try:
+            self.rest_api.create_resource(identifier, comment, resource_type)
+        except NoSuchResourceException as e:
+            raise DatabaseNotExistException(identifier.get_database_name()) from e
+        except AlreadyExistsException as e:
+            if e.resource_type == ErrorResponse.RESOURCE_TYPE_RESOURCE:
+                if ignore_if_exists:
+                    return
+                raise ResourceAlreadyExistException(identifier) from e
+            reason = (
+                f"{e.resource_type}: {e}"
+                if isinstance(e.resource_type, str) and e.resource_type.strip()
+                else str(e)
+            )
+            raise ResourceAlreadyExistException(
+                identifier, f"Cannot create Resource {identifier.get_full_name()}: {reason}") from e
+        except BadRequestException as e:
+            raise ValueError(str(e)) from e
+        except ForbiddenException as e:
+            raise DatabaseNoPermissionException(identifier.get_database_name()) from e
+
+    def drop_resource(self, identifier: Union[str, Identifier],
+                      ignore_if_not_exists: bool = False) -> None:
+        if not isinstance(identifier, Identifier):
+            identifier = Identifier.from_string(identifier)
+        try:
+            self.rest_api.drop_resource(identifier)
+        except NoSuchResourceException as e:
+            if ignore_if_not_exists:
+                return
+            raise ResourceNotExistException(identifier) from e
+        except ForbiddenException as e:
+            raise DatabaseNoPermissionException(identifier.get_database_name()) from e
+
+    def alter_resource(self, identifier: Union[str, Identifier],
+                       changes: List['ResourceChange'],
+                       ignore_if_not_exists: bool = False) -> None:
+        if not isinstance(identifier, Identifier):
+            identifier = Identifier.from_string(identifier)
+        try:
+            self.rest_api.alter_resource(identifier, changes)
+        except NoSuchResourceException as e:
+            if e.resource_type == ErrorResponse.RESOURCE_TYPE_RESOURCE_FILE:
+                raise ResourceFileNotAvailableException(identifier) from e
+            if not ignore_if_not_exists:
+                raise ResourceNotExistException(identifier) from e
+        except ForbiddenException as e:
+            raise DatabaseNoPermissionException(identifier.get_database_name()) from e
+        except BadRequestException as e:
+            raise ValueError(str(e)) from e
+
+    def list_resources_paged(
+            self,
+            database_name: str,
+            max_results: Optional[int] = None,
+            page_token: Optional[str] = None,
+            resource_name_pattern: Optional[str] = None,
+    ) -> PagedList[str]:
+        try:
+            return self.rest_api.list_resources_paged(
+                database_name, max_results, page_token, resource_name_pattern)
+        except NoSuchResourceException as e:
+            raise DatabaseNotExistException(database_name) from e
+        except ForbiddenException as e:
+            raise DatabaseNoPermissionException(database_name) from e
+
+    def list_resources_paged_globally(
+            self,
+            database_name_pattern: Optional[str] = None,
+            resource_name_pattern: Optional[str] = None,
+            max_results: Optional[int] = None,
+            page_token: Optional[str] = None,
+    ) -> PagedList[Identifier]:
+        return self.rest_api.list_resources_paged_globally(
+            database_name_pattern, resource_name_pattern, max_results, page_token)
+
+    def list_resource_details_paged(
+            self,
+            database_name: str,
+            max_results: Optional[int] = None,
+            page_token: Optional[str] = None,
+            resource_name_pattern: Optional[str] = None,
+    ) -> PagedList['Resource']:
+        try:
+            result = self.rest_api.list_resource_details_paged(
+                database_name, max_results, page_token, resource_name_pattern)
+        except NoSuchResourceException as e:
+            raise DatabaseNotExistException(database_name) from e
+        except ForbiddenException as e:
+            raise DatabaseNoPermissionException(database_name) from e
+
+        resources = [
+            self._to_resource(Identifier.create(database_name, resp.name), resp)
+            for resp in result.elements
+        ]
+        return PagedList(resources, result.next_page_token)
+
+    def _resource_version_call(self, identifier, selector, action):
+        try:
+            return action()
+        except NoSuchResourceException as e:
+            if e.resource_type == ErrorResponse.RESOURCE_TYPE_RESOURCE_VERSION:
+                raise ResourceVersionNotExistException(identifier, selector) from e
+            raise ResourceNotExistException(identifier) from e
+        except ForbiddenException as e:
+            raise DatabaseNoPermissionException(identifier.get_database_name()) from e
+        except BadRequestException as e:
+            raise ValueError(str(e)) from e
+
+    def create_resource_version(self, identifier, file_spec: ResourceFileSpec, alias=None):
+        """Register uploaded file metadata; the server allocates the version number."""
+        identifier = identifier if isinstance(identifier, Identifier) else Identifier.from_string(identifier)
+        try:
+            return self._resource_version_call(
+                identifier, alias, lambda: self.rest_api.create_resource_version(identifier, file_spec, alias))
+        except AlreadyExistsException as e:
+            raise ResourceVersionAlreadyExistException(identifier, alias) from e
+
+    def get_resource_version(self, identifier, version):
+        """Return a version that directly reads its current file."""
+        identifier = identifier if isinstance(identifier, Identifier) else Identifier.from_string(identifier)
+        response = self._resource_version_call(
+            identifier, version, lambda: self.rest_api.get_resource_version(identifier, version))
+        if response.version != version:
+            raise ValueError(
+                f"Server returned resource version {response.version} for requested version {version}")
+        return self._to_resource_version(identifier, response)
+
+    def get_resource_version_by_alias(self, identifier, alias):
+        identifier = identifier if isinstance(identifier, Identifier) else Identifier.from_string(identifier)
+        response = self._resource_version_call(
+            identifier, alias, lambda: self.rest_api.get_resource_version_by_alias(identifier, alias))
+        if response.alias != alias:
+            raise ValueError(
+                f"Server returned resource version alias '{response.alias}' for requested alias '{alias}'")
+        return self._to_resource_version(identifier, response)
+
+    def list_resource_versions(self, identifier):
+        identifier = identifier if isinstance(identifier, Identifier) else Identifier.from_string(identifier)
+        responses = self._resource_version_call(
+            identifier, None, lambda: self.rest_api.list_resource_versions(identifier))
+        return [self._to_resource_version(identifier, r) for r in responses]
+
+    def list_resource_versions_paged(self, identifier, max_results=None, page_token=None):
+        identifier = identifier if isinstance(identifier, Identifier) else Identifier.from_string(identifier)
+        page = self._resource_version_call(
+            identifier, None,
+            lambda: self.rest_api.list_resource_versions_paged(identifier, max_results, page_token))
+        return PagedList([self._to_resource_version(identifier, r) for r in page.elements], page.next_page_token)
+
+    def update_resource_version(self, identifier, version, spec):
+        """Register or replace file metadata. Upload and file replacement belong to the caller."""
+        identifier = identifier if isinstance(identifier, Identifier) else Identifier.from_string(identifier)
+        response = self._resource_version_call(
+            identifier, version,
+            lambda: self.rest_api.update_resource_version(identifier, version, spec))
+        if response.version != version:
+            raise ValueError(
+                f"Server returned resource version {response.version} for requested version {version}")
+        return self._to_resource_version(identifier, response)
+
+    def set_resource_version_alias(self, identifier, version, alias):
+        """Set or replace an existing version's alias without changing its file."""
+        identifier = identifier if isinstance(identifier, Identifier) else Identifier.from_string(identifier)
+        try:
+            self._resource_version_call(
+                identifier, version,
+                lambda: self.rest_api.set_resource_version_alias(identifier, version, alias))
+        except AlreadyExistsException as e:
+            raise ResourceVersionAlreadyExistException(identifier, alias) from e
+
+    def delete_resource_version_alias(self, identifier, alias):
+        """Remove an alias while keeping its version and file."""
+        identifier = identifier if isinstance(identifier, Identifier) else Identifier.from_string(identifier)
+        return self._resource_version_call(
+            identifier, alias, lambda: self.rest_api.delete_resource_version_alias(identifier, alias))
+
+    def delete_resource_version(self, identifier, version):
+        """Delete version metadata without deleting the physical file."""
+        identifier = identifier if isinstance(identifier, Identifier) else Identifier.from_string(identifier)
+        return self._resource_version_call(
+            identifier, version, lambda: self.rest_api.delete_resource_version(identifier, version))
+
+    def _to_resource_version(self, identifier, response):
+        return ResourceVersion(identifier, response.version, response.alias,
+                               self._to_resource(identifier, response))
+
+    def _to_resource(self, identifier: Identifier, response) -> 'Resource':
+        from pypaimon.resource.resource import Resource
+        expected_name = identifier.get_object_name()
+        options_map = self.context.options.to_map()
+        case_sensitive_opt = options_map.get("case-sensitive")
+        if case_sensitive_opt is None:
+            case_sensitive_opt = options_map.get("allow-upper-case", "true")
+        case_sensitive = str(case_sensitive_opt).lower() != "false"
+        name_matches = (response.name == expected_name if case_sensitive
+                        else isinstance(response.name, str) and response.name.lower() == expected_name.lower())
+        if not name_matches:
+            raise ValueError(
+                f"Server returned resource '{response.name}' for requested resource '{expected_name}'")
+        uri = response.uri
+        return Resource.to_resource(
+            ResourceType.from_value(response.resource_type),
+            identifier,
+            response.comment,
+            uri,
+            response.size,
+            response.last_modified_time,
+            self._file_io_for_resource(uri, identifier) if uri else None,
+        )
+
     def upsert_semantic_view(
             self, identifier: Union[str, Identifier], definition: SemanticViewDefinition,
     ) -> GetSemanticViewResponse:
@@ -890,6 +1141,17 @@ class RESTCatalog(Catalog):
         return CachingFileIO.wrap_with_caching_if_needed(
             FileIO.get(table_path, self.context.options), self.context.options,
             self._cache_manager)
+
+    def _file_io_for_resource(self, uri: str, identifier: Identifier):
+        # Table FUSE mappings do not preserve individual resource file locations.
+        if self.data_token_enabled:
+            # Do not wrap token-authorized Resources in a path-keyed local content cache.
+            return RESTTokenFileIO(
+                identifier, uri, self.context.options, resource_scope=self._resource_file_io_scope)
+        # Metadata operations must not require a locally available storage backend.
+        file_io = _ResourceFileIO(uri, self.context.options)
+        return CachingFileIO.wrap_with_caching_if_needed(
+            file_io, self.context.options, self._cache_manager)
 
     def file_io_for_data(self, table_path: str, identifier: Identifier):
         """

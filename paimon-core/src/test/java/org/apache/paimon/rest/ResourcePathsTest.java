@@ -23,11 +23,57 @@ import org.apache.paimon.management.ResourceType;
 
 import org.junit.Test;
 
+import java.util.Collections;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /** Test for {@link ResourcePaths}. */
 public class ResourcePathsTest {
+
+    @Test
+    public void testInvalidResourceDatabaseAndName() {
+        ResourcePaths paths = new ResourcePaths("test");
+        for (String database : new String[] {null, "", " ", ".", ".."}) {
+            assertThrows(IllegalArgumentException.class, () -> paths.resources(database));
+            assertThrows(IllegalArgumentException.class, () -> paths.resourceDetails(database));
+            assertThrows(
+                    IllegalArgumentException.class, () -> paths.resource(database, "weights.bin"));
+        }
+        for (String name : new String[] {"folder/../weights.bin", "a/b", ".", ""}) {
+            assertThrows(IllegalArgumentException.class, () -> paths.resource("demo", name));
+        }
+    }
+
+    @Test
+    public void testResourceAliasNameValidation() {
+        ResourcePaths paths = new ResourcePaths("paimon");
+        assertEquals(
+                "/v1/paimon/databases/db/resources/weights.bin/aliases/Release_A-1.2",
+                paths.resourceVersionByAlias("db", "weights.bin", "Release_A-1.2"));
+        String longestAlias = String.join("", Collections.nCopies(255, "a"));
+        RESTUtil.validateResourceVersionAlias(null);
+        RESTUtil.validateResourceVersionAlias(longestAlias);
+        for (String alias :
+                new String[] {
+                    "",
+                    ".",
+                    "..",
+                    "blue green",
+                    "release+plus",
+                    "版本一",
+                    "release/a",
+                    "release@a",
+                    "release%2Ba",
+                    "release\na",
+                    longestAlias + "a"
+                }) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> paths.resourceVersionByAlias("db", "weights.bin", alias),
+                    alias);
+        }
+    }
 
     @Test
     public void testUrlEncode() {

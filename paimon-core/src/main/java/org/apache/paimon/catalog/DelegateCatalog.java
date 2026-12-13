@@ -28,6 +28,11 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.resource.Resource;
+import org.apache.paimon.resource.ResourceChange;
+import org.apache.paimon.resource.ResourceFileSpec;
+import org.apache.paimon.resource.ResourceType;
+import org.apache.paimon.resource.ResourceVersion;
 import org.apache.paimon.rest.responses.GetTagResponse;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -481,6 +486,128 @@ public abstract class DelegateCatalog implements Catalog {
             throws FunctionNotExistException, DefinitionAlreadyExistException,
                     DefinitionNotExistException {
         wrapped.alterFunction(identifier, changes, ignoreIfNotExists);
+    }
+
+    @Override
+    public List<String> listResources(String databaseName) throws DatabaseNotExistException {
+        return wrapped.listResources(databaseName);
+    }
+
+    @Override
+    public PagedList<String> listResourcesPaged(
+            String databaseName,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken,
+            @Nullable String resourceNamePattern)
+            throws DatabaseNotExistException {
+        return wrapped.listResourcesPaged(databaseName, maxResults, pageToken, resourceNamePattern);
+    }
+
+    @Override
+    public PagedList<Resource> listResourceDetailsPaged(
+            String databaseName,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken,
+            @Nullable String resourceNamePattern)
+            throws DatabaseNotExistException {
+        return wrapped.listResourceDetailsPaged(
+                databaseName, maxResults, pageToken, resourceNamePattern);
+    }
+
+    @Override
+    public PagedList<Identifier> listResourcesPagedGlobally(
+            @Nullable String databaseNamePattern,
+            @Nullable String resourceNamePattern,
+            @Nullable Integer maxResults,
+            @Nullable String pageToken) {
+        return wrapped.listResourcesPagedGlobally(
+                databaseNamePattern, resourceNamePattern, maxResults, pageToken);
+    }
+
+    @Override
+    public void createResource(
+            Identifier identifier,
+            ResourceType resourceType,
+            @Nullable String comment,
+            boolean ignoreIfExists)
+            throws ResourceAlreadyExistException, DatabaseNotExistException {
+        wrapped.createResource(identifier, resourceType, comment, ignoreIfExists);
+    }
+
+    @Override
+    public void createResourceVersion(
+            Identifier identifier, ResourceFileSpec fileSpec, @Nullable String alias)
+            throws ResourceNotExistException, ResourceVersionAlreadyExistException {
+        wrapped.createResourceVersion(identifier, fileSpec, alias);
+    }
+
+    @Override
+    public ResourceVersion getResourceVersion(Identifier identifier, int version)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        return wrapped.getResourceVersion(identifier, version);
+    }
+
+    @Override
+    public ResourceVersion getResourceVersionByAlias(Identifier identifier, String alias)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        return wrapped.getResourceVersionByAlias(identifier, alias);
+    }
+
+    @Override
+    public List<ResourceVersion> listResourceVersions(Identifier identifier)
+            throws ResourceNotExistException {
+        return wrapped.listResourceVersions(identifier);
+    }
+
+    @Override
+    public PagedList<ResourceVersion> listResourceVersionsPaged(
+            Identifier identifier, @Nullable Integer maxResults, @Nullable String pageToken)
+            throws ResourceNotExistException {
+        return wrapped.listResourceVersionsPaged(identifier, maxResults, pageToken);
+    }
+
+    @Override
+    public ResourceVersion updateResourceVersion(
+            Identifier identifier, int version, ResourceFileSpec spec)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        return wrapped.updateResourceVersion(identifier, version, spec);
+    }
+
+    @Override
+    public void setResourceVersionAlias(Identifier identifier, int version, String alias)
+            throws ResourceNotExistException, ResourceVersionNotExistException,
+                    ResourceVersionAlreadyExistException {
+        wrapped.setResourceVersionAlias(identifier, version, alias);
+    }
+
+    @Override
+    public void deleteResourceVersionAlias(Identifier identifier, String alias)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        wrapped.deleteResourceVersionAlias(identifier, alias);
+    }
+
+    @Override
+    public void deleteResourceVersion(Identifier identifier, int version)
+            throws ResourceNotExistException, ResourceVersionNotExistException {
+        wrapped.deleteResourceVersion(identifier, version);
+    }
+
+    @Override
+    public Resource getResource(Identifier identifier) throws ResourceNotExistException {
+        return wrapped.getResource(identifier);
+    }
+
+    @Override
+    public void dropResource(Identifier identifier, boolean ignoreIfNotExists)
+            throws ResourceNotExistException {
+        wrapped.dropResource(identifier, ignoreIfNotExists);
+    }
+
+    @Override
+    public void alterResource(
+            Identifier identifier, List<ResourceChange> changes, boolean ignoreIfNotExists)
+            throws ResourceNotExistException {
+        wrapped.alterResource(identifier, changes, ignoreIfNotExists);
     }
 
     @Override
