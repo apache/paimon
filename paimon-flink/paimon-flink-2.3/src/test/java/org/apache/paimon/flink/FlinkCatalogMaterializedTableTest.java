@@ -212,6 +212,18 @@ public class FlinkCatalogMaterializedTableTest {
                 false);
         assertThat(alterCalls).isEmpty();
         assertThat(paimonTable(catalog, TABLE_PATH).primaryKeys()).containsExactly("id");
+
+        // An option that is removed from the statement stays. Flink resets it like path and type.
+        catalog.alterTable(
+                TABLE_PATH,
+                materializedTable().copy(Collections.emptyMap()),
+                Arrays.asList(
+                        TableChange.reset("path"),
+                        TableChange.reset("type"),
+                        TableChange.reset("k")),
+                false);
+        assertThat(alterCalls).isEmpty();
+        assertThat(paimonTable(catalog, TABLE_PATH).options()).containsEntry("k", "v");
     }
 
     @Test
