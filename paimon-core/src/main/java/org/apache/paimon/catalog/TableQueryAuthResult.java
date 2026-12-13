@@ -205,15 +205,25 @@ public class TableQueryAuthResult implements Serializable {
      */
     public Set<String> authFields(List<String> readFields, @Nullable Predicate filter) {
         Set<String> postMask = postMaskFilterFields(filter, extractColumnMasking().keySet());
-        // requiredAuthFields de-duplicates, so a plain concatenation is enough here
+        Set<String> fields = policyFieldsWithPostMaskOperands(readFields, postMask);
+        fields.addAll(postMask);
+        return fields;
+    }
+
+    /** Returns the fields whose values are needed by row filters and active column masks. */
+    public Set<String> policyFields(List<String> readFields, @Nullable Predicate filter) {
+        return policyFieldsWithPostMaskOperands(
+                readFields, postMaskFilterFields(filter, extractColumnMasking().keySet()));
+    }
+
+    private Set<String> policyFieldsWithPostMaskOperands(
+            List<String> readFields, Set<String> postMask) {
+        // requiredAuthFields de-duplicates the visible fields.
         List<String> visible =
                 postMask.isEmpty()
                         ? readFields
                         : ListUtils.union(readFields, new ArrayList<>(postMask));
-        Set<String> ruleFields = requiredAuthFields(visible);
-        // requiredAuthFields returns what the rules read, not the operands themselves
-        ruleFields.addAll(postMask);
-        return ruleFields;
+        return requiredAuthFields(visible);
     }
 
     @Nullable

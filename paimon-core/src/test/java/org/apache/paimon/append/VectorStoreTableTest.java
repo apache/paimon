@@ -23,6 +23,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactCoordinator;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactTask;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactionCommitPreparation;
+import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BinaryVector;
 import org.apache.paimon.data.BlobData;
@@ -52,6 +53,7 @@ import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
+import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.StreamTableScan;
@@ -60,6 +62,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
@@ -79,6 +82,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.types.VectorType.isVectorStoreFile;
 import static org.apache.paimon.utils.DataEvolutionUtils.retrieveAnchorFile;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -906,6 +910,145 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                     });
         }
         assertThat(rows.get()).isEqualTo(multipleFiles ? 4 : 3);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testVectorOnlyDeltaRequiresAuthorizationInputs(boolean nullableId)
+            throws Exception {
+        createTableWithEmbeddingV2(
+                vectorSchema(
+                                "json",
+                                DataTypes.INT().copy(nullableId),
+                                DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"));
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        List<CommitMessage> messages =
+                new ArrayList<>(
+                        writeVectors(
+                                0,
+                                Collections.singletonList("embedding"),
+                                GenericRow.of(vector(300)),
+                                GenericRow.of((Object) null),
+                                GenericRow.of(vector(300))));
+        messages.addAll(
+                writeVectors(2, Collections.singletonList("embedding_v2"), vectorRows(2, 200)));
+        commitVectors(messages);
+
+        RowType tableType = table.rowType();
+        DataField vector = tableType.getField("embedding");
+        DataField id = tableType.getField("id");
+        ReadBuilder vectorBuilder = rowIdsBetween(base, base + 1).withReadType(RowType.of(vector));
+        List<Split> splits = vectorBuilder.newScan().plan().splits();
+        assertThat(splits).hasSize(1);
+        DataSplit delta = (DataSplit) splits.get(0);
+        assertThat(delta.dataFiles()).hasSize(2);
+
+        PredicateBuilder predicates = new PredicateBuilder(tableType);
+        TableQueryAuthResult idRule =
+                new TableQueryAuthResult(
+                        Collections.singletonList(JsonSerdeUtil.toFlatJson(predicates.equal(0, 2))),
+                        null);
+        QueryAuthSplit withIdRule = new QueryAuthSplit(delta, idRule);
+        for (RowType projection :
+                Arrays.asList(RowType.of(id.copy(true), vector), RowType.of(vector))) {
+            ReadBuilder projected = table.newReadBuilder().withReadType(projection);
+            assertThatThrownBy(
+                            () -> {
+                                try (RecordReader<InternalRow> reader =
+                                        projected.newRead().createReader(withIdRule)) {
+                                    reader.forEachRemaining(row -> {});
+                                }
+                            })
+                    .hasMessageContaining("Query auth column 'id' is missing");
+        }
+
+        QueryAuthSplit emptySelection =
+                new QueryAuthSplit(new IndexedSplit(delta, Collections.emptyList(), null), idRule);
+        assertThat(readVectorValues(vectorBuilder.newRead().createReader(emptySelection)))
+                .isEmpty();
+
+        TableQueryAuthResult vectorRule =
+                new TableQueryAuthResult(
+                        Collections.singletonList(
+                                JsonSerdeUtil.toFlatJson(predicates.isNotNull(1))),
+                        null);
+        QueryAuthSplit covered =
+                new QueryAuthSplit(
+                        new IndexedSplit(delta, Collections.singletonList(new Range(0, 2)), null),
+                        vectorRule);
+        assertThat(readVectorValues(vectorBuilder.newRead().createReader(covered)))
+                .containsExactly(300F, 300F);
+        QueryAuthSplit partiallyCovered = new QueryAuthSplit(delta, vectorRule);
+        assertThatThrownBy(
+                        () ->
+                                readVectorValues(
+                                        vectorBuilder.newRead().createReader(partiallyCovered)))
+                .hasMessageContaining("Query auth column 'embedding' is missing");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testPartialDeltaRequiresWidenedAuthorizationInput(boolean withVector)
+            throws Exception {
+        catalog.createTable(
+                identifier(),
+                vectorSchema(
+                                "json",
+                                DataTypes.INT().notNull(),
+                                DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .column("x", DataTypes.INT())
+                        .column("y", DataTypes.INT())
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(0, vector(1), 1, 1), GenericRow.of(1, vector(1), 1, 1));
+        long base = table.latestSnapshot().get().id();
+
+        List<CommitMessage> messages =
+                new ArrayList<>(
+                        writeVectors(
+                                0,
+                                Collections.singletonList("x"),
+                                GenericRow.of(2),
+                                GenericRow.of(2)));
+        messages.addAll(
+                withVector
+                        ? writeVectors(
+                                0, Collections.singletonList("embedding"), vectorRows(2, 300))
+                        : writeVectors(
+                                0,
+                                Collections.singletonList("y"),
+                                GenericRow.of(2),
+                                GenericRow.of(2)));
+        commitVectors(messages);
+
+        RowType tableType = table.rowType();
+        ReadBuilder builder =
+                rowIdsBetween(base, base + 1)
+                        .withReadType(RowType.of(tableType.getField("id").copy(true)));
+        List<Split> splits = builder.newScan().plan().splits();
+        assertThat(splits).hasSize(1);
+        DataSplit delta = (DataSplit) splits.get(0);
+        assertThat(delta.dataFiles()).hasSize(2);
+        assertThat(delta.dataFiles().stream().filter(f -> isVectorStoreFile(f.fileName())))
+                .hasSize(withVector ? 1 : 0);
+        TableQueryAuthResult auth =
+                new TableQueryAuthResult(
+                        Collections.singletonList(
+                                JsonSerdeUtil.toFlatJson(
+                                        new PredicateBuilder(tableType).equal(0, 1))),
+                        null);
+        QueryAuthSplit authorized = new QueryAuthSplit(delta, auth);
+        assertThatThrownBy(
+                        () -> {
+                            try (RecordReader<InternalRow> reader =
+                                    builder.newRead().createReader(authorized)) {
+                                reader.forEachRemaining(row -> {});
+                            }
+                        })
+                .hasMessageContaining("Query auth column 'id' is missing");
     }
 
     private static List<String> readRowIdAndVector(RecordReader<InternalRow> reader)
