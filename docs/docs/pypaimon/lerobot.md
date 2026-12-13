@@ -649,21 +649,14 @@ including time windows. Missing labels use `-1` with a false mask; individual
 sample reads retain `None`. Only nulls are marked missing.
 If a source feature uses the mask name, underscores are prepended until the name is unused.
 
-`PaimonLeRobotDataset` reads one source with local indices and metadata. For a
-multi-source group, select `dataset_id` (stored UUID) or `dataset_index` (position
-in UUID order). On LeRobot 0.7, it uses `LeRobotDataset`;
-`PaimonMultiLeRobotDataset` uses `MultiLeRobotDataset`. Multi reads
-keep source-local IDs, add `dataset_index`, and emit only common features with
-matching data types, shapes, and dimension names in the same order.
-`repo_id_to_index` maps stored Dataset UUIDs to these positions. LeRobot 0.4
-retains its legacy combined view.
+`PaimonLeRobotDataset` reads one source. For multiple sources, select one by
+`dataset_id` (UUID) or `dataset_index` (UUID order), or use `PaimonMultiLeRobotDataset`
+to read them together.
 
-On LeRobot 0.7, depth images and statistics use `depth_output_unit="mm"` by
-default; pass `"m"` for meters. Multi reads normalize each source before merging
-statistics; a shared column cannot mix depth and ordinary images. Depth videos
-are not supported. Time windows must reference enabled Multi features.
-Multi `fps` and `tolerance_s` follow LeRobot: `fps` is the first source's rate and
-`tolerance_s` is `1 / fps - 1e-4`. Reads use each child's FPS and configured tolerance.
+On LeRobot 0.7, Multi keeps local IDs, adds `dataset_index`, and includes only
+shared features with matching types, shapes, and ordered dimension names.
+Depth images default to millimeters (`depth_output_unit="m"` for meters).
+Depth videos are unsupported. LeRobot 0.4 keeps global indices in Multi.
 
 ```python
 from pypaimon.multimodal import PaimonLeRobotDataset, PaimonMultiLeRobotDataset
