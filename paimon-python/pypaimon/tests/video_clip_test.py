@@ -30,7 +30,9 @@ import pytest
 
 from pypaimon import CatalogFactory
 from pypaimon.filesystem.oss_blob_presigner import presign_video
-from pypaimon.multimodal import VideoClip, VideoClipError, VideoFrameDescriptor, read_episode_urls
+from pypaimon.multimodal import (
+    NoSuchKey, VideoClip, VideoClipError, VideoFrameDescriptor, connect, read_episode_urls,
+)
 from pypaimon.multimodal._video_clip_mp4 import HEADER_FLOOR, VideoCopyPlan, build_plan
 from pypaimon.schema.schema import Schema
 from pypaimon.table.row.blob import BlobDescriptor
@@ -73,6 +75,52 @@ def frames(mp4):
 
 def descriptor(buf, first=48):
     return VideoFrameDescriptor("oss://test/data.video", 57, len(buf), first)
+
+
+def test_video_store_frame_ranges_and_ranged_blobs(tmp_path, monkeypatch):
+    conn = connect(options={"warehouse": str(tmp_path)})
+    table = conn.create_table(
+        "videos",
+        schema=pa.schema([("id", pa.string()), ("content", pa.large_binary())]),
+        options={"file.format": "parquet", "deletion-vectors.enabled": "true"})
+    blobs = table.blobs(column="content", key_column="id")
+    mp4 = sample_mp4()
+    blobs.put_object("video_001", body=mp4)
+    blobs.put_object("packed", body=mp4 + mp4)
+    store = table.videos(column="content", key_column="id")
+
+    # Only the second embedded MP4 belongs to this byte selection.
+    selected = blobs.get_object(key="packed", range="bytes={}-".format(len(mp4)))
+    with VideoClip.from_blob(table, selected) as clip:
+        assert clip.first_frame.offset == selected.descriptor.offset + len(mp4)
+        assert clip.first_frame.length == len(mp4)
+        assert clip.plan().frames == 96
+    with store.get_object(key="video_001") as video:
+        assert video.plan().frames == 96
+    with store.get_object(key="video_001", range="frames=48-") as video:
+        assert video.plan().frames == 48
+
+    live = []
+
+    def presign(self, clip, validity, **options):
+        assert validity == timedelta(minutes=30)
+        assert clip.first_frame.frame_index == 48
+        plan = clip.plan()
+        assert plan.frames == 24
+        live.append("https://mock/video.mp4")
+        return live[0], live.clear, plan
+
+    monkeypatch.setattr(type(table.raw_table.file_io), "_presign_video_clip", presign)
+    with store.get_object(key="video_001", range="frames=48-71") as video:
+        assert video.to_presigned_url(validity=timedelta(minutes=30)) == live[0]
+    assert not live
+    with pytest.raises(NoSuchKey):
+        store.get_object(key="unknown")
+    for invalid in ["bytes=0-12", "frames=40-10", "frames=0-1,4-5", "frames=-"]:
+        with pytest.raises(ValueError):
+            store.get_object(key="video_001", range=invalid)
+    with pytest.raises(VideoClipError, match="bad_frame_range"):
+        store.get_object(key="video_001", range="frames=0-96").plan()
 
 
 @pytest.mark.parametrize("first,count", [(0, 24), (24, 24), (48, 48), (72, 24), (0, 96)])

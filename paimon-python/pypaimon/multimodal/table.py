@@ -709,6 +709,11 @@ class MultimodalTable:
         from pypaimon.multimodal.video_clip import VideoClip
         return VideoClip.from_frames(self, frames)
 
+    def videos(self, *, column: Optional[str] = None, key_column: Optional[str] = None):
+        """Look up MP4 BLOBs by key and select a presentation frame range."""
+        from pypaimon.multimodal.video_clip import VideoStore
+        return VideoStore(self, column=column, key_column=key_column)
+
     def blobs(self, *, column: Optional[str] = None, key_column: Optional[str] = None):
         from pypaimon.multimodal.blob_store import BlobStore
         return BlobStore(self, column=column, key_column=key_column)

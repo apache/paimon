@@ -119,6 +119,8 @@ def build_plan(view, descriptor, count, width=None, height=None):
 def _build(v, d, n, width, height):
     first = d.frame_index
     pts, durations, scale, _, (moov_pos, moov_len), keys = _timeline(v, d.length, with_index=True)
+    if n is None:
+        n = len(pts) - first
     _require(0 <= first < first + n <= len(pts), "bad_frame_range")
     _require(np.any(keys[:, 0] == first), "not_keyframe")
     kind, moov = next(_boxes(_read_at(v, moov_pos, moov_len)))

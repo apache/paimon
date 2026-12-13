@@ -215,9 +215,26 @@ video payload and its embedded row-to-frame mapping.
 
 ### Create a temporary URL for a video clip
 
-With `pypaimon[oss]`, a table can expose a contiguous sequence of video frame
-descriptors as one private MP4. Read the column with `blob-as-descriptor=true`
-and order the frames by presentation index.
+With `pypaimon[oss]`, use `table.videos()` when each key identifies one
+complete MP4 BLOB. It uses the same key lookup as `table.blobs()`.
+
+```python
+from datetime import timedelta
+
+store = table.videos(column="content", key_column="id")
+with store.get_object(key="video_001", range="frames=48-95") as video:
+    url = video.to_presigned_url(validity=timedelta(minutes=30))
+    # Wait for the consumer to finish reading the URL inside the block.
+```
+
+Frame numbers start at zero, follow presentation order and include both
+endpoints. The example selects 48 frames. Use `frames=48-` for all remaining
+frames or omit `range` for the whole video. Use `table.blobs()` for byte
+ranges. A byte range passed to `VideoClip.from_blob` must itself contain a
+complete MP4.
+
+For tables with one row per frame, read the column with
+`blob-as-descriptor=true` and order the frames by presentation index.
 
 ```python
 from datetime import timedelta

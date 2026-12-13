@@ -17,8 +17,10 @@
 
 """Frame-addressed temporary videos from table-owned MP4 payloads."""
 
+import re
 from contextlib import ExitStack
 from datetime import timedelta
+from typing import Optional
 from urllib.parse import urlsplit
 
 from pypaimon.filesystem.uri_utils import table_relative_path
@@ -38,6 +40,31 @@ def _descriptor(value):
     return value
 
 
+class VideoStore:
+    """A frame-oriented reader for tables with one complete MP4 per key."""
+
+    def __init__(self, table, *, column=None, key_column=None):
+        self._table = table
+        self._blobs = table.blobs(column=column, key_column=key_column)
+
+    def get_object(self, key, *, range: Optional[str] = None) -> "VideoClip":
+        """Select the whole video, frames=N-M (inclusive), or frames=N- through EOF."""
+        start, count = 0, None
+        if range is not None:
+            match = re.fullmatch(r"frames=([0-9]+)-([0-9]*)", range)
+            if not match:
+                raise ValueError("Use a single frame range such as frames=0-119 or frames=120-.")
+            start = int(match.group(1))
+            if match.group(2):
+                count = int(match.group(2)) - start + 1
+                if count <= 0:
+                    raise ValueError("Frame range end must be at least the start.")
+        blob = self._blobs.get_object(key=key, columns=[])
+        if isinstance(blob.descriptor, VideoFrameDescriptor):
+            raise VideoClipError("For frame rows use table.video_clip or read_episode_urls.")
+        return VideoClip.from_blob(self._table, blob, start_frame=start, frame_count=count)
+
+
 class VideoClip:
     """An exact presentation-frame interval in one encoded video.
 
@@ -49,8 +76,8 @@ class VideoClip:
     def __init__(self, table, first_frame, frame_count):
         table = getattr(table, "raw_table", table)
         descriptor = _descriptor(first_frame)
-        if type(frame_count) is not int or frame_count <= 0:
-            raise ValueError("frame_count must be a positive integer.")
+        if frame_count is not None and (type(frame_count) is not int or frame_count <= 0):
+            raise ValueError("frame_count must be a positive integer or None for the remaining frames.")
         if descriptor.offset < 0 or descriptor.length <= 0:
             raise VideoClipError("invalid_extent")
         self.table_root = str(table.table_path)
@@ -84,8 +111,8 @@ class VideoClip:
         return cls(table, first, count)
 
     @classmethod
-    def from_blob(cls, table, blob, *, start_frame, frame_count):
-        """Select a range of frames from a complete MP4 BLOB descriptor."""
+    def from_blob(cls, table, blob, *, start_frame=0, frame_count=None):
+        """Select frames within an MP4. A ranged BlobObject must contain a complete MP4."""
         if hasattr(blob, "to_descriptor"):
             blob = blob.to_descriptor()
         elif hasattr(blob, "descriptor"):
