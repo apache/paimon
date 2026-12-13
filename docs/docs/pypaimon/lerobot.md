@@ -649,14 +649,25 @@ including time windows. Missing labels use `-1` with a false mask; individual
 sample reads retain `None`. Only nulls are marked missing.
 If a source feature uses the mask name, underscores are prepended until the name is unused.
 
-`PaimonLeRobotDataset` reads one source. For multiple sources, select one by
-`dataset_id` (UUID) or `dataset_index` (UUID order), or use `PaimonMultiLeRobotDataset`
-to read them together.
+**Breaking change for multi-source groups, including LeRobot 0.4.**
+Replace `PaimonLeRobotDataset(table)` with `PaimonMultiLeRobotDataset(table)` to
+read all sources. To read one source, pass `dataset_id` (UUID) or `dataset_index`
+(UUID order) to `PaimonLeRobotDataset`. Its `index`, `episode_index` and
+`episodes` now use source-local IDs.
 
 On LeRobot 0.7, Multi keeps local IDs, adds `dataset_index`, and includes only
 shared features with matching types, shapes, and ordered dimension names.
 Depth images default to millimeters (`depth_output_unit="m"` for meters).
-Depth videos are unsupported. LeRobot 0.4 keeps global indices in Multi.
+Depth videos are unsupported.
+
+If source A has two Episodes, both examples select the first Episode of source B.
+
+| Multi reader | Episode selection | Returned IDs |
+|---|---|---|
+| LeRobot 0.4 | `episodes=[2]` | Global |
+| LeRobot 0.7 | `episodes={uuid_a: [], uuid_b: [0]}` | Source-local |
+
+On 0.7, include every source UUID in the mapping. Use `[]` to skip a source.
 
 ```python
 from pypaimon.multimodal import PaimonLeRobotDataset, PaimonMultiLeRobotDataset
@@ -678,8 +689,7 @@ Single-source `meta.stats` uses source-local statistics; it is `None` if the
 source has no Dataset statistics. On LeRobot 0.7, Multi exposes `stats`, aggregated
 by LeRobot from source-local summaries on first access. Missing source statistics
 raise on access; if all sources lack statistics, the result is `None`.
-Frame reads remain available. For Multi Episode selection, pass
-`episodes={dataset_uuid: [local_episode_ids], ...}` for every source; `[]` skips it.
+Frame reads remain available.
 
 Without `tag_name`, the latest snapshots are used. Frame lookups use the BTree
 on `index`; payloads remain lazy. Ordinary MP4 sample tables locate target frames and GOPs; other videos use the

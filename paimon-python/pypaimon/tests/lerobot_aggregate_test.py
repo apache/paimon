@@ -483,8 +483,10 @@ def test_public_multi_selects_the_supported_facade(setup):
     pytest.importorskip("torch")
     conn, sources = setup
     conn.load_from_lerobot("robot", sources)
-    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as dataset:
-        if isinstance(dataset, LegacyMultiDataset):
+    table = conn.get_table("robot_frames")
+    with closing(pm.PaimonMultiLeRobotDataset(table)) as dataset:
+        legacy = isinstance(dataset, LegacyMultiDataset)
+        if legacy:
             assert dataset[5]["index"].item() == 5
         else:
             from lerobot.datasets.multi_dataset import MultiLeRobotDataset
@@ -492,6 +494,18 @@ def test_public_multi_selects_the_supported_facade(setup):
             assert isinstance(dataset, MultiLeRobotDataset)
             assert dataset[5]["index"].item() == 0
             assert dataset[5]["dataset_index"].item() == 1
+    ids = rows(conn, "robot_datasets").sort_by("id")["id"].to_pylist()
+    episodes = [2] if legacy else {ids[0]: [], ids[1]: [0]}
+    with closing(pm.PaimonMultiLeRobotDataset(table, episodes=episodes)) as multi, \
+            closing(pm.PaimonLeRobotDataset(table, dataset_index=1, episodes=[0])) as single:
+        assert len(multi) == len(single) == 2
+        assert int(single[0]["index"]) == int(single[0]["episode_index"]) == 0
+        assert int(multi[0]["index"]) == (5 if legacy else 0)
+        assert int(multi[0]["episode_index"]) == (2 if legacy else 0)
+        if not legacy:
+            assert int(multi[0]["dataset_index"]) == 1
+        for i in range(len(single)):
+            assert multi[i]["observation.state"].equal(single[i]["observation.state"])
 
 
 @pytest.mark.parametrize("append", [False, True])
