@@ -373,10 +373,8 @@ numeric widening. Reopen existing table handles before scanning newly written
 files with widened columns. A handle opened before widening can still read
 the original snapshot or a Tag created before the append.
 
-For nonempty groups on REST catalogs, temporary tags protect the original
-snapshots. Recovery advances the snapshot UUIDs to reject delayed commits.
-Pause writes during recovery and rerun it if interrupted. Other catalogs
-retain row-count recovery. Empty groups retain first-import recovery.
+On REST catalogs, temporary tags protect pre-append snapshots. Pause writes
+before recovery and retry if interrupted.
 
 A Dataset commit can succeed even if its response is lost; recovery returning
 `[]` does not mean the import failed. Record Dataset IDs before appending and
