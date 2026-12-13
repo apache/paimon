@@ -150,6 +150,9 @@ public final class GenericArray implements InternalArray, Serializable {
             that = (GenericArray) o;
         } else if (o instanceof WrappedGenericArray) {
             that = ((WrappedGenericArray) o).wrappedArray();
+            if (that == null) {
+                return false;
+            }
         } else {
             return false;
         }

@@ -25,10 +25,12 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.NestedRow;
 import org.apache.paimon.data.RowHelper;
+import org.apache.paimon.data.WrappedGenericArray;
 import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.InternalRowUtils;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -104,7 +106,8 @@ public class InternalRowSerializer extends AbstractRowDataSerializer<InternalRow
                 Object field = rowHelper.fieldGetter(i).getFieldOrNull(from);
                 ret.setField(i, rowHelper.serializer(i).copy(field));
             } else {
-                ret.setField(i, null);
+                WrappedGenericArray wrapped = InternalRowUtils.extractWrappedGenericArray(from, i);
+                ret.setField(i, wrapped == null ? null : rowHelper.serializer(i).copy(wrapped));
             }
         }
         return ret;

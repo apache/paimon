@@ -24,6 +24,7 @@ import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.mergetree.compact.aggregate.FieldAggregator;
+import org.apache.paimon.mergetree.compact.aggregate.FieldNestedUpdateAgg;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastNonNullValueAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldPrimaryKeyAggFactory;
@@ -58,6 +59,7 @@ import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELE
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP;
 import static org.apache.paimon.options.ConfigOptions.key;
 import static org.apache.paimon.utils.InternalRowUtils.createFieldGetters;
+import static org.apache.paimon.utils.InternalRowUtils.getFieldOrNullKeepingWrapper;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
@@ -137,6 +139,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final Map<Integer, FieldsComparator> deleteGroupComparators;
     private final boolean[] nullables;
     private final boolean[] isSequenceField;
+    private final boolean[] isNullableNestedUpdateField;
 
     private InternalRow currentKey;
     private long latestSequenceNumber;
@@ -181,6 +184,15 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                         }
                     }
                 });
+        this.isNullableNestedUpdateField = new boolean[getters.length];
+        fieldAggregators.forEach(
+                (field, aggregator) -> {
+                    if (nullables[field]
+                            && fieldSeqComparators.containsKey(field)
+                            && aggregator instanceof FieldNestedUpdateAgg) {
+                        isNullableNestedUpdateField[field] = true;
+                    }
+                });
     }
 
     @Override
@@ -201,7 +213,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         if (kv.valueKind().isRetract()) {
 
             if (!notNullColumnFilled) {
-                initRow(row, kv.value());
+                initRow(row, kv.value(), !ignoreDelete && fieldSequenceEnabled);
                 notNullColumnFilled = true;
             }
 
@@ -291,7 +303,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                 curAgg = aggIter.hasNext() ? aggIter.next() : null;
             }
 
-            Object accumulator = row.getField(i);
+            Object accumulator = row.getRawField(i);
             if (seqComparator != null) {
                 // Skip if this field has already been processed as part of a sequence group
                 if (isProcessedSequenceField[i]) {
@@ -303,7 +315,10 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     continue;
                 }
 
-                Object field = getters[i].getFieldOrNull(kv.value());
+                Object field =
+                        aggregator == null
+                                ? getters[i].getFieldOrNull(kv.value())
+                                : getFieldOrNullKeepingWrapper(kv.value(), i, getters[i]);
                 if (seqComparator.compare(kv.value(), row) >= 0) {
                     // Multiple sequence fields should be updated at once.
                     if (isSequenceField[i]) {
@@ -324,7 +339,10 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     row.setField(i, aggregator.aggReversed(accumulator, field));
                 }
             } else {
-                Object field = getters[i].getFieldOrNull(kv.value());
+                Object field =
+                        aggregator == null
+                                ? getters[i].getFieldOrNull(kv.value())
+                                : getFieldOrNullKeepingWrapper(kv.value(), i, getters[i]);
                 if (aggregator != null) {
                     row.setField(i, aggregator.agg(accumulator, field));
                 } else if (field != null) {
@@ -413,31 +431,44 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                             row.setField(i, null);
                         } else {
                             // retract agg field
-                            Object accumulator = getters[i].getFieldOrNull(row);
+                            Object accumulator = row.getRawField(i);
                             row.setField(
                                     i,
                                     aggregator.retract(
-                                            accumulator, getters[i].getFieldOrNull(kv.value())));
+                                            accumulator,
+                                            getFieldOrNullKeepingWrapper(
+                                                    kv.value(), i, getters[i])));
                         }
                     }
                 } else if (aggregator != null) {
                     // retract agg field for old sequence
-                    Object accumulator = getters[i].getFieldOrNull(row);
+                    Object accumulator = row.getRawField(i);
                     row.setField(
                             i,
-                            aggregator.retract(accumulator, getters[i].getFieldOrNull(kv.value())));
+                            aggregator.retract(
+                                    accumulator,
+                                    getFieldOrNullKeepingWrapper(kv.value(), i, getters[i])));
                 }
             }
         }
     }
 
     private void initRow(GenericRow row, InternalRow value) {
+        initRow(row, value, false);
+    }
+
+    private void initRow(
+            GenericRow row, InternalRow value, boolean skipNullableNestedUpdateFields) {
         for (int i = 0; i < getters.length; i++) {
             Object field = getters[i].getFieldOrNull(value);
             if (!nullables[i] && field == null) {
                 throw new IllegalArgumentException("Field " + i + " can not be null");
             }
-            row.setField(i, field);
+            row.setField(
+                    i,
+                    skipNullableNestedUpdateFields && isNullableNestedUpdateField[i]
+                            ? null
+                            : field);
         }
     }
 

@@ -40,6 +40,7 @@ import java.util.Arrays;
 import java.util.List;
 
 import static org.apache.paimon.utils.InternalRowUtils.createFieldGetters;
+import static org.apache.paimon.utils.InternalRowUtils.getFieldOrNullKeepingWrapper;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /**
@@ -98,8 +99,8 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
         boolean isRetract = kv.valueKind().isRetract();
         for (int i = 0; i < getters.length; i++) {
             FieldAggregator fieldAggregator = aggregators[i];
-            Object accumulator = getters[i].getFieldOrNull(row);
-            Object inputField = getters[i].getFieldOrNull(kv.value());
+            Object accumulator = row.getRawField(i);
+            Object inputField = getFieldOrNullKeepingWrapper(kv.value(), i, getters[i]);
             Object mergedField =
                     isRetract
                             ? fieldAggregator.retract(accumulator, inputField)

@@ -67,8 +67,7 @@ public class InternalArraySerializer implements Serializer<InternalArray> {
         if (from instanceof GenericArray) {
             return copyGenericArray((GenericArray) from);
         } else if (from instanceof WrappedGenericArray) {
-            WrappedGenericArray wrapped = (WrappedGenericArray) from;
-            return wrapped.withWrappedArray(copyGenericArray(wrapped.wrappedArray()));
+            return ((WrappedGenericArray) from).copy(this::copyGenericArray);
         } else if (from instanceof BinaryArray) {
             return ((BinaryArray) from).copy();
         } else if (eleType.getTypeRoot() == DataTypeRoot.BLOB) {

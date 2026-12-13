@@ -18,16 +18,24 @@
 
 package org.apache.paimon.data;
 
+import javax.annotation.Nullable;
+
+import java.util.function.UnaryOperator;
+
 /**
- * An {@link InternalArray} wrapper backed by a {@link GenericArray} of live elements that preserves
- * wrapper metadata across in-memory copies while delegating logical {@link Object#equals(Object)}
- * and {@link Object#hashCode()} to {@link #wrappedArray()}.
+ * An {@link InternalArray} wrapper backed by a nullable {@link GenericArray} of live elements that
+ * preserves wrapper metadata across in-memory copies while delegating logical nullability, {@link
+ * Object#equals(Object)}, and {@link Object#hashCode()} to {@link #wrappedArray()}.
  */
 public interface WrappedGenericArray extends InternalArray {
 
-    /** Returns the underlying {@link GenericArray} of live elements. */
+    /**
+     * Returns the underlying {@link GenericArray} of live elements, or {@code null} when the
+     * logical SQL value is {@code NULL} and this wrapper carries only transient metadata.
+     */
+    @Nullable
     GenericArray wrappedArray();
 
-    /** Returns a copy of this wrapper backed by {@code copiedArray}. */
-    InternalArray withWrappedArray(GenericArray copiedArray);
+    /** Returns an independent copy of this wrapper using {@code arrayCopier} for backing arrays. */
+    InternalArray copy(UnaryOperator<GenericArray> arrayCopier);
 }

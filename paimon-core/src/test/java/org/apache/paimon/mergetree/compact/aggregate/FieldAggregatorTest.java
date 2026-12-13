@@ -2445,6 +2445,44 @@ public class FieldAggregatorTest {
         assertThat(acc).isEqualTo(plainExpected);
         assertThat(plainExpected).isEqualTo(acc);
         assertThat(acc.hashCode()).isEqualTo(plainExpected.hashCode());
+
+        // 5. Nonempty retraction on null accumulator keeps wrappedArray() == null while retaining
+        // pending deletes, and aggReversed preserves earliest post-delete reinsert across copies.
+        Object nullRetractWrapper = producerAgg.retract(null, singletonArray(row(0, 1, "k1", 1)));
+        assertThat(((org.apache.paimon.data.WrappedGenericArray) nullRetractWrapper).wrappedArray())
+                .isNull();
+        assertThat(
+                        unnest(
+                                (InternalArray) consumerAgg.agg(baseRows, nullRetractWrapper),
+                                elementGetter))
+                .containsExactlyInAnyOrder(
+                        row(0, 2, "k2", 1), row(0, 3, "k3", 1), row(0, 4, "k4", 1));
+
+        FieldNestedUpdateAgg unsequencedAgg =
+                new FieldNestedUpdateAgg(
+                        FieldNestedUpdateAggFactory.NAME,
+                        DataTypes.ARRAY(elementRowType),
+                        Arrays.asList("k0", "k1"),
+                        CoreOptions.NestedKeyNullStrategy.MERGE,
+                        Collections.emptyList(),
+                        32);
+        InternalArray lowerSeqSummary =
+                (InternalArray) unsequencedAgg.retract(null, singletonArray(row(0, 20, "A", 0)));
+        lowerSeqSummary =
+                (InternalArray)
+                        unsequencedAgg.agg(lowerSeqSummary, singletonArray(row(0, 20, "A", 0)));
+        lowerSeqSummary =
+                (InternalArray)
+                        unsequencedAgg.agg(lowerSeqSummary, singletonArray(row(0, 20, "B", 0)));
+        InternalArray copiedSummary =
+                new InternalArraySerializer(elementRowType).copy(lowerSeqSummary);
+        InternalArray highSeqOlder = singletonArray(row(0, 20, "OLD", 0));
+        assertThat(
+                        unnest(
+                                (InternalArray)
+                                        unsequencedAgg.aggReversed(highSeqOlder, copiedSummary),
+                                elementGetter))
+                .containsExactly(row(0, 20, "A", 0));
     }
 
     private List<Object> unnest(InternalArray array, InternalArray.ElementGetter elementGetter) {

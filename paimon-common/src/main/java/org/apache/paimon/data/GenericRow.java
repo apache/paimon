@@ -108,6 +108,16 @@ public final class GenericRow implements InternalRow, Serializable {
      * <p>The returned field value can be null for representing nullability.
      */
     public Object getField(int pos) {
+        Object field = this.fields[pos];
+        if (field instanceof WrappedGenericArray
+                && ((WrappedGenericArray) field).wrappedArray() == null) {
+            return null;
+        }
+        return field;
+    }
+
+    /** Returns the raw slot value at {@code pos}, including null-valued internal wrappers. */
+    public Object getRawField(int pos) {
         return this.fields[pos];
     }
 
@@ -129,7 +139,7 @@ public final class GenericRow implements InternalRow, Serializable {
 
     @Override
     public boolean isNullAt(int pos) {
-        return this.fields[pos] == null;
+        return unwrapField(this.fields[pos]) == null;
     }
 
     @Override
@@ -199,7 +209,12 @@ public final class GenericRow implements InternalRow, Serializable {
 
     @Override
     public InternalArray getArray(int pos) {
-        return (InternalArray) this.fields[pos];
+        Object field = this.fields[pos];
+        if (field instanceof WrappedGenericArray
+                && ((WrappedGenericArray) field).wrappedArray() == null) {
+            return null;
+        }
+        return (InternalArray) field;
     }
 
     @Override
@@ -226,7 +241,15 @@ public final class GenericRow implements InternalRow, Serializable {
             return false;
         }
         GenericRow that = (GenericRow) o;
-        return kind == that.kind && Arrays.deepEquals(fields, that.fields);
+        if (kind != that.kind || fields.length != that.fields.length) {
+            return false;
+        }
+        for (int i = 0; i < fields.length; i++) {
+            if (!Objects.deepEquals(unwrapField(fields[i]), unwrapField(that.fields[i]))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
@@ -244,10 +267,16 @@ public final class GenericRow implements InternalRow, Serializable {
             if (i != 0) {
                 sb.append(",");
             }
-            sb.append(arrayAwareToString(fields[i]));
+            sb.append(arrayAwareToString(unwrapField(fields[i])));
         }
         sb.append(")");
         return sb.toString();
+    }
+
+    private static Object unwrapField(Object field) {
+        return field instanceof WrappedGenericArray
+                ? ((WrappedGenericArray) field).wrappedArray()
+                : field;
     }
 
     private static String arrayAwareToString(Object o) {

@@ -1781,6 +1781,74 @@ public class PartialUpdateMergeFunctionTest {
         fn.add(nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "v1"), nestedItem(99, "keep4")));
         fn.add(lowerSeqReinsertSummary);
         assertThat(readPartialNestedItems(fn.getResult())).isEqualTo(expectedReinsertUnsplit);
+
+        // Retract followed by two reinserts of the same nested key in lower-sequence records
+        // preserves the first post-delete reinsert across single-pass and split merges.
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "A")));
+        fn.add(nestedSeqKv(RowKind.UPDATE_BEFORE, 1, nestedItem(20, "A")));
+        fn.add(nestedSeqKv(RowKind.INSERT, 2, nestedItem(20, "A")));
+        fn.add(nestedSeqKv(RowKind.INSERT, 3, nestedItem(20, "B")));
+        assertThat(readPartialNestedItems(fn.getResult())).containsExactly("20:A");
+
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.UPDATE_BEFORE, 1, nestedItem(20, "A")));
+        fn.add(nestedSeqKv(RowKind.INSERT, 2, nestedItem(20, "A")));
+        fn.add(nestedSeqKv(RowKind.INSERT, 3, nestedItem(20, "B")));
+        KeyValue lowerSeqDoubleReinsert = copyNestedSeqKv(fn.getResult(), rowType);
+        assertThat(readPartialNestedItems(lowerSeqDoubleReinsert)).containsExactly("20:B");
+
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "A")));
+        fn.add(lowerSeqDoubleReinsert);
+        assertThat(readPartialNestedItems(fn.getResult())).containsExactly("20:A");
+
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "OLD"), nestedItem(99, "keep4")));
+        fn.add(lowerSeqDoubleReinsert);
+        assertThat(readPartialNestedItems(fn.getResult())).containsExactly("20:A", "99:keep4");
+
+        // 2 + 2 split: merge(merge(+I 4, -U 1), merge(+I 2, +I 3)) also preserves 20:A.
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "A")));
+        fn.add(nestedSeqKv(RowKind.UPDATE_BEFORE, 1, nestedItem(20, "A")));
+        KeyValue firstHalf = copyNestedSeqKv(fn.getResult(), rowType);
+
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.INSERT, 2, nestedItem(20, "A")));
+        fn.add(nestedSeqKv(RowKind.INSERT, 3, nestedItem(20, "B")));
+        KeyValue secondHalf = copyNestedSeqKv(fn.getResult(), rowType);
+
+        fn.reset();
+        fn.add(firstHalf);
+        fn.add(secondHalf);
+        assertThat(readPartialNestedItems(fn.getResult())).containsExactly("20:A");
+
+        // Nonempty lower-sequence retraction on NULL items keeps NULL while preserving pending
+        // delete.
+        KeyValue nullSeq4 = nestedSeqNullItemsKv(RowKind.INSERT, 4);
+        KeyValue nullSeq2 = nestedSeqNullItemsKv(RowKind.INSERT, 2);
+        fn.reset();
+        fn.add(nullSeq4);
+        fn.add(nestedSeqKv(RowKind.UPDATE_BEFORE, 1, nestedItem(20, "A")));
+        fn.add(nullSeq2);
+        assertThat(fn.getResult().value().isNullAt(2)).isTrue();
+
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.UPDATE_BEFORE, 1, nestedItem(20, "A")));
+        fn.add(nullSeq2);
+        KeyValue nullSplitSummary = copyNestedSeqKv(fn.getResult(), rowType);
+        assertThat(nullSplitSummary.value().isNullAt(2)).isTrue();
+
+        fn.reset();
+        fn.add(nullSeq4);
+        fn.add(nullSplitSummary);
+        assertThat(fn.getResult().value().isNullAt(2)).isTrue();
+
+        fn.reset();
+        fn.add(nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "A"), nestedItem(30, "B")));
+        fn.add(nullSplitSummary);
+        assertThat(readPartialNestedItems(fn.getResult())).containsExactly("30:B");
     }
 
     private KeyValue nestedSeqKv(RowKind kind, int seq, InternalRow... items) {
@@ -1790,6 +1858,11 @@ public class PartialUpdateMergeFunctionTest {
                         sequence++,
                         kind,
                         GenericRow.of(1, seq, new GenericArray(items)));
+    }
+
+    private KeyValue nestedSeqNullItemsKv(RowKind kind, int seq) {
+        return new KeyValue()
+                .replace(GenericRow.of(1), sequence++, kind, GenericRow.of(1, seq, null));
     }
 
     private InternalRow nestedItem(int id, String tag) {
