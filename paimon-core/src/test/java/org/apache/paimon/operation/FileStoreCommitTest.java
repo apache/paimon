@@ -3297,6 +3297,51 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testManifestCompactionRetryAfterFalseSuccess(boolean customMerger)
+            throws Exception {
+        TestFileStore store = createStore(false);
+        for (long key = 1; key <= 2; key++) {
+            store.commitData(
+                    Collections.singletonList(gen.nextInsert("20211110", 8, key, null, "value")),
+                    gen::getPartition,
+                    value -> 0);
+        }
+        Snapshot before = store.snapshotManager().latestSnapshot();
+        ManifestFile manifest = store.manifestFileFactory().create();
+        try (FileStoreCommitImpl commit =
+                newCommitWithSnapshotCommit(
+                        store,
+                        "compaction-false-success",
+                        new FalseSuccessSnapshotCommit(
+                                new RenamingSnapshotCommit(
+                                        store.snapshotManager(), Lock.empty())))) {
+            if (customMerger) {
+                commit.compactManifest(
+                        metas -> {
+                            if (metas.size() == 1) {
+                                return metas;
+                            }
+                            List<ManifestEntry> entries = new ArrayList<>();
+                            for (ManifestFileMeta meta : metas) {
+                                entries.addAll(manifest.read(meta.fileName()));
+                            }
+                            return manifest.write(entries);
+                        });
+            } else {
+                commit.compactManifest();
+            }
+        }
+
+        Snapshot published = store.snapshotManager().latestSnapshot();
+        assertThat(published.id()).isEqualTo(before.id() + 1);
+        ManifestList lists = store.manifestListFactory().create();
+        assertThat(lists.read(published.baseManifestList())).hasSize(1);
+        assertThat(lists.read(published.deltaManifestList())).isEmpty();
+        assertThat(store.readKvsFromSnapshot(published.id())).hasSize(2);
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"rejected", "unknown", "prepare-base", "prepare-delta"})
     public void testManifestCompactionCleanupBoundaries(String failureMode) throws Exception {
         TestFileStore original =
@@ -3380,23 +3425,24 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
                                             }))
                     .isInstanceOf(RuntimeException.class);
         }
-        boolean unknown = "unknown".equals(failureMode);
+        boolean published = "unknown".equals(failureMode);
+        boolean keepFiles = published || "rejected".equals(failureMode);
         assertThat(outputs).isNotEmpty();
         for (ManifestFileMeta meta : outputs) {
-            assertThat(manifest.exists(meta.fileName())).isEqualTo(unknown);
+            assertThat(manifest.exists(meta.fileName())).isEqualTo(keepFiles);
             assertThat(meta.extraFiles()).isNotEmpty();
             for (String sidecar : meta.extraFiles()) {
                 assertThat(store.fileIO().exists(store.pathFactory().toManifestFilePath(sidecar)))
-                        .isEqualTo(unknown);
+                        .isEqualTo(keepFiles);
             }
         }
         for (String name : newLists) {
-            assertThat(lists.exists(name)).isEqualTo(unknown);
+            assertThat(lists.exists(name)).isEqualTo(keepFiles);
         }
         for (ManifestFileMeta meta : inputs) {
             assertThat(manifest.exists(meta.fileName())).isTrue();
         }
-        if (unknown) {
+        if (published) {
             assertThat(original.readKvsFromSnapshot(before.id() + 1)).hasSize(1);
         } else {
             assertThat(original.snapshotManager().latestSnapshot().id()).isEqualTo(before.id());

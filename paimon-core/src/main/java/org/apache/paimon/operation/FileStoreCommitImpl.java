@@ -2254,55 +2254,25 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                             latestSnapshot.refreshState());
 
         } catch (Throwable failure) {
-            cleanUpManifestCompaction(
-                    baseManifestList,
-                    deltaManifestList,
-                    mergeBeforeManifests,
-                    mergeAfterManifests,
-                    failure);
+            try {
+                commitCleaner.cleanUpNoReuseTmpManifests(
+                        baseManifestList, mergeBeforeManifests, mergeAfterManifests);
+            } catch (Throwable cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            if (deltaManifestList != null) {
+                try {
+                    manifestList.delete(deltaManifestList.getKey());
+                } catch (Throwable cleanupFailure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
+            }
             throw failure;
         }
 
-        // Exceptions from publication have an unknown outcome. Only a definitive rejection
-        // permits deleting this attempt's files.
-        boolean committed = commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
-        if (!committed) {
-            cleanUpManifestCompaction(
-                    baseManifestList,
-                    deltaManifestList,
-                    mergeBeforeManifests,
-                    mergeAfterManifests,
-                    null);
-        }
-        return committed;
-    }
-
-    private void cleanUpManifestCompaction(
-            Pair<String, Long> baseManifestList,
-            Pair<String, Long> deltaManifestList,
-            List<ManifestFileMeta> before,
-            List<ManifestFileMeta> after,
-            @Nullable Throwable primaryFailure) {
-        Throwable cleanupFailure = null;
-        try {
-            commitCleaner.cleanUpNoReuseTmpManifests(baseManifestList, before, after);
-        } catch (Throwable failure) {
-            cleanupFailure = failure;
-        }
-        try {
-            if (deltaManifestList != null) {
-                manifestList.delete(deltaManifestList.getKey());
-            }
-        } catch (Throwable failure) {
-            cleanupFailure = ExceptionUtils.firstOrSuppressed(failure, cleanupFailure);
-        }
-        if (cleanupFailure != null) {
-            if (primaryFailure == null) {
-                ExceptionUtils.rethrow(cleanupFailure);
-            } else {
-                primaryFailure.addSuppressed(cleanupFailure);
-            }
-        }
+        // A catalog retry can return false after publishing the snapshot. Once publication
+        // starts, its manifests and lists may be referenced even if the caller sees a failure.
+        return commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
     }
 
     static CoreOptions manifestCompactionOptions(CoreOptions options) {
