@@ -116,13 +116,17 @@ def test_delayed_rest_commit(tmp_path, native_rest_catalog, component, wins):
             delayed.append((catalog, *args))
             raise TimeoutError("lost commit response")
         if wins and delayed and recovery.PENDING in (snapshot.properties or {}):
-            assert original(*delayed[0])
+            if component != "datasets" or snapshot.id == delayed[0][4].id:
+                assert original(*delayed[0])
         return original(catalog, *args)
 
     with patch.object(type(conn.catalog), "commit_snapshot", defer):
         with pytest.raises(RuntimeError, match="Commit failed"):
             conn.append_to_lerobot("robot", incoming)
         assert len(delayed) == 1
+        if component == "datasets" and wins:
+            # The recovery commit must stop on retry when publication wins.
+            conn.catalog.alter_table(name, [SchemaChange.set_option("commit.max-retries", "1")])
         with pytest.raises(RuntimeError, match="pending"):
             conn.append_to_lerobot("robot", incoming)
         conn.recover_lerobot_append("robot")

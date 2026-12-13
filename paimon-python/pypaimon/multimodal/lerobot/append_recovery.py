@@ -54,10 +54,19 @@ def _tag(state):
 
 
 def _record(table, properties, expected):
+    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
     from pypaimon.write.backend_dispatch import python_commit
 
+    # Recheck on every attempt so a retry cannot overwrite a late publication.
+    def check_base(latest):
+        if _identity(latest) != _identity(expected):
+            raise RuntimeError("LeRobot snapshot changed during recovery.")
+        return []
+
     with closing(table.new_batch_write_builder().new_commit()) as commit:
-        python_commit(commit).file_store_commit.commit_empty_if_current(expected, properties)
+        python_commit(commit).file_store_commit._try_commit(
+            commit_kind="APPEND", commit_identifier=BATCH_COMMIT_IDENTIFIER,
+            commit_entries_plan=check_base, allow_empty_commit=True, snapshot_properties=properties)
 
 
 def _pin(catalog, components, state):

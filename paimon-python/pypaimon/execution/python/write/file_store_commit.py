@@ -174,19 +174,6 @@ class FileStoreCommit:
             commit_scanner=self.commit_scanner
         )
 
-    def commit_empty_if_current(self, expected, properties):
-        """Advance a snapshot without rebasing the empty commit after a conflict."""
-        from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-
-        def check_base(latest):
-            if (not latest or not expected.uuid or latest.id != expected.id
-                    or latest.uuid != expected.uuid):
-                raise RuntimeError("Snapshot changed before conditional empty commit.")
-            return []
-
-        self._try_commit("APPEND", BATCH_COMMIT_IDENTIFIER, check_base,
-                         allow_empty_commit=True, snapshot_properties=properties)
-
     def _set_fixed_bucket_commit_check(self, messages):
         from pypaimon.execution.python.write.commit.fixed_bucket_commit_check import FixedBucketCommitCheck
 
