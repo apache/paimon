@@ -152,6 +152,14 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
     }
 
     @Override
+    public FileStoreTable copyWithHadoopWriteOptions() {
+        return new FallbackReadFileStoreTable(
+                wrapped.copyWithHadoopWriteOptions(),
+                other.copyWithHadoopWriteOptions(),
+                wrappedFirst);
+    }
+
+    @Override
     public FileStoreTable copyWithoutQueryAuth() {
         return new FallbackReadFileStoreTable(
                 wrapped.copyWithoutQueryAuth(), other.copyWithoutQueryAuth(), wrappedFirst);

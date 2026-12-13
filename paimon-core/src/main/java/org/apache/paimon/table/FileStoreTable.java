@@ -165,6 +165,11 @@ public interface FileStoreTable extends DataTable {
 
     FileStoreTable copy(TableSchema newTableSchema);
 
+    /** Apply Hadoop write options to a sink without modifying the catalog's file system. */
+    default FileStoreTable copyWithHadoopWriteOptions() {
+        return this;
+    }
+
     /** Internal copy for raw reads, such as index bootstrap. */
     FileStoreTable copyWithoutQueryAuth();
 

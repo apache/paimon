@@ -131,6 +131,12 @@ public class ChainTableFileStoreTable extends FallbackReadFileStoreTable {
     }
 
     @Override
+    public FileStoreTable copyWithHadoopWriteOptions() {
+        return new ChainTableFileStoreTable(
+                wrapped.copyWithHadoopWriteOptions(), other().copyWithHadoopWriteOptions());
+    }
+
+    @Override
     public FileStoreTable copyWithoutQueryAuth() {
         return new ChainTableFileStoreTable(
                 wrapped.copyWithoutQueryAuth(), other().copyWithoutQueryAuth());

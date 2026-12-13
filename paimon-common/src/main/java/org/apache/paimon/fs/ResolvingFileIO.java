@@ -36,13 +36,25 @@ import static org.apache.paimon.options.CatalogOptions.RESOLVING_FILE_IO_ENABLED
  * An implementation of {@link FileIO} that supports multiple file system schemas. It dynamically
  * selects the appropriate {@link FileIO} based on the URI scheme of the given path.
  */
-public class ResolvingFileIO implements FileIO {
+public class ResolvingFileIO implements FileIO, SupportsHadoopWriteOptions {
 
     private static final long serialVersionUID = 1L;
 
     private final Map<CacheKey, FileIO> fileIOMap = new ConcurrentHashMap<>();
 
     private CatalogContext context;
+    private Map<String, String> writeOptions;
+
+    @Override
+    public FileIO withHadoopWriteOptions(Map<String, String> overrides) {
+        if (writeOptions == null ? overrides.isEmpty() : writeOptions.equals(overrides)) {
+            return this;
+        }
+        ResolvingFileIO copy = new ResolvingFileIO();
+        copy.context = context;
+        copy.writeOptions = overrides.isEmpty() ? null : overrides;
+        return copy;
+    }
 
     // TODO, how to decide the real fileio is object store or not?
     @Override
@@ -170,7 +182,12 @@ public class ResolvingFileIO implements FileIO {
                 cacheKey,
                 k -> {
                     try {
-                        return FileIO.get(path, context);
+                        FileIO io = FileIO.get(path, context);
+                        if (io instanceof SupportsHadoopWriteOptions && writeOptions != null) {
+                            return ((SupportsHadoopWriteOptions) io)
+                                    .withHadoopWriteOptions(writeOptions);
+                        }
+                        return io;
                     } catch (IOException e) {
                         throw new RuntimeException(e);
                     }
