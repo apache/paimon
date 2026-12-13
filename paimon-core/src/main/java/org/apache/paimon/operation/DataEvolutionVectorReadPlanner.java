@@ -21,7 +21,6 @@ package org.apache.paimon.operation;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.operation.DataEvolutionSplitRead.VectorStoreBunchKey;
-import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
@@ -58,18 +57,13 @@ class DataEvolutionVectorReadPlanner {
             @Nullable List<Range> rowRanges) {
         Set<Integer> readIds =
                 readType.getFields().stream().map(DataField::id).collect(Collectors.toSet());
-        boolean vectorOnly = files.stream().allMatch(file -> isVectorStoreFile(file.fileName()));
         boolean withoutNormalFile =
-                vectorOnly
-                        || files.stream()
-                                .allMatch(
-                                        file ->
-                                                isBlobFile(file.fileName())
-                                                        || isVectorStoreFile(file.fileName()));
-        boolean readVectorSequence =
-                withoutNormalFile && readIds.contains(SpecialFields.SEQUENCE_NUMBER.id());
+                files.stream()
+                        .allMatch(
+                                file ->
+                                        isBlobFile(file.fileName())
+                                                || isVectorStoreFile(file.fileName()));
         Map<Integer, VectorStoreBunchKey> fieldGroups = new HashMap<>();
-        Map<VectorStoreBunchKey, List<DataFileMeta>> unanchoredBunches = new HashMap<>();
         Set<Integer> vectorReadIds = new HashSet<>();
         List<Candidate> candidates = new ArrayList<>();
         boolean overlappingGroups = false;
@@ -93,20 +87,21 @@ class DataEvolutionVectorReadPlanner {
                             DataFilePathFactory.formatIdentifier(file.fileName()),
                             file.writeCols(),
                             rowType);
-            if (withoutNormalFile) {
-                unanchoredBunches.computeIfAbsent(key, ignored -> new ArrayList<>()).add(file);
-            }
             Set<Integer> fieldIds = new HashSet<>();
             for (DataField field : rowType.getFields()) {
+                boolean readField = readIds.contains(field.id());
+                if (withoutNormalFile && !readField) {
+                    continue;
+                }
                 // Match historical fields by id: a rename must not create a different provider.
                 VectorStoreBunchKey previous = fieldGroups.putIfAbsent(field.id(), key);
                 overlappingGroups |= previous != null && !previous.equals(key);
-                if (readIds.contains(field.id())) {
+                if (readField) {
                     fieldIds.add(field.id());
                     vectorReadIds.add(field.id());
                 }
             }
-            if (!fieldIds.isEmpty() || vectorOnly || readVectorSequence) {
+            if (!fieldIds.isEmpty()) {
                 candidates.add(new Candidate(file, fieldIds));
             }
         }
@@ -130,18 +125,6 @@ class DataEvolutionVectorReadPlanner {
             if (!readsSequentially(fieldFiles, logicalRange, rowRanges)) {
                 partialVector = true;
                 break;
-            }
-        }
-
-        // A group without a normal file still builds unprojected vector bunches in the sequential
-        // reader. Any partial bunch can truncate the group or fail alignment, even if its columns
-        // are not requested. Resolve only the needed providers by range in that case.
-        if (!overlappingGroups && !partialVector) {
-            for (List<DataFileMeta> bunch : unanchoredBunches.values()) {
-                if (!readsSequentially(bunch, logicalRange, rowRanges)) {
-                    partialVector = true;
-                    break;
-                }
             }
         }
 
@@ -169,8 +152,6 @@ class DataEvolutionVectorReadPlanner {
                                 .reversed()
                                 .thenComparing(c -> c.file.fileName()));
         List<ReadRange> result = new ArrayList<>();
-        boolean useVectorRowProvider =
-                vectorOnly || (readVectorSequence && vectorReadIds.isEmpty());
         long start = logicalRange.from;
         for (Map.Entry<Long, List<Candidate>> boundary : boundaries.entrySet()) {
             long end = boundary.getKey();
@@ -186,10 +167,6 @@ class DataEvolutionVectorReadPlanner {
                     if (assigned.size() == vectorReadIds.size()) {
                         break;
                     }
-                }
-                if (providers.isEmpty() && useVectorRowProvider && !active.isEmpty()) {
-                    // Retain a provider for row tracking when no projected vector supplies it.
-                    providers.add(active.first().file);
                 }
                 ReadRange previous = result.isEmpty() ? null : result.get(result.size() - 1);
                 if (previous != null && previous.files.equals(providers)) {

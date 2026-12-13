@@ -46,6 +46,8 @@ import org.apache.paimon.utils.RoaringBitmap32;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -112,6 +114,25 @@ public class VideoFileFormatTest {
         int attempts = writes[0];
         writer.close();
         assertThat(writes[0]).isEqualTo(attempts);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testExplicitNullContributesButPlaceholderDoesNot(boolean explicitNull)
+            throws IOException {
+        write(
+                BlobPlaceholder.INSTANCE,
+                BlobPlaceholder.INSTANCE,
+                explicitNull ? null : BlobPlaceholder.INSTANCE,
+                BlobPlaceholder.INSTANCE);
+        try (SeekableInputStream in = fileIO.newInputStream(file)) {
+            VideoFileMeta meta = new VideoFileMeta(in, fileIO.getFileSize(file), null);
+            int expected = explicitNull ? 2 : -1;
+            assertThat(meta.nextNonPlaceholderPosition(0)).isEqualTo(expected);
+            assertThat(meta.nextNonPlaceholderPosition(1)).isEqualTo(expected);
+            assertThat(meta.nextNonPlaceholderPosition(2)).isEqualTo(expected);
+            assertThat(meta.nextNonPlaceholderPosition(3)).isEqualTo(-1);
+        }
     }
 
     @Test

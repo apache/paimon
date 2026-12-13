@@ -21,6 +21,7 @@ package org.apache.paimon.operation;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -75,6 +76,20 @@ public class DataEvolutionVectorReadPlannerTest {
                 .extracting(DataFileMeta::fileName)
                 .containsExactly("data-1.vector.lance");
         assertThat(ranges.get(1).files).isEmpty();
+    }
+
+    @Test
+    public void testUnprojectedVectorsDoNotSplitDedicatedGroup() {
+        List<DataFileMeta> files =
+                Arrays.asList(
+                        file("data-0.blob", "b", 0L, 10L, 1L),
+                        file("data-1.vector.lance", "embedding", 0L, 10L, 2L),
+                        file("data-2.vector.lance", "embedding", 2L, 3L, 3L));
+        RowType readType =
+                RowType.of(new DataField(4, "b", DataTypes.BLOB()), SpecialFields.SEQUENCE_NUMBER);
+
+        assertThat(DataEvolutionVectorReadPlanner.plan(files, readType, this::rowType, null))
+                .isNull();
     }
 
     @Test

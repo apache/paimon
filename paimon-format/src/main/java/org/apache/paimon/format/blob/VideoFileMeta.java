@@ -200,6 +200,25 @@ public class VideoFileMeta {
         return runReference(returnedRow) == VideoFormatWriter.PLACEHOLDER_REFERENCE;
     }
 
+    /**
+     * Returns the first file row at or after the given position that contributes a value, including
+     * explicit NULL. Returns -1 when the rest of the file contains only placeholders.
+     */
+    public int nextNonPlaceholderPosition(int firstPosition) {
+        if (firstPosition >= rowCount) {
+            return -1;
+        }
+        int run = run(firstPosition);
+        if (runReferences[run] != VideoFormatWriter.PLACEHOLDER_REFERENCE) {
+            return firstPosition;
+        }
+        do {
+            run++;
+        } while (run < runReferences.length
+                && runReferences[run] == VideoFormatWriter.PLACEHOLDER_REFERENCE);
+        return run == runReferences.length ? -1 : (int) runEnds[run - 1];
+    }
+
     public long videoOffset(int returnedRow) {
         return physicalVideoOffsets[physicalOrdinal(returnedRow)];
     }

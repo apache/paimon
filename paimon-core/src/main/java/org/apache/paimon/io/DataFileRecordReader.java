@@ -27,6 +27,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.PartitionInfo;
 import org.apache.paimon.data.columnar.ColumnarRowIterator;
 import org.apache.paimon.format.FormatReaderFactory;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.FileRecordReader;
@@ -36,6 +37,7 @@ import org.apache.paimon.utils.CompactedChangelogPathResolver;
 import org.apache.paimon.utils.FileUtils;
 import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.RoaringBitmap32;
+import org.apache.paimon.utils.SupplierWithIOException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -81,7 +83,12 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
             throws IOException {
         this(
                 tableRowType,
-                createReader(readerFactory, context, ignoreCorruptFiles, ignoreLostFiles),
+                openFile(
+                        context.fileIO(),
+                        context.filePath(),
+                        ignoreCorruptFiles,
+                        ignoreLostFiles,
+                        () -> readerFactory.createReader(context)),
                 ignoreCorruptFiles,
                 ignoreLostFiles,
                 indexMapping,
@@ -123,39 +130,35 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
         this.filePath = filePath;
     }
 
-    private static FileRecordReader<InternalRow> createReader(
-            FormatReaderFactory readerFactory,
-            FormatReaderFactory.Context context,
+    /** Opens a data file or its metadata with the scan's missing and corrupt file policy. */
+    @Nullable
+    public static <T> T openFile(
+            FileIO fileIO,
+            Path filePath,
             boolean ignoreCorruptFiles,
-            boolean ignoreLostFiles)
+            boolean ignoreLostFiles,
+            SupplierWithIOException<T> opener)
             throws IOException {
         try {
-            return readerFactory.createReader(context);
+            return opener.get();
         } catch (Exception | InternalError e) {
             rethrowIfNotIgnorable(e, ignoreCorruptFiles);
             Path actualPath =
-                    CompactedChangelogPathResolver.resolveCompactedChangelogPath(
-                            context.filePath());
-            boolean exists = context.fileIO().exists(actualPath);
+                    CompactedChangelogPathResolver.resolveCompactedChangelogPath(filePath);
+            boolean exists = fileIO.exists(actualPath);
             if (!exists) {
                 if (ignoreLostFiles) {
-                    LOG.warn(
-                            "Failed to create FileRecordReader for file: {}, file lost",
-                            actualPath);
+                    LOG.warn("Failed to open data file: {}, file lost", actualPath);
                     return null;
                 } else {
                     throw FileUtils.newFileNotFoundException(actualPath);
                 }
             } else {
                 if (ignoreCorruptException(e, ignoreCorruptFiles)) {
-                    LOG.warn(
-                            "Failed to create FileRecordReader for file: {}, ignore exception",
-                            context.filePath(),
-                            e);
+                    LOG.warn("Failed to open data file: {}, ignore exception", filePath, e);
                     return null;
                 } else {
-                    throw new IOException(
-                            "Failed to create FileRecordReader for file: " + context.filePath(), e);
+                    throw new IOException("Failed to open data file: " + filePath, e);
                 }
             }
         }

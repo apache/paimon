@@ -58,6 +58,7 @@ public class DataEvolutionFileReader implements RecordReader<InternalRow> {
     private final int[] fieldOffsets;
     private final RecordReader<InternalRow>[] readers;
     @Nullable private final DataEvolutionRow.NestedField[] nested;
+    @Nullable private final int[] rowIdOffsets;
 
     public DataEvolutionFileReader(
             int[] rowOffsets, int[] fieldOffsets, RecordReader<InternalRow>[] readers) {
@@ -69,6 +70,15 @@ public class DataEvolutionFileReader implements RecordReader<InternalRow> {
             int[] fieldOffsets,
             RecordReader<InternalRow>[] readers,
             @Nullable DataEvolutionRow.NestedField[] nested) {
+        this(rowOffsets, fieldOffsets, readers, nested, null);
+    }
+
+    public DataEvolutionFileReader(
+            int[] rowOffsets,
+            int[] fieldOffsets,
+            RecordReader<InternalRow>[] readers,
+            @Nullable DataEvolutionRow.NestedField[] nested,
+            @Nullable int[] rowIdOffsets) {
         checkArgument(rowOffsets != null, "Row offsets must not be null");
         checkArgument(fieldOffsets != null, "Field offsets must not be null");
         checkArgument(
@@ -80,6 +90,7 @@ public class DataEvolutionFileReader implements RecordReader<InternalRow> {
         this.fieldOffsets = fieldOffsets;
         this.readers = readers;
         this.nested = nested;
+        this.rowIdOffsets = rowIdOffsets;
     }
 
     @Override
@@ -102,7 +113,7 @@ public class DataEvolutionFileReader implements RecordReader<InternalRow> {
                 iterators[i] = batch;
             }
         }
-        return new DataEvolutionIterator(row, iterators);
+        return new DataEvolutionIterator(row, iterators, rowIdOffsets);
     }
 
     @Override

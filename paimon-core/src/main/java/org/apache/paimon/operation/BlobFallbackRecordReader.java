@@ -270,7 +270,7 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
         return blobGetter.getFieldOrNull(row) == blobPlaceholder;
     }
 
-    private static Object blobPlaceholder(RowType rowType, int blobIndex) {
+    static Object blobPlaceholder(RowType rowType, int blobIndex) {
         DataTypeRoot typeRoot = rowType.getTypeAt(blobIndex).getTypeRoot();
         switch (typeRoot) {
             case ARRAY:
