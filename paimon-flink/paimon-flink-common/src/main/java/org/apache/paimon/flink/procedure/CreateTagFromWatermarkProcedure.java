@@ -70,7 +70,9 @@ public class CreateTagFromWatermarkProcedure extends ProcedureBase {
             if (tagSnapshot.watermark() != null && watermark <= tagSnapshot.watermark()) {
                 if (snapshot == null
                         || snapshot.watermark() == null
-                        || tagSnapshot.watermark() < snapshot.watermark()) {
+                        || tagSnapshot.watermark() < snapshot.watermark()
+                        || (tagSnapshot.watermark().equals(snapshot.watermark())
+                                && tagSnapshot.id() < snapshot.id())) {
                     snapshot = tagSnapshot;
                 }
                 break;

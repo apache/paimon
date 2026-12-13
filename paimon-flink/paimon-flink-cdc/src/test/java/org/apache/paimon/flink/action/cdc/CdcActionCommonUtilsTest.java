@@ -18,9 +18,15 @@
 
 package org.apache.paimon.flink.action.cdc;
 
+import org.apache.paimon.flink.action.cdc.kafka.KafkaMetadataConverter;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypes;
+
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -59,5 +65,68 @@ class CdcActionCommonUtilsTest {
                                         Arrays.asList("orders:sink.parallelism=1")))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("cannot be configured per table");
+    }
+
+    @Test
+    void testBuildPaimonSchemaDoesNotDuplicateMetadataColumns() {
+        // The record parsers already append metadata columns to the source schema.
+        Schema sourceSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("__kafka_timestamp", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))
+                        .build();
+        CdcMetadataConverter converter =
+                new PrefixedMetadataConverter(
+                        new KafkaMetadataConverter.TimestampConverter(), "__kafka_");
+
+        Schema schema =
+                CdcActionCommonUtils.buildPaimonSchema(
+                        "orders",
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        Collections.emptyMap(),
+                        sourceSchema,
+                        new CdcMetadataConverter[] {converter},
+                        false,
+                        false,
+                        false,
+                        false,
+                        true);
+
+        assertThat(schema.fields())
+                .extracting(DataField::name)
+                .containsOnlyOnce("__kafka_timestamp");
+    }
+
+    @Test
+    void testRawSourceSchemaRejectsFieldNamedLikeMetadataColumn() {
+        // Raw JDBC schemas keep collision detection: the parser would overwrite the physical
+        // column with the metadata value.
+        Schema sourceSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("database_name", DataTypes.VARCHAR(10))
+                        .build();
+
+        assertThatThrownBy(
+                        () ->
+                                CdcActionCommonUtils.buildPaimonSchema(
+                                        "orders",
+                                        Collections.emptyList(),
+                                        Collections.emptyList(),
+                                        Collections.emptyList(),
+                                        Collections.emptyMap(),
+                                        sourceSchema,
+                                        new CdcMetadataConverter[] {
+                                            new CdcMetadataConverter.DatabaseNameConverter()
+                                        },
+                                        false,
+                                        false,
+                                        false,
+                                        false))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("duplicate columns")
+                .hasMessageContaining("database_name");
     }
 }

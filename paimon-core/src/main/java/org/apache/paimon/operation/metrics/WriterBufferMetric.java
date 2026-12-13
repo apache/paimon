@@ -18,6 +18,7 @@
 
 package org.apache.paimon.operation.metrics;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.memory.MemoryPoolFactory;
 import org.apache.paimon.metrics.MetricGroup;
 import org.apache.paimon.metrics.MetricRegistry;
@@ -41,8 +42,8 @@ public class WriterBufferMetric {
     public WriterBufferMetric(
             Supplier<MemoryPoolFactory> memoryPoolFactorySupplier,
             MetricRegistry metricRegistry,
-            String tableName) {
-        metricGroup = metricRegistry.createTableMetricGroup(GROUP_NAME, tableName);
+            Identifier tableIdentifier) {
+        metricGroup = metricRegistry.createTableMetricGroup(GROUP_NAME, tableIdentifier);
         numWriters = new AtomicInteger(0);
         metricGroup.gauge(NUM_WRITERS, numWriters::get);
         metricGroup.gauge(

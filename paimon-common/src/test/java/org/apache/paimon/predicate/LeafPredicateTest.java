@@ -25,20 +25,63 @@ import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class LeafPredicateTest {
+
+    @Test
+    void testBinaryLiteralsRetainEqualityAndCacheIdentityAfterSerialization() throws Exception {
+        for (DataType type : new DataType[] {DataTypes.BYTES(), DataTypes.BINARY(3)}) {
+            PredicateBuilder builder =
+                    new PredicateBuilder(RowType.of(type, DataTypes.ARRAY(type)));
+            byte[] value = {0, (byte) 255, 127};
+            for (Predicate predicate :
+                    Arrays.asList(
+                            builder.equal(0, value),
+                            builder.in(0, Arrays.asList(new byte[] {1, 2, 3}, value, null)),
+                            builder.arrayContains(1, value))) {
+                Map<Predicate, String> cache = new HashMap<>();
+                cache.put(predicate, "match");
+                Set<Predicate> unique = new HashSet<>();
+                unique.add(predicate);
+                for (Predicate restored :
+                        Arrays.asList(
+                                JsonSerdeUtil.fromJson(
+                                        JsonSerdeUtil.toJson(predicate), Predicate.class),
+                                JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.convertValue(
+                                        predicate, Predicate.class),
+                                InstantiationUtil.clone(predicate))) {
+                    assertThat(restored).isEqualTo(predicate);
+                    assertThat(predicate).isEqualTo(restored);
+                    assertThat(restored.hashCode()).isEqualTo(predicate.hashCode());
+                    assertThat(cache.get(restored)).isEqualTo("match");
+                    assertThat(unique.add(restored)).isFalse();
+                    assertThat(restored.toString()).isEqualTo(predicate.toString());
+                    assertThat(restored.toString()).doesNotContain("[B@");
+                }
+            }
+            assertThat(builder.equal(0, value)).isEqualTo(builder.equal(0, value.clone()));
+            assertThat(builder.equal(0, value))
+                    .isNotEqualTo(builder.equal(0, new byte[] {1, 2, 3}));
+        }
+    }
 
     @Test
     public void testReturnTrue() {

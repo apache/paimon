@@ -16,6 +16,9 @@
 
 import io
 from fractions import Fraction
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -63,6 +66,65 @@ def test_remux_preserves_requested_frames(video, start, end):
                                       expected[timestamp])
 
 
+def test_remux_uses_larger_input_buffer(video, monkeypatch):
+    stream = io.BytesIO(video.read_bytes())
+    original_open = av.open
+    input_buffers = []
+
+    def opened(source, *args, **kwargs):
+        if source is stream:
+            input_buffers.append(kwargs["buffer_size"])
+        return original_open(source, *args, **kwargs)
+
+    monkeypatch.setattr(av, "open", opened)
+    remux_video_interval(stream, 0, 0.4)
+    assert input_buffers == [1024 * 1024]
+
+
+def test_remux_omits_following_gop_when_required_packets_are_present(video):
+    with av.open(str(video)) as source:
+        expected = [f.to_ndarray(format="rgb24") for f in source.decode(video=0)
+                    if f.pts * f.time_base < 1]
+    required = [i / 10 for i in range(len(expected))]
+    original, original_map = remux_video_interval(str(video), 0, 1)
+    payload, mapping = remux_video_interval(
+        str(video), 0, 1, required_timestamps=required)
+
+    assert [float(pts) for pts, _ in mapping] == required
+    assert len(mapping) < len(original_map)
+    assert len(payload) < len(original)
+    with av.open(io.BytesIO(payload)) as source:
+        for actual, pixels in zip(source.decode(video=0), expected):
+            np.testing.assert_array_equal(actual.to_ndarray(format="rgb24"), pixels)
+
+
+def test_remux_reuses_remote_source_blocks_between_episodes(video):
+    from unittest.mock import Mock
+
+    from pypaimon.common.uri_reader import FileUriReader
+    from pypaimon.multimodal.video_remux import _EpisodeVideoSources
+    from pypaimon.table.row.blob import VideoFrameDescriptor
+
+    source = video.read_bytes()
+    file_io = Mock()
+    file_io.new_input_stream.side_effect = lambda _: io.BytesIO(source)
+    factory = Mock()
+    factory.create.return_value = FileUriReader(file_io)
+    sources = _EpisodeVideoSources(factory)
+    uri = "oss://bucket/shared.mp4"
+
+    for start, end in ((0.7, 2.3), (2.3, 4.4)):
+        sources.next_episode()
+        descriptors = sources.descriptors(uri, start, end, [start], source_length=len(source))
+        descriptor = VideoFrameDescriptor.deserialize(descriptors[0])
+        expected, mapping = remux_video_interval(str(video), start, end)
+        with sources.new_input_stream(descriptor.uri) as clip:
+            assert clip.read() == expected
+        assert float(mapping[descriptor.frame_index][0]) == start
+
+    file_io.new_input_stream.assert_called_once_with(uri)
+
+
 def test_remux_bounds_output(video):
     with pytest.raises(ValueError, match="memory limit"):
         remux_video_interval(str(video), 0, 5, max_bytes=32)
@@ -76,6 +138,53 @@ def test_remux_rejects_empty_interval(video):
 def test_remux_accepts_episode_boundary_roundoff(video):
     payload, mapping = remux_video_interval(str(video), 0.70000000000002, 2.30000000000002)
     assert set(Fraction(i, 10) for i in range(7, 23)).issubset(t for t, unused in mapping)
+
+
+@pytest.mark.parametrize("failure", ["keyframe", "missing_sample", "decode"])
+def test_task_remux_copies_original_when_clip_is_unsafe(video, monkeypatch, failure):
+    import pyarrow as pa
+    from pypaimon.common.uri_reader import UriReaderFactory
+    from pypaimon.multimodal import video_remux
+    from pypaimon.multimodal.lerobot.loader import _video_frame_descriptors
+    from pypaimon.table.row.blob import VideoFrameDescriptor
+
+    def unsafe_remux(source, start, end, output, *args, **kwargs):
+        output.write(b"partial")
+        if failure == "missing_sample":
+            return [(Fraction(0), 0)]
+        if failure == "decode":
+            raise av.EOFError(0, "Unexpected end of clip")
+        raise ValueError("Cannot find a preceding keyframe.")
+
+    remux = Mock(side_effect=unsafe_remux)
+    monkeypatch.setattr(video_remux, "_remux_to", remux)
+    key = ("camera", 0, 0)
+    uri = video.as_uri()
+    dataset = SimpleNamespace(
+        video_source=lambda name, episode: (uri, video.stat().st_size),
+        video_sample_timestamps=lambda unused: [i / 10 for i in range(4)],
+    )
+    episode = {
+        "dataset_from_index": 0, "dataset_to_index": 4,
+        "videos/camera/chunk_index": 0, "videos/camera/file_index": 0,
+        "videos/camera/from_timestamp": 0.0, "videos/camera/to_timestamp": 0.4,
+    }
+    factory = UriReaderFactory({})
+    cache = video_remux._EpisodeVideoSources(factory, {key}, {key: (0.0, 0.4, 0)})
+    try:
+        for frame in range(4):
+            descriptors = _video_frame_descriptors(
+                dataset, {"fps": 10}, episode, [(frame, frame / 10)], "camera", {},
+                frame, frame + 1, cache, pa.float32())
+            descriptor = VideoFrameDescriptor.deserialize(descriptors[0])
+            assert descriptor.uri == uri
+            assert descriptor.length == video.stat().st_size
+            assert descriptor.frame_index == frame
+        assert remux.call_count == 1
+        assert not list(Path(cache._temporary.name).iterdir())
+    finally:
+        cache.close()
+        factory.close()
 
 
 @pytest.mark.parametrize("version", ["12.0.0", "13.1.0", "14.1.0"])

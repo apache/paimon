@@ -75,7 +75,12 @@ public abstract class PluginFileIO implements FileIO, HadoopOptionsProvider {
 
     @Override
     public RemoteIterator<FileStatus> listStatusIterative(Path path) throws IOException {
-        RemoteIterator<FileStatus> entries = wrap(() -> fileIO(path).listStatusIterative(path));
+        return wrapIterator(() -> fileIO(path).listStatusIterative(path));
+    }
+
+    private RemoteIterator<FileStatus> wrapIterator(Func<RemoteIterator<FileStatus>> func)
+            throws IOException {
+        RemoteIterator<FileStatus> entries = wrap(func);
         return new RemoteIterator<FileStatus>() {
             @Override
             public boolean hasNext() throws IOException {
@@ -119,7 +124,7 @@ public abstract class PluginFileIO implements FileIO, HadoopOptionsProvider {
             throws IOException {
         // the interface default would hide the plugin FileIO's iterative listing override and
         // list each directory with listStatus instead
-        return wrap(() -> fileIO(path).listFilesIterative(path, recursive));
+        return wrapIterator(() -> fileIO(path).listFilesIterative(path, recursive));
     }
 
     @Override

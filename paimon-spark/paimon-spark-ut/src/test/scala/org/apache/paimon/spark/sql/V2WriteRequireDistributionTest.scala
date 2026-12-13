@@ -24,7 +24,7 @@ import org.apache.paimon.spark.catalog.WithPaimonCatalog
 import org.apache.paimon.spark.commands.FixedBucketExpression
 import org.apache.paimon.utils.ExceptionUtils
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, TaskContext, TaskKilledException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted, SparkListenerTaskStart}
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCapability, TableCatalog}
@@ -452,41 +452,87 @@ class V2WriteRequireDistributionTest extends PaimonSparkTestBase with AdaptiveSp
     }
   }
 
-  for (enabled <- Seq(false, true)) {
-    test(s"Bucket write retains adaptive shuffle coalescing: v2=$enabled") {
-      withSparkSQLConf(
+  for (enabled <- Seq(false, true); parallelism <- Seq(None, Some(7), Some(0), Some(-1))) {
+    test(s"Bucket write with adaptive shuffle: v2=$enabled, sink.parallelism=$parallelism") {
+      val options = Seq(
         "spark.paimon.write.use-v2-write" -> enabled.toString,
         "spark.sql.adaptive.enabled" -> "true",
         "spark.sql.adaptive.coalescePartitions.enabled" -> "true",
         "spark.sql.adaptive.coalescePartitions.minPartitionNum" -> "1",
         "spark.sql.shuffle.partitions" -> "200"
-      ) {
+      ) ++ parallelism.map(n => "spark.paimon.sink.parallelism" -> n.toString)
+      withSparkSQLConf(options: _*) {
         withTable("t1") {
           sql("""
                 |CREATE TABLE t1 (id INT) USING paimon
                 |TBLPROPERTIES ('bucket-key'='id', 'bucket'='1', 'file.format'='avro')
                 |""".stripMargin)
-          val group = UUID.randomUUID().toString
-          val stageTasks = new ConcurrentLinkedQueue[Int]()
-          val listener = new SparkListener {
-            override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit = {
-              if (event.properties.getProperty("spark.jobGroup.id") == group) {
-                stageTasks.add(event.stageInfo.numTasks)
-              }
+          checkWriteStageTasks(4, parallelism.filter(_ > 0).getOrElse(1))
+          assertSingleBucketFile()
+        }
+      }
+    }
+  }
+
+  for (enabled <- Seq(false, true)) {
+    test(s"Fixed bucket append honors per-write parallelism: v2=$enabled") {
+      withSparkSQLConf(
+        "spark.paimon.write.use-v2-write" -> enabled.toString,
+        "spark.sql.adaptive.enabled" -> "true",
+        "spark.sql.adaptive.coalescePartitions.enabled" -> "true",
+        "spark.sql.adaptive.coalescePartitions.minPartitionNum" -> "1"
+      ) {
+        withTable("t1") {
+          sql("""
+                |CREATE TABLE t1 (id INT) USING paimon TBLPROPERTIES (
+                |  'bucket-key'='id', 'bucket'='1', 'sink.parallelism'='7', 'file.format'='avro')
+                |""".stripMargin)
+          val data = spark.range(0, 40, 1, 4).selectExpr("CAST(id AS INT) AS id")
+          def append(parallelism: Int): Unit = {
+            if (enabled) {
+              data.writeTo("t1").option("SINK.PARALLELISM", parallelism.toString).append()
+            } else {
+              data.write
+                .format("paimon")
+                .mode("append")
+                .option("sink.parallelism", parallelism.toString)
+                .saveAsTable("t1")
             }
           }
-          spark.sparkContext.addSparkListener(listener)
-          try {
-            spark.sparkContext.setJobGroup(group, group)
-            sql("INSERT INTO t1 SELECT CAST(id AS INT) FROM range(0, 40, 1, 4)").collect()
-            Utils.waitUntilEventEmpty(spark)
-          } finally {
-            spark.sparkContext.clearJobGroup()
-            spark.sparkContext.removeSparkListener(listener)
+          val modes = captureWriteModes {
+            checkStageTasks(4, 3)(append(3))
+            withSparkSQLConf("spark.paimon.sink.parallelism" -> "5") {
+              checkStageTasks(4, 1)(append(0))
+            }
           }
-          checkAnswer(sql("SELECT * FROM t1"), (0 until 40).map(Row(_)))
-          assertSingleBucketFile()
-          assert(stageTasks.asScala.toSeq == Seq(4, 1), s"Submitted stage tasks: $stageTasks")
+          assert(modes == Seq(enabled, enabled))
+          checkStageTasks(4, 7)(data.writeTo("t1").append())
+          checkAnswer(sql("SELECT * FROM t1"), (0 until 40).flatMap(id => Seq.fill(3)(Row(id))))
+        }
+      }
+    }
+  }
+
+  test("Fixed bucket write uses table sink.parallelism with a custom bucket function") {
+    withTable("t1") {
+      sql("""
+            |CREATE TABLE t1 (id INT) USING paimon TBLPROPERTIES (
+            |  'primary-key'='id', 'bucket'='16', 'bucket-function.provider'='spark-test-shifted',
+            |  'sink.parallelism'='7', 'file.format'='avro')
+            |""".stripMargin)
+      checkWriteStageTasks(4, 7)
+    }
+  }
+
+  for (enabled <- Seq(false, true)) {
+    test(s"Unaware bucket write retains input partitions with sink.parallelism: v2=$enabled") {
+      withSparkSQLConf("spark.paimon.write.use-v2-write" -> enabled.toString) {
+        withTable("t1") {
+          sql("""
+                |CREATE TABLE t1 (id INT) USING paimon
+                |TBLPROPERTIES ('bucket'='-1', 'sink.parallelism'='7', 'file.format'='avro')
+                |""".stripMargin)
+          checkWriteStageTasks(4)
         }
       }
     }
@@ -526,9 +572,21 @@ class V2WriteRequireDistributionTest extends PaimonSparkTestBase with AdaptiveSp
         session.udf.register(
           "ctas_interrupt_input",
           (id: Long) => {
-            Thread.sleep(30000)
+            // Before Spark 4.0 (SPARK-44818), a kill that lands after the executor's kill check
+            // but before Task.run records the task thread only marks the TaskContext: the thread
+            // is never interrupted and the task keeps running. Poll the mark as well, otherwise
+            // the cancelled task keeps a local[2] slot and can starve the later cases.
+            val context = TaskContext.get()
+            val deadline = System.currentTimeMillis() + 30000
+            while (System.currentTimeMillis() < deadline) {
+              if (context.isInterrupted()) {
+                throw new TaskKilledException("ctas_interrupt_input was cancelled")
+              }
+              Thread.sleep(20)
+            }
             id.toInt
-          })
+          }
+        )
         val driver = new Thread("interrupted-ctas-driver") {
           override def run(): Unit = {
             SparkSession.setActiveSession(session)
@@ -614,6 +672,35 @@ class V2WriteRequireDistributionTest extends PaimonSparkTestBase with AdaptiveSp
     } finally {
       spark.listenerManager.unregister(listener)
     }
+  }
+
+  private def checkWriteStageTasks(expected: Int*): Unit = {
+    checkStageTasks(expected: _*) {
+      sql("INSERT INTO t1 SELECT CAST(id AS INT) FROM range(0, 40, 1, 4)").collect()
+    }
+    checkAnswer(sql("SELECT * FROM t1"), (0 until 40).map(Row(_)))
+  }
+
+  private def checkStageTasks(expected: Int*)(write: => Unit): Unit = {
+    val group = UUID.randomUUID().toString
+    val stageTasks = new ConcurrentLinkedQueue[Int]()
+    val listener = new SparkListener {
+      override def onStageSubmitted(event: SparkListenerStageSubmitted): Unit = {
+        if (event.properties.getProperty("spark.jobGroup.id") == group) {
+          stageTasks.add(event.stageInfo.numTasks)
+        }
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      spark.sparkContext.setJobGroup(group, group)
+      write
+      Utils.waitUntilEventEmpty(spark)
+    } finally {
+      spark.sparkContext.clearJobGroup()
+      spark.sparkContext.removeSparkListener(listener)
+    }
+    assert(stageTasks.asScala.toSeq == expected, s"Submitted stage tasks: $stageTasks")
   }
 
   private def assertSingleBucketFile(): Unit = {

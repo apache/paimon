@@ -25,7 +25,8 @@ import pyarrow as pa
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.common.options.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.read.search.primary_key_vector_read import (
-    PrimaryKeyVectorRead, _deleted_positions, _include_row_ids, _localized_candidates, _top_k,
+    PrimaryKeyVectorRead, _active_file_names, _deleted_positions,
+    _include_row_ids, _localized_candidates, _top_k,
 )
 from pypaimon.execution.python.read.search.vector_search_read import (
     _iter_arrow_batch_scores, _iter_arrow_scores,
@@ -67,6 +68,7 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
             return self._with_executor(executor).read_batch_plan(plan)
         if not isinstance(plan, PrimaryKeyVectorScanPlan):
             raise ValueError("Primary-key vector read requires a PrimaryKeyVectorScanPlan.")
+        self._scoring_queries = {}
         self._index_metric = None
         index_type = VectorIndexOptions.resolve(
             self._table.options.options, None, self._vector_column.name, default_metric=False).index_type
@@ -95,9 +97,11 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
         # Keep each payload open across bounded query blocks.
         block_size = max(1, min(64, (1 << 20) // len(self._query_vectors[0])))
         for split in plan.splits():
+            active_files = _active_file_names(split)
             for payload in split.payloads:
                 source = PrimaryKeyIndexSourceMeta.from_index_file(payload)
-                include = _include_row_ids(split, source.source_files, deleted)
+                include = _include_row_ids(
+                    split, source.source_files, deleted, active_files=active_files)
                 count = sum(file.row_count for file in source.source_files)
                 reader, offset = self._open_offset_reader([payload], 0, count - 1)
                 try:
@@ -110,7 +114,8 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
                             raise ValueError("PK index task returned the wrong query count.")
                         for i, result in enumerate(results, start):
                             candidates[i] = _top_k(chain(candidates[i], _localized_candidates(
-                                result, split, source, deleted)), indexed_limit)
+                                result, split, source, deleted,
+                                active_files=active_files)), indexed_limit)
                 finally:
                     reader.close()
         return candidates
@@ -120,9 +125,10 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
         metric = self._search_metric(
             VectorIndexOptions.resolve(
                 self._table.options.options, None, self._vector_column.name, default_metric=False).index_type)
+        queries = [self._scoring_query(q, metric) for q in self._query_vectors]
         for split, data_file, positions, vectors in self._raw_batches(plan):
             partition = _partition_bytes(split.data_split.partition)
-            for start, query_index, scores in _iter_arrow_batch_scores(vectors, self._query_vectors, metric):
+            for start, query_index, scores in _iter_arrow_batch_scores(vectors, queries):
                 rows = (PrimaryKeySearchPosition(
                     partition, split.data_split.bucket, data_file.file_name, position, score)
                     for position, score in zip(positions[start:start + len(scores)], scores) if score is not None)
@@ -144,15 +150,16 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
         candidate_plan = PrimaryKeyVectorScanPlan(plan.snapshot_id, splits, plan.snapshot())
         metric = self._search_metric(index_type)
         reranked = [[] for _ in self._query_vectors]
+        queries = [self._scoring_query(q, metric) for q in self._query_vectors]
         for split, data_file, positions, vectors in self._raw_batches(candidate_plan):
             keys = [(_partition_bytes(split.data_split.partition), split.data_split.bucket,
                      data_file.file_name, position) for position in positions]
-            for i, query in enumerate(self._query_vectors):
+            for i, query in enumerate(queries):
                 offsets = [offset for offset, key in enumerate(keys) if key in selected[i]]
                 if not offsets:
                     continue
                 rows = vectors.take(pa.array(offsets, type=pa.int64()))
-                for offset, score in zip(offsets, _iter_arrow_scores(rows, query, metric)):
+                for offset, score in zip(offsets, _iter_arrow_scores(rows, query)):
                     if score is None:
                         raise ValueError("Primary-key vector candidate contains a null vector.")
                     reranked[i].append(selected[i].pop(keys[offset]).with_score(score))

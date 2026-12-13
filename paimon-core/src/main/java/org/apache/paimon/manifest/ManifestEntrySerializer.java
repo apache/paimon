@@ -50,6 +50,11 @@ public class ManifestEntrySerializer extends ObjectSerializer<ManifestEntry> {
         this.dataFileMetaSerializer = new DataFileMetaSerializer();
     }
 
+    /** Copy an entry, including its mutable partition and nested file metadata. */
+    public ManifestEntry copy(ManifestEntry entry) {
+        return fromRow(rowSerializer.copy(toRow(entry)));
+    }
+
     @Override
     public InternalRow toRow(ManifestEntry entry) {
         return GenericRow.of(

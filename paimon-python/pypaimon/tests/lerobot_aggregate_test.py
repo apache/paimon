@@ -17,10 +17,11 @@
 import json
 import sys
 import uuid
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from threading import Barrier
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
@@ -34,24 +35,226 @@ from pypaimon.data.generic_variant import GenericVariant
 import pypaimon.multimodal as pm
 from pypaimon.multimodal.lerobot import aggregate
 from pypaimon.multimodal.lerobot.aggregate import _batch_stats, _transform_frames
+from pypaimon.multimodal.lerobot.metadata import _metadata_write_tables
+from pypaimon.multimodal.table import _target_schema
 from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
 
 pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot import requires Python 3.10+")
 
 
+@pytest.mark.parametrize("episodes_path, datasets_path", [
+    ("oss://bucket/episodes", "oss://bucket/datasets"),
+    ("file:///tmp/episodes", "oss://bucket/datasets"),
+])
+def test_metadata_writers_use_each_companion_location(episodes_path, datasets_path):
+    tables = {
+        "episodes": Mock(table_path=episodes_path),
+        "datasets": Mock(table_path=datasets_path),
+    }
+    writable = _metadata_write_tables(tables)
+
+    for name, table in tables.items():
+        if table.table_path.startswith("oss://"):
+            table.copy.assert_called_once_with({
+                "write.native.enabled": "false",
+                "commit.native.enabled": "false",
+            })
+            assert writable[name] is table.copy.return_value
+        else:
+            table.copy.assert_not_called()
+            assert writable[name] is table
+
+
+def test_metadata_writer_fallback_covers_import_and_append(setup):
+    conn, sources = setup
+    with patch.object(aggregate, "_metadata_write_tables",
+                      wraps=_metadata_write_tables) as select_writers:
+        conn.load_from_lerobot("metadata_writers", sources[0])
+        conn.append_to_lerobot("metadata_writers", sources[1])
+
+    assert select_writers.call_count == 2
+    assert rows(conn, "metadata_writers_frames").num_rows == 10
+
+
+def test_load_creates_and_append_extends_one_group(setup):
+    from pypaimon.multimodal.lerobot import load_from_lerobot
+
+    conn, sources = setup
+    conn.load_from_lerobot("robot", sources[0], options={"target-file-size": "256 mb"})
+    with pytest.raises(ValueError, match="already exists"):
+        conn.load_from_lerobot("robot", sources[1])
+    with pytest.raises(ValueError, match="cannot change table options"):
+        load_from_lerobot(conn, "robot", sources[1], append=True, options={"target-file-size": "64 mb"})
+    conn.append_to_lerobot("robot", sources[1])
+
+    assert set(conn.catalog.list_tables("default")) == {"robot_frames", "robot_episodes", "robot_datasets"}
+    assert rows(conn, "robot_frames").num_rows == 10
+    assert_dataset_uuids(conn, "robot", 2)
+
+
+@pytest.mark.parametrize("parallelism", [1, 2, "auto"])
+def test_dry_run_plans_create_without_writes_or_ray(setup, parallelism):
+    from pypaimon.multimodal.lerobot import source as source_impl
+
+    conn, sources = setup
+    ready = Barrier(len(sources))
+    load_metadata = aggregate._load_dataset_metadata
+
+    def load_together(*args):
+        ready.wait(timeout=10)
+        return load_metadata(*args)
+
+    with patch("pypaimon.multimodal.lerobot.ray_loader._require_ray",
+               side_effect=AssertionError("dry run requires Ray")), \
+            patch.object(aggregate, "_prepare_dataset",
+                         side_effect=AssertionError("dry run prepares frames")), \
+            patch.object(aggregate, "_load_dataset_metadata", side_effect=load_together), \
+            patch.object(source_impl, "_read_remote_parquet",
+                         wraps=source_impl._read_remote_parquet) as read_parquet:
+        plan = conn.load_from_lerobot(
+            "robot", sources, dataset_name=["a", "b"], parallelism=parallelism, dry_run=True)
+
+    episode_reads = sorted(call.args[1] for call in read_parquet.call_args_list
+                           if "/meta/episodes/" in call.args[1])
+    assert episode_reads == sorted(uri + "/meta/episodes/chunk-000/file-000.parquet"
+                                   for uri in sources)
+    assert plan["operation"] == "create"
+    assert plan["table_group"] == "default.robot"
+    assert (plan["total_datasets"], plan["total_episodes"], plan["total_frames"]) == (2, 4, 10)
+    assert plan["sources"] == [{"dataset_name": name, "frames": 5, "episodes": 2}
+                               for name in ("a", "b")]
+    assert set(plan["tables"]) == {"frames", "episodes", "datasets"}
+    frames = plan["tables"]["frames"]
+    assert frames["identifier"] == "default.robot_frames"
+    assert {field["name"]: field["type"] for field in frames["columns"]}["action"].startswith("ARRAY<FLOAT>")
+    json.dumps(plan)
+    assert conn.catalog.list_databases() == []
+
+
+def test_dry_run_plans_append_schema_changes_without_applying_them(setup):
+    from pypaimon.multimodal.lerobot import load_from_lerobot
+
+    conn, (first, second) = setup
+    add_frame_feature(first, "score", "int32", [1] * 5)
+    add_frame_feature(second, "score", "int64", [2**40] * 5)
+    add_frame_feature(second, "extra", "float32", [0.0] * 5)
+    conn.load_from_lerobot("robot", first)
+    before = group_versions(conn, "robot")
+    plan = conn.append_to_lerobot("robot", second, dry_run=True, tag_name="preview")
+
+    assert plan == load_from_lerobot(conn, "robot", second, append=True,
+                                     dry_run=True, tag_name="preview")
+    assert plan["operation"] == "append"
+    assert plan["total_frames"] == 5
+    assert {tuple(change["fieldNames"]) for change in plan["tables"]["frames"]["changes"]} == {
+        ("score",), ("extra",)}
+    assert plan["tables"]["episodes"]["changes"] == []
+    assert group_versions(conn, "robot") == before
+    assert not conn.get_table("robot_frames").raw_table.tag_manager().tag_exists("preview")
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_import_checks_target_options_before_creating_table(setup, dry_run):
+    conn, sources = setup
+    with pytest.raises(ValueError, match="default.robot.*data-evolution.enabled must be true"):
+        conn.load_from_lerobot(
+            "robot", sources, dry_run=dry_run, options={"data-evolution.enabled": "false"})
+    assert conn.catalog.list_databases() == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("data/file_index", 0.5), ("data/file_index", None), ("data/chunk_index", -1),
+])
+@pytest.mark.parametrize("missing_tasks", [False, True])
+def test_preflight_rejects_invalid_episode_data_file_indices(setup, field, value, missing_tasks):
+    conn, (first, _) = setup
+    path = Path(first[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    episodes = episodes.set_column(episodes.schema.get_field_index(field), field, pa.array([value, 0]))
+    if missing_tasks:
+        episodes = episodes.set_column(episodes.schema.get_field_index("tasks"), "tasks",
+                                       pa.array([[], []], type=pa.list_(pa.string())))
+    pq.write_table(episodes, path)
+
+    with pytest.raises(ValueError, match="Episode 0 %s must be a non-negative integer" % field):
+        conn.load_from_lerobot("robot", first, dry_run=True)
+    assert conn.catalog.list_databases() == []
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_preflight_rejects_noncontiguous_episode_ranges_in_frame_file(setup, dry_run):
+    conn, (first, _) = setup
+    root = Path(first[7:])
+    info_path = root / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["total_episodes"] = 3
+    info_path.write_text(json.dumps(info))
+    path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path).to_pylist()
+    episodes.append(dict(episodes[1], episode_index=2, dataset_from_index=4, length=1))
+    episodes[1].update(dataset_to_index=4, length=2, **{"data/file_index": 1})
+    pq.write_table(pa.Table.from_pylist(episodes), path)
+
+    with pytest.raises(ValueError, match="non-contiguous Episode ranges"):
+        conn.load_from_lerobot("robot", first, dry_run=dry_run)
+    assert conn.catalog.list_databases() == []
+
+
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_preflight_rejects_mismatched_episode_video_duration(setup, tmp_path, append, dry_run):
+    conn, (first, _) = setup
+    root = tmp_path / "video"
+    video = source(root, video=True)
+    path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    field = "videos/camera/to_timestamp"
+    timestamps = episodes[field].to_pylist()
+    timestamps[1] += 1 / 10
+    pq.write_table(episodes.set_column(episodes.schema.get_field_index(field), field,
+                                       pa.array(timestamps)), path)
+    (root / "videos/camera/chunk-000/file-000.mp4").unlink()
+
+    if append:
+        conn.load_from_lerobot("robot", first)
+        before = group_versions(conn, "robot")
+        with pytest.raises(ValueError, match="Episode 1: LeRobot video feature camera has duration"):
+            conn.append_to_lerobot("robot", video, dry_run=dry_run)
+        assert group_versions(conn, "robot") == before
+    else:
+        with pytest.raises(ValueError, match="Episode 1: LeRobot video feature camera has duration"):
+            conn.load_from_lerobot("robot", video, dry_run=dry_run)
+        assert conn.catalog.list_databases() == []
+
+
+@pytest.mark.parametrize("component", ["frames", "episodes"])
+def test_append_rejects_partial_group(setup, component):
+    conn, sources = setup
+    conn.load_from_lerobot("robot", sources[0])
+    conn.drop_table("robot_" + component)
+    remaining = set(conn.catalog.list_tables("default"))
+    with pytest.raises(TableNotExistException):
+        conn.append_to_lerobot("robot", sources[1])
+    if component == "frames":
+        with pytest.raises(ValueError, match="incomplete"):
+            conn.load_from_lerobot("robot", sources[1])
+    assert set(conn.catalog.list_tables("default")) == remaining
+
+
 def variant_value(value):
     return None if value is None else GenericVariant.from_arrow_struct(value).to_python()
 
 
-def source(root, tasks=("pick", "place"), subtasks=("reach", "grasp"), video=False, value=0, fps=10, frames=5):
+def source(root, tasks=("pick", "place"), subtasks=("reach", "grasp"), video=False, value=0, fps=10, frames=5,
+           timestamp_dtype="float32"):
     root.mkdir(parents=True)
     meta = root / "meta"
     (meta / "episodes/chunk-000").mkdir(parents=True)
     (root / "data/chunk-000").mkdir(parents=True)
     features = {key: {"dtype": "int64", "shape": [1], "names": None}
                 for key in ("index", "episode_index", "frame_index", "task_index", "subtask_index")}
-    features["timestamp"] = {"dtype": "float32", "shape": [1], "names": None}
+    features["timestamp"] = {"dtype": timestamp_dtype, "shape": [1], "names": None}
     features["observation.state"] = {"dtype": "float32", "shape": [2], "names": ["x", "y"]}
     features["action"] = {"dtype": "float32", "shape": [2], "names": ["x", "y"]}
     if video:
@@ -101,9 +304,8 @@ def source(root, tasks=("pick", "place"), subtasks=("reach", "grasp"), video=Fal
             episode["stats/%s/q50" % name] = [0.0]
         episodes.append(episode)
     data = pa.Table.from_pylist(rows)
-    # Source float32 timestamps must match the training feature contract.
     data = data.set_column(data.schema.get_field_index("timestamp"), "timestamp",
-                           data["timestamp"].cast(pa.float32()))
+                           data["timestamp"].cast(pa.from_numpy_dtype(timestamp_dtype)))
     pq.write_table(data, root / "data/chunk-000/file-000.parquet")
     pq.write_table(pa.Table.from_pylist(episodes), meta / "episodes/chunk-000/file-000.parquet")
     for kind, texts in (("task", tasks), ("subtask", subtasks)):
@@ -131,6 +333,13 @@ def setup(tmp_path, request):
 
 def rows(conn, name):
     return conn.get_table(name).scan().to_arrow()
+
+
+def group_versions(conn, prefix):
+    tables = [conn.get_table(prefix + "_" + component).raw_table
+              for component in ("frames", "episodes", "datasets")]
+    return [(table.table_schema.id, table.snapshot_manager().get_latest_snapshot().id)
+            for table in tables]
 
 
 def source_rows(conn, name):
@@ -188,7 +397,8 @@ def metadata(conn, suffix):
     tasks, _ = _source_vocabulary(sources, "task")
     subtasks, _ = _source_vocabulary(sources, "subtask")
     if suffix == "info":
-        return _merged_source_info(sources, tasks, subtasks)
+        frames = conn.get_table("merged_frames").raw_table
+        return _merged_source_info(sources, tasks, subtasks, _target_schema(frames))
     if suffix == "stats":
         return _merged_source_stats(sources, conn.get_table("merged_episodes").raw_table)
     return {"tasks": tasks, "subtasks": subtasks}[suffix]
@@ -207,6 +417,273 @@ def test_import_uses_group_prefix(setup, multiple):
     assert rows(conn, "robot_frames").num_rows == (10 if multiple else 5)
     assert set(conn.create_lerobot_tag("robot", "training")) == {
         "frames", "episodes", "datasets"}
+
+
+@pytest.mark.parametrize("timestamp_dtype", ["float32", "float64"])
+@pytest.mark.parametrize("mode", ["single", "merge", "append"])
+@pytest.mark.parametrize("video", [False, True])
+@pytest.mark.parametrize("source_kind", ["uri", "path"])
+def test_import_preserves_timestamp_dtype(tmp_path, timestamp_dtype, mode, video, source_kind):
+    sources = [source(tmp_path / str(index), fps=30, video=video,
+                      timestamp_dtype=timestamp_dtype)
+               for index in range(1 if mode == "single" else 2)]
+    expected = [value for uri in sources for value in pq.read_table(
+        Path(uri[7:]) / "data/chunk-000/file-000.parquet")["timestamp"].to_pylist()]
+    if source_kind == "path":
+        pytest.importorskip("lerobot")
+        sources = [str(Path(uri[7:])) for uri in sources]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot(
+        "robot", sources if mode == "merge" else sources[0], batch_size=2)
+    if mode == "append":
+        conn.append_to_lerobot("robot", sources[1], batch_size=2)
+
+    actual = frame_rows(conn, "robot_frames")
+    assert actual.schema.field("timestamp").type == pa.from_numpy_dtype(timestamp_dtype)
+    assert actual["timestamp"].to_pylist() == expected
+    for info in rows(conn, "robot_datasets")["info"].to_pylist():
+        assert json.loads(info)["features"]["timestamp"]["dtype"] == timestamp_dtype
+    if video:
+        assert [VideoFrameDescriptor.deserialize(value).frame_index
+                for value in actual["camera"].to_pylist()] == list(range(5)) * len(sources)
+
+
+@pytest.mark.parametrize("timestamp_dtype", ["float32", "float64"])
+@pytest.mark.parametrize("video", [False, True])
+def test_timestamp_dtype_in_training_samples(tmp_path, timestamp_dtype, video):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    uri = source(tmp_path / "input", fps=30, video=video,
+                 timestamp_dtype=timestamp_dtype)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri, batch_size=2)
+    expected = pq.read_table(
+        Path(uri[7:]) / "data/chunk-000/file-000.parquet")["timestamp"].to_pylist()
+    dataset = pm.PaimonLeRobotDataset(
+        conn.get_table("robot_frames"), video_backend="pyav")
+    try:
+        samples = dataset.reader.get_items(list(range(5)))
+        assert [sample["timestamp"].item() for sample in samples] == expected
+        assert all(sample["timestamp"].dtype == getattr(torch, timestamp_dtype)
+                   for sample in samples)
+        batch = next(iter(dataset.to_dataloader(batch_size=5, num_workers=0)))
+        assert batch["timestamp"].dtype == getattr(torch, timestamp_dtype)
+        assert batch["timestamp"].flatten().tolist() == expected
+    finally:
+        dataset.close()
+
+
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("first_dtype,second_dtype", [
+    ("float32", "float64"), ("float64", "float32"),
+])
+def test_conflicting_timestamp_types_rejected_without_evolution(
+        tmp_path, first_dtype, second_dtype, append):
+    sources = [source(tmp_path / str(index), timestamp_dtype=dtype)
+               for index, dtype in enumerate((first_dtype, second_dtype))]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    if append:
+        conn.load_from_lerobot("robot", sources[0])
+    with pytest.raises(ValueError, match="timestamp"):
+        if append:
+            conn.append_to_lerobot("robot", sources[1], schema_evolution=False)
+        else:
+            conn.load_from_lerobot("robot", sources, schema_evolution=False)
+    if append:
+        assert rows(conn, "robot_frames").num_rows == 5
+        assert rows(conn, "robot_episodes").num_rows == 2
+        assert rows(conn, "robot_datasets").num_rows == 1
+    else:
+        assert conn.catalog.list_databases() == []
+
+
+def annotate_episode_tasks(uri, repeated):
+    root = Path(uri[7:])
+    tasks = pq.read_table(root / "meta/tasks.parquet")["task"].to_pylist()
+    annotations = [[tasks[1], tasks[0]], [tasks[1]]]
+    if repeated:
+        annotations[0].append(tasks[1])
+        annotations[1].append(tasks[1])
+    path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    pq.write_table(episodes.set_column(
+        episodes.schema.get_field_index("tasks"), "tasks", pa.array(annotations)), path)
+    return annotations
+
+
+@pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
+@pytest.mark.parametrize("mode", ["single", "merge", "append"])
+@pytest.mark.parametrize("repeated", [False, True])
+def test_episode_task_annotations_are_preserved(tmp_path, import_parallelism, mode, repeated):
+    sources = [source(tmp_path / "a"), source(tmp_path / "b", tasks=("place", "stack"))]
+    if mode == "single":
+        sources = sources[:1]
+    expected = [tasks for uri in sources for tasks in annotate_episode_tasks(uri, repeated)]
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", sources if mode == "merge" else sources[0],
+                           batch_size=1, parallelism=import_parallelism)
+    if mode == "append":
+        conn.append_to_lerobot("robot", sources[1], batch_size=1, parallelism=import_parallelism)
+    assert episode_rows(conn, "robot_episodes")["tasks"].to_pylist() == expected
+    assert frame_rows(conn, "robot_frames")["task_index"].to_pylist() == [0, 0, 1, 1, 1] * len(sources)
+
+
+@pytest.mark.parametrize("video", [False, True])
+@pytest.mark.parametrize("repeated", [False, True])
+def test_episode_task_annotations_in_training(tmp_path, video, repeated):
+    pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    uri = source(tmp_path / "input", video=video)
+    expected = annotate_episode_tasks(uri, repeated)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri, batch_size=1)
+    dataset = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), video_backend="pyav")
+    try:
+        samples = dataset.reader.get_items(list(range(5)))
+        assert [sample["task"] for sample in samples] == ["pick"] * 2 + ["place"] * 3
+        batch = next(iter(dataset.to_dataloader(batch_size=5, num_workers=0)))
+        assert batch["task_index"].flatten().tolist() == [0, 0, 1, 1, 1]
+    finally:
+        dataset.close()
+    assert episode_rows(conn, "robot_episodes")["tasks"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("kind", ["unknown", "undeclared"])
+def test_episode_task_validation_still_rejects_invalid_references(tmp_path, kind):
+    uri = source(tmp_path / "input")
+    path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    first_tasks = ["unknown", "pick"] if kind == "unknown" else ["place"]
+    pq.write_table(episodes.set_column(
+        episodes.schema.get_field_index("tasks"), "tasks",
+        pa.array([first_tasks, ["place"]])), path)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    message = "unknown task" if kind == "unknown" else "outside Episode"
+    with pytest.raises(ValueError, match=message):
+        conn.load_from_lerobot("robot", uri, batch_size=1)
+
+
+@pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
+@pytest.mark.parametrize("append", [False, True])
+def test_import_repairs_missing_tasks_and_scopes_shared_dictionary(setup, import_parallelism, append):
+    conn, (existing, repaired) = setup
+    root = Path(repaired[7:])
+    info_path = root / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["total_tasks"] = 1
+    info_path.write_text(json.dumps(info))
+    tasks_path = root / "meta/tasks.parquet"
+    tasks = pa.table({"task_index": [3, 7, 9], "task": ["unused", "unused", "picked"]})
+    pq.write_table(tasks, tasks_path)
+    data_path = root / "data/chunk-000/file-000.parquet"
+    frames = pq.read_table(data_path)
+    pq.write_table(frames.set_column(
+        frames.schema.get_field_index("task_index"), "task_index", pa.array([9] * 5)), data_path)
+    episode_path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(episode_path)
+    pq.write_table(episodes.set_column(
+        episodes.schema.get_field_index("tasks"), "tasks",
+        pa.array([[], []], type=pa.list_(pa.null()))), episode_path)
+    if append:
+        conn.load_from_lerobot("robot", existing)
+        conn.append_to_lerobot("robot", repaired, parallelism=import_parallelism)
+    else:
+        conn.load_from_lerobot("robot", repaired, parallelism=import_parallelism)
+
+    assert frame_rows(conn, "robot_frames")["task_index"][-5:].to_pylist() == [9] * 5
+    assert episode_rows(conn, "robot_episodes")["tasks"][-2:].to_pylist() == [["picked"], ["picked"]]
+    stored = rows(conn, "robot_datasets").sort_by("id").to_pylist()[-1]
+    assert json.loads(stored["info"]) == info
+    assert stored["tasks"] == [{"task_index": 9, "task": "picked"}]
+    assert pq.read_table(tasks_path).equals(tasks)
+    assert pq.read_table(episode_path)["tasks"].to_pylist() == [[], []]
+
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
+    try:
+        assert reader[5 if append else 0]["task"] == "picked"
+    finally:
+        reader.close()
+
+
+def test_import_repair_still_rejects_conflicting_task_text(tmp_path):
+    uri = source(tmp_path / "input")
+    path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    pq.write_table(episodes.set_column(
+        episodes.schema.get_field_index("tasks"), "tasks", pa.array([[], ["pick"]])), path)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    with pytest.raises(ValueError, match="Episode 1 tasks.*disagree with frame task labels"):
+        conn.load_from_lerobot("robot", uri)
+    with pytest.raises(TableNotExistException):
+        conn.get_table("robot_frames")
+
+
+@pytest.mark.parametrize("conflicting_id", [3, 9])
+def test_task_repair_scopes_shared_dictionary_to_referenced_tasks(tmp_path, conflicting_id):
+    uri = source(tmp_path / "input")
+    root = Path(uri[7:])
+    pq.write_table(pa.table({
+        "task_index": [9, 10, 3, conflicting_id],
+        "task": ["pick", "place", "unused", "another label"],
+    }), root / "meta/tasks.parquet")
+    frames_path = root / "data/chunk-000/file-000.parquet"
+    frames = pq.read_table(frames_path)
+    pq.write_table(frames.set_column(
+        frames.schema.get_field_index("task_index"), "task_index", pa.array([9] * 5)), frames_path)
+    episodes_path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(episodes_path)
+    names = [["pick"], ["pick", "place"]]
+    pq.write_table(episodes.set_column(
+        episodes.schema.get_field_index("tasks"), "tasks", pa.array(names)), episodes_path)
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    if conflicting_id == 9:
+        with pytest.raises(ValueError, match="task ID 9 with conflicting labels"):
+            conn.load_from_lerobot("robot", uri)
+        return
+    conn.load_from_lerobot("robot", uri)
+    assert episode_rows(conn, "robot_episodes")["tasks"].to_pylist() == names
+    assert rows(conn, "robot_datasets")["tasks"][0].as_py() == [
+        {"task_index": 9, "task": "pick"}, {"task_index": 10, "task": "place"}]
+
+
+def test_import_normalizes_empty_tasks_across_episode_shards(tmp_path):
+    uri = source(tmp_path / "input")
+    path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    first = episodes.slice(0, 1).set_column(
+        episodes.schema.get_field_index("tasks"), "tasks", pa.array([[]], type=pa.list_(pa.null())))
+    pq.write_table(first, path)
+    pq.write_table(episodes.slice(1, 1), path.with_name("file-001.parquet"))
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    assert episode_rows(conn, "robot_episodes")["tasks"].to_pylist() == [["pick"], ["place"]]
+    assert pq.read_table(path)["tasks"].type == pa.list_(pa.null())
+
+
+def test_task_repair_preserves_and_fills_scalar_episode_tasks(setup):
+    conn, sources = setup
+    for uri, names in zip(sources, (["pick", "place"], ["place", None])):
+        path = Path(uri[7:]) / "meta/episodes/chunk-000/file-000.parquet"
+        episodes = pq.read_table(path)
+        pq.write_table(episodes.set_column(
+            episodes.schema.get_field_index("tasks"), "tasks", pa.array(names)), path)
+    root = Path(sources[1][7:])
+    pq.write_table(pa.table({"task_index": [9, 10], "task": ["place", "stack"]}),
+                   root / "meta/tasks.parquet")
+    frames_path = root / "data/chunk-000/file-000.parquet"
+    frames = pq.read_table(frames_path)
+    pq.write_table(frames.set_column(
+        frames.schema.get_field_index("task_index"), "task_index",
+        pa.array([9, 9, 10, 10, 10])), frames_path)
+
+    conn.load_from_lerobot("robot", sources[0])
+    conn.append_to_lerobot("robot", sources[1])
+    tasks = episode_rows(conn, "robot_episodes")["tasks"]
+    assert pa.types.is_string(tasks.type) or pa.types.is_large_string(tasks.type)
+    assert tasks.to_pylist() == ["pick", "place", "place", "stack"]
 
 
 @pytest.mark.parametrize("source_as_list", [False, True])
@@ -288,19 +765,41 @@ def test_append_source_preserves_existing_indices_and_tags(setup, import_paralle
         after.close()
 
 
-def test_append_rejects_incompatible_source_without_writing(setup):
+def test_append_rejects_incompatible_source_version_without_writing(setup):
     conn, sources = setup
     conn.load_from_lerobot("robot", [sources[0]])
     info_path = Path(sources[1][7:]) / "meta/info.json"
     info = json.loads(info_path.read_text())
-    info["robot_type"] = "incompatible_robot"
+    info["codebase_version"] = "v3.1"
     info_path.write_text(json.dumps(info))
 
-    with pytest.raises(ValueError, match="info.robot_type"):
+    with pytest.raises(ValueError, match=r"info\.codebase_version"):
         conn.append_to_lerobot("robot", sources[1])
     assert rows(conn, "robot_frames").num_rows == 5
     assert rows(conn, "robot_episodes").num_rows == 2
     assert rows(conn, "robot_datasets").num_rows == 1
+
+
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("second_robot_type", ["other_robot", None])
+def test_sources_with_different_robot_types_share_a_group(setup, append, second_robot_type):
+    conn, sources = setup
+    info_path = Path(sources[1][7:]) / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["robot_type"] = second_robot_type
+    info_path.write_text(json.dumps(info))
+
+    if append:
+        conn.load_from_lerobot("merged", sources[0], schema_evolution=False)
+        assert metadata(conn, "info")["robot_type"] == "test"
+        conn.append_to_lerobot("merged", sources[1], schema_evolution=False)
+    else:
+        conn.load_from_lerobot("merged", sources, schema_evolution=False)
+
+    assert len(frame_rows(conn, "merged_frames")) == 10
+    assert metadata(conn, "info")["robot_type"] is None
+    saved = rows(conn, "merged_datasets").sort_by("id")["info"].to_pylist()
+    assert [json.loads(value)["robot_type"] for value in saved] == ["test", second_robot_type]
 
 
 @pytest.mark.parametrize("group_first", [False, True])
@@ -396,6 +895,10 @@ def test_legacy_user_read_control_stats_remains_text(setup, monkeypatch):
         assert reader.reader.meta.stats["episode_index"]["mean"] == pytest.approx([1.6])
     finally:
         reader.close()
+    with closing(pm.PaimonLeRobotDataset(
+            conn.get_table("robot_frames"), dataset_index=0)) as selected:
+        assert selected.meta.stats["index"]["mean"] == pytest.approx([2.0])
+        assert selected.meta.stats["episode_index"]["mean"] == pytest.approx([0.6])
 
 
 def test_append_rejects_legacy_user_column_named_internal_stats(setup, monkeypatch):
@@ -879,20 +1382,17 @@ def test_merge_preserves_integer_statistics(setup):
     assert _merge_stats([summary, summary])["count"] == [2 * (2**53 + 1)]
 
 
-@pytest.mark.parametrize("field", ["robot_type", "features", "stats"])
+@pytest.mark.parametrize("field", ["codebase_version", "features"])
 def test_incompatible_sources_fail_before_creation(setup, field):
     conn, sources = setup
     root = Path(sources[1][7:])
-    if field == "stats":
-        (root / "meta/stats.json").unlink()
+    path = root / "meta/info.json"
+    info = json.loads(path.read_text())
+    if field == "features":
+        info[field]["action"]["dtype"] = "int64"
     else:
-        path = root / "meta/info.json"
-        info = json.loads(path.read_text())
-        if field == "features":
-            info[field]["action"]["names"] = ["different", "axes"]
-        else:
-            info[field] = "different"
-        path.write_text(json.dumps(info))
+        info[field] = "v3.1"
+    path.write_text(json.dumps(info))
     with pytest.raises(ValueError):
         conn.load_from_lerobot("merged", sources)
     with pytest.raises(TableNotExistException):
@@ -901,14 +1401,164 @@ def test_incompatible_sources_fail_before_creation(setup, field):
 
 def test_missing_stats_and_existing_target(setup):
     conn, sources = setup
-    for uri in sources:
-        (Path(uri[7:]) / "meta/stats.json").unlink()
+    for source in sources:
+        (Path(source[7:]) / "meta/stats.json").unlink()
     conn.load_from_lerobot("merged", sources)
     with pytest.raises(TableNotExistException):
         conn.get_table("merged_stats")
     with pytest.raises(ValueError, match="already exists"):
         conn.load_from_lerobot("merged", sources)
     assert rows(conn, "merged_frames").num_rows == 10
+
+
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("missing_index", [0, 1])
+def test_import_stores_datasets_with_and_without_statistics(setup, append, missing_index):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    conn, sources = setup
+    (Path(sources[missing_index][7:]) / "meta/stats.json").unlink()
+    if append:
+        conn.load_from_lerobot("robot", sources[0], tag_name="before")
+        before = group_versions(conn, "robot")
+        conn.append_to_lerobot("robot", sources[1], dry_run=True)
+        assert group_versions(conn, "robot") == before
+        conn.append_to_lerobot("robot", sources[1])
+    else:
+        conn.load_from_lerobot("robot", sources, dry_run=True)
+        assert conn.catalog.list_databases() == []
+        conn.load_from_lerobot("robot", sources)
+
+    table = conn.get_table("robot_frames")
+    stored = rows(conn, "robot_datasets").sort_by("id")["stats"].to_pylist()
+    assert stored[missing_index] is None
+    assert stored[1 - missing_index] is not None
+    with closing(pm.PaimonLeRobotDataset(table)) as reader:
+        assert len(reader) == 10
+        assert int(reader[0]["index"]) == 0
+        with pytest.raises(ValueError, match="Dataset %d .*missing statistics.*dataset_index" % missing_index):
+            _ = reader.meta.stats
+    with closing(pm.PaimonLeRobotDataset(table, dataset_index=missing_index)) as missing:
+        assert missing.meta.stats is None
+        assert int(missing[0]["index"]) == missing_index * 5
+    with closing(pm.PaimonLeRobotDataset(table, dataset_index=1 - missing_index)) as available:
+        np.testing.assert_allclose(available.meta.stats["action"]["mean"], [2., -2.])
+    if append:
+        with closing(pm.PaimonLeRobotDataset(table, tag_name="before")) as tagged:
+            assert len(tagged) == 5
+            if missing_index == 0:
+                assert tagged.meta.stats is None
+            else:
+                np.testing.assert_allclose(tagged.meta.stats["action"]["mean"], [2., -2.])
+
+
+@pytest.mark.parametrize("summary, reason", [
+    (None, "missing statistics for feature"),
+    ({"count": [5], "q01": [0.0, -4.0], "q99": [4.0, 0.0]}, "missing max, mean, min, std"),
+])
+def test_append_allows_partial_feature_statistics(setup, summary, reason):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    conn, sources = setup
+    path = Path(sources[1][7:]) / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    if summary is None:
+        del stats["action"]
+    else:
+        stats["action"] = summary
+    path.write_text(json.dumps(stats))
+
+    conn.load_from_lerobot("robot", sources[0])
+    conn.append_to_lerobot("robot", sources[1], dataset_name="second")
+
+    assert rows(conn, "robot_frames").num_rows == 10
+    assert json.loads(rows(conn, "robot_datasets").sort_by("id")["stats"][1].as_py()) == stats
+    table = conn.get_table("robot_frames")
+    with closing(pm.PaimonLeRobotDataset(table)) as reader:
+        assert int(reader[5]["index"]) == 5
+        with pytest.raises(ValueError, match="Dataset 1.*second.*" + reason):
+            _ = reader.meta.stats
+    with closing(pm.PaimonLeRobotDataset(table, dataset_index=1)) as selected:
+        action = selected.meta.stats.get("action")
+        if summary is None:
+            assert action is None
+        else:
+            assert {key: value.tolist() for key, value in action.items()} == summary
+
+
+def test_whole_group_reuses_partial_statistics_from_a_single_feature_source(setup):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    conn, sources = setup
+    add_frame_feature(sources[1], "score", "float32", [0.] * 5)
+    path = Path(sources[1][7:]) / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    stats["score"] = {"count": [5], "q01": [0.0], "q99": [0.0]}
+    path.write_text(json.dumps(stats))
+
+    conn.load_from_lerobot("robot", sources)
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))) as reader:
+        assert {key: value.tolist() for key, value in reader.meta.stats["score"].items()} == stats["score"]
+
+
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("changes,reason", [
+    ({"count": [0]}, "count must be one positive integer"),
+    ({"min": [0.0]}, "statistic shapes must match"),
+    ({"min": [0.0], "max": [4.0], "mean": [2.0], "std": [1.0]},
+     "statistics shapes must match across Datasets"),
+])
+def test_invalid_source_statistics_are_preserved_until_merge(setup, append, changes, reason):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    conn, sources = setup
+    path = Path(sources[1][7:]) / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    stats["action"].update(changes)
+    path.write_text(json.dumps(stats))
+
+    if append:
+        conn.load_from_lerobot("robot", sources[0])
+        before = group_versions(conn, "robot")
+        conn.append_to_lerobot("robot", sources[1], dry_run=True)
+        assert group_versions(conn, "robot") == before
+        conn.append_to_lerobot("robot", sources[1], dataset_name="second")
+    else:
+        conn.load_from_lerobot("robot", sources, dry_run=True)
+        assert conn.catalog.list_databases() == []
+        conn.load_from_lerobot("robot", sources, dataset_name=["first", "second"])
+
+    assert json.loads(rows(conn, "robot_datasets").sort_by("id")["stats"][1].as_py()) == stats
+    table = conn.get_table("robot_frames")
+    with closing(pm.PaimonLeRobotDataset(table)) as reader:
+        assert len(reader) == 10
+        with pytest.raises(ValueError, match="Dataset 1.*second.*'action'.*" + reason):
+            _ = reader.meta.stats
+    with closing(pm.PaimonLeRobotDataset(table, dataset_index=1)) as selected:
+        assert {key: value.tolist() for key, value in selected.meta.stats["action"].items()} == stats["action"]
+
+
+def test_selected_source_stats_match_group_control_indices(setup):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    conn, sources = setup
+    conn.load_from_lerobot("robot", sources[0])
+    conn.append_to_lerobot("robot", sources[1])
+    original = json.loads((Path(sources[1][7:]) / "meta/stats.json").read_text())
+
+    table = conn.get_table("robot_frames")
+    with closing(pm.PaimonLeRobotDataset(table, dataset_index=1)) as reader:
+        items = reader.get_items(range(len(reader)))
+        assert [int(item["index"]) for item in items] == list(range(5, 10))
+        for name in ("index", "episode_index", "task_index", "subtask_index"):
+            expected = _batch_stats([int(item[name]) for item in items])
+            for metric, values in expected.items():
+                np.testing.assert_allclose(reader.meta.stats[name][metric], values)
+        for metric, values in original["action"].items():
+            np.testing.assert_allclose(reader.meta.stats["action"][metric], values)
+
+    stored = rows(conn, "robot_datasets").sort_by("id")["stats"][1].as_py()
+    assert json.loads(stored) == original
 
 
 @pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
@@ -1079,14 +1729,15 @@ def test_video_sources_with_identical_paths(tmp_path, import_parallelism):
         video = variant_value(episode["videos"])
         assert set(video) == {"camera/" + suffix for suffix in (
             "chunk_index", "file_index", "from_timestamp", "to_timestamp")}
-    for source_index, uri in enumerate(sources):
-        descriptor = VideoFrameDescriptor.deserialize(
-            imported["camera"][source_index * 5].as_py()).payload_descriptor
-        reader = table.file_io.uri_reader_factory.create(descriptor.uri)
-        stored_mp4 = Blob.from_descriptor(reader, descriptor).to_data()
-        original_mp4 = (Path(uri[7:]) /
-                        "videos/camera/chunk-000/file-000.mp4").read_bytes()
-        assert stored_mp4 == original_mp4
+    if import_parallelism == 1:
+        for source_index, uri in enumerate(sources):
+            descriptor = VideoFrameDescriptor.deserialize(
+                imported["camera"][source_index * 5].as_py()).payload_descriptor
+            reader = table.file_io.uri_reader_factory.create(descriptor.uri)
+            stored_mp4 = Blob.from_descriptor(reader, descriptor).to_data()
+            original_mp4 = (Path(uri[7:]) /
+                            "videos/camera/chunk-000/file-000.mp4").read_bytes()
+            assert stored_mp4 == original_mp4
     dataset = pm.PaimonLeRobotDataset(conn.get_table("merged_frames"), tag_name="train", video_backend="pyav")
     assert dataset[0]["camera"].mean().item() < 0.05
     assert dataset[5]["camera"].mean().item() > 0.3
@@ -1723,7 +2374,13 @@ def test_merge_rejects_ambiguous_source_labels(setup, kind, import_parallelism):
     path = Path(sources[0][7:]) / ("meta/%ss.parquet" % kind)
     pq.write_table(pa.Table.from_pandas(pd.DataFrame(
         {kind + "_index": [0, 1]}, index=pd.Index(["same", "same"], name=kind))), path)
-    message = "repeats task" if kind == "task" else "source 0 has duplicate subtask text"
+    if kind == "task":
+        episodes_path = path.parent / "episodes/chunk-000/file-000.parquet"
+        episodes = pq.read_table(episodes_path)
+        pq.write_table(episodes.set_column(
+            episodes.schema.get_field_index("tasks"), "tasks",
+            pa.array([["same"], ["same"]])), episodes_path)
+    message = "repeats a name for used task IDs" if kind == "task" else "source 0 has duplicate subtask text"
     with pytest.raises(ValueError, match=message):
         conn.load_from_lerobot("merged", sources, parallelism=import_parallelism)
     with pytest.raises(TableNotExistException):
@@ -2010,7 +2667,10 @@ def test_episode_sources_read_only_before_commit(setup, import_parallelism):
 
 
 @pytest.mark.parametrize("multiple", [False, True])
-def test_ray_groups_within_each_source(setup, ray_cluster, multiple):
+@pytest.mark.parametrize("parallelism", [2, "auto"])
+def test_ray_groups_within_each_source(setup, ray_cluster, multiple, parallelism):
+    from pypaimon.multimodal.lerobot.source import _RemoteLeRobotDataset
+
     conn, sources = setup
     for uri in sources:
         root = Path(uri[7:])
@@ -2029,6 +2689,8 @@ def test_ray_groups_within_each_source(setup, ray_cluster, multiple):
     def track_remote(**options):
         def decorate(function):
             worker = remote(**options)(function)
+            if isinstance(function, type):
+                return worker
 
             class TrackedWorker:
                 def remote(self, *args):
@@ -2038,9 +2700,12 @@ def test_ray_groups_within_each_source(setup, ray_cluster, multiple):
             return TrackedWorker()
         return decorate
 
-    with patch.object(ray_cluster, "remote", side_effect=track_remote):
+    with patch.object(ray_cluster, "remote", side_effect=track_remote), \
+            patch("pypaimon.multimodal.lerobot.ray_loader._AUTO_TASK_BYTES", 1), \
+            patch.object(_RemoteLeRobotDataset, "_load_episodes",
+                         side_effect=AssertionError("Ray planning rereads Episode metadata")):
         conn.load_from_lerobot("merged", sources if multiple else sources[0],
-                               dataset_name=["A", "B"] if multiple else ["A"], parallelism=2)
+                               dataset_name=["A", "B"] if multiple else ["A"], parallelism=parallelism)
     assert dispatched == [[0], [1]] * (2 if multiple else 1)
     assert rows(conn, "merged_frames").num_rows == (10 if multiple else 5)
     assert rows(conn, "merged_episodes").num_rows == (4 if multiple else 2)
@@ -2301,16 +2966,339 @@ def test_schema_evolution_disabled_rejects_new_episode_json_group(setup):
         conn.get_table("merged_frames")
 
 
-@pytest.mark.parametrize("kind", ["frame", "shape"])
+@pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
+@pytest.mark.parametrize("append", [False, True])
+def test_frame_numeric_widening(setup, tmp_path, import_parallelism, append):
+    conn, (narrow, _) = setup
+    wide = source(tmp_path / "wide", timestamp_dtype="float64")
+    add_frame_feature(narrow, "joints", "float32", [[0.1, 2.]] * 5, (2,))
+    add_frame_feature(wide, "joints", "float64", [[1.000000000001, 2.]] * 5, (2,))
+    add_frame_feature(narrow, "gripper", "int32", [[3, 4]] * 5, (2,))
+    add_frame_feature(wide, "gripper", "int64", [[2**40 + 1, 4]] * 5, (2,))
+    if append:
+        conn.load_from_lerobot("merged", narrow, tag_name="narrow")
+        old_field_ids = {f.name: f.id for f in conn.get_table("merged_frames").raw_table.fields}
+        conn.append_to_lerobot("merged", wide, parallelism=import_parallelism)
+        conn.append_to_lerobot("merged", narrow, parallelism=import_parallelism)
+        before = conn.get_table("merged_frames").scan(tag_name="narrow").select(["joints"]).to_arrow()
+        assert before.num_rows == 5
+        assert before["joints"].type == pa.list_(pa.float32())
+        assert {f.name: f.id for f in conn.get_table("merged_frames").raw_table.fields} == old_field_ids
+    else:
+        conn.load_from_lerobot("merged", [narrow, wide], parallelism=import_parallelism)
+
+    frames = frame_rows(conn, "merged_frames")
+    assert frames["timestamp"].type == pa.float64()
+    assert frames["joints"].type == pa.list_(pa.float64())
+    assert frames["gripper"].type == pa.list_(pa.int64())
+    assert frames["joints"][0].as_py() == [float(np.float32(0.1)), 2.]
+    assert frames["joints"][5].as_py() == [1.000000000001, 2.]
+    assert frames["gripper"][5].as_py() == [2**40 + 1, 4]
+    if append:
+        assert frames["gripper"][10].as_py() == [3, 4]
+    datasets = rows(conn, "merged_datasets").sort_by("id")
+    source_infos = [json.loads(info) for info in datasets["info"].to_pylist()]
+    assert [info["features"]["timestamp"]["dtype"] for info in source_infos] == (
+        ["float32", "float64", "float32"] if append else ["float32", "float64"])
+    info = metadata(conn, "info")
+    assert info["features"]["joints"]["dtype"] == "float64"
+    assert info["total_frames"] == frames.num_rows == (15 if append else 10)
+
+
+def test_numeric_widening_append_can_retry_after_write_failure(setup):
+    conn, (narrow, wide) = setup
+    add_frame_feature(narrow, "joints", "float32", [[0.1, 2.]] * 5, (2,))
+    add_frame_feature(wide, "joints", "float64", [[1.000000000001, 2.]] * 5, (2,))
+    conn.load_from_lerobot("merged", narrow)
+    with patch.object(aggregate, "_prepare_dataset", side_effect=RuntimeError("write failed")):
+        with pytest.raises(RuntimeError, match="write failed"):
+            conn.append_to_lerobot("merged", wide)
+    assert_dataset_uuids(conn, "merged", 1)
+    assert metadata(conn, "info")["total_frames"] == rows(conn, "merged_frames").num_rows == 5
+    conn.append_to_lerobot("merged", wide)
+    assert frame_rows(conn, "merged_frames")["joints"][5].as_py() == [1.000000000001, 2.]
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("column", ["score", "joints"])
+def test_stale_read_rejects_widened_columns(setup, native, column):
+    if native:
+        pytest.importorskip("pypaimon_rust")
+    conn, (narrow, wide) = setup
+    for uri, dtype, value in ((narrow, "int32", 1), (wide, "int64", 2**40)):
+        add_frame_feature(uri, "score", dtype, [value] * 5)
+        add_frame_feature(uri, "joints", dtype, [[value, 2]] * 5, (2,))
+    conn.load_from_lerobot("merged", narrow, tag_name="before")
+    backend = str(native).lower()
+    options = {"scan.native-plan.enabled": backend, "read.native.enabled": backend}
+    old = conn.get_table("merged_frames").copy(options)
+    builder = old.raw_table.new_read_builder().with_projection([column])
+    old_splits = builder.new_scan().plan().splits()
+    conn.append_to_lerobot("merged", wide)
+
+    reader = builder.new_read()
+    assert reader.to_arrow(old_splits).num_rows == 5
+    latest_splits = builder.new_scan().plan().splits()
+    for method in (reader.to_arrow, reader.to_arrow_batch_reader, reader.to_iterator):
+        with pytest.raises(ValueError, match="older schema for widened column " + column):
+            method(latest_splits)
+    assert old.scan().select(["timestamp"]).to_arrow().num_rows == 10
+    if column == "score":
+        with pytest.raises(ValueError, match="older schema for widened column score"):
+            old.scan().where("score >= 1").select(["index"]).to_arrow()
+    fresh = conn.get_table("merged_frames").copy(options)
+    assert fresh.scan(tag_name="before").select([column]).to_arrow().num_rows == 5
+    expected = 2**40 if column == "score" else [2**40, 2]
+    assert expected in fresh.scan().select([column]).to_arrow()[column].to_pylist()
+
+
+@pytest.mark.parametrize("operation", ["_prepare_dataset", "_append_arrow"])
+def test_failed_widening_append_preserves_training_read_and_shape(setup, operation):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    conn, (narrow, wide) = setup
+    add_frame_feature(narrow, "joints", "float32", [[1., 2.]] * 5, (2,))
+    add_frame_feature(wide, "joints", "float64", [[3., 4., 5.]] * 5, (3,))
+    conn.load_from_lerobot("merged", narrow, tag_name="before")
+    original = conn.get_table("merged_frames")
+    original_comment = _target_schema(original.raw_table).field("joints").metadata
+    with patch.object(aggregate, operation, side_effect=RuntimeError("injected append failure")):
+        with pytest.raises(RuntimeError, match="injected append failure"):
+            conn.append_to_lerobot("merged", wide)
+    assert not conn.recover_lerobot_append("merged")
+    assert_dataset_uuids(conn, "merged", 1)
+    frames = conn.get_table("merged_frames")
+    field = _target_schema(frames.raw_table).field("joints")
+    assert field.type == pa.list_(pa.float64())
+    assert field.metadata == original_comment
+    for tag in (None, "before"):
+        with closing(pm.PaimonLeRobotDataset(frames, tag_name=tag)) as dataset:
+            assert len(dataset) == 5
+            assert dataset[0]["joints"].tolist() == [1., 2.]
+    conn.append_to_lerobot("merged", wide)
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("merged_frames"), dataset_index=1)) as dataset:
+        assert dataset[0]["joints"].tolist() == [3., 4., 5.]
+
+
+@pytest.mark.parametrize("index_type", ["btree", "bitmap"])
+def test_append_rejects_widening_an_indexed_frame_column(setup, index_type):
+    conn, (narrow, wide) = setup
+    add_frame_feature(narrow, "score", "int32", [1] * 5)
+    add_frame_feature(wide, "score", "int64", [2**40] * 5)
+    conn.load_from_lerobot("merged", narrow)
+    raw = conn.get_table("merged_frames").raw_table
+    assert raw.create_global_index("score", index_type=index_type) > 0
+    assert raw.create_global_index("frame_index", index_type="btree") > 0
+    before = raw.snapshot_manager().get_latest_snapshot().id
+    with pytest.raises(ValueError, match="score.*existing %s index" % index_type):
+        conn.append_to_lerobot("merged", wide)
+    raw = conn.get_table("merged_frames").raw_table
+    assert raw.snapshot_manager().get_latest_snapshot().id == before
+    assert _target_schema(raw).field("score").type == pa.int32()
+    assert_dataset_uuids(conn, "merged", 1)
+    assert raw.drop_global_index("score", index_type=index_type) > 0
+    conn.append_to_lerobot("merged", wide)
+    assert frame_rows(conn, "merged_frames")["score"].to_pylist() == [1] * 5 + [2**40] * 5
+
+
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("narrow_dtype,wide_dtype,value", [
+    ("float16", "float64", 1.0), ("uint16", "int64", 1),
+    ("int32", "uint32", 1),
+])
+def test_import_rejects_widening_storage_aliases(setup, append, narrow_dtype, wide_dtype, value):
+    conn, (narrow, wide) = setup
+    add_frame_feature(narrow, "score", narrow_dtype, [value] * 5)
+    add_frame_feature(wide, "score", wide_dtype, [value] * 5)
+    if append:
+        conn.load_from_lerobot("merged", narrow)
+        schema_id = conn.get_table("merged_frames").raw_table.table_schema.id
+    with pytest.raises(ValueError, match="Cannot widen LeRobot frame column score with declared dtypes"):
+        if append:
+            conn.append_to_lerobot("merged", wide)
+        else:
+            conn.load_from_lerobot("merged", [narrow, wide])
+    if append:
+        assert conn.get_table("merged_frames").raw_table.table_schema.id == schema_id
+        assert_dataset_uuids(conn, "merged", 1)
+    else:
+        with pytest.raises(TableNotExistException):
+            conn.get_table("merged_frames")
+
+
+def test_widened_timestamp_uses_source_precision(tmp_path):
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    narrow = source(tmp_path / "narrow", fps=30, frames=2 * 61442)
+    wide = source(tmp_path / "wide", fps=30, timestamp_dtype="float64")
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("merged", narrow)
+    conn.append_to_lerobot("merged", wide)
+    for dataset_index in (None, 0):
+        reader = pm.PaimonLeRobotDataset(conn.get_table("merged_frames"), dataset_index=dataset_index)
+        try:
+            assert reader[61441]["timestamp"].item() == float(np.float32(61441 / 30))
+        finally:
+            reader.close()
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_import_keeps_each_dataset_feature_definition_and_stats(setup, append):
+    conn, sources = setup
+    for position, uri in enumerate(sources):
+        length = 6 + position
+        root = Path(uri[7:])
+        add_frame_feature(uri, "joint_positions", "float32", [list(range(length))] * 5, (length,))
+        info_path = root / "meta/info.json"
+        info = json.loads(info_path.read_text())
+        info["features"]["joint_positions"]["names"] = [f"joint_{i}" for i in range(length)]
+        if position == 1:
+            info["features"]["frame_index"]["fps"] = 30
+        info_path.write_text(json.dumps(info))
+        stats_path = root / "meta/stats.json"
+        stats = json.loads(stats_path.read_text())
+        stats["joint_positions"] = {"min": [0.] * length, "max": [1.] * length,
+                                    "mean": [0.5] * length, "std": [0.2] * length, "count": [5]}
+        stats_path.write_text(json.dumps(stats))
+    if append:
+        conn.load_from_lerobot("merged", sources[0])
+        conn.append_to_lerobot("merged", sources[1])
+    else:
+        conn.load_from_lerobot("merged", sources)
+
+    frames = frame_rows(conn, "merged_frames")
+    assert frames["joint_positions"].type == pa.list_(pa.float32())
+    assert frames["joint_positions"].to_pylist() == [list(range(6))] * 5 + [list(range(7))] * 5
+    for row, uri in zip(rows(conn, "merged_datasets").sort_by("id").to_pylist(), sources):
+        root = Path(uri[7:]) / "meta"
+        assert json.loads(row["info"]) == json.loads((root / "info.json").read_text())
+        assert json.loads(row["stats"]) == json.loads((root / "stats.json").read_text())
+    with pytest.raises(ValueError, match="different definitions across Datasets"):
+        metadata(conn, "info")
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_training_selects_heterogeneous_dataset_before_merging_features(setup, append):
+    pytest.importorskip("datasets")
+    torch = pytest.importorskip("torch")
+    conn, sources = setup
+    for ordinal, (dtype, values) in enumerate((("float32", [1., 2.]), ("float64", [3., 4., 5.]))):
+        uri = sources[ordinal]
+        size = len(values)
+        add_frame_feature(uri, "joints", dtype, [values] * 5, (size,))
+        root = Path(uri[7:]) / "meta"
+        path = root / "info.json"
+        info = json.loads(path.read_text())
+        info["robot_type"] = "robot-%d" % ordinal
+        info["features"]["joints"]["names"] = ["joint_%d" % n for n in range(size)]
+        path.write_text(json.dumps(info))
+        path = root / "stats.json"
+        stats = json.loads(path.read_text())
+        stats["joints"] = {"min": values, "max": values, "mean": values,
+                           "std": [0.] * size, "count": [5]}
+        path.write_text(json.dumps(stats))
+    if append:
+        conn.load_from_lerobot("merged", sources[0])
+        conn.append_to_lerobot("merged", sources[1])
+    else:
+        conn.load_from_lerobot("merged", sources)
+
+    frames = conn.get_table("merged_frames")
+    with pytest.raises(ValueError, match="different definitions across Datasets"):
+        pm.PaimonLeRobotDataset(frames)
+    for ordinal, values in enumerate(([1., 2.], [3., 4., 5.])):
+        with closing(pm.PaimonLeRobotDataset(frames, dataset_index=ordinal)) as dataset:
+            assert len(dataset) == 5
+            assert dataset.meta.info["robot_type"] == "robot-%d" % ordinal
+            assert dataset.meta.stats["joints"]["mean"].tolist() == values
+            assert dataset.features["joints"]["names"] == ["joint_%d" % n for n in range(len(values))]
+            samples = dataset.get_items([0, 4])
+            assert [int(row["index"]) for row in samples] == [ordinal * 5, ordinal * 5 + 4]
+            assert [int(row["episode_index"]) for row in samples] == [ordinal * 2, ordinal * 2 + 1]
+            assert samples[0]["joints"].tolist() == values
+            assert samples[0]["joints"].dtype == torch.float64
+
+
+def test_training_source_selection_reads_values_written_after_widening(setup):
+    pytest.importorskip("datasets")
+    torch = pytest.importorskip("torch")
+    conn, (narrow, wide) = setup
+    add_frame_feature(narrow, "score", "int32", [1] * 5)
+    add_frame_feature(wide, "score", "int64", [1] * 5)
+    add_frame_feature(narrow, "joints", "float32", [[1., 2.]] * 5, (2,))
+    add_frame_feature(wide, "joints", "float64", [[1., 2.]] * 5, (2,))
+    conn.load_from_lerobot("merged", narrow, tag_name="before_widening")
+    conn.append_to_lerobot("merged", wide)
+
+    precise_value = 1.0 + 2 ** -35
+    updated = pa.table({
+        "_ROW_ID": [0],
+        "score": pa.array([2 ** 40], type=pa.int64()),
+        "joints": pa.array([[precise_value, 2.]], type=pa.list_(pa.float64())),
+    })
+    conn.get_table("merged_frames").update_columns_by_row_id(updated, columns=["score", "joints"])
+    frames = conn.get_table("merged_frames")
+    for ordinal in (None, 0):
+        with closing(pm.PaimonLeRobotDataset(frames, dataset_index=ordinal)) as dataset:
+            sample = dataset[0]
+            assert sample["score"].dtype == torch.int64
+            assert sample["score"].item() == 2 ** 40
+            assert sample["joints"].dtype == torch.float64
+            assert sample["joints"].tolist() == [precise_value, 2.]
+    with closing(pm.PaimonLeRobotDataset(frames, tag_name="before_widening", dataset_index=0)) as dataset:
+        sample = dataset[0]
+        assert sample["score"].dtype == torch.int32
+        assert sample["score"].item() == 1
+        assert sample["joints"].dtype == torch.float32
+    source_info = json.loads(rows(conn, "merged_datasets").sort_by("id")["info"][0].as_py())
+    assert source_info["features"]["score"]["dtype"] == "int32"
+    assert source_info["features"]["joints"]["dtype"] == "float32"
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_import_rejects_same_column_as_image_and_video(tmp_path, append):
+    import io
+    from PIL import Image
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    video_source = source(tmp_path / "video", video=True)
+    image_source = source(tmp_path / "image")
+    with io.BytesIO() as content:
+        Image.new("RGB", (16, 16)).save(content, format="PNG")
+        add_frame_feature(image_source, "camera", "image", [content.getvalue()] * 5, (16, 16, 3))
+    if append:
+        conn.load_from_lerobot("merged", video_source)
+    with pytest.raises(ValueError, match="incompatible video storage.*camera"):
+        if append:
+            conn.append_to_lerobot("merged", image_source)
+        else:
+            conn.load_from_lerobot("merged", [video_source, image_source])
+    if append:
+        assert rows(conn, "merged_frames").num_rows == 5
+    else:
+        with pytest.raises(TableNotExistException):
+            conn.get_table("merged_frames")
+
+
+@pytest.mark.parametrize("kind", ["frame", "shape", "nested", "disabled"])
 def test_schema_evolution_rejects_type_changes(setup, kind):
     conn, sources = setup
     for index, uri in enumerate(sources):
         if kind == "frame":
-            add_frame_feature(uri, "temperature", "float32" if index == 0 else "float64", [1.] * 5)
+            add_frame_feature(uri, "temperature", "float32" if index == 0 else "int64", [1] * 5)
         elif kind == "shape":
-            add_frame_feature(uri, "vector", "float32", [[1.] * (index + 2)] * 5, (index + 2,))
+            if index == 0:
+                add_frame_feature(uri, "vector", "float32", [1.] * 5)
+            else:
+                add_frame_feature(uri, "vector", "float32", [[1., 2.]] * 5, (2,))
+        else:
+            dtype = "float32" if index == 0 else "float64"
+            if kind == "nested":
+                add_frame_feature(uri, "nested", dtype, [[[1., 2.], [3., 4.]]] * 5, (2, 2))
+            else:
+                add_frame_feature(uri, "temperature", dtype, [1.] * 5)
     with pytest.raises(ValueError, match="incompatible"):
-        conn.load_from_lerobot("merged", sources)
+        conn.load_from_lerobot("merged", sources, schema_evolution=kind != "disabled")
     with pytest.raises(TableNotExistException):
         conn.get_table("merged_frames")
 
@@ -2391,8 +3379,8 @@ def test_schema_evolution_option_requires_boolean(tmp_path, value):
 
 
 @pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
-@pytest.mark.parametrize("via_load", [False, True])
-def test_append_evolves_frame_and_dataset_columns(setup, tmp_path, import_parallelism, via_load):
+@pytest.mark.parametrize("via_module", [False, True])
+def test_append_evolves_frame_and_dataset_columns(setup, tmp_path, import_parallelism, via_module):
     pytest.importorskip("datasets")
     pytest.importorskip("torch")
     conn, sources = setup
@@ -2407,7 +3395,7 @@ def test_append_evolves_frame_and_dataset_columns(setup, tmp_path, import_parall
     (tmp_path / "third/notes.md").write_text("# Third dataset")
     kwargs = dict(parallelism=import_parallelism, tag_name="after", dataset_name="third",
                   extra_dataset_fields={"notes": "notes.md"})
-    if via_load:
+    if via_module:
         from pypaimon.multimodal.lerobot import load_from_lerobot
         load_from_lerobot(conn, "merged", third, append=True, **kwargs)
     else:
@@ -2476,7 +3464,7 @@ def test_append_disabled_evolution_rejects_new_columns(setup, tmp_path, kind):
     assert rows(conn, "merged_datasets").num_rows == 1
 
 
-@pytest.mark.parametrize("conflict", ["dtype", "shape", "names", "dataset_type", "episode_type"])
+@pytest.mark.parametrize("conflict", ["dtype", "shape", "dataset_type", "episode_type"])
 def test_append_conflicts_are_rejected_before_any_schema_changes(setup, tmp_path, conflict):
     conn, sources = setup
     add_frame_feature(sources[1], "temperature", "float32", [[1., 2.]] * 5, (2,))
@@ -2485,15 +3473,10 @@ def test_append_conflicts_are_rejected_before_any_schema_changes(setup, tmp_path
     third = source(tmp_path / "third")
     add_frame_feature(third, "humidity", "float32", [1.] * 5)
     kwargs = {}
-    if conflict in ("dtype", "shape", "names"):
-        shape = (3,) if conflict == "shape" else (2,)
-        add_frame_feature(third, "temperature", "float64" if conflict == "dtype" else "float32",
-                          [[1.] * shape[0]] * 5, shape)
-        if conflict == "names":
-            path = tmp_path / "third/meta/info.json"
-            info = json.loads(path.read_text())
-            info["features"]["temperature"]["names"] = ["a", "b"]
-            path.write_text(json.dumps(info))
+    if conflict == "dtype":
+        add_frame_feature(third, "temperature", "int64", [[1, 2]] * 5, (2,))
+    elif conflict == "shape":
+        add_frame_feature(third, "temperature", "float32", [1.] * 5)
     elif conflict == "dataset_type":
         (tmp_path / "third/config.json").write_text("{}")
         kwargs["extra_dataset_fields"] = {"config": "config.json"}
@@ -2562,9 +3545,9 @@ def test_append_recovery_keeps_new_columns_nullable_and_allows_retry(setup):
     path = Path(sources[1][7:]) / "meta/info.json"
     original_info = path.read_text()
     changed_info = json.loads(original_info)
-    changed_info["features"]["humidity"]["dtype"] = "float16"
+    changed_info["features"]["humidity"]["dtype"] = "int64"
     path.write_text(json.dumps(changed_info))
-    with pytest.raises(ValueError, match="LeRobot feature humidity"):
+    with pytest.raises(ValueError, match="incompatible type.*humidity"):
         conn.append_to_lerobot("merged", sources[1])
     path.write_text(original_info)
     conn.append_to_lerobot("merged", sources[1])

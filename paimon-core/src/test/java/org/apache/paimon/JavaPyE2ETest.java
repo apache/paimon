@@ -99,6 +99,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -706,6 +708,22 @@ public class JavaPyE2ETest {
                 }
             }
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"bound", "other"})
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testReadPythonRenamedSequenceField(String scenario) throws Exception {
+        Table table = catalog.getTable(identifier("renamed_sequence_field_" + scenario));
+        ReadBuilder builder =
+                table.newReadBuilder()
+                        .withProjection(new int[] {table.rowType().getFieldIndex("amount")});
+        assertThat(
+                        getResult(
+                                builder.newRead(),
+                                builder.newScan().plan().splits(),
+                                row -> String.valueOf(row.getInt(0))))
+                .containsExactly("100");
     }
 
     @Test

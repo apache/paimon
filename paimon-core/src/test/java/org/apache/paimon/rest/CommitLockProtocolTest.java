@@ -297,6 +297,7 @@ class CommitLockProtocolTest {
                 null,
                 null,
                 null,
+                null,
                 null);
     }
 

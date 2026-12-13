@@ -38,14 +38,19 @@ import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
+import org.apache.paimon.utils.CloseableIterator;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
-import static org.apache.paimon.types.DataTypesTest.assertThat;
+import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test partial update table. */
 public class PartialUpdateTableTest {
@@ -82,6 +87,53 @@ public class PartialUpdateTableTest {
         schemaBuilder.option("deletion-vectors.enabled", "true");
         schemaBuilder.option("write-buffer-spillable", "true");
         return schemaBuilder.build();
+    }
+
+    private static Stream<Arguments> sequenceGroupDeleteColumnOrders() {
+        return Stream.of(
+                Arguments.of(
+                        "id,b,w,a,v",
+                        GenericRow.of(1, 10, 3, 10, 2),
+                        GenericRow.ofKind(RowKind.DELETE, 1, 20, 3, 20, 2)),
+                Arguments.of(
+                        "id,a,b,v,w",
+                        GenericRow.of(1, 10, 10, 2, 3),
+                        GenericRow.ofKind(RowKind.DELETE, 1, 20, 20, 2, 3)));
+    }
+
+    @ParameterizedTest(name = "column order {0}")
+    @MethodSource("sequenceGroupDeleteColumnOrders")
+    public void testSequenceGroupDeletesRowRegardlessOfColumnOrder(
+            String columnOrder, GenericRow insert, GenericRow delete) throws Exception {
+        Schema.Builder schema = Schema.newBuilder();
+        for (String column : columnOrder.split(",")) {
+            schema.column(column, DataTypes.INT());
+        }
+        schema.primaryKey("id")
+                .option("bucket", "1")
+                .option("write-only", "true")
+                .option("merge-engine", "partial-update")
+                .option("fields.a.sequence-group", "v")
+                .option("fields.b.sequence-group", "w")
+                .option("fields.w.aggregate-function", "max")
+                .option("partial-update.remove-record-on-sequence-group", "a");
+        Identifier id = Identifier.create("my_db", columnOrder.replace(',', '_'));
+        catalog.createTable(id, schema.build(), false);
+        Table table = catalog.getTable(id);
+
+        StreamWriteBuilder writer = table.newStreamWriteBuilder();
+        try (StreamTableWrite write = writer.newWrite();
+                StreamTableCommit commit = writer.newCommit()) {
+            write.write(insert);
+            write.write(delete);
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+
+        ReadBuilder read = table.newReadBuilder();
+        try (CloseableIterator<InternalRow> rows =
+                read.newRead().createReader(read.newScan().plan()).toCloseableIterator()) {
+            assertThat(rows.hasNext()).isFalse();
+        }
     }
 
     @Test
