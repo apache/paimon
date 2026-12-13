@@ -295,6 +295,32 @@ public class TableQueryAuthResultTest {
                 .hasMessageContaining("secret");
     }
 
+    @Test
+    void testValidateNullableProjectionOfRequiredRuleField() {
+        RowType full = infoRowType("secret", "region");
+        RowType tableType = RowType.of(full.getField("info").copy(false));
+        RowType nullableProjection = full.project("info");
+        RowType prunedProjection = infoRowType("region").project("info");
+        TableQueryAuthResult auth = new TableQueryAuthResult(null, null);
+
+        assertThatCode(
+                        () ->
+                                auth.validateReadType(
+                                        tableType,
+                                        nullableProjection,
+                                        Collections.singleton("info"),
+                                        Collections.emptySet()))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(
+                        () ->
+                                auth.validateReadType(
+                                        tableType,
+                                        prunedProjection,
+                                        Collections.singleton("info"),
+                                        Collections.emptySet()))
+                .hasMessageContaining("cannot apply the rules to a partial column");
+    }
+
     /** Remapping onto a reordered row type must keep addressing the same nested field. */
     @Test
     void testNestedRowFilterFollowsTheFieldWhenPositionsShift() {

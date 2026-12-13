@@ -35,6 +35,7 @@ import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.operation.DataEvolutionSplitRead;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -789,7 +790,11 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                                 String.valueOf(deletionVectors)));
         FileStoreTable table = getTableDefault();
         long base = table.latestSnapshot().get().id();
-        RowType readType = RowType.of(SpecialFields.ROW_ID, table.rowType().getField("embedding"));
+        DataField embedding = table.rowType().getField("embedding");
+        DataField nullableEmbedding = embedding.newType(embedding.type().nullable());
+        RowType readType = RowType.of(SpecialFields.ROW_ID, nullableEmbedding);
+        ReadBuilder strict =
+                table.newReadBuilder().withReadType(RowType.of(SpecialFields.ROW_ID, embedding));
         ReadBuilder builder = table.newReadBuilder().withReadType(readType);
         StreamTableScan scan = builder.newStreamScan();
         assertThat(readRowIdAndVector(builder.newRead().createReader(scan.plan())))
@@ -806,7 +811,9 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
         TableScan.Plan delta = scan.plan();
         assertThat(readRowIdAndVector(builder.newRead().createReader(delta)))
                 .containsExactly("0=300.0", "1=300.0", "2=300.0", "3=null");
-        ReadBuilder vectorOnly = table.newReadBuilder().withProjection(new int[] {1});
+        assertThatThrownBy(() -> readRowIdAndVector(strict.newRead().createReader(delta)))
+                .hasMessageContaining("is not null but can't find any file contains it");
+        ReadBuilder vectorOnly = table.newReadBuilder().withReadType(RowType.of(nullableEmbedding));
         assertThat(readVectorValues(vectorOnly.newRead().createReader(delta)))
                 .containsExactly(300F, 300F, 300F, null);
 
@@ -830,16 +837,75 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                         .withDataFiles(changes.dataFiles())
                         .build();
         assertThatThrownBy(
-                        () ->
-                                readRowIdAndVector(
-                                        builder.newRead().createReader(incompleteSnapshot)))
+                        () -> readRowIdAndVector(strict.newRead().createReader(incompleteSnapshot)))
                 .hasMessageContaining("is not null but can't find any file contains it");
 
         updateVectors(2, Collections.singletonList("embedding_v2"), vectorRows(2, 400));
-        assertThat(readRowIdAndVector(builder.newRead().createReader(scan.plan())))
+        TableScan.Plan singletonDelta = scan.plan();
+        assertThat(readRowIdAndVector(builder.newRead().createReader(singletonDelta)))
                 .containsExactly("2=null", "3=null");
-        assertThat(readRowIdAndVector(builder.newRead().createReader(builder.newScan().plan())))
+        assertThatThrownBy(() -> readRowIdAndVector(strict.newRead().createReader(singletonDelta)))
+                .hasMessageContaining("is not null but can't find any file contains it");
+        assertThat(readRowIdAndVector(strict.newRead().createReader(strict.newScan().plan())))
                 .containsExactly("0=300.0", "1=300.0", "2=300.0", "3=1.0");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"json, false", "json, true", "parquet, false", "parquet, true"})
+    public void testVectorOnlyDeltaRejectsMissingRequiredNormalColumn(
+            String format, boolean multipleFiles) throws Exception {
+        createTableWithEmbeddingV2(
+                vectorSchema(
+                                format,
+                                DataTypes.INT().notNull(),
+                                DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"));
+        FileStoreTable table = getTableDefault();
+        ReadBuilder builder = table.newReadBuilder().withProjection(new int[] {0});
+        StreamTableScan scan = builder.newStreamScan();
+        scan.plan();
+
+        List<CommitMessage> messages =
+                new ArrayList<>(
+                        writeVectors(
+                                0, Collections.singletonList("embedding"), vectorRows(3, 300)));
+        if (multipleFiles) {
+            messages.addAll(
+                    writeVectors(2, Collections.singletonList("embedding_v2"), vectorRows(2, 200)));
+        }
+        commitVectors(messages);
+
+        TableScan.Plan delta = scan.plan();
+        assertThat(delta.splits()).hasSize(1);
+        DataSplit split = (DataSplit) delta.splits().get(0);
+        assertThat(split.dataFiles()).hasSize(multipleFiles ? 2 : 1);
+        IndexedSplit empty = new IndexedSplit(split, Collections.emptyList(), null);
+        try (RecordReader<InternalRow> reader = builder.newRead().createReader(empty)) {
+            assertThat(reader.readBatch()).isNull();
+        }
+        assertThatThrownBy(
+                        () -> {
+                            try (RecordReader<InternalRow> reader =
+                                    builder.newRead().createReader(delta)) {
+                                reader.forEachRemaining(row -> {});
+                            }
+                        })
+                .hasMessageContaining("Field `id` INT NOT NULL is not null");
+
+        ReadBuilder nullable =
+                table.newReadBuilder()
+                        .withReadType(RowType.of(table.rowType().getField("id").copy(true)))
+                        .withFilter(new PredicateBuilder(table.rowType()).isNull(0));
+        AtomicInteger rows = new AtomicInteger();
+        try (RecordReader<InternalRow> reader =
+                nullable.newRead().executeFilter().createReader(delta)) {
+            reader.forEachRemaining(
+                    row -> {
+                        assertThat(row.isNullAt(0)).isTrue();
+                        rows.incrementAndGet();
+                    });
+        }
+        assertThat(rows.get()).isEqualTo(multipleFiles ? 4 : 3);
     }
 
     private static List<String> readRowIdAndVector(RecordReader<InternalRow> reader)
@@ -1237,8 +1303,12 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
     }
 
     private Schema.Builder vectorSchema(String format, DataType embeddingType) {
+        return vectorSchema(format, DataTypes.INT(), embeddingType);
+    }
+
+    private Schema.Builder vectorSchema(String format, DataType idType, DataType embeddingType) {
         return Schema.newBuilder()
-                .column("id", DataTypes.INT())
+                .column("id", idType)
                 .column("embedding", embeddingType)
                 .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")

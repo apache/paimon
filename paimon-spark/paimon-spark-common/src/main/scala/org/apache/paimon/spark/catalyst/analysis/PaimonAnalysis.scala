@@ -41,8 +41,11 @@ import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.TableCapability
+import org.apache.spark.sql.connector.read.ScanBuilder
+import org.apache.spark.sql.connector.read.SupportsPushDownRequiredColumns
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Implicits, DataSourceV2Relation}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
+import org.apache.spark.sql.types.{StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import scala.collection.JavaConverters._
@@ -107,7 +110,27 @@ class PaimonAnalysis(session: SparkSession) extends Rule[LogicalPlan] {
               val output = relation.output.map {
                 attr => if (fields.contains(attr.name)) attr.withNullability(true) else attr
               }
-              if (output == relation.output) relation else relation.copy(output = output)
+              if (output == relation.output) {
+                relation
+              } else {
+                // Older Spark micro-batch readers call build without first pruning columns.
+                // Seed the scan with the analyzed schema so its read type still allows NULLs.
+                val streamReadSchema = StructType(output.map {
+                  attr => StructField(attr.name, attr.dataType, attr.nullable, attr.metadata)
+                })
+                val streamTable = new SparkTable(table) {
+                  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+                    val scan = sparkTable.newScanBuilder(options)
+                    scan match {
+                      case projection: SupportsPushDownRequiredColumns =>
+                        projection.pruneColumns(streamReadSchema)
+                      case _ =>
+                    }
+                    scan
+                  }
+                }
+                relation.copy(table = streamTable, output = output)
+              }
             case _ => relation
           }
       }

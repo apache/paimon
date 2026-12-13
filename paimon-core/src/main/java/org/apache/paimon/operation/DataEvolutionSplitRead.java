@@ -73,6 +73,7 @@ import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RangeHelper;
 import org.apache.paimon.utils.RoaringBitmap32;
+import org.apache.paimon.utils.RowRangeIndex;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -270,16 +271,24 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         // already taken by the caller
         List<Predicate> filters = readTypeFilters(this.filters, outputRowType);
 
-        RowType vectorDeltaReadType =
-                dataSplit.isStreaming() ? nullableDataFields(readRowType) : readRowType;
+        RowRangeIndex selectedRows =
+                dataSplit.isStreaming() && rowRanges != null
+                        ? RowRangeIndex.create(rowRanges)
+                        : null;
         List<List<DataFileMeta>> splitByRowId = mergeRangesAndSort(files);
         for (List<DataFileMeta> needMergeFiles : splitByRowId) {
             boolean vectorOnly =
                     needMergeFiles.stream().allMatch(file -> isVectorStoreFile(file.fileName()));
             boolean vectorOnlyDelta = dataSplit.isStreaming() && vectorOnly;
-            RowType groupReadType = vectorOnlyDelta ? vectorDeltaReadType : readRowType;
+            if (vectorOnlyDelta
+                    && selectedRows != null
+                    && needMergeFiles.stream()
+                            .map(DataFileMeta::nonNullRowIdRange)
+                            .noneMatch(range -> selectedRows.intersects(range.from, range.to))) {
+                continue;
+            }
             if (needMergeFiles.size() == 1
-                    || (groupReadType.getFields().isEmpty()
+                    || (readRowType.getFields().isEmpty()
                             && (!vectorOnly || firstFileCoversGroup(needMergeFiles)))) {
                 // No need to merge fields, just create a single file reader
                 suppliers.add(
@@ -317,7 +326,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                     file,
                                     filters,
                                     rowRanges,
-                                    groupReadType,
+                                    readRowType,
                                     deletionVector,
                                     fileIndexResult,
                                     vectorOnlyDelta);
@@ -380,7 +389,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                     partition,
                                     dataFilePathFactory,
                                     rowRanges,
-                                    groupReadType,
+                                    readRowType,
                                     deletionVector,
                                     groupSelection,
                                     metadataCache);
@@ -395,19 +404,6 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             return reader.transform(partitionRow::replaceRow);
         }
         return reader;
-    }
-
-    /** Fields omitted from a vector-only delta represent unchanged values and read as NULL. */
-    private static RowType nullableDataFields(RowType rowType) {
-        return new RowType(
-                rowType.getFields().stream()
-                        .map(
-                                field ->
-                                        SpecialFields.isSystemField(field.id())
-                                                        || field.type().isNullable()
-                                                ? field
-                                                : field.newType(field.type().nullable()))
-                        .collect(Collectors.toList()));
     }
 
     /**
@@ -947,6 +943,15 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                 positionalRowFormat
                         ? positionalRowFormatBuilder(readRowType, fileFilters, nestedFieldEnabled)
                         : formatBuilder(readRowType, fileFilters, nestedFieldEnabled);
+        if (vectorOnlyDelta && (readTarget.selection == null || !readTarget.selection.isEmpty())) {
+            // Singleton groups bypass the merge planner, but have the same projection contract.
+            RowType availableType = rowTypeWithRowTracking(physicalDataSchema.logicalRowType());
+            for (DataField field : readRowType.getFields()) {
+                if (!availableType.containsField(field.id())) {
+                    DataEvolutionReadPlanner.checkMissingFieldNullable(field);
+                }
+            }
+        }
         boolean usePhysicalSchema = positionalRowFormat || vectorOnlyDelta;
         TableSchema readerDataSchema = usePhysicalSchema ? physicalDataSchema : fileSchema;
         FormatReaderMapping formatReaderMapping =

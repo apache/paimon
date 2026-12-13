@@ -1312,11 +1312,11 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
 
       withTempDir {
         checkpoint =>
-          val stream = spark.readStream.format("paimon").option("scan.mode", "latest").table("t")
+          val stream =
+            spark.readStream.format("paimon").option("scan.mode", "latest-full").table("t")
           assert(stream.schema("embedding").nullable)
           val query = stream
-            .filter(stream("embedding").isNull)
-            .selectExpr("embedding_v2[0]")
+            .selectExpr("id", "embedding[0]", "embedding_v2[0]", "embedding IS NULL")
             .writeStream
             .format("memory")
             .queryName("vector_only_delta_stream")
@@ -1324,12 +1324,17 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
             .start()
           try {
             query.processAllAvailable()
-            val initial = sql("SELECT * FROM vector_only_delta_stream").collect().toSeq
+            val initial = Seq(
+              Row(0, 10f, null, false),
+              Row(1, 11f, null, false),
+              Row(2, 12f, 22f, false),
+              Row(3, 1f, 23f, false))
+            checkAnswer(sql("SELECT * FROM vector_only_delta_stream"), initial)
             backfillVectors(loadTable("t"), "embedding_v2", 2L, Seq(32f, 33f))
             query.processAllAvailable()
             checkAnswer(
               sql("SELECT * FROM vector_only_delta_stream"),
-              initial ++ Seq(Row(32f), Row(33f)))
+              initial ++ Seq(Row(null, null, 32f, true), Row(null, null, 33f, true)))
           } finally {
             query.stop()
           }

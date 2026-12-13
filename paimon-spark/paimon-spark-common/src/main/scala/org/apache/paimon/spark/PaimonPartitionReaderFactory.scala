@@ -19,7 +19,7 @@
 package org.apache.paimon.spark
 
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
-import org.apache.paimon.table.source.ReadBuilder
+import org.apache.paimon.table.source.{DataSplit, ReadBuilder}
 import org.apache.paimon.utils.UriReaderFactory
 
 import org.apache.spark.sql.catalyst.InternalRow
@@ -33,14 +33,23 @@ case class PaimonPartitionReaderFactory(
     blobAsDescriptor: Boolean,
     uriReaderFactory: UriReaderFactory = null,
     blobDescriptorFieldIndices: Array[Int] = Array.empty[Int],
-    dataProjection: Array[Int] = null)
+    dataProjection: Array[Int] = null,
+    snapshotReadBuilder: Option[ReadBuilder] = None)
   extends PartitionReaderFactory {
 
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
     partition match {
       case paimonInputPartition: PaimonInputPartition =>
+        val builder = snapshotReadBuilder
+          .filter(
+            _ =>
+              paimonInputPartition.splits.forall {
+                case split: DataSplit => !split.isStreaming
+                case _ => false
+              })
+          .getOrElse(readBuilder)
         PaimonPartitionReader(
-          readBuilder = readBuilder,
+          readBuilder = builder,
           partition = paimonInputPartition,
           metadataColumns = metadataColumns,
           blobAsDescriptor = blobAsDescriptor,
@@ -57,7 +66,8 @@ case class PaimonPartitionReaderFactory(
     obj match {
       case other: PaimonPartitionReaderFactory =>
         this.readBuilder.equals(
-          other.readBuilder) && this.metadataColumns == other.metadataColumns &&
+          other.readBuilder) && this.snapshotReadBuilder == other.snapshotReadBuilder &&
+        this.metadataColumns == other.metadataColumns &&
         Arrays.equals(this.dataProjection, other.dataProjection)
 
       case _ => false

@@ -36,7 +36,6 @@ import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.SnapshotNotExistPlan;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
-import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InternalRowUtils;
@@ -456,17 +455,21 @@ public class TableQueryAuthResult implements Serializable {
             if (!tableType.containsField(name)) {
                 continue;
             }
-            // rules must not touch a nested-pruned column (partial value)
-            DataField tableField = tableType.getField(name);
-            if (!readType.getField(name).type().equals(tableField.type())) {
-                throw new IllegalStateException(
-                        String.format(
-                                "Query auth rules involve column '%s', which the query "
-                                        + "projects with a pruned type %s instead of its "
-                                        + "table type %s; cannot apply the rules to a "
-                                        + "partial column.",
-                                name, readType.getField(name).type(), tableField.type()));
+            DataType tableFieldType = tableType.getField(name).type();
+            DataType readFieldType = readType.getField(name).type();
+            // A nullable projection still contains the whole column. Its nested shape must match.
+            if (readFieldType.equals(tableFieldType)
+                    || (readFieldType.isNullable()
+                            && readFieldType.equalsIgnoreNullable(tableFieldType))) {
+                continue;
             }
+            throw new IllegalStateException(
+                    String.format(
+                            "Query auth rules involve column '%s', which the query "
+                                    + "projects with a pruned type %s instead of its "
+                                    + "table type %s; cannot apply the rules to a "
+                                    + "partial column.",
+                            name, readFieldType, tableFieldType));
         }
         for (String name : ruleFields) {
             if (resolvedBlobViewFields.contains(name) && !readType.containsField(name)) {

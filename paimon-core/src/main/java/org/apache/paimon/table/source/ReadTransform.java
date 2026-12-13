@@ -182,8 +182,13 @@ public final class ReadTransform {
         for (int i = 0; i < fullFields.size(); i++) {
             DataField field = fullFields.get(i);
             if (fields.contains(field.name()) && tableType.containsField(field.name())) {
-                // Filter operands use their full type; nested pruning is restored after filtering.
-                fullFields.set(i, tableType.getField(field.name()));
+                // Read the whole filter operand without discarding the caller's nullability.
+                // Nested pruning is restored after filtering.
+                DataField tableField = tableType.getField(field.name());
+                if (field.type().isNullable() && !tableField.type().isNullable()) {
+                    tableField = tableField.copy(true);
+                }
+                fullFields.set(i, tableField);
             }
         }
         checkArgument(
