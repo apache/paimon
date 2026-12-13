@@ -34,7 +34,6 @@ from pypaimon.multimodal.lerobot.dataset import (
     PaimonDatasetReader,
     PaimonLeRobotDataset,
 )
-from pypaimon.multimodal.lerobot.urls import read_episode_urls
 from pypaimon.multimodal.rosbag import (
     RosbagLoadResult,
     RosbagSource,
@@ -94,7 +93,6 @@ __all__ = [
     "interpolate",
     "join_asof",
     "join_window",
-    "read_episode_urls",
     "lit",
     "source_col",
     "target_col",

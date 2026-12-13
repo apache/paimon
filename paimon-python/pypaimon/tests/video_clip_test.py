@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Standalone and LeRobot clip copies exercise the same PyPaimon API."""
+"""Video clip selection, OSS signing and cleanup."""
 
 import hashlib
 import io
@@ -28,13 +28,11 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from pypaimon import CatalogFactory
 from pypaimon.filesystem.oss_blob_presigner import presign_video
 from pypaimon.multimodal import (
-    NoSuchKey, VideoClip, VideoClipError, VideoFrameDescriptor, connect, read_episode_urls,
+    NoSuchKey, VideoClip, VideoClipError, VideoFrameDescriptor, connect,
 )
 from pypaimon.multimodal._video_clip_mp4 import HEADER_FLOOR, VideoCopyPlan, build_plan
-from pypaimon.schema.schema import Schema
 from pypaimon.table.row.blob import BlobDescriptor
 
 
@@ -250,76 +248,19 @@ def test_generic_signed_urls_and_cleanup():
                             start_frame=0, frame_count=1)
 
 
-def _write(catalog, name, rows):
-    data = pa.Table.from_pylist(rows)
-    catalog.create_table(name, Schema.from_pyarrow_schema(data.schema, options={"bucket": "-1"}), False)
-    table = catalog.get_table(name)
-    builder = table.new_batch_write_builder()
-    w = builder.new_write()
-    c = builder.new_commit()
-    try:
-        w.write_arrow(data)
-        c.commit(w.prepare_commit())
-    finally:
-        w.close()
-        c.close()
-    return table
-
-
-def test_episode_urls_order_selection_and_partial_cleanup(tmp_path, monkeypatch):
-    catalog = CatalogFactory.create({"warehouse": tmp_path.as_uri()})
-    catalog.create_database("demo", True)
-    info = '{"features":{"front":{"dtype":"video"},"wrist":{"dtype":"video"}}}'
-    _write(catalog, "demo.group_datasets", [
-        {"name": "pair", "id": "ds", "info": info},
-        {"name": "other", "id": "ds2", "info": info},
-    ])
-    _write(catalog, "demo.group_episodes", [
-        {"dataset_id": "ds", "episode_index": 1, "length": 2},
-        {"dataset_id": "ds", "episode_index": 2, "length": 3},
-        {"dataset_id": "ds2", "episode_index": 1, "length": 12},
-    ])
-    base = tmp_path.as_uri() + "/demo.db/group_frames/"
-    rows = []
-    for i in [1, 0]:
-        row = {"dataset_id": "ds", "frame_index": i, "episode_index": 1}
-        for name in ["front", "wrist"]:
-            row[name] = VideoFrameDescriptor(base + name, 57, 200, 48 + i).serialize()
-        rows.append(row)
-    rows.append(dict(rows[0], dataset_id="ds2"))
-    rows.append(dict(rows[1], episode_index=2))
-    frames_table = _write(catalog, "demo.group_frames", rows)
-    cfg = {"catalog": catalog, "database": "demo", "group": "group", "dataset": "pair",
-           "video_fields": ["wrist", "front"]}
+def test_ordered_frame_descriptors_and_cleanup_on_error():
     live = []
-    fail = []
 
-    def presign(self, clip, validity, **options):
+    def presign(clip, validity, **options):
         assert clip.first_frame.frame_index == 48
         assert clip.frame_count == 2
-        name = clip.first_frame.uri.split("/")[-1]
-        if name in fail:
-            raise OSError("copy failed")
-        live.append(name)
-        return "https://mock/" + name, lambda: live.remove(name), None
+        live.append("https://mock/video.mp4")
+        return live[0], live.clear, None
 
-    monkeypatch.setattr(type(frames_table.file_io), "_presign_video_clip", presign)
-    with read_episode_urls(cfg, episode_index=1) as urls:
-        assert list(urls) == live == ["wrist", "front"]
-        assert urls["wrist"] == "https://mock/wrist"
-    assert not live
+    raw = SimpleNamespace(table_path="oss://test/table", file_io=SimpleNamespace(_presign_video_clip=presign))
+    rows = [VideoFrameDescriptor("oss://test/table/video", 57, 500, i).serialize() for i in (48, 49)]
     with pytest.raises(RuntimeError, match="consumer failed"):
-        with read_episode_urls(cfg, episode_index=1):
+        with VideoClip.from_frames(raw, rows) as clip:
+            assert clip.to_presigned_url() == live[0]
             raise RuntimeError("consumer failed")
     assert not live
-    fail.append("front")
-    with pytest.raises(OSError, match="copy failed"):
-        with read_episode_urls(cfg, 1):
-            pytest.fail("partial views")
-    assert not live
-    with pytest.raises(VideoClipError, match="incomplete"):
-        with read_episode_urls(cfg, 2):
-            pytest.fail("partial episode")
-    with pytest.raises(ValueError, match="video feature"):
-        with read_episode_urls(dict(cfg, video_fields=["missing"]), 1):
-            pytest.fail("unknown field")

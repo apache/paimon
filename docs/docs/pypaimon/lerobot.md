@@ -507,40 +507,6 @@ frames are available. Frame timestamps must match the source video. Remux uses
 a 1 MiB input buffer and retains up to 64 MiB of remote source blocks per writer
 for reuse across adjacent Episodes.
 
-## Read synchronized episode URLs
-
-Use `read_episode_urls` with a LeRobot table group containing dataset-local
-episode and frame indexes. Supply a catalog instance or a `catalog_options`
-mapping accepted by `CatalogFactory.create`.
-For a DLF catalog name, also set `region` and provide credentials through
-the DLF token loader, for example with `DLF_TOKEN_PATH` or `token_path`.
-
-```python
-from pypaimon.multimodal import read_episode_urls
-
-config = {
-    "catalog": conn.catalog,
-    "database": "robotics",
-    "group": "training",
-    "dataset": "demo",
-    "video_fields": ["observation.images.left", "observation.images.wrist"],
-    "staging_oss_prefix": "oss://my-bucket/tmp/episode-videos/",
-    "url_ttl_seconds": 900,
-}
-with read_episode_urls(config, episode_index=1) as urls:
-    video_inputs = [{"type": "video_url", "video_url": {"url": url}}
-                    for url in urls.values()]
-    # Submit the request and wait for the consumer inside the context.
-```
-
-The result maps each requested column to one signed HTTPS URL in request
-order. The reader selects a dataset by exact name or ID, matches
-`dataset_id` and `episode_index`, checks the episode length and sorts by
-`frame_index`. All views must be eligible for [video clip copying](video.md#create-a-temporary-url-for-a-video-clip).
-If a later view fails, already-created clips are cleaned up. Set
-`url_internal=True` for an OSS intranet consumer. Keep the default public
-endpoint for consumers that cannot access the intranet.
-
 ## Export a LeRobot Dataset
 
 Export one Dataset to an existing Object Table. Pass the table-group prefix

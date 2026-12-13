@@ -61,7 +61,7 @@ class VideoStore:
                     raise ValueError("Frame range end must be at least the start.")
         blob = self._blobs.get_object(key=key, columns=[])
         if isinstance(blob.descriptor, VideoFrameDescriptor):
-            raise VideoClipError("For frame rows use table.video_clip or read_episode_urls.")
+            raise VideoClipError("For frame rows use table.video_clip(ordered_frames).")
         return VideoClip.from_blob(self._table, blob, start_frame=start, frame_count=count)
 
 
@@ -69,7 +69,7 @@ class VideoClip:
     """An exact presentation-frame interval in one encoded video.
 
     Construct from ordered frame descriptors or a table-owned BLOB. Frame
-    ordinals are relative to the MP4 payload, not the table or episode.
+    ordinals are relative to the MP4 payload.
     Use as a context manager to remove temporary objects on exit.
     """
 
