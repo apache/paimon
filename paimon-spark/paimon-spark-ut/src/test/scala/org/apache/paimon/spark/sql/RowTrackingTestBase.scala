@@ -1310,42 +1310,45 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
         }.size == 1)
       }
 
-      withTempDir {
-        checkpoint =>
-          val stream =
-            spark.readStream.format("paimon").option("scan.mode", "latest-full").table("t")
-          assert(stream.schema("embedding").nullable)
-          val query = stream
-            .selectExpr("id", "embedding[0]", "embedding_v2[0]", "embedding IS NULL")
-            .writeStream
-            .format("memory")
-            .queryName("vector_only_delta_stream")
-            .option("checkpointLocation", checkpoint.getCanonicalPath)
-            .start()
-          try {
-            query.processAllAvailable()
-            val initial = Seq(
-              Row(0, 10f, null, false),
-              Row(1, 11f, null, false),
-              Row(2, 12f, 22f, false),
-              Row(3, 1f, 23f, false))
-            checkAnswer(sql("SELECT * FROM vector_only_delta_stream"), initial)
-            backfillVectors(loadTable("t"), "embedding_v2", 2L, Seq(32f, 33f))
-            query.processAllAvailable()
-            checkAnswer(
-              sql("SELECT * FROM vector_only_delta_stream"),
-              initial ++ Seq(Row(null, null, 32f, true), Row(null, null, 33f, true)))
-          } finally {
-            query.stop()
-          }
-      }
-
       val latest = spark.read.format("paimon").option("scan.mode", "latest-delta").table("t")
       checkAnswer(latest.selectExpr("COUNT(embedding)", "COUNT(*)"), Row(0L, 2L))
       checkAnswer(latest.selectExpr("_ROW_ID", "embedding"), Seq(Row(2L, null), Row(3L, null)))
       checkAnswer(
         latest.filter(latest("embedding").isNull).selectExpr("_ROW_ID"),
         Seq(Row(2L), Row(3L)))
+
+      // Paimon's micro-batch stream uses SupportsTriggerAvailableNow, added in Spark 3.3.
+      if (gteqSpark3_3) {
+        withTempDir {
+          checkpoint =>
+            val stream =
+              spark.readStream.format("paimon").option("scan.mode", "latest-full").table("t")
+            assert(stream.schema("embedding").nullable)
+            val query = stream
+              .selectExpr("id", "embedding[0]", "embedding_v2[0]", "embedding IS NULL")
+              .writeStream
+              .format("memory")
+              .queryName("vector_only_delta_stream")
+              .option("checkpointLocation", checkpoint.getCanonicalPath)
+              .start()
+            try {
+              query.processAllAvailable()
+              val initial = Seq(
+                Row(0, 10f, null, false),
+                Row(1, 11f, null, false),
+                Row(2, 12f, 22f, false),
+                Row(3, 1f, 23f, false))
+              checkAnswer(sql("SELECT * FROM vector_only_delta_stream"), initial)
+              backfillVectors(loadTable("t"), "embedding_v2", 2L, Seq(32f, 33f))
+              query.processAllAvailable()
+              checkAnswer(
+                sql("SELECT * FROM vector_only_delta_stream"),
+                initial ++ Seq(Row(null, null, 32f, true), Row(null, null, 33f, true)))
+            } finally {
+              query.stop()
+            }
+        }
+      }
     }
   }
 
