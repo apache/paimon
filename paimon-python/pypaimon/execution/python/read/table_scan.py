@@ -68,29 +68,12 @@ def _resolve_creation_timestamp_snapshot(table, creation_time_millis):
     """Resolve the first retained snapshot committed at or after the timestamp.
 
     Mirrors Java ``AbstractDataTableScan.createCreationTimestampStartingScanner``
-    for batch reads. When no retained snapshot is that new, Java falls back to
-    the latest snapshot with a data-file creation-time filter, represented here
-    by returning ``None``.
-
-    Expiration can leave gaps in snapshot IDs, so ``previous + 1`` may already
-    be gone. Starting at the head in that case would silently widen the read;
-    use the next retained snapshot instead.
+    for batch reads. ``None`` means every retained snapshot is older, so the
+    caller falls back to the latest snapshot with a file creation-time filter.
     """
-    snapshot_manager = table.snapshot_manager()
-    previous_snapshot_id = snapshot_manager.earlier_than_time_mills(creation_time_millis)
-    if previous_snapshot_id is None:
-        return None
-    starting_snapshot = snapshot_manager.get_snapshot_by_id(previous_snapshot_id + 1)
-    if starting_snapshot is not None:
-        return starting_snapshot
-    latest_snapshot = snapshot_manager.get_latest_snapshot()
-    if latest_snapshot is None:
-        return None
-    for snapshot_id in range(previous_snapshot_id + 2, latest_snapshot.id + 1):
-        starting_snapshot = snapshot_manager.get_snapshot_by_id(snapshot_id)
-        if starting_snapshot is not None:
-            return starting_snapshot
-    return None
+    from pypaimon.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
+    return resolve_creation_timestamp_snapshot(
+        table.snapshot_manager(), creation_time_millis)
 
 
 def _resolve_incremental_ids(table):
