@@ -21,10 +21,13 @@ package org.apache.paimon.spark.read
 import org.apache.paimon.Snapshot
 import org.apache.paimon.spark.DataConverter
 import org.apache.paimon.spark.util.SplitUtils
+import org.apache.paimon.spark.util.shim.TypeUtils
 import org.apache.paimon.stats
 import org.apache.paimon.stats.ColStats
+import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.source.Split
-import org.apache.paimon.types.{DataField, DataType, RowType}
+import org.apache.paimon.types.{DataField, DataType, DataTypeFamily, RowType}
+import org.apache.paimon.types.DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
 
 import org.apache.spark.sql.PaimonUtils
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap}
@@ -33,6 +36,7 @@ import org.apache.spark.sql.connector.expressions.NamedReference
 import org.apache.spark.sql.connector.read.Statistics
 import org.apache.spark.sql.connector.read.colstats.ColumnStatistics
 
+import java.io.FileNotFoundException
 import java.util.{Optional, OptionalLong}
 
 import scala.collection.JavaConverters._
@@ -166,7 +170,12 @@ case class PaimonStatistics(
       dataType: DataType,
       paimonColStats: ColStats[_],
       tableRows: OptionalLong): Option[ColumnStat] = {
+    val stringOrBinary =
+      dataType.isAnyOf(DataTypeFamily.CHARACTER_STRING, DataTypeFamily.BINARY_STRING)
     if (!statsMatchSnapshot) {
+      if (!stringOrBinary) {
+        return None
+      }
       val avgLen = positiveLong(paimonColStats.avgLen())
       val maxLen = positiveLong(paimonColStats.maxLen())
       if (avgLen.isDefined || maxLen.isDefined) {
@@ -175,11 +184,26 @@ case class PaimonStatistics(
         None
       }
     } else {
+      // Catalyst cannot convert TIMESTAMP_NTZ bounds to a numeric interval.
+      if (
+        dataType.is(TIMESTAMP_WITHOUT_TIME_ZONE) &&
+        !TypeUtils.treatPaimonTimestampTypeAsSparkTimestampType()
+      ) {
+        return None
+      }
+      // Catalyst interprets missing bounds as an all-null interval for non-string/binary
+      // types, even when the column contains values (e.g. Flink BOOLEAN statistics).
+      val min = paimonColStats.min()
+      val max = paimonColStats.max()
+      val allNull = tableRows.isPresent && tableRows == paimonColStats.nullCount()
+      if (!stringOrBinary && !allNull && (!min.isPresent || !max.isPresent)) {
+        return None
+      }
       Some(
         ColumnStat(
           distinctCount = toOptionBigInt(adjustedDistinctCount(paimonColStats.distinctCount())),
-          min = Option(DataConverter.fromPaimon(paimonColStats.min().orElse(null), dataType)),
-          max = Option(DataConverter.fromPaimon(paimonColStats.max().orElse(null), dataType)),
+          min = Option(DataConverter.fromPaimon(min.orElse(null), dataType)),
+          max = Option(DataConverter.fromPaimon(max.orElse(null), dataType)),
           nullCount = toOptionBigInt(adjustedNullCount(paimonColStats.nullCount(), tableRows)),
           avgLen = toOptionLong(paimonColStats.avgLen()),
           maxLen = toOptionLong(paimonColStats.maxLen())
@@ -241,13 +265,51 @@ case class PaimonStatistics(
 
 object PaimonStatistics {
 
-  // ANALYZE records the pre-analyze snapshotId and commits one ANALYZE snapshot right after it.
-  private[spark] def matchesSnapshot(snapshot: Snapshot, tableStats: stats.Statistics): Boolean = {
-    snapshot != null && (
-      snapshot.id() == tableStats.snapshotId() ||
-        (snapshot.commitKind() == Snapshot.CommitKind.ANALYZE &&
-          snapshot.id() == tableStats.snapshotId() + 1L)
-    )
+  private[spark] def matchesSnapshot(
+      table: FileStoreTable,
+      snapshot: Snapshot,
+      tableStats: stats.Statistics): Boolean = {
+    val statsId = tableStats.snapshotId()
+    if (snapshot == null || snapshot.id() < statsId) {
+      return false
+    }
+    if (snapshot.id() == statsId) {
+      return true
+    }
+    if (snapshot.commitKind() != Snapshot.CommitKind.ANALYZE) {
+      return false
+    }
+    if (snapshot.id() == statsId + 1L) {
+      return true
+    }
+
+    // Flink records the latest snapshot ID after collecting stats. On ordinary append
+    // tables a row count mismatch can reveal a concurrent write before publication.
+    val rows = tableStats.mergedRecordCount()
+    if (
+      rows.isPresent && rows.getAsLong != snapshot.totalRecordCount() &&
+      table.primaryKeys().isEmpty && !table.coreOptions().dataEvolutionEnabled() &&
+      !table.coreOptions().deletionVectorsEnabled()
+    ) {
+      return false
+    }
+
+    // Flink commits table and column stats separately. Verify that every intermediate
+    // commit is also ANALYZE before trusting the original snapshot ID.
+    val snapshots = table.snapshotManager()
+    var id = snapshot.id() - 1L
+    try {
+      while (id > statsId) {
+        if (snapshots.tryGetSnapshot(id).commitKind() != Snapshot.CommitKind.ANALYZE) {
+          return false
+        }
+        id -= 1
+      }
+      true
+    } catch {
+      // An expired intermediate snapshot prevents us from verifying the statistics.
+      case _: FileNotFoundException => false
+    }
   }
 }
 

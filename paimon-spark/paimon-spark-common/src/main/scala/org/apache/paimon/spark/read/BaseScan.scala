@@ -231,7 +231,7 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
         }
         val matches =
           tableStats.isPresent && !splitSnapshotMismatch &&
-            PaimonStatistics.matchesSnapshot(snapshot, tableStats.get)
+            PaimonStatistics.matchesSnapshot(fileStore, snapshot, tableStats.get)
         (tableStats, matches)
       case _ =>
         (table.statistics(), true)

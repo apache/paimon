@@ -21,7 +21,7 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.data.Decimal
 import org.apache.paimon.fs.{FileIO, Path}
 import org.apache.paimon.spark.{PaimonBaseScan, PaimonSparkTestBase}
-import org.apache.paimon.stats.ColStats
+import org.apache.paimon.stats.{ColStats, Statistics => PaimonStats}
 import org.apache.paimon.utils.DateTimeUtils
 
 import org.apache.spark.sql.Row
@@ -351,6 +351,12 @@ abstract class AnalyzeTableTestBase extends PaimonSparkTestBase with AdaptiveSpa
         8),
       colStats.get("ts")
     )
+
+    // Catalyst cannot evaluate TIMESTAMP_NTZ bounds when estimating an equality filter.
+    withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+      val df = sql("SELECT ts FROM T WHERE ts = TIMESTAMP_NTZ '2020-01-01 00:00:00.123456'")
+      assert(df.queryExecution.optimizedPlan.stats.rowCount.exists(_ > 0))
+    }
   }
 
   test("Paimon analyze: analyze unsupported cols") {
@@ -676,6 +682,61 @@ abstract class AnalyzeTableTestBase extends PaimonSparkTestBase with AdaptiveSpa
         assert(df.count() == 500L)
       }
     }
+  }
+
+  test("Paimon analyze: numeric equality after append does not estimate an empty result") {
+    sql("CREATE TABLE T (k INT) USING PAIMON")
+    sql("INSERT INTO T VALUES (1), (1)")
+    sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS")
+    sql("INSERT INTO T VALUES (1)")
+
+    withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+      val df = sql("SELECT k FROM T WHERE k = 1")
+      val filter = df.queryExecution.optimizedPlan.collectFirst { case f: Filter => f }.get
+      assert(filter.stats.rowCount.contains(BigInt(3)), s"filter stats=${filter.stats}")
+      assert(df.count() == 3L)
+    }
+  }
+
+  test("Paimon analyze: separate table and column statistics commits retain column stats") {
+    sql("CREATE TABLE T (k INT, b BOOLEAN) USING PAIMON")
+    sql("INSERT INTO T SELECT CAST(id % 2 AS INT), id % 2 = 0 FROM range(100)")
+    sql("ANALYZE TABLE T COMPUTE STATISTICS")
+
+    // Flink adds column stats in a second ANALYZE commit with the original snapshot ID.
+    val table = loadTable("T")
+    val stats = table.statistics().get()
+    stats.colStats().put("k", ColStats.newColStats(0, 2L, 0, 1, 0L, null, null))
+    stats.colStats().put("b", ColStats.newColStats(1, 2L, null, null, 0L, null, null))
+    def commitColumnStats(columnStats: PaimonStats): Unit = {
+      val commit = table.newBatchWriteBuilder().newCommit()
+      try {
+        commit.updateStatistics(columnStats)
+      } finally {
+        commit.close()
+      }
+    }
+
+    commitColumnStats(stats)
+    val scanStats = getScanStatistic("SELECT * FROM T")
+    // Flink reports boolean counts without bounds. Catalyst would infer an all-null column.
+    assert(scanStats.attributeStats.keys.map(_.name).toSet == Set("k"))
+    assert(scanStats.attributeStats.values.head.distinctCount.contains(BigInt(2)))
+    withSparkSQLConf("spark.sql.cbo.enabled" -> "true") {
+      val df = sql("SELECT k FROM T WHERE k = 1")
+      val filter = df.queryExecution.optimizedPlan.collectFirst { case f: Filter => f }.get
+      assert(filter.stats.rowCount.contains(BigInt(50)), s"filter stats=${filter.stats}")
+    }
+
+    // An append between collecting stats and recording the snapshot ID changes the row count.
+    commitColumnStats(
+      new PaimonStats(stats.snapshotId(), stats.schemaId(), 99L, null, stats.colStats()))
+    assert(getScanStatistic("SELECT k FROM T").attributeStats.isEmpty)
+
+    // Even with the same row count, an intervening write invalidates the original stats.
+    sql("INSERT OVERWRITE T SELECT 2, false FROM range(100)")
+    commitColumnStats(stats)
+    assert(getScanStatistic("SELECT k FROM T").attributeStats.isEmpty)
   }
 
   test("Paimon analyze: full outer join on all-null string keys does not divide by zero") {

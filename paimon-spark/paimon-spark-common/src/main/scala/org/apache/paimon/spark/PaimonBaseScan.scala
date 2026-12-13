@@ -196,8 +196,8 @@ abstract class PaimonBaseScan(table: InnerTable)
                 fileStore.rowType(),
                 tableStats,
                 OptionalLong.of(snapshot.totalRecordCount()),
-                statsMatchSnapshot =
-                  tableStats.isPresent && PaimonStatistics.matchesSnapshot(snapshot, tableStats.get)
+                statsMatchSnapshot = tableStats.isPresent &&
+                  PaimonStatistics.matchesSnapshot(fileStore, snapshot, tableStats.get)
               )
           }
         case _ => None

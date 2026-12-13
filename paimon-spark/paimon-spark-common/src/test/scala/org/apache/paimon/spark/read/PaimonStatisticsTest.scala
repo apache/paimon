@@ -109,7 +109,7 @@ class PaimonStatisticsTest extends AnyFunSuite {
     assert(sparseAttrs(bAttr).nullCount.contains(BigInt(10L)))
     assert(sparseAttrs(bAttr).avgLen.contains(20L))
 
-    // Stale snapshot stats drop distribution stats while keeping positive length stats.
+    // Only string and binary columns can safely expose length-only stats to Catalyst.
     val stale = PaimonStatistics(
       Array(splitWithRows(500L)),
       projectedType,
@@ -117,13 +117,11 @@ class PaimonStatisticsTest extends AnyFunSuite {
       tableStats,
       statsMatchSnapshot = false)
     val staleAttrs = stale.catalystColumnStats(Seq(aAttr, bAttr))
-    assert(staleAttrs(aAttr).distinctCount.isEmpty)
-    assert(staleAttrs(aAttr).nullCount.isEmpty)
-    assert(staleAttrs(aAttr).min.isEmpty)
-    assert(staleAttrs(aAttr).max.isEmpty)
-    assert(staleAttrs(aAttr).avgLen.contains(4L))
+    assert(!staleAttrs.contains(aAttr))
+    assert(staleAttrs(bAttr).distinctCount.isEmpty)
     assert(staleAttrs(bAttr).nullCount.isEmpty)
     assert(staleAttrs(bAttr).avgLen.contains(1L))
+    assert(staleAttrs(bAttr).maxLen.contains(1L))
 
     // Empty scan drops column stats; unknown row count keeps raw column stats.
     val emptyScan = PaimonStatistics(Array.empty, projectedType, fullType, tableStats)
