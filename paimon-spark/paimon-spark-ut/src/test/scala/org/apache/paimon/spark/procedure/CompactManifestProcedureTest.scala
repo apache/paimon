@@ -161,19 +161,33 @@ class CompactManifestProcedureTest extends PaimonSparkTestBase with StreamTest {
   test("Paimon Procedure: reject postpone compaction without changing its snapshot or data") {
     spark.sql("""
                 |CREATE TABLE T (id INT, value STRING) USING paimon
-                |TBLPROPERTIES ('primary-key'='id', 'bucket'='-2', 'file.format'='avro')
+                |TBLPROPERTIES ('primary-key'='id', 'bucket'='-2', 'file.format'='avro',
+                |'postpone.batch-write-fixed-bucket'='false')
                 |""".stripMargin)
     spark.sql("INSERT INTO T VALUES (1, 'old')")
     spark.sql("INSERT INTO T VALUES (1, 'new')")
+    val table = loadTable("T")
+    val snapshot = table.snapshotManager().latestSnapshot()
+    val manifest = table.store().manifestFileFactory().create()
+    val buckets = table
+      .store()
+      .manifestListFactory()
+      .create()
+      .readDataManifests(snapshot)
+      .asScala
+      .flatMap(meta => manifest.read(meta.fileName()).asScala.map(_.bucket()))
+    assert(buckets == Seq(-2, -2))
+
     withSQLConf("spark.paimon.postpone.merge-on-read" -> "true") {
       val before = spark.sql("SELECT * FROM T").collect().toSeq
-      val snapshot = loadTable("T").snapshotManager().latestSnapshotId()
-      val failure = intercept[Exception] {
-        spark.sql("CALL sys.compact_manifest(table => 'T', distributed => true)")
+      for (options <- Seq("", ", options => 'bucket=1,parallelism=1'")) {
+        val failure = intercept[Exception] {
+          spark.sql(s"CALL sys.compact_manifest(table => 'T', distributed => true$options)")
+        }
+        assert(failure.getMessage.contains("does not support postpone-bucket"))
+        assert(table.snapshotManager().latestSnapshotId() == snapshot.id())
+        checkAnswer(spark.sql("SELECT * FROM T"), before)
       }
-      assert(failure.getMessage.contains("does not support postpone-bucket"))
-      assert(loadTable("T").snapshotManager().latestSnapshotId() == snapshot)
-      checkAnswer(spark.sql("SELECT * FROM T"), before)
     }
   }
 

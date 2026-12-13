@@ -114,6 +114,10 @@ public class CompactManifestProcedure extends BaseProcedure {
                     CoreOptions.MANIFEST_SORT_MAX_REWRITE_SIZE.key(), manifestSortMaxRewriteSize);
         }
         boolean distributed = !args.isNullAt(6) && args.getBoolean(6);
+        if (distributed && !dryRun) {
+            // A bucket override changes the table view, but not the existing files.
+            DistributedManifestMerger.validateBucketMode((FileStoreTable) table);
+        }
         table = table.copy(dynamicOptions);
 
         if (dryRun) {

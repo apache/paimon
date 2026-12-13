@@ -131,10 +131,14 @@ public final class DistributedManifestMerger {
         }
     }
 
-    static void validateTable(FileStoreTable table) {
+    static void validateBucketMode(FileStoreTable table) {
         checkArgument(
                 table.bucketMode() != BucketMode.POSTPONE_MODE,
                 "Distributed manifest compaction does not support postpone-bucket tables");
+    }
+
+    static void validateTable(FileStoreTable table) {
+        validateBucketMode(table);
         checkArgument(
                 !table.coreOptions().manifestSortEnabled(),
                 "Distributed manifest compaction does not support manifest sort");
