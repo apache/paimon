@@ -51,13 +51,13 @@ export CUDF_HOME=$CUDF_DIR/libcudf RMM_HOME=$CUDF_DIR/librmm
 export LD_LIBRARY_PATH=$(find $CUDF_DIR -name '*.so*' -type f -printf '%h\n' | sort -u | paste -sd:)
 ```
 
-**2. A TornadoVM SDK with the cuDF tasks.** The Parquet tasks this module uses need TornadoVM 8.2.0
+**2. A TornadoVM SDK with the cuDF tasks.** The Parquet tasks this module uses need TornadoVM 8.3.0
 or later, which contains beehive-lab/TornadoVM#1329: Paimon's `_VALUE_KIND` is an `INT(8)` column, and
 compactions mix files written by parquet-mr and by libcudf. Install the CUDA SDK with SDKMAN:
 
 ```bash
-sdk install tornadovm 8.2.0-jdk22plus-cuda
-export TORNADOVM_HOME=$HOME/.sdkman/candidates/tornadovm/8.2.0-jdk22plus-cuda
+sdk install tornadovm 8.3.0-jdk22plus-cuda
+export TORNADOVM_HOME=$HOME/.sdkman/candidates/tornadovm/8.3.0-jdk22plus-cuda
 export PATH=$TORNADOVM_HOME/bin:$PATH
 tornado --devices            # lists the GPU
 ls $TORNADOVM_HOME/lib/libtornado-cudf.so
@@ -98,7 +98,7 @@ rewriter is used from Java jobs such as the one above.
 ## Build and test
 
 The module needs JDK 22 or later and is built with `-Pgpu`. The device test runs in a TornadoVM JVM.
-That means TornadoVM 8.2.0 or later, and libcudf 26.08 on `LD_LIBRARY_PATH`.
+That means TornadoVM 8.3.0 or later, and libcudf 26.08 on `LD_LIBRARY_PATH`.
 Run it on its own:
 
 ```bash

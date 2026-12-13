@@ -79,9 +79,13 @@ public class GpuCompactionITCase {
     private static void assumeDevice() {
         boolean available;
         try {
+            // A TornadoVM JVM: its runtime module is on the boot layer (TornadoVM 8.3.0's argument
+            // file no longer sets the tornado.load.* properties that 8.2.0's did).
+            boolean tornadoJvm =
+                    ModuleLayer.boot().findModule("tornado.runtime").isPresent()
+                            || System.getProperty("tornado.load.runtime.implementation") != null;
             available =
-                    System.getProperties().getProperty("tornado.load.runtime.implementation")
-                                    != null
+                    tornadoJvm
                             && uk.ac.manchester.tornado.cudf.Cudf.isParquetAvailable()
                             && uk.ac.manchester.tornado.cudf.Cudf.isWriterAvailable();
         } catch (Throwable e) {
