@@ -45,8 +45,8 @@ def _lock_file_uri(table_path: str, branch: str) -> str:
     from pypaimon.branch.branch_manager import BranchManager
 
     branch_path = BranchManager.branch_path(table_path, branch)
-    # Keep the lock under schema/ so orphan data-file cleanup never treats it as table data.
-    return f"{branch_path.rstrip('/')}/schema/.publication.lock"
+    # Hidden at the branch root so value-only format tables never gain a schema/ directory.
+    return f"{branch_path.rstrip('/')}/.publication.lock"
 
 
 def _resolve_local_lock_path(file_io: FileIO, table_path: str, branch: str) -> str:

@@ -2485,6 +2485,83 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(0, scalar_e.num_rows)
         self.assertEqual([], blobs_e["image"])
 
+    def test_scan_blob_reads_preserve_repeated_scalar_columns(self):
+        table = self.conn.create_table(
+            "repeated_projection",
+            schema=_schema({
+                "id": pa.int32(),
+                "label": pa.string(),
+                "image": pa.large_binary(),
+            }),
+            options=_PARQUET_OPTIONS,
+        )
+        table.add([
+            {"id": 7, "label": "a", "image": b"first"},
+            {"id": 8, "label": "b", "image": b"second"},
+        ])
+
+        query = table.scan().select(["id", "label", "id", "image"])
+        for method in ("read_blobs", "stream_blobs"):
+            with self.subTest(method=method):
+                batches = (query.read_blobs(),) if method == "read_blobs" else query.stream_blobs()
+                rows = []
+                for scalars, blobs in batches:
+                    self.assertEqual(["id", "label", "id"], scalars.schema.names)
+                    self.assertEqual(scalars.num_rows, len(blobs["image"]))
+                    ids = scalars.column(0).to_pylist()
+                    self.assertEqual(ids, scalars.column(2).to_pylist())
+                    rows.extend(zip(ids, scalars.column(1).to_pylist(), blobs["image"]))
+                self.assertCountEqual([(7, "a", b"first"), (8, "b", b"second")], rows)
+
+        filtered = table.scan().where("label = 'a'").select(["id", "id", "image"])
+        for method in ("read_blobs", "stream_blobs"):
+            with self.subTest(method=method, predicate="label = 'a'"):
+                batches = (filtered.read_blobs(),) if method == "read_blobs" else filtered.stream_blobs()
+                rows = []
+                for scalars, blobs in batches:
+                    self.assertEqual(["id", "id"], scalars.schema.names)
+                    self.assertEqual(scalars.num_rows, len(blobs["image"]))
+                    rows.extend(zip(
+                        scalars.column(0).to_pylist(),
+                        scalars.column(1).to_pylist(),
+                        blobs["image"],
+                    ))
+                self.assertEqual([(7, 7, b"first")], rows)
+
+        empty = table.scan().where("id < 0").select(["id", "label", "id", "image"])
+        scalars, blobs = empty.read_blobs()
+        self.assertEqual(["id", "label", "id"], scalars.schema.names)
+        self.assertEqual(0, scalars.num_rows)
+        self.assertEqual([], blobs["image"])
+        self.assertEqual([], list(empty.stream_blobs()))
+
+    def test_scan_blob_reads_preserve_payload_with_nested_projection(self):
+        table = self.conn.create_table(
+            "nested_projection_blob",
+            schema=_schema({
+                "id": pa.int32(),
+                "tags": pa.map_(pa.string(), pa.int32()),
+                "meta": pa.struct([("x", pa.int32())]),
+                "meta_x": pa.int32(),
+                "meta_x__0": pa.large_binary(),
+            }),
+            options=_PARQUET_OPTIONS,
+        )
+        table.add([{
+            "id": 1, "tags": [("k", 11)], "meta": {"x": 7},
+            "meta_x": 23, "meta_x__0": b"real-blob",
+        }])
+
+        for repeated in ("id", "tags['k']"):
+            query = table.scan().select([repeated, repeated, "meta_x", "meta.x", "meta_x__0"])
+            for method in ("read_blobs", "stream_blobs"):
+                with self.subTest(repeated=repeated, method=method):
+                    batches = (query.read_blobs(),) if method == "read_blobs" else query.stream_blobs()
+                    payloads = []
+                    for _, blobs in batches:
+                        payloads.extend(blobs["meta_x__0"])
+                    self.assertEqual([b"real-blob"], payloads)
+
     def test_scan_read_blobs_multi_column(self):
         obs = self.conn.create_table(
             "multi",

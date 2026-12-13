@@ -116,9 +116,9 @@ import static org.apache.paimon.spark.SparkTypeUtils.CURRENT_DEFAULT_COLUMN_META
 import static org.apache.paimon.spark.SparkTypeUtils.GENERATION_EXPRESSION_METADATA_KEY;
 import static org.apache.paimon.spark.SparkTypeUtils.toPaimonType;
 import static org.apache.paimon.spark.util.OptionUtils.checkRequiredConfigurations;
-import static org.apache.paimon.spark.util.OptionUtils.copyWithSQLConf;
+import static org.apache.paimon.spark.util.OptionUtils.getMergedOptions;
 import static org.apache.paimon.spark.util.OptionUtils.usePaimonFormatTableImplementation;
-import static org.apache.paimon.spark.util.OptionUtils.withBranchFromOptions;
+import static org.apache.paimon.spark.util.OptionUtils.withBranch;
 import static org.apache.paimon.spark.utils.CatalogUtils.checkNamespace;
 import static org.apache.paimon.spark.utils.CatalogUtils.checkNoDefaultValue;
 import static org.apache.paimon.spark.utils.CatalogUtils.isUpdateColumnDefaultValue;
@@ -170,9 +170,18 @@ public class SparkCatalog extends SparkBaseCatalog
                 options.getBoolean(
                         DISABLE_CREATE_TABLE_IN_DEFAULT_DB.key(),
                         DISABLE_CREATE_TABLE_IN_DEFAULT_DB.defaultValue());
-        this.v1FunctionEnabled =
+        boolean v1FunctionRequested =
                 options.getBoolean(V1FUNCTION_ENABLED.key(), V1FUNCTION_ENABLED.defaultValue())
                         && DelegateCatalog.rootCatalog(catalog) instanceof RESTCatalog;
+        // The v1 function parser rewrite and registry rely on Spark 3.4+ APIs, so disable
+        // the feature on older Spark instead of failing catalog initialization.
+        this.v1FunctionEnabled =
+                v1FunctionRequested && sparkSession.version().compareTo("3.4") >= 0;
+        if (v1FunctionRequested && !v1FunctionEnabled) {
+            LOG.info(
+                    "Disable v1 function on Spark {}: it requires Spark 3.4+",
+                    sparkSession.version());
+        }
         if (v1FunctionEnabled) {
             this.v1FunctionRegistry = new PaimonV1FunctionRegistry(sparkSession);
         }
@@ -1037,9 +1046,10 @@ public class SparkCatalog extends SparkBaseCatalog
     protected org.apache.spark.sql.connector.catalog.Table loadSparkTable(
             Identifier ident, Map<String, String> extraOptions) throws NoSuchTableException {
         try {
-            org.apache.paimon.catalog.Identifier tblIdent =
-                    withBranchFromOptions(
-                            catalogName, toIdentifier(ident, catalogName), extraOptions);
+            org.apache.paimon.catalog.Identifier tblIdent = toIdentifier(ident, catalogName);
+            Map<String, String> options = getMergedOptions(catalogName, tblIdent, extraOptions);
+            // Resolve the branch before loading the table so its schema and data agree.
+            tblIdent = withBranch(tblIdent, options.remove(CoreOptions.BRANCH.key()));
             org.apache.paimon.table.Table table = catalog.getTable(tblIdent);
             String definitionKey = MATERIALIZED_TABLE_DEFINITION_QUERY.key();
             String definition = table.options().get(definitionKey);
@@ -1047,13 +1057,12 @@ public class SparkCatalog extends SparkBaseCatalog
                     && ((FileStoreTable) table).coreOptions().type() == MATERIALIZED_TABLE
                     && !StringUtils.isNullOrWhitespaceOnly(definition)) {
                 // The stored query takes precedence over session and scan options.
-                Map<String, String> viewOptions = new HashMap<>(extraOptions);
-                viewOptions.put(definitionKey, definition);
-                return new SparkMaterializedViewTable(
-                        copyWithSQLConf(
-                                (FileStoreTable) table, catalogName, tblIdent, viewOptions));
+                options.put(definitionKey, definition);
+                return new SparkMaterializedViewTable(((FileStoreTable) table).copy(options));
             }
-            table = copyWithSQLConf(table, catalogName, tblIdent, extraOptions);
+            if (!options.isEmpty()) {
+                table = table.copy(options);
+            }
             if (table instanceof FormatTable) {
                 return toSparkFormatTable(ident, (FormatTable) table);
             } else if (table instanceof IcebergTable) {

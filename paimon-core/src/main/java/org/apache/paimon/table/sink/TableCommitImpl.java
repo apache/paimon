@@ -21,6 +21,7 @@ package org.apache.paimon.table.sink;
 import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManager;
@@ -89,7 +90,7 @@ public class TableCommitImpl implements InnerTableCommit {
     private final ConsumerManager consumerManager;
     private final ExecutorService maintainExecutor;
     private final AtomicReference<Throwable> maintainError;
-    private final String tableName;
+    private final Identifier tableIdentifier;
     private final boolean forceCreatingSnapshot;
     private final int threadNum;
     private final ExecutorService fileCheckExecutor;
@@ -107,7 +108,7 @@ public class TableCommitImpl implements InnerTableCommit {
             @Nullable Duration consumerExpireTime,
             ConsumerManager consumerManager,
             ExpireExecutionMode expireExecutionMode,
-            String tableName,
+            Identifier tableIdentifier,
             boolean forceCreatingSnapshot,
             int threadNum) {
         if (partitionExpire != null) {
@@ -130,7 +131,7 @@ public class TableCommitImpl implements InnerTableCommit {
                                         Thread.currentThread().getName() + "expire-main-thread"));
         this.maintainError = new AtomicReference<>(null);
 
-        this.tableName = tableName;
+        this.tableIdentifier = tableIdentifier;
         this.forceCreatingSnapshot = forceCreatingSnapshot;
         this.threadNum = threadNum;
         this.fileCheckExecutor = FileOperationThreadPool.getExecutorService(threadNum);
@@ -210,7 +211,7 @@ public class TableCommitImpl implements InnerTableCommit {
 
     @Override
     public InnerTableCommit withMetricRegistry(MetricRegistry registry) {
-        commit.withMetrics(new CommitMetrics(registry, tableName));
+        commit.withMetrics(new CommitMetrics(registry, tableIdentifier));
         return this;
     }
 

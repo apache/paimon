@@ -25,6 +25,7 @@ from pyarrow import RecordBatch
 from pypaimon.common.file_io import FileIO
 from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser
+from pypaimon.utils.arrow_utils import zero_column_batch
 
 
 class FormatAvroReader(RecordBatchReader):
@@ -78,10 +79,16 @@ class FormatAvroReader(RecordBatchReader):
             # No more records in the file: this is the only real end-of-input.
             if records_in_batch == 0:
                 return None
-            if self._push_down_predicate is None:
+            if not self._schema:
+                batch = zero_column_batch(records_in_batch, self._schema.metadata)
+                if self._push_down_predicate is None:
+                    return batch
+                pa_batch = pa.Table.from_batches([batch])
+            elif self._push_down_predicate is None:
                 return pa.RecordBatch.from_pydict(pydict_data, self._schema)
+            else:
+                pa_batch = pa.Table.from_pydict(pydict_data, self._schema)
 
-            pa_batch = pa.Table.from_pydict(pydict_data, self._schema)
             dataset = ds.InMemoryDataset(pa_batch)
             scanner = dataset.scanner(filter=self._push_down_predicate)
             combine_chunks = scanner.to_table().combine_chunks()

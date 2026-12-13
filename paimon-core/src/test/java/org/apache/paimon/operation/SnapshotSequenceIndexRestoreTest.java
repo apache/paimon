@@ -100,32 +100,61 @@ class SnapshotSequenceIndexRestoreTest extends TableTestBase {
                         Collections.singletonMap(
                                 CoreOptions.GLOBAL_INDEX_BTREE_INDEX_COLUMNS.key(), "score"));
 
-        // Enabling an index on existing compacted data requires restoring its data-file metadata.
-        write(table, ioManager, GenericRow.of(4, 40));
+        // Write-only writers must skip PK index maintenance even when existing L1+ files lack
+        // indexes.
+        BatchWriteBuilder firstBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = firstBuilder.newWrite();
+                BatchTableCommit commit = firstBuilder.newCommit()) {
+            write.withIOManager(ioManager);
+            write.write(GenericRow.of(4, 40));
+            AbstractFileStoreWrite<?> storeWrite =
+                    (AbstractFileStoreWrite<?>) ((TableWriteImpl<?>) write).getWrite();
+            assertThat(storeWrite.writers.get(EMPTY_ROW).get(0).primaryKeyIndexMaintainer).isNull();
+            List<CommitMessage> messages = write.prepareCommit();
+            assertNoIndexChanges(messages);
+            commit.commit(messages);
+        }
+        assertThat(sourceIndexes(table)).isEmpty();
+
+        // A dedicated compaction job (write-only = false) builds the BTree index for compacted
+        // files while keeping deletion vectors intact.
+        compact(
+                table.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "false")),
+                EMPTY_ROW,
+                0,
+                ioManager,
+                false);
         List<IndexFileMeta> indexes = sourceIndexes(table);
         assertThat(indexes).isNotEmpty().allMatch(index -> "btree".equals(index.indexType()));
         assertIndexedRows(table);
         assertVisibleRows(table, 4);
 
-        BatchWriteBuilder builder = table.newBatchWriteBuilder();
-        try (BatchTableWrite write = builder.newWrite();
-                BatchTableCommit commit = builder.newCommit()) {
+        // Subsequent write-only writes must not touch or delete the indexes built by compaction.
+        BatchWriteBuilder secondBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = secondBuilder.newWrite();
+                BatchTableCommit commit = secondBuilder.newCommit()) {
             write.withIOManager(ioManager);
             write.write(GenericRow.of(5, 50));
+            AbstractFileStoreWrite<?> storeWrite =
+                    (AbstractFileStoreWrite<?>) ((TableWriteImpl<?>) write).getWrite();
+            assertThat(storeWrite.writers.get(EMPTY_ROW).get(0).primaryKeyIndexMaintainer).isNull();
             List<CommitMessage> messages = write.prepareCommit();
-            for (CommitMessage message : messages) {
-                CommitMessageImpl changes = (CommitMessageImpl) message;
-                // A restarted writer must reuse the old payloads, not rebuild or delete them.
-                assertThat(changes.newFilesIncrement().newIndexFiles()).isEmpty();
-                assertThat(changes.newFilesIncrement().deletedIndexFiles()).isEmpty();
-                assertThat(changes.compactIncrement().newIndexFiles()).isEmpty();
-                assertThat(changes.compactIncrement().deletedIndexFiles()).isEmpty();
-            }
+            assertNoIndexChanges(messages);
             commit.commit(messages);
         }
         assertThat(sourceIndexes(table)).containsExactlyInAnyOrderElementsOf(indexes);
         assertIndexedRows(table);
         assertVisibleRows(table, 5);
+    }
+
+    private void assertNoIndexChanges(List<CommitMessage> messages) {
+        for (CommitMessage message : messages) {
+            CommitMessageImpl changes = (CommitMessageImpl) message;
+            assertThat(changes.newFilesIncrement().newIndexFiles()).isEmpty();
+            assertThat(changes.newFilesIncrement().deletedIndexFiles()).isEmpty();
+            assertThat(changes.compactIncrement().newIndexFiles()).isEmpty();
+            assertThat(changes.compactIncrement().deletedIndexFiles()).isEmpty();
+        }
     }
 
     private FileStoreTable createTableWithDeletionVector(String mode) throws Exception {

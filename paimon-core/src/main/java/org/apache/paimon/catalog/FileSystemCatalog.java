@@ -164,17 +164,19 @@ public class FileSystemCatalog extends AbstractCatalog {
             @Nullable String tableUuid,
             @Nullable String commitUser,
             Options tableOptions) {
-        return TablePublicationLock.combineWithPublicationLock(
-                fileIO(),
-                getTableLocation(identifier),
-                identifier.getBranchNameOrDefault(),
-                super.createLock(identifier, tableUuid, commitUser, tableOptions));
+        return super.createLock(identifier, tableUuid, commitUser, tableOptions);
     }
 
     public <T> T runWithLock(Identifier identifier, Callable<T> callable) throws Exception {
-        try (Lock lock = createLock(identifier, null, null, new Options())) {
-            return lock.runWithLock(callable);
-        }
+        return TablePublicationLock.runWithPublicationLock(
+                fileIO(),
+                getTableLocation(identifier),
+                identifier.getBranchNameOrDefault(),
+                () -> {
+                    try (Lock lock = super.createLock(identifier, null, null, new Options())) {
+                        return lock.runWithLock(callable);
+                    }
+                });
     }
 
     private SchemaManager schemaManager(Identifier identifier) {

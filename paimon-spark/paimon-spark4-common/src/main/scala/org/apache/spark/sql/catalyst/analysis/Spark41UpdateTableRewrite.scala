@@ -67,7 +67,7 @@ object Spark41UpdateTableRewrite extends RewriteRowLevelCommand with PureAppendO
               val updateCond = cond.getOrElse(TrueLiteral)
               // `ResolveAssignments` fires later in the batch, so `u.aligned` is still false.
               // Pre-align via the same utility the postHoc V1 fallback uses.
-              val alignedAssignments = PaimonAssignmentUtils.alignUpdateAssignments(
+              val alignedAssignments = new PaimonAssignmentUtils(tbl.name()).alignUpdateAssignments(
                 r.output,
                 assignments,
                 fromStar = false,

@@ -28,6 +28,7 @@ class SpecialFields:
     SEQUENCE_NUMBER = DataField(2147483646, "_SEQUENCE_NUMBER", AtomicType("BIGINT", nullable=False))
     VALUE_KIND = DataField(2147483645, "_VALUE_KIND", AtomicType("TINYINT", nullable=False))
     ROW_ID = DataField(2147483642, "_ROW_ID", AtomicType("BIGINT", nullable=False))
+    SPARSE_UPDATE = DataField(2147483641, "_SPARSE_UPDATE", AtomicType("BYTES", nullable=False))
 
     SYSTEM_FIELD_NAMES = {
         '_SEQUENCE_NUMBER',

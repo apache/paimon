@@ -90,6 +90,7 @@ class _Harness(KeyValueDataWriter):
             options=self.options, table_schema=SimpleNamespace(primary_keys=['id']))
         self.trimmed_primary_keys = ['id']
         self._merge_function = merge_function
+        self._sparse_value_schema = None
         # Large enough that ``_check_and_roll_if_needed`` does not
         # trigger on its own in tests that don't care about rolling.
         self.target_file_size = target_file_size

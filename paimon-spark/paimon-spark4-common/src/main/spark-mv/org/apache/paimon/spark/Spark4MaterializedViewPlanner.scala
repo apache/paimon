@@ -23,7 +23,7 @@ import org.apache.paimon.table.FileStoreTable
 import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, Resolver, UnresolvedFunction, UnresolvedGenerator, UnresolvedHaving, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTVFAliases}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, BaseGroupingSets, Exists, Expression, Generator, InSubquery, LateralSubquery, ListQuery, Not, OuterReference, SubqueryExpression, UnresolvedWindowExpression, WindowExpression}
-import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, ReplaceExpressions}
+import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullOutGroupingExpressions, ReplaceExpressions}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter, Generate, GlobalLimit, Join, LateralJoin, LocalLimit, LogicalPlan, OneRowRelation, Pivot, Project, SetOperation, Sort, SubqueryAlias, Union, Unpivot, UnresolvedWith, WithCTE, WithWindowDefinition}
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, TableCatalog}
@@ -92,7 +92,7 @@ final class Spark4MaterializedViewPlanner extends SparkMaterializedViewPlanner {
     }
     if (!compound) {
       val (plan, sources) = SparkMaterializedView.analyzeSimple(spark, catalog, namespace, parsed)
-      return (plan.transformUp(useMaterializedBackingTable), sources)
+      return (PullOutGroupingExpressions(plan.transformUp(useMaterializedBackingTable)), sources)
     }
     val session = spark.sessionState
     val resolver = session.conf.resolver
@@ -163,20 +163,30 @@ final class Spark4MaterializedViewPlanner extends SparkMaterializedViewPlanner {
       case node =>
         SparkMaterializedView.validateExpressions(node.expressions, predicateSubqueries(node))
     }
-    (normalized, sources.filter(used.contains))
+    (PullOutGroupingExpressions(normalized), sources.filter(used.contains))
   }
 
   override def preferIncrementalQuery(plan: LogicalPlan): Boolean =
     SparkMaterializedQueryRefresh.preferIncrementalQuery(plan) ||
       SparkMaterializedIntermediateRefresh.supportsDistinctCount(plan)
 
+  override def withAggregateState(plan: LogicalPlan): LogicalPlan = plan match {
+    case aggregate: Aggregate => SparkGroupedAggregateRefresh.withAverageState(aggregate)
+    case _ => plan
+  }
+
   override def bind(
       spark: SparkSession,
       plan: LogicalPlan,
       catalog: StagingTableCatalog,
       identifier: Identifier,
-      creating: Boolean): FileStoreTable => Unit =
-    SparkMaterializedIntermediateRefresh.bind(spark, plan, catalog, identifier, creating)
+      creating: Boolean): FileStoreTable => Unit = {
+    if (SparkMaterializedView.hasOrdinaryAppendSource(plan)) {
+      SparkMaterializedQueryRefresh.bind(spark, plan)
+    } else {
+      SparkMaterializedIntermediateRefresh.bind(spark, plan, catalog, identifier, creating)
+    }
+  }
 
   private def lowerLateralGenerators(plan: LogicalPlan): LogicalPlan =
     plan.transformUpWithSubqueries {

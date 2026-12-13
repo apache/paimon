@@ -131,15 +131,13 @@ public class SchemaManagerTest {
 
     @AfterEach
     public void afterEach() {
-        // assert no temp file
+        // assert no temp file in schema directory
         File schema = new File(tempDir.toFile(), "schema");
         if (schema.exists()) {
             String[] versions = schema.list();
             assertThat(versions).isNotNull();
             for (String version : versions) {
-                if (version.startsWith(".")) {
-                    assertThat(version).isEqualTo(".publication.lock");
-                }
+                assertThat(version).doesNotStartWith(".");
             }
         }
     }
@@ -865,6 +863,26 @@ public class SchemaManagerTest {
         assertThat(latest.get().options())
                 .doesNotContainKey("fields.metrics.map.storage-layout")
                 .containsEntry("fields.renamed_metrics.map.storage-layout", "shared-shredding");
+    }
+
+    @Test
+    public void testRenameAppendColumnWithUnusedSequenceGroupDeleteOption() throws Exception {
+        String deleteGroupKey = CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP.key();
+        Schema appendSchema =
+                Schema.newBuilder()
+                        .column("ts", DataTypes.INT())
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.MERGE_ENGINE.key(), "partial-update")
+                        .option(deleteGroupKey, "ts")
+                        .build();
+        retryArtificialException(() -> manager.createTable(appendSchema));
+
+        TableSchema renamed =
+                retryArtificialException(
+                        () -> manager.commitChanges(SchemaChange.renameColumn("ts", "a,b")));
+
+        assertThat(renamed.fieldNames()).containsExactly("a,b");
+        assertThat(renamed.options()).containsEntry(deleteGroupKey, "ts");
     }
 
     @ParameterizedTest

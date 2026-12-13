@@ -64,16 +64,16 @@ from pypaimon.multimodal.lerobot.dataset import (
     _stack_visual_windows,
     _torch_row,
 )
-from pypaimon.multimodal.lerobot.api import _create_target_table
+from pypaimon.multimodal.lerobot.api import _create_target_table, _plan_target_table
 from pypaimon.multimodal.lerobot.metadata import (
     _append_arrow_tables,
     _companion_identifier,
     _dataset_fps,
     _episode_task_indices,
     _integer,
+    _json_value,
     _load_dataset_metadata,
     _managed_table_options,
-    _metadata_table,
     _subtask_indices,
     _validated_episode_tables,
 )
@@ -1613,6 +1613,22 @@ class LeRobotValidationTest(unittest.TestCase):
         dataset.close()
         self.assertTrue(reader.closed)
 
+        for source_features in ({}, {"features": {"timestamp": {"shape": [1]}}}):
+            with self.subTest(source_features=source_features):
+                source_info = {"fps": 10, "total_episodes": 1, "total_frames": 3,
+                               **source_features}
+                source_metadata = dict(
+                    metadata,
+                    datasets=[{"id": "01900000-0000-7000-8000-000000000000",
+                               "info_json": json.dumps(source_info)}],
+                    episodes=[dict(metadata["episodes"][0], dataset_index=0)],
+                )
+                legacy_reader = Reader(source_metadata, tolerance_s=0)
+                try:
+                    self.assertEqual(float(np.float32(0.1)), legacy_reader[1]["timestamp"].item())
+                finally:
+                    legacy_reader.close()
+
     def test_dataset_does_not_proxy_pickle_protocol(self):
         dataset = pmm.PaimonLeRobotDataset(_PickleDatasetReader(7))
         with self.assertRaises(AttributeError):
@@ -1628,13 +1644,7 @@ class LeRobotValidationTest(unittest.TestCase):
             "count": 2 ** 64,
             "custom": {"labels": ["pick", None], "enabled": True},
         }
-        table = _metadata_table(values)
-        self.assertEqual(pa.schema([("key", pa.string()), ("value", pa.string())]),
-                         table.schema)
-        self.assertEqual(values, {
-            row["key"]: json.loads(row["value"])
-            for row in table.to_pylist()
-        })
+        self.assertEqual(values, _json_value(values))
 
     def test_invalid_training_tag_fails_before_catalog_access(self):
         for tag_name in (None, 1, "", " ", "a/b", "a\\b", "a\x00b"):
@@ -2852,26 +2862,24 @@ class LeRobotValidationTest(unittest.TestCase):
                 "warehouse": str(temp_dir / "warehouse"),
             })
             schema = _schema_from_info(info)
-            metadata = {"stats_table": None, "subtasks_table": None}
 
             with self.assertRaisesRegex(ValueError, "do not match"):
-                _create_target_table(
+                _plan_target_table(
                     connection,
                     "conflict",
                     schema,
                     options={"video-frame-field": "camera_a"},
-                    metadata=metadata,
                     video_fields=("camera_a", "camera_b"),
                 )
 
-            table = _create_target_table(
+            identifier, table_schema = _plan_target_table(
                 connection,
                 "reordered",
                 schema,
                 options={"video-frame-field": "camera_b,camera_a"},
-                metadata=metadata,
                 video_fields=("camera_a", "camera_b"),
             )
+            table = _create_target_table(connection, identifier, table_schema)
             self.assertEqual(
                 {"camera_a", "camera_b"},
                 table.raw_table.options.video_frame_fields(),
@@ -2893,12 +2901,11 @@ class LeRobotValidationTest(unittest.TestCase):
                 "warehouse": str(temp_dir / "warehouse"),
             })
             with self.assertRaisesRegex(ValueError, "bucket-unaware"):
-                _create_target_table(
+                _plan_target_table(
                     connection,
                     "bucketed",
                     schema,
                     options={"bucket": "1"},
-                    metadata={"stats_table": None, "subtasks_table": None},
                     video_fields=("camera",),
                 )
         finally:
@@ -3027,8 +3034,7 @@ class LeRobotValidationTest(unittest.TestCase):
         import pandas as pd
 
         info = {"features": {"subtask_index": {}}}
-        with self.assertRaisesRegex(ValueError, "subtasks.parquet is missing"):
-            _subtask_indices(None, info)
+        self.assertIsNone(_subtask_indices(None, info))
         reordered = pa.Table.from_pandas(pd.DataFrame(
             {"subtask_index": [1, 0]},
             index=pd.Index(["reach", "grasp"], name="instruction"),
@@ -3105,10 +3111,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 b"\xff",
                 metadata["tasks_table"].column("native_bytes")[0].as_py(),
             )
-            stored_stats = {
-                row["key"]: json.loads(row["value"])
-                for row in metadata["stats_table"].to_pylist()
-            }
+            stored_stats = metadata["stats"]
             self.assertTrue(np.isnan(stored_stats["mean"]))
             self.assertTrue(np.isinf(stored_stats["max"]))
         finally:
@@ -4207,15 +4210,16 @@ class LeRobotImportTest(unittest.TestCase):
 
     def test_hub_metadata_accepts_installed_lerobot_info(self):
         from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
-        from pypaimon.multimodal.lerobot.source import _load_hub_info
+        from pypaimon.multimodal.lerobot.source import _load_hub_metadata
 
         metadata = LeRobotDatasetMetadata(
             repo_id="pypaimon/local-image-test", root=self.image_source)
         with patch("lerobot.datasets.lerobot_dataset.LeRobotDatasetMetadata",
                    return_value=metadata):
-            info = _load_hub_info(_LeRobotSource(
+            cached, info = _load_hub_metadata(_LeRobotSource(
                 path="pypaimon/local-image-test", root=None,
                 repo_id="pypaimon/local-image-test"))
+        self.assertIs(cached, metadata)
         self.assertIsInstance(info, dict)
         self.assertEqual(info["total_frames"], 5)
         self.assertEqual(info["total_episodes"], 2)

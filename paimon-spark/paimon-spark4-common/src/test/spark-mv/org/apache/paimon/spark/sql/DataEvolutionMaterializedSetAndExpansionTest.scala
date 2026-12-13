@@ -184,10 +184,10 @@ class DataEvolutionMaterializedSetAndExpansionTest extends DataEvolutionMaterial
     }
   }
 
-  test("reject partition declarations on materialized views") {
+  test("reject partition transforms on materialized views") {
     intercept[PaimonParseException] {
       spark.sessionState.sqlParser.parsePlan(
-        "CREATE MATERIALIZED VIEW pose_mv PARTITIONED BY (p) AS SELECT p, id FROM events")
+        "CREATE MATERIALIZED VIEW pose_mv PARTITIONED BY (days(p)) AS SELECT p, id FROM events")
     }
   }
 

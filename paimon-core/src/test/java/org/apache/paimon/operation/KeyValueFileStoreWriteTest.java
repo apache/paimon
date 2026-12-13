@@ -50,8 +50,12 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 /** Tests for {@link KeyValueFileStoreWrite}. */
 public class KeyValueFileStoreWriteTest {
@@ -141,6 +145,38 @@ public class KeyValueFileStoreWriteTest {
             write.withWriteRestore(restore);
             write.write(gen.getPartition(row), 1, row);
             verifyNoInteractions(restore);
+        } finally {
+            write.close();
+        }
+    }
+
+    @Test
+    public void testSnapshotSequenceNumberInitSkipsPrimaryKeyIndexDataFileScan() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.WRITE_ONLY.key(), "true");
+        options.put(CoreOptions.WRITE_SEQUENCE_NUMBER_INIT_MODE.key(), "snapshot");
+        options.put(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
+        options.put(CoreOptions.GLOBAL_INDEX_BTREE_INDEX_COLUMNS.key(), "itemId");
+        TestFileStore store = createStoreWithOptions(options);
+        TestKeyValueGenerator gen = new TestKeyValueGenerator();
+        KeyValue row = gen.nextInsert("20201110", 10, 1L, new int[] {1, 1}, "first");
+        store.commitData(Collections.singletonList(row), gen::getPartition, kv -> 1);
+
+        WriteRestore restore = mock(WriteRestore.class);
+        when(restore.restoreFiles(
+                        any(),
+                        anyInt(),
+                        any(Boolean.class),
+                        any(Boolean.class),
+                        any(Boolean.class),
+                        any(Boolean.class)))
+                .thenReturn(RestoreFiles.empty());
+        KeyValueFileStoreWrite write = (KeyValueFileStoreWrite) store.newWrite();
+        try {
+            write.withIOManager(ioManager);
+            write.withWriteRestore(restore);
+            write.write(gen.getPartition(row), 1, row);
+            verify(restore).restoreFiles(gen.getPartition(row), 1, false, true, false, false);
         } finally {
             write.close();
         }

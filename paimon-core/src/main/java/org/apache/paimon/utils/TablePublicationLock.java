@@ -87,7 +87,7 @@ public final class TablePublicationLock {
 
     private static Path resolveLocalLockPath(LocalFileIO fileIO, Path tablePath, String branch) {
         Path lockPath =
-                new Path(BranchManager.branchPath(tablePath, branch) + "/schema/.publication.lock");
+                new Path(BranchManager.branchPath(tablePath, branch) + "/.publication.lock");
         return new Path("file:" + fileIO.toFile(lockPath).getAbsolutePath());
     }
 

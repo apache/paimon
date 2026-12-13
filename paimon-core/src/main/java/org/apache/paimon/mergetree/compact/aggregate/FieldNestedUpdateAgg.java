@@ -35,6 +35,7 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -162,8 +163,15 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
                 if (retract.isNullAt(i)) {
                     continue;
                 }
+                // Rows are appended without a nested key, so one retracted row removes one copy.
                 InternalRow retractRow = retract.getRow(i, nestedFields);
-                rows.removeIf(next -> elementEqualiser.equals(next, retractRow));
+                Iterator<InternalRow> it = rows.iterator();
+                while (it.hasNext()) {
+                    if (elementEqualiser.equals(it.next(), retractRow)) {
+                        it.remove();
+                        break;
+                    }
+                }
             }
             return new GenericArray(rows.toArray());
         } else {

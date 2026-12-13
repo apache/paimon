@@ -223,13 +223,6 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         return identifier().getFullName();
     }
 
-    public Identifier identifier() {
-        Identifier identifier = catalogEnvironment.identifier();
-        return identifier == null
-                ? SchemaManager.identifierFromPath(location().toString(), true, currentBranch())
-                : identifier;
-    }
-
     @Override
     public String uuid() {
         if (catalogEnvironment.uuid() != null) {
@@ -241,7 +234,11 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     @Override
     public Optional<Statistics> statistics() {
-        Snapshot snapshot = TimeTravelUtil.tryTravelOrLatest(this);
+        return statistics(TimeTravelUtil.tryTravelOrLatest(this));
+    }
+
+    @Override
+    public Optional<Statistics> statistics(@Nullable Snapshot snapshot) {
         if (snapshot != null) {
             String file = snapshot.statistics();
             if (file == null) {
@@ -332,7 +329,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                 splitGenerator(),
                 nonPartitionFilterConsumer(),
                 store().pathFactory(),
-                name(),
+                identifier(),
                 store().newIndexFileHandler(),
                 dvmetaCache);
     }
@@ -648,7 +645,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                 options.writeOnly() ? null : CoreOptions.fromMap(options()).consumerExpireTime(),
                 new ConsumerManager(fileIO, path, snapshotManager().branch()),
                 options.snapshotExpireExecutionMode(),
-                name(),
+                identifier(),
                 options.forceCreatingSnapshot(),
                 options.fileOperationThreadNum());
     }

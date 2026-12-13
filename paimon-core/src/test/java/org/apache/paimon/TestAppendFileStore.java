@@ -18,6 +18,7 @@
 
 package org.apache.paimon;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
 import org.apache.paimon.deletionvectors.append.AppendDeleteFileMaintainer;
@@ -83,7 +84,7 @@ public class TestAppendFileStore extends AppendOnlyFileStore {
                 partitionType,
                 bucketType,
                 rowType,
-                tableName,
+                Identifier.create(Identifier.UNKNOWN_DATABASE, tableName),
                 CatalogEnvironment.empty());
 
         this.fileIO = fileIO;

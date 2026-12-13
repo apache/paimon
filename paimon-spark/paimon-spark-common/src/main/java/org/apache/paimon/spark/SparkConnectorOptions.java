@@ -88,6 +88,15 @@ public class SparkConnectorOptions {
                                     + "If true, also allow lossy type changes between compatible types "
                                     + "(e.g. BIGINT -> INT, STRING -> DATE).");
 
+    public static final ConfigOption<Integer> SINK_PARALLELISM =
+            key("sink.parallelism")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Defines a custom parallelism for the sink. "
+                                    + "By default, if this option is not defined, the planner will derive the parallelism "
+                                    + "for each statement individually by also considering the global configuration.");
+
     public static final ConfigOption<Boolean> USE_V2_WRITE =
             key("write.use-v2-write")
                     .booleanType()

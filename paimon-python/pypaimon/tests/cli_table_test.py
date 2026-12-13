@@ -168,27 +168,6 @@ class CliTableTest(unittest.TestCase):
                 f.write(JSON.to_json(schema))
         return identifier, table
 
-    def _diverge_partition_layout_schema(self, identifier, updates):
-        table = self.catalog.get_table(identifier)
-        current = table.schema_manager.latest()
-        options = dict(current.options)
-        for key, value in updates.items():
-            if value is None:
-                options.pop(key, None)
-            else:
-                options[key] = value
-        diverged = TableSchema(
-            current.version,
-            current.id + 1,
-            current.fields,
-            current.highest_field_id,
-            current.partition_keys,
-            current.primary_keys,
-            options,
-            current.comment,
-            current.time_millis)
-        self.assertTrue(table.schema_manager.commit(diverged, current.options))
-
     def _create_manifest_table(self, primary_keys=None, options=None, suffix='manifests'):
         """Write real Avro metadata without creating the referenced data files."""
         identifier, table = self._create_snapshot_table(
@@ -283,6 +262,21 @@ class CliTableTest(unittest.TestCase):
         finally:
             writer.close()
             commit.close()
+
+    def _diverge_partition_layout_schema(self, identifier, options):
+        table = self.catalog.get_table(identifier)
+        current = table.schema_manager.latest()
+        diverged = TableSchema(
+            current.version,
+            current.id + 1,
+            current.fields,
+            current.highest_field_id,
+            current.partition_keys,
+            current.primary_keys,
+            options,
+            current.comment,
+            current.time_millis)
+        self.assertTrue(table.schema_manager.commit(diverged, current.options))
 
     def test_cli_table_read_explain_snapshot_schema(self):
         from pypaimon.schema.data_types import AtomicType
@@ -393,48 +387,43 @@ class CliTableTest(unittest.TestCase):
                 self.assertEqual(len(expected), plan['file_count'])
 
     def test_cli_table_read_explain_snapshot_partition_paths(self):
-        # These options name existing partition directories, so each layout is fixed at create
-        # time. Reading a snapshot must use that layout, and a catalog override cannot move the
-        # files onto a different directory name.
-        for suffix, pt, options, name, option, override in (
-                ('null-default', pa.scalar(None, pa.string()), None, '__DEFAULT_PARTITION__',
-                 'partition.default-name', 'EMPTY'),
-                ('null-named', pa.scalar(None, pa.string()), {'partition.default-name': 'EMPTY'},
-                 'EMPTY', 'partition.default-name', None),
-                ('date-legacy', pa.scalar(date(1970, 1, 2), pa.date32()), None, '1',
-                 'partition.legacy-name', 'false'),
-                ('date-cast', pa.scalar(date(1970, 1, 2), pa.date32()),
-                 {'partition.legacy-name': 'false'}, '1970-01-02', 'partition.legacy-name', None)):
+        from contextlib import closing
+
+        for suffix, pt, option, value, names in (
+                ('null', pa.scalar(None, pa.string()), 'partition.default-name', 'EMPTY',
+                 ('__DEFAULT_PARTITION__', 'EMPTY')),
+                ('date', pa.scalar(date(1970, 1, 2), pa.date32()), 'partition.legacy-name', 'false',
+                 ('1', '1970-01-02'))):
             identifier = 'test_db.snapshot_partition_' + suffix
             schema = pa.schema([('id', pa.int64()), ('pt', pt.type)])
-            self.catalog.create_table(
-                identifier,
-                Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options=options),
-                False)
+            self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, partition_keys=['pt']), False)
             self._append_table_row(identifier, id=1, pt=pt)
             table = self.catalog.get_table(identifier)
+            diverged_options = dict(table.table_schema.options)
+            diverged_options[option] = value
+            self._diverge_partition_layout_schema(identifier, diverged_options)
+            table = self.catalog.get_table(identifier)
+            # Replace the old data so each snapshot uses a single partition layout.
+            with closing(table.new_batch_write_builder().new_commit()) as commit:
+                commit.truncate_table()
+            self._append_table_row(identifier, id=2, pt=pt)
 
-            with self.subTest(option=option, name=name):
-                args = (identifier, '--snapshot-id', '1')
-                plan = self._run_table_command_success('explain', *args, '--verbose')
-                planned = [Path(line.split('file: ', 1)[1]) for line in plan.splitlines()
-                           if line.lstrip().startswith('file: ')]
-                path = next((Path(table.table_path) / ('pt=' + name)).rglob('*.parquet'))
-                self.assertEqual([path], planned)
-                read_args = ('read', *args, '-s', 'id', '-f', 'json')
-                rows = json.loads(self._run_table_command_success(*read_args))
-                self.assertEqual([{'id': 1}], rows)
+            for snapshot_id, row_id, name, override in ((1, 1, names[0], value), (3, 2, names[1], None)):
+                with self.subTest(option=option, snapshot=snapshot_id):
+                    args = (identifier, '--snapshot-id', str(snapshot_id))
+                    plan = self._run_table_command_success('explain', *args, '--verbose')
+                    planned = [Path(line.split('file: ', 1)[1]) for line in plan.splitlines()
+                               if line.lstrip().startswith('file: ')]
+                    path = next((Path(table.table_path) / ('pt=' + name)).rglob('*.parquet'))
+                    self.assertEqual([path], planned)
+                    read_args = ('read', *args, '-s', 'id', '-f', 'json')
+                    rows = json.loads(self._run_table_command_success(*read_args))
+                    self.assertEqual([{'id': row_id}], rows)
 
-                # Diverged on-disk schema history must not rewrite paths for snapshot 1.
-                diverged = {}
-                if override is not None:
-                    diverged[option] = override
-                elif option in self.catalog.get_table(identifier).table_schema.options:
-                    diverged[option] = None
-                if diverged:
-                    self._diverge_partition_layout_schema(identifier, diverged)
-                    self.catalog.get_table(identifier)
-                self.assertEqual(rows, json.loads(self._run_table_command_success(*read_args)))
+                    # A catalog override cannot move files already written with the old layout.
+                    view = table.copy_without_time_travel({option: override})
+                    with patch.object(type(self.catalog), 'get_table', return_value=view):
+                        self.assertEqual(rows, json.loads(self._run_table_command_success(*read_args)))
 
     def test_cli_table_read_explain_snapshot_branch_and_selectors(self):
         from pypaimon.schema.schema_change import SchemaChange
@@ -1305,6 +1294,179 @@ class CliTableTest(unittest.TestCase):
                 out, err, code = self._run_table_command('list-files', *args)
                 self.assertEqual(('', 1), (out, code))
                 self.assertIn(message, err)
+
+    def test_cli_table_list_indexes(self):
+        from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
+        from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
+        from pypaimon.index.index_file_meta import IndexFileMeta
+        from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        from pypaimon.schema.data_types import AtomicType
+        from pypaimon.schema.schema_change import SchemaChange
+
+        identifier, table = self._create_snapshot_table(snapshots=[self._snapshot(1), self._snapshot(2)])
+        self.catalog.alter_table(identifier, [SchemaChange.add_column('region', AtomicType('STRING'))])
+        manifest = IndexManifestFile(table)
+        dv = DeletionVectorMeta('data.parquet', 4, 12, None)
+        counted_dv = DeletionVectorMeta('other.parquet', 16, 12, 3)
+        start = 9007199254740993
+        global_index = IndexManifestEntry(0, GenericRow([], []), 0, IndexFileMeta(
+            'btree', 'btree-1', 25, 2, global_index_meta=GlobalIndexMeta(start, start + 1, 0)))
+        multi_field_index = replace(global_index, index_file=IndexFileMeta(
+            'btree', 'btree-2', 25, 2, global_index_meta=GlobalIndexMeta(start, start + 1, 1, extra_field_ids=[0])))
+        hash_index = replace(global_index, index_file=IndexFileMeta('HASH', 'hash-1', 12, 3))
+        dv_index = replace(global_index, index_file=IndexFileMeta(
+            'DELETION_VECTORS', 'dv-1', 28, 2,
+            dv_ranges={dv.data_file_name: dv, counted_dv.data_file_name: counted_dv}))
+        manager = table.snapshot_manager()
+        for snapshot_id, schema_id, entries in (
+                (1, 0, [global_index]), (2, 1, [hash_index, dv_index, multi_field_index])):
+            snapshot = self._snapshot(snapshot_id, schema_id=schema_id, index_manifest=manifest.write(entries))
+            table.file_io.overwrite_file_utf8(manager.get_snapshot_path(snapshot_id), JSON.to_json(snapshot))
+
+        with patch.object(SnapshotManager, 'get_latest_snapshot',
+                          side_effect=[manager.get_latest_snapshot(), AssertionError('resolved twice')]):
+            result = json.loads(self._run_table_command_success('list-indexes', identifier, '-f', 'json'))
+        self.assertEqual((identifier, 2), (result['table'], result['snapshot_id']))
+        hash_row, dv_row, global_row = result['indexes']
+        self.assertEqual([2, 2, 2], [row['snapshot_id'] for row in result['indexes']])
+        self.assertEqual((1, 'region,id'), (global_row['index_field_id'], global_row['index_field_name']))
+        self.assertEqual(dict(snapshot_id=2, partition='{}', bucket=0, index_type='HASH', file_name='hash-1',
+                              file_size=12, row_count=3, dv_ranges=None, row_range_start=None, row_range_end=None,
+                              index_field_id=None, index_field_name=None), hash_row)
+        self.assertCountEqual([{'f0': 'data.parquet', 'f1': 4, 'f2': 12, '_CARDINALITY': None},
+                               {'f0': 'other.parquet', 'f1': 16, 'f2': 12, '_CARDINALITY': 3}], dv_row['dv_ranges'])
+        limited = json.loads(self._run_table_command_success('list-indexes', identifier, '-l', '1', '-f', 'json'))
+        self.assertEqual([hash_row], limited['indexes'])
+
+        self.catalog.alter_table(identifier, [SchemaChange.rename_column('id', 'new_id')])
+        for selector in (('--snapshot-id', '2'), ()):
+            with self.subTest(selector=selector):
+                after_rename = json.loads(self._run_table_command_success('list-indexes', identifier, *selector,
+                                                                          '-f', 'json'))
+                self.assertEqual(result, after_rename)
+        with patch.object(SnapshotManager, 'get_latest_snapshot', side_effect=AssertionError('latest lookup')):
+            history = json.loads(self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '1',
+                                                                 '--format', 'json'))
+        self.assertEqual(1, history['snapshot_id'])
+        self.assertEqual([dict(hash_row, snapshot_id=1, index_type='btree', file_name='btree-1', file_size=25,
+                               row_count=2, row_range_start=start, row_range_end=start + 1, index_field_id=0,
+                               index_field_name='id')], history['indexes'])
+        output = self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '1')
+        header, line = output.splitlines()
+        self.assertEqual(list(history['indexes'][0]), header.split())
+        self.assertEqual(('snapshot_id', '1'), (header.split()[0], line.split()[0]))
+        self.assertIn(str(start), output)
+
+    def test_cli_table_list_file_key_ranges(self):
+        identifier, table, entry = self._create_manifest_table(primary_keys=['id'], options={'bucket': '1'})
+        replacement = replace(entry, file=replace(entry.file, file_name='data-new.parquet'))
+        additional = replace(entry, file=replace(entry.file, file_name='data-other.parquet'))
+        ManifestFileManager(table).write('manifest-delta', [replace(entry, kind=1), replacement, additional])
+        snapshot = table.snapshot_manager().get_latest_snapshot()
+        with patch.object(SnapshotManager, 'get_latest_snapshot',
+                          side_effect=[snapshot, AssertionError('resolved twice')]):
+            latest = json.loads(self._run_table_command_success('list-file-key-ranges', identifier, '-f', 'json'))
+        self.assertEqual((identifier, 2), (latest['table'], latest['snapshot_id']))
+        self.assertEqual([2, 2], [row['snapshot_id'] for row in latest['file_key_ranges']])
+        self.assertEqual(['data-new.parquet', 'data-other.parquet'],
+                         [os.path.basename(row['file_path']) for row in latest['file_key_ranges']])
+        limited = json.loads(self._run_table_command_success('list-file-key-ranges', identifier, '--limit', '1',
+                                                             '--format', 'json'))
+        self.assertEqual(latest['file_key_ranges'][:1], limited['file_key_ranges'])
+        with patch.object(SnapshotManager, 'get_latest_snapshot', side_effect=AssertionError('latest lookup')):
+            history = json.loads(self._run_table_command_success(
+                'list-file-key-ranges', identifier, '--snapshot-id', '1', '-f', 'json'))
+        self.assertEqual(1, history['snapshot_id'])
+        path = table.table_path.rstrip('/') + '/bucket-0/data-test.parquet'
+        self.assertEqual([dict(snapshot_id=1, partition='{}', bucket=0, file_path=path, file_format='parquet',
+                               schema_id=0, level=0, record_count=2, file_size_in_bytes=1024,
+                               min_key='[7]', max_key='[7]', first_row_id=None)], history['file_key_ranges'])
+
+        identifier, table, entry = self._create_manifest_table(options={'row-tracking.enabled': 'true'}, suffix='rows')
+        start = 9007199254740993
+        tracked = replace(entry, file=replace(entry.file, first_row_id=start))
+        ManifestFileManager(table).write('manifest-base', [tracked])
+        result = json.loads(self._run_table_command_success('list-file-key-ranges', identifier, '--snapshot-id', '1',
+                                                            '-f', 'json'))
+        row, = result['file_key_ranges']
+        self.assertEqual((None, None, start), (row['min_key'], row['max_key'], row['first_row_id']))
+        output = self._run_table_command_success('list-file-key-ranges', identifier, '--snapshot-id', '1')
+        header, line = output.splitlines()
+        self.assertEqual(list(row), header.split())
+        self.assertEqual(('snapshot_id', '1'), (header.split()[0], line.split()[0]))
+        self.assertIn(str(start), output)
+
+    def test_cli_table_list_file_key_ranges_snapshot_partition_path(self):
+        identifier = 'test_db.file_key_ranges_snapshot_partition'
+        schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])
+        self.catalog.create_table(
+            identifier,
+            Schema.from_pyarrow_schema(
+                schema, partition_keys=['pt'], options={'partition.default-name': 'EMPTY'}),
+            False)
+        self._append_table_row(identifier, id=1, pt=pa.scalar(None, pa.string()))
+        table_path = Path(self.catalog.get_table(identifier).table_path)
+        data_file, = (table_path / 'pt=EMPTY').rglob('*.parquet')
+
+        diverged = dict(self.catalog.get_table(identifier).table_schema.options)
+        diverged['partition.default-name'] = '__DEFAULT_PARTITION__'
+        self._diverge_partition_layout_schema(identifier, diverged)
+
+        for selector in (('--snapshot-id', '1'), ()):
+            with self.subTest(selector=selector):
+                result = json.loads(self._run_table_command_success('list-file-key-ranges', identifier, *selector,
+                                                                    '-f', 'json'))
+                self.assertEqual(1, result['snapshot_id'])
+                row, = result['file_key_ranges']
+                self.assertEqual(data_file, Path(row['file_path']))
+
+    def test_cli_table_index_inspection_empty_and_invalid_arguments(self):
+        identifier, _ = self._create_snapshot_table(snapshots=[])
+        for command, key in (('list-indexes', 'indexes'), ('list-file-key-ranges', 'file_key_ranges')):
+            with self.subTest(command=command):
+                with patch.object(SnapshotManager, 'get_latest_snapshot', side_effect=[None, AssertionError()]):
+                    result = json.loads(self._run_table_command_success(command, identifier, '-f', 'json'))
+                self.assertEqual({'table': identifier, 'snapshot_id': None, key: []}, result)
+                self.assertEqual(f"No {key.replace('_', ' ')} found for table '{identifier}' (snapshot -).\n",
+                                 self._run_table_command_success(command, identifier))
+                for options, code, message in ((['--snapshot-id', '99'], 1, 'Snapshot 99 not found'),
+                                               (['--snapshot-id', '0'], 2, 'positive integer'),
+                                               (['--limit', '-1'], 2, 'positive integer')):
+                    out, err, actual_code = self._run_table_command(command, identifier, *options)
+                    self.assertEqual(('', code), (out, actual_code))
+                    self.assertIn(message, err)
+
+    def test_cli_table_index_inspection_metadata_errors(self):
+        snapshots = [self._snapshot(1), self._snapshot(2, index_manifest='missing-index-manifest')]
+        identifier, table = self._create_snapshot_table(snapshots=snapshots)
+        history = json.loads(self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '1',
+                                                             '-f', 'json'))
+        self.assertEqual(dict(table=identifier, snapshot_id=1, indexes=[]), history)
+        self.assertEqual(f"No indexes found for table '{identifier}' (snapshot 1).\n",
+                         self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '1'))
+        for command, missing in (('list-indexes', 'missing-index-manifest'), ('list-file-key-ranges', 'base-2')):
+            for target, message in ((identifier, missing), (identifier + '$snapshots', 'expected a FileStoreTable')):
+                with self.subTest(command=command, table=target):
+                    out, err, code = self._run_table_command(command, target)
+                    self.assertEqual(('', 1), (out, code))
+                    self.assertIn(message, err)
+        table.file_io.overwrite_file_utf8(table.table_path + '/manifest/missing-index-manifest', 'broken')
+        out, err, code = self._run_table_command('list-indexes', identifier, '-f', 'json')
+        self.assertEqual(('', 1), (out, code))
+        self.assertIn('missing-index-manifest', err)
+
+        identifier, table = self._create_snapshot_table(snapshots=[self._snapshot(1)], suffix='protected',
+                                                        options={'query-auth.enabled': 'true'})
+        result = json.loads(self._run_table_command_success('list-indexes', identifier, '-f', 'json'))
+        self.assertEqual([], result['indexes'])
+        with patch.object(type(table), 'snapshot_manager', side_effect=AssertionError('snapshot accessed')) as manager:
+            for selector in ((), ('--snapshot-id', '1')):
+                with self.subTest(selector=selector):
+                    out, err, code = self._run_table_command('list-file-key-ranges', identifier, *selector)
+                    self.assertEqual(('', 1), (out, code))
+                    self.assertIn('query-auth', err)
+            manager.assert_not_called()
 
     def test_cli_table_file_rejects_query_auth(self):
         identifier, _ = self._create_snapshot_table(snapshots=[], options={'query-auth.enabled': 'true'})
@@ -2939,6 +3101,76 @@ class CliTableTest(unittest.TestCase):
                     main()
                 # argparse rejects the missing mutually-exclusive group.
                 self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_cli_table_invalid_identifiers(self):
+        """All table commands reject malformed database.table identifiers consistently."""
+        invalid_identifiers = (
+            'db',
+            '.t',
+            'db.',
+            ' .t',
+            'db. ',
+            'db.t.extra',
+            'test_db. $snapshots',
+            'test_db.$snapshots',
+            'test_db.users$',
+            'test_db.users$branch_',
+            'test_db.users$ ',
+            'test_db.users$branch_ ',
+            'test_db.` `',
+            'test_db.``',
+            '` `.t',
+            '``.t',
+            'test_db.` `$snapshots',
+            'test_db.`unclosed',
+            '`a`.`b`.`c`',
+            'test_db.`a`.',
+        )
+        commands = (
+            lambda ident: ('read', ident),
+            lambda ident: ('explain', ident),
+            lambda ident: ('get', ident),
+            lambda ident: ('list-schemas', ident),
+            lambda ident: ('snapshot', ident),
+            lambda ident: ('list-snapshots', ident),
+            lambda ident: ('list-manifests', ident),
+            lambda ident: ('list-files', ident),
+            lambda ident: ('rollback', ident, '--snapshot-id', '1'),
+            lambda ident: ('create', ident, '--schema', 'schema.json'),
+            lambda ident: ('import', ident, '--input', 'data.json'),
+            lambda ident: ('drop', ident),
+            lambda ident: ('rename', ident, 'test_db.target'),
+            lambda ident: ('rename', 'test_db.users', ident),
+            lambda ident: ('alter', ident, 'set-option', '-k', 'k', '-v', 'v'),
+            lambda ident: ('list-partitions', ident),
+            lambda ident: ('drop-partition', ident, '--partition', 'dt=2024-01-01'),
+            lambda ident: ('full-text-search', ident, '--column', 'c', '--query', 'q'),
+        )
+        for make_args in commands:
+            for table in invalid_identifiers:
+                argv = make_args(table)
+                with self.subTest(argv=argv):
+                    out, err, code = self._run_table_command(*argv)
+                    self.assertEqual(('', 1), (out, code))
+                    self.assertIn("Expected format: 'database.table'", err)
+                    self.assertIn(table, err)
+
+    def test_cli_table_quoted_identifiers(self):
+        """Quoted blank/empty names fail before catalog lookup, while valid quoted names work."""
+        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+
+        with patch.object(FileSystemCatalog, 'get_table', side_effect=AssertionError('catalog lookup')):
+            for command, ident in (('get', 'test_db.` `'), ('get', 'test_db.``'),
+                                   ('read', 'test_db. $snapshots')):
+                with self.subTest(command=command, ident=ident):
+                    out, err, code = self._run_table_command(command, ident, '-f', 'json')
+                    self.assertEqual(('', 1), (out, code))
+                    self.assertIn(f"Invalid table identifier '{ident}'", err)
+                    self.assertIn("Expected format: 'database.table'", err)
+
+        out = self._run_table_command_success('get', '`test_db`.`users`')
+        payload = json.loads(out)
+        self.assertEqual([field['name'] for field in payload['fields']], ['id', 'name', 'age', 'city'])
 
 
 if __name__ == '__main__':

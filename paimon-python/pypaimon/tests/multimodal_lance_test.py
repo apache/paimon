@@ -384,6 +384,25 @@ def test_export_lance_rejects_invalid_projection_before_writing(conn, tmp_path, 
     assert not path.exists()
 
 
+def test_export_lance_rejects_dotted_output_column_before_writing(conn, tmp_path):
+    table = _table(conn, "dotted_columns", {"id": pa.int32(), "next.done": pa.bool_()},
+                   [{"id": 1, "next.done": True}, {"id": 2, "next.done": False}])
+    path = tmp_path / "dotted_columns.lance"
+
+    with pytest.raises(ValueError, match=r"'next\.done'.*project it out"):
+        table.scan().export_lance(str(path))
+
+    assert not path.exists()
+    table.scan().select(["id"]).export_lance(str(path))
+    assert sorted(_rows(path), key=lambda row: row["id"]) == [{"id": 1}, {"id": 2}]
+
+    filtered_path = tmp_path / "filtered_dotted_columns.lance"
+    table.scan().where("next.done = true").select(["id"]).export_lance(str(filtered_path))
+    result = lance.dataset(str(filtered_path)).to_table()
+    assert result.column_names == ["id"]
+    assert result.to_pylist() == [{"id": 1}]
+
+
 def test_export_lance_rejects_search_queries(conn, tmp_path):
     table = _table(conn, "search", {"id": pa.int32(), "embedding": pa.list_(pa.float32(), 2)})
     queries = [

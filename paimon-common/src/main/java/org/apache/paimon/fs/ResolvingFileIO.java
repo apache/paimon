@@ -114,6 +114,24 @@ public class ResolvingFileIO implements FileIO {
     }
 
     @Override
+    public void overwriteFileUtf8(Path path, String content) throws IOException {
+        wrap(
+                () -> {
+                    fileIO(path).overwriteFileUtf8(path, content);
+                    return null;
+                });
+    }
+
+    @Override
+    public void overwriteHintFile(Path path, String content) throws IOException {
+        wrap(
+                () -> {
+                    fileIO(path).overwriteHintFile(path, content);
+                    return null;
+                });
+    }
+
+    @Override
     public boolean tryToWriteAtomic(Path path, String content) throws IOException {
         // the interface default (temp file + rename) would bypass the resolved FileIO's atomic
         // override

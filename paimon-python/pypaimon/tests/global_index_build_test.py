@@ -266,14 +266,16 @@ class GlobalIndexBuildTest(
                 'ivf-flat', name, 100, rows,
                 global_index_meta=GlobalIndexMeta(0, 1, vector_id, fields, metadata, source)))
 
-        centroid_files = []
-        for role, rows, number, payload in (
-            (b'R', 0, 2, b'l2'),
-            (b'S', 2, 0, struct.pack('>i', 1)),
-            (b'B', 2, status_id, SortedIndexFileMeta(b'ready', b'ready', False).serialize()),
-        ):
-            header = struct.pack('>8sBci', b'PAIMCENT', 1, role, number)
-            centroid_files.append(entry(role.decode('ascii'), rows, header + payload, [status_id]))
+        router = struct.pack('>8sBciqq', b'PAIMCENT', 1, b'R', 2, 0, 0) + b'l2'
+        centroid_files = [entry('router', 0, router, [status_id])]
+        for offset in range(2):
+            for role, number, payload in (
+                (b'S', 0, struct.pack('>i', 1)),
+                (b'B', status_id, SortedIndexFileMeta(b'ready', b'ready', False).serialize()),
+            ):
+                header = struct.pack('>8sBciqq', b'PAIMCENT', 1, role, number, offset, 1)
+                name = '{}-{}'.format(role.decode('ascii'), offset)
+                centroid_files.append(entry(name, 1, header + payload, [status_id]))
 
         commit = table.new_batch_write_builder().new_commit()
         try:
@@ -282,7 +284,7 @@ class GlobalIndexBuildTest(
             commit.close()
 
         self.assertEqual(0, table.create_global_index('embedding', 'ivf-flat'))
-        self.assertEqual(3, table.drop_global_index('embedding', 'ivf-flat', dry_run=True))
+        self.assertEqual(5, table.drop_global_index('embedding', 'ivf-flat', dry_run=True))
 
         commit = table.new_batch_write_builder().new_commit()
         try:
@@ -290,7 +292,7 @@ class GlobalIndexBuildTest(
                 commit.commit([CommitMessage((), 0, [], index_adds=[entry('range', 2, b'{}')])])
         finally:
             commit.close()
-        self.assertEqual(3, table.drop_global_index('embedding', 'ivf-flat'))
+        self.assertEqual(5, table.drop_global_index('embedding', 'ivf-flat'))
         self.assertEqual([], IndexFileHandler(table).scan(None))
 
     def test_native_vector_build_preserves_field_option_formats(self):
