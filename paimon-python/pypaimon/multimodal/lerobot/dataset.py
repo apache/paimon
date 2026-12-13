@@ -450,7 +450,7 @@ class PaimonDatasetReader(ABC):
         return self._get_items(
             indices, return_batch=True, share_memory=share_memory)
 
-    def _get_items(self, indices, return_batch, share_memory):
+    def _get_items(self, indices, return_batch, share_memory, *, excluded=()):
         dataset_indices = [
             _normalize_index(index, len(self)) for index in indices
         ]
@@ -471,7 +471,10 @@ class PaimonDatasetReader(ABC):
             if position not in unique_frame_index_set
         })
         lookup_indices = sorted(unique_frame_index_set.union(delta_indices))
-        rows = self._read_rows(lookup_indices, self._projection)
+        projection = self._projection
+        if excluded:
+            projection = [name for name in projection if name not in excluded]
+        rows = self._read_rows(lookup_indices, projection)
         base_rows = {
             index: rows[index] for index in unique_frame_indices
         }
@@ -583,7 +586,7 @@ class PaimonDatasetReader(ABC):
             item.update(plan["padding"])
             if self.image_transforms is not None:
                 for key in self._visual_keys:
-                    if item[key] is not None and key not in getattr(self, "_depth_keys", ()):
+                    if item.get(key) is not None and key not in getattr(self, "_depth_keys", ()):
                         item[key] = self.image_transforms(item[key])
             if depth_units:
                 for key, unit in depth_units.items():
@@ -716,7 +719,9 @@ class _PaimonTableDatasetReader(PaimonDatasetReader):
             video_metadata_cache=None,
             return_uint8=False,
             _source_group=None,
-            _source_episodes=None):
+            _source_episodes=None,
+            _shared_rows=None):
+        self._shared_rows = _shared_rows
         if _source_group is None:
             self._frames_table, meta = self._load_metadata(table, tag_name, dataset_index, dataset_id)
         else:
@@ -749,8 +754,9 @@ class _PaimonTableDatasetReader(PaimonDatasetReader):
         return True
 
     def _open_frame_rows(self, projection):
-        rows = _PaimonTableFrameReader(
-            self._frames_table, columns=projection)
+        rows = self._shared_rows
+        if rows is None:
+            rows = _PaimonTableFrameReader(self._frames_table, columns=projection)
         table_total_frames = getattr(self.meta, "_table_total_frames", self._total_frames)
         if rows.num_rows != table_total_frames:
             raise ValueError(
@@ -760,7 +766,8 @@ class _PaimonTableDatasetReader(PaimonDatasetReader):
 
     def _wrap_frame_rows(self, rows):
         if self.meta.datasets is not None:
-            return _SourceFrameReader(rows, self.dataset_id, self._total_frames)
+            return _SourceFrameReader(rows, self.dataset_id, self._total_frames,
+                                      owns_reader=self._shared_rows is None)
         return rows
 
 
@@ -781,7 +788,8 @@ class _PaimonMultiTableDatasetReader(_PaimonTableDatasetReader):
 class _SourceFrameReader:
     """Read one source's physical keys without translating its local IDs."""
 
-    def __init__(self, reader, dataset_id, num_rows):
+    def __init__(self, reader, dataset_id, num_rows, *, owns_reader=True):
+        self._owns_reader = owns_reader
         self._reader = reader
         self._dataset_id = dataset_id
         self.num_rows = num_rows
@@ -800,7 +808,8 @@ class _SourceFrameReader:
         return data.select(columns)
 
     def close(self):
-        self._reader.close()
+        if self._owns_reader:
+            self._reader.close()
 
 
 class _SourceEpisodeFrameReader:

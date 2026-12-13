@@ -43,12 +43,14 @@ from pypaimon.multimodal.lerobot.dataset import (
     PaimonMultiLeRobotDataset as _MultiDataset,
     _PaimonLeRobotMetadata,
     _PaimonTableDatasetReader,
+    _CONTROL_FEATURES,
     _EPISODE_CONTROL_COLUMNS,
     _collate_lerobot_batch,
     _load_source_group,
     _read_arrow,
     _target_schema,
 )
+from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
 
 
 BaseDatasetReader.register(PaimonDatasetReader)
@@ -218,7 +220,13 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
         episode_data = episode_data.sort_by(ordering + [("episode_index", "ascending")])
         if episode_data.num_rows != group[3][-1][2]:
             raise ValueError("LeRobot Episodes and Dataset metadata disagree.")
+        self._shared_rows = None
         with ExitStack() as resources:
+            if source_local:
+                # One pinned snapshot and locator. Direct child reads can request any source feature.
+                columns = sorted({key for info, *_ in group[3] for key in info["features"]})
+                self._shared_rows = _PaimonTableFrameReader(group[0], columns=columns)
+                resources.callback(self._shared_rows.close)
             for index, identifier in enumerate(self.repo_ids):
                 _, begin, end, _, _ = group[3][index]
                 source_episodes = episode_data
@@ -231,7 +239,8 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
                     image_transforms=image_transforms, delta_timestamps=delta_timestamps,
                     tolerance_s=tolerance_s, blob_parallelism=blob_parallelism,
                     video_backend=video_backend, video_metadata_cache=video_metadata_cache,
-                    return_uint8=return_uint8, _source_group=group, _source_episodes=source_episodes)
+                    return_uint8=return_uint8, _source_group=group, _source_episodes=source_episodes,
+                    _shared_rows=self._shared_rows)
                 resources.callback(reader.close)
                 child = PaimonLeRobotDataset(reader, depth_output_unit=depth_output_unit)
                 self._datasets.append(child)
@@ -255,6 +264,7 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
             if invalid_windows:
                 raise ValueError("delta_timestamps references incompatible Multi features: %s"
                                  % ", ".join(sorted(invalid_windows)))
+            self._excluded = self.disabled_features - _CONTROL_FEATURES
             self._frame_ends = list(accumulate(len(child) for child in self._datasets))
             self.set_image_transforms(image_transforms)
             resources.pop_all()
@@ -308,7 +318,7 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
         return index
 
     def __getitem__(self, index):
-        return super().__getitem__(self._normalize_index(index))
+        return self.get_items([index])[0]
 
     def get_items(self, indices):
         import torch
@@ -321,7 +331,13 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
             groups.setdefault(child, []).append((position, index - start))
         result = [None] * len(indices)
         for child, positions in groups.items():
-            items = self._datasets[child].__getitems__([index for _, index in positions])
+            dataset = self._datasets[child]
+            local_indices = [index for _, index in positions]
+            if self._excluded:
+                items = dataset.reader._get_items(
+                    local_indices, return_batch=False, share_memory=False, excluded=self._excluded)
+            else:
+                items = dataset.__getitems__(local_indices)
             for (position, _), item in zip(positions, items):
                 item = {key: value for key, value in item.items() if key not in self.disabled_features}
                 item["dataset_index"] = torch.tensor(child)
@@ -333,11 +349,13 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
     def to_dataloader(self, **kwargs):
         from torch.utils.data import DataLoader
 
-        if kwargs.get("collate_fn") is None:
+        if kwargs.get("collate_fn") is None and kwargs.get("batch_size", 1) is not None:
             kwargs["collate_fn"] = partial(_collate_lerobot_batch, video_windows={})
         return DataLoader(self, **kwargs)
 
     def close(self):
         with ExitStack() as resources:
+            if self._shared_rows is not None:
+                resources.callback(self._shared_rows.close)
             for child in self._datasets:
                 resources.callback(child.close)

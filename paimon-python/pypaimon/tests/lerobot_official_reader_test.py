@@ -125,6 +125,8 @@ def test_official_dataset_spawn_workers_and_pickle(tmp_path, combined, video):
         with closing(pickle.loads(pickle.dumps(dataset))) as restored:
             assert isinstance(restored, MultiLeRobotDataset if combined else LeRobotDataset)
             assert int(restored[0]["index"]) == 0
+            if combined:
+                assert len({id(child.reader._frame_locator) for child in restored._datasets}) == 1
             batches = list(DataLoader(restored, batch_size=2, num_workers=2,
                                       multiprocessing_context="spawn"))
             assert sum(len(batch["index"]) for batch in batches) == len(dataset)
@@ -660,3 +662,36 @@ def test_official_multi_video_matches_enabled_features(tmp_path):
     with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as dataset:
         assert dataset.video_frame_keys == []
         assert not dataset.video
+        with patch.object(dataset._datasets[0].reader._frame_rows, "read_indices",
+                          wraps=dataset._datasets[0].reader._frame_rows.read_indices) as read:
+            dataset.set_image_transforms(lambda frame: pytest.fail("Disabled camera was decoded"))
+            assert "camera" not in dataset[0]
+            assert all("camera" not in item for item in dataset.get_items([0, 5]))
+            assert read.call_count == 2
+            assert all("camera" not in call.args[1] for call in read.call_args_list)
+        dataset.clear_image_transforms()
+        assert "camera" in dataset._datasets[0][0]
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_multi_shares_frame_plan(tmp_path, selected):
+    from pypaimon.multimodal.lerobot import reader
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", [source(tmp_path / str(i)) for i in range(6)])
+    ids = rows(conn, "robot_datasets").sort_by("id")["id"].to_pylist()
+    episodes = {key: [0] if key == ids[0] else [] for key in ids} if selected else None
+    with patch.object(reader, "_indexed_read_table", wraps=reader._indexed_read_table) as plan, \
+            closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"), episodes=episodes)) as dataset:
+        assert plan.call_count == 1
+        assert len({id(child.reader._frame_locator) for child in dataset._datasets}) == 1
+        assert dataset[-1]["dataset_index"].item() == (0 if selected else 5)
+
+
+def test_multi_unbatched_dataloader(tmp_path):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", [source(tmp_path / "a"), source(tmp_path / "b")])
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))) as dataset:
+        item = next(iter(dataset.to_dataloader(batch_size=None)))
+        assert item["dataset_index"].ndim == 0
+        assert item["action"].shape == dataset[0]["action"].shape
