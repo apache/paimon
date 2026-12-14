@@ -20,7 +20,8 @@ from typing import Any, Dict, Iterator, List, Optional
 import pyarrow
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.python.write.partition_spec import _partition_spec_value, _UNREPRESENTABLE_PARTITION_VALUE
+from pypaimon.execution.python.write.partition_spec import (
+    _distinct_values, _partition_spec_value, _UNREPRESENTABLE_PARTITION_VALUE)
 from pypaimon.schema.data_types import AtomicType, DataType, PyarrowFieldParser
 from pypaimon.table.format.format_data_split import FormatDataSplit
 from pypaimon.table.format.format_table import FormatTable, Format
@@ -51,7 +52,6 @@ def _read_file_to_arrow(
     text_line_delimiter: str = "\n",
     legacy_partition_name: bool = True,
     csv_skip_empty_lines: bool = False,
-    missing_partitions_as_null: bool = True,
     csv_null_literal: str = '',
 ) -> pyarrow.Table:
     path = split.data_path()
@@ -99,11 +99,9 @@ def _read_file_to_arrow(
                 parse_options=parse_options,
             )
             partition_columns = [k for k in partition_key_types or {} if k in tbl.column_names]
-            if partition_columns:
-                # A file that keeps its partition columns writes null as an empty field, or as csv.null-literal
-                # as Java's reader takes it, and quotes a string that would read so. Either reads as null, as
-                # null and blank values are one partition. Their text converts to the partition types below, as
-                # directory names do.
+            if partition_columns and split.legacy_directory:
+                # A file that keeps its partition columns writes null as an empty field or csv.null-literal, as
+                # Java's reader takes it; the text converts to the partition types below, as directory names do.
                 partitions = csv.read_csv(
                     pyarrow.BufferReader(data),
                     read_options=csv_read_options,
@@ -159,10 +157,12 @@ def _read_file_to_arrow(
     else:
         raise ValueError(f"Format {fmt} read not implemented in Python")
 
-    # Files of earlier versions keep the partition columns, as files of a table with only partition columns do.
+    # A directory that names every key holds the partition of its names, as Java reads it, whatever the file keeps:
+    # files of earlier versions and of a table of only partition columns keep the partition columns. A file where
+    # only earlier versions wrote one, such as above the partition depth or in pt=a=b, reads the values it keeps.
+    if not split.legacy_directory and partition_key_types:
+        tbl = tbl.select([c for c in tbl.column_names if c not in partition_key_types])
     keeps_partition_columns = any(k in tbl.column_names for k in partition_key_types or {})
-    from pypaimon.execution.python.read.format_table_scan import _UNNAMED_DIRECTORY
-    unnamed = False
     for k in partition_key_types or partition_spec or {}:
         data_type = (partition_key_types or {}).get(k, AtomicType('STRING'))
         field = pyarrow.field(k, PyarrowFieldParser.from_paimon_type(data_type), nullable=data_type.nullable)
@@ -174,9 +174,6 @@ def _read_file_to_arrow(
                           for v in tbl[k].to_pylist()]
                 arr = pyarrow.array(values, type=field.type)
             tbl = tbl.set_column(tbl.schema.get_field_index(k), field, arr)
-        elif partition_spec and partition_spec.get(k) is _UNNAMED_DIRECTORY:
-            unnamed = True
-            tbl = tbl.append_column(field, pyarrow.nulls(tbl.num_rows, type=field.type))
         elif partition_spec and k in partition_spec:
             v = partition_spec[k]
             value = _partition_spec_value(v, data_type, legacy_ltz=legacy_partition_name, directory=True)
@@ -184,16 +181,10 @@ def _read_file_to_arrow(
                 raise ValueError(f"Partition value '{v}' cannot be represented as {data_type} in Python")
             arr = pyarrow.array([value] * tbl.num_rows, type=field.type)
             tbl = tbl.append_column(field, arr)
-        elif missing_partitions_as_null:
-            # Every file has every partition column, so that the files concatenate. A file of an earlier version
-            # above the partition depth, where it stopped the path at the first null value, keeps no value of the
-            # keys from there.
+        else:
+            # Every file has every partition column, so that the files concatenate; an earlier file above the
+            # partition depth has no value of the keys from there.
             tbl = tbl.append_column(field, pyarrow.nulls(tbl.num_rows, type=field.type))
-
-    if unnamed:
-        # A file without its partition columns in a directory that names no key belongs to no partition that a
-        # read can tell, as Java skips it.
-        tbl = tbl.slice(0, 0)
 
     if split.row_filter is not None and partition_key_types:
         tbl = _filter_partition_rows(tbl, split, keeps_partition_columns, partition_key_types, legacy_partition_name)
@@ -207,11 +198,8 @@ def _read_file_to_arrow(
 
 def _filter_partition_rows(tbl: pyarrow.Table, split: FormatDataSplit, keeps_partition_columns: bool,
                            types: Dict[str, DataType], legacy_ltz: bool) -> pyarrow.Table:
-    """The rows of a split that its partition filter selects.
-
-    A file that keeps its partition columns, as files of earlier versions do, can hold values that differ from
-    its directory's, so its rows are matched by their own values. The other files take their directory's.
-    """
+    """The rows of a split that its partition filter selects: by their own values in a file that keeps its
+    partition columns, as earlier files do, and by their directory's in the others."""
     if not keeps_partition_columns:
         return tbl if split.directory_matches else tbl.slice(0, 0)
     from pypaimon.execution.python.read.format_table_scan import _partition_filter_value
@@ -221,40 +209,21 @@ def _filter_partition_rows(tbl: pyarrow.Table, split: FormatDataSplit, keeps_par
         return tbl.slice(0, 0)
     if any(k not in tbl.column_names for k in values):
         return tbl.slice(0, 0)
-    matches = {}
 
     def match(key, value):
-        # repr keeps apart the values that equality joins, such as 0.0 and -0.0, which name different partitions.
-        cache_key = (key, type(value), repr(value))
-        if cache_key not in matches:
-            try:
-                matches[cache_key] = _partition_filter_value(
-                    value, types[key], legacy_ltz=legacy_ltz) == values[key]
-            except (ValueError, TypeError, OverflowError):
-                matches[cache_key] = False
-        return matches[cache_key]
+        try:
+            return _partition_filter_value(value, types[key], legacy_ltz=legacy_ltz) == values[key]
+        except (ValueError, TypeError, OverflowError):
+            return False
 
     import pyarrow.compute as pc
     mask = None
     for key in values:
         column = tbl[key].combine_chunks() if isinstance(tbl[key], pyarrow.ChunkedArray) else tbl[key]
-        # Each distinct value is matched once, and the matches spread to the rows. Floats are told apart by bits,
-        # as 0.0 and -0.0 name different partitions and equality joins them.
-        keyed = column
-        if pyarrow.types.is_float32(column.type) or pyarrow.types.is_float64(column.type):
-            keyed = column.view(pyarrow.int32() if pyarrow.types.is_float32(column.type) else pyarrow.int64())
-        try:
-            encoded = keyed.dictionary_encode()
-        except pyarrow.ArrowNotImplementedError:
-            encoded = None
-        if encoded is None:
-            key_mask = pyarrow.array([match(key, value) for value in column.to_pylist()], type=pyarrow.bool_())
-        else:
-            distinct = encoded.dictionary if keyed is column else encoded.dictionary.view(column.type)
-            matched = pyarrow.array([match(key, value) for value in distinct.to_pylist()], type=pyarrow.bool_())
-            key_mask = pc.take(matched, encoded.indices)
-            if column.null_count:
-                key_mask = pc.fill_null(key_mask, match(key, None))
+        # Each distinct value is matched once; 0.0 and -0.0 are two, as they name different partitions.
+        codes, distinct = _distinct_values(column)
+        matched = pyarrow.array([match(key, value) for value in distinct], type=pyarrow.bool_())
+        key_mask = pc.take(matched, codes)
         mask = key_mask if mask is None else pc.and_(mask, key_mask)
     return tbl if mask is None else tbl.filter(mask)
 
@@ -270,12 +239,18 @@ def _csv_skip_empty_lines(table: FormatTable) -> bool:
     return table.options().get('csv.skip-empty-lines', 'false').lower() == 'true'
 
 
-def _cast_to_declared_types(tbl: pyarrow.Table, table: FormatTable) -> pyarrow.Table:
-    """Read the data columns of a CSV or JSON file with their declared types.
-
-    These formats infer each file's types, so a column with only nulls infers the null type and cannot be
-    concatenated with another file's. A column that does not cast keeps its inferred type, as before.
-    """
+def _cast_to_declared_types(tbl: pyarrow.Table, table: FormatTable, read_fields: List[str]) -> pyarrow.Table:
+    """Read the data columns of a file with their declared types, so that the files concatenate: a column that
+    the file does not hold, such as a nullable column that a later write fills, is null, and a column of a CSV or
+    JSON file, where a column of only nulls infers the null type, casts. A column that does not cast keeps its
+    inferred type, as before."""
+    if tbl.num_columns:
+        missing = [f for f in table.fields if f.name in read_fields and f.name not in tbl.column_names]
+        for field in missing:
+            arrow_type = PyarrowFieldParser.from_paimon_type(field.type)
+            tbl = tbl.append_column(pyarrow.field(field.name, arrow_type), pyarrow.nulls(tbl.num_rows, arrow_type))
+        if missing:
+            tbl = tbl.select([name for name in read_fields if name in tbl.column_names])
     if table.format() not in (Format.CSV, Format.JSON):
         return tbl
     for field in table.fields:
@@ -341,7 +316,7 @@ def to_arrow(
             csv_skip_empty_lines=_csv_skip_empty_lines(self.table),
             csv_null_literal=_csv_null_literal(self.table),
         )
-        t = _cast_to_declared_types(t, self.table)
+        t = _cast_to_declared_types(t, self.table, read_fields)
         if t.num_rows > 0:
             tables.append(t)
             nrows += t.num_rows
@@ -386,6 +361,7 @@ def to_iterator(
         if fmt == Format.TEXT
         else "\n"
     )
+    read_fields = self.projection or self.table.field_names
     n_yielded = 0
     for split in splits:
         if self.limit is not None and n_yielded >= self.limit:
@@ -395,7 +371,7 @@ def to_iterator(
             split,
             fmt,
             split.partition,
-            self.projection or self.table.field_names,
+            read_fields,
             partition_key_types,
             text_column_name=text_col,
             text_line_delimiter=text_delim,
@@ -403,7 +379,7 @@ def to_iterator(
             csv_skip_empty_lines=_csv_skip_empty_lines(self.table),
             csv_null_literal=_csv_null_literal(self.table),
         )
-        t = _cast_to_declared_types(t, self.table)
+        t = _cast_to_declared_types(t, self.table, read_fields)
         for batch in t.to_batches():
             for i in range(batch.num_rows):
                 if self.limit is not None and n_yielded >= self.limit:

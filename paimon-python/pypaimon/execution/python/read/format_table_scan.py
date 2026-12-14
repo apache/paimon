@@ -16,6 +16,7 @@
 # under the License.
 
 import math
+import posixpath
 import re
 import struct
 from dataclasses import replace
@@ -35,8 +36,10 @@ from pypaimon.table.format.format_data_split import FormatDataSplit
 from pypaimon.utils.file_store_path_factory import _escape_partition_component
 
 
-# A directory that names no partition key, such as y of a=x/y, where earlier versions wrote the value 'x/y'.
-_UNNAMED_DIRECTORY = object()
+def _earlier_value(name: str) -> str:
+    """The value that earlier releases read from a directory that names no key, such as y of p=x/y, where they
+    wrote ('x/y', None) and read ('x', 'y'): the name after its first '=', or the whole name."""
+    return name.split('=', 1)[1] if '=' in name else name
 
 
 def _unescape_path_name(path: str) -> str:
@@ -70,19 +73,31 @@ def _is_reserved_dir_name(name: str) -> bool:
     return False
 
 
+def _earlier_key_name(key: str) -> str:
+    """How earlier versions spelled key= in a path: unescaped, as file systems resolve it, such as p/key= of the
+    keys p//key and p/./key."""
+    return posixpath.normpath('/' + key + '=').lstrip('/')
+
+
 def _iter_data_files(
     file_io: FileIO,
     path: str,
     partition_keys: List[str],
     partition_only_value: bool,
     default_part_value: str,
-    rel_path_parts: Optional[List[str]] = None,
-    raw_path_parts: Optional[List[str]] = None,
+    names: Optional[List[str]] = None,
     legacy_directory: bool = False,
+    key_prefix: str = '',
+    unnamed: Optional[List[str]] = None,
 ) -> Iterator[FormatDataSplit]:
-    """The data files below a directory, one at a time, so that a caller need not hold them all."""
-    rel_path_parts = rel_path_parts or []
-    raw_path_parts = raw_path_parts or []
+    """The data files below a directory, one at a time, so that a caller need not hold them all.
+
+    names are the partition values as the directories name them, escaped where this version names the directories,
+    and legacy_directory whether earlier versions alone wrote one of them. key_prefix is the levels walked so far of
+    a key that earlier versions wrote unescaped, such as pt of pt/key=val, and unnamed the values that the walk takes
+    for them where they spell no key, such as a of p=x/a/z for the value 'x/a/z', or None where it takes none.
+    """
+    names = names or []
     try:
         infos = file_io.list_status(path)
     except FileNotFoundError:
@@ -96,61 +111,82 @@ def _iter_data_files(
         full_path = f"{path_rstrip}/{name}" if path_rstrip else name
         if info.path.startswith("/") or info.path.startswith("file:"):
             full_path = info.path
+        values = names
         if info.type == pafs.FileType.Directory:
-            if len(rel_path_parts) >= len(partition_keys):
+            if len(values) >= len(partition_keys):
                 continue
             if _is_reserved_dir_name(name) and not (
                     partition_only_value and name == _escape_partition_component(default_part_value)):
                 continue
-            raw_value = name
+            value = name
             legacy = legacy_directory
             if not partition_only_value:
-                partition_key = partition_keys[len(rel_path_parts)]
-                key, _, raw_value = name.rpartition('=')
-                if not key or _unescape_path_name(key) != partition_key or not raw_value:
-                    # Earlier versions did not escape values: pt=a=b holds the value 'a=b', pt= the value '', and
-                    # a=x/y the value 'x/y' in y, which names no key. Java skips such a directory, and this version
-                    # never writes one. The files of y are read where they keep their partition columns. A
-                    # directory at the table root that names no key, such as schema, holds no partition.
+                partition_key = partition_keys[len(values)]
+                spelled_key = _earlier_key_name(partition_key)
+                spelled = f"{key_prefix}/{name}" if key_prefix else name
+                if key_prefix or spelled_key.startswith(name + '/') or (
+                        spelled_key != partition_key + '=' and name.startswith(spelled_key)):
+                    # Earlier versions did not escape a key either, so pt/key=val of the key 'pt/key' is pt, then
+                    # key=val, which the levels spell together.
+                    if spelled.startswith(spelled_key):
+                        yield from _iter_data_files(
+                            file_io, full_path, partition_keys, partition_only_value, default_part_value,
+                            values + [spelled[len(spelled_key):]], True)
+                        continue
+                    base = unnamed if key_prefix else (values or None)
+                    if spelled_key.startswith(spelled + '/'):
+                        # The walk that takes the level as naming no key, if the levels spell no key below.
+                        below = None if base is None or len(base) >= len(partition_keys) else (
+                            base + [_earlier_value(name)])
+                        yield from _iter_data_files(
+                            file_io, full_path, partition_keys, partition_only_value, default_part_value,
+                            values, True, spelled, below)
+                        continue
+                    # The levels spell no key, such as a/z of the value 'x/a/z': they name no key, as at the table
+                    # root, where they hold no partition.
+                    if base is None or len(base) >= len(partition_keys):
+                        continue
+                    values = base
+                    partition_key = partition_keys[len(values)]
+                    legacy = True
+                key, _, value = name.rpartition('=')
+                if not key or _unescape_path_name(key) != partition_key or not value:
+                    # Earlier versions did not escape values: pt=a=b holds 'a=b', pt= holds '', and y of a=x/y,
+                    # which names no key, holds 'x/y', and was read as the value of the next key, as a file that
+                    # keeps no partition columns still reads. A root directory that names no key holds no partition.
                     if name.startswith(partition_key + '='):
-                        raw_value = name[len(partition_key) + 1:]
-                    elif rel_path_parts:
-                        raw_value = _UNNAMED_DIRECTORY
+                        value = name[len(partition_key) + 1:]
+                    elif values:
+                        value = _earlier_value(name)
                     else:
                         continue
                     legacy = True
-            part_value = raw_value if legacy else _unescape_path_name(raw_value)
-            if not legacy and part_value == default_part_value:
-                part_value = None
             yield from _iter_data_files(
-                file_io,
-                full_path,
-                partition_keys,
-                partition_only_value,
-                default_part_value,
-                rel_path_parts + [part_value],
-                raw_path_parts + [raw_value],
-                legacy,
-            )
+                file_io, full_path, partition_keys, partition_only_value, default_part_value,
+                values + [value], legacy)
         elif info.type == pafs.FileType.File and _is_data_file_name(name):
-            size = getattr(info, "size", None) or 0
-            part_spec: Optional[Dict[str, str]] = None
-            legacy_spec: Optional[Dict[str, str]] = None
+            if key_prefix and unnamed is not None:
+                # A file in the levels of a key that they do not spell, such as in a of p=x/a for the key 'a/b',
+                # which earlier releases read as the value of the key.
+                values = unnamed
             # Earlier versions stopped the path at the first null value, so the keys past the file's depth are
             # null, and the keys before keep their values.
-            missing = len(partition_keys) - len(rel_path_parts)
+            missing = len(partition_keys) - len(values)
+            legacy = legacy_directory or missing > 0
+            part_spec: Optional[Dict[str, str]] = None
             if partition_keys:
-                part_spec = dict(zip(partition_keys, rel_path_parts + [None] * missing))
-                if legacy_directory or missing or raw_path_parts != rel_path_parts:
-                    legacy_spec = dict(zip(partition_keys, raw_path_parts + [None] * missing))
-            yield (
-                FormatDataSplit(
-                    file_path=full_path,
-                    file_size=size,
-                    partition=part_spec,
-                    legacy_partition=legacy_spec,
-                    legacy_directory=legacy_directory or missing > 0,
-                )
+                # A directory that names every key as this version does holds the partition of its names, as Java
+                # reads it. A file where only earlier versions wrote one reads, where it keeps no partition columns,
+                # as earlier releases read it: by the names as they are, such as 'a%3Ab' of p=a%3Ab/y.
+                if not legacy:
+                    values = [_unescape_path_name(v) for v in values]
+                    values = [None if v == default_part_value else v for v in values]
+                part_spec = dict(zip(partition_keys, values + [None] * missing))
+            yield FormatDataSplit(
+                file_path=full_path,
+                file_size=getattr(info, "size", None) or 0,
+                partition=part_spec,
+                legacy_directory=legacy,
             )
 
 
@@ -181,16 +217,6 @@ def _partition_filter_value(value, data_type, legacy_ltz=False, directory=False)
     return scalar
 
 
-def _earlier_partition_text(value, data_type):
-    """The name that earlier versions gave the directory of a value: str() of it, None for null."""
-    if value is _NULL_PARTITION_LITERAL:
-        return None
-    parsed = _typed_partition_value(value, data_type)
-    if parsed is None or parsed is _UNREPRESENTABLE_PARTITION_VALUE:
-        return None
-    return str(pyarrow.scalar(parsed, type=PyarrowFieldParser.from_paimon_type(data_type)).as_py())
-
-
 def plan(self) -> Plan:
     options = CoreOptions.from_dict(self.table.options())
     partition_only_value = self.table.options().get(
@@ -209,7 +235,6 @@ def plan(self) -> Plan:
             values = {k: _partition_filter_value(v, types[k]) for k, v in self.partition_filter.items()}
         except (ValueError, TypeError, OverflowError):
             return Plan(_splits=[])
-        earlier_texts = {k: _earlier_partition_text(v, types[k]) for k, v in self.partition_filter.items()}
         legacy_ltz = options.options.get(CoreOptions.PARTITION_GENERATE_LEGACY_NAME)
         # The files of a partition share its values, so each partition is matched once.
         matches = {}
@@ -229,20 +254,10 @@ def plan(self) -> Plan:
 
         filtered = []
         for s in splits:
-            # An earlier version's directory, such as pt=a=b, names the values it holds, as a read of the whole
-            # table takes them, for TEXT files that keep no partition columns.
             directory_matches = bool(s.partition) and match(s.partition)
-            # Files of earlier versions keep their partition values, which can differ from the directory's: a
-            # directory named by str() of the value, such as pt=a%3Ab for 'a%3Ab' or pt=inf for infinity, which
-            # does not parse as this version's name, or above the partition depth, where earlier versions
-            # stopped the path at a null value. The read keeps their rows by those values.
-            raw = s.legacy_partition if s.legacy_partition is not None else s.partition
-            earlier = not s.partition or all(
-                text is not None and raw.get(k) == text for k, text in earlier_texts.items()) or (
-                s.legacy_partition is not None and match(s.legacy_partition))
-            # Where only earlier versions write a file, such as above the partition depth, its rows are matched by
-            # the values that a read takes for them: their own, where the file keeps its partition columns.
-            if directory_matches or earlier or s.legacy_directory:
+            # A file where only earlier versions wrote one, such as above the partition depth or in pt=a=b, reads
+            # the values it keeps, so its rows are matched by them.
+            if directory_matches or s.legacy_directory:
                 filtered.append(replace(s, row_filter=self.partition_filter, directory_matches=directory_matches))
         splits = filtered
     return Plan(_splits=splits)
