@@ -30,8 +30,6 @@ import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.io.cache.CacheManager;
-import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.types.DataField;
@@ -66,8 +64,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Thread-safety tests for BTree global index readers. */
 public class BTreeThreadSafetyTest {
-
-    private static final CacheManager CACHE_MANAGER = new CacheManager(MemorySize.VALUE_8_MB, 0);
 
     @TempDir java.nio.file.Path tempPath;
 

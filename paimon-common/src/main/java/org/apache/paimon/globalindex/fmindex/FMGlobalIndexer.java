@@ -41,7 +41,6 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Semaphore;
 
-import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Exact byte-oriented FM index with independently readable Lance-style partitions. */
@@ -53,13 +52,7 @@ public class FMGlobalIndexer implements GlobalIndexer {
     private final int partitionRowCount;
     private final int sampleRate;
     @Nullable private final BlockCompressionFactory compressionFactory;
-    // Without a catalog, reuse blocks within this indexer but revalidate directories on open.
-    private final LazyField<GlobalIndexCache> localCache =
-            new LazyField<>(
-                    () ->
-                            new GlobalIndexCache(
-                                    0,
-                                    CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE.defaultValue().getBytes()));
+    private final LazyField<GlobalIndexCache> localCache = new LazyField<>(GlobalIndexCache::new);
     // A scan creates a separate reader per row range on this indexer.
     private final Semaphore fileReadPermits = new Semaphore(MAX_CONCURRENT_FILE_READS);
     private final int demandPageSize;

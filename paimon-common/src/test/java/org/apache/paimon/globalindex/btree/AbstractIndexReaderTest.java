@@ -33,8 +33,6 @@ import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.io.cache.CacheManager;
-import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.testutils.junit.parameterized.Parameters;
@@ -82,8 +80,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Common test class for BTreeIndexReader. */
 public abstract class AbstractIndexReaderTest {
-    protected static final CacheManager CACHE_MANAGER = new CacheManager(MemorySize.VALUE_8_MB, 0);
-
     protected DataType dataType;
     protected int dataNum;
     protected List<Pair<Object, Long>> data;

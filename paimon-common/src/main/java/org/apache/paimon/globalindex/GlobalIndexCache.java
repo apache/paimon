@@ -24,13 +24,23 @@ import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.shade.guava30.com.google.common.collect.Interner;
 import org.apache.paimon.shade.guava30.com.google.common.collect.Interners;
 
-/** Independent catalog budgets shared by all global index readers. */
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE;
+
+/** Independent metadata and content caches shared by readers in a catalog or one indexer. */
 public final class GlobalIndexCache {
 
     private final FileReadCache metadata;
     private final FileReadCache content;
     private final LazyField<Interner<FileReadCache.Key<?>>> fmPageLocks =
             new LazyField<>(Interners::newWeakInterner);
+
+    /** Use the catalog defaults for an indexer without a shared catalog cache. */
+    public GlobalIndexCache() {
+        this(
+                CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE.defaultValue().getBytes(),
+                CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE.defaultValue().getBytes());
+    }
 
     public GlobalIndexCache(long metadataBytes, long contentBytes) {
         this.metadata = new FileReadCache(metadataBytes);

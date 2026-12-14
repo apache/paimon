@@ -79,6 +79,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
 import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -701,11 +702,11 @@ public class FMGlobalIndexTest {
                     assertRows(reader.visitContains(fieldRef, str("ana")).join(), 0L, 2L);
                     assertThat(reads).hasValue(0);
                 }
-                // Reopening on the same indexer validates the directory again and reuses blocks.
+                // A reader on the same indexer can reuse both the directory and the blocks.
                 try (GlobalIndexReader reopened = createReader(files, 3)) {
                     assertRows(reopened.visitContains(fieldRef, str("ana")).join(), 0L, 2L);
                     assertRows(reopened.visitIsNull(fieldRef).join(), 1L);
-                    assertThat(reads.getAndSet(0)).isPositive().isLessThan(counts.get(0));
+                    assertThat(reads).hasValue(0);
                 }
             }
         } finally {
@@ -879,7 +880,10 @@ public class FMGlobalIndexTest {
         String value = String.join("", Collections.nCopies(3_000, "x")) + "unique-needle";
         List<GlobalIndexIOMeta> files = writeData(Collections.singletonList(str(value)), 0);
 
-        assertThat(indexer.readContext(null).contentBytes)
+        GlobalIndexCache local = indexer.readContext(null).cache;
+        assertThat(local.metadata().maxBytes())
+                .isEqualTo(CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE.defaultValue().getBytes());
+        assertThat(local.content().maxBytes())
                 .isEqualTo(CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE.defaultValue().getBytes());
         try (GlobalIndexReader reader = createReader(files, 1)) {
             assertRows(reader.visitContains(fieldRef, str("unique-needle")).join(), 0L);
@@ -1064,6 +1068,10 @@ public class FMGlobalIndexTest {
                 writeData(Arrays.asList(str("needle-0"), str("other-1")), 0).get(0);
         GlobalIndexIOMeta second =
                 writeData(Arrays.asList(str("needle-2"), str("other-3")), 2).get(0);
+        // Even a cache hit must compare the new manifest with the cached container layout.
+        try (GlobalIndexReader reader = createReader(Arrays.asList(first, second), 4)) {
+            assertRows(reader.visitIsNotNull(fieldRef).join(), 0L, 1L, 2L, 3L);
+        }
         List<GlobalIndexIOMeta> swapped =
                 Arrays.asList(
                         new GlobalIndexIOMeta(

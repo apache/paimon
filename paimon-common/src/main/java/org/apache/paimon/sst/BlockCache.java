@@ -36,20 +36,6 @@ import java.util.function.Function;
 /** Cache for block reading. */
 public class BlockCache {
 
-    /** Binds the cache policy to each file opened by a reader. */
-    @FunctionalInterface
-    public interface Factory {
-        BlockCache create(Path path, long fileSize, SeekableInputStream input);
-    }
-
-    public static Factory forReader(CacheManager manager) {
-        return (path, size, stream) -> new BlockCache(path, stream, manager);
-    }
-
-    public static Factory forCatalog(FileReadCache metadata, FileReadCache content) {
-        return (path, size, stream) -> new BlockCache(path, size, stream, metadata, content);
-    }
-
     private final Path filePath;
     private final SeekableInputStream input;
     @Nullable private final CacheManager cacheManager;
@@ -66,7 +52,8 @@ public class BlockCache {
         this.fileSize = -1;
     }
 
-    private BlockCache(
+    /** Cache immutable file blocks across readers, retaining entries after close. */
+    public BlockCache(
             Path filePath,
             long fileSize,
             SeekableInputStream input,
@@ -96,7 +83,7 @@ public class BlockCache {
                 : metadata.contains(key(position, length));
     }
 
-    /** Cache a decoded metadata object only for immutable files in the catalog. */
+    /** Cache a decoded metadata object only for immutable files. */
     public <T> T readMetadata(
             long offset, int length, Class<T> type, long weight, Function<byte[], T> decode)
             throws IOException {

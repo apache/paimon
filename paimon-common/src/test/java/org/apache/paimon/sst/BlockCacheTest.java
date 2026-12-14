@@ -98,10 +98,9 @@ class BlockCacheTest {
         Path path = new Path("shared-file");
         FileReadCache metadata = new FileReadCache(4096);
         FileReadCache content = new FileReadCache(4096);
-        BlockCache.Factory cache = BlockCache.forCatalog(metadata, content);
-        BlockCache first = cache.create(path, 8, input());
+        BlockCache first = new BlockCache(path, 8, input(), metadata, content);
         first.getBlockSlice(0, 4, bytes -> MemorySlice.wrap(bytes).slice(1, 2), false);
-        BlockCache second = cache.create(path, 8, input());
+        BlockCache second = new BlockCache(path, 8, input(), metadata, content);
         assertThat(second.getBlock(0, 4, bytes -> bytes, false).getHeapMemory())
                 .containsExactly(2, 3);
         assertThat(second.getBlockSliceIfPresent(0, 4, true)).isNull();

@@ -21,6 +21,7 @@ package org.apache.paimon.globalindex.btree;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.LazySeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
@@ -28,7 +29,6 @@ import org.apache.paimon.globalindex.SortedFileMetaSelector;
 import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.TopNGlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.memory.MemorySliceInput;
 import org.apache.paimon.predicate.SortValue;
@@ -144,22 +144,7 @@ public class BTreeIndexReader implements Closeable {
             KeySerializer keySerializer,
             GlobalIndexFileReader fileReader,
             GlobalIndexIOMeta globalIndexIOMeta,
-            CacheManager cacheManager,
-            @Nullable RoaringNavigableMap64 rowIdFilter)
-            throws IOException {
-        this(
-                keySerializer,
-                fileReader,
-                globalIndexIOMeta,
-                BlockCache.forReader(cacheManager),
-                rowIdFilter);
-    }
-
-    public BTreeIndexReader(
-            KeySerializer keySerializer,
-            GlobalIndexFileReader fileReader,
-            GlobalIndexIOMeta globalIndexIOMeta,
-            BlockCache.Factory cacheFactory,
+            GlobalIndexCache cache,
             @Nullable RoaringNavigableMap64 rowIdFilter)
             throws IOException {
         this.keySerializer = keySerializer;
@@ -173,7 +158,12 @@ public class BTreeIndexReader implements Closeable {
             // prepare file footer
             long fileSize = globalIndexIOMeta.fileSize();
             BlockCache blockCache =
-                    cacheFactory.create(globalIndexIOMeta.filePath(), fileSize, input);
+                    new BlockCache(
+                            globalIndexIOMeta.filePath(),
+                            fileSize,
+                            input,
+                            cache.metadata(),
+                            cache.content());
             int length = BTreeFileFooter.ENCODED_LENGTH;
             Preconditions.checkArgument(
                     fileSize >= length, "File too small for BTree footer: %s", fileSize);

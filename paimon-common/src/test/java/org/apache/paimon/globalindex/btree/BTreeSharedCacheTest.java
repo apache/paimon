@@ -33,11 +33,8 @@ import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.io.cache.CacheManager;
-import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
-import org.apache.paimon.sst.BlockCache;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.IntType;
 
@@ -141,38 +138,39 @@ public class BTreeSharedCacheTest {
     }
 
     @Test
-    public void testScansWithoutSharedCacheReloadTheFile() throws Exception {
+    public void testStandaloneCacheIsScopedToOneIndexer() throws Exception {
         BTreeGlobalIndexer indexer =
                 new BTreeGlobalIndexer(Collections.singletonList(FIELD), new Options());
         assertThat(scanEqual(indexer, 500, null)).isOne();
+        assertThat(scanEqual(indexer, 500, null)).isOne();
+        assertThat(opened).hasValue(1);
+
         assertThat(scanEqual(500, null)).isOne();
         assertThat(opened).hasValue(2);
 
-        // Reusing the same indexer must not mask a missing file after its reader closed.
+        // A fresh indexer on recovery must still detect a missing file.
         java.nio.file.Files.delete(java.nio.file.Paths.get(meta.filePath().toUri()));
-        assertThatThrownBy(() -> scanEqual(indexer, 500, null))
-                .hasRootCauseInstanceOf(IOException.class);
+        assertThatThrownBy(() -> scanEqual(500, null)).hasRootCauseInstanceOf(IOException.class);
     }
 
     @Test
-    public void testClosingReaderKeepsPagesUntilCacheManagerCloses() throws Exception {
-        CacheManager manager = new CacheManager(MemorySize.VALUE_8_MB, 0);
-        try {
-            lookup(BlockCache.forReader(manager));
-            assertThat(manager.dataCache().asMap()).isNotEmpty();
-        } finally {
-            manager.close();
-        }
-        assertThat(manager.dataCache().asMap()).isEmpty();
+    public void testDisabledCatalogCacheBypassesWarmLocalCache() throws Exception {
+        BTreeGlobalIndexer indexer =
+                new BTreeGlobalIndexer(Collections.singletonList(FIELD), new Options());
+        assertThat(scanEqual(indexer, 500, null)).isOne();
+        GlobalIndexCache disabled = new GlobalIndexCache(0, 0);
+        assertThat(scanEqual(indexer, 500, disabled)).isOne();
+        assertThat(scanEqual(indexer, 500, disabled)).isOne();
+        assertThat(opened).hasValue(3);
     }
 
     @Test
     public void testSharedCacheIsKeptOnCloseAndInputIsOpenedLazily() throws Exception {
         GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 8 << 20);
-        lookup(BlockCache.forCatalog(cache.metadata(), cache.content()));
+        lookup(cache);
         assertThat(opened).hasValue(1);
 
-        lookup(BlockCache.forCatalog(cache.metadata(), cache.content()));
+        lookup(cache);
         assertThat(opened).hasValue(1);
     }
 
@@ -256,13 +254,11 @@ public class BTreeSharedCacheTest {
             java.util.Arrays.fill(
                     corrupt, corruptions[i][0], corruptions[i][0] + corruptions[i][1], (byte) 0x7e);
             java.nio.file.Files.write(file, corrupt);
-            assertThatThrownBy(
-                            () -> lookup(BlockCache.forCatalog(cache.metadata(), cache.content())))
-                    .hasStackTraceContaining(errors[i]);
+            assertThatThrownBy(() -> lookup(cache)).hasStackTraceContaining(errors[i]);
 
             // once the file is readable again, the shared cache must not replay the bad footer
             java.nio.file.Files.write(file, original);
-            lookup(BlockCache.forCatalog(cache.metadata(), cache.content()));
+            lookup(cache);
         }
     }
 
@@ -290,9 +286,9 @@ public class BTreeSharedCacheTest {
         }
     }
 
-    private void lookup(BlockCache.Factory cacheFactory) throws Exception {
+    private void lookup(GlobalIndexCache cache) throws Exception {
         try (BTreeIndexReader reader =
-                new BTreeIndexReader(keySerializer, fileReader, meta, cacheFactory, null)) {
+                new BTreeIndexReader(keySerializer, fileReader, meta, cache, null)) {
             assertThat(reader.visitEqual(500).get().results().contains(500L)).isTrue();
         }
     }

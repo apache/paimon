@@ -470,9 +470,10 @@ public class LazyFilteredBTreeIndexReaderTest extends AbstractIndexReaderTest {
 
         Map<Object, Set<Long>> actualMap = new TreeMap<>(nullComparator);
 
+        GlobalIndexCache cache = new GlobalIndexCache();
         for (GlobalIndexIOMeta index : written) {
             try (BTreeIndexReader reader =
-                    new BTreeIndexReader(keySerializer, fileReader, index, CACHE_MANAGER, null)) {
+                    new BTreeIndexReader(keySerializer, fileReader, index, cache, null)) {
 
                 TreeSet<Long> nullRowIds = new TreeSet<>();
                 reader.scanNullRowIds(nullRowIds::add);
