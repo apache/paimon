@@ -25,6 +25,7 @@ import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.pk.PrimaryKeyIndexDefinition;
 import org.apache.paimon.index.pk.PrimaryKeyIndexDefinitions;
+import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.predicate.Predicate;
@@ -59,6 +60,7 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
     private final @Nullable PrimaryKeySortedIndexScan.ReaderFactory readerFactory;
     // non-null when rows are bucketed by one key column, the same case BucketSelector prunes
     private final @Nullable RowType routableBucketKeyType;
+    private final @Nullable CacheManager globalIndexCache;
 
     @Nullable private Predicate filter;
     @Nullable private GlobalIndexSplitResult globalIndexSplitResult;
@@ -103,6 +105,7 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
                                 && bucketKeyType.getFieldCount() == 1
                         ? bucketKeyType
                         : null;
+        this.globalIndexCache = table.globalIndexCache();
     }
 
     @Override
@@ -269,7 +272,8 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
                                 snapshotReader.snapshotManager().fileIO(),
                                 snapshotReader.pathFactory(),
                                 rowType,
-                                options().toConfiguration())
+                                options().toConfiguration(),
+                                globalIndexCache)
                         : readerFactory;
         PrimaryKeySortedIndexScan.EvaluatedPlan evaluated =
                 PrimaryKeySortedIndexScan.evaluate(
