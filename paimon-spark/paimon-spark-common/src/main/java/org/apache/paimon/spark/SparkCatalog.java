@@ -19,6 +19,7 @@
 package org.apache.paimon.spark;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.TableType;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
@@ -30,6 +31,8 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.rest.RESTCatalog;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.SchemaValidation;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.spark.catalog.FormatTableCatalog;
 import org.apache.paimon.spark.catalog.SparkBaseCatalog;
 import org.apache.paimon.spark.catalog.SupportV1Function;
@@ -593,6 +596,9 @@ public class SparkCatalog extends SparkBaseCatalog
     private StagedTable stageReplaceByDropAndCreate(
             Identifier ident, org.apache.paimon.catalog.Identifier tableIdent, Schema targetSchema)
             throws NoSuchTableException, NoSuchNamespaceException {
+        if (Options.fromMap(targetSchema.options()).get(CoreOptions.TYPE) == TableType.TABLE) {
+            SchemaValidation.validateTableSchema(TableSchema.create(0, targetSchema));
+        }
         try {
             catalog.dropTable(tableIdent, false);
         } catch (Catalog.TableNotExistException e) {

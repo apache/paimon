@@ -566,6 +566,8 @@ public abstract class AbstractCatalog implements Catalog {
         String strategy = DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
         SchemaValidation.validateExternalPathStrategyChange(
                 existing.options().get(strategy), newSchema.options().get(strategy));
+        TableSchema latest = ((FileStoreTable) existing).schema();
+        SchemaValidation.validateTableSchema(TableSchema.create(latest.id() + 1, newSchema));
         replaceTableImpl(identifier, (FileStoreTable) existing, newSchema);
     }
 

@@ -645,4 +645,37 @@ public class FileSystemCatalogTest extends CatalogTestBase {
         fileIO.mkdirs(schemaPath.getParent());
         fileIO.overwriteFileUtf8(schemaPath, legacySchema.toString());
     }
+
+    @Test
+    public void testReplaceTableWithInvalidSchemaKeepsExistingTable() throws Exception {
+        catalog.createDatabase("replace_invalid_db", false);
+        Identifier identifier = Identifier.create("replace_invalid_db", "t");
+        catalog.createTable(
+                identifier, Schema.newBuilder().column("id", DataTypes.INT()).build(), false);
+
+        BatchWriteBuilder writeBuilder = catalog.getTable(identifier).newBatchWriteBuilder();
+        try (IOManager ioManager = IOManager.create(tempFile.resolve("io").toString());
+                BatchTableWrite write = writeBuilder.newWrite().withIOManager(ioManager);
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(7));
+            commit.commit(write.prepareCommit());
+        }
+        Long snapshotId =
+                ((FileStoreTable) catalog.getTable(identifier))
+                        .snapshotManager()
+                        .latestSnapshotId();
+
+        Schema invalidSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("changelog-producer", "input")
+                        .build();
+
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, invalidSchema, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("changelog-producer");
+
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+    }
 }

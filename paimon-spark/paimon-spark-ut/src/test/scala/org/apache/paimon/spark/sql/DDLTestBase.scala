@@ -386,6 +386,26 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon DDL: REPLACE TABLE with invalid schema preserves existing table and snapshots") {
+    withTable("src", "t") {
+      sql("CREATE TABLE src (id INT) USING paimon")
+      sql("INSERT INTO src VALUES (1), (2)")
+      sql("CREATE TABLE t (id INT) USING paimon")
+      sql("INSERT INTO t VALUES (7), (8)")
+      val oldSnapshotId = loadTable("t").snapshotManager().latestSnapshotId()
+
+      val error = intercept[UnsupportedOperationException] {
+        sql("REPLACE TABLE t TBLPROPERTIES ('changelog-producer' = 'input') AS SELECT * FROM src")
+      }
+      Assertions.assertTrue(error.getMessage.contains("changelog-producer"))
+      if (gteqSpark3_4) {
+        Assertions.assertTrue(spark.catalog.tableExists("t"))
+      }
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
+      Assertions.assertEquals(oldSnapshotId, loadTable("t").snapshotManager().latestSnapshotId())
+    }
+  }
+
   test("Paimon DDL: CREATE TABLE fails when table exists") {
     withTable("t") {
       sql("CREATE TABLE t (id BIGINT, data STRING) USING paimon")
