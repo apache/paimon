@@ -27,7 +27,8 @@ import org.apache.paimon.table.source.{DataSplit, Split}
 import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.connector.read.Batch
+import org.apache.spark.sql.types._
 
 import java.util.Collections
 
@@ -48,6 +49,27 @@ case class PaimonScan(
     preserveDataGrouping: Boolean = false,
     override val pushedBucketFilters: Seq[Predicate] = Seq.empty)
   extends PaimonBaseScan(table) {
+
+  override def toBatch: Batch = {
+    val batch = super.toBatch
+    if (
+      !conf.getConfString("spark.sql.paimon.vectorized", "false").toBoolean ||
+      !PaimonAppendScan.isSimple(this) || requiredSchema.isEmpty || !requiredSchema.fields.forall(
+        _.dataType match {
+          case IntegerType | LongType | ShortType | FloatType | DoubleType | ByteType | DateType |
+              BooleanType | StringType | _: DecimalType =>
+            true
+          case _ => false
+        })
+    ) return batch
+    batch match {
+      case pb: PaimonBatch
+          if pb.dataProjection == null && pb.inputPartitions.nonEmpty &&
+            pb.inputPartitions.forall(_.splits.forall(rawParquet)) =>
+        PaimonColumnarBatch(pb, readSchema())
+      case _ => batch
+    }
+  }
 
   private def rawParquet(split: Split): Boolean = split match {
     case ds: DataSplit if ds.getClass == classOf[DataSplit] =>

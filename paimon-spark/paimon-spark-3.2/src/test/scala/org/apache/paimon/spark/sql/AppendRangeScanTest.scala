@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.globalindex.IndexedSplit
-import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.spark.{PaimonColumnarBatch, PaimonSparkTestBase}
 
 class AppendRangeScanTest extends PaimonSparkTestBase {
 
@@ -48,6 +48,14 @@ class AppendRangeScanTest extends PaimonSparkTestBase {
         assert(parts.map(_.splits.head.rowCount()).sum == 12347)
         val after = spark.sql(query).collect().sortBy(_.getLong(0))
         assert(before.toList == after.toList)
+        withSparkSQLConf(
+          "spark.sql.paimon.vectorized" -> "true",
+          "spark.sql.paimon.parquet.prefetch" -> "2") {
+          val indexed = getPaimonScan(query)
+          assert(sliced(indexed))
+          assert(!indexed.toBatch.isInstanceOf[PaimonColumnarBatch])
+          assert(before.toList == spark.sql(query).collect().sortBy(_.getLong(0)).toList)
+        }
         val all = spark.sql("SELECT id FROM t").collect().map(_.getLong(0)).sorted
         assert(all.sameElements((12347L until 24694L).toArray[Long]))
       }

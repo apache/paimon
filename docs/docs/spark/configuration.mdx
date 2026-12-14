@@ -129,6 +129,21 @@ Each extra reader can hold a batch and an open stream. Check executor memory and
 requests, especially for early exits. Background I/O may fall outside the CPU and byte
 counters of Spark's task thread.
 
+## Columnar Parquet reads in Spark 3.2
+
+Set `spark.sql.paimon.vectorized=true` to expose flat Parquet batches directly to Spark.
+The default is `false`. The reader supports booleans, integral types, floating point types,
+dates, strings and decimals. When a cast or a position filter returns transformed rows,
+the reader builds batches from those rows so that Spark sees the transformations.
+
+This option applies to ordinary append tables. A mixed-format scan, unsupported column,
+primary key, metadata column, pushed limit, top-N, query authorization, row tracking,
+data evolution or deletion vector keeps the row reader. Check the physical plan and
+compare executor CPU time. Rebuilding batches can cost more than row conversion.
+
+A split divided into row ranges uses the row reader. Other eligible tasks can combine
+prefetching with columnar reads. All three Spark 3.2 options are disabled by default.
+
 ## Shared Paimon Options
 
 See [CatalogOptions](../maintenance/configurations#catalogoptions) for catalog settings and
