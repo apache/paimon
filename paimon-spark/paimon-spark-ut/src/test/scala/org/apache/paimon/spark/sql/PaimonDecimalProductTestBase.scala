@@ -131,4 +131,20 @@ abstract class PaimonDecimalProductTestBase extends PaimonSparkTestBase {
       assert(df.collect().toList.map(_.toString) == List("[6.50,1.00]"))
     }
   }
+
+  test("preserve Spark decimal evaluation for both orders of a mixed union") {
+    withTable("pk", "t") {
+      sql("""CREATE TABLE pk (i INT, price DECIMAL(7,2)) USING paimon
+            |TBLPROPERTIES ('primary-key'='i')""".stripMargin)
+      sql("CREATE TABLE t (i INT, price DECIMAL(7,2)) USING paimon")
+      sql("INSERT INTO pk VALUES (2,3.25)")
+      sql("INSERT INTO t VALUES (3,0.50)")
+      for ((left, right) <- Seq(("t", "pk"), ("pk", "t"))) {
+        val df = spark.sql(
+          s"SELECT SUM(i*price) FROM (SELECT * FROM $left UNION ALL SELECT * FROM $right) u")
+        assert(!unscaled(df.queryExecution.optimizedPlan), df.queryExecution.optimizedPlan)
+        assert(df.collect().map(_.toString).toList == List("[8.00]"))
+      }
+    }
+  }
 }

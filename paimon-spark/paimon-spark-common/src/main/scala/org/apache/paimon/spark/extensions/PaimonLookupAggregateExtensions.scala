@@ -203,10 +203,18 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
 
   private def simple(e: Expression, wide: Boolean): Boolean = e match {
     case _: Attribute | _: Literal => !wide || e.dataType.isInstanceOf[NumericType]
-    case _: Divide | _: Add | _: Subtract if wide =>
-      e.children.forall(simple(_, wide))
-    case _: CheckOverflow | _: Multiply | _: Cast | _: MakeDecimal | _: UnscaledValue =>
-      e.children.forall(simple(_, wide))
+    // A view can retain ANSI evaluation after the session switches to legacy mode.
+    // Moving a throwing expression would evaluate it even on unmatched fact rows.
+    // Compare against legacy constructors to handle Spark's different eval-mode APIs.
+    case a: Add if wide && a == new Add(a.left, a.right) => a.children.forall(simple(_, wide))
+    case s: Subtract if wide && s == new Subtract(s.left, s.right) =>
+      s.children.forall(simple(_, wide))
+    case d: Divide if wide && d == new Divide(d.left, d.right) => d.children.forall(simple(_, wide))
+    case m: Multiply if m == new Multiply(m.left, m.right) => m.children.forall(simple(_, wide))
+    case c: Cast if !c.ansiEnabled => simple(c.child, wide)
+    case c: CheckOverflow if c.nullOnOverflow => simple(c.child, wide)
+    case m: MakeDecimal if m.nullOnOverflow => simple(m.child, wide)
+    case u: UnscaledValue => simple(u.child, wide)
     case other =>
       val child = Compatibility.unwrapDecimalOperand(other)
       (child ne other) && simple(child, wide)

@@ -81,4 +81,19 @@ abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
       check(query.replace("k=i", "k>=i"), 6)
     }
   }
+
+  test("preserve different join keys under a subquery alias") {
+    withTable("facts", "dim") {
+      sql("CREATE TABLE facts (k INT, active INT) USING paimon")
+      sql("CREATE TABLE dim (i INT, v INT) USING paimon")
+      sql("INSERT INTO facts VALUES (1,1), (1,0), (2,1), (NULL,1)")
+      sql("INSERT INTO dim VALUES (1,1), (1,1), (1,2), (2,NULL)")
+      val from = "FROM (facts CROSS JOIN dim) j"
+      val query =
+        s"SELECT * FROM (SELECT COUNT(*) a $from WHERE k=i) l, (SELECT COUNT(*) b $from WHERE active=v) r"
+      withSparkSQLConf("spark.sql.autoBroadcastJoinThreshold" -> "-1") {
+        check(query, 4)
+      }
+    }
+  }
 }

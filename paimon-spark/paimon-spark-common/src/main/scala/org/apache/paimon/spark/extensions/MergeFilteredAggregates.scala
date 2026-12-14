@@ -83,7 +83,7 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
     }
     val common = normalized.map(_.predicates).reduceLeft(_.intersect(_))
     // Never introduce a Cartesian product below the aggregate.
-    if (input.isInstanceOf[Join] && !connected(input, common)) return None
+    if (!connected(input, common)) return None
     val residuals = normalized.map(_.predicates.diff(common).reduceLeftOption(And))
     if (residuals.exists(_.isEmpty) || residuals.distinct.size != branches.size) return None
 
@@ -113,6 +113,7 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
   }
 
   private def connected(plan: LogicalPlan, common: Seq[Expression]): Boolean = plan match {
+    case a: SubqueryAlias => connected(a.child, common)
     case j: Join =>
       common.exists {
         case EqualTo(l: Attribute, r: Attribute) =>

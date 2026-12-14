@@ -110,9 +110,16 @@ private[spark] object CompactDecimalProduct extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (plan.isStreaming) return plan
 
-    lazy val fields = AttributeSet(plan.collect {
-      case r: DataSourceV2Relation if PaimonAppendRelation.ordinaryAppend(r) => r.output
-    }.flatten)
+    // A union inherits the first child's attribute IDs. Checking only the referenced
+    // attributes would let an eligible first child hide a primary-key or non-Paimon input.
+    val inputs = plan.collectLeaves()
+    if (
+      !inputs.forall {
+        case r: DataSourceV2Relation => PaimonAppendRelation.ordinaryAppend(r)
+        case _ => false
+      }
+    ) return plan
+    lazy val fields = AttributeSet(inputs.flatMap(_.output))
 
     plan.transformUp {
       case node @ (_: Aggregate | _: Project) =>

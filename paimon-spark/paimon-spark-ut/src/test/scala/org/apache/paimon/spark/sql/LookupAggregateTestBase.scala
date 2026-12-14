@@ -135,4 +135,28 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
       }
     }
   }
+
+  test("preserve an ANSI cast inside a legacy lookup aggregate") {
+    withTable("facts", "dim") {
+      sql("CREATE TABLE facts (k INT, raw STRING) USING paimon")
+      sql("CREATE TABLE dim (id INT) USING paimon")
+      sql("INSERT INTO facts VALUES (1, '1.23'), (2, 'bad')")
+      sql("INSERT INTO dim VALUES (1)")
+      // Parse the cast under ANSI as a view can do. Resolve the enclosing SUM
+      // after changing the session to legacy mode.
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        val plan = spark.sessionState.sqlParser.parsePlan(
+          "SELECT id, SUM(CAST(raw AS DECIMAL(10,2))) FROM facts JOIN dim ON k=id GROUP BY id")
+        withSparkSQLConf(
+          "spark.sql.ansi.enabled" -> "false",
+          "spark.sql.cbo.joinReorder.enabled" -> "false") {
+          val query = spark.sessionState.executePlan(plan)
+          val rows = query.executedPlan.executeCollect()
+          assert(rows.length == 1 && rows.head.getInt(0) == 1)
+          assert(rows.head.getDecimal(1, 20, 2).toString == "1.23")
+          assert(!query.optimizedPlan.treeString.contains("_paimon_partial"))
+        }
+      }
+    }
+  }
 }
