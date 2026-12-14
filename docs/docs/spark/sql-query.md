@@ -199,6 +199,43 @@ To inspect row kinds, including deletes, query the [`audit_log` system table](..
 
 ## Query Optimization
 
+### Optional aggregate rules for Spark 3.2
+
+For batch queries on ordinary Paimon append tables, register the desired extensions at
+session startup after `PaimonSparkSessionExtensions`. For example, to share scans across
+scalar aggregates, use the following option.
+
+```bash
+--conf spark.sql.extensions=org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions,org.apache.paimon.spark.extensions.PaimonRangeAggregateExtensions
+```
+
+The extensions in `org.apache.paimon.spark.extensions` can be enabled independently.
+
+* `PaimonRangeAggregateExtensions` combines uncorrelated scalar aggregates such as counts
+  and averages for different ranges of a quantity column. It can also combine cross joins
+  of single-row aggregates over identical inputs. Common predicates stay below the aggregate.
+  Each aggregate has its own filter for the remaining predicates. This requires subquery
+  reuse. Check file counts as separate predicates may allow better pruning.
+* `PaimonLookupAggregateExtensions` computes subtotals by fact key before an inner equality
+  join. It handles a single `COUNT(*)` in a three-table join or a compact decimal `SUM`
+  grouped by the lookup key. A sum grouped by multiple string labels from one lookup
+  and a column from another lookup can also qualify. The rule applies the other lookup
+  first and avoids moving a selective label filter. A final aggregation after the join
+  accounts for duplicate matches, missing keys and labels shared by multiple keys.
+  Join hints and CBO join reordering take precedence. High-cardinality keys can make
+  the extra aggregation more expensive.
+* `PaimonDecimalProductExtensions` uses unscaled integers for exact compact decimal expressions
+  in projections and aggregates. For example, an `INT` quantity times a `DECIMAL(7, 2)` price
+  fits in a signed long at scale 2. Spark restores the declared decimal type before summing.
+  The rule requires lossless casts, an exact scale and at most 18 digits in the result.
+  It also supports same-scale sums and differences. Division by a literal qualifies only
+  when an integral multiplier works for every input. From scale 2 to scale 6, division by 2
+  multiplies the unscaled value by 5000. Division by 3 keeps Spark's rounding behavior.
+
+The rules skip streaming queries and ANSI mode. Inputs with per-read overrides, query
+authorization, row tracking, data evolution, deletion vectors, an explicit scan bucket
+or automatic scan protection tags are excluded.
+
 ### Repartition Oversized Scan Output
 
 This optimization is disabled by default. Enable it for the Spark session with:
