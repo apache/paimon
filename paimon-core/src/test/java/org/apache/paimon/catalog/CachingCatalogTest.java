@@ -77,7 +77,8 @@ import static java.util.Collections.singletonList;
 import static java.util.Collections.singletonMap;
 import static org.apache.paimon.data.BinaryString.fromString;
 import static org.apache.paimon.options.CatalogOptions.CACHE_EXPIRE_AFTER_ACCESS;
-import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_MAX_MEMORY;
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_MAX_MEMORY;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SIDECAR_MAX_MEMORY;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SMALL_FILE_MEMORY;
@@ -713,7 +714,7 @@ class CachingCatalogTest extends CatalogTestBase {
     }
 
     @Test
-    public void testGlobalIndexCacheSharedAcrossTables() throws Exception {
+    public void testReadCachesAreSharedWithinOneCatalog() throws Exception {
         CachingCatalog caching = new CachingCatalog(catalog, new Options());
         Identifier first = Identifier.create("db", "global_index_cache_1");
         Identifier second = Identifier.create("db", "global_index_cache_2");
@@ -726,11 +727,22 @@ class CachingCatalogTest extends CatalogTestBase {
         assertThat(table.copy(Collections.emptyMap()).globalIndexCache())
                 .isSameAs(caching.globalIndexCache);
 
-        Options disabled = new Options();
-        disabled.set(CACHE_GLOBAL_INDEX_MAX_MEMORY, MemorySize.ofBytes(0));
-        CachingCatalog noCache = new CachingCatalog(catalog, disabled);
-        assertThat(noCache.globalIndexCache).isNull();
-        assertThat(((FileStoreTable) noCache.getTable(first)).globalIndexCache()).isNull();
+        assertThat(caching.globalIndexCache.metadata().maxBytes()).isEqualTo(32L << 20);
+        assertThat(caching.globalIndexCache.content().maxBytes()).isEqualTo(128L << 20);
+
+        CachingCatalog other = new CachingCatalog(catalog, new Options());
+        assertThat(other.globalIndexCache.metadata())
+                .isNotSameAs(caching.globalIndexCache.metadata());
+        assertThat(other.globalIndexCache.content())
+                .isNotSameAs(caching.globalIndexCache.content());
+
+        Options options = new Options();
+        options.set(CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE, MemorySize.ofBytes(0));
+        options.set(CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE, MemorySize.ofKibiBytes(32));
+        FileStoreTable configured =
+                (FileStoreTable) new CachingCatalog(catalog, options).getTable(first);
+        assertThat(configured.globalIndexCache().metadata().maxBytes()).isZero();
+        assertThat(configured.globalIndexCache().content().maxBytes()).isEqualTo(32L << 10);
     }
 
     @ParameterizedTest

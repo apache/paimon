@@ -25,9 +25,9 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.iceberg.IcebergCommitCallback;
 import org.apache.paimon.iceberg.IcebergOptions;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
@@ -120,7 +120,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     @Nullable protected transient Cache<Path, Snapshot> snapshotCache;
     @Nullable protected transient Cache<String, Statistics> statsCache;
     @Nullable protected transient DVMetaCache dvmetaCache;
-    @Nullable protected transient CacheManager globalIndexCache;
+    @Nullable protected transient GlobalIndexCache globalIndexCache;
 
     protected AbstractFileStoreTable(
             FileIO fileIO,
@@ -190,13 +190,13 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     }
 
     @Override
-    public void setGlobalIndexCache(CacheManager cache) {
+    public void setGlobalIndexCache(GlobalIndexCache cache) {
         this.globalIndexCache = cache;
     }
 
     @Nullable
     @Override
-    public CacheManager globalIndexCache() {
+    public GlobalIndexCache globalIndexCache() {
         return globalIndexCache;
     }
 

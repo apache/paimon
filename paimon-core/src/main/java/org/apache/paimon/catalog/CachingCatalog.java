@@ -21,8 +21,7 @@ package org.apache.paimon.catalog;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
-import org.apache.paimon.io.cache.CacheManager;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
@@ -52,7 +51,8 @@ import static org.apache.paimon.options.CatalogOptions.CACHE_DV_MAX_NUM;
 import static org.apache.paimon.options.CatalogOptions.CACHE_ENABLED;
 import static org.apache.paimon.options.CatalogOptions.CACHE_EXPIRE_AFTER_ACCESS;
 import static org.apache.paimon.options.CatalogOptions.CACHE_EXPIRE_AFTER_WRITE;
-import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_MAX_MEMORY;
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_MAX_MEMORY;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SIDECAR_MAX_MEMORY;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SMALL_FILE_MEMORY;
@@ -79,7 +79,7 @@ public class CachingCatalog extends DelegateCatalog {
     // partition cache will affect data latency
     @Nullable protected Cache<Identifier, List<Partition>> partitionCache;
     @Nullable protected DVMetaCache dvMetaCache;
-    @Nullable protected final CacheManager globalIndexCache;
+    protected final GlobalIndexCache globalIndexCache;
 
     public CachingCatalog(Catalog wrapped, Options options) {
         super(wrapped);
@@ -132,15 +132,11 @@ public class CachingCatalog extends DelegateCatalog {
             this.dvMetaCache = new DVMetaCache(cacheDvMaxNum);
         }
 
-        // pages are allocated on demand, so an unused cache costs nothing
-        MemorySize globalIndexMaxMemory = options.get(CACHE_GLOBAL_INDEX_MAX_MEMORY);
+        // Preserve explicit zero budgets so readers do not fall back to private caches.
         this.globalIndexCache =
-                globalIndexMaxMemory.getBytes() == 0
-                        ? null
-                        : new CacheManager(
-                                globalIndexMaxMemory,
-                                BTreeIndexOptions.BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO
-                                        .defaultValue());
+                new GlobalIndexCache(
+                        options.get(CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE).getBytes(),
+                        options.get(CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE).getBytes());
         init(Ticker.systemTicker());
     }
 
@@ -336,9 +332,7 @@ public class CachingCatalog extends DelegateCatalog {
             if (dvMetaCache != null) {
                 storeTable.setDVMetaCache(dvMetaCache);
             }
-            if (globalIndexCache != null) {
-                storeTable.setGlobalIndexCache(globalIndexCache);
-            }
+            storeTable.setGlobalIndexCache(globalIndexCache);
         }
 
         return table;
