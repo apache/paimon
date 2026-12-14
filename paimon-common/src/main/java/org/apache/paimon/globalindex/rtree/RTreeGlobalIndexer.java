@@ -25,7 +25,7 @@ import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.io.cache.CacheManager;
+import org.apache.paimon.globalindex.rtree.RTreeIndexReader.PageCache;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
@@ -72,7 +72,7 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
 
     private final DataField field;
     private final int pageSize;
-    private final LazyField<CacheManager> cacheManager;
+    private final LazyField<PageCache> cacheManager;
 
     public RTreeGlobalIndexer(DataField field, Options options) {
         checkArgument(
@@ -92,7 +92,7 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
         cacheManager =
                 new LazyField<>(
                         () ->
-                                new CacheManager(
+                                new PageCache(
                                         options.get(RTreeIndexOptions.CACHE_SIZE),
                                         options.get(RTreeIndexOptions.HIGH_PRIORITY_POOL_RATIO)));
     }

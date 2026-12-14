@@ -24,7 +24,7 @@ import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
-import org.apache.paimon.io.cache.CacheManager;
+import org.apache.paimon.globalindex.rtree.RTreeIndexReader.PageCache;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.IOUtils;
@@ -66,7 +66,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
 
     private final DataField field;
     private final GlobalIndexFileReader fileReader;
-    private final CacheManager cacheManager;
+    private final PageCache cacheManager;
     private final long totalRowCount;
     private final ExecutorService executor;
     private final Map<Path, RTreeIndexReader> readerCache = new ConcurrentHashMap<>();
@@ -83,7 +83,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor,
-            CacheManager cacheManager) {
+            PageCache cacheManager) {
         if (totalRowCount < 0) {
             throw new IllegalArgumentException(
                     "Total row count must be non-negative, but was " + totalRowCount + ".");
