@@ -19,7 +19,7 @@ from typing import List, Optional
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.push_down_utils import extract_partition_spec_from_predicate, has_array_predicate
+from pypaimon.read.push_down_utils import extract_partition_spec_from_predicate
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.format.format_table import FormatTable
 from pypaimon.table.format.format_table_scan import FormatTableScan
@@ -31,22 +31,11 @@ class FormatReadBuilder:
         self.table = table
         self._projection: Optional[List[str]] = None
         self._limit: Optional[int] = None
+        self._predicate: Optional[Predicate] = None
         self._partition_filter: Optional[dict] = None
 
     def with_filter(self, predicate: Predicate) -> "FormatReadBuilder":
-        if has_array_predicate(predicate):
-            raise NotImplementedError("Array membership filters require a FileStore table")
-        ok = (
-            self._partition_filter is None
-            and self.table.partition_keys
-            and predicate
-        )
-        if ok:
-            spec = extract_partition_spec_from_predicate(
-                predicate, self.table.partition_keys
-            )
-            if spec is not None:
-                self._partition_filter = spec
+        self._predicate = predicate
         return self
 
     def with_projection(self, projection: List[str]) -> "FormatReadBuilder":
@@ -64,16 +53,19 @@ class FormatReadBuilder:
         return self
 
     def new_scan(self) -> FormatTableScan:
-        return FormatTableScan(
-            self.table,
-            partition_filter=self._partition_filter,
-        )
+        partition_filter = self._partition_filter
+        if partition_filter is None:
+            partition_filter = extract_partition_spec_from_predicate(
+                self._predicate, self.table.partition_keys
+            )
+        return FormatTableScan(self.table, partition_filter=partition_filter)
 
     def new_read(self) -> FormatTableRead:
         return FormatTableRead(
             table=self.table,
             projection=self._projection,
             limit=self._limit,
+            predicate=self._predicate,
         )
 
     def new_predicate_builder(self) -> PredicateBuilder:

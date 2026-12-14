@@ -2780,6 +2780,88 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual([{'amount': order['amount']}], read('-s', 'amount', '-w', 'id IS NOT NULL', '-l', '1'))
         self.assertEqual([], read('-s', 'amount', '-w', 'id = 0'))
 
+    def test_cli_table_read_format_json_nullable_values(self):
+        identifier = 'test_db.nullable_values'
+        tags = pa.list_(pa.int32())
+        schema = pa.schema([('id', pa.int64()), ('tags', tags)])
+        self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema), False)
+        empty = self._run_table_command_success('read', identifier, '--select', 'tags,id')
+        self.assertIn('Columns: [tags, id]', empty)
+        self.assertEqual([], json.loads(self._run_table_command_success('read', identifier, '--format', 'json')))
+
+        self._append_table_row(identifier, id=9007199254740993, tags=pa.scalar([1, None], type=tags))
+        self._append_table_row(identifier, id=pa.scalar(None, type=pa.int64()), tags=pa.scalar(None, type=tags))
+
+        for limit in ('0', '2'):
+            with self.subTest(limit=limit):
+                output = self._run_table_command_success('read', identifier, '--limit', limit, '--format', 'json')
+                self.assertCountEqual(json.loads(output), [
+                    {'id': 9007199254740993, 'tags': [1, None]}, {'id': None, 'tags': None}])
+        self.assertIn('9007199254740993', self._run_table_command_success('read', identifier, '--select', 'id'))
+
+    def test_cli_table_read_format_json_values(self):
+        from pypaimon.common.file_io import FileIO
+        from pypaimon.common.identifier import Identifier
+        from pypaimon.table.format import Format, FormatTable
+
+        schema = Schema.from_pyarrow_schema(pa.schema([
+            ('id', pa.int64()), ('tags', pa.list_(pa.int32())), ('price', pa.decimal128(18, 2)),
+            ('d', pa.date32()), ('t', pa.time32('ms')), ('v', pa.float64()), ('samples', pa.list_(pa.float64()))]))
+        location = Path(self.tempdir) / 'format_json'
+        location.mkdir()
+        (location / 'a.json').write_text(
+            '{"id":1}\n{"id":2,"tags":[1,null],"price":1000000000000000.01,"d":"2024-01-01","t":"01:02:03"}\n')
+        (location / 'b.json').write_text('{"id":3,"v":"NaN","samples":[1.5,"Infinity","-Infinity",null]}\n')
+        table = FormatTable(FileIO.get(str(location)), Identifier('test_db', 'format_json'),
+                            TableSchema.from_schema(0, schema), str(location), Format.JSON)
+        with patch('pypaimon.cli.cli.create_catalog') as create_catalog:
+            create_catalog.return_value.get_table.return_value = table
+            output = self._run_table_command_success(
+                'read', 'test_db.format_json', '--where', 'id = 2', '--select', 'tags,price,d,t',
+                '--limit', '1', '--format', 'json')
+            self.assertEqual(json.loads(output), [
+                {'tags': [1, None], 'price': '1000000000000000.01', 'd': '2024-01-01', 't': '01:02:03'}])
+            output = self._run_table_command_success(
+                'read', 'test_db.format_json', '--where', 'id = 3', '--select', 'v,samples', '--format', 'json')
+            self.assertEqual(json.loads(output, parse_constant=self.fail), [
+                {'v': 'NaN', 'samples': [1.5, 'Infinity', '-Infinity', None]}])
+            rows = self._run_table_command_success(
+                'read', 'test_db.format_json', '--select', 'id,tags', '--limit', '0', '--format', 'json')
+            self.assertEqual(sorted(json.loads(rows), key=lambda r: r['id']), [
+                {'id': 1, 'tags': None}, {'id': 2, 'tags': [1, None]}, {'id': 3, 'tags': None}])
+
+    def test_cli_table_read_format_split_limit(self):
+        from pypaimon.common.file_io import FileIO
+        from pypaimon.common.identifier import Identifier
+        from pypaimon.table.format import Format, FormatTable, FormatTableScan
+
+        schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64()), ('v', pa.float64())]))
+        location = Path(self.tempdir) / 'format_csv'
+        location.mkdir()
+        # The first split is filtered out. Without the declared DOUBLE type the next splits infer int64 and double.
+        for name, rows in [('a', '0,0'), ('b', '1,1'), ('c', '2,2.5\n3,3.5'), ('d', '4,4.5')]:
+            (location / f'{name}.csv').write_text(f'id,v\n{rows}\n')
+        table = FormatTable(FileIO.get(str(location)), Identifier('test_db', 'format_csv'),
+                            TableSchema.from_schema(0, schema), str(location), Format.CSV)
+        plan = table.new_read_builder().new_scan().plan()
+        plan.splits().sort(key=lambda split: split.file_path)
+        args = ['read', 'test_db.format_csv', '--where', 'id > 0', '--select', 'v']
+        with patch('pypaimon.cli.cli.create_catalog') as create_catalog, \
+                patch.object(FormatTableScan, 'plan', return_value=plan), \
+                patch.object(table.file_io, 'new_input_stream', wraps=table.file_io.new_input_stream) as stream:
+            create_catalog.return_value.get_table.return_value = table
+            rows = self._run_table_command_success(*args, '--limit', '2', '--format', 'json')
+            values = json.loads(rows)
+            self.assertEqual(values, [{'v': 1.0}, {'v': 2.5}])
+            self.assertIsInstance(values[0]['v'], float)
+            self.assertEqual(stream.call_count, 3)
+            rows = self._run_table_command_success(*args, '--limit', '0', '--format', 'json')
+            self.assertEqual(json.loads(rows), [{'v': 1.0}, {'v': 2.5}, {'v': 3.5}, {'v': 4.5}])
+            output = self._run_table_command_success(*args, '--limit', '0')
+            header, *values = output.split()
+            self.assertEqual(header, 'v')
+            self.assertEqual([float(v) for v in values], [1.0, 2.5, 3.5, 4.5])
+
     def test_cli_table_read_format_json_with_select(self):
         """Test table read with --format json and --select."""
         import json
