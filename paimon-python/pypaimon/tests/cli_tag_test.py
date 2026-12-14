@@ -29,6 +29,7 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.cli.cli import main
+from pypaimon.tests.cli_test_helpers import assert_invalid_table_identifiers
 
 
 class CliTagTest(unittest.TestCase):
@@ -253,27 +254,6 @@ class CliTagTest(unittest.TestCase):
     # -- bad input -----------------------------------------------------------
 
     def test_invalid_identifier(self):
-        invalid_identifiers = (
-            'nodot',
-            '.t',
-            'db.',
-            ' .t',
-            'db. ',
-            'db.t.extra',
-            'db. $snapshots',
-            'db.$snapshots',
-            'db.t$',
-            'db.t$branch_',
-            'db.t$ ',
-            'db.t$branch_ ',
-            'db.` `',
-            'db.``',
-            '` `.t',
-            '``.t',
-            'db.`unclosed',
-            '`a`.`b`.`c`',
-            'db.`a`.',
-        )
         commands = (
             lambda ident: ('tag', 'create', ident, 'v1'),
             lambda ident: ('tag', 'list', ident),
@@ -282,17 +262,7 @@ class CliTagTest(unittest.TestCase):
             lambda ident: ('tag', 'rename', ident, 'v1', 'v2'),
             lambda ident: ('tag', 'replace', ident, 'v1'),
         )
-        with patch('pypaimon.CatalogFactory.create',
-                   side_effect=AssertionError('catalog opened')):
-            for make_args in commands:
-                for ident in invalid_identifiers:
-                    argv = make_args(ident)
-                    with self.subTest(argv=argv):
-                        out, err, code = self._run(*argv)
-                        self.assertEqual(('', 1), (out, code))
-                        self.assertIn("Invalid table identifier", err)
-                        self.assertIn("Expected format: 'database.table'", err)
-                        self.assertIn(ident, err)
+        assert_invalid_table_identifiers(self, self._run, commands)
 
     def test_quoted_identifier(self):
         _, err, code = self._run('tag', 'create', '`db`.`t`', 'v1')
