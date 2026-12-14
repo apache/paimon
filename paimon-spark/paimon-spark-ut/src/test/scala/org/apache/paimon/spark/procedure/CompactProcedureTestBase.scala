@@ -1043,6 +1043,40 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
   }
 
   test(
+    "Paimon Procedure: compact unaware bucket append table retains files after a later checked callback failure") {
+    withTable("T") {
+      spark.sql("""
+                  |CREATE TABLE T (id INT)
+                  |TBLPROPERTIES (
+                  |  'bucket'='-1',
+                  |  'write-only'='true',
+                  |  'compaction.min.file-num'='2',
+                  |  'snapshot.num-retained.min'='1',
+                  |  'snapshot.num-retained.max'='1',
+                  |  'snapshot.time-retained'='0 ms')
+                  |""".stripMargin)
+      (0 until 6).foreach(id => spark.sql(s"INSERT INTO T VALUES ($id)"))
+      val table = loadTable("T")
+      CheckedAppendCompactFailure.paths = Seq.empty
+      val callback = classOf[CheckedAppendCompactFailureCallback].getName
+
+      assertThatThrownBy(
+        () =>
+          spark
+            .sql("CALL sys.compact(table => 'T', options => " +
+              s"'compaction.multi-batch.enabled=true,compaction.file-num-limit=2,commit.callbacks=$callback')")
+            .collect())
+        .hasStackTraceContaining("Injected checked append compact callback failure")
+
+      Assertions.assertThat(lastSnapshotId(table)).isEqualTo(8L)
+      Assertions.assertThat(table.snapshotManager().earliestSnapshotId()).isEqualTo(1L)
+      Assertions.assertThat(CheckedAppendCompactFailure.paths.size).isEqualTo(5)
+      Assertions.assertThat(CheckedAppendCompactFailure.paths.forall(table.fileIO().exists)).isTrue
+      checkAnswer(spark.sql("SELECT * FROM T"), (0 until 6).map(Row(_)))
+    }
+  }
+
+  test(
     "Paimon Procedure: compact unaware bucket append table across batches with partition filter") {
     withTable("T") {
       spark.sql("""
@@ -3960,6 +3994,42 @@ class FailingAppendCompactCallback extends CommitCallback {
   override def call(context: CommitCallback.Context): Unit = {
     if (context.snapshot.commitKind() == CommitKind.COMPACT) {
       throw new RuntimeException("Injected append compact post-commit failure")
+    }
+  }
+
+  override def retry(committable: ManifestCommittable): Unit = {}
+
+  override def close(): Unit = {}
+}
+
+private object CheckedAppendCompactFailure {
+  @volatile var paths: Seq[Path] = Seq.empty
+}
+
+class CheckedAppendCompactFailureCallback extends CommitCallback {
+
+  private var table: FileStoreTable = _
+
+  override def setTable(table: FileStoreTable): Unit = {
+    this.table = table
+  }
+
+  override def call(context: CommitCallback.Context): Unit = {
+    if (context.snapshot.commitKind() == CommitKind.COMPACT) {
+      if (context.snapshot.commitIdentifier() == 0L) {
+        CheckedAppendCompactFailure.paths = table
+          .newSnapshotReader()
+          .withSnapshot(context.snapshot)
+          .read()
+          .dataSplits()
+          .asScala
+          .flatMap(
+            split =>
+              split.dataFiles().asScala.map(file => new Path(split.bucketPath(), file.fileName())))
+          .toList
+      } else if (context.snapshot.commitIdentifier() == 1L) {
+        throw new IOException("Injected checked append compact callback failure")
+      }
     }
   }
 

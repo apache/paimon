@@ -699,20 +699,17 @@ public class CompactProcedure extends BaseProcedure {
             if (commitState == null) {
                 commit.commit(messages);
             } else {
-                try {
-                    commit.commitBatch(commitIdentifier, messages);
-                    // Confirm only after the commit and its callbacks return normally. This lookup
-                    // reads snapshot files, so multi-batch requires filesystem-managed snapshots.
-                    commitState.snapshotPublished |=
-                            table.snapshotManager()
-                                    .latestSnapshotOfUser(commitState.commitUser)
-                                    .isPresent();
-                } catch (RuntimeException | Error failure) {
-                    // Either operation can fail after publication. Block expiration before
-                    // propagating the original failure, without attempting another snapshot lookup.
-                    commitState.publicationIncomplete = true;
-                    throw failure;
-                }
+                // Block expiration unless both the commit and confirmation return normally,
+                // including when callbacks throw checked exceptions.
+                commitState.publicationIncomplete = true;
+                commit.commitBatch(commitIdentifier, messages);
+                // This lookup reads snapshot files, so multi-batch requires filesystem-managed
+                // snapshots.
+                commitState.snapshotPublished |=
+                        table.snapshotManager()
+                                .latestSnapshotOfUser(commitState.commitUser)
+                                .isPresent();
+                commitState.publicationIncomplete = false;
             }
         } catch (Exception e) {
             throw new RuntimeException(e);
