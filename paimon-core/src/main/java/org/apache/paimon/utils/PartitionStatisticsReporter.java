@@ -89,7 +89,7 @@ public class PartitionStatisticsReporter implements Closeable {
                 });
         SnapshotReader reader = snapshotReader.withMode(ScanMode.ALL).withSnapshot(snapshot);
         List<PartitionStatistics> statistics = new ArrayList<>(specs.size());
-        if (reader instanceof SnapshotReaderImpl && !table.coreOptions().dataEvolutionEnabled()) {
+        if (reader instanceof SnapshotReaderImpl) {
             List<BinaryRow> rows =
                     PartitionPredicate.createBinaryPartitions(
                             specs,
@@ -113,7 +113,7 @@ public class PartitionStatisticsReporter implements Closeable {
                                 entry == null ? 0 : entry.totalBuckets()));
             }
         } else {
-            // Preserve split semantics for aligned column files and custom readers.
+            // Preserve split semantics for custom readers.
             for (int i = 0; i < specs.size(); i++) {
                 statistics.add(readSplitStatistics(reader, specs.get(i), times.get(i)));
             }

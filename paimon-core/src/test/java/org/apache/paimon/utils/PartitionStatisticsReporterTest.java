@@ -22,6 +22,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -31,7 +32,10 @@ import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.PartitionModification;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
@@ -43,6 +47,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -158,6 +163,9 @@ public class PartitionStatisticsReporterTest {
         assertThat(stats.lastFileCreationTime()).isEqualTo(1729598544974L);
         assertThat(stats.totalBuckets()).isEqualTo(primaryKey ? 1 : -1);
 
+        if (dataEvolution) {
+            updateColumn(table, stats.spec());
+        }
         Map<String, Long> requested = Maps.newHashMap();
         requested.put("c1=a/", time);
         requested.put("c1=b/", time + 1);
@@ -165,16 +173,24 @@ public class PartitionStatisticsReporterTest {
         partitionParams.clear();
         action.report(requested);
         action.report(Collections.emptyMap());
-        if (dataEvolution) {
-            verify(reader, never()).partitionEntries();
-            verify(reader, times(4)).read();
-        } else {
-            verify(reader, times(2)).partitionEntries();
-            verify(reader, never()).read();
-        }
+        verify(reader, times(2)).partitionEntries();
+        verify(reader, never()).read();
         verify(modification, times(2)).alterPartitions(anyList());
         assertThat(partitionParams).hasSize(3);
-        assertThat(partitionParams.get("c1=a/").recordCount()).isEqualTo(2);
+        PartitionStatistics reported = partitionParams.get("c1=a/");
+        if (dataEvolution) {
+            // The previous reporter summed physical files, including overlapping column files.
+            DataSplit split = readPartition(table, stats.spec());
+            assertThat(split.mergedRowCount()).hasValue(2);
+            assertThat(split.rowCount()).isEqualTo(4);
+            assertThat(reported.recordCount()).isEqualTo(split.rowCount());
+            assertThat(reported.fileCount()).isEqualTo(split.dataFiles().size());
+            assertThat(reported.fileSizeInBytes())
+                    .isEqualTo(split.dataFiles().stream().mapToLong(DataFileMeta::fileSize).sum());
+            assertThat(reported.totalBuckets()).isEqualTo(split.totalBuckets());
+        } else {
+            assertThat(reported.recordCount()).isEqualTo(2);
+        }
         assertThat(partitionParams.get("c1=b/").recordCount()).isEqualTo(1);
         assertThat(partitionParams.get("c1=b/").lastFileCreationTime()).isEqualTo(time + 1);
         PartitionStatistics empty = partitionParams.get("c1=empty/");
@@ -184,5 +200,37 @@ public class PartitionStatisticsReporterTest {
         assertThat(empty.lastFileCreationTime()).isEqualTo(time + 2);
         action.close();
         assertThat(closed).isTrue();
+    }
+
+    private static DataSplit readPartition(FileStoreTable table, Map<String, String> spec) {
+        List<DataSplit> splits =
+                table.newSnapshotReader().withPartitionFilter(spec).read().dataSplits();
+        assertThat(splits).hasSize(1);
+        return splits.get(0);
+    }
+
+    private static void updateColumn(FileStoreTable table, Map<String, String> spec)
+            throws Exception {
+        long firstRowId = readPartition(table, spec).dataFiles().get(0).nonNullFirstRowId();
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write =
+                        builder.newWrite()
+                                .withWriteType(table.rowType().project(Arrays.asList("c1", "c3")));
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int i = 0; i < 2; i++) {
+                write.write(
+                        GenericRow.of(
+                                BinaryString.fromString(spec.get("c1")),
+                                BinaryString.fromString("updated")));
+            }
+            List<CommitMessage> updates = write.prepareCommit();
+            for (CommitMessage update : updates) {
+                ((CommitMessageImpl) update)
+                        .newFilesIncrement()
+                        .newFiles()
+                        .replaceAll(file -> file.assignFirstRowId(firstRowId));
+            }
+            commit.commit(updates);
+        }
     }
 }
