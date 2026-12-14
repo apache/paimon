@@ -238,8 +238,8 @@ public class ParquetFileReader implements Closeable {
                 // The selective parse does not apply the metadata filter (e.g. a restricted
                 // withRange), so it only runs with NO_FILTER: any other filter can exclude row
                 // groups, and those reads stay on the official parse to keep the filter's
-                // semantics. ParquetReaderFactory passes the full-file range, which filters
-                // nothing, as NO_FILTER.
+                // semantics. ParquetReaderFactory does not set withRange, so the read options
+                // default to NO_FILTER (ParquetReadOptions.Builder's default).
                 boolean selectiveParserEnabled =
                         "true"
                                 .equals(

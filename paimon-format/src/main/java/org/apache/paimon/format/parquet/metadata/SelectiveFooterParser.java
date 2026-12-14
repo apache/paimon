@@ -106,7 +106,10 @@ public final class SelectiveFooterParser {
     public static final String SELECTIVE_PARSER_ENABLED_KEY =
             "parquet.footer.selective-parser.enabled";
 
-    /** ParquetReadOptions property carrying the comma-joined requested top-level column names. */
+    /**
+     * ParquetReadOptions property carrying the requested top-level column names, joined with the
+     * NUL character ({@link #COLUMN_NAME_SEPARATOR}) so names containing commas remain intact.
+     */
     public static final String REQUESTED_COLUMNS_KEY = "paimon.parquet.footer.requested.columns";
 
     /**
@@ -647,6 +650,14 @@ public final class SelectiveFooterParser {
 
     // ------------------------------------------------------------------ column chunks
 
+    /**
+     * Reads one row group's column chunks. The index references (fields 4-7) are read
+     * unconditionally, even for chunks that end up dropped: they belong to the {@link ColumnChunk}
+     * (not to its {@code meta_data}), thrift struct fields may appear in any order, and the
+     * retain/drop decision depends on {@code meta_data} (field 3) which may come last. Reading them
+     * unconditionally is order-independent and costs only a few scalars; a dropped chunk's
+     * transient shell is discarded afterwards anyway.
+     */
     private void readColumnChunks(List<ColumnChunk> columns) throws IOException {
         ThriftCompactReader.Header listHeader = in.readListHeader();
         if (listHeader.type != ThriftCompactReader.STRUCT) {
@@ -672,32 +683,16 @@ public final class SelectiveFooterParser {
                         meta = readColumnMetaData();
                         break;
                     case 4: // offset_index_offset
-                        if (meta != null) {
-                            chunk.setOffset_index_offset(in.readI64());
-                        } else {
-                            in.skip(type);
-                        }
+                        chunk.setOffset_index_offset(in.readI64());
                         break;
                     case 5: // offset_index_length
-                        if (meta != null) {
-                            chunk.setOffset_index_length(in.readI32());
-                        } else {
-                            in.skip(type);
-                        }
+                        chunk.setOffset_index_length(in.readI32());
                         break;
                     case 6: // column_index_offset
-                        if (meta != null) {
-                            chunk.setColumn_index_offset(in.readI64());
-                        } else {
-                            in.skip(type);
-                        }
+                        chunk.setColumn_index_offset(in.readI64());
                         break;
                     case 7: // column_index_length
-                        if (meta != null) {
-                            chunk.setColumn_index_length(in.readI32());
-                        } else {
-                            in.skip(type);
-                        }
+                        chunk.setColumn_index_length(in.readI32());
                         break;
                     case 8: // crypto_metadata
                     case 9: // encrypted_column_metadata

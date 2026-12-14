@@ -21,6 +21,8 @@ package org.apache.paimon.format.parquet.metadata;
 import org.apache.paimon.format.parquet.ParquetInputFile;
 import org.apache.paimon.format.parquet.ParquetInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringBitmap32;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.parquet.ParquetReadOptions;
@@ -28,12 +30,15 @@ import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.format.ColumnChunk;
 import org.apache.parquet.format.ColumnMetaData;
+import org.apache.parquet.format.ColumnOrder;
 import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.format.Encoding;
 import org.apache.parquet.format.FieldRepetitionType;
 import org.apache.parquet.format.FileMetaData;
+import org.apache.parquet.format.KeyValue;
 import org.apache.parquet.format.RowGroup;
 import org.apache.parquet.format.SchemaElement;
+import org.apache.parquet.format.SortingColumn;
 import org.apache.parquet.format.Statistics;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
 import org.apache.parquet.hadoop.ParquetFileReader;
@@ -57,9 +62,12 @@ import shaded.parquet.org.apache.thrift.protocol.TCompactProtocol;
 import shaded.parquet.org.apache.thrift.protocol.TField;
 import shaded.parquet.org.apache.thrift.protocol.TList;
 import shaded.parquet.org.apache.thrift.protocol.TMap;
+import shaded.parquet.org.apache.thrift.protocol.TProtocol;
+import shaded.parquet.org.apache.thrift.protocol.TStruct;
 import shaded.parquet.org.apache.thrift.transport.TMemoryBuffer;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -1872,9 +1880,12 @@ public class SelectiveFooterParserTest {
     }
 
     // Thrift wire type bytes. The vendored shaded thrift (parquet 1.16) exposes no TType
-    // constants, so spell them out: STRING=11, I32=8, LIST=15, MAP=13.
+    // constants, so spell them out: I16=6, STRING=11, I32=8, I64=10, STRUCT=12, LIST=15, MAP=13.
+    private static final byte TTYPE_I16 = 6;
     private static final byte TTYPE_STRING = 11;
     private static final byte TTYPE_I32 = 8;
+    private static final byte TTYPE_I64 = 10;
+    private static final byte TTYPE_STRUCT = 12;
     private static final byte TTYPE_LIST = 15;
     private static final byte TTYPE_MAP = 13;
 
@@ -2043,5 +2054,393 @@ public class SelectiveFooterParserTest {
         TMemoryBuffer buffer = new TMemoryBuffer(4096);
         metaData.write(new TCompactProtocol(buffer));
         return Arrays.copyOf(buffer.getArray(), buffer.length());
+    }
+
+    // ------------------------------------------------------------------ out-of-order ColumnChunk
+    // fields
+
+    /**
+     * A retained chunk whose index references (fields 4-7) precede meta_data (field 3): thrift
+     * struct fields may appear in any order, so the selective parse must not gate the references on
+     * {@code meta != null} (which is only known once field 3 is read). Both full and selective
+     * modes must match the official parse, which reads fields by id regardless of order.
+     */
+    @Test
+    public void testOutOfOrderColumnChunkIndexFields() throws Exception {
+        FileMetaData metaData = outOfOrderFileMetaData();
+        byte[] footer = serializeFooterWithOutOfOrderChunks(metaData);
+
+        // sanity: the manual writer really reorders fields relative to the generated writer
+        Assertions.assertFalse(
+                Arrays.equals(footer, serializeFooter(metaData)),
+                "expected the manual serialization to reorder ColumnChunk fields");
+
+        ParquetMetadataConverter converter = new ParquetMetadataConverter();
+        ParquetMetadata official =
+                converter.readParquetMetadata(
+                        new ByteArrayInputStream(footer), ParquetMetadataConverter.NO_FILTER);
+
+        // full mode: byte-for-byte equivalent even with out-of-order fields
+        ParquetMetadata full =
+                SelectiveFooterParser.parse(ByteBuffer.wrap(footer), null, converter);
+        Assertions.assertEquals(
+                ParquetMetadata.toPrettyJSON(official), ParquetMetadata.toPrettyJSON(full));
+
+        // selective mode: projecting col_a must retain its offset/column index references
+        ParquetMetadata subset =
+                SelectiveFooterParser.parse(
+                        ByteBuffer.wrap(footer),
+                        new HashSet<>(Collections.singletonList("col_a")),
+                        converter);
+        Assertions.assertEquals(1, subset.getBlocks().size());
+        List<ColumnChunkMetaData> kept = subset.getBlocks().get(0).getColumns();
+        Assertions.assertEquals(1, kept.size());
+        ColumnChunkMetaData selectiveColA = kept.get(0);
+        ColumnChunkMetaData officialColA =
+                official.getBlocks().get(0).getColumns().stream()
+                        .filter(c -> c.getPath().toDotString().equals("col_a"))
+                        .findFirst()
+                        .orElseThrow(() -> new AssertionError("col_a missing from official parse"));
+
+        // pre-fix these were dropped because meta_data (field 3) came last
+        Assertions.assertNotNull(selectiveColA.getOffsetIndexReference(), "offset index lost");
+        Assertions.assertNotNull(selectiveColA.getColumnIndexReference(), "column index lost");
+        Assertions.assertEquals(
+                officialColA.getOffsetIndexReference().getOffset(),
+                selectiveColA.getOffsetIndexReference().getOffset());
+        Assertions.assertEquals(
+                officialColA.getOffsetIndexReference().getLength(),
+                selectiveColA.getOffsetIndexReference().getLength());
+        Assertions.assertEquals(
+                officialColA.getColumnIndexReference().getOffset(),
+                selectiveColA.getColumnIndexReference().getOffset());
+        Assertions.assertEquals(
+                officialColA.getColumnIndexReference().getLength(),
+                selectiveColA.getColumnIndexReference().getLength());
+        Assertions.assertEquals(
+                officialColA.getBloomFilterOffset(), selectiveColA.getBloomFilterOffset());
+        Assertions.assertEquals(
+                officialColA.getBloomFilterLength(), selectiveColA.getBloomFilterLength());
+    }
+
+    /**
+     * End-to-end: rewrite a real file's footer so every ColumnChunk carries its fields 4-7 before
+     * field 3, then read with a real row selection through the vendored {@link ParquetFileReader}.
+     * The page reader locates rows via the offset index; a dropped offset index reference makes the
+     * selection fall back to the whole row group, so {@code candidateRowRanges()} must stay
+     * identical to the official parse and narrower than the full row group.
+     */
+    @Test
+    public void testOutOfOrderFooterWithRealRowSelection() throws Exception {
+        File file = writeSingleColumnMultiPageFile(400);
+        byte[] original = Files.readAllBytes(file.toPath());
+        int footerStart = footerStart(original);
+        byte[] oldFooter = Arrays.copyOfRange(original, footerStart, original.length - 8);
+
+        // deserialize the real footer and re-serialize it with the ColumnChunk fields reordered
+        TMemoryBuffer readBuffer = new TMemoryBuffer(oldFooter.length);
+        readBuffer.write(oldFooter, 0, oldFooter.length);
+        FileMetaData metaData = new FileMetaData();
+        metaData.read(new TCompactProtocol(readBuffer));
+        byte[] newFooter = serializeFooterWithOutOfOrderChunks(metaData);
+        Assertions.assertFalse(
+                Arrays.equals(oldFooter, newFooter), "expected footer bytes to be reordered");
+
+        File rebuilt = rebuildFileWithFooter(original, footerStart, newFooter);
+
+        RoaringBitmap32 selection = new RoaringBitmap32();
+        selection.add(0);
+
+        List<Range> official = candidateRowRanges(rebuilt, false, selection);
+        List<Range> selective = candidateRowRanges(rebuilt, true, selection);
+
+        Assertions.assertEquals(official, selective);
+        long selectiveRows = selective.stream().mapToLong(Range::count).sum();
+        Assertions.assertTrue(
+                selectiveRows < 400,
+                "selection must narrow below the full row group, got " + selective);
+    }
+
+    /** Handcrafted metadata with one row group and two chunks; col_a carries index references. */
+    private static FileMetaData outOfOrderFileMetaData() {
+        FileMetaData metaData = new FileMetaData();
+        metaData.setVersion(1);
+        metaData.setNum_rows(10L);
+        metaData.setCreated_by("handcrafted");
+
+        List<SchemaElement> schema = new ArrayList<>();
+        SchemaElement root = new SchemaElement();
+        root.setName("ooo");
+        root.setNum_children(2);
+        SchemaElement colA = new SchemaElement();
+        colA.setName("col_a");
+        colA.setType(org.apache.parquet.format.Type.INT64);
+        colA.setRepetition_type(FieldRepetitionType.OPTIONAL);
+        SchemaElement colB = new SchemaElement();
+        colB.setName("col_b");
+        colB.setType(org.apache.parquet.format.Type.INT64);
+        colB.setRepetition_type(FieldRepetitionType.OPTIONAL);
+        schema.add(root);
+        schema.add(colA);
+        schema.add(colB);
+        metaData.setSchema(schema);
+
+        RowGroup rowGroup = new RowGroup();
+        List<ColumnChunk> chunks = new ArrayList<>();
+        chunks.add(
+                newChunk(
+                        null,
+                        "col_a",
+                        statsWithNullCountOnly(0L),
+                        1000L,
+                        32,
+                        2048L,
+                        128,
+                        4096L,
+                        256));
+        chunks.add(newChunk(null, "col_b", statsWithNullCountOnly(5L), -1, -1, -1, -1, -1, -1));
+        rowGroup.setColumns(chunks);
+        rowGroup.setTotal_byte_size(160L);
+        rowGroup.setNum_rows(10L);
+        rowGroup.setFile_offset(0L);
+        rowGroup.setTotal_compressed_size(160L);
+        rowGroup.setOrdinal((short) 0);
+        metaData.setRow_groups(Collections.singletonList(rowGroup));
+        return metaData;
+    }
+
+    private File writeSingleColumnMultiPageFile(int rows) throws IOException {
+        MessageType schema =
+                new MessageType(
+                        "sel",
+                        Types.primitive(
+                                        PrimitiveType.PrimitiveTypeName.INT64,
+                                        Type.Repetition.REQUIRED)
+                                .named("id"));
+        File file = tempDir.resolve("sel.parquet").toFile();
+        SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
+        try (ParquetWriter<Group> writer =
+                ExampleParquetWriter.builder(
+                                org.apache.parquet.hadoop.util.HadoopOutputFile.fromPath(
+                                        new org.apache.hadoop.fs.Path(file.toURI().toString()),
+                                        new Configuration()))
+                        .withConf(new Configuration())
+                        .withType(schema)
+                        .withWriteMode(ParquetFileWriter.Mode.OVERWRITE)
+                        .withRowGroupSize(1024 * 1024) // a single row group
+                        .withPageSize(256) // several small pages so the offset index matters
+                        .build()) {
+            for (int i = 0; i < rows; i++) {
+                Group group = groupFactory.newGroup();
+                group.append("id", (long) i);
+                writer.write(group);
+            }
+        }
+        return file;
+    }
+
+    private static int footerStart(byte[] fileBytes) {
+        int footerLen =
+                (fileBytes[fileBytes.length - 8] & 0xff)
+                        | ((fileBytes[fileBytes.length - 7] & 0xff) << 8)
+                        | ((fileBytes[fileBytes.length - 6] & 0xff) << 16)
+                        | ((fileBytes[fileBytes.length - 5] & 0xff) << 24);
+        return fileBytes.length - 8 - footerLen;
+    }
+
+    private File rebuildFileWithFooter(byte[] original, int footerStart, byte[] newFooter)
+            throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(original, 0, footerStart); // magic + data region (offsets are unchanged)
+        out.write(newFooter);
+        out.write(newFooter.length & 0xff);
+        out.write((newFooter.length >>> 8) & 0xff);
+        out.write((newFooter.length >>> 16) & 0xff);
+        out.write((newFooter.length >>> 24) & 0xff);
+        out.write(new byte[] {'P', 'A', 'R', '1'});
+        File rebuilt = tempDir.resolve("sel_rebuilt.parquet").toFile();
+        Files.write(rebuilt.toPath(), out.toByteArray());
+        return rebuilt;
+    }
+
+    private List<Range> candidateRowRanges(File file, boolean selective, RoaringBitmap32 selection)
+            throws IOException {
+        org.apache.paimon.fs.Path path = new org.apache.paimon.fs.Path(file.toURI().toString());
+        LocalFileIO fileIO = new LocalFileIO();
+        ParquetReadOptions.Builder builder = ParquetReadOptions.builder().useColumnIndexFilter();
+        if (selective) {
+            builder.set(SelectiveFooterParser.SELECTIVE_PARSER_ENABLED_KEY, "true");
+            builder.set(SelectiveFooterParser.REQUESTED_COLUMNS_KEY, "id");
+        }
+        try (ParquetFileReader reader =
+                new ParquetFileReader(
+                        ParquetInputFile.fromPath(fileIO, path, file.length()),
+                        builder.build(),
+                        selection)) {
+            return reader.candidateRowRanges();
+        }
+    }
+
+    /**
+     * Serializes {@code metaData} with every ColumnChunk's index references (fields 4-7) emitted
+     * before its meta_data (field 3). All other structs are written in id order; the real footer's
+     * fields are preserved so the rebuilt file stays readable.
+     */
+    private static byte[] serializeFooterWithOutOfOrderChunks(FileMetaData metaData)
+            throws Exception {
+        TMemoryBuffer buffer = new TMemoryBuffer(4096);
+        writeFileMetaDataManual(new TCompactProtocol(buffer), metaData);
+        return Arrays.copyOf(buffer.getArray(), buffer.length());
+    }
+
+    private static void writeFileMetaDataManual(TProtocol prot, FileMetaData md) throws TException {
+        prot.writeStructBegin(new TStruct("FileMetaData"));
+        if (md.isSetVersion()) {
+            prot.writeFieldBegin(new TField("version", TTYPE_I32, (short) 1));
+            prot.writeI32(md.getVersion());
+            prot.writeFieldEnd();
+        }
+        if (md.isSetSchema()) {
+            prot.writeFieldBegin(new TField("schema", TTYPE_LIST, (short) 2));
+            prot.writeListBegin(new TList(TTYPE_STRUCT, md.getSchema().size()));
+            for (SchemaElement element : md.getSchema()) {
+                element.write(prot);
+            }
+            prot.writeListEnd();
+            prot.writeFieldEnd();
+        }
+        if (md.isSetNum_rows()) {
+            prot.writeFieldBegin(new TField("num_rows", TTYPE_I64, (short) 3));
+            prot.writeI64(md.getNum_rows());
+            prot.writeFieldEnd();
+        }
+        if (md.isSetRow_groups()) {
+            prot.writeFieldBegin(new TField("row_groups", TTYPE_LIST, (short) 4));
+            prot.writeListBegin(new TList(TTYPE_STRUCT, md.getRow_groups().size()));
+            for (RowGroup rowGroup : md.getRow_groups()) {
+                writeRowGroupManual(prot, rowGroup);
+            }
+            prot.writeListEnd();
+            prot.writeFieldEnd();
+        }
+        if (md.isSetKey_value_metadata()) {
+            prot.writeFieldBegin(new TField("key_value_metadata", TTYPE_LIST, (short) 5));
+            prot.writeListBegin(new TList(TTYPE_STRUCT, md.getKey_value_metadata().size()));
+            for (KeyValue kv : md.getKey_value_metadata()) {
+                kv.write(prot);
+            }
+            prot.writeListEnd();
+            prot.writeFieldEnd();
+        }
+        if (md.isSetCreated_by()) {
+            prot.writeFieldBegin(new TField("created_by", TTYPE_STRING, (short) 6));
+            prot.writeString(md.getCreated_by());
+            prot.writeFieldEnd();
+        }
+        if (md.isSetColumn_orders()) {
+            prot.writeFieldBegin(new TField("column_orders", TTYPE_LIST, (short) 7));
+            prot.writeListBegin(new TList(TTYPE_STRUCT, md.getColumn_orders().size()));
+            for (ColumnOrder order : md.getColumn_orders()) {
+                order.write(prot);
+            }
+            prot.writeListEnd();
+            prot.writeFieldEnd();
+        }
+        prot.writeFieldStop();
+        prot.writeStructEnd();
+    }
+
+    private static void writeRowGroupManual(TProtocol prot, RowGroup rg) throws TException {
+        prot.writeStructBegin(new TStruct("RowGroup"));
+        if (rg.isSetColumns()) {
+            prot.writeFieldBegin(new TField("columns", TTYPE_LIST, (short) 1));
+            prot.writeListBegin(new TList(TTYPE_STRUCT, rg.getColumns().size()));
+            for (ColumnChunk chunk : rg.getColumns()) {
+                writeColumnChunkOutOfOrder(prot, chunk);
+            }
+            prot.writeListEnd();
+            prot.writeFieldEnd();
+        }
+        if (rg.isSetTotal_byte_size()) {
+            prot.writeFieldBegin(new TField("total_byte_size", TTYPE_I64, (short) 2));
+            prot.writeI64(rg.getTotal_byte_size());
+            prot.writeFieldEnd();
+        }
+        if (rg.isSetNum_rows()) {
+            prot.writeFieldBegin(new TField("num_rows", TTYPE_I64, (short) 3));
+            prot.writeI64(rg.getNum_rows());
+            prot.writeFieldEnd();
+        }
+        if (rg.isSetSorting_columns()) {
+            prot.writeFieldBegin(new TField("sorting_columns", TTYPE_LIST, (short) 4));
+            prot.writeListBegin(new TList(TTYPE_STRUCT, rg.getSorting_columns().size()));
+            for (SortingColumn sc : rg.getSorting_columns()) {
+                sc.write(prot);
+            }
+            prot.writeListEnd();
+            prot.writeFieldEnd();
+        }
+        if (rg.isSetFile_offset()) {
+            prot.writeFieldBegin(new TField("file_offset", TTYPE_I64, (short) 5));
+            prot.writeI64(rg.getFile_offset());
+            prot.writeFieldEnd();
+        }
+        if (rg.isSetTotal_compressed_size()) {
+            prot.writeFieldBegin(new TField("total_compressed_size", TTYPE_I64, (short) 6));
+            prot.writeI64(rg.getTotal_compressed_size());
+            prot.writeFieldEnd();
+        }
+        if (rg.isSetOrdinal()) {
+            prot.writeFieldBegin(new TField("ordinal", TTYPE_I16, (short) 7));
+            prot.writeI16(rg.getOrdinal());
+            prot.writeFieldEnd();
+        }
+        prot.writeFieldStop();
+        prot.writeStructEnd();
+    }
+
+    private static void writeColumnChunkOutOfOrder(TProtocol prot, ColumnChunk chunk)
+            throws TException {
+        prot.writeStructBegin(new TStruct("ColumnChunk"));
+        // fields 4-7 first: deliberately out of id order relative to meta_data (field 3), which
+        // the generated writer never emits. The long-form field header the compact protocol then
+        // uses for the lower ids exercises the reader's absolute-field-id branch.
+        if (chunk.isSetOffset_index_offset()) {
+            prot.writeFieldBegin(new TField("offset_index_offset", TTYPE_I64, (short) 4));
+            prot.writeI64(chunk.getOffset_index_offset());
+            prot.writeFieldEnd();
+        }
+        if (chunk.isSetOffset_index_length()) {
+            prot.writeFieldBegin(new TField("offset_index_length", TTYPE_I32, (short) 5));
+            prot.writeI32(chunk.getOffset_index_length());
+            prot.writeFieldEnd();
+        }
+        if (chunk.isSetColumn_index_offset()) {
+            prot.writeFieldBegin(new TField("column_index_offset", TTYPE_I64, (short) 6));
+            prot.writeI64(chunk.getColumn_index_offset());
+            prot.writeFieldEnd();
+        }
+        if (chunk.isSetColumn_index_length()) {
+            prot.writeFieldBegin(new TField("column_index_length", TTYPE_I32, (short) 7));
+            prot.writeI32(chunk.getColumn_index_length());
+            prot.writeFieldEnd();
+        }
+        if (chunk.isSetFile_path()) {
+            prot.writeFieldBegin(new TField("file_path", TTYPE_STRING, (short) 1));
+            prot.writeString(chunk.getFile_path());
+            prot.writeFieldEnd();
+        }
+        if (chunk.isSetFile_offset()) {
+            prot.writeFieldBegin(new TField("file_offset", TTYPE_I64, (short) 2));
+            prot.writeI64(chunk.getFile_offset());
+            prot.writeFieldEnd();
+        }
+        if (chunk.isSetMeta_data()) {
+            prot.writeFieldBegin(new TField("meta_data", TTYPE_STRUCT, (short) 3));
+            chunk.getMeta_data().write(prot);
+            prot.writeFieldEnd();
+        }
+        prot.writeFieldStop();
+        prot.writeStructEnd();
     }
 }
