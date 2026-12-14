@@ -101,6 +101,19 @@ uses the projected data size for both the bytes per file and the target bytes pe
 File open costs and deletion files are charged in full. Compare task counts and task
 duration on narrow projections before enabling this option.
 
+## Parallel reads of a single Parquet file in Spark 3.2
+
+A scan with fewer files than cores can divide a large file into disjoint row ranges.
+For example, `SET spark.sql.paimon.parquet.targetRowsPerTask=500000` targets half a
+million rows per task. The default is `0` (disabled). Each eligible single-file split
+can produce up to 16 tasks, bounded by Spark's default parallelism. The reader enforces
+exact row positions even if Parquet cannot skip pages.
+
+This applies only to plain, single-file Parquet partitions of ordinary append tables.
+Pushed limits, top-N, metadata, row tracking, data evolution, deletion vectors and query
+authorization keep the original partitions. Each task opens the file separately. Check
+storage requests, bytes read and task duration before reducing the target.
+
 ## Shared Paimon Options
 
 See [CatalogOptions](../maintenance/configurations#catalogoptions) for catalog settings and
