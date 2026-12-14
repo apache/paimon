@@ -19,9 +19,6 @@
 package org.apache.paimon.utils;
 
 import org.apache.paimon.annotation.VisibleForTesting;
-import org.apache.paimon.fs.Path;
-import org.apache.paimon.fs.SeekableInputStream;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.sst.BlockCache;
@@ -29,13 +26,10 @@ import org.apache.paimon.sst.BloomFilterHandle;
 
 import javax.annotation.Nullable;
 
-import java.io.Closeable;
-import java.io.IOException;
-
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
-/** Util to apply a built bloom filter . */
-public class FileBasedBloomFilter implements Closeable {
+/** Reads Bloom filter bits through the same block cache as the SST reader. */
+public class FileBasedBloomFilter {
 
     private final BlockCache cache;
     private final BloomFilter filter;
@@ -44,20 +38,6 @@ public class FileBasedBloomFilter implements Closeable {
     private final boolean cacheable;
 
     public FileBasedBloomFilter(
-            SeekableInputStream input,
-            Path filePath,
-            CacheManager cacheManager,
-            long expectedEntries,
-            long readOffset,
-            int readLength) {
-        this(
-                new BlockCache(filePath, input, cacheManager),
-                expectedEntries,
-                readOffset,
-                readLength);
-    }
-
-    private FileBasedBloomFilter(
             BlockCache cache, long expectedEntries, long readOffset, int readLength) {
         checkArgument(expectedEntries >= 0);
         this.cache = cache;
@@ -65,15 +45,6 @@ public class FileBasedBloomFilter implements Closeable {
         this.offset = readOffset;
         this.length = readLength;
         this.cacheable = cache.canCacheIndex(length);
-    }
-
-    @Nullable
-    public static FileBasedBloomFilter create(
-            SeekableInputStream input,
-            Path filePath,
-            CacheManager cacheManager,
-            @Nullable BloomFilterHandle bloomFilterHandle) {
-        return create(new BlockCache(filePath, input, cacheManager), bloomFilterHandle);
     }
 
     @Nullable
@@ -115,10 +86,5 @@ public class FileBasedBloomFilter implements Closeable {
     @VisibleForTesting
     BloomFilter bloomFilter() {
         return filter;
-    }
-
-    @Override
-    public void close() throws IOException {
-        cache.invalidateIndex(offset, length);
     }
 }

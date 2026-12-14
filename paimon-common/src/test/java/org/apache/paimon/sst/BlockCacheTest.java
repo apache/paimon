@@ -56,26 +56,26 @@ class BlockCacheTest {
         AtomicInteger loads = new AtomicInteger();
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try (CacheManager manager =
-                        new CacheManager(MemorySize.ofKibiBytes(64), 0) {
-                            @Override
-                            public MemorySlice getPageSliceIfPresent(CacheKey key) {
-                                MemorySlice cached = super.getPageSliceIfPresent(key);
-                                if (cached == null && pause.compareAndSet(true, false)) {
-                                    missed.countDown();
-                                    try {
-                                        if (!resume.await(10, TimeUnit.SECONDS)) {
-                                            throw new AssertionError("Timed out after cache miss");
-                                        }
-                                    } catch (InterruptedException e) {
-                                        Thread.currentThread().interrupt();
-                                        throw new RuntimeException(e);
-                                    }
+                new CacheManager(MemorySize.ofKibiBytes(64), 0) {
+                    @Override
+                    public MemorySlice getPageSliceIfPresent(CacheKey key) {
+                        MemorySlice cached = super.getPageSliceIfPresent(key);
+                        if (cached == null && pause.compareAndSet(true, false)) {
+                            missed.countDown();
+                            try {
+                                if (!resume.await(10, TimeUnit.SECONDS)) {
+                                    throw new AssertionError("Timed out after cache miss");
                                 }
-                                return cached;
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new RuntimeException(e);
                             }
-                        };
-                BlockCache first = new BlockCache(path, input(), manager);
-                BlockCache second = new BlockCache(path, input(), manager)) {
+                        }
+                        return cached;
+                    }
+                }) {
+            BlockCache first = new BlockCache(path, input(), manager);
+            BlockCache second = new BlockCache(path, input(), manager);
             Future<MemorySlice> pending = executor.submit(() -> read(first, slice, loads));
             try {
                 assertThat(missed.await(10, TimeUnit.SECONDS)).isTrue();
@@ -99,23 +99,21 @@ class BlockCacheTest {
         FileReadCache metadata = new FileReadCache(4096);
         FileReadCache content = new FileReadCache(4096);
         BlockCache.Factory cache = BlockCache.forCatalog(metadata, content);
-        try (BlockCache first = cache.create(path, 8, input())) {
-            first.getBlockSlice(0, 4, bytes -> MemorySlice.wrap(bytes).slice(1, 2), false);
-        }
-        try (BlockCache second = cache.create(path, 8, input())) {
-            assertThat(second.getBlock(0, 4, bytes -> bytes, false).getHeapMemory())
-                    .containsExactly(2, 3);
-            assertThat(second.getBlockSliceIfPresent(0, 4, true)).isNull();
-        }
+        BlockCache first = cache.create(path, 8, input());
+        first.getBlockSlice(0, 4, bytes -> MemorySlice.wrap(bytes).slice(1, 2), false);
+        BlockCache second = cache.create(path, 8, input());
+        assertThat(second.getBlock(0, 4, bytes -> bytes, false).getHeapMemory())
+                .containsExactly(2, 3);
+        assertThat(second.getBlockSliceIfPresent(0, 4, true)).isNull();
     }
 
     @Test
     void testSharedReaderReloadsInvalidatedBlock() throws Exception {
         Path path = new Path("shared-file");
         AtomicInteger loads = new AtomicInteger();
-        try (CacheManager manager = new CacheManager(MemorySize.ofKibiBytes(64), 0);
-                BlockCache first = new BlockCache(path, input(), manager);
-                BlockCache second = new BlockCache(path, input(), manager)) {
+        try (CacheManager manager = new CacheManager(MemorySize.ofKibiBytes(64), 0)) {
+            BlockCache first = new BlockCache(path, input(), manager);
+            BlockCache second = new BlockCache(path, input(), manager);
             MemorySegment original =
                     first.getBlock(
                             0,
@@ -148,33 +146,6 @@ class BlockCacheTest {
                             false);
             assertThat(reloaded.getHeapMemory()).containsExactly(1, 2, 3, 4);
             assertThat(loads).hasValue(2);
-        }
-    }
-
-    @Test
-    void testCloseInvalidatesAllReadersPagesForFile() throws Exception {
-        Path path = new Path("shared-file");
-        try (CacheManager manager = new CacheManager(MemorySize.ofKibiBytes(64), 0.5);
-                BlockCache first = new BlockCache(path, input(), manager);
-                BlockCache second = new BlockCache(path, input(), manager);
-                BlockCache other = new BlockCache(new Path("other-file"), input(), manager)) {
-            first.getBlock(0, 4, bytes -> bytes, false);
-            second.getBlock(4, 4, bytes -> bytes, true);
-            MemorySegment otherBlock = other.getBlock(0, 4, bytes -> bytes, false);
-
-            first.close();
-
-            assertThat(manager.contains(CacheKey.forPosition(path, 0, 4, false))).isFalse();
-            assertThat(manager.contains(CacheKey.forPosition(path, 4, 4, true))).isFalse();
-            assertThat(
-                            other.getBlock(
-                                    0,
-                                    4,
-                                    bytes -> {
-                                        throw new AssertionError("Unexpected reload");
-                                    },
-                                    false))
-                    .isSameAs(otherBlock);
         }
     }
 

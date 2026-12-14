@@ -29,8 +29,6 @@ import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.io.cache.Cache;
-import org.apache.paimon.io.cache.CacheKey;
 import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
@@ -138,25 +136,6 @@ public class BTreeIndexReaderCloseTest {
         assertThat(closed).hasValue(1);
     }
 
-    /**
-     * The reader and the file handle are two separate resources. A reader that fails to close must
-     * still surface its own failure unchanged, but it must not strand the handle.
-     */
-    @Test
-    public void testCloseReleasesTheInputWhenTheReaderFails() throws Exception {
-        FailingCacheManager cacheManager = new FailingCacheManager();
-        AtomicInteger closed = new AtomicInteger();
-        BTreeIndexReader reader =
-                new BTreeIndexReader(keySerializer, tracking(closed), meta, cacheManager, null);
-
-        cacheManager.failing = true;
-        assertThatThrownBy(reader::close)
-                .isInstanceOf(RuntimeException.class)
-                .hasMessage("cache is down");
-
-        assertThat(closed).hasValue(1);
-    }
-
     private Path path(String fileName) {
         return new Path(new Path(tempPath.toUri()), fileName);
     }
@@ -201,31 +180,5 @@ public class BTreeIndexReaderCloseTest {
                 }
             };
         };
-    }
-
-    /** Fails page invalidation during reader close. */
-    private static class FailingCacheManager extends CacheManager {
-
-        private boolean failing = false;
-
-        FailingCacheManager() {
-            super(MemorySize.VALUE_8_MB, 0);
-        }
-
-        @Override
-        protected void invalidPage(CacheKey key, Cache.CacheValue expected) {
-            if (failing) {
-                throw new RuntimeException("cache is down");
-            }
-            super.invalidPage(key, expected);
-        }
-
-        @Override
-        public void invalidPage(CacheKey key) {
-            if (failing) {
-                throw new RuntimeException("cache is down");
-            }
-            super.invalidPage(key);
-        }
     }
 }

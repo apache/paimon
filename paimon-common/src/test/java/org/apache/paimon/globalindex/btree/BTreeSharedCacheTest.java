@@ -148,11 +148,15 @@ public class BTreeSharedCacheTest {
     }
 
     @Test
-    public void testPrivateCacheIsInvalidatedOnClose() throws Exception {
-        try (CacheManager manager = new CacheManager(MemorySize.VALUE_8_MB, 0)) {
+    public void testClosingReaderKeepsPagesUntilCacheManagerCloses() throws Exception {
+        CacheManager manager = new CacheManager(MemorySize.VALUE_8_MB, 0);
+        try {
             lookup(BlockCache.forReader(manager));
-            assertThat(manager.dataCache().asMap()).isEmpty();
+            assertThat(manager.dataCache().asMap()).isNotEmpty();
+        } finally {
+            manager.close();
         }
+        assertThat(manager.dataCache().asMap()).isEmpty();
     }
 
     @Test

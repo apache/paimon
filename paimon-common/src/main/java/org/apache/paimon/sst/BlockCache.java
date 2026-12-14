@@ -30,12 +30,11 @@ import org.apache.paimon.utils.IOUtils;
 
 import javax.annotation.Nullable;
 
-import java.io.Closeable;
 import java.io.IOException;
 import java.util.function.Function;
 
 /** Cache for block reading. */
-public class BlockCache implements Closeable {
+public class BlockCache {
 
     /** Binds the cache policy to each file opened by a reader. */
     @FunctionalInterface
@@ -180,18 +179,5 @@ public class BlockCache implements Closeable {
             return cached;
         }
         return cacheManager.getPageSlice(cacheKey, key -> readFrom(position, length), decoder);
-    }
-
-    public void invalidateIndex(long position, int length) {
-        if (cacheManager != null) {
-            cacheManager.invalidPage(CacheKey.forPosition(filePath, position, length, true));
-        }
-    }
-
-    @Override
-    public void close() throws IOException {
-        if (cacheManager != null) {
-            cacheManager.invalidFile(filePath);
-        }
     }
 }
