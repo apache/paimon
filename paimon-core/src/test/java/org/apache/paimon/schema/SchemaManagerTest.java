@@ -31,7 +31,9 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.hadoop.HadoopFileIO;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.iceberg.IcebergOptions;
+import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.options.ConfigOption;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
@@ -1974,9 +1976,12 @@ public class SchemaManagerTest {
     @Test
     public void testRejectPartitionLayoutAlterDuringSecondSnapshotWithoutCrossProcessLock()
             throws Exception {
-        Path warehouse = new Path(tempDir.toString(), "hadoop-layout-race");
+        Path warehouse = new Path(tempDir.toUri().toString(), "hadoop-layout-race");
+        CatalogContext hadoopContext = CatalogContext.create(new Options());
         HadoopFileIO writerFileIO = new HadoopFileIO(warehouse);
+        writerFileIO.configure(hadoopContext);
         HadoopFileIO alterFileIO = new HadoopFileIO(warehouse);
+        alterFileIO.configure(hadoopContext);
         assertThat(
                         TablePublicationLock.crossProcessPublicationLockAvailable(
                                 writerFileIO, warehouse))
@@ -2005,6 +2010,10 @@ public class SchemaManagerTest {
         CountDownLatch alterEntered = new CountDownLatch(1);
         HadoopFileIO pausingWriter =
                 new HadoopFileIO(warehouse) {
+                    {
+                        configure(hadoopContext);
+                    }
+
                     @Override
                     public boolean tryToWriteAtomic(Path path, String content)
                             throws IOException {

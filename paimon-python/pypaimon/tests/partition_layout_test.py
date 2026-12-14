@@ -401,4 +401,3 @@ def _run_alter_partition_default(warehouse, identifier, ready_path, finished_pat
         [SchemaChange.set_option("partition.default-name", "EMPTY")])
     with open(finished_path, "w", encoding="utf-8") as finished:
         finished.write("done")
-

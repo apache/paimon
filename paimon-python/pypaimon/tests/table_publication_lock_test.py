@@ -23,6 +23,7 @@ import threading
 import time
 import unittest
 
+
 class TablePublicationLockTest(unittest.TestCase):
 
     @classmethod
@@ -47,7 +48,9 @@ class TablePublicationLockTest(unittest.TestCase):
             failure = []
 
             def acquire_python_lock():
-                from pypaimon.snapshot.table_publication_lock import _PublicationLock
+                from pypaimon.snapshot.table_publication_lock import (
+                    _PublicationLock,
+                )
                 lock = _PublicationLock(lock_path, True)
                 try:
                     lock.acquire()
@@ -61,10 +64,16 @@ class TablePublicationLockTest(unittest.TestCase):
             worker = threading.Thread(target=acquire_python_lock, daemon=True)
             worker.start()
             time.sleep(0.5)
-            self.assertFalse(acquired.is_set(), "Python lock should block on fcntl record lock")
+            self.assertFalse(
+                acquired.is_set(),
+                "Python lock should block on fcntl record lock",
+            )
             open(release_path, "w", encoding="utf-8").close()
             worker.join(timeout=10)
-            self.assertTrue(acquired.is_set(), "Python lock should acquire after release")
+            self.assertTrue(
+                acquired.is_set(),
+                "Python lock should acquire after release",
+            )
             self.assertEqual([], failure)
         finally:
             holder.join(timeout=10)
@@ -78,12 +87,12 @@ def _hold_fcntl_record_lock(lock_path, ready_path, release_path):
     _os.makedirs(directory, exist_ok=True)
     fd = _os.open(lock_path, _os.O_CREAT | _os.O_RDWR, 0o644)
     try:
-        fcntl.lockf(fd, fcntl.F_LOCK)
+        fcntl.lockf(fd, fcntl.LOCK_EX)
         open(ready_path, "w", encoding="utf-8").close()
         while not _os.path.exists(release_path):
             time.sleep(0.05)
     finally:
-        fcntl.lockf(fd, fcntl.F_ULOCK)
+        fcntl.lockf(fd, fcntl.LOCK_UN)
         _os.close(fd)
 
 

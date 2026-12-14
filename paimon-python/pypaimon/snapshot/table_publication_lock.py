@@ -95,8 +95,8 @@ class _PublicationLock:
                     else:
                         import fcntl
 
-                        # POSIX record locks (fcntl) interoperate with Java FileChannel.lock().
-                        fcntl.lockf(fd, fcntl.F_LOCK)
+                        # fcntl.lockf record locks interoperate with Java FileChannel.lock().
+                        fcntl.lockf(fd, fcntl.LOCK_EX)
                     break
                 except OSError as exc:
                     if exc.errno != errno.EINTR:
@@ -119,7 +119,7 @@ class _PublicationLock:
             else:
                 import fcntl
 
-                fcntl.lockf(fd, fcntl.F_ULOCK)
+                fcntl.lockf(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
             self._set_fd(None)
