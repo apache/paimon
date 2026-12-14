@@ -21,6 +21,8 @@ package org.apache.paimon.format.json;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BinaryVector;
+import org.apache.paimon.data.Decimal;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalMap;
@@ -465,6 +467,58 @@ public class JsonFileFormatTest extends FormatReadWriteTest {
     }
 
     @Test
+    public void testJsonValueTypes() throws IOException {
+        RowType rowType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(0, "active", DataTypes.BOOLEAN()),
+                        DataTypes.FIELD(1, "qty", DataTypes.INT()),
+                        DataTypes.FIELD(2, "tags", DataTypes.ARRAY(DataTypes.INT())));
+        InternalRow row = GenericRow.of(false, 2, new GenericArray(new Integer[] {1, null}));
+
+        String json = writeToJson(new Options(), rowType, row, "value_types");
+        assertThat(json.trim()).isEqualTo("{\"active\":false,\"qty\":2,\"tags\":[1,null]}");
+
+        String legacyJson = "{\"active\":\"false\",\"qty\":\"2\",\"tags\":[\"1\",null]}";
+        List<InternalRow> rows = readRawJson(rowType, legacyJson + "\n" + json.trim());
+        assertThat(rows).hasSize(2);
+        for (InternalRow result : rows) {
+            assertThat(result.getBoolean(0)).isFalse();
+            assertThat(result.getInt(1)).isEqualTo(2);
+            assertThat(result.getArray(2).getInt(0)).isEqualTo(1);
+            assertThat(result.getArray(2).isNullAt(1)).isTrue();
+        }
+    }
+
+    @Test
+    public void testJsonNumericTypes() throws IOException {
+        RowType rowType =
+                DataTypes.ROW(
+                        DataTypes.TINYINT(),
+                        DataTypes.SMALLINT(),
+                        DataTypes.BIGINT(),
+                        DataTypes.FLOAT(),
+                        DataTypes.DOUBLE(),
+                        DataTypes.ROW(DataTypes.DECIMAL(38, 18), DataTypes.STRING()));
+        BigDecimal amount = new BigDecimal("12345678901234567890.123456789012345678");
+        InternalRow row =
+                GenericRow.of(
+                        (byte) -1,
+                        (short) 256,
+                        Long.MAX_VALUE,
+                        1.5f,
+                        -2.25d,
+                        GenericRow.of(
+                                Decimal.fromBigDecimal(amount, 38, 18),
+                                BinaryString.fromString("2")));
+
+        String json = writeToJson(new Options(), rowType, row, "numeric_types");
+        assertThat(json.trim())
+                .isEqualTo(
+                        "{\"f0\":-1,\"f1\":256,\"f2\":9223372036854775807,\"f3\":1.5,\"f4\":-2.25,"
+                                + "\"f5\":{\"f0\":12345678901234567890.123456789012345678,\"f1\":\"2\"}}");
+    }
+
+    @Test
     public void testMapNullKeySerializedOutput() throws IOException {
         RowType rowType = DataTypes.ROW(DataTypes.MAP(DataTypes.STRING(), DataTypes.INT()));
         InternalRow row = GenericRow.of(new GenericMap(createTestMap(null, 1, "key", 2)));
@@ -472,20 +526,20 @@ public class JsonFileFormatTest extends FormatReadWriteTest {
         Options dropOptions = new Options();
         dropOptions.set(JsonOptions.JSON_MAP_NULL_KEY_MODE, JsonOptions.MapNullKeyMode.DROP);
         assertThat(writeToJson(dropOptions, rowType, row, "test_drop_output"))
-                .isEqualTo("{\"f0\":{\"key\":\"2\"}}\n");
+                .isEqualTo("{\"f0\":{\"key\":2}}\n");
 
         Options defaultLiteralOptions = new Options();
         defaultLiteralOptions.set(
                 JsonOptions.JSON_MAP_NULL_KEY_MODE, JsonOptions.MapNullKeyMode.LITERAL);
         assertThat(writeToJson(defaultLiteralOptions, rowType, row, "test_default_literal_output"))
-                .isEqualTo("{\"f0\":{\"null\":\"1\",\"key\":\"2\"}}\n");
+                .isEqualTo("{\"f0\":{\"null\":1,\"key\":2}}\n");
 
         Options customLiteralOptions = new Options();
         customLiteralOptions.set(
                 JsonOptions.JSON_MAP_NULL_KEY_MODE, JsonOptions.MapNullKeyMode.LITERAL);
         customLiteralOptions.set(JsonOptions.JSON_MAP_NULL_KEY_LITERAL, "missing");
         assertThat(writeToJson(customLiteralOptions, rowType, row, "test_custom_literal_output"))
-                .isEqualTo("{\"f0\":{\"missing\":\"1\",\"key\":\"2\"}}\n");
+                .isEqualTo("{\"f0\":{\"missing\":1,\"key\":2}}\n");
     }
 
     @Test
@@ -497,11 +551,11 @@ public class JsonFileFormatTest extends FormatReadWriteTest {
 
         InternalRow realKeyLast = GenericRow.of(new GenericMap(createTestMap(null, 1, "key", 2)));
         assertThat(writeToJson(options, rowType, realKeyLast, "test_real_key_last"))
-                .isEqualTo("{\"f0\":{\"key\":\"2\"}}\n");
+                .isEqualTo("{\"f0\":{\"key\":2}}\n");
 
         InternalRow nullKeyLast = GenericRow.of(new GenericMap(createTestMap("key", 2, null, 1)));
         assertThat(writeToJson(options, rowType, nullKeyLast, "test_null_key_last"))
-                .isEqualTo("{\"f0\":{\"key\":\"1\"}}\n");
+                .isEqualTo("{\"f0\":{\"key\":1}}\n");
     }
 
     @Test
@@ -669,8 +723,7 @@ public class JsonFileFormatTest extends FormatReadWriteTest {
 
     @Test
     public void testReadNumericDecimalKeepsPrecision() throws IOException {
-        // DECIMAL maps to a JSON number, but Paimon's own writer emits DECIMAL as a string, so
-        // numeric literals only come from external writers.
+        // Read numeric literals directly to verify precision independently of the writer.
         RowType rowType =
                 RowType.of(
                         new DataType[] {
