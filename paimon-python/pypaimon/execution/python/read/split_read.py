@@ -1477,11 +1477,13 @@ class DataEvolutionSplitRead(SplitRead):
         for need_merge_files in split_by_row_id:
             deletion_vector = self._read_deletion_vector(need_merge_files)
             first = need_merge_files[0]
-            if ((len(need_merge_files) == 1 and not DataFileMeta.is_blob_file(first.file_name))
-                    or first.first_row_id is None):
-                # BLOB readers cannot supply system fields on their own.
+            # A normal file covers the entire group. Dedicated updates can have gaps.
+            is_blob = DataFileMeta.is_blob_file(first.file_name)
+            is_normal = not is_blob and not DataFileMeta.is_vector_file(first.file_name)
+            if (first.first_row_id is None or (len(need_merge_files) == 1 and not is_blob)
+                    or (not self.read_fields and is_normal)):
                 suppliers.append(
-                    lambda f=need_merge_files[0], dv=deletion_vector: self._create_file_reader(
+                    lambda f=first, dv=deletion_vector: self._create_file_reader(
                         f, self._get_final_read_data_fields(), dv)
                 )
             else:

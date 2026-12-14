@@ -1429,6 +1429,10 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         check('3,4', {'_ROW_ID': [0], 'embedding': [[1., 2.]], 'v2': [None]})
         commit(data.select(['v2']).slice(1, 1), first_row_id=2)
         check('3,5', {'_ROW_ID': [0, 2], 'embedding': [[1., 2.], None], 'v2': [None, [7., 8.]]})
+        for window, count in [({}, 3), ({'incremental-between': '3,5'}, 2)]:
+            with self.subTest(empty_projection=window):
+                rb = table.copy({'read.native.enabled': 'false', **window}).new_read_builder().with_projection([])
+                self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).shape, (count, 0))
         rb = table.copy({'incremental-between': '3,5'}).new_read_builder().with_projection(['_ROW_ID', 'embedding'])
         splits = rb.new_scan().with_row_ranges([Range(2, 2)]).plan().splits()
         self.assertEqual(rb.new_read().to_arrow(splits).to_pydict(), {'_ROW_ID': [2], 'embedding': [None]})
