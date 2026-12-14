@@ -66,14 +66,14 @@ public class SortedIndexTopoBuilderTest {
     void testExtractRowArrayMultivalueKeys() {
         RowType elementType =
                 RowType.of(
-                        new DataField(1, "tag_ts", DataTypes.TIMESTAMP(9)),
-                        new DataField(2, "tag_key", DataTypes.STRING()),
-                        new DataField(3, "ignored", DataTypes.ARRAY(DataTypes.INT())));
-        DataField tags = new DataField(0, "tags", DataTypes.ARRAY(elementType));
+                        new DataField(1, "ts", DataTypes.TIMESTAMP(9)),
+                        new DataField(2, "k", DataTypes.STRING()),
+                        new DataField(3, "extra", DataTypes.ARRAY(DataTypes.INT())));
+        DataField items = new DataField(0, "items", DataTypes.ARRAY(elementType));
         Options options = new Options();
-        options.set("fields.tags.index-options", "{\"fields\":\"tag_ts,tag_key\"}");
+        options.set("fields.items.index-options", "{\"fields\":\"ts,k\"}");
         GlobalIndexKeyExtractor baseExtractor =
-                new MultiValueGlobalIndexer(tags, options).keyExtractor();
+                new MultiValueGlobalIndexer(items, options).keyExtractor();
         AtomicInteger extractCalls = new AtomicInteger();
         GlobalIndexKeyExtractor countingExtractor =
                 new GlobalIndexKeyExtractor() {
@@ -95,7 +95,7 @@ public class SortedIndexTopoBuilderTest {
                     }
                 };
 
-        RowType readType = RowType.of(tags, SpecialFields.ROW_ID);
+        RowType readType = RowType.of(items, SpecialFields.ROW_ID);
         List<InternalRow> input =
                 Arrays.asList(
                         GenericRow.of(
@@ -103,12 +103,12 @@ public class SortedIndexTopoBuilderTest {
                                         new Object[] {
                                             GenericRow.of(
                                                     Timestamp.fromEpochMillis(0L, 100),
-                                                    BinaryString.fromString("color"),
+                                                    BinaryString.fromString("alpha"),
                                                     new GenericArray(new int[] {1})),
                                             null,
                                             GenericRow.of(
                                                     Timestamp.fromEpochMillis(0L, 200),
-                                                    BinaryString.fromString("scene"),
+                                                    BinaryString.fromString("beta"),
                                                     null)
                                         }),
                                 0L),
@@ -120,7 +120,7 @@ public class SortedIndexTopoBuilderTest {
 
         Iterator<Row> extracted =
                 SortedIndexTopoBuilder.extractInternalRowKeys(
-                        input.iterator(), readType, tags, 2L, countingExtractor);
+                        input.iterator(), readType, items, 2L, countingExtractor);
 
         // Consuming the first element's keys must not eagerly extract later elements of the row.
         assertThat(extracted.hasNext()).isTrue();
@@ -151,7 +151,7 @@ public class SortedIndexTopoBuilderTest {
                 .isEqualTo(
                         ByteBuffer.allocate(Integer.BYTES + 5)
                                 .putInt(2)
-                                .put("color".getBytes(StandardCharsets.UTF_8))
+                                .put("alpha".getBytes(StandardCharsets.UTF_8))
                                 .array());
 
         byte[] key2 = (byte[]) rows.get(2).get(1);
@@ -164,9 +164,9 @@ public class SortedIndexTopoBuilderTest {
 
         assertThat((byte[]) rows.get(3).get(1))
                 .isEqualTo(
-                        ByteBuffer.allocate(Integer.BYTES + 5)
+                        ByteBuffer.allocate(Integer.BYTES + 4)
                                 .putInt(2)
-                                .put("scene".getBytes(StandardCharsets.UTF_8))
+                                .put("beta".getBytes(StandardCharsets.UTF_8))
                                 .array());
 
         // Null array, empty array, and all-null selected fields each preserve a null placeholder.
