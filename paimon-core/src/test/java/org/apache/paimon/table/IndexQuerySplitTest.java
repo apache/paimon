@@ -44,8 +44,10 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.ConcatTransform;
 import org.apache.paimon.predicate.FieldRef;
@@ -255,6 +257,23 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
                                 .splits())
                 .isNotEmpty()
                 .allMatch(DataSplit.class::isInstance);
+    }
+
+    @Test
+    public void testPlanningKeepsBlocksInTableGlobalIndexCache() throws Exception {
+        write(100);
+        createIndex("btree", "f1");
+        FileStoreTable table = getTableDefault();
+        CacheManager cache = new CacheManager(MemorySize.ofMebiBytes(8), 0.1);
+        table.setGlobalIndexCache(cache);
+
+        Predicate predicate = new PredicateBuilder(table.rowType()).equal(1, str("a50"));
+        ReadBuilder read = table.newReadBuilder().withFilter(predicate);
+        List<Split> splits = read.newScan().plan().splits();
+        assertThat(splits).isNotEmpty().allMatch(IndexedSplit.class::isInstance);
+        // the readers are closed after planning; their blocks stay for the next scan
+        assertThat(cache.indexCache().asMap()).isNotEmpty();
+        assertThat(read(read, splits)).containsExactly(50);
     }
 
     @ParameterizedTest

@@ -31,6 +31,7 @@ from typing import Any, Iterator, List, Optional, TYPE_CHECKING
 
 import pandas
 import pyarrow
+from pyarrow import compute as pyarrow_compute
 from pyarrow import dataset as pyarrow_dataset
 
 from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_field_units
@@ -123,11 +124,9 @@ class SystemTableRead:
             # arrow_filter dereferences ``.method`` and would otherwise leak
             # an internal AttributeError.
             raise NotImplementedError(_PREDICATE_NOT_SUPPORTED)
-        requires_row_filter = self._validate_filter(predicate) if predicate is not None else False
-        if predicate is not None and not requires_row_filter and not predicate_supports_arrow_filter(
-            predicate
-        ):
-            raise NotImplementedError(_PREDICATE_NOT_SUPPORTED)
+        requires_row_filter = predicate is not None and (
+            self._validate_filter(predicate) or not predicate_supports_arrow_filter(predicate)
+        )
 
         if not splits:
             return self._empty_table()
@@ -179,9 +178,22 @@ class SystemTableRead:
         return arrow_table.filter(mask)
 
     def _test_row(self, predicate: Predicate, row: tuple, literal_cache: dict) -> bool:
-        if predicate.method in ("and", "or"):
-            results = (self._test_row(child, row, literal_cache) for child in predicate.literals)
-            return all(results) if predicate.method == "and" else any(results)
+        # Each iterator resumes at the next sibling. AND continues on true, OR on false.
+        matched = True
+        parents = [(True, iter((predicate,)))]
+        while parents:
+            continue_on, children = parents[-1]
+            child = next(children, None) if matched == continue_on else None
+            if child is None:
+                parents.pop()
+            elif child.method in ("and", "or"):
+                matched = child.method == "and"
+                parents.append((matched, iter(child.literals)))
+            else:
+                matched = bool(self._test_leaf(child, row, literal_cache))
+        return matched
+
+    def _test_leaf(self, predicate: Predicate, row: tuple, literal_cache: dict) -> bool:
         value = row[predicate.index]
         if predicate.method == "like":
             # SQL '_' matches a newline too, as in Java's Like predicate.
@@ -211,7 +223,15 @@ class SystemTableRead:
         literals = predicate.literals or []
         nanos = None
         if isinstance(value, pyarrow.TimestampScalar):
-            nanos, literals = self._timestamp_literals(value.type, literals, predicate.method in ("in", "notIn"))
+            membership = predicate.method in ("in", "notIn")
+            if membership and literals and all(lit is None or isinstance(lit, str) for lit in literals):
+                if predicate.method == "notIn" and None in literals:
+                    return [None], []
+                strings = pyarrow.array(literals, type=pyarrow.string())
+                # Use the same type checks as Arrow's set lookup before converting the candidates.
+                pyarrow_compute.is_in(pyarrow.array([], type=value.type), value_set=strings)
+                literals = strings.cast(value.type)
+            nanos, literals = self._timestamp_literals(value.type, literals, membership)
         # Keep valid TimestampScalars on the original comparison path.
         return nanos, [
             v.as_py() if isinstance(v, pyarrow.Scalar) and (
