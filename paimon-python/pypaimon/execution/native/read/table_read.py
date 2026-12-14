@@ -28,6 +28,7 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
+from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import DataField, MapType
@@ -127,6 +128,12 @@ class NativeTableRead:
             return self._fallback(str(e), e, log=True)
         rust_splits = []
         for split in splits:
+            # Native field merging requires a normal file to anchor the row range.
+            if (read.table.options.data_evolution_enabled()
+                    and all(DataFileMeta.is_vector_file(f.file_name) or DataFileMeta.is_blob_file(f.file_name)
+                            for f in split.files)
+                    and any(DataFileMeta.is_vector_file(f.file_name) for f in split.files)):
+                return self._fallback("incremental vector updates without a normal file require the Python reader")
             if not self._split_files_supported(split):
                 return self._fallback(
                     "a split contains a file unsupported by the native reader")

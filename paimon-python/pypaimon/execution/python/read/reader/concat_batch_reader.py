@@ -16,7 +16,8 @@
 # under the License.
 
 import collections
-from typing import Callable, Dict, List, Optional, Tuple
+from itertools import islice
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 import pyarrow as pa
 from pyarrow import RecordBatch
@@ -27,6 +28,7 @@ from pypaimon.utils.arrow_utils import as_blob_data, is_blob_data, zero_column_b
 from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser
 from pypaimon.table.row.blob import Blob
+from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
 from pypaimon.read.read_support import _MAX_ARROW_OFFSET, _batch_offset_usage
@@ -246,7 +248,8 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
 
     def __init__(self, suppliers: Dict[FieldBunch, Callable[[], RecordBatchReader]],
                  ranges: List[Tuple[int, List[Optional[Tuple[FieldBunch, int]]]]],
-                 schema: pa.Schema, batch_size: int):
+                 schema: pa.Schema, batch_size: int, row_ids: Optional[Iterator[int]] = None):
+        self._row_ids = row_ids
         self._suppliers = suppliers
         self._ranges = iter(ranges)
         self._schema = schema
@@ -282,7 +285,9 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
         fields = list(self._schema)
         arrays = []
         for i, column in enumerate(self._columns):
-            if column is None:
+            if self._row_ids is not None and fields[i].name == SpecialFields.ROW_ID.name:
+                arrays.append(pa.array(islice(self._row_ids, count), type=fields[i].type))
+            elif column is None:
                 arrays.append(pa.nulls(count, type=fields[i].type))
             else:
                 source, position = column
@@ -299,6 +304,8 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
             elif count < batch.num_rows:
                 self._buffers[source] = batch.slice(count)
         self._remaining -= count
+        if not fields:
+            return zero_column_batch(count, self._schema.metadata)
         return pa.RecordBatch.from_arrays(arrays, schema=pa.schema(fields, metadata=self._schema.metadata))
 
     def close(self) -> None:
