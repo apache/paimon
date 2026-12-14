@@ -192,6 +192,38 @@ def test_explicit_serial_and_single_split_fast_path(batch):
 
 
 @pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("filters, expected, workers", [
+    ([_bitmap(), _bitmap()], [], 0),
+    ([_bitmap(), None], [10], 0),
+    ([_bitmap(), _bitmap(11), _bitmap(), None], [11, 30], 2),
+    ([_bitmap(), None, _bitmap(21), None, None], [10, 21, 30, 40], 3),
+])
+def test_schedule_only_splits_with_candidates(batch, filters, expected, workers):
+    read, splits = make_read(batch, {"global-index.thread-num": "3"}, count=len(filters))
+    query = [[1.0], [2.0]] if batch else [1.0]
+    method = "_eval_batch" if batch else "_eval"
+
+    def evaluate(start, end, files, query, limit, include, lock):
+        row_id = start if include is None else next(iter(include))
+        assert start <= row_id <= end
+        return _completed_future([row_id] * len(query) if batch else row_id)
+
+    with mock.patch.object(read, "_pre_filters", return_value=filters), \
+            mock.patch.object(read, method, side_effect=evaluate), \
+            mock.patch(MODULE + ".ThreadPoolExecutor") as executor:
+        submit = executor.return_value.__enter__.return_value.submit
+        submit.side_effect = lambda fn, i: _completed_future(fn(i))
+        results = list(read._search_index_splits(splits, query, 2, None, batch=batch))
+
+    if workers:
+        executor.assert_called_once_with(max_workers=workers)
+        assert submit.call_count == len(expected)
+    else:
+        executor.assert_not_called()
+    assert results == ([[row_id] * len(query) for row_id in expected] if batch else expected)
+
+
+@pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("count, table_value, workers", [(2, None, 2), (33, None, 32), (4, "3", 3)])
 def test_default_and_configured_worker_limits(batch, count, table_value, workers):
     read, splits = make_read(
