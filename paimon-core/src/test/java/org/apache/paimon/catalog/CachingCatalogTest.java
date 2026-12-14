@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.cache.CachingFileIO;
 import org.apache.paimon.fs.cache.LocalMemoryCacheManager;
@@ -769,14 +770,14 @@ class CachingCatalogTest extends CatalogTestBase {
     void testCachedMetadataDoesNotMaskLostFiles(String format, boolean cacheBlocks)
             throws Exception {
         LocalMemoryCacheManager blocks = new LocalMemoryCacheManager(4096, 4096);
-        Catalog wrapped = catalog;
-        if (cacheBlocks) {
-            wrapped =
-                    new FileSystemCatalog(
-                            new CachingFileIO(fileIO, blocks, Collections.singleton(FileType.DATA)),
-                            new Path(warehouse));
-        }
-        CachingCatalog caching = new CachingCatalog(wrapped, new Options());
+        FileIO io = Mockito.spy(fileIO);
+        FileIO wrapped =
+                cacheBlocks
+                        ? new CachingFileIO(io, blocks, Collections.singleton(FileType.DATA))
+                        : io;
+        CachingCatalog caching =
+                new CachingCatalog(
+                        new FileSystemCatalog(wrapped, new Path(warehouse)), new Options());
         Identifier id = Identifier.create("db", "lost_file");
         boolean blob = "blob".equals(format);
         Schema.Builder schema =
@@ -801,17 +802,32 @@ class CachingCatalogTest extends CatalogTestBase {
         int column = blob ? 1 : 0;
         assertThat(countRows(table, split, column)).isOne();
         assertThat(caching.fileFormatMetadataCache.retainedBytes()).isPositive();
-        if (cacheBlocks) {
-            // Evict the data blocks while retaining the memoized size and the format metadata.
-            blocks.putBlock("other-file", 0, new byte[blocks.blockSize()]);
-        }
         String fileName =
                 split.dataFiles().stream()
                         .filter(file -> file.fileFormat().equals(format))
                         .findFirst()
                         .get()
                         .fileName();
-        assertThat(fileIO.delete(new Path(split.bucketPath(), fileName), false)).isTrue();
+        Path path = new Path(split.bucketPath(), fileName);
+
+        // Without either ignore option, a cache hit needs no extra existence check.
+        Table metadataOnly =
+                blob
+                        ? table.copy(singletonMap(CoreOptions.BLOB_AS_DESCRIPTOR.key(), "true"))
+                        : table;
+        int[] projection = blob ? new int[] {column} : new int[0];
+        Mockito.clearInvocations(io);
+        assertThat(countRows(metadataOnly, split, projection)).isOne();
+        Mockito.verify(io, Mockito.never()).exists(path);
+        if (!"row".equals(format)) {
+            Mockito.verify(io, Mockito.never()).newInputStream(path);
+        }
+
+        if (cacheBlocks) {
+            // Evict the data blocks while retaining the memoized size and the format metadata.
+            blocks.putBlock("other-file", 0, new byte[blocks.blockSize()]);
+        }
+        assertThat(fileIO.delete(path, false)).isTrue();
 
         Table ignoreLost =
                 table.copy(singletonMap(CoreOptions.SCAN_IGNORE_LOST_FILE.key(), "true"));
@@ -821,16 +837,10 @@ class CachingCatalogTest extends CatalogTestBase {
         assertThatThrownBy(() -> countRows(ignoreCorrupt, split, column))
                 .isInstanceOf(FileNotFoundException.class);
 
-        // These projections can otherwise return rows from cached metadata alone.
-        if (blob) {
-            Table descriptors =
-                    table.copy(singletonMap(CoreOptions.BLOB_AS_DESCRIPTOR.key(), "true"));
-            assertThatThrownBy(() -> countRows(descriptors, split, column))
-                    .isInstanceOf(FileNotFoundException.class);
-        } else {
-            assertThatThrownBy(() -> countRows(table, split))
-                    .isInstanceOf(FileNotFoundException.class);
-        }
+        Map<String, String> ignoreBoth = new HashMap<>();
+        ignoreBoth.put(CoreOptions.SCAN_IGNORE_LOST_FILE.key(), "true");
+        ignoreBoth.put(CoreOptions.SCAN_IGNORE_CORRUPT_FILE.key(), "true");
+        assertThat(countRows(metadataOnly.copy(ignoreBoth), split, projection)).isZero();
     }
 
     private static int countRows(Table table, DataSplit split, int... projection)

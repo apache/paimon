@@ -28,10 +28,10 @@ import org.apache.paimon.format.FormatWriter;
 import org.apache.paimon.format.FormatWriterFactory;
 import org.apache.paimon.format.SimpleStatsExtractor;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.LazySeekableInputStream;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
-import org.apache.paimon.fs.cache.CachingSeekableInputStream;
 import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.FileRecordReader;
@@ -159,8 +159,10 @@ public class BlobFileFormat extends FileFormat {
             FileIO fileIO = context.fileIO();
             Path filePath = context.filePath();
             FileReadCache cache = context.metadataCache();
-            // A cached index must not hide a lost file, even when returning only descriptors.
-            SeekableInputStream in = fileIO.newInputStream(filePath);
+            SeekableInputStream in =
+                    cache == null
+                            ? fileIO.newInputStream(filePath)
+                            : new LazySeekableInputStream(() -> fileIO.newInputStream(filePath));
             BlobFileMeta fileMeta;
             try {
                 BlobFileMeta.Index index =
@@ -173,9 +175,6 @@ public class BlobFileFormat extends FileFormat {
                                                 BlobFileMeta.Index.class),
                                         () -> BlobFileMeta.readIndex(in, context.fileSize()),
                                         BlobFileMeta.Index::retainedSizeInBytes);
-                if (cache != null) {
-                    CachingSeekableInputStream.ensureFileAvailable(in);
-                }
                 fileMeta = new BlobFileMeta(index, context.selection());
             } catch (Exception e) {
                 IOUtils.closeQuietly(in);

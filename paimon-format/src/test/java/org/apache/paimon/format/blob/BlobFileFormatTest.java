@@ -170,12 +170,7 @@ public class BlobFileFormatTest {
                 assertThat(batch.next().getBlob(0)).isInstanceOf(BlobRef.class);
                 assertThat(batch.returnedPosition()).isEqualTo(position);
                 assertThat(batch.next()).isNull();
-                assertThat(tracking.lastInputStream.closeCount).isOne();
-                if (position == 0) {
-                    assertThat(tracking.lastInputStream.readCount).isZero();
-                } else {
-                    assertThat(tracking.lastInputStream.readCount).isPositive();
-                }
+                assertThat(tracking.lastInputStream == null).isEqualTo(position == 0);
             }
         }
 
@@ -188,7 +183,7 @@ public class BlobFileFormatTest {
                 inline.createReader(
                         new FormatReaderContext(
                                 tracking, file, tracking.getFileSize(file), null, null, cache))) {
-            assertThat(tracking.lastInputStream.readCount).isZero();
+            assertThat(tracking.lastInputStream).isNull();
             assertThat(reader.readBatch().next().getBlob(0).toData()).isEqualTo("first".getBytes());
             assertThat(tracking.lastInputStream.readCount).isEqualTo("first".getBytes().length);
         }

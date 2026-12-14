@@ -154,29 +154,6 @@ class CachingFileIOTest {
     }
 
     @Test
-    void testFileAvailabilityAfterReadingCachedBlock() throws IOException {
-        MockFileIO delegate = new MockFileIO();
-        CachingFileIO io =
-                new CachingFileIO(
-                        delegate, new LocalMemoryCacheManager(64, 64), EnumSet.of(FileType.DATA));
-        Path path = new Path("data-abc.parquet");
-        delegate.addFile(path.getName(), new byte[] {1});
-        try (SeekableInputStream in = io.newInputStream(path)) {
-            assertThat(in.read()).isOne();
-            CachingSeekableInputStream.ensureFileAvailable(in);
-            assertThat(delegate.getFileStatusCallCount(path.getName())).isOne();
-        }
-        assertThat(delegate.delete(path, false)).isTrue();
-        try (SeekableInputStream in = io.newInputStream(path)) {
-            // Filtering may consume a cached block before the reader checks availability.
-            assertThat(in.read()).isOne();
-            assertThatThrownBy(() -> CachingSeekableInputStream.ensureFileAvailable(in))
-                    .isInstanceOf(IOException.class)
-                    .hasMessageContaining("File not found");
-        }
-    }
-
-    @Test
     void testCreateBlobPresignedUrlDelegates() throws IOException {
         FileIO delegate = mock(FileIO.class);
         CachingFileIO cachingIO =

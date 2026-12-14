@@ -33,7 +33,6 @@ import org.apache.paimon.format.shredding.ShreddingFormatReader;
 import org.apache.paimon.format.shredding.ShreddingReadPlanFactories;
 import org.apache.paimon.format.shredding.ShreddingReadPlanFactory;
 import org.apache.paimon.fs.LazySeekableInputStream;
-import org.apache.paimon.fs.cache.CachingSeekableInputStream;
 import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
@@ -333,12 +332,6 @@ public class ParquetReaderFactory implements FormatReaderFactory {
 
         // The reader owns the open stream from here, so close it if the setup below fails.
         try {
-            // Open before returning any rows, even for an empty projection. DataFileRecordReader
-            // checks for lost files during reader creation. Fully pruned reads can stay lazy.
-            if (context.metadataCache() != null && !reader.getRowGroups().isEmpty()) {
-                CachingSeekableInputStream.ensureFileAvailable(inputStream.in());
-            }
-
             ShreddingReadPlan readPlan =
                     ShreddingReadPlanFactories.createReadPlan(
                             readType,
