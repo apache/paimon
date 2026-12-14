@@ -164,8 +164,9 @@ public class CdcRecordUtils {
     /**
      * Fails a retraction to a primary-key table when the record carries only part of the row (see
      * {@link CdcRecord#withKnownFields}) and the table needs another field to apply it. Such a
-     * retraction would be committed and leave the stored row in place. Tables with {@code
-     * ignore-delete} drop retractions before writing them, so they accept it.
+     * retraction would be committed and leave the stored row in place. With {@code
+     * changelog-producer = input} it would also reach the changelog with NULL values. Tables with
+     * {@code ignore-delete} drop retractions before writing them, so they accept it.
      */
     public static void checkPartialRetraction(CdcRecord record, FileStoreTable table) {
         Set<String> knownFields = record.knownFields();
@@ -196,13 +197,28 @@ public class CdcRecordUtils {
                                 : ""));
     }
 
-    /** Retries a rejected retraction against the latest table schema and write policy. */
+    /**
+     * Retries a rejected retraction against the latest table schema and write policy. The sink
+     * chooses its write for the changelog producer when the job is built, so a table whose producer
+     * has changed since then keeps the rejection until the job is resubmitted.
+     */
     static FileStoreTable refreshTableForPartialRetraction(CdcRecord record, FileStoreTable table) {
         try {
             checkPartialRetraction(record, table);
             return table;
         } catch (IllegalStateException rejected) {
             FileStoreTable latest = table.copyWithLatestSchema(true);
+            if (latest.coreOptions().changelogProducer()
+                    != table.coreOptions().changelogProducer()) {
+                throw new IllegalStateException(
+                        String.format(
+                                "%s '%s' of table %s changed since the job started. Resubmit "
+                                        + "the job to apply the latest table options.",
+                                rejected.getMessage(),
+                                CoreOptions.CHANGELOG_PRODUCER.key(),
+                                table.name()),
+                        rejected);
+            }
             checkPartialRetraction(record, latest);
             return latest;
         }
@@ -258,9 +274,24 @@ public class CdcRecordUtils {
                     ? "the partial-update merge engine retracts each sequence group by the values "
                             + "of its sequence fields"
                     : String.format(
-                            "the partial-update merge engine accepts delete records only with "
-                                    + "'%s' = 'true' or a sequence group",
+                            "the partial-update merge engine accepts delete records only in "
+                                    + "a table created with '%s' = 'true'",
                             CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key());
+        }
+        if (options.changelogProducer() == CoreOptions.ChangelogProducer.INPUT) {
+            for (String field : table.rowType().getFieldNames()) {
+                if (!known.test(field)) {
+                    return String.format(
+                            "'%s' = '%s' writes the retraction to the changelog without the value "
+                                    + "of field '%s'. Change it to '%s' or '%s' and resubmit "
+                                    + "the job to write the stored row instead",
+                            CoreOptions.CHANGELOG_PRODUCER.key(),
+                            CoreOptions.ChangelogProducer.INPUT,
+                            field,
+                            CoreOptions.ChangelogProducer.LOOKUP,
+                            CoreOptions.ChangelogProducer.FULL_COMPACTION);
+                }
+            }
         }
         return null;
     }
@@ -276,11 +307,20 @@ public class CdcRecordUtils {
      * Whether {@code ignore-delete} lets the job continue. The writer checks the NOT NULL fields of
      * a retraction before dropping it: for the deduplicate merge engine without cross-partition
      * update only the primary key and sequence fields, otherwise every field. The aggregation merge
-     * engine would add each update to the stored row instead of replacing it.
+     * engine would add each update to the stored row instead of replacing it. A partial-update
+     * table that removes records on delete or on a sequence group cannot set it.
      */
     private static boolean ignoreDeleteHelps(
             Predicate<String> known, FileStoreTable table, CoreOptions options) {
         if (options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE) {
+            return false;
+        }
+        if (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
+                && (options.partialUpdateRemoveRecordOnDelete()
+                        || table.options()
+                                .containsKey(
+                                        CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP
+                                                .key()))) {
             return false;
         }
         Set<String> checked = null;

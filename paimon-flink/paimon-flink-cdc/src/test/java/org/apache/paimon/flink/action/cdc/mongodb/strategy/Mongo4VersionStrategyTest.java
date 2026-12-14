@@ -94,14 +94,47 @@ class Mongo4VersionStrategyTest {
         ObjectNode event = changeEvent(operation, null, ID);
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> extract(event))
-                .withMessageContaining(operation)
-                .withMessageContaining("fullDocument");
+                .withMessageContaining("MongoDB " + operation + " event of db.coll")
+                .withMessageContaining("changeStreamPreAndPostImages")
+                .withMessageContaining("'scan.full-changelog' = 'true'");
 
         event.putNull("fullDocument");
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> extract(event))
-                .withMessageContaining(operation)
-                .withMessageContaining("fullDocument");
+                .withMessageContaining("MongoDB " + operation + " event of db.coll")
+                .withMessageContaining("has no fullDocument");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"dynamic", "specified"})
+    void testFullChangelogRejectsMissingPostImage(String mode) {
+        // With pre and post images, a missing fullDocument means the image was not recorded, not
+        // that the document was deleted, so neither mode may drop the row.
+        Configuration config = new Configuration();
+        config.set(START_MODE, mode);
+        config.set(FIELD_NAME, "_id,name");
+        config.set(PARSER_PATH, "$._id,$.name");
+        config.setString("scan.full-changelog", "true");
+        for (String operation : Arrays.asList("insert", "update", "replace")) {
+            ObjectNode event = changeEvent(operation, null, ID);
+            assertThatIllegalArgumentException()
+                    .isThrownBy(() -> extract(event, config, Collections.emptyList()))
+                    .withMessageContaining("MongoDB " + operation + " event of db.coll")
+                    .withMessageContaining("post-image is not available")
+                    .withMessageContaining("into empty tables, every table it writes");
+        }
+    }
+
+    @Test
+    void testFullChangelogKeepsDeleteAndPostImage() throws Exception {
+        Configuration config = new Configuration();
+        config.setString("scan.full-changelog", "true");
+        assertThat(extract(changeEvent("delete", null, ID), config, Collections.emptyList()))
+                .extracting(CdcRecord::kind)
+                .containsExactly(RowKind.DELETE);
+        assertThat(extract(changeEvent("update", DOCUMENT, ID), config, Collections.emptyList()))
+                .extracting(CdcRecord::kind)
+                .containsExactly(RowKind.DELETE, RowKind.INSERT);
     }
 
     @Test
@@ -169,6 +202,22 @@ class Mongo4VersionStrategyTest {
         // Computed columns are evaluated from the source fields: name from _id, region and prefix
         // from the source field name, which the document key lacks. region replaces the key field.
         assertThat(records.get(0).knownFields()).containsExactlyInAnyOrder("_id", "name");
+    }
+
+    @Test
+    void testComputedColumnOfComputedColumnIsKnown() throws Exception {
+        List<CdcRecord> records =
+                extract(
+                        changeEvent("update", DOCUMENT, ID),
+                        "_id,name",
+                        "$._id,$.name",
+                        "prefix=substring(_id,0,2)",
+                        "pt=upper(prefix)");
+
+        // pt references no configured field, so it reads NULL from the document and the key.
+        assertThat(records.get(0).data()).containsEntry("prefix", "50").containsEntry("pt", null);
+        assertThat(records.get(1).data()).containsEntry("prefix", "50").containsEntry("pt", null);
+        assertThat(records.get(0).knownFields()).containsExactlyInAnyOrder("_id", "prefix", "pt");
     }
 
     @Test

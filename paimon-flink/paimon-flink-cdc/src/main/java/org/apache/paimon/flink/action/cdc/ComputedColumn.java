@@ -116,15 +116,16 @@ public class ComputedColumn implements Serializable {
     }
 
     /**
-     * Whether this column is computed from the given fields alone: it is a constant, or it
-     * references one of them. A column such as {@code now()} is not.
+     * Whether this column is computed from the known fields alone: it is a constant, references a
+     * known field, or references none of the input fields and so reads NULL. A column such as
+     * {@code now()} is not.
      */
     public boolean isComputedFrom(Set<String> inputFields, Set<String> knownFields) {
         if (fieldReference() == null) {
             return expression instanceof Expression.CastExpression;
         }
         String field = referencedField(inputFields);
-        return field != null && knownFields.contains(field);
+        return field == null || knownFields.contains(field);
     }
 
     void disallowMetadataReferences() {

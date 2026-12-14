@@ -65,39 +65,48 @@ table needs another field to apply it:
 - the `aggregation` merge engine without `aggregation.remove-record-on-delete`, unless every
   non-key field sets `fields.<field>.ignore-retract`;
 - the `partial-update` merge engine without `partial-update.remove-record-on-delete = true`,
-  or with a `sequence-group`.
+  or with a `sequence-group`;
 - the `first-row` merge engine, which requires `ignore-delete = true` to accept these events.
 
 With `schema.start.mode=specified`, such a table fails the job at the first delete, update or
-replace. The parser requires a `fullDocument` for updates and replacements before it emits
-their retraction. Standalone deletes use `documentKey`. The action reads a document key field
-only through a path of plain property names, such as
-`$.region`. The document key holds a nested shard key field under its dotted name, such as
+replace. Deletes, updates and replacements all retract the old row by its `documentKey`. By default
+the action looks up the updated document when it reads an update, and finds nothing if the document
+was deleted before then or if the update changed its shard key within the same shard. In specified
+mode such an update fails the job, because retracting the old row without its replacement can lose
+the document. To read the updated document from the event instead, enable
+`changeStreamPreAndPostImages` on every synchronized collection and set `scan.full-changelog=true`
+(see below). The action reads a document key field only through a path of plain property names, such
+as `$.region`. The document key holds a nested shard key field under its dotted name, such as
 `"location.region"`, so a table partitioned by a nested shard key fails too. A document without its
 shard key field has no such field in the document key either, so a table partitioned by the shard
 key fails at its delete, update or replace too. To keep the job running, set `ignore-delete = true`
 if the error message suggests it, and accept that a deleted document keeps its row, and that a
 document whose partition value changes keeps its old row next to the new one. With the `aggregation`
 merge engine, each update is then merged into the stored values without retracting the old ones, so
-a function such as `sum` counts both. With `schema.start.mode=dynamic`, the retraction is written
-anyway and misses the stored row in the same way. For a primary key field, it fails the job on the
-NOT NULL check instead, or, with `primary-key.nullable = true`, removes the row of a document that
-lacks the field.
+a function such as `sum` counts both. With `schema.start.mode=dynamic`, the action skips this check
+and writes the retraction anyway, so a retraction without the partition value misses the stored row.
+For a primary key field, it fails the job on the NOT NULL check instead, or, with
+`primary-key.nullable = true`, removes the row of a document that lacks the field.
 
-With `changelog-producer = input`, the changelog carries each retraction as it arrives, with NULL
-values in the fields the document key lacks. Use `lookup` or `full-compaction` to produce the
-stored row as the retracted value.
+With `changelog-producer = input`, the changelog would carry each retraction as it arrives, with
+NULL values in the fields the document key lacks. With `schema.start.mode=specified`, the job fails
+at the first delete, update or replace instead. Change it to `lookup` or `full-compaction`, in
+`--table_conf` if the job sets it there, and resubmit the job to produce the stored row as the
+retracted value, or set `ignore-delete = true` if the error message suggests it. With
+`schema.start.mode=dynamic`, the retraction is written to the changelog as it arrives.
 
 By default the primary key is `_id` alone, so a table partitioned by another field cannot use the
 default `bucket = -1`; set a fixed `bucket`. All of this applies to `mongodb_sync_database` too.
 There, adding the partition key to `--primary_keys` does not help: the NULL partition value then
-fails the job at the first delete, update or replace, with or without `ignore-delete`.
+fails the job at the first delete, update or replace. `ignore-delete` helps only if the table
+also sets `primary-key.nullable = true`.
 
 | `--mongodb_conf` option | Behavior |
 | --- | --- |
 | `schema.start.mode=dynamic` (default) | Infer the initial fields from the first document in the collection. The collection must contain a document when starting the table action. Add new top-level fields as they appear; nested values remain within their source fields. |
-| `schema.start.mode=specified` | Select fields with `field.name` and corresponding JSONPath expressions with `parser.path`. Include `_id` and provide one path per field, in the same order. |
+| `schema.start.mode=specified` | Select fields with `field.name` and corresponding JSONPath expressions with `parser.path`. Include `_id` and provide one path per field, in the same order. A document without the path of a field writes NULL for it. |
 | `default.id.generation=true` | Unwrap the `$oid` representation of `_id`. Set to `false` to retain its original structure. |
+| `scan.full-changelog=true` | Read the post-image of each update from the change event instead of looking it up. Requires MongoDB 6.0 or later and `changeStreamPreAndPostImages` enabled on every synchronized collection, including collections created later. A change recorded while it was not enabled, or whose image expired, has no post-image and fails the job in either `schema.start.mode`. Restoring from a checkpoint replays that change. Run the job again with `scan.startup.mode=initial` into empty tables, every table the job writes, including those of other collections of `mongodb_sync_database`; a snapshot into an existing table does not remove rows of documents deleted since the failure. |
 
 If the Paimon table you specify does not exist, this action will automatically create the table. Its schema will be derived from MongoDB collection.
 
@@ -142,7 +151,7 @@ If the Paimon table you specify does not exist, this action will automatically c
     --catalog_conf metastore=hive \
     --catalog_conf uri=thrift://hive-metastore:9083 \
     --table_conf bucket=4 \
-    --table_conf changelog-producer=input \
+    --table_conf changelog-producer=lookup \
     --table_conf sink.parallelism=4
 ```
 

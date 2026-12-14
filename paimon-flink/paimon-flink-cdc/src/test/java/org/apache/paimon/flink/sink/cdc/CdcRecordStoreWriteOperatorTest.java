@@ -280,11 +280,37 @@ public class CdcRecordStoreWriteOperatorTest {
                 true);
         assertRejected(
                 options("merge-engine", "partial-update", "fields.ts.sequence-group", "v"),
-                "sequence group",
+                "retracts each sequence group",
                 true);
+        // ignore-delete conflicts with remove-record-on-delete, so it is not suggested.
+        assertRejected(
+                options(
+                        "merge-engine",
+                        "partial-update",
+                        "partial-update.remove-record-on-delete",
+                        "true"),
+                "partition key 'region'",
+                false);
+        // ignore-delete conflicts with remove-record-on-sequence-group, so it is not suggested.
+        assertRejected(
+                options(
+                        "merge-engine",
+                        "partial-update",
+                        "fields.ts.sequence-group",
+                        "v",
+                        "partial-update.remove-record-on-sequence-group",
+                        "ts"),
+                "retracts each sequence group",
+                false);
         assertRejected(
                 options("merge-engine", "first-row"),
                 "first-row merge engine does not accept retractions",
+                true);
+        // The input changelog would carry NULL for the fields the record lacks.
+        assertRejected(
+                options("changelog-producer", "input"),
+                "'changelog-producer' = 'input' writes the retraction to the changelog without "
+                        + "the value of field 'region'",
                 true);
         // The NOT NULL check rejects the NULL partition value even with ignore-delete.
         assertRejected(
@@ -345,6 +371,38 @@ public class CdcRecordStoreWriteOperatorTest {
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("partition key 'region'");
         }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testKeepsRejectingAfterChangelogProducerChanges() throws Exception {
+        // The sink picks its write for the changelog producer when the job is built, so a running
+        // job must not switch to the new producer.
+        FileStoreTable table = createRegionTable(options("changelog-producer", "input"));
+        table.schemaManager()
+                .commitChanges(SchemaChange.setOption("changelog-producer", "full-compaction"));
+
+        assertThatThrownBy(
+                        () ->
+                                CdcRecordUtils.refreshTableForPartialRetraction(
+                                        keyOnlyDelete("k", "region"), table))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("resubmit the job");
+
+        // The rejection for another field also says why the latest options were not used.
+        FileStoreTable lookup = createRegionTable(options("changelog-producer", "lookup"));
+        lookup.schemaManager()
+                .commitChanges(
+                        SchemaChange.setOption("changelog-producer", "full-compaction"),
+                        SchemaChange.setOption("ignore-delete", "true"));
+        assertThatThrownBy(
+                        () ->
+                                CdcRecordUtils.refreshTableForPartialRetraction(
+                                        keyOnlyDelete("k"), lookup))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("partition key 'region'")
+                .hasMessageContaining("'changelog-producer' of table")
+                .hasMessageContaining("Resubmit the job");
     }
 
     @Test
@@ -413,6 +471,17 @@ public class CdcRecordStoreWriteOperatorTest {
                                 "true",
                                 "fields.v.ignore-retract",
                                 "true")),
+                keyOnlyDelete("k"));
+        // These changelog producers retract the stored row.
+        for (String producer : Arrays.asList("lookup", "full-compaction")) {
+            assertAccepted(
+                    createTable(options("changelog-producer", producer)), keyOnlyDelete("k"));
+        }
+        assertAccepted(
+                createTable(options("changelog-producer", "input")),
+                new CdcRecord(RowKind.DELETE, row()));
+        assertAccepted(
+                createTable(options("changelog-producer", "input", "ignore-delete", "true")),
                 keyOnlyDelete("k"));
         // ignore-delete drops retractions before the merge engine sees them.
         for (String engine : Arrays.asList("deduplicate", "aggregation", "first-row")) {

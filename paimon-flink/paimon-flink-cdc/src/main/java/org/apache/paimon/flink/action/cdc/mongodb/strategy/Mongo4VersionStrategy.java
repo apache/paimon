@@ -28,6 +28,7 @@ import org.apache.paimon.types.RowKind;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.JsonProcessingException;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 
+import org.apache.flink.cdc.connectors.mongodb.source.config.MongoDBSourceOptions;
 import org.apache.flink.configuration.Configuration;
 
 import java.util.ArrayList;
@@ -101,8 +102,15 @@ public class Mongo4VersionStrategy implements MongoVersionStrategy {
             String op, JsonNode fullDocument, JsonNode documentKey) throws JsonProcessingException {
         List<RichCdcMultiplexRecord> records = new ArrayList<>();
 
+        boolean fullChangelog =
+                mongodbConfig.get(MongoDBSourceOptions.FULL_DOCUMENT_PRE_POST_IMAGE);
         switch (op) {
             case OP_INSERT:
+                // During a snapshot, Flink CDC turns a concurrent update into an insert. Without
+                // its post-image the insert would drop the document.
+                if (fullChangelog && !hasDocument(fullDocument)) {
+                    throw missingPostImage(op, true);
+                }
                 RichCdcMultiplexRecord insertRecord =
                         processRecord(fullDocument, RowKind.INSERT, false);
                 if (insertRecord != null) {
@@ -111,14 +119,14 @@ public class Mongo4VersionStrategy implements MongoVersionStrategy {
                 break;
             case OP_REPLACE:
             case OP_UPDATE:
-                if ((fullDocument == null || fullDocument.isNull())
-                        && schemaAcquisitionMode(mongodbConfig)
-                                == SchemaAcquisitionMode.SPECIFIED) {
-                    throw new IllegalArgumentException(
-                            "MongoDB "
-                                    + op
-                                    + " event is missing fullDocument. Cannot retract the old row"
-                                    + " without a replacement in specified mode.");
+                // A key-only retraction without the replacement would remove a document whose
+                // shard key changed within the same shard. With full changelog, a missing
+                // post-image does not mean the document was deleted, in either schema mode.
+                if (!hasDocument(fullDocument)
+                        && (fullChangelog
+                                || schemaAcquisitionMode(mongodbConfig)
+                                        == SchemaAcquisitionMode.SPECIFIED)) {
+                    throw missingPostImage(op, fullChangelog);
                 }
                 // Before version 6.0 of MongoDB, it was not possible to obtain 'Update Before'
                 // information. Therefore, data is first deleted using the primary key '_id', and
@@ -137,6 +145,38 @@ public class Mongo4VersionStrategy implements MongoVersionStrategy {
                 throw new UnsupportedOperationException("Unknown record type: " + op);
         }
         return records;
+    }
+
+    private static boolean hasDocument(JsonNode fullDocument) {
+        return fullDocument != null && !fullDocument.isNull();
+    }
+
+    private IllegalArgumentException missingPostImage(String op, boolean fullChangelog) {
+        String event =
+                String.format(
+                        "MongoDB %s event of %s.%s has no fullDocument",
+                        op, databaseName, collection);
+        String restart =
+                ", then run the job again into empty tables, every table it writes, with "
+                        + "'scan.startup.mode' = 'initial'. Restoring the job replays this change, "
+                        + "and a new snapshot does not remove rows deleted since then.";
+        if (fullChangelog) {
+            return new IllegalArgumentException(
+                    event
+                            + ". Its post-image is not available: changeStreamPreAndPostImages "
+                            + "was not enabled on the collection when the change happened, or "
+                            + "the image expired. Enable it on every collection the job reads, "
+                            + "including collections created later"
+                            + restart);
+        }
+        return new IllegalArgumentException(
+                event
+                        + ", so specified mode cannot retract the old row without its "
+                        + "replacement. Enable changeStreamPreAndPostImages on every collection "
+                        + "the job reads (MongoDB 6.0 or later), set '"
+                        + MongoDBSourceOptions.FULL_DOCUMENT_PRE_POST_IMAGE.key()
+                        + "' = 'true'"
+                        + restart);
     }
 
     private RichCdcMultiplexRecord processRetraction(String operation, JsonNode documentKey)
