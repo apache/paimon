@@ -514,21 +514,28 @@ public class DedicatedFormatRollingFileWriter
         if (mediaFieldIndexes.length == 0) {
             return null;
         }
+        // Video packs roll independently. Keep the parent group together while the
+        // recording is unchanged, falling back to the video group on audio-less rows.
         List<BlobDescriptor> descriptors = new ArrayList<>(mediaFieldIndexes.length);
+        boolean hasAudio = false;
         boolean hasMedia = false;
         for (int index : mediaFieldIndexes) {
-            BlobDescriptor descriptor =
-                    row.isNullAt(index) ? null : mediaPayloadDescriptor(row.getBlob(index));
+            Blob blob = row.isNullAt(index) ? null : row.getBlob(index);
+            AudioFrameDescriptor audio = blob == null ? null : AudioFrameDescriptor.fromBlob(blob);
+            BlobDescriptor descriptor = null;
+            if (audio != null) {
+                if (!hasAudio) {
+                    Collections.fill(descriptors, null);
+                    hasAudio = true;
+                }
+                descriptor = audio.payloadDescriptor();
+            } else if (!hasAudio && blob != null) {
+                descriptor = VideoFrameDescriptor.payloadDescriptor(blob);
+            }
             descriptors.add(descriptor);
             hasMedia |= descriptor != null;
         }
         return hasMedia ? descriptors : null;
-    }
-
-    private static BlobDescriptor mediaPayloadDescriptor(Blob blob) {
-        return AudioFrameDescriptor.fromBlob(blob) != null
-                ? AudioFrameDescriptor.payloadDescriptor(blob)
-                : VideoFrameDescriptor.payloadDescriptor(blob);
     }
 
     /** Closes the main writer and returns its metadata. */

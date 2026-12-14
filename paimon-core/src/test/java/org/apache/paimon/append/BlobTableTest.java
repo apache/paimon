@@ -1686,8 +1686,9 @@ public class BlobTableTest extends TableTestBase {
                 .isInstanceOf(UnsupportedOperationException.class);
     }
 
-    @Test
-    public void testAudioRollingAndCompaction() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testAudioRollingAndCompaction(boolean withVideo) throws Exception {
         Schema.Builder schemaBuilder = Schema.newBuilder();
         schemaBuilder.column("id", DataTypes.INT());
         schemaBuilder.column("audio", DataTypes.BLOB());
@@ -1698,6 +1699,10 @@ public class BlobTableTest extends TableTestBase {
         schemaBuilder.option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
         schemaBuilder.option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
         schemaBuilder.option(CoreOptions.AUDIO_FRAME_FIELD.key(), "audio");
+        if (withVideo) {
+            schemaBuilder.column("video", DataTypes.BLOB());
+            schemaBuilder.option(CoreOptions.VIDEO_FRAME_FIELD.key(), "video");
+        }
         catalog.createTable(identifier(), schemaBuilder.build(), true);
 
         byte[] firstBytes = "first-audio".getBytes();
@@ -1710,39 +1715,32 @@ public class BlobTableTest extends TableTestBase {
         String firstUri = new Path(firstSource.toUri()).toString();
         String secondUri = new Path(secondSource.toUri()).toString();
 
-        writeRows(
-                getTableDefault(),
-                Arrays.asList(
-                        GenericRow.of(
-                                0,
-                                Blob.fromDescriptor(
-                                        sourceReader,
-                                        new AudioFrameDescriptor(
-                                                firstUri, 0, firstBytes.length, 0))),
-                        GenericRow.of(
-                                1,
-                                Blob.fromDescriptor(
-                                        sourceReader,
-                                        new AudioFrameDescriptor(
-                                                firstUri, 0, firstBytes.length, 1))),
-                        GenericRow.of(
-                                2,
-                                Blob.fromDescriptor(
-                                        sourceReader,
-                                        new AudioFrameDescriptor(
-                                                firstUri, 0, firstBytes.length, 2))),
-                        GenericRow.of(
-                                3,
-                                Blob.fromDescriptor(
-                                        sourceReader,
-                                        new AudioFrameDescriptor(
-                                                secondUri, 0, secondBytes.length, 0))),
-                        GenericRow.of(
-                                4,
-                                Blob.fromDescriptor(
-                                        sourceReader,
-                                        new AudioFrameDescriptor(
-                                                secondUri, 0, secondBytes.length, 1)))));
+        List<InternalRow> rows = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            Blob audio =
+                    Blob.fromDescriptor(
+                            sourceReader,
+                            new AudioFrameDescriptor(
+                                    i < 3 ? firstUri : secondUri,
+                                    0,
+                                    i < 3 ? firstBytes.length : secondBytes.length,
+                                    i < 3 ? i : i - 3));
+            if (withVideo) {
+                // Change video inside each recording while a row-count roll is pending.
+                Blob video =
+                        Blob.fromDescriptor(
+                                sourceReader,
+                                new VideoFrameDescriptor(
+                                        i % 2 == 0 ? firstUri : secondUri,
+                                        0,
+                                        i % 2 == 0 ? firstBytes.length : secondBytes.length,
+                                        i / 2));
+                rows.add(GenericRow.of(i, audio, video));
+            } else {
+                rows.add(GenericRow.of(i, audio));
+            }
+        }
+        writeRows(getTableDefault(), rows);
 
         FileStoreTable table = getTableDefault();
         List<DataFileMeta> audioFiles = liveAudioFiles(table);
@@ -1780,7 +1778,7 @@ public class BlobTableTest extends TableTestBase {
             }
             compactMessages.add(task.doCompact(table, commitUser));
         }
-        assertThat(blobTaskCount).isEqualTo(1);
+        assertThat(blobTaskCount).isEqualTo(withVideo ? 2 : 1);
         commitDefault(compactMessages);
 
         table = getTableDefault();
@@ -1817,6 +1815,14 @@ public class BlobTableTest extends TableTestBase {
                         assertThat(descriptor.startSample()).isEqualTo(id < 3 ? id : id - 3);
                         assertThat(descriptor.sampleCount()).isOne();
                         assertThat(row.getBlob(1).toData()).isEqualTo(id < 3 ? first : second);
+                        if (row.getFieldCount() == 3) {
+                            assertThat(row.getBlob(2).toData())
+                                    .isEqualTo(id % 2 == 0 ? first : second);
+                            assertThat(
+                                            ((VideoFrameDescriptor) row.getBlob(2).toDescriptor())
+                                                    .frameIndex())
+                                    .isEqualTo(id / 2);
+                        }
                         count.incrementAndGet();
                     });
             assertThat(count.get()).isEqualTo(5);

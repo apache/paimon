@@ -37,7 +37,7 @@ from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.read.audio import decode_audio_frames
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
-from pypaimon.table.row.blob import AudioFrameDescriptor, Blob, BlobDescriptor
+from pypaimon.table.row.blob import AudioFrameDescriptor, Blob, BlobDescriptor, VideoFrameDescriptor
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
 
@@ -245,7 +245,8 @@ def test_source_identity_is_preserved_in_pack_and_decode(tmp_path):
         assert len(AudioFileMeta(stream, target.stat().st_size).lengths) == 2
 
 
-def test_audio_table_round_trip_projection_filter_and_native_fallback(tmp_path):
+@pytest.mark.parametrize('with_video', [False, True])
+def test_audio_table_round_trip_projection_filter_and_native_fallback(tmp_path, with_video):
     sf = pytest.importorskip('soundfile')
     source = tmp_path / 'source.wav'
     samples = np.arange(64, dtype='float32').reshape(32, 2) / 64
@@ -256,13 +257,23 @@ def test_audio_table_round_trip_projection_filter_and_native_fallback(tmp_path):
     options = {'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
                'audio-frame-field': 'audio', 'target-file-row-num': '1', 'blob.target-file-size': '1 b',
                'write.native.enabled': 'true', 'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'}
+    if with_video:
+        fields.append(DataField(2, 'video', AtomicType('BLOB')))
+        options['video-frame-field'] = 'video'
     catalog.create_table('db.t', Schema(fields=fields, options=options), False)
     table = catalog.get_table('db.t')
     builder = table.new_batch_write_builder()
     write, commit = builder.new_write(), builder.new_commit()
     try:
         for i in range(16):
-            write.write_row(GenericRow([i, frame(table.file_io, source, i)], table.fields))
+            values = [i, frame(table.file_io, source, i)]
+            if with_video:
+                path = tmp_path / f'video-{i // 4}.mp4'
+                if i % 4 == 0:
+                    path.write_bytes(b'video')
+                video = VideoFrameDescriptor(path.as_uri(), 0, 5, i % 4)
+                values.append(Blob.from_descriptor(UriReader.from_file(table.file_io), video))
+            write.write_row(GenericRow(values, table.fields))
         commit.commit(write.prepare_commit())
     finally:
         write.close()

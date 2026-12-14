@@ -302,6 +302,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         )
         writer = object.__new__(DedicatedFormatWriter)
         writer.media_frame_columns = ['payload']
+        writer._audio_positions = ()
         writer._media_group_policy = VideoGroupRollingPolicy()
         writer._roll_before_media_group = Mock()
         writer._write_batch = Mock()

@@ -130,6 +130,8 @@ class DedicatedFormatWriter(CompositeDataWriter):
             column for column in self.blob_file_column_names
             if column in configured_video_fields | configured_audio_fields
         ]
+        self._audio_positions = tuple(i for i, col in enumerate(self.media_frame_columns)
+                                      if col in configured_audio_fields)
         all_normal_column_names = [
             col for col in all_column_names if col not in dedicated_set
         ]
@@ -452,9 +454,11 @@ class DedicatedFormatWriter(CompositeDataWriter):
                 current_group = next_group
         yield data.slice(start, data.num_rows - start), current_group
 
-    @staticmethod
-    def _media_group(values):
+    def _media_group(self, values):
         group = tuple(media_payload_descriptor(value) for value in values)
+        # Video packs roll independently while a recording spans multiple videos.
+        if any(group[i] is not None for i in self._audio_positions):
+            return tuple(value if i in self._audio_positions else None for i, value in enumerate(group))
         return group if any(value is not None for value in group) else None
 
     @property
