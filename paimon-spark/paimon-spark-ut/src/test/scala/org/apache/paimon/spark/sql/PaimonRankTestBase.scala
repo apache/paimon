@@ -25,9 +25,9 @@ import org.apache.spark.SparkConf
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 
-class PaimonRankTest extends PaimonSparkTestBase {
+abstract class PaimonRankTestBase extends PaimonSparkTestBase {
   override protected def sparkConf: SparkConf = {
-    val conf = super.sparkConf
+    val conf = super.sparkConf.set("spark.sql.optimizer.windowGroupLimitThreshold", "-1")
     conf.set(
       "spark.sql.extensions",
       conf.get("spark.sql.extensions") + "," + classOf[PaimonRankExtensions].getName)
@@ -53,6 +53,29 @@ class PaimonRankTest extends PaimonSparkTestBase {
       assert(result == base.collect().map(_.toString).sorted.toList, stmt)
       assert(!base.queryExecution.executedPlan.toString.contains("PaimonRankCandidates"))
       assert(df.schema == base.schema)
+    }
+  }
+
+  if (gteqSpark3_5) {
+    test("prefer Spark's native window group limit when planned") {
+      withTable("t") {
+        sql("CREATE TABLE t (k INT, v INT) USING paimon")
+        sql("INSERT INTO t VALUES (1, 1), (1, 1), (1, 2), (2, 4), (2, 3)")
+        val query =
+          "SELECT k, v FROM (SELECT *, rank() OVER (PARTITION BY k ORDER BY v) r FROM t) q WHERE r <= 1"
+        for (aqe <- Seq("true", "false")) {
+          withSparkSQLConf(
+            "spark.sql.optimizer.windowGroupLimitThreshold" -> "1000",
+            "spark.sql.ansi.enabled" -> "false",
+            "spark.sql.adaptive.enabled" -> aqe) {
+            val df = spark.sql(query)
+            assert(df.collect().map(_.toString).sorted.toList == List("[1,1]", "[1,1]", "[2,3]"))
+            val plan = df.queryExecution.executedPlan.toString
+            assert(plan.contains("WindowGroupLimit"), plan)
+            assert(!plan.contains("PaimonRankCandidates"), plan)
+          }
+        }
+      }
     }
   }
 

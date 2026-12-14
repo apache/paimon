@@ -25,7 +25,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.execution.{LocalTableScanExec, SparkPlan, SparkStrategy}
+import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 
 /** Prune inner joins only when split planning proves an input is empty. */
@@ -33,13 +33,14 @@ private[spark] class PaimonJoinStrategy(spark: SparkSession)
   extends SparkStrategy
   with PredicateHelper {
 
-  private def conf = spark.sessionState.conf
+  private def sqlConf = spark.sessionState.conf
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
     case j @ Join(_, _, Inner, Some(_), JoinHint.NONE)
-        if !j.isStreaming && !conf.ansiEnabled && !conf.joinReorderEnabled &&
+        if !j.isStreaming && !sqlConf.ansiEnabled && !sqlConf.joinReorderEnabled &&
           OptionUtils.readAllowFullScan() && emptyInnerJoin(j) =>
-      Seq(LocalTableScanExec(j.output, Nil))
+      // Let Spark select the version-specific physical operator for an empty batch.
+      Seq(planLater(LocalRelation(j.output)))
     case _ => Nil
   }
 
@@ -59,13 +60,20 @@ private[spark] class PaimonJoinStrategy(spark: SparkSession)
           case e => safe(e)
         } && plain(child)
       case Join(l, r, Inner, Some(c), JoinHint.NONE) if safe(c) => plain(l) && plain(r)
-      case DataSourceV2ScanRelation(_, s: PaimonScan, _) => PaimonAppendScan.isSimple(s)
+      case r: DataSourceV2ScanRelation =>
+        r.scan match {
+          case s: PaimonScan => PaimonAppendScan.isSimple(s)
+          case _ => false
+        }
       case _ => false
     }
     plain(join) && join.find {
-      case DataSourceV2ScanRelation(_, s: PaimonScan, _)
-          if s.table.partitionKeys().isEmpty && s.pushedDataFilters.nonEmpty =>
-        s.inputSplits.isEmpty
+      case r: DataSourceV2ScanRelation =>
+        r.scan match {
+          case s: PaimonScan if s.table.partitionKeys().isEmpty && s.pushedDataFilters.nonEmpty =>
+            s.inputSplits.isEmpty
+          case _ => false
+        }
       case _ => false
     }.isDefined
   }

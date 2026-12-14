@@ -27,11 +27,12 @@ import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join}
 import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
+import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 
-class PaimonJoinExtensionsTest extends PaimonSparkTestBase {
+abstract class PaimonJoinExtensionsTestBase extends PaimonSparkTestBase {
   override protected def sparkConf: SparkConf = {
-    val conf = super.sparkConf
+    val conf = super.sparkConf.set("spark.sql.ansi.enabled", "false")
     conf.set(
       "spark.sql.extensions",
       conf.get("spark.sql.extensions") + "," + classOf[PaimonJoinExtensions].getName)
@@ -291,14 +292,15 @@ class PaimonJoinExtensionsTest extends PaimonSparkTestBase {
       sql("INSERT INTO b VALUES (1, 1), (1, 1), (1, 2), (2, 3), (3, 3), (NULL, 1)")
       sql("INSERT INTO d VALUES (10, 1, 'x'), (10, 0, 'y'), (20, 0, 'z')")
       sql("INSERT INTO items VALUES (1, 1), (1, 1), (2, 2), (3, 1)")
+      val grouped =
+        """SELECT a.k, d.tag, color, SUM(v) AS amount FROM a
+          |JOIN b ON a.k = b.id AND a.n = b.ticket
+          |JOIN d ON a.fk = d.id JOIN items i ON a.k = i.id
+          |WHERE d.keep = 1 GROUP BY a.k, d.tag, color""".stripMargin
       val query =
-        """WITH matches AS (
-          |  SELECT a.k, d.tag, color, SUM(v) AS amount FROM a
-          |  JOIN b ON a.k = b.id AND a.n = b.ticket
-          |  JOIN d ON a.fk = d.id JOIN items i ON a.k = i.id
-          |  WHERE d.keep = 1 GROUP BY a.k, d.tag, color)
-          |SELECT k, tag, SUM(amount) FROM matches WHERE color = 1
-          |GROUP BY k, tag HAVING SUM(amount) > (SELECT AVG(amount) FROM matches)""".stripMargin
+        s"""WITH matches AS ($grouped)
+           |SELECT k, tag, SUM(amount) FROM matches WHERE color = 1
+           |GROUP BY k, tag HAVING SUM(amount) > (SELECT AVG(amount) FROM matches)""".stripMargin
       withSparkSQLConf(
         "spark.sql.cbo.joinReorder.enabled" -> "false",
         "spark.sql.adaptive.enabled" -> "false",
@@ -310,10 +312,20 @@ class PaimonJoinExtensionsTest extends PaimonSparkTestBase {
             case j: Join if j.condition.exists(_.collect { case e: EqualTo => e }.size == 2) => j
           }.head
           assert(compound.left.collect { case j: Join => j }.size == lookups, plan.treeString)
+          if (lookups == 1) {
+            val physical = df.queryExecution.executedPlan
+            assert(
+              (physical +: physical.subqueriesAll).exists(
+                _.find(_.isInstanceOf[ReusedExchangeExec]).isDefined),
+              physical.treeString)
+          }
           assert(df.collect().map(_.toSeq).toList == List(Seq(1, "x", 32L)))
         }
         withSparkSQLConf("spark.sql.exchange.reuse" -> "true") {
           check(query, 1)
+          // Matching column names and join keys alone cannot establish reuse.
+          val other = grouped.replace("d.keep = 1", "d.keep = 0")
+          check(query.replace("AVG(amount) FROM matches", s"AVG(amount) FROM ($other) alt"), 2)
           check(query.replace("AVG(amount) FROM matches", "AVG(v) FROM a JOIN d ON a.fk = d.id"), 2)
         }
         withSparkSQLConf("spark.sql.exchange.reuse" -> "false") {

@@ -18,18 +18,20 @@
 
 package org.apache.paimon.spark
 
+import org.apache.paimon.spark.read.BaseScan
 import org.apache.paimon.table.AppendOnlyFileStoreTable
 
 /** Inspect the resolved batch scan, including options applied by the scan builder. */
 private[spark] object PaimonAppendScan {
-  def isSimple(scan: PaimonScan): Boolean = {
+  def isSimple(scan: BaseScan): Boolean = {
     val options = scan.coreOptions
     scan.table.isInstanceOf[AppendOnlyFileStoreTable] &&
     !options.queryAuthEnabled() && !options.rowTrackingEnabled() &&
     !options.dataEvolutionEnabled() && !options.deletionVectorsEnabled() &&
     scan.pushedLimit.isEmpty && scan.pushedTopN.isEmpty && scan.metadataFields.isEmpty &&
     scan.pushedVectorSearch.isEmpty && scan.pushedHybridSearch.isEmpty &&
-    scan.pushedFullTextSearch.isEmpty && options.scanBucket() == null &&
+    scan.pushedFullTextSearch.isEmpty && scan.pushedVariantExtractions.isEmpty &&
+    scan.pushedMapSelectedKeys.isEmpty && options.scanBucket() == null &&
     scan.pushedBucketFilters.isEmpty && options.scanPlanAutoTagTimeRetained() == null
   }
 }

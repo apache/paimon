@@ -30,8 +30,8 @@ import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, Data
 import org.apache.spark.sql.types.{IntegerType, LongType}
 
 /**
- * Opt-in rule for Spark 3.2. Attach filtered lookups before joining two large inputs on a compound
- * predicate. Do not override hints or CBO join order.
+ * Attach filtered lookups before joining two large inputs on a compound predicate. Do not override
+ * hints or CBO join order.
  */
 class PaimonJoinExtensions extends (SparkSessionExtensions => Unit) {
   override def apply(extensions: SparkSessionExtensions): Unit = {
@@ -46,15 +46,32 @@ private[spark] object PushDownLookupJoins extends Rule[LogicalPlan] with Predica
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (plan.isStreaming || conf.ansiEnabled || conf.joinReorderEnabled) return plan
-    lazy val nested = plan.subqueriesAll.flatMap(_.collect {
-      case j: Join if j.joinType == Inner && j.hint == JoinHint.NONE => j
-    })
+    // Subqueries can already have planned their V2 scans. Compare at the same
+    // logical stage without modifying the actual subquery or its pushed filters.
+    lazy val nested = plan.subqueriesAll.flatMap {
+      sub =>
+        sub
+          .transformUp {
+            case r: DataSourceV2ScanRelation
+                if r.scan.isInstanceOf[PaimonScan] && r.sameOutput(r.relation) =>
+              r.relation
+          }
+          .collect {
+            case j: Join if j.joinType == Inner && j.hint == JoinHint.NONE => j
+          }
+    }
     plan.transformDown {
-      case a @ Aggregate(keys, output, p @ Project(attrs, j: Join))
-          if keys.nonEmpty && (keys ++ output ++ attrs).forall(_.isInstanceOf[Attribute]) &&
-            p.references.subsetOf(j.left.outputSet) && distinctProbe(j) =>
-        val right = Aggregate(j.right.output, j.right.output, j.right)
-        a.copy(child = p.copy(child = j.copy(right = right, joinType = LeftSemi)))
+      case a: Aggregate
+          if a.groupingExpressions.nonEmpty &&
+            (a.groupingExpressions ++ a.aggregateExpressions).forall(_.isInstanceOf[Attribute]) =>
+        a.child match {
+          case p @ Project(attrs, j: Join)
+              if attrs.forall(_.isInstanceOf[Attribute]) &&
+                p.references.subsetOf(j.left.outputSet) && distinctProbe(j) =>
+            val right = Aggregate(j.right.output, j.right.output, j.right)
+            a.copy(child = p.copy(child = j.copy(right = right, joinType = LeftSemi)))
+          case _ => a
+        }
       case j: Join if eligible(j) => reorder(j, nested).getOrElse(j)
       case j @ Join(_, right: Project, LeftSemi, Some(cond), JoinHint.NONE)
           if projectedKeys(right, cond) =>
@@ -153,7 +170,7 @@ private[spark] object PushDownLookupJoins extends Rule[LogicalPlan] with Predica
           s.conditions.head.references.intersect(right.outputSet).isEmpty)
   }
 
-  // Spark 3.2 still represents IN and EXISTS as filters at this point. Let the independent
+  // When IN and EXISTS are still represented as filters, let the independent
   // dimension filters shrink the probe side before Spark builds the semi/anti joins.
   private def deferChecks(join: Join, chain: Seq[Step]): Option[LogicalPlan] = {
     val (condition, fact) = chain.head.input match {
@@ -200,7 +217,8 @@ private[spark] object PushDownLookupJoins extends Rule[LogicalPlan] with Predica
     case j: Join if eligible(j) && j.condition.forall(safe) =>
       simpleSubquery(j.left) && simpleSubquery(j.right)
     case r: DataSourceV2Relation => relation(r).isDefined
-    case DataSourceV2ScanRelation(r, _: PaimonScan, _) => relation(r).isDefined
+    case r: DataSourceV2ScanRelation if r.scan.isInstanceOf[PaimonScan] =>
+      relation(r.relation).isDefined
     case _ => false
   }
 
@@ -217,9 +235,13 @@ private[spark] object PushDownLookupJoins extends Rule[LogicalPlan] with Predica
   // A grouped key lookup can stay in place while moving a separate, filtered dimension.
   // Keep the aggregate and its post-aggregate filter together with the original join.
   private def groupedKeys(plan: LogicalPlan): Boolean = plan match {
-    case Project(Seq(k: Attribute), Filter(c, Aggregate(Seq(g: Attribute), fields, child))) =>
-      k.semanticEquals(g) && safe(c) && simpleSubquery(child) &&
-      fields.forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e))
+    case Project(Seq(k: Attribute), Filter(c, a: Aggregate)) =>
+      a.groupingExpressions match {
+        case Seq(g: Attribute) =>
+          k.semanticEquals(g) && safe(c) && simpleSubquery(a.child) &&
+          a.aggregateExpressions.forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e))
+        case _ => false
+      }
     case _ => false
   }
 
@@ -260,13 +282,15 @@ private[spark] object PushDownLookupJoins extends Rule[LogicalPlan] with Predica
     // exchange can duplicate a fact scan. Leave further lookups above it. Spark still checks
     // physical plan equivalence before actually reusing an exchange.
     lazy val keys = chain(1).conditions.reduceLeft(And)
-    def matchesSubquery: Boolean =
-      conf.exchangeReuseEnabled && ((left ne first) || (right ne second)) &&
-        nested.exists {
-          j =>
-            j.left.sameOutput(left) && j.right.sameOutput(right) &&
-            j.condition.exists(_.semanticEquals(keys))
-        }
+    def matchesSubquery: Boolean = {
+      if (!conf.exchangeReuseEnabled || ((left eq first) && (right eq second)) || nested.isEmpty) {
+        return false
+      }
+      // Inlining a CTE can allocate fresh expression IDs for either reference.
+      // Compare the whole join, including its filters and normalized condition.
+      val compound = Join(left, right, Inner, Some(keys), JoinHint.NONE)
+      nested.exists(_.sameResult(compound))
+    }
 
     chain.drop(2).foreach {
       step =>

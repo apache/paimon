@@ -246,10 +246,11 @@ Scans below expressions using `input_file_name()`, `input_file_block_start()`, o
 `input_file_block_length()` are skipped: these functions need the source reader's
 task-local file context, which is not carried through a shuffle.
 
-### Reducing join and rank inputs in Spark 3.2
+### Reducing join and rank inputs
 
-Two optional extensions in `org.apache.paimon.spark.extensions` can reduce the number
-of rows processed by a join or a window. Add one or both after the Paimon session
+In Spark 3 and Spark 4, two optional extensions in
+`org.apache.paimon.spark.extensions` can reduce the number of rows processed by
+a join or a window. Add one or both after the Paimon session
 extension at startup. For example, to enable only the join rules, use the following.
 
 ```bash
@@ -278,10 +279,13 @@ partition column, one numeric sort column and K from 1 to 1024. Each task drops 
 only after seeing K strictly better rows in that group. Ties pass through. Spark
 still computes the final rank. Each task stores at most 16384 sort values across at
 most 1024 keys and stops filtering if a new key exceeds the size or capacity limit.
-Many ties can add CPU work without reducing shuffle.
+Many ties can add CPU work without reducing shuffle. On Spark 3.5 and later, the
+extension leaves a native `WindowGroupLimit` in place and only filters candidates
+when Spark has not planned that operator.
 
 Both extensions require ordinary Paimon append scans in batch queries with ANSI mode
-off. They exclude query authorization, row tracking, data evolution, deletion vectors,
+off. With ANSI mode enabled (the Spark 4 default), Spark retains its normal plan.
+The extensions exclude query authorization, row tracking, data evolution, deletion vectors,
 explicit scan buckets and automatic scan protection tags. Logical rewrites also skip
 per-read overrides.
 

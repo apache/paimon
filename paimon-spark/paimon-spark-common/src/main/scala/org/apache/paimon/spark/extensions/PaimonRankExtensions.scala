@@ -35,7 +35,7 @@ import org.apache.spark.sql.types.{DataType, DateType, IntegerType, LongType, Nu
 
 import java.util.{HashMap, PriorityQueue}
 
-/** Filter impossible top ranks before shuffling ordinary append rows in Spark 3.2. */
+/** Filter impossible top ranks before shuffling ordinary append rows. */
 class PaimonRankExtensions extends (SparkSessionExtensions => Unit) {
   override def apply(extensions: SparkSessionExtensions): Unit =
     extensions.injectPlannerStrategy(s => new PaimonRankStrategy(s))
@@ -44,30 +44,34 @@ class PaimonRankExtensions extends (SparkSessionExtensions => Unit) {
 private[spark] class PaimonRankStrategy(s: SparkSession) extends SparkStrategy {
   private val groupTypes = Set[DataType](StringType, IntegerType, LongType, DateType)
 
-  // Adaptive execution replaces materialized subtrees with logical stage leaves.
-  // Inspect their source plans so that replanning keeps the same eligibility checks.
-  private def appendOnly(p: LogicalPlan): Boolean = p.collectLeaves().forall {
-    case DataSourceV2ScanRelation(_, scan: PaimonScan, _) => PaimonAppendScan.isSimple(scan)
-    case stage: LogicalQueryStage => appendOnly(stage.logicalPlan)
-    case _ => false
-  }
+  // Spark 3.5+ may already have inserted a WindowGroupLimit. Do not add a
+  // second local filter, including when AQE wraps the native plan in a stage.
+  private def eligible(p: LogicalPlan): Boolean =
+    p.find(_.nodeName == "WindowGroupLimit").isEmpty && p.collectLeaves().forall {
+      case r: DataSourceV2ScanRelation =>
+        r.scan match {
+          case scan: PaimonScan => PaimonAppendScan.isSimple(scan)
+          case _ => false
+        }
+      case stage: LogicalQueryStage => eligible(stage.logicalPlan)
+      case _ => false
+    }
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-    case Filter(
-          cond @ LessThanOrEqual(r: Attribute, IntegerLiteral(k)),
-          Window(
-            Seq(alias @ Alias(WindowExpression(_: Rank, _), _)),
-            Seq(key: Attribute),
-            Seq(order @ SortOrder(value: Attribute, _, _, _)),
-            child)
-        )
-        if !plan.isStreaming && !s.sessionState.conf.ansiEnabled &&
-          k > 0 && k <= 1024 && r.semanticEquals(alias.toAttribute) &&
-          groupTypes.contains(key.dataType) &&
-          value.dataType.isInstanceOf[NumericType] &&
-          appendOnly(child) =>
-      val candidates = PaimonRankCandidates(key, order, k, planLater(child))
-      Seq(FilterExec(cond, WindowExec(Seq(alias), Seq(key), Seq(order), candidates)))
+    case Filter(cond @ LessThanOrEqual(r: Attribute, IntegerLiteral(k)), w: Window)
+        if !plan.isStreaming && !s.sessionState.conf.ansiEnabled && k > 0 && k <= 1024 =>
+      (w.windowExpressions, w.partitionSpec, w.orderSpec) match {
+        case (
+              Seq(alias @ Alias(WindowExpression(_: Rank, _), _)),
+              Seq(key: Attribute),
+              Seq(order @ SortOrder(value: Attribute, _, _, _)))
+            if r.semanticEquals(alias.toAttribute) &&
+              groupTypes.contains(key.dataType) && value.dataType.isInstanceOf[NumericType] &&
+              eligible(w.child) =>
+          val candidates = PaimonRankCandidates(key, order, k, planLater(w.child))
+          Seq(FilterExec(cond, WindowExec(Seq(alias), Seq(key), Seq(order), candidates)))
+        case _ => Nil
+      }
     case _ => Nil
   }
 }
