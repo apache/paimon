@@ -37,6 +37,7 @@ import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.sst.BlockCache;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.IntType;
 
@@ -147,20 +148,24 @@ public class BTreeSharedCacheTest {
     }
 
     @Test
-    public void testPrivateCacheIsInvalidatedOnClose() throws Exception {
-        CacheManager cacheManager = new CacheManager(MemorySize.VALUE_8_MB, 0);
-        lookup(cacheManager, null);
-        lookup(cacheManager, null);
-        assertThat(opened).hasValue(2);
+    public void testClosingReaderKeepsPagesUntilCacheManagerCloses() throws Exception {
+        CacheManager manager = new CacheManager(MemorySize.VALUE_8_MB, 0);
+        try {
+            lookup(BlockCache.forReader(manager));
+            assertThat(manager.dataCache().asMap()).isNotEmpty();
+        } finally {
+            manager.close();
+        }
+        assertThat(manager.dataCache().asMap()).isEmpty();
     }
 
     @Test
     public void testSharedCacheIsKeptOnCloseAndInputIsOpenedLazily() throws Exception {
         GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 8 << 20);
-        lookup(null, cache);
+        lookup(BlockCache.forCatalog(cache.metadata(), cache.content()));
         assertThat(opened).hasValue(1);
 
-        lookup(null, cache);
+        lookup(BlockCache.forCatalog(cache.metadata(), cache.content()));
         assertThat(opened).hasValue(1);
     }
 
@@ -244,11 +249,13 @@ public class BTreeSharedCacheTest {
             java.util.Arrays.fill(
                     corrupt, corruptions[i][0], corruptions[i][0] + corruptions[i][1], (byte) 0x7e);
             java.nio.file.Files.write(file, corrupt);
-            assertThatThrownBy(() -> lookup(null, cache)).hasStackTraceContaining(errors[i]);
+            assertThatThrownBy(
+                            () -> lookup(BlockCache.forCatalog(cache.metadata(), cache.content())))
+                    .hasStackTraceContaining(errors[i]);
 
             // once the file is readable again, the shared cache must not replay the bad footer
             java.nio.file.Files.write(file, original);
-            lookup(null, cache);
+            lookup(BlockCache.forCatalog(cache.metadata(), cache.content()));
         }
     }
 
@@ -270,11 +277,9 @@ public class BTreeSharedCacheTest {
         }
     }
 
-    private void lookup(@Nullable CacheManager cacheManager, @Nullable GlobalIndexCache sharedCache)
-            throws Exception {
+    private void lookup(BlockCache.Factory cacheFactory) throws Exception {
         try (BTreeIndexReader reader =
-                new BTreeIndexReader(
-                        keySerializer, fileReader, meta, cacheManager, sharedCache, null)) {
+                new BTreeIndexReader(keySerializer, fileReader, meta, cacheFactory, null)) {
             assertThat(reader.visitEqual(500).get().results().contains(500L)).isTrue();
         }
     }

@@ -32,6 +32,7 @@ import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.sst.BlockCache;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
@@ -158,8 +159,9 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
                 fields,
                 keySerializer,
                 fileReader,
-                sharedCache == null ? cacheManager.get() : null,
-                sharedCache,
+                sharedCache == null
+                        ? BlockCache.forReader(cacheManager.get())
+                        : BlockCache.forCatalog(sharedCache.metadata(), sharedCache.content()),
                 fallbackScanMaxSize,
                 totalRowCount,
                 rowRanges,

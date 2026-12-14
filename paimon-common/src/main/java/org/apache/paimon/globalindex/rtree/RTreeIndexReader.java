@@ -74,7 +74,6 @@ final class RTreeIndexReader implements Closeable {
                 throw new IOException("R-tree file footer disagrees with container metadata.");
             }
         } catch (IOException | RuntimeException e) {
-            IOUtils.closeQuietly(blockCache);
             IOUtils.closeQuietly(input);
             throw e;
         }
@@ -202,13 +201,7 @@ final class RTreeIndexReader implements Closeable {
 
     @Override
     public void close() throws IOException {
-        try {
-            IOUtils.closeAll(blockCache, input);
-        } catch (IOException | RuntimeException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IOException(e);
-        }
+        input.close();
     }
 
     private static final class PageRef {

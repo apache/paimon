@@ -30,12 +30,25 @@ import org.apache.paimon.utils.IOUtils;
 
 import javax.annotation.Nullable;
 
-import java.io.Closeable;
 import java.io.IOException;
 import java.util.function.Function;
 
 /** Cache for block reading. */
-public class BlockCache implements Closeable {
+public class BlockCache {
+
+    /** Binds the cache policy to each file opened by a reader. */
+    @FunctionalInterface
+    public interface Factory {
+        BlockCache create(Path path, long fileSize, SeekableInputStream input);
+    }
+
+    public static Factory forReader(CacheManager manager) {
+        return (path, size, stream) -> new BlockCache(path, stream, manager);
+    }
+
+    public static Factory forCatalog(FileReadCache metadata, FileReadCache content) {
+        return (path, size, stream) -> new BlockCache(path, size, stream, metadata, content);
+    }
 
     private final Path filePath;
     private final SeekableInputStream input;
@@ -43,32 +56,17 @@ public class BlockCache implements Closeable {
     @Nullable private final FileReadCache metadata;
     @Nullable private final FileReadCache content;
     private final long fileSize;
-    private final boolean invalidateOnClose;
 
     public BlockCache(Path filePath, SeekableInputStream input, CacheManager cacheManager) {
-        this(filePath, input, cacheManager, true);
-    }
-
-    /**
-     * @param invalidateOnClose whether to drop this file's pages on close. Readers of immutable
-     *     files backed by a shared cache can keep them for later readers of the same file.
-     */
-    public BlockCache(
-            Path filePath,
-            SeekableInputStream input,
-            CacheManager cacheManager,
-            boolean invalidateOnClose) {
         this.filePath = filePath;
         this.input = input;
         this.cacheManager = cacheManager;
-        this.invalidateOnClose = invalidateOnClose;
         this.metadata = null;
         this.content = null;
         this.fileSize = -1;
     }
 
-    /** Catalog-owned caches for immutable index files. */
-    public BlockCache(
+    private BlockCache(
             Path filePath,
             long fileSize,
             SeekableInputStream input,
@@ -80,7 +78,6 @@ public class BlockCache implements Closeable {
         this.metadata = metadata;
         this.content = content;
         this.cacheManager = null;
-        this.invalidateOnClose = false;
     }
 
     private FileReadCache.Key<MemorySlice> key(long position, int length) {
@@ -93,14 +90,26 @@ public class BlockCache implements Closeable {
                 : length <= metadata.maxBytes() - FileReadCache.Key.overhead(filePath);
     }
 
-    public void invalidateIndexOnClose(long position, int length) {
-        if (invalidateOnClose) {
-            cacheManager.invalidPage(CacheKey.forPosition(filePath, position, length, true));
-        }
+    public boolean containsIndex(long position, int length) {
+        return metadata == null
+                ? cacheManager.contains(CacheKey.forPosition(filePath, position, length, true))
+                : metadata.contains(key(position, length));
     }
 
-    /** Read the original bytes when the caller caches a decoded object instead of a slice. */
-    public byte[] readFrom(long offset, int length) throws IOException {
+    /** Cache a decoded metadata object only for immutable files in the catalog. */
+    public <T> T readMetadata(
+            long offset, int length, Class<T> type, long weight, Function<byte[], T> decode)
+            throws IOException {
+        if (metadata == null) {
+            return decode.apply(readFrom(offset, length));
+        }
+        return metadata.getOrLoad(
+                new FileReadCache.Key<>(filePath, fileSize, type, offset, length, 0),
+                () -> decode.apply(readFrom(offset, length)),
+                ignored -> weight);
+    }
+
+    private byte[] readFrom(long offset, int length) throws IOException {
         byte[] buffer = new byte[length];
         if (input instanceof VectoredReadable) {
             ((VectoredReadable) input).preadFully(offset, buffer, 0, length);
@@ -170,12 +179,5 @@ public class BlockCache implements Closeable {
             return cached;
         }
         return cacheManager.getPageSlice(cacheKey, key -> readFrom(position, length), decoder);
-    }
-
-    @Override
-    public void close() throws IOException {
-        if (invalidateOnClose) {
-            cacheManager.invalidFile(filePath);
-        }
     }
 }
