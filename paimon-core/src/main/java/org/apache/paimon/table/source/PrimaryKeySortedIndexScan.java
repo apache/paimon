@@ -36,6 +36,7 @@ import org.apache.paimon.index.pk.PrimaryKeyIndexSourcePolicy;
 import org.apache.paimon.index.pksorted.PkSortedBucketIndexState;
 import org.apache.paimon.index.pksorted.PkSortedIndexGroup;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
@@ -97,7 +98,11 @@ public final class PrimaryKeySortedIndexScan {
     }
 
     static ReaderFactory readerFactory(
-            FileIO fileIO, FileStorePathFactory pathFactory, RowType rowType, Options options) {
+            FileIO fileIO,
+            FileStorePathFactory pathFactory,
+            RowType rowType,
+            Options options,
+            @Nullable CacheManager sharedCache) {
         IndexFilePathFactories pathFactories = new IndexFilePathFactories(pathFactory);
         ExecutorService executor =
                 GlobalIndexReadThreadPool.getExecutorService(options.get(GLOBAL_INDEX_THREAD_NUM));
@@ -119,7 +124,8 @@ public final class PrimaryKeySortedIndexScan {
                             definition.indexType(),
                             Collections.singletonList(rowType.getField(definition.fieldId())),
                             definition.options());
-            return indexer.createReader(fileReader, ioMetas, totalRowCount, null, executor);
+            return indexer.createReader(
+                    fileReader, ioMetas, totalRowCount, null, executor, sharedCache);
         };
     }
 

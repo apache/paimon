@@ -132,9 +132,17 @@ class _PickleDatasetReader(_ManualDatasetReader):
 
     def __init__(self, value):
         self.value = value
+        self.meta = _reader_metadata({
+            "repo_id": "pickle-reader",
+            "info": {"fps": 10, "features": {}, "total_frames": 0,
+                     "total_episodes": 0, "total_tasks": 0},
+            "stats": None, "tasks": [], "episodes": [],
+        })
+        self.repo_id = self.meta.repo_id
+        self.episodes = None
 
     def __getstate__(self):
-        return {"value": self.value}
+        return dict(self.__dict__)
 
 
 def _replaced_contract(field, old, new):
@@ -1073,7 +1081,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 rows = SimpleNamespace(
                     _table=frames, num_rows=1, file_io=LocalFileIO(),
                     close=lambda: None)
-                with patch(module + "_load_dataset", return_value=(frames, metadata)), \
+                with patch(module + "_load_source_dataset", return_value=(frames, metadata)), \
                         patch(module + "_target_schema",
                               return_value=_schema_from_info(info)), \
                         patch(module + "_PaimonTableFrameReader",
@@ -1099,7 +1107,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 rows = SimpleNamespace(
                     _table=frames, num_rows=1, file_io=LocalFileIO(),
                     close=lambda: None)
-                with patch(module + "_load_dataset", return_value=(frames, metadata)), \
+                with patch(module + "_load_source_dataset", return_value=(frames, metadata)), \
                         patch(module + "_target_schema",
                               return_value=_schema_from_info(info)), \
                         patch(module + "_PaimonTableFrameReader",
@@ -1445,7 +1453,7 @@ class LeRobotValidationTest(unittest.TestCase):
         with patch(
                 "pypaimon.multimodal.lerobot.dataset.sys.version_info",
                 (3, 9)), patch(
-                "pypaimon.multimodal.lerobot.dataset._load_dataset") as load:
+                "pypaimon.multimodal.lerobot.dataset._load_source_dataset") as load:
             with self.assertRaisesRegex(RuntimeError, "Python 3.10"):
                 pmm.PaimonLeRobotDataset(Mock())
             load.assert_not_called()
@@ -2315,7 +2323,7 @@ class LeRobotValidationTest(unittest.TestCase):
         )
         with patch(
                 "pypaimon.multimodal.lerobot.dataset."
-                "_load_dataset",
+                "_load_source_dataset",
                 return_value=loaded), patch(
                 "pypaimon.multimodal.lerobot.dataset._target_schema",
                 return_value=pa.schema([])), patch(
