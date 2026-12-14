@@ -21,6 +21,7 @@ package org.apache.paimon.schema;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.ChangelogProducer;
 import org.apache.paimon.CoreOptions.ExternalPathStrategy;
+import org.apache.paimon.CoreOptions.MapSharedShreddingColumnPlacementPolicy;
 import org.apache.paimon.CoreOptions.MapStorageLayout;
 import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.TableType;
@@ -996,8 +997,33 @@ public class SchemaValidation {
                                 "Column '%s' is configured with map.storage-layout=shared-shredding but its map key type is nullable.",
                                 fieldName));
             }
-            options.mapSharedShreddingMaxColumns(fieldName);
-            options.mapSharedShreddingColumnPlacementPolicy(fieldName);
+            int maxColumns = options.mapSharedShreddingMaxColumns(fieldName);
+            List<String> required = options.mapSharedShreddingRequiredKeys(fieldName);
+            if (options.mapSharedShreddingColumnPlacementPolicy(fieldName)
+                    == MapSharedShreddingColumnPlacementPolicy.DEDICATED) {
+                int rows =
+                        options.toConfiguration().get(CoreOptions.MAP_SHARED_SHREDDING_INFER_ROWS);
+                checkArgument(rows >= 0, "map.shared-shredding.infer-rows must be non-negative.");
+                checkArgument(
+                        options.toConfiguration()
+                                        .get(CoreOptions.MAP_SHARED_SHREDDING_INFER_MEMORY)
+                                        .getBytes()
+                                > 0,
+                        "map.shared-shredding.infer-memory must be positive.");
+                checkArgument(
+                        rows > 0 || !required.isEmpty(),
+                        "Dedicated column '%s' needs required-keys when sampling is disabled.",
+                        fieldName);
+                checkArgument(
+                        required.size() <= maxColumns,
+                        "The number of required-keys for '%s' exceeds max-columns.",
+                        fieldName);
+            } else {
+                checkArgument(
+                        required.isEmpty(),
+                        "Column '%s' requires the dedicated policy to use required-keys.",
+                        fieldName);
+            }
         }
 
         if (hasSharedShredding) {

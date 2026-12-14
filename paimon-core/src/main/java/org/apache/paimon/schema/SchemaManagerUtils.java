@@ -86,6 +86,7 @@ import static org.apache.paimon.CoreOptions.IGNORE_UPDATE_BEFORE;
 import static org.apache.paimon.CoreOptions.LIST_AGG_DELIMITER;
 import static org.apache.paimon.CoreOptions.MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY;
 import static org.apache.paimon.CoreOptions.MAP_SHARED_SHREDDING_MAX_COLUMNS;
+import static org.apache.paimon.CoreOptions.MAP_SHARED_SHREDDING_REQUIRED_KEYS;
 import static org.apache.paimon.CoreOptions.MAP_STORAGE_LAYOUT;
 import static org.apache.paimon.CoreOptions.NESTED_KEY;
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
@@ -708,7 +709,13 @@ final class SchemaManagerUtils {
                                         + "."
                                         + fieldName
                                         + "."
-                                        + MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY);
+                                        + MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY,
+                        fieldName ->
+                                FIELDS_PREFIX
+                                        + "."
+                                        + fieldName
+                                        + "."
+                                        + MAP_SHARED_SHREDDING_REQUIRED_KEYS);
 
         for (RenameColumn rename : renameColumns) {
             String fieldName = rename.fieldNames()[0];

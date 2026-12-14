@@ -35,6 +35,11 @@ public interface ShreddingWritePlanFactory {
 
     int inferBufferRowCount();
 
+    /** Maximum buffered binary row bytes, or unlimited for row-count-only inference. */
+    default long inferBufferBytes() {
+        return Long.MAX_VALUE;
+    }
+
     ShreddingWritePlan createWritePlan(List<InternalRow> sampleRows);
 
     /**
