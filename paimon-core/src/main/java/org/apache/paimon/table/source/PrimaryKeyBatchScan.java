@@ -20,12 +20,12 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.TableQueryAuthResult;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.pk.PrimaryKeyIndexDefinition;
 import org.apache.paimon.index.pk.PrimaryKeyIndexDefinitions;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.predicate.Predicate;
@@ -60,7 +60,7 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
     private final @Nullable PrimaryKeySortedIndexScan.ReaderFactory readerFactory;
     // non-null when rows are bucketed by one key column, the same case BucketSelector prunes
     private final @Nullable RowType routableBucketKeyType;
-    private final @Nullable CacheManager globalIndexCache;
+    private final @Nullable GlobalIndexCache globalIndexCache;
 
     @Nullable private Predicate filter;
     @Nullable private GlobalIndexSplitResult globalIndexSplitResult;

@@ -19,7 +19,7 @@
 package org.apache.paimon.globalindex.btree;
 
 import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.LazySeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -29,7 +29,6 @@ import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.TopNGlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.io.cache.CacheManager;
-import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.memory.MemorySliceInput;
 import org.apache.paimon.predicate.SortValue;
@@ -148,19 +147,19 @@ public class BTreeIndexReader implements Closeable {
             CacheManager cacheManager,
             @Nullable RoaringNavigableMap64 rowIdFilter)
             throws IOException {
-        this(keySerializer, fileReader, globalIndexIOMeta, cacheManager, false, rowIdFilter);
+        this(
+                keySerializer,
+                fileReader,
+                globalIndexIOMeta,
+                BlockCache.forReader(cacheManager),
+                rowIdFilter);
     }
 
-    /**
-     * @param sharedCache whether {@code cacheManager} is shared beyond this reader. If so, cached
-     *     blocks of this immutable file are kept on close for later readers.
-     */
     public BTreeIndexReader(
             KeySerializer keySerializer,
             GlobalIndexFileReader fileReader,
             GlobalIndexIOMeta globalIndexIOMeta,
-            CacheManager cacheManager,
-            boolean sharedCache,
+            BlockCache.Factory cacheFactory,
             @Nullable RoaringNavigableMap64 rowIdFilter)
             throws IOException {
         this.keySerializer = keySerializer;
@@ -168,31 +167,31 @@ public class BTreeIndexReader implements Closeable {
         this.rowIdFilter = rowIdFilter;
         SortedIndexFileMeta indexMeta =
                 SortedIndexFileMeta.deserialize(globalIndexIOMeta.metadata());
-        // with a shared cache, open on the first miss so fully cached lookups never touch the file
         this.input =
-                sharedCache
-                        ? new LazySeekableInputStream(
-                                () -> fileReader.getInputStream(globalIndexIOMeta))
-                        : fileReader.getInputStream(globalIndexIOMeta);
+                new LazySeekableInputStream(() -> fileReader.getInputStream(globalIndexIOMeta));
         SstFileReader openedReader = null;
         try {
             // prepare file footer
             long fileSize = globalIndexIOMeta.fileSize();
-            Path filePath = globalIndexIOMeta.filePath();
-            BlockCache blockCache = new BlockCache(filePath, input, cacheManager, !sharedCache);
-            BTreeFileFooter footer = readFooter(blockCache, fileSize);
+            BlockCache blockCache =
+                    cacheFactory.create(globalIndexIOMeta.filePath(), fileSize, input);
+            int length = BTreeFileFooter.ENCODED_LENGTH;
+            Preconditions.checkArgument(
+                    fileSize >= length, "File too small for BTree footer: %s", fileSize);
+            BTreeFileFooter footer =
+                    blockCache.readMetadata(
+                            fileSize - length,
+                            length,
+                            BTreeFileFooter.class,
+                            128L,
+                            bytes -> decodeFooter(MemorySlice.wrap(bytes), fileSize));
             this.fileVersion = footer.getVersion();
 
             // prepare nullBitmap and SstFileReader
             this.nullBitmap =
                     new LazyField<>(() -> readNullBitmap(blockCache, footer.getNullBitmapHandle()));
             FileBasedBloomFilter bloomFilter =
-                    FileBasedBloomFilter.create(
-                            input,
-                            filePath,
-                            cacheManager,
-                            footer.getBloomFilterHandle(),
-                            !sharedCache);
+                    FileBasedBloomFilter.create(blockCache, footer.getBloomFilterHandle());
             this.reader =
                     new SstFileReader(
                             keySerializer.createSliceComparator(),
@@ -223,20 +222,6 @@ public class BTreeIndexReader implements Closeable {
             IOUtils.closeQuietly(input);
             throw e;
         }
-    }
-
-    private BTreeFileFooter readFooter(BlockCache blockCache, long fileSize) {
-        MemorySegment footerEncodings =
-                blockCache.getBlock(
-                        fileSize - BTreeFileFooter.ENCODED_LENGTH,
-                        BTreeFileFooter.ENCODED_LENGTH,
-                        // validate before admission, so a shared cache never keeps a bad footer
-                        b -> {
-                            decodeFooter(MemorySlice.wrap(b), fileSize);
-                            return b;
-                        },
-                        true);
-        return decodeFooter(MemorySlice.wrap(footerEncodings), fileSize);
     }
 
     /** Decodes the footer and rejects every field a later read of this file would trip over. */

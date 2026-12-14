@@ -22,6 +22,7 @@ import org.apache.paimon.fs.ByteArraySeekableStream;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.cache.CacheKey;
 import org.apache.paimon.io.cache.CacheManager;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.options.MemorySize;
@@ -89,6 +90,22 @@ class BlockCacheTest {
             }
         } finally {
             executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void testCatalogCacheOnlyExposesDecodedRange() throws Exception {
+        Path path = new Path("shared-file");
+        FileReadCache metadata = new FileReadCache(4096);
+        FileReadCache content = new FileReadCache(4096);
+        BlockCache.Factory cache = BlockCache.forCatalog(metadata, content);
+        try (BlockCache first = cache.create(path, 8, input())) {
+            first.getBlockSlice(0, 4, bytes -> MemorySlice.wrap(bytes).slice(1, 2), false);
+        }
+        try (BlockCache second = cache.create(path, 8, input())) {
+            assertThat(second.getBlock(0, 4, bytes -> bytes, false).getHeapMemory())
+                    .containsExactly(2, 3);
+            assertThat(second.getBlockSliceIfPresent(0, 4, true)).isNull();
         }
     }
 

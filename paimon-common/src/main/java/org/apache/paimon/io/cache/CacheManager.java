@@ -132,7 +132,8 @@ public class CacheManager implements AutoCloseable {
         return asSegment(getPageSlice(key, reader, MemorySlice::wrap, callback));
     }
 
-    private static MemorySegment asSegment(MemorySlice slice) {
+    /** Return only the decoded range, reusing a full segment when possible. */
+    public static MemorySegment asSegment(MemorySlice slice) {
         if (slice.offset() == 0 && slice.length() == slice.segment().size()) {
             return slice.segment();
         }
