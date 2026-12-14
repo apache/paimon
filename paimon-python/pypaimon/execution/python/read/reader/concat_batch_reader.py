@@ -248,7 +248,9 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
 
     def __init__(self, suppliers: Dict[FieldBunch, Callable[[], RecordBatchReader]],
                  ranges: List[Tuple[int, List[Optional[Tuple[FieldBunch, int]]]]],
-                 schema: pa.Schema, batch_size: int, row_ids: Optional[Iterator[int]] = None):
+                 schema: pa.Schema, batch_size: int, row_ids: Optional[Iterator[int]] = None,
+                 partition_values: Optional[Dict[str, pa.Scalar]] = None):
+        self._partition_values = partition_values or {}
         self._row_ids = row_ids
         self._suppliers = suppliers
         self._ranges = iter(ranges)
@@ -287,6 +289,8 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
         for i, column in enumerate(self._columns):
             if self._row_ids is not None and fields[i].name == SpecialFields.ROW_ID.name:
                 arrays.append(pa.array(islice(self._row_ids, count), type=fields[i].type))
+            elif fields[i].name in self._partition_values:
+                arrays.append(pa.repeat(self._partition_values[fields[i].name], count))
             elif column is None:
                 arrays.append(pa.nulls(count, type=fields[i].type))
             else:

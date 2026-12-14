@@ -21,6 +21,8 @@ from copy import copy
 from functools import partial
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, TypeVar
 
+import pyarrow as pa
+
 from pypaimon.execution.python.merge_engine_dispatch import build_merge_function
 from pypaimon.execution.python.read.reader.sparse_update_merge_function import SparseUpdateMergeFunction
 from pypaimon.common.options.core_options import CoreOptions, MergeEngine
@@ -1849,6 +1851,15 @@ class DataEvolutionSplitRead(SplitRead):
             dv_range, dv = deletion_vector
             dv_start, deleted = dv_range.from_, dv.bit_map()
 
+        # Dedicated files have no normal reader to materialize partition columns.
+        schema = read_arrow_schema(self.read_fields)
+        partition_values = {}
+        if row_id_ranges is not None and partition_ids:
+            for field in schema:
+                if field.name in self.table.partition_keys:
+                    index = self.table.partition_keys.index(field.name)
+                    partition_values[field.name] = pa.scalar(self.split.partition.get_field(index), type=field.type)
+
         row_ids = None
         if row_id_ranges is not None and SpecialFields.ROW_ID.id in read_ids:
             row_ids = (i for r in row_id_ranges for i in range(r.from_, r.to + 1)
@@ -1870,7 +1881,7 @@ class DataEvolutionSplitRead(SplitRead):
                 for field_id in field_ids:
                     sources[field_id] = bunch
             for field in self.read_fields:
-                if field.id == SpecialFields.ROW_ID.id and row_ids is not None:
+                if field.name in partition_values or (field.id == SpecialFields.ROW_ID.id and row_ids is not None):
                     continue
                 if field.id not in sources and not field.type.nullable:
                     raise ValueError(f"Field {field} is not null but can't find any file contains it.")
@@ -1902,8 +1913,8 @@ class DataEvolutionSplitRead(SplitRead):
             for count, sources in segments
         ]
         return DataEvolutionRangeMergeReader(
-            suppliers, columns_by_range, read_arrow_schema(self.read_fields),
-            self.table.options.read_batch_size(), row_ids=row_ids)
+            suppliers, columns_by_range, schema, self.table.options.read_batch_size(),
+            row_ids=row_ids, partition_values=partition_values)
 
     @staticmethod
     def _live_row_prefix(
