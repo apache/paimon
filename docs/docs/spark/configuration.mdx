@@ -114,6 +114,21 @@ Pushed limits, top-N, metadata, row tracking, data evolution, deletion vectors a
 authorization keep the original partitions. Each task opens the file separately. Check
 storage requests, bytes read and task duration before reducing the target.
 
+## Prefetching Parquet splits in Spark 3.2
+
+On high-latency storage, a task reading several splits can open later splits and read
+their first batches while processing the current one. For example,
+`SET spark.sql.paimon.parquet.prefetch=2` looks ahead by up to two splits in the same
+task. Splits are consumed in order. The default is `0` (disabled) and the maximum is 3.
+
+Only plain Parquet splits of ordinary append tables qualify. Primary keys, row tracking,
+data evolution, deletion vectors, query authorization, metadata columns, pushed limits
+and top-N use the regular reader.
+
+Each extra reader can hold a batch and an open stream. Check executor memory and storage
+requests, especially for early exits. Background I/O may fall outside the CPU and byte
+counters of Spark's task thread.
+
 ## Shared Paimon Options
 
 See [CatalogOptions](../maintenance/configurations#catalogoptions) for catalog settings and

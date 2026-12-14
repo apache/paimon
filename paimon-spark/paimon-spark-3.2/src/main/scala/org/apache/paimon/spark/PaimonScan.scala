@@ -59,24 +59,38 @@ case class PaimonScan(
   override protected def getInputPartitions(splits: Array[Split]): Seq[PaimonInputPartition] = {
     val packed = super.getInputPartitions(splits)
     val target = conf.getConfString("spark.sql.paimon.parquet.targetRowsPerTask", "0").toLong
-    if (target <= 0 || packed.isEmpty || !PaimonAppendScan.isSimple(this) || readTableRowType.getFieldCount == 0)
-      return packed
+    val depth = math.min(3, conf.getConfString("spark.sql.paimon.parquet.prefetch", "0").toInt)
+    if (
+      (target <= 0 && depth <= 0) || packed.isEmpty ||
+      !PaimonAppendScan.isSimple(this) || readTableRowType.getFieldCount == 0
+    ) return packed
 
-    // Each task reopens the file. Only divide it when the packed scan leaves cores idle.
-    val fanOut = math.min(16, SparkSession.active.sparkContext.defaultParallelism / packed.size)
-    if (fanOut < 2) return packed
+    // Only fan out under-parallelized scans. Each task still opens its own Parquet footer.
+    val fanOut =
+      if (target > 0)
+        math.min(16, SparkSession.active.sparkContext.defaultParallelism / packed.size)
+      else 1
+    if (fanOut < 2 && depth <= 0) return packed
     packed.flatMap {
-      case SimplePaimonInputPartition(Seq(ds: DataSplit))
-          if rawParquet(ds) && ds.dataFiles().size() == 1 &&
-            ds.rowCount() > target && ds.rowCount() <= Int.MaxValue =>
-        val rows = ds.rowCount()
-        val count = math.min(fanOut.toLong, 1L + (rows - 1) / target).toInt
-        (0 until count).map {
-          i =>
-            val range = new Range(rows * i / count, rows * (i + 1) / count - 1)
-            PaimonInputPartition(new IndexedSplit(ds, Collections.singletonList(range), null))
+      part =>
+        part.splits match {
+          case ss
+              if depth > 0 && ss.size > 1 && part.isInstanceOf[SimplePaimonInputPartition] &&
+                ss.forall(rawParquet) =>
+            Seq(PrefetchPartition(ss, math.min(depth, ss.size - 1)))
+          case Seq(ds: DataSplit)
+              if fanOut >= 2 && part.isInstanceOf[SimplePaimonInputPartition] &&
+                rawParquet(ds) && ds.dataFiles().size() == 1 &&
+                ds.rowCount() > target && ds.rowCount() <= Int.MaxValue =>
+            val rows = ds.rowCount()
+            val count = math.min(fanOut.toLong, 1L + (rows - 1) / target).toInt
+            (0 until count).map {
+              i =>
+                val range = new Range(rows * i / count, rows * (i + 1) / count - 1)
+                PaimonInputPartition(new IndexedSplit(ds, Collections.singletonList(range), null))
+            }
+          case _ => Seq(part)
         }
-      case other => Seq(other)
     }
   }
 }
