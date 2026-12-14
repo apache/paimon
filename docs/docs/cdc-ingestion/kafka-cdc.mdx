@@ -51,7 +51,7 @@ and delete events from the message value. Plain JSON represents insert-only data
 | `canal-json` | Canal JSON change events |
 | `debezium-json` | Debezium JSON change events; include the `schema` field for source types |
 | `debezium-avro` | Debezium Avro using a Confluent schema registry; set `schema.registry.url` |
-| `maxwell-json` | Maxwell JSON change events |
+| `maxwell-json` | Each `bootstrap-insert` produces an insert for a snapshot row. After the snapshot rows and before `bootstrap-complete`, Maxwell emits any regular `insert`, `update`, or `delete` events captured for the table during the bootstrap. The start and completion markers emit no rows. |
 | `ogg-json` | Oracle GoldenGate JSON change events |
 | `json` | Plain JSON records, treated as inserts |
 | `aws-dms-json` | AWS Database Migration Service change events |

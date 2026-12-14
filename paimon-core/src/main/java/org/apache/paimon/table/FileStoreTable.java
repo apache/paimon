@@ -24,6 +24,7 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.operation.LocalOrphanFilesClean;
 import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.schema.SchemaManager;
@@ -90,6 +91,12 @@ public interface FileStoreTable extends DataTable {
     void setStatsCache(Cache<String, Statistics> cache);
 
     void setDVMetaCache(DVMetaCache cache);
+
+    /** Sets the block cache shared by global index readers, usually owned by the catalog. */
+    void setGlobalIndexCache(CacheManager cache);
+
+    @Nullable
+    CacheManager globalIndexCache();
 
     @Override
     default RowType rowType() {

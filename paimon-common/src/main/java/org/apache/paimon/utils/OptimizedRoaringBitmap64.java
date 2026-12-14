@@ -115,6 +115,26 @@ public class OptimizedRoaringBitmap64 {
         return key < bitmaps.length && bitmaps[key].contains(pos32Bits);
     }
 
+    /** Returns whether every position in the given half-open range is set. */
+    public boolean containsRange(long startInclusive, long endExclusive) {
+        if (startInclusive == endExclusive) {
+            return true;
+        }
+        int lastKey = key(endExclusive - 1);
+        if (lastKey >= bitmaps.length) {
+            return false;
+        }
+        for (int key = key(startInclusive); key <= lastKey; key++) {
+            long bitmapStart = toPosition(key, 0);
+            long start = Math.max(0, startInclusive - bitmapStart);
+            long end = Math.min(1L << Integer.SIZE, endExclusive - bitmapStart);
+            if (bitmaps[key].rangeCardinality(start, end) != end - start) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Indicates whether the bitmap has any positions set.
      *

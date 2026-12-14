@@ -141,12 +141,24 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
+        return createReader(fileReader, files, totalRowCount, rowRanges, executor, null);
+    }
+
+    @Override
+    public GlobalIndexReader createReader(
+            GlobalIndexFileReader fileReader,
+            List<GlobalIndexIOMeta> files,
+            long totalRowCount,
+            @Nullable List<Range> rowRanges,
+            ExecutorService executor,
+            @Nullable CacheManager sharedCache) {
         return new LazyFilteredBTreeReader(
                 files,
                 fields,
                 keySerializer,
                 fileReader,
-                cacheManager.get(),
+                sharedCache == null ? cacheManager.get() : sharedCache,
+                sharedCache != null,
                 fallbackScanMaxSize,
                 totalRowCount,
                 rowRanges,
