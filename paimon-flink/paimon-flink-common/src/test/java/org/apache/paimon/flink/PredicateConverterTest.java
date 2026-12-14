@@ -606,11 +606,114 @@ public class PredicateConverterTest {
                 .isInstanceOf(PredicateConverter.UnsupportedExpression.class);
         assertThat(PredicateConverter.convert(rowType, negatedNotEquals)).isEmpty();
         assertThat(PredicateConverter.convert(rowType, negatedEquals)).isEmpty();
+    }
 
-        // Non-negated equal stays on the pre-existing compareTo path.
-        Predicate equal = call(BuiltInFunctionDefinitions.EQUALS, field, zero).accept(converter);
-        assertThat(equal.test(GenericRow.of(0.0d))).isTrue();
-        assertThat(equal.test(GenericRow.of(-0.0d))).isFalse();
+    @MethodSource("provideFloatingPointZeros")
+    @ParameterizedTest
+    public void testFloatingPointZeroBoundsMatchFlink(
+            LogicalType fieldType,
+            DataType fieldDataType,
+            ResolvedExpression zero,
+            ResolvedExpression one,
+            Object negativeZero,
+            Object positiveZero,
+            Object oneValue) {
+        // Flink: -0.0 == 0.0. Paimon: compareTo, where -0.0 < 0.0. The converter picks the
+        // zero that makes compareTo agree with Flink, so either zero literal gives the same
+        // predicate and file pruning never drops a row Flink would keep.
+        RowType rowType = RowType.of(fieldType);
+        PredicateBuilder builder = predicateBuilder(rowType);
+        PredicateConverter converter = new PredicateConverter(rowType);
+        ResolvedExpression field = field(0, fieldDataType);
+
+        Predicate zeroRange = builder.between(0, negativeZero, positiveZero);
+        assertThat(call(BuiltInFunctionDefinitions.EQUALS, field, zero).accept(converter))
+                .isEqualTo(zeroRange);
+        assertThat(call(BuiltInFunctionDefinitions.EQUALS, zero, field).accept(converter))
+                .isEqualTo(zeroRange);
+        assertThat(
+                        call(BuiltInFunctionDefinitions.GREATER_THAN_OR_EQUAL, field, zero)
+                                .accept(converter))
+                .isEqualTo(builder.greaterOrEqual(0, negativeZero));
+        assertThat(
+                        call(BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL, zero, field)
+                                .accept(converter))
+                .isEqualTo(builder.greaterOrEqual(0, negativeZero));
+        assertThat(call(BuiltInFunctionDefinitions.GREATER_THAN, field, zero).accept(converter))
+                .isEqualTo(builder.greaterThan(0, positiveZero));
+        assertThat(call(BuiltInFunctionDefinitions.LESS_THAN, zero, field).accept(converter))
+                .isEqualTo(builder.greaterThan(0, positiveZero));
+        assertThat(
+                        call(BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL, field, zero)
+                                .accept(converter))
+                .isEqualTo(builder.lessOrEqual(0, positiveZero));
+        assertThat(call(BuiltInFunctionDefinitions.LESS_THAN, field, zero).accept(converter))
+                .isEqualTo(builder.lessThan(0, negativeZero));
+        assertThat(call(BuiltInFunctionDefinitions.BETWEEN, field, zero, zero).accept(converter))
+                .isEqualTo(zeroRange);
+        assertThat(call(BuiltInFunctionDefinitions.IN, field, one, zero).accept(converter))
+                .isEqualTo(builder.in(0, Arrays.asList(oneValue, negativeZero, positiveZero)));
+
+        // Row by row the converted predicates now agree with Java operators on both zeros.
+        for (Object value : new Object[] {negativeZero, positiveZero}) {
+            GenericRow row = GenericRow.of(value);
+            assertThat(call(BuiltInFunctionDefinitions.EQUALS, field, zero).accept(converter))
+                    .returns(true, p -> p.test(row));
+            assertThat(
+                            call(BuiltInFunctionDefinitions.GREATER_THAN_OR_EQUAL, field, zero)
+                                    .accept(converter))
+                    .returns(true, p -> p.test(row));
+            assertThat(
+                            call(BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL, field, zero)
+                                    .accept(converter))
+                    .returns(true, p -> p.test(row));
+            assertThat(call(BuiltInFunctionDefinitions.GREATER_THAN, field, zero).accept(converter))
+                    .returns(false, p -> p.test(row));
+            assertThat(call(BuiltInFunctionDefinitions.LESS_THAN, field, zero).accept(converter))
+                    .returns(false, p -> p.test(row));
+            assertThat(call(BuiltInFunctionDefinitions.IN, field, one, zero).accept(converter))
+                    .returns(true, p -> p.test(row));
+        }
+
+        // Non-zero literals are pushed as written.
+        assertThat(call(BuiltInFunctionDefinitions.EQUALS, field, one).accept(converter))
+                .isEqualTo(builder.equal(0, oneValue));
+    }
+
+    public static Stream<Arguments> provideFloatingPointZeros() {
+        return Stream.of(
+                Arguments.of(
+                        new DoubleType(),
+                        DataTypes.DOUBLE(),
+                        literal(0.0d, DataTypes.DOUBLE()),
+                        literal(1.0d, DataTypes.DOUBLE()),
+                        -0.0d,
+                        0.0d,
+                        1.0d),
+                Arguments.of(
+                        new DoubleType(),
+                        DataTypes.DOUBLE(),
+                        literal(-0.0d, DataTypes.DOUBLE()),
+                        literal(1.0d, DataTypes.DOUBLE()),
+                        -0.0d,
+                        0.0d,
+                        1.0d),
+                Arguments.of(
+                        new FloatType(),
+                        DataTypes.FLOAT(),
+                        literal(0.0f, DataTypes.FLOAT()),
+                        literal(1.0f, DataTypes.FLOAT()),
+                        -0.0f,
+                        0.0f,
+                        1.0f),
+                Arguments.of(
+                        new FloatType(),
+                        DataTypes.FLOAT(),
+                        literal(-0.0f, DataTypes.FLOAT()),
+                        literal(1.0f, DataTypes.FLOAT()),
+                        -0.0f,
+                        0.0f,
+                        1.0f));
     }
 
     @Test

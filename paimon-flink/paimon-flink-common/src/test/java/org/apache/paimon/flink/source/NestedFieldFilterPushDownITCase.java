@@ -161,6 +161,33 @@ public class NestedFieldFilterPushDownITCase extends CatalogITCaseBase {
     }
 
     /**
+     * The same holds for a top-level column: a file whose statistics are {@code [-0.0, -0.0]} must
+     * not be pruned by a bound at zero (#11570), while the bound still prunes other files. The
+     * literals are DOUBLE ({@code 0.0E0}): Flink itself treats {@code -0.0} as unequal to a DECIMAL
+     * {@code 0.0} and to the members of an IN list, so those return nothing whether or not they are
+     * pushed down.
+     */
+    @Test
+    public void testTopLevelDoubleSignedZeroKeepsMatchingRows() throws Exception {
+        writeNegativeZero();
+        for (String where :
+                new String[] {
+                    "d = 0.0E0", "d >= 0.0E0", "0.0E0 <= d", "d BETWEEN 0.0E0 AND 1.0E0"
+                }) {
+            assertThat(batchSql("SELECT pk FROM FT WHERE " + where))
+                    .as(where)
+                    .containsExactly(Row.of(1));
+        }
+        assertThat(batchSql("SELECT pk FROM FT WHERE d > 0.0E0")).isEmpty();
+
+        // the zero bounds are still pushed down: a second file holding 5.0 is pruned
+        batchSql("INSERT INTO FT VALUES (2, ROW(5.0, CAST(5.0 AS FLOAT)), 5.0)");
+        assertThat(rowsScannedByPlan("SELECT pk FROM FT WHERE d = 0.0E0")).isEqualTo(1);
+        assertThat(rowsScannedByPlan("SELECT pk FROM FT WHERE d <= 0.0E0")).isEqualTo(1);
+        assertThat(batchSql("SELECT pk FROM FT WHERE d = 0.0E0")).containsExactly(Row.of(1));
+    }
+
+    /**
      * Two files whose nested floating-point values do not overlap, so any of these predicates would
      * prune one of them if it reached the scan. None may: the scan must return every row. {@code IS
      * NULL} is not a comparison and is still pushed down, so it does prune.

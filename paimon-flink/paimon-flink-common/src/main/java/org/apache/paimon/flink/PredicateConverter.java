@@ -119,8 +119,8 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
                     negated,
                     op(builder::notEqual, builder::notEqual),
                     op(builder::notEqual, builder::notEqual),
-                    op(builder::equal, builder::equal),
-                    op(builder::equal, builder::equal));
+                    this::equalOrZeroRange,
+                    this::equalOrZeroRange);
         } else if (func == BuiltInFunctionDefinitions.NOT_EQUALS) {
             return visitComparison(
                     children,
@@ -135,32 +135,32 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
                     negated,
                     op(builder::lessOrEqual, builder::lessOrEqual),
                     op(builder::greaterOrEqual, builder::greaterOrEqual),
-                    op(builder::greaterThan, builder::greaterThan),
-                    op(builder::lessThan, builder::lessThan));
+                    withZero(false, op(builder::greaterThan, builder::greaterThan)),
+                    withZero(true, op(builder::lessThan, builder::lessThan)));
         } else if (func == BuiltInFunctionDefinitions.GREATER_THAN_OR_EQUAL) {
             return visitComparison(
                     children,
                     negated,
                     op(builder::lessThan, builder::lessThan),
                     op(builder::greaterThan, builder::greaterThan),
-                    op(builder::greaterOrEqual, builder::greaterOrEqual),
-                    op(builder::lessOrEqual, builder::lessOrEqual));
+                    withZero(true, op(builder::greaterOrEqual, builder::greaterOrEqual)),
+                    withZero(false, op(builder::lessOrEqual, builder::lessOrEqual)));
         } else if (func == BuiltInFunctionDefinitions.LESS_THAN) {
             return visitComparison(
                     children,
                     negated,
                     op(builder::greaterOrEqual, builder::greaterOrEqual),
                     op(builder::lessOrEqual, builder::lessOrEqual),
-                    op(builder::lessThan, builder::lessThan),
-                    op(builder::greaterThan, builder::greaterThan));
+                    withZero(true, op(builder::lessThan, builder::lessThan)),
+                    withZero(false, op(builder::greaterThan, builder::greaterThan)));
         } else if (func == BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL) {
             return visitComparison(
                     children,
                     negated,
                     op(builder::greaterThan, builder::greaterThan),
                     op(builder::lessThan, builder::lessThan),
-                    op(builder::lessOrEqual, builder::lessOrEqual),
-                    op(builder::greaterOrEqual, builder::greaterOrEqual));
+                    withZero(false, op(builder::lessOrEqual, builder::lessOrEqual)),
+                    withZero(true, op(builder::greaterOrEqual, builder::greaterOrEqual)));
         } else if (func == BuiltInFunctionDefinitions.IN) {
             requireAtLeastArity(children, 2);
             ResolvedField field = resolveField(children.get(0));
@@ -179,7 +179,14 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
                 rejectNegatedFloatingPoint(field);
                 return build(field, builder::notIn, builder::notIn, literals);
             }
-            return build(field, builder::in, builder::in, literals);
+            List<Object> zeroWidened = new ArrayList<>();
+            for (Object literal : literals) {
+                zeroWidened.add(signedZero(literal, true));
+                if (isFloatingPointZero(literal)) {
+                    zeroWidened.add(signedZero(literal, false));
+                }
+            }
+            return build(field, builder::in, builder::in, zeroWidened);
         } else if (func == BuiltInFunctionDefinitions.IS_NULL) {
             requireArity(children, 1);
             ResolvedField field = resolveField(children.get(0));
@@ -193,8 +200,8 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
             ResolvedField field = resolveField(children.get(0));
             rejectNestedFloatingPoint(field);
             DataType fieldType = field.type();
-            Object lower = extractLiteral(fieldType, children.get(1));
-            Object upper = extractLiteral(fieldType, children.get(2));
+            Object lower = signedZero(extractLiteral(fieldType, children.get(1)), true);
+            Object upper = signedZero(extractLiteral(fieldType, children.get(2)), false);
             Predicate between =
                     field.isNested()
                             ? builder.between(field.transform, lower, upper)
@@ -404,6 +411,44 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
         if (isFloatingPointType(field.type())) {
             throw new UnsupportedExpression();
         }
+    }
+
+    /**
+     * Flink compares FLOAT/DOUBLE with Java operators, where {@code -0.0 == 0.0}; Paimon uses
+     * {@code compareTo}, where {@code -0.0 < 0.0}. Pushing a zero bound as written could prune a
+     * file whose statistics hold only the other zero. Picking the zero that makes {@code compareTo}
+     * agree with Flink keeps the pushdown exact: an inclusive lower bound ({@code >=}) or exclusive
+     * upper bound ({@code <}) takes {@code -0.0}, the other two take {@code 0.0}, and {@code = 0}
+     * becomes the range {@code [-0.0, 0.0]}.
+     */
+    private static Object signedZero(Object literal, boolean negative) {
+        if (!isFloatingPointZero(literal)) {
+            return literal;
+        }
+        if (literal instanceof Float) {
+            return negative ? -0.0f : 0.0f;
+        }
+        return negative ? -0.0d : 0.0d;
+    }
+
+    private static boolean isFloatingPointZero(Object literal) {
+        return (literal instanceof Double || literal instanceof Float)
+                && ((Number) literal).doubleValue() == 0;
+    }
+
+    private static LeafFunction withZero(boolean negative, LeafFunction op) {
+        return (field, literal) -> op.apply(field, signedZero(literal, negative));
+    }
+
+    private Predicate equalOrZeroRange(ResolvedField field, Object literal) {
+        if (!isFloatingPointZero(literal)) {
+            return build(field, builder::equal, builder::equal, literal);
+        }
+        Object lower = signedZero(literal, true);
+        Object upper = signedZero(literal, false);
+        return field.isNested()
+                ? builder.between(field.transform, lower, upper)
+                : builder.between(field.index, lower, upper);
     }
 
     private boolean isFloatingPointComparison(List<Expression> children) {
