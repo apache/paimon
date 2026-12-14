@@ -54,6 +54,7 @@ final class CompactCandidateRangeCollector {
     private final long openFileCost;
     private final long compactMinFileNum;
     private final long largeFileThreshold;
+    private final boolean splitLargeFiles;
     private final List<SortedEntryChunk> sortedChunks = new ArrayList<>();
     private long[] words;
     private int chunkSize;
@@ -66,7 +67,8 @@ final class CompactCandidateRangeCollector {
             long blobTargetFileSize,
             long openFileCost,
             long compactMinFileNum,
-            long largeFileThreshold) {
+            long largeFileThreshold,
+            boolean splitLargeFiles) {
         checkArgument(expectedFileCount >= 0, "Expected live file count cannot be negative.");
         checkArgument(targetFileSize > 0, "Target file size must be positive.");
         checkArgument(blobTargetFileSize > 0, "Blob target file size must be positive.");
@@ -78,6 +80,7 @@ final class CompactCandidateRangeCollector {
         this.openFileCost = openFileCost;
         this.compactMinFileNum = compactMinFileNum;
         this.largeFileThreshold = largeFileThreshold;
+        this.splitLargeFiles = splitLargeFiles;
         int initialEntries = Math.max(16, Math.min(expectedFileCount, ENTRY_CHUNK_SIZE));
         this.words = new long[Math.multiplyExact(initialEntries, ENTRY_WORDS)];
     }
@@ -141,6 +144,7 @@ final class CompactCandidateRangeCollector {
                             openFileCost,
                             compactMinFileNum,
                             largeFileThreshold,
+                            splitLargeFiles,
                             consumer);
             if (chunks.size() == 1) {
                 SortedEntryChunk chunk = chunks.get(0);
@@ -407,6 +411,7 @@ final class CompactCandidateRangeCollector {
         private final long openFileCost;
         private final long compactMinFileNum;
         private final long largeFileThreshold;
+        private final boolean splitLargeFiles;
         private final CandidateRangeConsumer consumer;
         private final CandidateBin bin = new CandidateBin();
         private final Map<Integer, BlobFieldAccumulator> blobFields = new HashMap<>();
@@ -429,12 +434,14 @@ final class CompactCandidateRangeCollector {
                 long openFileCost,
                 long compactMinFileNum,
                 long largeFileThreshold,
+                boolean splitLargeFiles,
                 CandidateRangeConsumer consumer) {
             this.targetFileSize = targetFileSize;
             this.blobTargetFileSize = blobTargetFileSize;
             this.openFileCost = openFileCost;
             this.compactMinFileNum = compactMinFileNum;
             this.largeFileThreshold = largeFileThreshold;
+            this.splitLargeFiles = splitLargeFiles;
             this.consumer = consumer;
         }
 
@@ -553,7 +560,9 @@ final class CompactCandidateRangeCollector {
 
         private void emitComponent(Component component) {
             if (component.normalFileCount >= compactMinFileNum
-                    || (component.normalFileCount > 1 && component.normalWeight > targetFileSize)
+                    || (!splitLargeFiles
+                            && component.normalFileCount > 1
+                            && component.normalWeight > targetFileSize)
                     || component.dedicatedCandidate
                     || component.largeFile) {
                 consumer.accept(component.start, component.end, component.fileCount);
@@ -561,7 +570,7 @@ final class CompactCandidateRangeCollector {
         }
 
         private void flushBin() {
-            bin.emit(compactMinFileNum, targetFileSize, consumer);
+            bin.emit(compactMinFileNum, targetFileSize, splitLargeFiles, consumer);
             bin.clear();
         }
 
@@ -634,12 +643,15 @@ final class CompactCandidateRangeCollector {
         }
 
         private void emit(
-                long compactMinFileNum, long targetFileSize, CandidateRangeConsumer consumer) {
+                long compactMinFileNum,
+                long targetFileSize,
+                boolean splitLargeFiles,
+                CandidateRangeConsumer consumer) {
             if (fileCount == 0) {
                 return;
             }
             if (normalFileCount >= compactMinFileNum
-                    || (normalFileCount > 1 && normalWeight > targetFileSize)) {
+                    || (!splitLargeFiles && normalFileCount > 1 && normalWeight > targetFileSize)) {
                 consumer.accept(start, end, fileCount);
                 return;
             }

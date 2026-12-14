@@ -21,6 +21,7 @@ package org.apache.paimon.append.dataevolution;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -88,12 +89,28 @@ class CompactCandidateRangeCollectorTest {
         assertThat(finish(collector)).isEmpty();
     }
 
+    @ParameterizedTest
+    @ValueSource(longs = {200L, Long.MAX_VALUE})
+    void testSplittingDisablesSizeOnlyCandidates(long largeFileThreshold) {
+        // An enabled split option can have a saturated threshold. It must still disable size-only
+        // candidates, for both adjacent ranges and overlapping column versions.
+        CompactCandidateRangeCollector collector =
+                new CompactCandidateRangeCollector(
+                        16, 100L, 100L, 1L, 5L, largeFileThreshold, true);
+        collector.add(0, NORMAL_FILE, 0L, 10L, 60L);
+        collector.add(0, NORMAL_FILE, 10L, 10L, 60L);
+        collector.add(0, NORMAL_FILE, 30L, 10L, 60L);
+        collector.add(0, NORMAL_FILE, 30L, 10L, 60L);
+
+        assertThat(finish(collector)).isEmpty();
+    }
+
     @Test
     void testSplitLargeFilesUsesPhysicalSizeAndIncludesColumnUpdates() {
         for (boolean enabled : new boolean[] {false, true}) {
             CompactCandidateRangeCollector collector =
                     new CompactCandidateRangeCollector(
-                            16, 100L, 100L, 1000L, 10L, enabled ? 200L : Long.MAX_VALUE);
+                            16, 100L, 100L, 1000L, 10L, enabled ? 200L : Long.MAX_VALUE, enabled);
             collector.add(0, NORMAL_FILE, 0L, 10L, 199L);
             collector.add(0, NORMAL_FILE, 10L, 10L, 200L);
             collector.add(0, NORMAL_FILE, 20L, 10L, 201L);
@@ -114,25 +131,32 @@ class CompactCandidateRangeCollectorTest {
     void testCustomLargeFileRatioUsesIndividualPhysicalFileSize(double ratio, long threshold) {
         CompactCandidateRangeCollector collector =
                 new CompactCandidateRangeCollector(
-                        16, 100L, 100L, 1000L, 10L, largeFileThreshold(100L, ratio));
+                        16, 100L, 100L, 1000L, 10L, largeFileThreshold(100L, ratio), true);
         collector.add(0, NORMAL_FILE, 0L, 10L, threshold - 1);
         collector.add(0, NORMAL_FILE, 10L, 10L, threshold);
         collector.add(0, NORMAL_FILE, 20L, 10L, 10L);
         collector.add(0, NORMAL_FILE, 20L, 10L, threshold + 1);
-        // Summed versions trigger merging, while physical file sizes control singleton splitting.
+        // Summed versions below the count threshold do not trigger merging while splitting is
+        // enabled.
         collector.add(0, NORMAL_FILE, 30L, 10L, threshold * 3 / 4);
         collector.add(0, NORMAL_FILE, 30L, 10L, threshold * 3 / 4);
         collector.add(0, NORMAL_FILE, 40L, 10L, threshold + 1);
         collector.add(0, IGNORED_DEDICATED_FILE, 0L, 10L, 1000L);
 
-        assertThat(finish(collector)).containsExactly("20-29:2", "30-39:2", "40-49:1");
+        assertThat(finish(collector)).containsExactly("20-29:2", "40-49:1");
     }
 
     @Test
     void testSplitThresholdDoesNotOverflow() {
         CompactCandidateRangeCollector collector =
                 new CompactCandidateRangeCollector(
-                        16, Long.MAX_VALUE, 100L, 1L, 2L, largeFileThreshold(Long.MAX_VALUE, 2.0d));
+                        16,
+                        Long.MAX_VALUE,
+                        100L,
+                        1L,
+                        2L,
+                        largeFileThreshold(Long.MAX_VALUE, 2.0d),
+                        true);
         collector.add(0, NORMAL_FILE, 0L, 10L, Long.MAX_VALUE);
         assertThat(finish(collector)).isEmpty();
     }
@@ -253,7 +277,8 @@ class CompactCandidateRangeCollectorTest {
                 blobTargetFileSize,
                 openFileCost,
                 compactMinFileNum,
-                Long.MAX_VALUE);
+                Long.MAX_VALUE,
+                false);
     }
 
     private List<String> finish(CompactCandidateRangeCollector collector) {

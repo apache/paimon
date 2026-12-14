@@ -1162,7 +1162,8 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "For file set [f_0,...,f_N], the minimum file number to trigger a compaction for "
                                     + "append-only table. Data Evolution normal files can also trigger "
-                                    + "compaction below this count when two or more files have a combined "
+                                    + "compaction below this count when data-evolution.compaction.split-large-files "
+                                    + "is disabled and two or more files have a combined "
                                     + "weighted size greater than target-file-size. Each file contributes "
                                     + "at least source.split.open-file-cost to the weighted size.");
 
@@ -2852,6 +2853,8 @@ public class CoreOptions implements Serializable {
                                     + "compaction.size-ratio and compaction.max-size-amplification-percent. "
                                     + "Size-triggered normal-file batches below the configured count "
                                     + "use a two-file minimum while retaining these size checks. "
+                                    + "This additional size trigger is disabled when "
+                                    + "data-evolution.compaction.split-large-files is enabled. "
                                     + "Nested ROW columns are projected by written leaf field IDs. "
                                     + "Partial normal rewrites keep their complete row-ID range. Eligible "
                                     + "oversized normal files select all normal versions for splitting.");

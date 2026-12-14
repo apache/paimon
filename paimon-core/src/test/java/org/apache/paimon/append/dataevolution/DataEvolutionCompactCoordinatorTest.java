@@ -242,12 +242,12 @@ public class DataEvolutionCompactCoordinatorTest {
 
         List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
 
-        assertThat(tasks).hasSize(3);
+        assertThat(tasks).hasSize(2);
         assertThat(tasks.get(0).compactBefore())
                 .containsExactly(entries.get(2).file(), entries.get(3).file());
-        assertThat(tasks.get(1).compactBefore())
-                .containsExactly(entries.get(4).file(), entries.get(5).file());
-        assertThat(tasks.get(2).compactBefore()).containsExactly(entries.get(6).file());
+        // Splitting is enabled, so the size trigger is disabled. Neither version in [30, 39]
+        // exceeds the split threshold and their count is below the minimum, so no task.
+        assertThat(tasks.get(1).compactBefore()).containsExactly(entries.get(6).file());
     }
 
     @Test
@@ -289,7 +289,8 @@ public class DataEvolutionCompactCoordinatorTest {
                                         1,
                                         fileSize)));
         if (columnUpdates) {
-            // Merging versions is useful even when a retained BLOB forbids splitting the range.
+            // A BLOB covering the whole range forbids splitting. The size trigger still
+            // consolidates these versions when splitting is disabled.
             entries.add(makeBlobEntry("whole.blob", 0L, 10L, 1000L));
         }
         DataEvolutionIncrementalCompactPlanner incrementalPlanner =
@@ -318,14 +319,14 @@ public class DataEvolutionCompactCoordinatorTest {
 
         List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
 
-        assertThat(tasks).hasSize(1);
-        assertThat(tasks.get(0)).isInstanceOf(DataEvolutionNormalCompactTask.class);
-        assertThat(tasks.get(0).compactBefore())
-                .containsExactlyInAnyOrder(entries.get(0).file(), entries.get(1).file());
-        assertThat(((DataEvolutionNormalCompactTask) tasks.get(0)).partialRewrite()).isFalse();
         if (splitLargeFiles) {
-            assertThat(((DataEvolutionNormalCompactTask) tasks.get(0)).planOutputRanges(512L))
-                    .containsExactly(new Range(0, columnUpdates ? 9 : 19));
+            assertThat(tasks).isEmpty();
+        } else {
+            assertThat(tasks).hasSize(1);
+            assertThat(tasks.get(0)).isInstanceOf(DataEvolutionNormalCompactTask.class);
+            assertThat(tasks.get(0).compactBefore())
+                    .containsExactlyInAnyOrder(entries.get(0).file(), entries.get(1).file());
+            assertThat(((DataEvolutionNormalCompactTask) tasks.get(0)).partialRewrite()).isFalse();
         }
     }
 
@@ -338,8 +339,8 @@ public class DataEvolutionCompactCoordinatorTest {
                 new DataEvolutionCompactCoordinator.CompactPlanner(
                         false,
                         false,
-                        true,
-                        200L,
+                        false,
+                        Long.MAX_VALUE,
                         100L,
                         100L,
                         1L,
@@ -356,24 +357,16 @@ public class DataEvolutionCompactCoordinatorTest {
         assertThat(tasks).hasSize(1);
         assertThat(tasks.get(0)).isInstanceOf(DataEvolutionNormalCompactTask.class);
         DataEvolutionNormalCompactTask task = (DataEvolutionNormalCompactTask) tasks.get(0);
-        // Consolidating the column versions is useful even when the file count stays the same.
+        // With splitting disabled, the size trigger consolidates versions and adjacent rows.
         assertThat(task.compactBefore())
                 .containsExactlyInAnyOrder(base.file(), update.file(), adjacent.file());
         assertThat(task.partialRewrite()).isFalse();
     }
 
     @ParameterizedTest
-    @CsvSource({
-        // blobTargetFileSize, largeFileRatio, mergeBlobsAcrossRanges, expectNormal
-        "100,2.0,true,true",
-        "10,2.0,false,true",
-        "100,1.0,false,false"
-    })
-    public void testSizeTriggerUsesFinalDedicatedOutputRanges(
-            long blobTargetFileSize,
-            double largeFileRatio,
-            boolean mergeBlobsAcrossRanges,
-            boolean expectNormal) {
+    @ValueSource(booleans = {false, true})
+    public void testSizeTriggerKeepsDedicatedCompactionWithinNormalRangesWhenSplitting(
+            boolean splitLargeFiles) {
         RowType rowType = rowType(new DataField(1, "blob", DataTypes.BLOB()));
         List<ManifestEntry> entries =
                 Arrays.asList(
@@ -387,10 +380,10 @@ public class DataEvolutionCompactCoordinatorTest {
                 new DataEvolutionCompactCoordinator.CompactPlanner(
                         true,
                         false,
-                        true,
-                        largeFileThreshold(342L, largeFileRatio),
+                        splitLargeFiles,
+                        splitLargeFiles ? 684L : Long.MAX_VALUE,
                         342L,
-                        blobTargetFileSize,
+                        100L,
                         1L,
                         5L,
                         schemaId -> rowType,
@@ -400,148 +393,27 @@ public class DataEvolutionCompactCoordinatorTest {
                         null);
 
         List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
-
-        assertThat(tasks).hasSize((expectNormal ? 1 : 0) + (mergeBlobsAcrossRanges ? 1 : 2));
-        int blobStart = expectNormal ? 1 : 0;
-        if (expectNormal) {
-            DataEvolutionNormalCompactTask normal = (DataEvolutionNormalCompactTask) tasks.get(0);
-            assertThat(normal.type()).isEqualTo(DataEvolutionCompactTask.TaskType.NORMAL);
-            assertThat(normal.compactBefore())
-                    .containsExactly(entries.get(0).file(), entries.get(1).file());
-            // Merging the two normal files exceeds target-file-size but stays below the split
-            // ceiling, so the carried plan is a single output range.
-            assertThat(normal.plannedOutputRanges()).containsExactly(new Range(0, 1));
-        }
-        if (mergeBlobsAcrossRanges) {
-            assertThat(tasks.get(blobStart).type())
-                    .isEqualTo(DataEvolutionCompactTask.TaskType.BLOB);
-            assertThat(tasks.get(blobStart).compactBefore()).hasSize(4);
-        } else {
-            assertThat(tasks.get(blobStart).type())
-                    .isEqualTo(DataEvolutionCompactTask.TaskType.BLOB);
-            assertThat(tasks.get(blobStart).compactBefore())
+        if (splitLargeFiles) {
+            // Disabling the new normal trigger must not disable existing BLOB compaction or
+            // let its output cross normal files that are no longer being merged.
+            assertThat(tasks).hasSize(2);
+            assertThat(tasks)
+                    .allSatisfy(
+                            task ->
+                                    assertThat(task.type())
+                                            .isEqualTo(DataEvolutionCompactTask.TaskType.BLOB));
+            assertThat(tasks.get(0).compactBefore())
                     .containsExactly(entries.get(2).file(), entries.get(3).file());
-            assertThat(tasks.get(blobStart + 1).type())
-                    .isEqualTo(DataEvolutionCompactTask.TaskType.BLOB);
-            assertThat(tasks.get(blobStart + 1).compactBefore())
+            assertThat(tasks.get(1).compactBefore())
                     .containsExactly(entries.get(4).file(), entries.get(5).file());
-        }
-    }
-
-    @ParameterizedTest
-    @CsvSource({"300,300,true", "400,400,true", "420,420,false", "600,600,false"})
-    public void testSizeTriggerMergesUpToSafeCap(
-            long firstFileSize, long secondFileSize, boolean expectMerge) {
-        // Boundary case from review: two 300-byte files exceed the 512-byte target but fit under
-        // the 1024-byte split threshold, so they must merge. The packing ceiling keeps a 20% gap
-        // below that threshold (820 bytes): a 840-byte pair is left unchanged even though it is
-        // under the split threshold, because re-encoding could push it across. Two 600-byte files
-        // are also left unchanged.
-        List<ManifestEntry> entries =
-                Arrays.asList(
-                        makeEntryWithSize("first.parquet", 0L, 1L, 0, firstFileSize),
-                        makeEntryWithSize("second.parquet", 1L, 1L, 0, secondFileSize));
-        DataEvolutionCompactCoordinator.CompactPlanner planner =
-                new DataEvolutionCompactCoordinator.CompactPlanner(
-                        false,
-                        false,
-                        true,
-                        1024L,
-                        512L,
-                        512L,
-                        1L,
-                        5L,
-                        schemaId -> null,
-                        null,
-                        512L,
-                        null,
-                        null);
-
-        List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
-
-        if (expectMerge) {
-            assertThat(tasks).hasSize(1);
-            DataEvolutionNormalCompactTask task = (DataEvolutionNormalCompactTask) tasks.get(0);
-            assertThat(task.compactBefore())
-                    .containsExactly(entries.get(0).file(), entries.get(1).file());
-            assertThat(task.plannedOutputRanges()).containsExactly(new Range(0, 1));
         } else {
-            assertThat(tasks).isEmpty();
+            assertThat(tasks)
+                    .extracting(DataEvolutionCompactTask::type)
+                    .containsExactly(
+                            DataEvolutionCompactTask.TaskType.NORMAL,
+                            DataEvolutionCompactTask.TaskType.BLOB);
+            assertThat(tasks.get(1).compactBefore()).hasSize(4);
         }
-    }
-
-    @Test
-    public void testPackingCeilingIsAtLeastTarget() {
-        // ratio=1.2 -> threshold=120, and 0.8*threshold would be 96, below the 100-byte target.
-        // The ceiling is floored at target, so the 99-byte file packs with its neighbour instead
-        // of being rewritten on its own.
-        List<ManifestEntry> entries =
-                Arrays.asList(
-                        makeEntryWithSize("a.parquet", 0L, 1L, 0, 99L),
-                        makeEntryWithSize("b.parquet", 1L, 1L, 0, 1L),
-                        makeEntryWithSize("c.parquet", 2L, 1L, 0, 1L));
-        DataEvolutionCompactCoordinator.CompactPlanner planner =
-                new DataEvolutionCompactCoordinator.CompactPlanner(
-                        false,
-                        false,
-                        true,
-                        120L,
-                        100L,
-                        100L,
-                        1L,
-                        5L,
-                        schemaId -> null,
-                        null,
-                        100L,
-                        null,
-                        null);
-
-        List<DataEvolutionCompactTask> tasks = planner.compactPlan(entries);
-        assertThat(tasks).hasSize(1);
-        assertThat(((DataEvolutionNormalCompactTask) tasks.get(0)).plannedOutputRanges())
-                .containsExactly(new Range(0, 1), new Range(2, 2));
-    }
-
-    @Test
-    public void testVersionConsolidationMayExceedThresholdThenStabilizes() {
-        DataEvolutionCompactCoordinator.CompactPlanner planner =
-                new DataEvolutionCompactCoordinator.CompactPlanner(
-                        false,
-                        false,
-                        true,
-                        1024L,
-                        512L,
-                        512L,
-                        1L,
-                        5L,
-                        schemaId -> null,
-                        null,
-                        512L,
-                        null,
-                        null);
-
-        // Two column versions of the same range: consolidation is always useful, so the planned
-        // output is allowed to exceed the split threshold.
-        List<ManifestEntry> versions =
-                Arrays.asList(
-                        makeEntryWithSize("v0.parquet", 0L, 2L, 0, 600L),
-                        makeEntryWithSize("v1.parquet", 0L, 2L, 1, 600L));
-        List<DataEvolutionCompactTask> tasks = planner.compactPlan(versions);
-        assertThat(tasks).hasSize(1);
-        DataEvolutionNormalCompactTask task = (DataEvolutionNormalCompactTask) tasks.get(0);
-        assertThat(task.plannedOutputRanges()).containsExactly(new Range(0, 1));
-
-        // The physical output can exceed the threshold; the next run may split it once.
-        List<ManifestEntry> merged =
-                Collections.singletonList(makeEntryWithSize("merged.parquet", 0L, 2L, 0, 1200L));
-        assertThat(planner.compactPlan(merged)).hasSize(1);
-
-        // The split pieces sum to more than the packing cap, so they are not merged back.
-        List<ManifestEntry> pieces =
-                Arrays.asList(
-                        makeEntryWithSize("piece0.parquet", 0L, 1L, 0, 600L),
-                        makeEntryWithSize("piece1.parquet", 1L, 1L, 0, 600L));
-        assertThat(planner.compactPlan(pieces)).isEmpty();
     }
 
     @Test
@@ -647,7 +519,7 @@ public class DataEvolutionCompactCoordinatorTest {
 
     @ParameterizedTest
     @CsvSource({"50,50,true", "50,51,false"})
-    public void testSizeTriggerAcceptsOutputAtThresholdAndSkipsAbove(
+    public void testSplittingKeepsExistingCountTriggerAtBinBoundaries(
             long firstFileSize, long secondFileSize, boolean expectCompaction) {
         List<ManifestEntry> entries =
                 Arrays.asList(
@@ -776,11 +648,10 @@ public class DataEvolutionCompactCoordinatorTest {
     }
 
     @Test
-    public void testSplitTriggerKeepsProtectedTailRewrite() {
+    public void testSplitTriggerSchedulesRewriteWhenProtectedTailPreventsSplit() {
         // The 101 MiB file exceeds the 100 MiB threshold, but its only estimated cut
         // (row 98) falls inside the protected BLOB range [80, 99], so the plan snaps
-        // back to the whole input range. The layout check only covers the size trigger,
-        // so the split trigger still plans its existing rewrite.
+        // back to the whole input range. The existing split trigger still schedules a rewrite.
         List<ManifestEntry> entries =
                 Arrays.asList(
                         makeEntryWithSize("large.parquet", 0L, 100L, 0, 101L),
@@ -798,6 +669,35 @@ public class DataEvolutionCompactCoordinatorTest {
                         schemaId -> null,
                         null,
                         100L,
+                        null,
+                        null);
+
+        assertThat(planner.compactPlan(entries)).hasSize(1);
+    }
+
+    @Test
+    public void testSplitOnlyRewriteWithUnchangedOutputIsScheduled() {
+        // Reviewer repro: the column-version merge produced one 10,417 B file over [0, 9] and a
+        // BLOB file covers [2, 9]. The estimated cut at row 2 snaps to the BLOB end, so the split
+        // plan returns the original range as its only output. The existing split trigger still
+        // schedules the rewrite.
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntryWithSize("merged.parquet", 0L, 10L, 0, 10417L),
+                        makeBlobEntry("tail.blob", 2L, 8L, 5000L));
+        DataEvolutionCompactCoordinator.CompactPlanner planner =
+                new DataEvolutionCompactCoordinator.CompactPlanner(
+                        false,
+                        false,
+                        true,
+                        8000L,
+                        4000L,
+                        4000L,
+                        1L,
+                        5L,
+                        schemaId -> null,
+                        null,
+                        4000L,
                         null,
                         null);
 
@@ -1974,61 +1874,6 @@ public class DataEvolutionCompactCoordinatorTest {
                                         BinaryRow.EMPTY_ROW, files, Collections.emptyList(), false))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("contiguous row range");
-    }
-
-    @Test
-    public void testInvalidPlannedOutputRangesAreRejected() {
-        List<DataFileMeta> files =
-                Arrays.asList(
-                        createDataFileMeta("file1.parquet", 0L, 10L, 0, 1024),
-                        createDataFileMeta("file2.parquet", 10L, 20L, 0, 1024));
-
-        // Must cover the whole input range [0, 29].
-        assertThatThrownBy(
-                        () ->
-                                new DataEvolutionNormalCompactTask(
-                                        BinaryRow.EMPTY_ROW,
-                                        files,
-                                        Collections.emptyList(),
-                                        false,
-                                        Collections.singletonList(new Range(0, 5))))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("cover");
-
-        // Must be contiguous.
-        assertThatThrownBy(
-                        () ->
-                                new DataEvolutionNormalCompactTask(
-                                        BinaryRow.EMPTY_ROW,
-                                        files,
-                                        Collections.emptyList(),
-                                        false,
-                                        Arrays.asList(new Range(0, 5), new Range(7, 29))))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("contiguous");
-
-        // Must not cut a protected range.
-        assertThatThrownBy(
-                        () ->
-                                new DataEvolutionNormalCompactTask(
-                                        BinaryRow.EMPTY_ROW,
-                                        files,
-                                        Collections.singletonList(new Range(3, 12)),
-                                        false,
-                                        Arrays.asList(new Range(0, 9), new Range(10, 29))))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("protected range");
-
-        // A valid plan is accepted.
-        assertThat(
-                        new DataEvolutionNormalCompactTask(
-                                        BinaryRow.EMPTY_ROW,
-                                        files,
-                                        Collections.emptyList(),
-                                        false,
-                                        Arrays.asList(new Range(0, 9), new Range(10, 29)))
-                                .plannedOutputRanges())
-                .containsExactly(new Range(0, 9), new Range(10, 29));
     }
 
     @Test
