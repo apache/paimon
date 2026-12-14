@@ -85,7 +85,7 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession)
             checkInPlaceReads(catalog, ident, analyzedQuery.get)
             (
               markSpecReadsTable(qualifiedSpec),
-              pinSnapshotInQuery(catalog, ident, analyzedQuery.get))
+              pinSnapshotInQuery(spark, catalog, ident, analyzedQuery.get))
           } else {
             (qualifiedSpec, analyzedQuery.get)
           }

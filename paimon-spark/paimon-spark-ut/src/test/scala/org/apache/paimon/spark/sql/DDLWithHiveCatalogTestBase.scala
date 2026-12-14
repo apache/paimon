@@ -18,8 +18,10 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.fs.Path
-import org.apache.paimon.spark.PaimonHiveTestBase
+import org.apache.paimon.spark.{PaimonHiveTestBase, SparkCatalog}
+import org.apache.paimon.table.`object`.ObjectTable
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.utils.ExceptionUtils
 
@@ -1064,6 +1066,72 @@ abstract class DDLWithHiveCatalogTestBase extends PaimonHiveTestBase {
           (key, value)
       }
       .toMap
+  }
+
+  test("Paimon DDL with hive catalog: protect managed objects read through an alias during RTAS") {
+    sql(s"USE $paimonHiveCatalogName.$hiveDbName")
+    val alias = "object_alias"
+    val conf = s"spark.sql.catalog.$alias"
+    withSparkSQLConf(
+      conf -> classOf[SparkCatalog].getName,
+      s"$conf.metastore" -> "hive",
+      s"$conf.uri" -> PaimonHiveTestBase.hiveUri,
+      s"$conf.warehouse" -> tempHiveDBDir.getCanonicalPath
+    ) {
+      withTable("objects") {
+        sql("CREATE TABLE objects USING paimon TBLPROPERTIES ('type' = 'object-table')")
+        val objects = paimonCatalog
+          .getTable(Identifier.create(hiveDbName, "objects"))
+          .asInstanceOf[ObjectTable]
+        val directory = new Path(objects.location())
+        val file = new Path(directory, "data.txt")
+        objects.fileIO().mkdirs(directory)
+        objects.fileIO().writeFile(file, "example", false)
+        val source = s"SELECT path FROM $alias.$hiveDbName.objects WHERE path = 'data.txt'"
+        checkAnswer(sql(source), Row("data.txt"))
+
+        val error = intercept[Exception](sql(s"REPLACE TABLE objects USING paimon AS $source"))
+        assert(
+          ExceptionUtils
+            .findThrowableWithMessage(error, "requires a non-atomic drop-and-create")
+            .isPresent,
+          error.toString)
+        checkAnswer(sql("SELECT path FROM objects WHERE path = 'data.txt'"), Row("data.txt"))
+        assert(objects.fileIO().exists(file))
+      }
+    }
+  }
+
+  test("Paimon DDL with hive catalog: self-referencing RTAS rejects a missing scoped branch") {
+    assume(gteqSpark3_4)
+    val source = s"$paimonHiveCatalogName.$hiveDbName.q"
+    withTable(source) {
+      sql(s"CREATE TABLE $source (id INT) USING paimon")
+      sql(s"INSERT INTO $source VALUES (1), (2)")
+      val snapshotQuery =
+        s"SELECT max(snapshot_id) FROM $paimonHiveCatalogName.$hiveDbName.`q$$snapshots`"
+      val snapshot = sql(snapshotQuery).collect().toSeq
+
+      withSparkSQLConf(s"spark.paimon.$sparkCatalogName.$hiveDbName.q.branch" -> "missing") {
+        val e = intercept[Exception] {
+          sql(
+            s"CREATE OR REPLACE TABLE $sparkCatalogName.$hiveDbName.q USING paimon " +
+              s"AS SELECT * FROM $source")
+        }
+        assert(
+          ExceptionUtils
+            .findThrowableWithMessage(e, "requires a non-atomic drop-and-create")
+            .isPresent ||
+            ExceptionUtils
+              .findThrowableWithMessage(e, "selects 'missing' for the target")
+              .isPresent,
+          e.toString
+        )
+      }
+
+      checkAnswer(sql(s"SELECT * FROM $source"), Row(1) :: Row(2) :: Nil)
+      checkAnswer(sql(snapshotQuery), snapshot)
+    }
   }
 
   test(

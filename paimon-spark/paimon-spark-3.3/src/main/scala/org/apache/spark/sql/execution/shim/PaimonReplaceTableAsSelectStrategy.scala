@@ -98,7 +98,11 @@ object PaimonReplaceTableAsSelectStrategy {
                 scan.table match {
                   case table: DataTable =>
                     pin
-                      .snapshotForRead(s.relation, table, table.options())
+                      .snapshotForRead(
+                        s.relation,
+                        table,
+                        table.options(),
+                        scan.planIncrementalPreflight())
                       .map(
                         snapshot =>
                           s.copy(scan =

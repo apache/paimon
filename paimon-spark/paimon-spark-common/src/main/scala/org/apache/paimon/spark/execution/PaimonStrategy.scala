@@ -89,7 +89,7 @@ case class PaimonStrategy(spark: SparkSession)
         case scan: PaimonScan if PostponeMergeOnRead.usesCustomSource(scan.table) =>
           scan.planPostponeMerge() match {
             case Some(mergePlan) =>
-              val inputScan = PostponeMergeInputScan(mergePlan)
+              val inputScan = PostponeMergeInputScan(scan.table, mergePlan)
               val inputOutput =
                 org.apache.spark.sql.PaimonUtils.toAttributes(inputScan.readSchema())
               val inputRelation =

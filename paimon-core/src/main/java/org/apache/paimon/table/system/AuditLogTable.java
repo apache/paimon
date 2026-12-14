@@ -220,6 +220,10 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
         return wrapped.location();
     }
 
+    public FileStoreTable table() {
+        return wrapped;
+    }
+
     @Override
     public SnapshotManager snapshotManager() {
         return wrapped.snapshotManager();

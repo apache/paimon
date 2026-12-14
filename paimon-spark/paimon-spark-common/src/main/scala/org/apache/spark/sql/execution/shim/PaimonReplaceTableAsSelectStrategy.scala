@@ -77,7 +77,7 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession)
           if (readsTable(catalog, ident, query)) {
             checkInPlaceReads(catalog, ident, query)
             // Pin snapshot in query to prevent self-referencing RTAS from reading truncated data
-            (markSpecReadsTable(qualifiedSpec), pinSnapshotInQuery(catalog, ident, query))
+            (markSpecReadsTable(qualifiedSpec), pinSnapshotInQuery(spark, catalog, ident, query))
           } else {
             (qualifiedSpec, query)
           }

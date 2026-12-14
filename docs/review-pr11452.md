@@ -34,7 +34,7 @@ JingsongLi 第三轮 review 的三条都成立（条目 1-3），Phase 1 另外�
 - 锚点：`paimon-spark/paimon-spark-common/src/main/scala/org/apache/spark/sql/execution/PaimonTableAsSelectHelper.scala:142`
 - 问题：`FileStoreTable.copy(dynamicOptions)` 走 copyInternal(tryTimeTravel = true)，带 scan.snapshot-id 时把 schema 换成该 snapshot 的 schema；查询按当前 schema 分析，relation output 里有新列。3.4+ 的 base 代码同样这样钉（存量），3.2/3.3 的 pinScans 是本 PR 新加的，同样受影响。
 - 失败场景：`CREATE TABLE t (a INT, b INT)`、`INSERT (1,1)`、`ALTER TABLE t ADD COLUMNS (c INT)`、`REPLACE TABLE t AS SELECT a, b, c FROM t`，3.5 和 3.3 上都报 “c metadata column is not supported.”（本地探针）。
-- 处置：已修复（方案有调整：先试 copyWithoutTimeTravel 保留当前 schema，但 PaimonSparkTableBase.newScanBuilder 每次扫描都会 table.copy(readOptions)，再次按 scan.snapshot-id 回到 snapshot 的 schema，仍报同样的错。第一版改成 schema 不同就拒绝，closing round 的 challenger 指出这会多拒 `ADD COLUMNS (c)` 后 `SELECT a, b` 这类 3.4+ 原本能跑的语句（条目 6）；最终版 checkSameColumns 只看查询实际读的目标列（3.4+ 用 readAttributes：输出、各节点 references、集合运算子节点输出；3.2/3.3 用 scan relation 的 output），按 field id、名字、类型比，不同则拒绝。新增用例覆盖加列、改列名、改类型被拒，以及不读新列、只改注释、只改 options 仍原地替换）
+- 处置：已修复（方案有调整：先试 copyWithoutTimeTravel 保留当前 schema，但 PaimonSparkTableBase.newScanBuilder 每次扫描都会 table.copy(readOptions)，再次按 scan.snapshot-id 回到 snapshot 的 schema，仍报同样的错。第一版改成 schema 不同就拒绝，closing round 的 challenger 指出这会多拒 `ADD COLUMNS (c)` 后 `SELECT a, b` 这类 3.4+ 原本能跑的语句（条目 5）；最终版 checkSameColumns 只看查询实际读的目标列（3.4+ 用 readAttributes：输出、各节点 references、集合运算子节点输出；3.2/3.3 用 scan relation 的 output），按 field id、名字、类型比，不同则拒绝。新增用例覆盖加列、改列名、改类型被拒，以及不读新列、只改注释、只改 options 仍原地替换）
 
 ### 5. [MEDIUM · 行为兼容] 第一版 checkSameColumns 拒绝最后一次提交后改过 schema 的所有自引用 RTAS（CONFIRMED，Phase 3 新问题）
 
@@ -52,4 +52,4 @@ JingsongLi 第三轮 review 的三条都成立（条目 1-3），Phase 1 另外�
 
 ## 三、结论
 
-条目 1-4 都会丢数据或让合法语句失败，已全部改掉并有用例；条目 5 是测试加固；条目 6 是 Phase 3 发现的本轮修复引入的多拒，已改。
+条目 1-4 都会丢数据或让合法语句失败，已全部改掉并有用例；条目 5 是 Phase 3 发现的过度拒绝，已修复。条目 6 补强了原地替换的断言。

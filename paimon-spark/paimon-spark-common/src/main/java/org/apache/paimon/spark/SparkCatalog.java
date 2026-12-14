@@ -47,6 +47,7 @@ import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.VectorType;
+import org.apache.paimon.utils.BranchManager;
 import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.GeneratedColumn;
 import org.apache.paimon.utils.StringUtils;
@@ -628,11 +629,34 @@ public class SparkCatalog extends SparkBaseCatalog
                 || tableIdent.getBranchName() != null) {
             return;
         }
+        // The replacement acts on the catalog identifier, but loading the staged writer applies
+        // session branch options. Refuse a self-read if those operations would use different
+        // branches.
+        String branch =
+                getMergedOptions(catalogName, tableIdent, Collections.emptyMap())
+                        .get(CoreOptions.BRANCH.key());
+        if (!BranchManager.isMainBranch(BranchManager.normalizeBranch(branch))) {
+            throw cannotReplaceTableReadByQuery(
+                    ident,
+                    new UnsupportedOperationException(
+                            "The session branch option selects '" + branch + "' for the target."));
+        }
         org.apache.paimon.table.Table existing;
         try {
             existing = catalog.getTable(tableIdent);
         } catch (Catalog.TableNotExistException e) {
             throw new NoSuchTableException(ident);
+        }
+        if (existing instanceof FileStoreTable) {
+            String existingBranch = ((FileStoreTable) existing).snapshotManager().branch();
+            if (!BranchManager.isMainBranch(existingBranch)) {
+                throw cannotReplaceTableReadByQuery(
+                        ident,
+                        new UnsupportedOperationException(
+                                "The existing table options select branch '"
+                                        + existingBranch
+                                        + "'."));
+            }
         }
         // The catalog decides after adding its table defaults.
         Map<String, String> targetOptions =
@@ -640,6 +664,14 @@ public class SparkCatalog extends SparkBaseCatalog
                         org.apache.paimon.catalog.CatalogUtils.tableDefaultOptions(
                                 catalog.options()));
         targetOptions.putAll(targetSchema.options());
+        // A persisted branch also changes the staged writer's branch after the truncate.
+        String targetBranch = BranchManager.normalizeBranch(CoreOptions.branch(targetOptions));
+        if (!BranchManager.isMainBranch(targetBranch)) {
+            throw cannotReplaceTableReadByQuery(
+                    ident,
+                    new UnsupportedOperationException(
+                            "The replacement table options select branch '" + targetBranch + "'."));
+        }
         if (org.apache.paimon.catalog.CatalogUtils.replaceDropsTable(existing, targetOptions)) {
             // Keep the catalog's own error for a table it refuses to replace at all.
             org.apache.paimon.catalog.CatalogUtils.checkNotLakeStreamTable(

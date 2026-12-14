@@ -26,6 +26,7 @@ import org.apache.paimon.utils.ExceptionUtils
 
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.NoSuchPartitionsException
+import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef}
 import org.apache.spark.sql.types.TimestampType
 import org.junit.jupiter.api.Assertions
 
@@ -683,10 +684,37 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
       // Only the main branch is truncated, so a system table of branch b is read as it is:
       // one snapshot, against at least two on main.
       sql("INSERT INTO q VALUES (9, 'c')")
+      withTempView("s") {
+        spark.read
+          .option("branch", "main")
+          .table("`q$branch_b$snapshots`")
+          .createOrReplaceTempView("s")
+        checkAnswer(sql("SELECT count(*) FROM s"), Row(2L) :: Nil)
+        assertCannotReplace(
+          "REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM src " +
+            "WHERE id <= (SELECT count(*) FROM s)",
+          "q$branch_b$snapshots, which is read after the replace"
+        )
+      }
       sql(
         "REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM src " +
           "WHERE id <= (SELECT count(*) FROM `q$branch_b$snapshots`)")
       checkAnswer(sql("SELECT * FROM q ORDER BY id"), Row(1, "a") :: Nil)
+      Seq("snapshots" -> "snapshot_id", "schemas" -> "schema_id").foreach {
+        case (systemTable, column) =>
+          withTempView("s") {
+            val cached = spark.table(s"`q$$branch_b$$$systemTable`").select(column).cache()
+            cached.createOrReplaceTempView("s")
+            try {
+              sql(
+                "REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM src " +
+                  "WHERE id = (SELECT count(*) FROM s) + 1")
+              checkAnswer(sql("SELECT * FROM q"), Row(2, "b") :: Nil)
+            } finally {
+              cached.unpersist()
+            }
+          }
+      }
     }
   }
 
@@ -714,6 +742,34 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
       checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1, "a") :: Row(2, "b") :: Nil)
       // Replaced in place, so the schema history is kept.
       checkAnswer(sql("SELECT max(schema_id) FROM `t$schemas`"), Row(1L) :: Nil)
+    }
+  }
+
+  test("Paimon DDL: non-atomic RTAS rejects a lazy cache using postpone-bucket merge-on-read") {
+    withTable("q") {
+      withTempView("v") {
+        sql("CREATE TABLE q (id INT, p INT) USING paimon PARTITIONED BY (p) TBLPROPERTIES " +
+          "('primary-key' = 'id,p', 'bucket' = '-2', 'postpone.batch-write-fixed-bucket' = 'true', " +
+          "'postpone.default-bucket-num' = '1')")
+        sql("INSERT INTO q VALUES (1, 0), (2, 1)")
+        val rows = Seq(Row(1, 0), Row(2, 1))
+        checkAnswer(sql("SELECT * FROM q"), rows)
+        val before = loadTable("q").snapshotManager().latestSnapshotId()
+
+        sql("ALTER TABLE q SET TBLPROPERTIES ('postpone.merge-on-read' = 'true')")
+        sql("CACHE LAZY TABLE v AS SELECT * FROM q")
+        try {
+          val plan = sql("EXPLAIN SELECT * FROM v").head().getString(0)
+          assert(plan.contains("InMemory") && plan.contains("PaimonPostponeMergeScan"), plan)
+          assertCannotReplace("REPLACE TABLE q AS SELECT * FROM v", nonAtomicReplace)
+        } finally {
+          sql("UNCACHE TABLE IF EXISTS v")
+          sql("ALTER TABLE q SET TBLPROPERTIES ('postpone.merge-on-read' = 'false')")
+        }
+
+        checkAnswer(sql("SELECT * FROM q"), rows)
+        assert(loadTable("q").snapshotManager().latestSnapshotId() == before)
+      }
     }
   }
 
@@ -790,6 +846,150 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
     }
   }
 
+  Seq("scan.fallback-branch", "scan.primary-branch").foreach {
+    branchOption =>
+      test(
+        s"Paimon DDL: self-referencing RTAS through $branchOption on another branch is rejected") {
+        withTable("q") {
+          sql("CREATE TABLE q (id INT, p INT) USING paimon PARTITIONED BY (p)")
+          sql("INSERT INTO q VALUES (1, 0)")
+          sql("CALL paimon.sys.create_branch(table => 'test.q', branch => 'fb')")
+          sql("INSERT INTO q VALUES (2, 1)")
+          sql("INSERT INTO `q$branch_fb` VALUES (4, 2)")
+          sql(s"ALTER TABLE `q$$branch_fb` SET TBLPROPERTIES ('$branchOption' = 'main')")
+          val source = "SELECT * FROM `q$branch_fb` WHERE p = 1"
+          val snapshot = sql("SELECT max(snapshot_id) FROM `q$snapshots`").collect().toSeq
+
+          Seq(source, "SELECT * FROM `q$branch_fb$ro` WHERE p = 1").foreach {
+            query =>
+              checkAnswer(sql(query), Row(2, 1) :: Nil)
+              assertCannotReplace(
+                s"REPLACE TABLE q PARTITIONED BY (p) AS $query",
+                "through another branch that also reads it")
+              checkAnswer(sql("SELECT * FROM q"), Row(1, 0) :: Row(2, 1) :: Nil)
+              checkAnswer(sql("SELECT max(snapshot_id) FROM `q$snapshots`"), snapshot)
+          }
+          withSparkSQLConf(s"spark.paimon.paimon.test.q$$branch_fb$$ro.$branchOption" -> "fb") {
+            val optimizedRead = "SELECT * FROM `q$branch_fb$ro` WHERE p = 1"
+            checkAnswer(sql(optimizedRead), Row(2, 1) :: Nil)
+            assertCannotReplace(
+              s"REPLACE TABLE q PARTITIONED BY (p) AS $optimizedRead",
+              "through another branch that also reads it")
+            checkAnswer(sql("SELECT * FROM q"), Row(1, 0) :: Row(2, 1) :: Nil)
+            checkAnswer(sql("SELECT max(snapshot_id) FROM `q$snapshots`"), snapshot)
+          }
+          val count = "SELECT sum(record_count) FROM `q$branch_fb$partitions`"
+          checkAnswer(sql(count), Row(3L) :: Nil)
+          assertCannotReplace(
+            "REPLACE TABLE q PARTITIONED BY (p) AS " +
+              s"SELECT 9 AS id, 9 AS p WHERE ($count) = 3",
+            "through q$branch_fb$partitions")
+          checkAnswer(sql("SELECT * FROM q"), Row(1, 0) :: Row(2, 1) :: Nil)
+          checkAnswer(sql("SELECT max(snapshot_id) FROM `q$snapshots`"), snapshot)
+        }
+      }
+  }
+
+  test("Paimon DDL: self-referencing RTAS through file metadata on another branch is rejected") {
+    withTable("q") {
+      sql("CREATE TABLE q (id INT, p INT) USING paimon PARTITIONED BY (p)")
+      sql("INSERT INTO q VALUES (1, 0)")
+      sql("CALL paimon.sys.create_branch(table => 'test.q', branch => 'fb')")
+      sql("INSERT INTO q VALUES (2, 0)")
+      sql("INSERT INTO `q$branch_fb` VALUES (4, 0)")
+      sql("ALTER TABLE `q$branch_fb` SET TBLPROPERTIES ('scan.primary-branch' = 'main')")
+      val snapshot = sql("SELECT max(snapshot_id) FROM `q$snapshots`").collect().toSeq
+
+      Seq("files", "file_key_ranges", "file_indexes").foreach {
+        suffix =>
+          val table = s"q$$branch_fb$$$suffix"
+          val count = if (suffix == "file_indexes") {
+            s"SELECT count(*) FROM `$table`"
+          } else {
+            val query = s"SELECT sum(record_count) FROM `$table`"
+            checkAnswer(sql(query), Row(2L) :: Nil)
+            query
+          }
+          assertCannotReplace(
+            "REPLACE TABLE q PARTITIONED BY (p) AS " +
+              s"SELECT 9 AS id, 9 AS p WHERE ($count) >= 0",
+            s"through $table")
+          checkAnswer(sql("SELECT * FROM q"), Row(1, 0) :: Row(2, 0) :: Nil)
+          checkAnswer(sql("SELECT max(snapshot_id) FROM `q$snapshots`"), snapshot)
+      }
+    }
+  }
+
+  test("Paimon DDL: RTAS can read row ranges confined to an independent branch") {
+    withTable("q") {
+      val properties =
+        "TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true', " +
+          "'data-evolution.enabled' = 'true')"
+      sql(s"CREATE TABLE q (id INT) USING paimon $properties")
+      sql("INSERT INTO q VALUES (1)")
+      sql("CALL paimon.sys.create_branch(table => 'test.q', branch => 'b')")
+      sql("INSERT INTO `q$branch_b` VALUES (2)")
+      sql("ALTER TABLE `q$branch_b` SET TBLPROPERTIES ('scan.fallback-branch' = 'main')")
+      val rowRanges = "SELECT count(*) FROM `q$branch_b$row_ranges`"
+      checkAnswer(sql(rowRanges), Row(1L))
+
+      sql(s"REPLACE TABLE q USING paimon $properties AS SELECT 7 AS id WHERE ($rowRanges) = 1")
+      checkAnswer(sql("SELECT * FROM q"), Row(7))
+      checkAnswer(sql(rowRanges), Row(1L))
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS rejects a session branch on the target") {
+    withTable("q") {
+      val alias = "paimon_main_alias"
+      val conf = s"spark.sql.catalog.$alias"
+      withSparkSQLConf(
+        conf -> classOf[SparkCatalog].getName,
+        s"$conf.warehouse" -> tempDBDir.getCanonicalPath) {
+        sql("CREATE TABLE q (id INT) USING paimon")
+        sql("INSERT INTO q VALUES (1)")
+        sql("CALL paimon.sys.create_branch(table => 'test.q', branch => 'dev')")
+        sql("INSERT INTO q VALUES (2)")
+        sql("INSERT INTO `q$branch_dev` VALUES (3)")
+        val snapshot = sql("SELECT max(snapshot_id) FROM `q$snapshots`").collect().toSeq
+
+        Seq("dev" -> "REPLACE", "missing" -> "CREATE OR REPLACE").foreach {
+          case (branch, verb) =>
+            withSparkSQLConf("spark.paimon.paimon.test.q.branch" -> branch) {
+              assertCannotReplace(
+                s"$verb TABLE q USING paimon AS SELECT * FROM $alias.test.q",
+                s"The session branch option selects '$branch' for the target")
+            }
+        }
+
+        checkAnswer(sql("SELECT * FROM q"), Row(1) :: Row(2) :: Nil)
+        checkAnswer(sql("SELECT * FROM `q$branch_dev`"), Row(3) :: Nil)
+        assertCannotReplace(
+          "REPLACE TABLE q USING paimon TBLPROPERTIES ('branch' = 'dev') AS SELECT * FROM q",
+          "The replacement table options select branch 'dev'")
+        checkAnswer(sql("SELECT * FROM q"), Row(1) :: Row(2) :: Nil)
+        checkAnswer(sql("SELECT * FROM `q$branch_dev`"), Row(3) :: Nil)
+        checkAnswer(sql("SELECT max(snapshot_id) FROM `q$snapshots`"), snapshot)
+        val devSnapshot = "SELECT max(snapshot_id) FROM `q$branch_dev$snapshots`"
+        checkAnswer(sql(devSnapshot), Row(1L) :: Nil)
+        sql("ALTER TABLE q SET TBLPROPERTIES ('branch' = 'dev')")
+        try {
+          checkAnswer(sql("SELECT * FROM q"), Row(3) :: Nil)
+          assertCannotReplace(
+            "REPLACE TABLE q USING paimon AS " +
+              s"SELECT 42 AS id WHERE ($devSnapshot) = 1",
+            "The existing table options select branch 'dev'")
+          checkAnswer(sql("SELECT * FROM `q$branch_dev`"), Row(3) :: Nil)
+          checkAnswer(sql(devSnapshot), Row(1L) :: Nil)
+        } finally {
+          sql("ALTER TABLE q UNSET TBLPROPERTIES ('branch')")
+        }
+        checkAnswer(sql("SELECT * FROM q"), Row(1) :: Row(2) :: Nil)
+        checkAnswer(sql("SELECT max(snapshot_id) FROM `q$snapshots`"), snapshot)
+      }
+    }
+  }
+
   test("Paimon DDL: self-referencing RTAS through another catalog of the same warehouse") {
     withTable("q", "src") {
       val alias = "paimon_alias"
@@ -822,6 +1022,16 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
           s"REPLACE TABLE q AS SELECT * FROM src WHERE id <= (SELECT count(*) FROM $systemTable)",
           nonAtomicReplace)
 
+        withSparkSQLConf(s"spark.paimon.$alias.test.q.branch" -> "missing") {
+          val manifests = s"$alias.test.`q$$manifests`"
+          val before = loadTable("q").snapshotManager().latestSnapshotId()
+          assert(sql(s"SELECT count(*) FROM $manifests").head().getLong(0) > 0L)
+          assertCannotReplace(
+            s"REPLACE TABLE q PARTITIONED BY (dt) AS SELECT * FROM src " +
+              s"WHERE id <= (SELECT count(*) FROM $manifests)",
+            "which is read after the replace")
+          assert(loadTable("q").snapshotManager().latestSnapshotId() == before)
+        }
         checkAnswer(sql("SELECT * FROM q ORDER BY id"), rows)
       } finally {
         Seq(conf, s"$conf.warehouse").foreach(spark.conf.unset)
@@ -869,6 +1079,21 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon DDL: self-referencing RTAS pins a timestamp using the legacy option") {
+    withTable("q") {
+      sql("CREATE TABLE q (id INT) USING paimon")
+      sql("INSERT INTO q VALUES (7), (8)")
+      sql(
+        "ALTER TABLE q SET TBLPROPERTIES " +
+          "('log.scan' = 'from-timestamp', 'log.scan.timestamp-millis' = '4102444800000')")
+      val rows = Row(7) :: Row(8) :: Nil
+      checkAnswer(sql("SELECT * FROM q"), rows)
+
+      sql("REPLACE TABLE q AS SELECT * FROM q")
+      checkAnswer(sql("SELECT * FROM q"), rows)
+    }
+  }
+
   test("Paimon DDL: self-referencing RTAS pins the batch file-monitor scan") {
     withTable("q") {
       sql(
@@ -894,6 +1119,47 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
         "cannot resolve its snapshot before truncation")
       assert(loadTable("q").snapshotManager().latestSnapshotId() == before)
       checkAnswer(sql("SELECT * FROM q"), Seq(Row(7, "a"), Row(8, "b")))
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS validates a snapshot on a new table") {
+    assume(gteqSpark3_3)
+    withTable("q") {
+      sql("CREATE TABLE q (id INT) USING paimon")
+      assertCannotReplace(
+        "REPLACE TABLE q AS SELECT * FROM q VERSION AS OF 1",
+        "cannot resolve its snapshot before truncation")
+      assert(loadTable("q").snapshotManager().latestSnapshotId() == null)
+
+      sql("REPLACE TABLE q AS SELECT * FROM q")
+      checkAnswer(sql("SELECT * FROM q"), Nil)
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS validates incremental bounds on a new table") {
+    assume(gteqSpark3_4)
+    withTable("q") {
+      sql("CREATE TABLE q (id INT) USING paimon")
+      sql("ALTER TABLE q SET TBLPROPERTIES ('incremental-between' = '0,2')")
+      checkAnswer(sql("SELECT * FROM q"), Nil)
+      assertCannotReplace("REPLACE TABLE q AS SELECT * FROM q", "incremental bounds")
+      assert(loadTable("q").snapshotManager().latestSnapshotId() == null)
+    }
+  }
+
+  test("Paimon DDL: self-referencing RTAS accepts stable empty incremental reads") {
+    assume(gteqSpark3_4)
+    Seq("incremental-between" -> "1,1", "incremental-to-auto-tag" -> "2024-12-01").foreach {
+      case (option, value) =>
+        withTable("q") {
+          sql(
+            s"CREATE TABLE q (id INT) USING paimon TBLPROPERTIES " +
+              s"('scan.mode' = 'incremental', '$option' = '$value')")
+          checkAnswer(sql("SELECT * FROM q"), Nil)
+
+          sql("REPLACE TABLE q AS SELECT * FROM q")
+          checkAnswer(sql("SELECT * FROM q"), Nil)
+        }
     }
   }
 
@@ -960,6 +1226,68 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
           checkAnswer(sql("SELECT a, b FROM t"), Row(1, 2) :: Nil)
           checkAnswer(sql("SELECT max(schema_id) FROM `t$schemas`"), Row(2L) :: Nil)
         }
+    }
+  }
+
+  test("Paimon DDL: RTAS checks the output column of a direct scalar subquery") {
+    assume(gteqSpark3_4)
+    withTable("q") {
+      sql("CREATE TABLE q (a INT) USING paimon")
+      sql("INSERT INTO q VALUES (7)")
+      val before = loadTable("q").snapshotManager().latestSnapshotId()
+      sql("ALTER TABLE q RENAME COLUMN a TO b")
+      val source = "SELECT (TABLE q) AS b"
+      checkAnswer(sql(source), Row(7))
+
+      assertCannotReplace(s"REPLACE TABLE q AS $source", "changed after the last commit")
+      checkAnswer(sql("SELECT b FROM q"), Row(7))
+      assert(loadTable("q").snapshotManager().latestSnapshotId() == before)
+    }
+  }
+
+  test("Paimon DDL: RTAS keeps a projected UNION ALL of unchanged columns") {
+    assume(gteqSpark3_4)
+    val union = "SELECT a FROM (TABLE q UNION ALL TABLE q)"
+    Seq(
+      union -> Seq(Row(7), Row(7)),
+      s"SELECT ($union LIMIT 1) AS a" -> Seq(Row(7)),
+      "SELECT a FROM q WHERE EXISTS (SELECT b FROM q)" -> Seq(Row(7))).foreach {
+      case (source, rows) =>
+        withTable("q") {
+          sql("CREATE TABLE q (a INT) USING paimon")
+          sql("INSERT INTO q VALUES (7)")
+          sql("ALTER TABLE q ADD COLUMNS (b INT)")
+          checkAnswer(sql(source), rows)
+
+          sql(s"REPLACE TABLE q AS $source")
+          checkAnswer(sql("SELECT * FROM q"), rows)
+        }
+    }
+  }
+
+  test("Paimon DDL: RTAS checks columns from each reference to a CTE") {
+    assume(gteqSpark3_4)
+    withTable("q") {
+      sql("CREATE TABLE q (a INT) USING paimon")
+      sql("INSERT INTO q VALUES (7)")
+      val before = loadTable("q").snapshotManager().latestSnapshotId()
+      sql("ALTER TABLE q ADD COLUMNS (b INT)")
+      val join = "FROM shared lhs JOIN shared rhs ON lhs.a = rhs.a"
+      val changed = sql(s"WITH shared AS (TABLE q) SELECT lhs.a, rhs.b $join").selectExpr("*")
+      val plan = changed.queryExecution.logical
+      val definitions = plan.collect { case definition: CTERelationDef => definition }
+      val references = plan.collect { case ref: CTERelationRef => ref }
+      assert(definitions.size == 1 && references.size == 2)
+      assert(references.map(_.output.map(_.exprId)).distinct.size == 2)
+      checkAnswer(changed, Row(7, null))
+      assertCannotReplace(() => changed.writeTo("q").replace(), "changed after the last commit")
+      assert(loadTable("q").snapshotManager().latestSnapshotId() == before)
+      checkAnswer(sql("SELECT * FROM q"), Row(7, null))
+
+      val unchanged =
+        sql(s"WITH shared AS (SELECT a, b FROM q) SELECT lhs.a, rhs.a AS b $join").selectExpr("*")
+      unchanged.writeTo("q").replace()
+      checkAnswer(sql("SELECT * FROM q"), Row(7, 7))
     }
   }
 

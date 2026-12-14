@@ -77,6 +77,10 @@ public class OptionsTable implements ReadonlyTable {
         this.dataTable = dataTable;
     }
 
+    public FileStoreTable table() {
+        return dataTable;
+    }
+
     @Override
     public String name() {
         return location.getName() + SYSTEM_TABLE_SPLITTER + OPTIONS;
