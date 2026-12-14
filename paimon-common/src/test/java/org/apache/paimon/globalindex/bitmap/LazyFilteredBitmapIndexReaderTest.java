@@ -25,6 +25,7 @@ import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -65,12 +66,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -629,6 +633,48 @@ public class LazyFilteredBitmapIndexReaderTest {
                 new BitmapGlobalIndexer(dataField, options)
                         .createShardedReader(fileReader, shards, newDirectExecutorService())) {
             assertRows(reader.visitContains(fieldRef, str("a")).join(), 0L, 1L << 32);
+        }
+    }
+
+    @Test
+    void testContainsPrunesShardsWithSiblingCandidatesBeforeCheckingBudget() throws Exception {
+        Map<Range, List<GlobalIndexIOMeta>> shards = new HashMap<>();
+        long budget = 0;
+        for (int i = 0; i < 10; i++) {
+            GlobalIndexIOMeta file =
+                    writeData(Arrays.asList(Pair.of(str("Alpha"), 0L), Pair.of(str("Beta"), 1L)));
+            shards.put(new Range(i * 10L, i * 10L + 1), Collections.singletonList(file));
+            budget = Math.max(budget, file.fileSize());
+        }
+        Options options = new Options();
+        options.set(
+                BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE,
+                MemorySize.ofBytes(budget));
+        CountingGlobalIndexFileReader counting = new CountingGlobalIndexFileReader();
+        GlobalIndexReader bitmap =
+                new BitmapGlobalIndexer(dataField, options)
+                        .createShardedReader(counting, shards, newDirectExecutorService());
+        GlobalIndexReader sibling = mock(GlobalIndexReader.class);
+        when(sibling.visitEqual(any(), eq(1)))
+                .thenReturn(
+                        CompletableFuture.completedFuture(
+                                Optional.of(GlobalIndexResult.fromRange(new Range(91, 91)))));
+        RowType rowType = RowType.of(new DataField(0, "id", DataTypes.INT()), dataField);
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(
+                        rowType, id -> Collections.singletonList(id == 0 ? sibling : bitmap))) {
+            Predicate filter =
+                    PredicateBuilder.and(
+                            builder.equal(0, 1),
+                            builder.contains(1, str("a")),
+                            builder.contains(1, str("et")));
+            assertRows(
+                    evaluator
+                            .evaluateWithContributingFields(filter)
+                            .map(GlobalIndexEvaluator.Evaluation::result),
+                    91L);
+            assertThat(counting.openCount()).isEqualTo(1);
         }
     }
 

@@ -64,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.PrimitiveIterator;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -88,7 +89,6 @@ class GlobalIndexQuery {
     private static final int LEAF = 0;
     private static final int AND = 1;
     private static final int OR = 2;
-    private static final int LEAF_OVER_BITMAP_BUDGET = 3;
 
     /** A leaf, paired range or composite lookup; null for an AND/OR node. */
     @Nullable private final Predicate predicate;
@@ -432,6 +432,40 @@ class GlobalIndexQuery {
                 || children.stream().anyMatch(GlobalIndexQuery::hasScalarQuery);
     }
 
+    boolean hasBitmapBudgetFallback() {
+        return bitmapBudgetExceeded
+                || children.stream().anyMatch(GlobalIndexQuery::hasBitmapBudgetFallback);
+    }
+
+    /** Records each leaf's decision in the same order as the v1 query payload. */
+    void appendBitmapBudgetDecisions(StringBuilder decisions) {
+        if (predicate != null) {
+            decisions.append(bitmapBudgetExceeded ? '1' : '0');
+        } else {
+            children.forEach(child -> child.appendBitmapBudgetDecisions(decisions));
+        }
+    }
+
+    GlobalIndexQuery withBitmapBudgetDecisions(PrimitiveIterator.OfInt decisions)
+            throws IOException {
+        if (predicate != null) {
+            if (!decisions.hasNext()) {
+                throw new IOException("Missing Bitmap budget decision for index query leaf");
+            }
+            int decision = decisions.nextInt();
+            if (decision != '0' && decision != '1') {
+                throw new IOException("Invalid Bitmap budget decision for index query leaf");
+            }
+            return new GlobalIndexQuery(
+                    predicate, union, children, groups, complete, decision == '1');
+        }
+        List<GlobalIndexQuery> restoredChildren = new ArrayList<>(children.size());
+        for (GlobalIndexQuery child : children) {
+            restoredChildren.add(child.withBitmapBudgetDecisions(decisions));
+        }
+        return new GlobalIndexQuery(predicate, union, restoredChildren, groups, complete, false);
+    }
+
     /** Rows covered by any selected index path, independent of predicate support. */
     List<Range> indexedRanges() {
         return predicate != null
@@ -705,6 +739,7 @@ class GlobalIndexQuery {
         List<Range> coverage = new ArrayList<>();
         boolean evaluated = false;
         boolean declined = false;
+        boolean bitmapBudgetDeclined = false;
         boolean complete = this.complete;
         for (IndexGroup group : groups) {
             GlobalIndexResult splitRows = localSplitRows(ranges, group.range);
@@ -731,7 +766,7 @@ class GlobalIndexQuery {
                 if (!allowUnsupported) {
                     throw new IOException("Bitmap dictionary scan budget exceeded: " + predicate);
                 }
-                declined = true;
+                bitmapBudgetDeclined = true;
                 continue;
             }
             Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>> query =
@@ -779,18 +814,31 @@ class GlobalIndexQuery {
                 throw new IOException("Failed to evaluate index query split", e.getCause());
             }
         }
-        // Out-of-scope shards cannot prove a predicate empty on uncovered or declined live rows.
-        if (eligibleRows != null && (!evaluated || declined)) {
-            return Optional.empty();
+        List<Range> evaluatedCoverage =
+                Range.and(
+                        Range.sortAndMergeOverlap(coverage, true),
+                        Range.sortAndMergeOverlap(ranges, true));
+        // An alternative can replace an over-budget Bitmap only if it evaluated every live row
+        // requested by the ranked lookup. Otherwise the caller must use its normal fallback.
+        if (eligibleRows != null) {
+            if (!evaluated || declined) {
+                return Optional.empty();
+            }
+            if (bitmapBudgetDeclined) {
+                RoaringNavigableMap64 covered =
+                        GlobalIndexResult.fromRanges(evaluatedCoverage).results();
+                covered.and(eligibleRows);
+                if (covered.getLongCardinality() != eligibleRows.getLongCardinality()) {
+                    return Optional.empty();
+                }
+            }
         }
-        return evaluated || !declined
+        return evaluated || (!declined && !bitmapBudgetDeclined)
                 ? Optional.of(
                         new Evaluation(
                                 GlobalIndexResult.create(result),
                                 fields,
-                                Range.and(
-                                        Range.sortAndMergeOverlap(coverage, true),
-                                        Range.sortAndMergeOverlap(ranges, true)),
+                                evaluatedCoverage,
                                 complete,
                                 result.isEmpty()
                                         ? Collections.emptyList()
@@ -835,7 +883,7 @@ class GlobalIndexQuery {
 
     void serialize(DataOutputView out) throws IOException {
         if (predicate != null) {
-            out.writeByte(bitmapBudgetExceeded ? LEAF_OVER_BITMAP_BUDGET : LEAF);
+            out.writeByte(LEAF);
             serializeBytes(out, InstantiationUtil.serializeObject(predicate));
             out.writeInt(groups.size());
             for (IndexGroup group : groups) {
@@ -869,7 +917,7 @@ class GlobalIndexQuery {
 
     static GlobalIndexQuery deserialize(DataInputView in) throws IOException {
         int type = in.readByte();
-        if (type == LEAF || type == LEAF_OVER_BITMAP_BUDGET) {
+        if (type == LEAF) {
             Predicate predicate;
             try {
                 predicate =
@@ -905,12 +953,7 @@ class GlobalIndexQuery {
                 groups.add(new IndexGroup(indexType, field, extraFields, range, files));
             }
             return new GlobalIndexQuery(
-                    predicate,
-                    false,
-                    Collections.emptyList(),
-                    groups,
-                    true,
-                    type == LEAF_OVER_BITMAP_BUDGET);
+                    predicate, false, Collections.emptyList(), groups, true, false);
         }
         if (type != AND && type != OR) {
             throw new IOException("Unknown index query node: " + type);

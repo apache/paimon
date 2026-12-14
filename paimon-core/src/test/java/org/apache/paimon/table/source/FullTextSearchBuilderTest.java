@@ -74,7 +74,9 @@ import java.io.ObjectOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -160,6 +162,33 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                         .withLimit(10)
                         .executeLocal();
         assertThat(result.results()).containsExactlyInAnyOrder(0L, 1L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"6,fast", "3,full"})
+    public void testOverBudgetBitmapKeepsCoveringBTreeOrFallsBack(int btreeRows, String mode)
+            throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        String[] documents = {"keyword", "keyword", "keyword", "keyword", "keyword", "keyword"};
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitIdBTreeIndex(table, btreeRows);
+        long firstShard = buildAndCommitIdIndexRange(table, "bitmap", new Range(0, 2));
+        long secondShard = buildAndCommitIdIndexRange(table, "bitmap", new Range(3, 5));
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(), mode);
+        options.put(
+                "bitmap-index.fallback-scan-max-size", Math.max(firstShard, secondShard) + " b");
+        table = table.copy(options);
+
+        GlobalIndexResult result =
+                table.newFullTextSearchBuilder()
+                        .withQuery(TEXT_FIELD_NAME, matchQuery("keyword"))
+                        .withLimit(6)
+                        .withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 1))
+                        .executeLocal();
+        assertThat(result.results()).containsExactly(1L, 2L, 3L, 4L, 5L);
     }
 
     @ParameterizedTest
@@ -2198,16 +2227,18 @@ public class FullTextSearchBuilderTest extends TableTestBase {
     /** Builds a btree index on {@code id} for rows in {@code rowRange}; ids equal row ids. */
     private void buildAndCommitIdBTreeIndexRange(FileStoreTable table, Range rowRange)
             throws Exception {
+        buildAndCommitIdIndexRange(table, BTreeGlobalIndexerFactory.IDENTIFIER, rowRange);
+    }
+
+    private long buildAndCommitIdIndexRange(FileStoreTable table, String indexType, Range rowRange)
+            throws Exception {
         Options options = table.coreOptions().toConfiguration();
         DataField idField = table.rowType().getField("id");
 
         GlobalIndexSingleColumnWriter writer =
                 (GlobalIndexSingleColumnWriter)
                         GlobalIndexBuilderUtils.createIndexWriter(
-                                table,
-                                BTreeGlobalIndexerFactory.IDENTIFIER,
-                                Collections.singletonList(idField),
-                                options);
+                                table, indexType, Collections.singletonList(idField), options);
         for (long rowId = rowRange.from; rowId <= rowRange.to; rowId++) {
             writer.write((int) rowId, rowId - rowRange.from);
         }
@@ -2219,7 +2250,7 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                         table.coreOptions(),
                         rowRange,
                         idField.id(),
-                        BTreeGlobalIndexerFactory.IDENTIFIER,
+                        indexType,
                         entries);
 
         CommitMessage message =
@@ -2232,6 +2263,7 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
             commit.commit(Collections.singletonList(message));
         }
+        return indexFiles.stream().mapToLong(IndexFileMeta::fileSize).sum();
     }
 
     private void buildAndCommitBTreeIndex(FileStoreTable table, String[] documents)

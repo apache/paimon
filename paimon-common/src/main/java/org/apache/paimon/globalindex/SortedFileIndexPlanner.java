@@ -28,7 +28,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Metadata-only planning for deferred index queries, matching sorted index reader support and
@@ -92,6 +94,25 @@ class SortedFileIndexPlanner extends SortedFileMetaSelector {
         return isString(fieldRef, literal)
                 ? fallback(() -> super.visitContains(fieldRef, literal), literal)
                 : Optional.empty();
+    }
+
+    Optional<List<GlobalIndexIOMeta>> selectContainsFiles(
+            FieldRef fieldRef, List<Object> literals, Predicate<GlobalIndexIOMeta> inScope) {
+        if (literals.isEmpty()
+                || !literals.stream().allMatch(literal -> isString(fieldRef, literal))) {
+            return Optional.empty();
+        }
+        // All non-null contains literals have the same manifest-level file candidates.
+        Object literal = literals.get(0);
+        return fallback(
+                () ->
+                        super.visitContains(fieldRef, literal)
+                                .map(
+                                        files ->
+                                                files.stream()
+                                                        .filter(inScope)
+                                                        .collect(Collectors.toList())),
+                literal);
     }
 
     @Override

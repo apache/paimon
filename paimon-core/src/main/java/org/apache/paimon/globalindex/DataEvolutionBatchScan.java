@@ -695,6 +695,12 @@ public class DataEvolutionBatchScan implements DataTableScan {
                         coverageDuration / 1_000_000);
                 return Optional.of(finalResult);
             }
+            if (options.scalarScanSearchMode() == GlobalIndexSearchMode.FAST) {
+                // A budget refusal leaves metadata coverage intact. Restrict the residual scan
+                // to those rows, just as the deferred IndexQuerySplit path does.
+                return scanner.bitmapBudgetFallback(globalIndexFilter)
+                        .map(query -> GlobalIndexResult.fromRanges(query.indexedRanges()));
+            }
             return Optional.empty();
         } catch (IOException e) {
             throw new RuntimeException(e);

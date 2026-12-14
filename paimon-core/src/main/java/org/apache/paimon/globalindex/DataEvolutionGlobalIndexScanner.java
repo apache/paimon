@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions.GlobalIndexSearchMode;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexer;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -443,23 +444,53 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         : GlobalIndexQuery.create(
                                 rowType, predicate, indexFiles, indexPathFactory, options);
         if (query != null && query.hasCompositeQuery()) {
-            try {
-                return query.evaluateWithCoverage(
-                        fileIO,
-                        options,
-                        indexFiles.stream()
-                                .map(file -> file.globalIndexMeta().rowRange())
-                                .collect(Collectors.toList()),
-                        eligibleRows);
-            } catch (IOException e) {
-                throw new RuntimeException("Failed to evaluate composite global index query", e);
-            }
+            return evaluateQuery(query, eligibleRows);
         }
         if (eligibleRows == null) {
             return globalIndexEvaluator.evaluateWithContributingFields(predicate);
         }
         try (GlobalIndexEvaluator evaluator = createEvaluator(eligibleRows)) {
-            return evaluator.evaluateWithContributingFields(predicate, eligibleRows);
+            Optional<GlobalIndexEvaluator.Evaluation> evaluation =
+                    evaluator.evaluateWithContributingFields(predicate, eligibleRows);
+            if (evaluation.isPresent()) {
+                return evaluation;
+            }
+        }
+        // The eager union requires all readers to answer. A second look at the metadata can
+        // identify an alternative index whose coverage makes the declined Bitmap redundant.
+        return bitmapBudgetFallback(predicate)
+                .flatMap(alternative -> evaluateQuery(alternative, eligibleRows));
+    }
+
+    Optional<GlobalIndexQuery> bitmapBudgetFallback(Predicate predicate) {
+        if (predicate == null
+                || indexFiles.stream()
+                        .noneMatch(
+                                file ->
+                                        BitmapGlobalIndexerFactory.IDENTIFIER.equals(
+                                                file.indexType()))) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(
+                        GlobalIndexQuery.create(
+                                rowType, predicate, indexFiles, indexPathFactory, options))
+                .filter(GlobalIndexQuery::hasBitmapBudgetFallback);
+    }
+
+    private Optional<GlobalIndexEvaluator.Evaluation> evaluateQuery(
+            GlobalIndexQuery query, @Nullable RoaringNavigableMap64 eligibleRows) {
+        try {
+            return query.evaluateWithCoverage(
+                    fileIO,
+                    options,
+                    Range.sortAndMergeOverlap(
+                            indexFiles.stream()
+                                    .map(file -> file.globalIndexMeta().rowRange())
+                                    .collect(Collectors.toList()),
+                            true),
+                    eligibleRows);
+        } catch (IOException e) {
+            throw new RuntimeException("Failed to evaluate global index query", e);
         }
     }
 

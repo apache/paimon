@@ -42,13 +42,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /** Base reader for sorted global index files with manifest-level min/max pruning. */
 public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         implements GlobalIndexReader {
 
-    private final SortedFileMetaSelector fileSelector;
+    private final SortedFileIndexPlanner fileSelector;
     private final List<GlobalIndexIOMeta> files;
     private final Map<Path, R> readerCache;
     private final ExecutorService executor;
@@ -357,6 +358,11 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
     protected CompletableFuture<Optional<GlobalIndexResult>> visitAllFiles(
             Function<R, Optional<GlobalIndexResult>> visitor) {
         return visitSelectedFiles(Optional.of(files), visitor);
+    }
+
+    protected Optional<List<GlobalIndexIOMeta>> selectContainsFiles(
+            FieldRef fieldRef, List<Object> literals, Predicate<GlobalIndexIOMeta> inScope) {
+        return fileSelector.selectContainsFiles(fieldRef, literals, inScope);
     }
 
     private R getOrCreateReader(GlobalIndexIOMeta meta) {

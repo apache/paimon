@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.PrimitiveIterator;
 
 /**
  * A complete data split paired with an index query to execute when the reader opens the split.
@@ -55,6 +56,10 @@ public class IndexQuerySplit implements Split {
 
     /** Binary serialization format version. */
     private static final int VERSION = 1;
+
+    // The v1 options map lets older readers restore the split and use their original budgets.
+    private static final String BITMAP_BUDGET_DECISIONS =
+            "internal.index-query.bitmap-budget-decisions";
 
     /** Keeps the snapshot ID, complete column-merge file groups and deletion metadata. */
     private DataSplit dataSplit;
@@ -81,6 +86,7 @@ public class IndexQuerySplit implements Split {
         this.dataSplit = dataSplit;
         this.indexQuery = indexQuery;
         this.indexOptions = new HashMap<>(indexOptions);
+        this.indexOptions.remove(BITMAP_BUDGET_DECISIONS);
         this.unindexedRanges = new ArrayList<>(unindexedRanges);
     }
 
@@ -121,10 +127,17 @@ public class IndexQuerySplit implements Split {
         out.writeInt(VERSION);
         dataSplit.serialize(out);
         indexQuery.serialize(out);
-        out.writeInt(indexOptions.size());
+        boolean hasBudgetDecisions = indexQuery.hasBitmapBudgetFallback();
+        out.writeInt(indexOptions.size() + (hasBudgetDecisions ? 1 : 0));
         for (Map.Entry<String, String> entry : indexOptions.entrySet()) {
             GlobalIndexQuery.writeString(out, entry.getKey());
             GlobalIndexQuery.writeString(out, entry.getValue());
+        }
+        if (hasBudgetDecisions) {
+            StringBuilder decisions = new StringBuilder();
+            indexQuery.appendBitmapBudgetDecisions(decisions);
+            GlobalIndexQuery.writeString(out, BITMAP_BUDGET_DECISIONS);
+            GlobalIndexQuery.writeString(out, decisions.toString());
         }
         out.writeInt(unindexedRanges.size());
         for (Range range : unindexedRanges) {
@@ -144,6 +157,15 @@ public class IndexQuerySplit implements Split {
         int size = in.readInt();
         for (int i = 0; i < size; i++) {
             options.put(GlobalIndexQuery.readString(in), GlobalIndexQuery.readString(in));
+        }
+        String budgetDecisions = options.remove(BITMAP_BUDGET_DECISIONS);
+        if (budgetDecisions != null) {
+            PrimitiveIterator.OfInt decisions = budgetDecisions.chars().iterator();
+            query = query.withBitmapBudgetDecisions(decisions);
+            if (decisions.hasNext()) {
+                throw new IOException(
+                        "Unexpected extra Bitmap budget decisions in index query split");
+            }
         }
         List<Range> unindexed = new ArrayList<>();
         size = in.readInt();

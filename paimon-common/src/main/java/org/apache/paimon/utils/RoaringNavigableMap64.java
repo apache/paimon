@@ -273,8 +273,10 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
         } else if (last - first == other.getLongCardinality() - 1) {
             addInclusiveRange(first + offset, last + offset);
         } else {
+            // The range sampler may choose select for dense bitmaps. If it chose iteration,
+            // a long prefix must not switch the remaining sparse tail to repeated selects.
             other.forEachRange(
-                    true, (start, end) -> addInclusiveRange(start + offset, end + offset));
+                    false, (start, end) -> addInclusiveRange(start + offset, end + offset));
         }
     }
 

@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex.bitmap;
 
+import org.apache.paimon.globalindex.ContainsRefiningGlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -26,7 +27,9 @@ import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.SortedFileGlobalIndexReader;
 import org.apache.paimon.globalindex.UnionGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
+import org.apache.paimon.predicate.Contains;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
@@ -42,7 +45,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
 
 /** Reader for bitmap global index files. */
-public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<BitmapIndexReader> {
+public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<BitmapIndexReader>
+        implements ContainsRefiningGlobalIndexReader {
 
     private final GlobalIndexFileReader fileReader;
     private final KeySerializer keySerializer;
@@ -122,6 +126,46 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
     }
 
     @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsCandidates(
+            FieldRef fieldRef, List<Object> literals, @Nullable GlobalIndexResult candidates) {
+        // Bitmap dictionaries produce exact matches, so scan them only in the exact phase.
+        return CompletableFuture.completedFuture(Optional.empty());
+    }
+
+    @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitContainsConjunction(
+            FieldRef fieldRef, List<Object> literals, @Nullable GlobalIndexResult candidates) {
+        if (candidates != null && candidates.results().isEmpty()) {
+            return CompletableFuture.completedFuture(Optional.of(GlobalIndexResult.createEmpty()));
+        }
+        DataType type = fieldRef.type();
+        return visitSelectedFiles(
+                        selectContainsFiles(
+                                fieldRef, literals, file -> intersectsCandidates(file, candidates)),
+                        reader -> createResult(reader.like(key -> matchesAll(type, key, literals))))
+                .thenApply(result -> candidates == null ? result : result.map(candidates::and));
+    }
+
+    private static boolean matchesAll(DataType type, Object key, List<Object> literals) {
+        for (Object literal : literals) {
+            if (!Contains.INSTANCE.test(type, key, literal)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean intersectsCandidates(
+            GlobalIndexIOMeta file, @Nullable GlobalIndexResult candidates) {
+        if (!(file instanceof ShardFile) || candidates == null) {
+            return true;
+        }
+        Range range = ((ShardFile) file).range;
+        return candidates.results().contains(range.to)
+                || candidates.results().intersects(range.from, range.to);
+    }
+
+    @Override
     protected RoaringNavigableMap64 coveredRows() {
         return coverage == null
                 ? super.coveredRows()
@@ -141,7 +185,7 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
             if (!current.isPresent()) {
                 return Optional.empty();
             }
-            long offset = ((ShardFile) selected.get(i)).offset;
+            long offset = ((ShardFile) selected.get(i)).range.from;
             merged.orWithOffset(current.get().results(), offset);
         }
         return Optional.of(GlobalIndexResult.create(merged));
@@ -159,32 +203,32 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
         List<GlobalIndexIOMeta> files = new ArrayList<>();
         shards.forEach(
                 (range, shardFiles) ->
-                        shardFiles.forEach(file -> files.add(new ShardFile(file, range.from))));
+                        shardFiles.forEach(file -> files.add(new ShardFile(file, range))));
         return files;
     }
 
     private static final class ShardFile extends GlobalIndexIOMeta {
         private final GlobalIndexIOMeta original;
-        private final long offset;
+        private final Range range;
 
-        private ShardFile(GlobalIndexIOMeta original, long offset) {
+        private ShardFile(GlobalIndexIOMeta original, Range range) {
             super(
                     original.filePath(),
                     original.fileSize(),
                     original.rowCount(),
                     original.metadata());
             this.original = original;
-            this.offset = offset;
+            this.range = range;
         }
 
         @Override
         public boolean equals(Object other) {
-            return super.equals(other) && offset == ((ShardFile) other).offset;
+            return super.equals(other) && range.equals(((ShardFile) other).range);
         }
 
         @Override
         public int hashCode() {
-            return 31 * super.hashCode() + Long.hashCode(offset);
+            return 31 * super.hashCode() + range.hashCode();
         }
     }
 

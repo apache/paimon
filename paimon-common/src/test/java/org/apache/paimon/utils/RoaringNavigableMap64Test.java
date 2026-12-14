@@ -62,6 +62,33 @@ public class RoaringNavigableMap64Test {
     }
 
     @Test
+    void testOrWithOffsetDoesNotUseRepeatedSelectOnSparseTail() throws Exception {
+        AtomicInteger selects = new AtomicInteger();
+        Roaring64NavigableMap source =
+                new Roaring64NavigableMap() {
+                    @Override
+                    public long select(long index) {
+                        selects.incrementAndGet();
+                        return super.select(index);
+                    }
+                };
+        source.addRange(0, 5_000);
+        RoaringNavigableMap64 expected = new RoaringNavigableMap64();
+        long offset = 100_000;
+        expected.addRange(new Range(offset, offset + 4_999));
+        for (long rowId = 5_001; rowId < 100_000; rowId += 2) {
+            source.add(rowId);
+            expected.add(rowId + offset);
+        }
+
+        RoaringNavigableMap64 shifted = new RoaringNavigableMap64();
+        shifted.orWithOffset(wrap(source), offset);
+        assertThat(shifted).isEqualTo(expected);
+        // The initial density sample may call select, but visiting the sparse tail must not.
+        assertThat(selects.get()).isLessThan(16);
+    }
+
+    @Test
     public void testIntersectsHalfOpenRange() {
         RoaringNavigableMap64 bitmap = new RoaringNavigableMap64();
         bitmap.add(2);

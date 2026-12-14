@@ -78,6 +78,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Stream;
 
+import static org.apache.paimon.utils.SerializationUtils.deserializedBytes;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -134,15 +135,32 @@ class GlobalIndexQueryTest {
         for (Range range : indexedRanges) {
             List<Range> splitRanges = Collections.singletonList(range);
             GlobalIndexQuery splitQuery = query.forRanges(splitRanges);
-            DataOutputSerializer out = new DataOutputSerializer(256);
-            splitQuery.serialize(out);
-            GlobalIndexQuery restored =
-                    GlobalIndexQuery.deserialize(new DataInputDeserializer(out.getCopyOfBuffer()));
-            assertThat(restored).isEqualTo(splitQuery);
-            assertThat(restored.indexedRanges()).containsExactly(range);
-            assertThat(restored.evaluateCandidates(fileIO, options, splitRanges)).isEmpty();
+            assertThat(splitQuery.indexedRanges()).containsExactly(range);
+            assertThat(splitQuery.evaluateCandidates(fileIO, options, splitRanges)).isEmpty();
         }
+        List<Range> firstShard = Collections.singletonList(indexedRanges.get(0));
+        IndexQuerySplit firstSplit =
+                new IndexQuerySplit(
+                        dataSplit(),
+                        query.forRanges(firstShard),
+                        options.toMap(),
+                        Collections.emptyList());
+        IndexQuerySplit restoredSplit =
+                (IndexQuerySplit)
+                        SplitSerializer.deserialize(SplitSerializer.serialize(firstSplit));
+        assertThat(restoredSplit.evaluate(fileIO).rowRanges())
+                .containsExactlyElementsOf(firstShard);
         verifyNoInteractions(fileIO);
+        GlobalIndexQuery mixedBudget =
+                GlobalIndexQuery.create(
+                        rowType,
+                        PredicateBuilder.or(
+                                contains, builder.equal(0, BinaryString.fromString("Alpha"))),
+                        files,
+                        paths,
+                        options);
+        assertThat(mixedBudget.hasBitmapBudgetFallback()).isTrue();
+        assertV1CheckpointRestore(mixedBudget);
         assertThat(
                         GlobalIndexQuery.create(
                                 rowType,
@@ -171,6 +189,85 @@ class GlobalIndexQueryTest {
                 BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE,
                 MemorySize.ofBytes(400));
         assertThat(GlobalIndexQuery.create(rowType, contains, files, paths, options)).isNotNull();
+    }
+
+    private void assertV1CheckpointRestore(GlobalIndexQuery query) throws IOException {
+        DataSplit data = dataSplit();
+        IndexQuerySplit split =
+                new IndexQuerySplit(data, query, Collections.emptyMap(), Collections.emptyList());
+        DataOutputSerializer out = new DataOutputSerializer(256);
+        split.serialize(out);
+        byte[] checkpoint = out.getCopyOfBuffer();
+        assertThat(IndexQuerySplit.deserialize(new DataInputDeserializer(checkpoint)))
+                .isEqualTo(split);
+
+        // Decode the v1 structure used before Bitmap decisions were introduced. An old reader
+        // accepts only the three query tags and treats options as an opaque string map.
+        DataInputDeserializer oldReader = new DataInputDeserializer(checkpoint);
+        assertThat(oldReader.readInt()).isEqualTo(1);
+        assertThat(DataSplit.deserialize(oldReader)).isEqualTo(data);
+        int queryStart = oldReader.getPosition();
+        readLegacyQuery(oldReader);
+        int optionsStart = oldReader.getPosition();
+        assertThat(oldReader.readInt()).isEqualTo(1);
+        assertThat(GlobalIndexQuery.readString(oldReader))
+                .isEqualTo("internal.index-query.bitmap-budget-decisions");
+        assertThat(GlobalIndexQuery.readString(oldReader)).isEqualTo("10");
+        assertThat(oldReader.readInt()).isZero();
+        assertThat(oldReader.available()).isZero();
+
+        // A checkpoint written before the upgrade has the same query payload and no decision.
+        DataOutputSerializer legacyCheckpoint = new DataOutputSerializer(256);
+        legacyCheckpoint.write(checkpoint, 0, optionsStart);
+        legacyCheckpoint.writeInt(0);
+        legacyCheckpoint.writeInt(0);
+        GlobalIndexQuery legacyQuery =
+                GlobalIndexQuery.deserialize(
+                        new DataInputDeserializer(
+                                Arrays.copyOfRange(checkpoint, queryStart, optionsStart)));
+        assertThat(legacyQuery.hasBitmapBudgetFallback()).isFalse();
+        assertThat(
+                        IndexQuerySplit.deserialize(
+                                new DataInputDeserializer(legacyCheckpoint.getCopyOfBuffer())))
+                .isEqualTo(
+                        new IndexQuerySplit(
+                                data,
+                                legacyQuery,
+                                Collections.emptyMap(),
+                                Collections.emptyList()));
+    }
+
+    private static void readLegacyQuery(DataInputDeserializer in) throws IOException {
+        int tag = in.readByte();
+        if (tag != 0) {
+            assertThat(tag).isIn(1, 2);
+            int children = in.readInt();
+            for (int i = 0; i < children; i++) {
+                readLegacyQuery(in);
+            }
+            return;
+        }
+        deserializedBytes(in);
+        int groups = in.readInt();
+        for (int i = 0; i < groups; i++) {
+            GlobalIndexQuery.readString(in);
+            GlobalIndexQuery.readString(in);
+            int extraFields = in.readInt();
+            for (int j = 0; j < extraFields; j++) {
+                GlobalIndexQuery.readString(in);
+            }
+            in.readLong();
+            in.readLong();
+            int files = in.readInt();
+            for (int j = 0; j < files; j++) {
+                GlobalIndexQuery.readString(in);
+                in.readLong();
+                in.readLong();
+                if (in.readBoolean()) {
+                    deserializedBytes(in);
+                }
+            }
+        }
     }
 
     @Test
