@@ -27,14 +27,13 @@ import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.operation.FileStoreWrite;
 import org.apache.paimon.options.ExpireConfig;
-import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
@@ -482,7 +481,7 @@ class PrimaryKeySortedIndexReadTest extends TableTestBase {
         write(table, ioManager, GenericRow.of(1, 10, tag), GenericRow.of(2, 20, tag));
         write(table, ioManager, GenericRow.of(3, 10, tag));
         compact(table, BinaryRow.EMPTY_ROW, 0, ioManager, true);
-        CacheManager cache = new CacheManager(MemorySize.ofMebiBytes(8), 0.1);
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 8 << 20);
         table.setGlobalIndexCache(cache);
 
         Predicate predicate = new PredicateBuilder(table.rowType()).equal(1, 10);
@@ -490,7 +489,8 @@ class PrimaryKeySortedIndexReadTest extends TableTestBase {
                 .isNotEmpty()
                 .allMatch(IndexedSplit.class::isInstance);
         // the readers are closed after planning; their blocks stay for the next scan
-        assertThat(cache.indexCache().asMap()).isNotEmpty();
+        assertThat(cache.metadata().retainedBytes()).isPositive();
+        assertThat(cache.content().retainedBytes()).isPositive();
     }
 
     @ParameterizedTest(name = "compaction committed before checkpoint: {0}")

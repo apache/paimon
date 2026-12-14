@@ -18,14 +18,14 @@
 
 package org.apache.paimon.globalindex.fmindex;
 
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
+import org.apache.paimon.io.cache.FileReadCache;
 
 import javax.annotation.Nullable;
 
 import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 
@@ -43,56 +43,49 @@ final class FMIndexReadContext {
     private static final long MIN_LOCATE_CACHE_BYTES =
             QUAD_BLOCK_WORD_BYTES + QUAD_BLOCK_PREFIX_BYTES;
 
-    private final long cacheBudget;
+    final GlobalIndexCache cache;
     private final Semaphore fileReadPermits = new Semaphore(DEFAULT_MAX_CONCURRENT_FILE_READS);
-    private final LinkedHashMap<BlockKey, CacheEntry> cache = new LinkedHashMap<>(32, 0.75f, true);
-    private long cachedBytes;
 
-    FMIndexReadContext(long cacheBudget) {
-        this.cacheBudget = cacheBudget;
+    FMIndexReadContext(GlobalIndexCache cache) {
+        this.cache = cache;
     }
 
     int effectiveDemandPageSize(int configuredPageSize) {
-        return (int) Math.min(configuredPageSize, Math.min(cacheBudget, Integer.MAX_VALUE));
+        return (int) Math.min(configuredPageSize, cache.content().maxBytes());
     }
 
-    boolean supportsLocate() {
-        return cacheBudget >= MIN_LOCATE_CACHE_BYTES;
+    boolean supportsLocate(GlobalIndexIOMeta file) {
+        return cache.content().maxBytes()
+                >= MIN_LOCATE_CACHE_BYTES + FileReadCache.Key.overhead(file.filePath());
     }
 
-    synchronized boolean contains(
-            GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<?> type) {
-        return cache.containsKey(new BlockKey(file, block, type));
+    private static <T> FileReadCache.Key<T> key(
+            GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<T> type) {
+        return new FileReadCache.Key<>(
+                file.filePath(),
+                file.fileSize(),
+                type,
+                block.offset,
+                block.storedLength,
+                block.checksum);
+    }
+
+    boolean contains(GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<?> type) {
+        return cache.content().contains(key(file, block, type));
     }
 
     @Nullable
-    synchronized <T> T get(GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<T> type) {
-        CacheEntry entry = cache.get(new BlockKey(file, block, type));
-        return entry == null ? null : type.cast(entry.value);
+    <T> T get(GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<T> type) {
+        return cache.content().get(key(file, block, type));
     }
 
-    synchronized void put(
+    <T> void put(
             GlobalIndexIOMeta file,
             FMIndexFile.BlockInfo block,
-            Class<?> type,
-            Object value,
+            Class<T> type,
+            T value,
             int retainedBytes) {
-        if (retainedBytes > cacheBudget) {
-            return;
-        }
-        BlockKey key = new BlockKey(file, block, type);
-        CacheEntry previous = cache.put(key, new CacheEntry(value, retainedBytes));
-        if (previous != null) {
-            cachedBytes -= previous.retainedBytes;
-            previous.value = null;
-        }
-        cachedBytes += retainedBytes;
-        while (cachedBytes > cacheBudget) {
-            Map.Entry<BlockKey, CacheEntry> eldest = cache.entrySet().iterator().next();
-            cachedBytes -= eldest.getValue().retainedBytes;
-            eldest.getValue().value = null;
-            cache.remove(eldest.getKey());
-        }
+        cache.content().put(key(file, block, type), value, retainedBytes);
     }
 
     <T> T withFileReadPermit(Supplier<T> supplier) {
@@ -114,7 +107,8 @@ final class FMIndexReadContext {
     /** Reuse rank blocks during a locate without locking the LRU on every LF step. */
     final class LocateBlocks {
         private final GlobalIndexIOMeta file;
-        private final Map<FMIndexFile.BlockInfo, CacheEntry> seen = new IdentityHashMap<>();
+        private final Map<FMIndexFile.BlockInfo, FileReadCache.Entry> seen =
+                new IdentityHashMap<>();
 
         LocateBlocks(GlobalIndexIOMeta file) {
             this.file = file;
@@ -122,76 +116,17 @@ final class FMIndexReadContext {
 
         @Nullable
         <T> T get(FMIndexFile.BlockInfo block, Class<T> type) {
-            CacheEntry entry = seen.get(block);
-            Object value = entry == null ? null : entry.value;
+            FileReadCache.Entry entry = seen.get(block);
+            Object value = entry == null ? null : entry.value();
             if (value == null) {
-                synchronized (FMIndexReadContext.this) {
-                    entry = cache.get(new BlockKey(file, block, type));
-                    if (entry == null) {
-                        return null;
-                    }
-                    seen.put(block, entry);
-                    value = entry.value;
+                entry = cache.content().entry(key(file, block, type));
+                if (entry == null) {
+                    return null;
                 }
+                seen.put(block, entry);
+                value = entry.value();
             }
             return type.cast(value);
-        }
-    }
-
-    private static final class CacheEntry {
-        // Eviction releases the block even when a locate still holds this entry.
-        @Nullable private volatile Object value;
-        private final int retainedBytes;
-
-        private CacheEntry(Object value, int retainedBytes) {
-            this.value = value;
-            this.retainedBytes = retainedBytes;
-        }
-    }
-
-    private static final class BlockKey {
-        private final GlobalIndexIOMeta file;
-        private final long offset;
-        private final int storedLength;
-        private final int uncompressedLength;
-        private final int compressionId;
-        private final int checksum;
-        private final Class<?> type;
-
-        private BlockKey(GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<?> type) {
-            this.file = file;
-            this.offset = block.offset;
-            this.storedLength = block.storedLength;
-            this.uncompressedLength = block.uncompressedLength;
-            this.compressionId = block.compressionId;
-            this.checksum = block.checksum;
-            this.type = type;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (!(o instanceof BlockKey)) {
-                return false;
-            }
-            BlockKey that = (BlockKey) o;
-            return offset == that.offset
-                    && storedLength == that.storedLength
-                    && uncompressedLength == that.uncompressedLength
-                    && compressionId == that.compressionId
-                    && checksum == that.checksum
-                    && Objects.equals(file, that.file)
-                    && Objects.equals(type, that.type);
-        }
-
-        @Override
-        public int hashCode() {
-            // GlobalIndexIOMeta.hashCode scans the full manifest. Keep the full equality check
-            // for collisions, but use only cheap fields on the lookup path.
-            int hash = 31 * Objects.hashCode(file.filePath()) + Long.hashCode(offset);
-            return 31 * hash + checksum;
         }
     }
 }

@@ -18,11 +18,14 @@
 
 package org.apache.paimon.globalindex.bitmap;
 
+import org.apache.paimon.fs.LazySeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.LazyField;
@@ -35,10 +38,8 @@ import java.io.IOException;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 
 /** Reader for one bitmap global index file. */
@@ -47,39 +48,34 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
     private final SeekableInputStream input;
     private final KeySerializer keySerializer;
     private final Comparator<Object> comparator;
-    private final LazyField<RoaringNavigableMap64> nullRows;
-    private final LazyField<RoaringNavigableMap64> nonNullRows;
+    private final GlobalIndexCache cache;
+    private final GlobalIndexIOMeta meta;
+    private final BitmapGlobalIndexFormat.Footer footer;
     private final LazyField<List<BitmapGlobalIndexFormat.DictionaryBlockMeta>> dictionaryBlocks;
-    private final Map<
-                    BitmapGlobalIndexFormat.DictionaryBlockMeta,
-                    BitmapGlobalIndexFormat.DictionaryBlock>
-            dictionaryBlockCache;
 
     BitmapIndexReader(
-            KeySerializer keySerializer, GlobalIndexFileReader fileReader, GlobalIndexIOMeta meta)
+            KeySerializer keySerializer,
+            GlobalIndexFileReader fileReader,
+            GlobalIndexIOMeta meta,
+            @Nullable GlobalIndexCache cache)
             throws IOException {
         this.keySerializer = keySerializer;
         this.comparator = keySerializer.createComparator();
-        this.dictionaryBlockCache = new ConcurrentHashMap<>();
-        this.input = fileReader.getInputStream(meta);
+        this.cache = cache == null ? new GlobalIndexCache(0, 0) : cache;
+        this.meta = meta;
+        this.input = new LazySeekableInputStream(() -> fileReader.getInputStream(meta));
         try {
-            BitmapGlobalIndexFormat.Footer footer =
-                    BitmapGlobalIndexFormat.readFooter(this, meta.fileSize());
-            this.nullRows =
-                    new LazyField<>(
-                            () ->
-                                    BitmapGlobalIndexFormat.readBitmapUnchecked(
-                                            this, footer.nullRowsBlock));
-            this.nonNullRows =
-                    new LazyField<>(
-                            () ->
-                                    BitmapGlobalIndexFormat.readBitmapUnchecked(
-                                            this, footer.nonNullRowsBlock));
-            this.dictionaryBlocks =
-                    new LazyField<>(
-                            () ->
-                                    BitmapGlobalIndexFormat.readIndexBlockUnchecked(
-                                            this, footer.indexBlock));
+            this.footer =
+                    this.cache
+                            .metadata()
+                            .getOrLoad(
+                                    new FileReadCache.Key<>(
+                                            meta.filePath(),
+                                            meta.fileSize(),
+                                            BitmapGlobalIndexFormat.Footer.class),
+                                    () -> BitmapGlobalIndexFormat.readFooter(this, meta.fileSize()),
+                                    ignored -> 128L);
+            this.dictionaryBlocks = new LazyField<>(this::readDictionaryIndex);
         } catch (IOException | RuntimeException e) {
             IOUtils.closeQuietly(input);
             throw e;
@@ -178,11 +174,11 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
     }
 
     private RoaringNavigableMap64 isNull() {
-        return copy(nullRows.get());
+        return copy(readBitmap(footer.nullRowsBlock));
     }
 
     private RoaringNavigableMap64 isNotNull() {
-        return copy(nonNullRows.get());
+        return copy(readBitmap(footer.nonNullRowsBlock));
     }
 
     private RoaringNavigableMap64 equal(Object literal) {
@@ -195,7 +191,8 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
             return new RoaringNavigableMap64();
         }
 
-        return readBitmap(bitmapBlock);
+        // Results are mutable. The cache owns the original bitmap.
+        return copy(readBitmap(bitmapBlock));
     }
 
     private RoaringNavigableMap64 in(List<Object> literals) {
@@ -391,7 +388,11 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
 
     private RoaringNavigableMap64 readBitmap(BitmapGlobalIndexFormat.BlockInfo bitmapBlock) {
         try {
-            return BitmapGlobalIndexFormat.readBitmap(this, bitmapBlock);
+            return cache.content()
+                    .getOrLoad(
+                            key(bitmapBlock, RoaringNavigableMap64.class),
+                            () -> BitmapGlobalIndexFormat.readBitmap(this, bitmapBlock),
+                            RoaringNavigableMap64::retainedSizeInBytes);
         } catch (IOException e) {
             throw new RuntimeException("Failed to read bitmap global index block.", e);
         }
@@ -432,15 +433,51 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
         return high;
     }
 
-    private BitmapGlobalIndexFormat.DictionaryBlock dictionaryBlock(
-            BitmapGlobalIndexFormat.DictionaryBlockMeta blockMeta) {
-        return dictionaryBlockCache.computeIfAbsent(blockMeta, this::readDictionaryBlock);
+    private <T> FileReadCache.Key<T> key(BitmapGlobalIndexFormat.BlockInfo block, Class<T> type) {
+        return new FileReadCache.Key<>(
+                meta.filePath(), meta.fileSize(), type, block.offset, block.length, 0);
     }
 
-    private BitmapGlobalIndexFormat.DictionaryBlock readDictionaryBlock(
+    private List<BitmapGlobalIndexFormat.DictionaryBlockMeta> readDictionaryIndex() {
+        try {
+            return cache.metadata()
+                    .getOrLoad(
+                            key(footer.indexBlock, DictionaryIndex.class),
+                            () ->
+                                    new DictionaryIndex(
+                                            BitmapGlobalIndexFormat.readIndexBlock(
+                                                    this, footer.indexBlock)),
+                            DictionaryIndex::retainedSizeInBytes)
+                    .blocks;
+        } catch (IOException e) {
+            throw new RuntimeException("Failed to read bitmap dictionary block index.", e);
+        }
+    }
+
+    private static final class DictionaryIndex {
+        private final List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks;
+
+        private DictionaryIndex(List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks) {
+            this.blocks = blocks;
+        }
+
+        private long retainedSizeInBytes() {
+            long size = 48;
+            for (BitmapGlobalIndexFormat.DictionaryBlockMeta block : blocks) {
+                size += 80L + block.firstKey.bytes().length;
+            }
+            return size;
+        }
+    }
+
+    private BitmapGlobalIndexFormat.DictionaryBlock dictionaryBlock(
             BitmapGlobalIndexFormat.DictionaryBlockMeta blockMeta) {
         try {
-            return BitmapGlobalIndexFormat.readDictionaryBlock(this, blockMeta);
+            return cache.content()
+                    .getOrLoad(
+                            key(blockMeta, BitmapGlobalIndexFormat.DictionaryBlock.class),
+                            () -> BitmapGlobalIndexFormat.readDictionaryBlock(this, blockMeta),
+                            BitmapGlobalIndexFormat.DictionaryBlock::retainedSizeInBytes);
         } catch (IOException e) {
             throw new RuntimeException("Failed to read bitmap dictionary block.", e);
         }

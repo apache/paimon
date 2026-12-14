@@ -18,12 +18,16 @@
 
 package org.apache.paimon.globalindex.bitmap;
 
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.SortedFileGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
+import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.List;
@@ -36,6 +40,7 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
 
     private final GlobalIndexFileReader fileReader;
     private final KeySerializer keySerializer;
+    private final GlobalIndexCache cache;
 
     LazyFilteredBitmapReader(
             GlobalIndexFileReader fileReader,
@@ -43,10 +48,19 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
             KeySerializer keySerializer,
             long fallbackScanMaxSize,
             long totalRowCount,
-            ExecutorService executor) {
+            ExecutorService executor,
+            @Nullable GlobalIndexCache sharedCache) {
         super(files, keySerializer, fallbackScanMaxSize, totalRowCount, executor);
         this.fileReader = fileReader;
         this.keySerializer = keySerializer;
+        this.cache =
+                sharedCache == null
+                        ? new GlobalIndexCache(
+                                0,
+                                CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE
+                                        .defaultValue()
+                                        .getBytes())
+                        : sharedCache;
     }
 
     @Override
@@ -128,7 +142,7 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
     @Override
     protected BitmapIndexReader openReader(GlobalIndexIOMeta meta) {
         try {
-            return new BitmapIndexReader(keySerializer, fileReader, meta);
+            return new BitmapIndexReader(keySerializer, fileReader, meta, cache);
         } catch (IOException e) {
             throw new RuntimeException(
                     "Can't create bitmap index reader for " + meta.filePath(), e);

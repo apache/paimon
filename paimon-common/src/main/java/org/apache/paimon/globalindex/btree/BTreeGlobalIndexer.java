@@ -21,6 +21,7 @@ package org.apache.paimon.globalindex.btree;
 import org.apache.paimon.compression.BlockCompressionFactory;
 import org.apache.paimon.compression.CompressOptions;
 import org.apache.paimon.globalindex.CompositeKeySerializer;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -151,14 +152,14 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor,
-            @Nullable CacheManager sharedCache) {
+            @Nullable GlobalIndexCache sharedCache) {
         return new LazyFilteredBTreeReader(
                 files,
                 fields,
                 keySerializer,
                 fileReader,
-                sharedCache == null ? cacheManager.get() : sharedCache,
-                sharedCache != null,
+                sharedCache == null ? cacheManager.get() : null,
+                sharedCache,
                 fallbackScanMaxSize,
                 totalRowCount,
                 rowRanges,

@@ -25,6 +25,7 @@ import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -120,18 +121,15 @@ public class LazyFilteredBitmapIndexReaderTest {
                         PredicateBuilder.and(builder.equal(0, str("red")), builder.isNull(1)),
                         builder.isNotNull(1));
         AtomicInteger opens = new AtomicInteger();
+        GlobalIndexFileReader countingReader =
+                file -> {
+                    opens.incrementAndGet();
+                    return fileReader.getInputStream(file);
+                };
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
         IOFunction<Integer, RoaringNavigableMap64> filter =
                 CentroidBitmapIndex.filter(
-                        file -> {
-                            opens.incrementAndGet();
-                            return fileReader.getInputStream(file);
-                        },
-                        bitmaps,
-                        fields,
-                        fields,
-                        predicate,
-                        rangeSize,
-                        3);
+                        countingReader, bitmaps, fields, fields, predicate, rangeSize, 3, cache);
         assertThat(opens).hasValue(0);
         RoaringNavigableMap64 matched = filter.apply(2);
         assertThat(matched).containsExactly(0L, 90_000L);
@@ -139,6 +137,12 @@ public class LazyFilteredBitmapIndexReaderTest {
         assertThat(filter.apply(1)).isEmpty();
         matched.clear();
         assertThat(filter.apply(2)).containsExactly(0L, 90_000L);
+        assertThat(opens).hasValue(2);
+
+        IOFunction<Integer, RoaringNavigableMap64> nextScan =
+                CentroidBitmapIndex.filter(
+                        countingReader, bitmaps, fields, fields, predicate, rangeSize, 3, cache);
+        assertThat(nextScan.apply(2)).containsExactly(0L, 90_000L);
         assertThat(opens).hasValue(2);
     }
 
@@ -162,6 +166,36 @@ public class LazyFilteredBitmapIndexReaderTest {
                 };
         fileReader = meta -> fileIO.newInputStream(meta.filePath());
         globalIndexer = new BitmapGlobalIndexer(dataField, new Options());
+    }
+
+    @Test
+    void testCacheAcrossScansDoesNotExposeMutableBitmaps() throws Exception {
+        disableFallbackScan();
+        GlobalIndexIOMeta meta =
+                writeData(
+                        Arrays.asList(
+                                Pair.of(str("A"), 0L), Pair.of(null, 1L), Pair.of(str("B"), 2L)));
+        CountingGlobalIndexFileReader files = new CountingGlobalIndexFileReader();
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
+        for (int scan = 0; scan < 2; scan++) {
+            try (GlobalIndexReader reader =
+                    globalIndexer.createReader(
+                            files,
+                            Collections.singletonList(meta),
+                            3,
+                            null,
+                            newDirectExecutorService(),
+                            cache)) {
+                Optional<GlobalIndexResult> result = reader.visitEqual(fieldRef, str("A")).join();
+                assertRows(result, 0L);
+                result.get().results().clear();
+                assertRows(reader.visitIsNull(fieldRef).join(), 1L);
+                assertRows(reader.visitNotEqual(fieldRef, str("A")).join(), 2L);
+            }
+        }
+        assertThat(files.openCount()).isOne();
+        assertThat(cache.metadata().retainedBytes()).isPositive();
+        assertThat(cache.content().retainedBytes()).isPositive();
     }
 
     @Test

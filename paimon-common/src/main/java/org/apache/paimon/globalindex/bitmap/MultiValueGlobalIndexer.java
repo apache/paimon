@@ -23,6 +23,7 @@ import org.apache.paimon.compression.BlockCompressionFactory;
 import org.apache.paimon.compression.CompressOptions;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -121,12 +122,23 @@ public class MultiValueGlobalIndexer implements SortedGlobalIndexer {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
+        return createReader(fileReader, files, totalRowCount, rowRanges, executor, null);
+    }
+
+    @Override
+    public GlobalIndexReader createReader(
+            GlobalIndexFileReader fileReader,
+            List<GlobalIndexIOMeta> files,
+            long totalRowCount,
+            @Nullable List<Range> rowRanges,
+            ExecutorService executor,
+            @Nullable GlobalIndexCache sharedCache) {
         if (indexedChildFieldIds != null) {
             throw new UnsupportedOperationException(
                     "Reading ARRAY<ROW> multivalue indexes is not supported yet.");
         }
         return new MultiValueBitmapIndexReader(
-                fileReader, files, keySerializer, totalRowCount, executor);
+                fileReader, files, keySerializer, totalRowCount, executor, sharedCache);
     }
 
     /** Resolves the column selector for schema validation and index builds. */

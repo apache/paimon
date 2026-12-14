@@ -23,6 +23,7 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.VectoredReadable;
 import org.apache.paimon.io.cache.CacheKey;
 import org.apache.paimon.io.cache.CacheManager;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.utils.IOUtils;
@@ -38,7 +39,10 @@ public class BlockCache implements Closeable {
 
     private final Path filePath;
     private final SeekableInputStream input;
-    private final CacheManager cacheManager;
+    @Nullable private final CacheManager cacheManager;
+    @Nullable private final FileReadCache metadata;
+    @Nullable private final FileReadCache content;
+    private final long fileSize;
     private final boolean invalidateOnClose;
 
     public BlockCache(Path filePath, SeekableInputStream input, CacheManager cacheManager) {
@@ -58,9 +62,45 @@ public class BlockCache implements Closeable {
         this.input = input;
         this.cacheManager = cacheManager;
         this.invalidateOnClose = invalidateOnClose;
+        this.metadata = null;
+        this.content = null;
+        this.fileSize = -1;
     }
 
-    private byte[] readFrom(long offset, int length) throws IOException {
+    /** Catalog-owned caches for immutable index files. */
+    public BlockCache(
+            Path filePath,
+            long fileSize,
+            SeekableInputStream input,
+            FileReadCache metadata,
+            FileReadCache content) {
+        this.filePath = filePath;
+        this.fileSize = fileSize;
+        this.input = input;
+        this.metadata = metadata;
+        this.content = content;
+        this.cacheManager = null;
+        this.invalidateOnClose = false;
+    }
+
+    private FileReadCache.Key<MemorySlice> key(long position, int length) {
+        return new FileReadCache.Key<>(filePath, fileSize, MemorySlice.class, position, length, 0);
+    }
+
+    public boolean canCacheIndex(int length) {
+        return metadata == null
+                ? cacheManager.canFitPage(length, true)
+                : length <= metadata.maxBytes() - FileReadCache.Key.overhead(filePath);
+    }
+
+    public void invalidateIndexOnClose(long position, int length) {
+        if (invalidateOnClose) {
+            cacheManager.invalidPage(CacheKey.forPosition(filePath, position, length, true));
+        }
+    }
+
+    /** Read the original bytes when the caller caches a decoded object instead of a slice. */
+    public byte[] readFrom(long offset, int length) throws IOException {
         byte[] buffer = new byte[length];
         if (input instanceof VectoredReadable) {
             ((VectoredReadable) input).preadFully(offset, buffer, 0, length);
@@ -75,6 +115,14 @@ public class BlockCache implements Closeable {
 
     public MemorySegment getBlock(
             long position, int length, Function<byte[], byte[]> decompressFunc, boolean isIndex) {
+        if (metadata != null) {
+            return CacheManager.asSegment(
+                    getBlockSlice(
+                            position,
+                            length,
+                            b -> MemorySlice.wrap(decompressFunc.apply(b)),
+                            isIndex));
+        }
         CacheKey cacheKey = CacheKey.forPosition(filePath, position, length, isIndex);
 
         // Construct the capturing loader only on misses; hits use the shared cache directly.
@@ -93,6 +141,9 @@ public class BlockCache implements Closeable {
     /** Returns a decoded block if resident, without reading the file. */
     @Nullable
     public MemorySlice getBlockSliceIfPresent(long position, int length, boolean isIndex) {
+        if (metadata != null) {
+            return (isIndex ? metadata : content).get(key(position, length));
+        }
         return cacheManager.getPageSliceIfPresent(
                 CacheKey.forPosition(filePath, position, length, isIndex));
     }
@@ -102,6 +153,17 @@ public class BlockCache implements Closeable {
      */
     public MemorySlice getBlockSlice(
             long position, int length, Function<byte[], MemorySlice> decoder, boolean isIndex) {
+        if (metadata != null) {
+            try {
+                return (isIndex ? metadata : content)
+                        .getOrLoad(
+                                key(position, length),
+                                () -> decoder.apply(readFrom(position, length)),
+                                slice -> slice.segment().size());
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        }
         CacheKey cacheKey = CacheKey.forPosition(filePath, position, length, isIndex);
         MemorySlice cached = cacheManager.getPageSliceIfPresent(cacheKey);
         if (cached != null) {

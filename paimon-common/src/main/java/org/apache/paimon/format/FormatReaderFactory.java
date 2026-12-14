@@ -21,6 +21,7 @@ package org.apache.paimon.format;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
@@ -86,7 +87,7 @@ public interface FormatReaderFactory {
 
         /** Cache of file metadata already read for the same file, null when not shared. */
         @Nullable
-        default FileMetadataCache metadataCache() {
+        default FileReadCache metadataCache() {
             return null;
         }
     }

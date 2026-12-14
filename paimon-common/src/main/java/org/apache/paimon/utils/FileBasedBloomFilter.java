@@ -21,11 +21,10 @@ package org.apache.paimon.utils;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
-import org.apache.paimon.fs.VectoredReadable;
-import org.apache.paimon.io.cache.CacheKey;
-import org.apache.paimon.io.cache.CacheKey.PositionCacheKey;
 import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.memory.MemorySegment;
+import org.apache.paimon.memory.MemorySlice;
+import org.apache.paimon.sst.BlockCache;
 import org.apache.paimon.sst.BloomFilterHandle;
 
 import javax.annotation.Nullable;
@@ -38,12 +37,11 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 /** Util to apply a built bloom filter . */
 public class FileBasedBloomFilter implements Closeable {
 
-    private final SeekableInputStream input;
-    private final CacheManager cacheManager;
+    private final BlockCache cache;
     private final BloomFilter filter;
-    private final PositionCacheKey cacheKey;
+    private final long offset;
+    private final int length;
     private final boolean cacheable;
-    private final boolean invalidateOnClose;
 
     public FileBasedBloomFilter(
             SeekableInputStream input,
@@ -63,13 +61,21 @@ public class FileBasedBloomFilter implements Closeable {
             long readOffset,
             int readLength,
             boolean invalidateOnClose) {
-        this.input = input;
-        this.invalidateOnClose = invalidateOnClose;
-        this.cacheManager = cacheManager;
+        this(
+                new BlockCache(filePath, input, cacheManager, invalidateOnClose),
+                expectedEntries,
+                readOffset,
+                readLength);
+    }
+
+    private FileBasedBloomFilter(
+            BlockCache cache, long expectedEntries, long readOffset, int readLength) {
         checkArgument(expectedEntries >= 0);
+        this.cache = cache;
         this.filter = new BloomFilter(expectedEntries, readLength);
-        this.cacheKey = CacheKey.forPosition(filePath, readOffset, readLength, true);
-        this.cacheable = cacheManager.canFitPage(readLength, true);
+        this.offset = readOffset;
+        this.length = readLength;
+        this.cacheable = cache.canCacheIndex(length);
     }
 
     @Nullable
@@ -88,17 +94,18 @@ public class FileBasedBloomFilter implements Closeable {
             CacheManager cacheManager,
             @Nullable BloomFilterHandle bloomFilterHandle,
             boolean invalidateOnClose) {
-        if (bloomFilterHandle == null) {
-            return null;
-        }
-        return new FileBasedBloomFilter(
-                input,
-                filePath,
-                cacheManager,
-                bloomFilterHandle.expectedEntries(),
-                bloomFilterHandle.offset(),
-                bloomFilterHandle.size(),
-                invalidateOnClose);
+        return create(
+                new BlockCache(filePath, input, cacheManager, invalidateOnClose),
+                bloomFilterHandle);
+    }
+
+    @Nullable
+    public static FileBasedBloomFilter create(
+            BlockCache cache, @Nullable BloomFilterHandle handle) {
+        return handle == null
+                ? null
+                : new FileBasedBloomFilter(
+                        cache, handle.expectedEntries(), handle.offset(), handle.size());
     }
 
     /** Whether the complete filter fits the configured index cache budget. */
@@ -108,41 +115,24 @@ public class FileBasedBloomFilter implements Closeable {
 
     /** Whether the filter is currently resident; fitting the budget does not imply admission. */
     public boolean isCached() {
-        return cacheManager.contains(cacheKey);
+        return cache.getBlockSliceIfPresent(offset, length, true) != null;
     }
 
     /** Number of bytes needed to read the complete filter. */
     public int size() {
-        return cacheKey.length();
+        return length;
     }
 
     /** Tests a resident filter, or returns null without reading the file on a cache miss. */
     @Nullable
     public Boolean testHashIfPresent(int hash) {
-        MemorySegment segment = cacheManager.getPageIfPresent(cacheKey);
-        return segment == null ? null : filter.testHash(hash, segment);
+        MemorySlice cached = cache.getBlockSliceIfPresent(offset, length, true);
+        return cached == null ? null : filter.testHash(hash, cached.segment());
     }
 
     public boolean testHash(int hash) {
-        MemorySegment segment = cacheManager.getPageIfPresent(cacheKey);
-        if (segment == null) {
-            segment = cacheManager.getPage(cacheKey, this::readBytes);
-        }
+        MemorySegment segment = cache.getBlock(offset, length, b -> b, true);
         return filter.testHash(hash, segment);
-    }
-
-    private byte[] readBytes(CacheKey k) throws IOException {
-        PositionCacheKey key = (PositionCacheKey) k;
-        byte[] bytes = new byte[key.length()];
-        if (input instanceof VectoredReadable) {
-            ((VectoredReadable) input).preadFully(key.position(), bytes, 0, key.length());
-        } else {
-            synchronized (input) {
-                input.seek(key.position());
-                IOUtils.readFully(input, bytes);
-            }
-        }
-        return bytes;
     }
 
     @VisibleForTesting
@@ -152,8 +142,6 @@ public class FileBasedBloomFilter implements Closeable {
 
     @Override
     public void close() throws IOException {
-        if (invalidateOnClose) {
-            cacheManager.invalidPage(cacheKey);
-        }
+        cache.invalidateIndexOnClose(offset, length);
     }
 }

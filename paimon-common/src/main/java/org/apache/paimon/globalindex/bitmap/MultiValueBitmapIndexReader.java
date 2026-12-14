@@ -18,12 +18,15 @@
 
 package org.apache.paimon.globalindex.bitmap;
 
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.predicate.FieldRef;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -45,11 +48,12 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
             List<GlobalIndexIOMeta> files,
             KeySerializer keySerializer,
             long totalRowCount,
-            ExecutorService executor) {
+            ExecutorService executor,
+            @Nullable GlobalIndexCache sharedCache) {
         this.keySerializer = keySerializer;
         this.bitmapReader =
                 new LazyFilteredBitmapReader(
-                        fileReader, files, keySerializer, 0, totalRowCount, executor);
+                        fileReader, files, keySerializer, 0, totalRowCount, executor, sharedCache);
     }
 
     @Override

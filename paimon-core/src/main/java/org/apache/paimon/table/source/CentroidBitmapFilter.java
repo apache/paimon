@@ -154,7 +154,8 @@ final class CentroidBitmapFilter {
                             buildType,
                             predicate,
                             batch.size,
-                            nlist));
+                            nlist,
+                            table.globalIndexCache()));
         }
         return shard -> filters.get(shard.rowIdOffset()).apply(shard.centroid());
     }

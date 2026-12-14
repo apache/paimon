@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex.btree;
 
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
@@ -53,8 +54,8 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
 
     private final KeySerializer keySerializer;
     private final List<DataField> indexFields;
-    private final CacheManager cacheManager;
-    private final boolean sharedCache;
+    @Nullable private final CacheManager cacheManager;
+    @Nullable private final GlobalIndexCache sharedCache;
     private final GlobalIndexFileReader fileReader;
     @Nullable private final RoaringNavigableMap64 rowIdFilter;
     private final Comparator<Object> comparator;
@@ -79,24 +80,20 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
                 keySerializer,
                 fileReader,
                 cacheManager,
-                false,
+                null,
                 fallbackScanMaxSize,
                 totalRowCount,
                 rowRanges,
                 executor);
     }
 
-    /**
-     * @param sharedCache whether {@code cacheManager} is shared beyond this reader, in which case
-     *     cached blocks are kept when file readers are closed.
-     */
     public LazyFilteredBTreeReader(
             List<GlobalIndexIOMeta> files,
             List<DataField> indexFields,
             KeySerializer keySerializer,
             GlobalIndexFileReader fileReader,
-            CacheManager cacheManager,
-            boolean sharedCache,
+            @Nullable CacheManager cacheManager,
+            @Nullable GlobalIndexCache sharedCache,
             long fallbackScanMaxSize,
             long totalRowCount,
             @Nullable List<Range> rowRanges,

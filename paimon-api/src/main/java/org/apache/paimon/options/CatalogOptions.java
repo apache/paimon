@@ -144,14 +144,30 @@ public class CatalogOptions {
                     .withDescription(
                             "Controls the maximum number of deletion vector meta that can be cached.");
 
-    public static final ConfigOption<MemorySize> CACHE_GLOBAL_INDEX_MAX_MEMORY =
-            key("cache.global-index.max-memory")
+    public static final ConfigOption<MemorySize> CACHE_FILE_FORMAT_METADATA_MAX_SIZE =
+            key("cache.file-format-metadata.max-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(64))
+                    .withDescription(
+                            "Maximum memory per catalog for Parquet footers, ROW metadata and "
+                                    + "decoded BLOB indexes. Set to 0 to disable.");
+
+    public static final ConfigOption<MemorySize> CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE =
+            key("cache.global-index-metadata.max-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(32))
+                    .withDescription(
+                            "Maximum memory per catalog for global index footers and directories, "
+                                    + "including FM partition metadata. Set to 0 to disable.");
+
+    public static final ConfigOption<MemorySize> CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE =
+            key("cache.global-index-content.max-size")
                     .memoryType()
                     .defaultValue(MemorySize.ofMebiBytes(128))
                     .withDescription(
-                            "Controls the maximum memory to cache global index file blocks, shared "
-                                    + "by scans of all tables loaded from the catalog. Set to 0 to "
-                                    + "disable.");
+                            "Maximum memory per catalog for decoded BTree and FM blocks, bitmap "
+                                    + "and multivalue dictionaries and Roaring bitmaps. Set to 0 "
+                                    + "to disable. FM suffix location requires a content cache.");
 
     public static final ConfigOption<Boolean> CASE_SENSITIVE =
             ConfigOptions.key("case-sensitive")
