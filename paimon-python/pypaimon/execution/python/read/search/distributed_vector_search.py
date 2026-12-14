@@ -25,7 +25,7 @@ from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.python.read.search.vector_search_read import (
-    BatchVectorSearchReadImpl, DataEvolutionVectorRead,
+    AbstractVectorSearchReadImpl, BatchVectorSearchReadImpl, DataEvolutionVectorRead,
     _filtered_raw_row_ranges, _offer_score, _scored_result, _split_search_splits, _top_vector_scores,
 )
 from pypaimon.execution.python.read.search import global_index_live_row_filter
@@ -47,6 +47,9 @@ class DistributedVectorSearchRead(DataEvolutionVectorRead):
     def _prepare_search_splits(self, splits, snapshot):
         # Scalar evaluation and candidate verification belong to the workers.
         return _split_search_splits(splits)
+
+    def _load_raw_search_metrics(self, splits):
+        _load_distributed_index_metrics(self, splits)
 
     def _search_index_splits(self, splits, query, search_limit, snapshot, batch=False):
         if not splits:
@@ -96,6 +99,9 @@ class DistributedBatchVectorSearchRead(BatchVectorSearchReadImpl):
     def _prepare_search_splits(self, splits, snapshot):
         # Scalar evaluation and candidate verification belong to the workers.
         return _split_search_splits(splits)
+
+    def _load_raw_search_metrics(self, splits):
+        _load_distributed_index_metrics(self, splits)
 
     def _search_index_splits(self, splits, query, search_limit, snapshot, batch=False):
         if not splits:
@@ -150,6 +156,22 @@ class DistributedBatchVectorSearchRead(BatchVectorSearchReadImpl):
         return [_scored_result(heap) for heap in heaps]
 
 
+def _load_distributed_index_metrics(reader, splits):
+    context = (reader._table, reader._limit, reader._vector_column, reader._options)
+    work = [SearchTask(_read_index_metric, context, split) for split in splits]
+    with closing_task_results(reader._executor.map(work, ordered=True)) as tasks:
+        for _, metric in tasks:
+            if metric is not None:
+                reader._set_index_metric(metric)
+
+
+def _read_index_metric(context, split):
+    table, limit, column, options = context
+    reader = AbstractVectorSearchReadImpl(table, limit, column, options=options)
+    reader._load_index_metric(split)
+    return reader._index_metric
+
+
 def _search_index_split(context, split, scalar_filter=None):
     table, column, query, limit, options, filter_, partition_filter, snapshot = context
     # Explicit shard indexes are evaluated below. Candidate verification must
@@ -158,12 +180,13 @@ def _search_index_split(context, split, scalar_filter=None):
     reader = DataEvolutionVectorRead(
         table, limit, column, query, filter_, partition_filter, options)
     include = _worker_pre_filter(reader, split, snapshot, scalar_filter)
+    if include is not None and include.is_empty():
+        return None, {}
     result = reader._eval(
         split.row_range_start, split.row_range_end,
         split.vector_index_files, query, limit, include).result()
     # The reader closes its native resources before returning a completed result.
-    # Return metric even for zero hits, so inconsistent indexes cannot be hidden
-    # by a scalar filter and raw fallback uses the persisted index metric.
+    # Return the metric even for zero hits to validate searched shards and score raw rows.
     return reader._index_metric, _scores(result)
 
 
@@ -238,6 +261,8 @@ def _search_batch_index_split(context, split, scalar_filter=None):
     scorer = BatchVectorSearchReadImpl(
         table, limit, column, queries, filter_, partition_filter, options)
     include = _worker_pre_filter(scorer, split, snapshot, scalar_filter)
+    if include is not None and include.is_empty():
+        return None, [{} for _ in queries]
     reader, offset_reader = scorer._open_offset_reader(
         split.vector_index_files, split.row_range_start, split.row_range_end)
     try:

@@ -90,10 +90,10 @@ def _write_dataset(
         table_commit.close()
 
 
-def _commit_messages(table_commit, messages):
+def _commit_messages(table_commit, messages, *, snapshot_properties=None):
     snapshot_recorder = _SnapshotRecorder()
     table_commit.add_commit_callback(snapshot_recorder)
-    table_commit.commit(messages)
+    table_commit.commit(messages, snapshot_properties=snapshot_properties)
     if snapshot_recorder.snapshot_id is None:
         raise RuntimeError(
             "LeRobot append committed without reporting a snapshot id.")

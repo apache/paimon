@@ -77,6 +77,12 @@ public class RoaringBitmap32 {
         return roaringBitmap.contains(x);
     }
 
+    /** Returns whether every position in the given half-open range is set. */
+    public boolean containsRange(long startInclusive, long endExclusive) {
+        return roaringBitmap.rangeCardinality(startInclusive, endExclusive)
+                == endExclusive - startInclusive;
+    }
+
     public boolean isEmpty() {
         return roaringBitmap.isEmpty();
     }

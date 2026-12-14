@@ -358,10 +358,12 @@ conn.load_from_lerobot("robot_merged", ["/data/source_a", "/data/source_b"])
 conn.append_to_lerobot("robot_merged", "/data/source_c", tag_name="after-append")
 ```
 
-The target must be a complete LeRobot table group. Table options are set during
-creation. Serialize imports to the same table group because its three component
-tables commit separately. Pass a source list to prepare multiple sources in a
-single call with Ray.
+The target must be a complete LeRobot table group. Empty precreated groups with
+compatible schemas and companion-table options accept
+`load_from_lerobot(..., append=True)`. Table options are set during creation.
+All three tables require `row-tracking.enabled=true`.
+Serialize writes to a group because its three tables commit separately.
+Pass a source list to prepare multiple sources in one Ray call.
 
 If source C adds `humidity`, the append adds that column to `_frames`, keeps A
 and B, and reads their humidity values as null. New `extra_dataset_fields` columns
@@ -371,13 +373,36 @@ numeric widening. Reopen existing table handles before scanning newly written
 files with widened columns. A handle opened before widening can still read
 the original snapshot or a Tag created before the append.
 
-If the sole writer stops between component commits, call
-`conn.recover_lerobot_append("robot_merged")` before retrying. This rolls
-unfinished Frame and Episode commits back to the Dataset metadata boundary.
+Recovery rolls unfinished Frame and Episode commits back to the Dataset metadata
+boundary. For an empty group, only the recorded initial import can be rolled back.
+Recovery blocks delayed Dataset commits before rolling back a first import.
+If recovery fails, keep writes paused and rerun it after resolving the error.
+A Dataset commit can succeed even if its response is lost; recovery returning
+`[]` does not mean the import failed. Record Dataset IDs before appending and
+compare them after recovery, with group writes paused:
+
+```python
+def dataset_ids():
+    table = conn.catalog.get_table("default.robot_merged_datasets")
+    builder = table.new_read_builder().with_projection(["id"])
+    rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    return set(rows["id"].to_pylist())
+
+
+# Before the append.
+before = dataset_ids()
+
+# After an append error, reopen the Dataset table after recovery.
+conn.recover_lerobot_append("robot_merged")
+published_ids = dataset_ids() - before
+```
+
+Retry only if `published_ids` is empty. New IDs mean the sources were published;
+retrying would duplicate them. For a first import into an empty group, any Dataset
+row means publication succeeded. Keep writes paused until this check finishes.
 Nullable columns and widened physical types published before a failed append
 remain in the live schema and are reused on retry. Widening preserves existing
 feature comments, and a pre-append Tag still uses its historical schema.
-Use recovery with a sole writer.
 
 For FileIO URIs, pass credentials through `source_options`:
 

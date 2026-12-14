@@ -64,6 +64,7 @@ import static org.apache.paimon.options.CatalogOptions.LOCAL_CACHE_WHITELIST;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -1341,5 +1342,24 @@ class CachingFileIOTest {
         public void close() {
             closed.set(true);
         }
+    }
+
+    @Test
+    void testOverwriteMethodsReachDelegateOverrides() throws IOException {
+        FileIO delegate = mock(FileIO.class);
+        CachingFileIO cachingIO =
+                newCachingFileIO(
+                        delegate,
+                        new LocalMemoryCacheManager(1024, 64),
+                        EnumSet.of(FileType.META),
+                        64);
+        Path target = new Path("oss://bucket/table/snapshot/LATEST");
+
+        cachingIO.overwriteFileUtf8(target, "content");
+        cachingIO.overwriteHintFile(target, "hint");
+
+        verify(delegate).overwriteFileUtf8(target, "content");
+        verify(delegate).overwriteHintFile(target, "hint");
+        verify(delegate, never()).newOutputStream(any(), anyBoolean());
     }
 }

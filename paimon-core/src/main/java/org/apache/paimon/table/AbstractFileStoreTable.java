@@ -234,7 +234,11 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     @Override
     public Optional<Statistics> statistics() {
-        Snapshot snapshot = TimeTravelUtil.tryTravelOrLatest(this);
+        return statistics(TimeTravelUtil.tryTravelOrLatest(this));
+    }
+
+    @Override
+    public Optional<Statistics> statistics(@Nullable Snapshot snapshot) {
         if (snapshot != null) {
             String file = snapshot.statistics();
             if (file == null) {

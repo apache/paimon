@@ -316,6 +316,31 @@ class PaimonSinkTest extends PaimonSparkTestBase with StreamTest {
     }
   }
 
+  test("Paimon Sink: write-only batch write ignores full-compaction.delta-commits") {
+    for (useV2Write <- Seq("true", "false")) {
+      withSparkSQLConf("spark.paimon.write.use-v2-write" -> useV2Write) {
+        withTable("t") {
+          sql("""
+                |CREATE TABLE t (
+                |  a INT,
+                |  b INT
+                |) TBLPROPERTIES (
+                |  'bucket'='1',
+                |  'bucket-key'='a',
+                |  'write-only'='true',
+                |  'full-compaction.delta-commits'='1'
+                |)
+                |""".stripMargin)
+
+          sql("INSERT INTO t VALUES (1, 1)")
+          sql("INSERT INTO t VALUES (2, 2)")
+          checkAnswer(sql("SELECT * FROM t ORDER BY a"), Seq(Row(1, 1), Row(2, 2)))
+          assert(loadTable("t").snapshotManager().latestSnapshot().commitKind == APPEND)
+        }
+      }
+    }
+  }
+
   test("Paimon SinK: set full-compaction.delta-commits with streaming write") {
     failAfter(streamingTimeout) {
       withTempDir {

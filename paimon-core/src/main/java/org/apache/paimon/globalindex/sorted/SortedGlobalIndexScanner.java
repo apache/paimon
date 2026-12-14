@@ -20,35 +20,45 @@ package org.apache.paimon.globalindex.sorted;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexRefreshPlanner;
 import org.apache.paimon.globalindex.ScanResult;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RangeHelper;
 import org.apache.paimon.utils.RowRangeIndex;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.currentIndexEntries;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.indexesWithIncompatibleSchema;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.rowRangesToBuild;
 import static org.apache.paimon.types.VectorType.isVectorStoreFile;
+import static org.apache.paimon.utils.DataEvolutionUtils.retrieveAnchorFile;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Scanner for sorted global indexes. */
@@ -154,13 +164,77 @@ public class SortedGlobalIndexScanner implements Serializable {
         if (rangesToBuild.isEmpty()) {
             return Optional.empty();
         }
-        snapshotReader = snapshotReader.withRowRanges(rangesToBuild);
+        List<DataSplit> splits = snapshotReader.withRowRanges(rangesToBuild).read().dataSplits();
+        RowRangeIndex buildRanges = RowRangeIndex.create(rangesToBuild);
+        // Skip empty gaps only when there are no existing index entries to replace.
+        if (deletedIndexEntries.isEmpty()
+                && !splits.isEmpty()
+                && !hasPotentiallyLiveRows(splits, buildRanges)) {
+            return Optional.empty();
+        }
         return Optional.of(
                 new ScanResult<>(
-                        snapshot.id(),
-                        RowRangeIndex.create(rangesToBuild),
-                        snapshotReader.read().dataSplits(),
-                        new ArrayList<>(deletedIndexEntries)));
+                        snapshot.id(), buildRanges, splits, new ArrayList<>(deletedIndexEntries)));
+    }
+
+    private boolean hasPotentiallyLiveRows(List<DataSplit> splits, RowRangeIndex buildRanges) {
+        try {
+            List<Pair<DeletionFile, List<Range>>> deletionChecks = new ArrayList<>();
+            RangeHelper<DataFileMeta> ranges = new RangeHelper<>(DataFileMeta::nonNullRowIdRange);
+            for (DataSplit split : splits) {
+                List<DeletionFile> deletionFiles = split.deletionFiles().orElse(null);
+                if (deletionFiles == null || deletionFiles.stream().allMatch(Objects::isNull)) {
+                    return true;
+                }
+                List<DataFileMeta> files = split.dataFiles();
+                DeletionFile.Factory deletions = DeletionFile.factory(files, deletionFiles);
+                // Partial-column files share the deletion vector of their row-ID group's anchor.
+                for (List<DataFileMeta> group : ranges.mergeOverlappingRanges(files)) {
+                    if (!ranges.areAllRangesSame(group)) {
+                        return true;
+                    }
+                    DataFileMeta anchor = retrieveAnchorFile(group, Function.identity());
+                    Range fileRange = anchor.nonNullRowIdRange();
+                    List<Range> selected =
+                            buildRanges.intersectedRanges(fileRange.from, fileRange.to);
+                    if (selected.isEmpty()) {
+                        continue;
+                    }
+                    DeletionFile deletion = deletions.create(anchor.fileName()).orElse(null);
+                    if (deletion == null) {
+                        return true;
+                    }
+                    Long cardinality = deletion.cardinality();
+                    if (cardinality != null) {
+                        if (cardinality == anchor.rowCount()) {
+                            continue;
+                        }
+                        if (selected.stream().mapToLong(Range::count).sum() > cardinality) {
+                            return true;
+                        }
+                    }
+                    List<Range> positions =
+                            selected.stream()
+                                    .map(range -> range.addOffset(-fileRange.from))
+                                    .collect(Collectors.toList());
+                    deletionChecks.add(Pair.of(deletion, positions));
+                }
+            }
+
+            // Read the bitmaps only if the metadata alone could not keep the build plan.
+            for (Pair<DeletionFile, List<Range>> check : deletionChecks) {
+                DeletionVector vector = DeletionVector.read(table.fileIO(), check.getKey());
+                for (Range positions : check.getValue()) {
+                    if (!vector.isRangeDeleted(positions.from, positions.to + 1)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } catch (IOException | RuntimeException e) {
+            // Keep the normal build path when the deletion check cannot complete.
+            return true;
+        }
     }
 
     private boolean detectDataFileChange() {

@@ -23,6 +23,8 @@ import org.apache.paimon.flink.action.ActionFactory;
 import org.apache.paimon.flink.action.MultipleParameterToolAdapter;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 
 import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.COMPUTED_COLUMN;
@@ -31,6 +33,8 @@ import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.EXCLUDING_
 import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.EXCLUDING_TABLES;
 import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.INCLUDING_DBS;
 import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.INCLUDING_TABLES;
+import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.METADATA_COLUMN;
+import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.METADATA_COLUMN_PREFIX;
 import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.MULTIPLE_TABLE_PARTITION_KEYS;
 import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.PARTITION_KEYS;
 import static org.apache.paimon.flink.action.cdc.CdcActionCommonUtils.PRIMARY_KEYS;
@@ -86,6 +90,24 @@ public abstract class SyncDatabaseActionFactoryBase<T extends SyncDatabaseAction
         if (params.has(COMPUTED_COLUMN)) {
             action.withComputedColumnArgs(
                     new ArrayList<>(params.getMultiParameter(COMPUTED_COLUMN)));
+        }
+
+        // Parse metadata columns for every *_sync_database action. Previously only the MySQL
+        // factory handled these options, so computed columns in other database actions could not
+        // reference metadata columns.
+        if (params.has(METADATA_COLUMN)) {
+            if (params.has(METADATA_COLUMN_PREFIX)) {
+                action.withMetadataColumnPrefix(params.get(METADATA_COLUMN_PREFIX));
+            }
+
+            // Accept both repeated options and a single comma-separated value.
+            List<String> metadataColumns =
+                    new ArrayList<>(params.getMultiParameter(METADATA_COLUMN));
+            if (metadataColumns.size() == 1) {
+                action.withMetadataColumns(Arrays.asList(metadataColumns.get(0).split(",")));
+            } else {
+                action.withMetadataColumns(metadataColumns);
+            }
         }
 
         if (params.has(SYNC_PKEYS_FROM_SOURCE_SCHEMA)) {

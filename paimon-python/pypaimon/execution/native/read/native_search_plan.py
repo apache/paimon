@@ -109,6 +109,59 @@ def _plan_from_native(table, native, full_text, primary_key):
     return VectorSearchScanPlan(splits, snapshot)
 
 
+def _pk_vector_sources_for_native(split):
+    """Downgrade pruned-source ANN payloads to uncovered files on older native runtimes."""
+    if not split.payloads:
+        return split.payloads, list(split.uncovered_data_files)
+    from pypaimon.execution.native.runtime import native_pk_vector_pruned_sources_supported
+    if native_pk_vector_pruned_sources_supported():
+        return split.payloads, list(split.uncovered_data_files)
+
+    from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+
+    sources_by_level = {}
+    for data_file in split.data_split.files:
+        # FileSource.COMPACT = 1; keep native translation free of Python execution imports.
+        if data_file.file_source == 1 and data_file.level > 0:
+            sources_by_level.setdefault(data_file.level, []).append(
+                (data_file.file_name, data_file.row_count))
+    for sources in sources_by_level.values():
+        sources.sort(key=lambda source: source[0])
+
+    kept_payloads = []
+    kept_covered = set()
+    pruned_files = []
+    for payload in split.payloads:
+        try:
+            source_meta = PrimaryKeyIndexSourceMeta.from_index_file(payload)
+        except (ValueError, OverflowError, TypeError, AttributeError):
+            kept_payloads.append(payload)
+            continue
+        desired = sources_by_level.get(source_meta.data_level)
+        if not desired:
+            kept_payloads.append(payload)
+            continue
+        sources = [(source.file_name, source.row_count) for source in source_meta.source_files]
+        is_ordered = all(sources[i - 1][0] < sources[i][0] for i in range(1, len(sources)))
+        if is_ordered and len(sources) > len(desired) and set(desired).issubset(sources):
+            pruned_files.extend(name for name, _ in desired)
+            continue
+        kept_payloads.append(payload)
+        if sources == desired:
+            kept_covered.update(name for name, _ in desired)
+
+    if not pruned_files:
+        return split.payloads, list(split.uncovered_data_files)
+
+    uncovered = list(split.uncovered_data_files)
+    seen = set(uncovered) | kept_covered
+    for name in pruned_files:
+        if name not in seen:
+            seen.add(name)
+            uncovered.append(name)
+    return tuple(kept_payloads), uncovered
+
+
 def _split_to_native(split, full_text, snapshot=None):
     from pypaimon_rust import datafusion as sdk
     from pypaimon.table.source.full_text_search_split import IndexFullTextSearchSplit, RawFullTextSearchSplit
@@ -131,8 +184,12 @@ def _split_to_native(split, full_text, snapshot=None):
         if data_split.snapshot_id is None and snapshot is not None:
             data_split = copy(data_split)
             data_split.snapshot_id = snapshot.id
-        return cls(sdk.Split.deserialize(serialize_split_v1(data_split)), files(split.payloads),
-                   list(split.uncovered_data_files),
+        payloads, uncovered = (
+            (split.payloads, list(split.uncovered_data_files))
+            if full_text else _pk_vector_sources_for_native(split)
+        )
+        return cls(sdk.Split.deserialize(serialize_split_v1(data_split)), files(payloads),
+                   uncovered,
                    {name: ranges(values) for name, values in split.row_ranges_by_file.items()})
     if isinstance(split, IndexFullTextSearchSplit):
         return sdk.IndexFullTextSearchSplit(split.column_name, split.row_range_start, split.row_range_end,

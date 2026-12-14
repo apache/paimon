@@ -25,7 +25,6 @@ import org.apache.paimon.predicate.FullTextSearch;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.utils.Range;
-import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
@@ -272,15 +271,7 @@ public class OffsetGlobalIndexReader implements ContainsRefiningGlobalIndexReade
         if (candidates == null) {
             return null;
         }
-        RoaringNavigableMap64 local = new RoaringNavigableMap64();
-        for (Range range : candidates.results().toRangeList()) {
-            long from = Math.max(range.from, offset);
-            long rangeTo = Math.min(range.to, to);
-            if (from <= rangeTo) {
-                local.addRange(new Range(from - offset, rangeTo - offset));
-            }
-        }
-        return GlobalIndexResult.create(local);
+        return GlobalIndexResult.create(candidates.results().relativeRange(new Range(offset, to)));
     }
 
     private CompletableFuture<Optional<GlobalIndexResult>> visitContainsConjunctionFallback(

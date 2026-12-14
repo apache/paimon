@@ -57,6 +57,7 @@ class MergeEngine(str, Enum):
     """
     DEDUPLICATE = "deduplicate"
     PARTIAL_UPDATE = "partial-update"
+    SPARSE_UPDATE = "sparse-update"
     AGGREGATE = "aggregation"
     FIRST_ROW = "first-row"
 
@@ -798,7 +799,7 @@ class CoreOptions:
         .enum_type(MergeEngine)
         .default_value(MergeEngine.DEDUPLICATE)
         .with_description("Specify the merge engine for table with primary key. "
-                          "Options: deduplicate, partial-update, aggregation, first-row.")
+                          "Options: deduplicate, partial-update, sparse-update, aggregation, first-row.")
     )
 
     IGNORE_DELETE: ConfigOption[bool] = (
@@ -840,6 +841,21 @@ class CoreOptions:
             "Whether to skip append commits without changes. "
             "PyPaimon defaults to true; false allows tagging an empty table."
         )
+    )
+
+    REST_COMMIT_LOCK_ENABLED: ConfigOption[bool] = (
+        ConfigOptions.key("rest.commit.lock-enabled")
+        .boolean_type()
+        .default_value(False)
+        .with_description("Whether the REST catalog supports commit leases for this table.")
+    )
+
+    REST_COMMIT_RETRY_ACQUIRE_LOCK: ConfigOption[bool] = (
+        ConfigOptions.key("rest.commit.retry-acquire-lock")
+        .boolean_type()
+        .default_value(False)
+        .with_description("Acquire a REST commit lease on publication retries. Requires "
+                          "rest.commit.lock-enabled on the table. The first attempt is optimistic.")
     )
 
     COMMIT_MAX_RETRIES: ConfigOption[int] = (
@@ -1830,6 +1846,12 @@ class CoreOptions:
 
     def snapshot_ignore_empty_commit(self) -> bool:
         return self.options.get(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
+
+    def rest_commit_retry_acquire_lock(self) -> bool:
+        return self.options.get(CoreOptions.REST_COMMIT_RETRY_ACQUIRE_LOCK)
+
+    def rest_commit_lock_enabled(self) -> bool:
+        return self.options.get(CoreOptions.REST_COMMIT_LOCK_ENABLED)
 
     def commit_max_retries(self) -> int:
         return self.options.get(CoreOptions.COMMIT_MAX_RETRIES)
