@@ -1448,7 +1448,20 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         commit(data.select(['image', 'image2']), first_row_id=1)
         check('7,8', {'_ROW_ID': [1, 2], 'image': [b'a', b'b'], 'image2': [b'c', b'd']})
 
-        if partitioned:
+        if not partitioned:
+            check('2,5', {'_ROW_ID': [0, 1, 2], '_SEQUENCE_NUMBER': [4, 3, 5]})
+            check('3,5', {'_ROW_ID': [0, 2], '_SEQUENCE_NUMBER': [4, 5]})
+            check('5,6', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [6, 6]})
+            check('4,6', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [6, 6], 'v2': [None, [7., 8.]]})
+            check('6,8', {'_ROW_ID': [0, 1, 2], '_SEQUENCE_NUMBER': [7, 8, 8]})
+            commit(pa.table({'id': [12]}), first_row_id=0)
+            commit(data.select(['embedding', 'image']), first_row_id=1)
+            commit(data.select(['id']))
+            check('8,10', {'_ROW_ID': [0, 1, 2], 'id': [12, None, None],
+                           'embedding': [None, [1., 2.], [3., 4.]], 'image': [None, b'a', b'b']})
+            check('9,11', {'_ROW_ID': [1, 2, 3, 4], 'id': [None, None, 10, 11],
+                           'image': [b'a', b'b', None, None]})
+        else:
             commit(data.select(['image']).slice(0, 1), first_row_id=1)
             commit(data.select(['image']).slice(1, 1), first_row_id=1)
             check('8,10', {'_ROW_ID': [1], 'image': [b'b']})

@@ -28,7 +28,6 @@ from pypaimon.utils.arrow_utils import as_blob_data, is_blob_data, zero_column_b
 from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser
 from pypaimon.table.row.blob import Blob
-from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
 from pypaimon.read.read_support import _MAX_ARROW_OFFSET, _batch_offset_usage
@@ -248,10 +247,11 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
 
     def __init__(self, suppliers: Dict[FieldBunch, Callable[[], RecordBatchReader]],
                  ranges: List[Tuple[int, List[Optional[Tuple[FieldBunch, int]]]]],
-                 schema: pa.Schema, batch_size: int, row_ids: Optional[Iterator[int]] = None,
+                 schema: pa.Schema, batch_size: int,
+                 system_columns: Optional[Dict[str, Iterator[int]]] = None,
                  partition_values: Optional[Dict[str, pa.Scalar]] = None):
         self._partition_values = partition_values or {}
-        self._row_ids = row_ids
+        self._system_columns = system_columns or {}
         self._suppliers = suppliers
         self._ranges = iter(ranges)
         self._schema = schema
@@ -287,8 +287,8 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
         fields = list(self._schema)
         arrays = []
         for i, column in enumerate(self._columns):
-            if self._row_ids is not None and fields[i].name == SpecialFields.ROW_ID.name:
-                arrays.append(pa.array(islice(self._row_ids, count), type=fields[i].type))
+            if fields[i].name in self._system_columns:
+                arrays.append(pa.array(islice(self._system_columns[fields[i].name], count), type=fields[i].type))
             elif fields[i].name in self._partition_values:
                 arrays.append(pa.repeat(self._partition_values[fields[i].name], count))
             elif column is None:
