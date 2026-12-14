@@ -101,7 +101,10 @@ uses the projected data size for both the bytes per file and the target bytes pe
 File open costs and deletion files are charged in full. Compare task counts and task
 duration on narrow projections before enabling this option.
 
-## Parallel reads of a single Parquet file in Spark 3.2
+## Parallel reads of a single Parquet file
+
+The following three read options are available in the Spark 3 and Spark 4 connectors.
+Scans that preserve bucket grouping retain the original task layout and row reader.
 
 A scan with fewer files than cores can divide a large file into disjoint row ranges.
 For example, `SET spark.sql.paimon.parquet.targetRowsPerTask=500000` targets half a
@@ -114,7 +117,7 @@ Pushed limits, top-N, metadata, row tracking, data evolution, deletion vectors a
 authorization keep the original partitions. Each task opens the file separately. Check
 storage requests, bytes read and task duration before reducing the target.
 
-## Prefetching Parquet splits in Spark 3.2
+## Prefetching Parquet splits
 
 On high-latency storage, a task reading several splits can open later splits and read
 their first batches while processing the current one. For example,
@@ -129,7 +132,7 @@ Each extra reader can hold a batch and an open stream. Check executor memory and
 requests, especially for early exits. Background I/O may fall outside the CPU and byte
 counters of Spark's task thread.
 
-## Columnar Parquet reads in Spark 3.2
+## Columnar Parquet reads
 
 Set `spark.sql.paimon.vectorized=true` to expose flat Parquet batches directly to Spark.
 The default is `false`. The reader supports booleans, integral types, floating point types,
@@ -142,7 +145,7 @@ data evolution or deletion vector keeps the row reader. Check the physical plan 
 compare executor CPU time. Rebuilding batches can cost more than row conversion.
 
 A split divided into row ranges uses the row reader. Other eligible tasks can combine
-prefetching with columnar reads. All three Spark 3.2 options are disabled by default.
+prefetching with columnar reads. All three options are disabled by default.
 
 ## Shared Paimon Options
 

@@ -21,7 +21,7 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.globalindex.IndexedSplit
 import org.apache.paimon.spark.{PaimonColumnarBatch, PaimonSparkTestBase}
 
-class AppendRangeScanTest extends PaimonSparkTestBase {
+abstract class AppendRangeScanTestBase extends PaimonSparkTestBase {
 
   test("parallel scan keeps exact file positions including the last partial page") {
     withTable("t") {
@@ -58,6 +58,33 @@ class AppendRangeScanTest extends PaimonSparkTestBase {
         }
         val all = spark.sql("SELECT id FROM t").collect().map(_.getLong(0)).sorted
         assert(all.sameElements((12347L until 24694L).toArray[Long]))
+      }
+    }
+  }
+
+  if (gteqSpark3_3) {
+    test("preserve bucket grouping when all Parquet read options are enabled") {
+      withTable("t") {
+        sql("""CREATE TABLE t (id BIGINT, v INT) USING paimon
+              |TBLPROPERTIES ('file.format'='parquet', 'bucket'='1', 'bucket-key'='id')
+              |""".stripMargin)
+        sql("INSERT INTO t SELECT id, CAST(id % 7 AS INT) FROM range(0, 512, 1, 1)")
+        val query = "SELECT id, v FROM t"
+        val baseline = spark.sql(query).collect().sortBy(_.getLong(0)).toList
+        withSparkSQLConf(
+          "spark.sql.sources.v2.bucketing.enabled" -> "true",
+          "spark.paimon.scan.preserve-data-grouping" -> "true",
+          "spark.sql.paimon.parquet.targetRowsPerTask" -> "64",
+          "spark.sql.paimon.parquet.prefetch" -> "2",
+          "spark.sql.paimon.vectorized" -> "true"
+        ) {
+          val scan = getPaimonScan(query)
+          val parts = scan.inputPartitions
+          assert(parts.size == 1 && parts.head.bucketed)
+          assert(!parts.head.splits.head.isInstanceOf[IndexedSplit])
+          assert(!scan.toBatch.isInstanceOf[PaimonColumnarBatch])
+          assert(baseline == spark.sql(query).collect().sortBy(_.getLong(0)).toList)
+        }
       }
     }
   }

@@ -27,7 +27,7 @@ import org.apache.paimon.utils.RoaringBitmap32
 
 import org.apache.spark.sql.execution.ColumnarToRowExec
 
-class PaimonColumnarBatchTest extends PaimonSparkTestBase {
+abstract class PaimonColumnarBatchTestBase extends PaimonSparkTestBase {
   private val vectorized = "spark.sql.paimon.vectorized"
 
   private def columnar(query: String): Boolean =

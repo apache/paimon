@@ -20,7 +20,7 @@ package org.apache.paimon.spark.sql
 
 import org.apache.paimon.spark.{PaimonSparkTestBase, PrefetchPartition}
 
-class PrefetchingSplitReaderTest extends PaimonSparkTestBase {
+abstract class PrefetchingSplitReaderTestBase extends PaimonSparkTestBase {
   test("parallel input keeps data, nulls and input file paths") {
     withTable("t") {
       sql(
