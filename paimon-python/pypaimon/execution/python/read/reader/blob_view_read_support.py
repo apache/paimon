@@ -19,7 +19,10 @@
 
 from typing import List
 
+import pyarrow as pa
+
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.read.reader.iface.record_reader import RecordReader
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser
 
@@ -50,6 +53,14 @@ def wrap_record_reader_with_blob_inline_convert(
         blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
 
     schema = PyarrowFieldParser.from_paimon_schema(read_fields)
+    # Filters after nested projection still expect integer ticks from the merge reader.
+    timestamps = RecordBatchReader._nanosecond_fields(schema)
+    if timestamps:
+        fields = list(schema)
+        for i, _, _ in timestamps:
+            fields[i] = fields[i].with_type(pa.int64())
+        schema = pa.schema(fields, metadata=schema.metadata)
+
     # Internal round-trip must keep RowKind; default adapter omits _row_kind
     # and BatchToRecordReaderAdapter would then emit OffsetRow byte 1 (-U).
     batch_reader = RecordReaderToBatchAdapter(

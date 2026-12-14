@@ -111,6 +111,30 @@ def test_iterator_uses_native_read(tmp_path, mode, projection, limit):
     assert all(kind == RowKind.INSERT for _, kind in actual)
 
 
+def test_iterator_preserves_nanosecond_sequence_field(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('db', True)
+    schema = pa.schema([pa.field('id', pa.int64(), nullable=False), ('ts', pa.timestamp('ns')), ('v', pa.int64())])
+    options = {'bucket': '1', 'sequence.field': 'ts', 'write.native.enabled': 'false',
+               'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'}
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, primary_keys=['id'], options=options), False)
+    table = catalog.get_table('db.t')
+    _write(table, [{'id': 1, 'ts': 1002, 'v': 12}], schema)
+    _write(table, [{'id': 1, 'ts': 1001, 'v': 11}], schema)
+
+    builder = table.new_read_builder().with_projection(['ts', 'v', 'ts'])
+    read, splits = builder.new_read(), builder.new_scan().plan().splits()
+    with patch(
+        'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
+        side_effect=AssertionError('Python fallback')
+    ):
+        result = read.to_arrow(splits)
+        assert result.column(0).cast(pa.int64()).to_pylist() == [1002]
+        assert result.column(1).to_pylist() == [12]
+        ts = result.column(0)[0].as_py()
+        assert _rows(read, splits) == [((ts, 12, ts), RowKind.INSERT)]
+
+
 @pytest.mark.parametrize('method_name', [
     'to_arrow', 'to_arrow_batch_reader', '_to_managed_arrow_batch_reader',
 ])

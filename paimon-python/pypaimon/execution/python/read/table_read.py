@@ -150,11 +150,16 @@ class PythonTableRead:
         validate_read(read)
         limit = read.limit
         count = 0
+        timestamps = (RecordBatchReader._nanosecond_fields(read._output_arrow_schema())
+                      if read.table.is_primary_key_table else [])
         for split in splits:
             if limit is not None and count >= limit:
                 return
             remaining = None if limit is None else limit - count
             reader = self._create_reader_for_split(split, limit=remaining)
+            # Auth readers already materialize values using the post-mask batch types.
+            authed = isinstance(split, QueryAuthSplit) and split.auth_result is not None
+            restore_ticks = timestamps and not authed and not isinstance(reader, RecordBatchReader)
             failure = None
             try:
                 if read.output_projection is not None or not read._adapter_read_type:
@@ -170,6 +175,8 @@ class PythonTableRead:
                         vector_field_indices=getattr(reader, 'vector_field_indices', None))
                 for batch in iter(reader.read_batch, None):
                     for row in iter(batch.next, None):
+                        if restore_ticks:
+                            row.replace(RecordBatchReader._restore_timestamps(row.row_tuple, timestamps, row.offset))
                         yield row
                         count += 1
                         if limit is not None and count >= limit:

@@ -407,6 +407,10 @@ class DataFileBatchReader(RecordBatchReader):
                 target_field = pa.field(name, array.type)
             elif array.type != target_field.type:
                 array = cast_array_for_schema_evolution(array, target_field.type)
+            # Keep nanosecond timestamps as integer ticks for merge comparisons.
+            if self.system_primary_key and pa.types.is_timestamp(array.type) and array.type.unit == 'ns':
+                array = array.cast(pa.int64())
+                target_field = target_field.with_type(array.type)
             out_arrays.append(array)
             out_fields.append(target_field)
         if not out_arrays:

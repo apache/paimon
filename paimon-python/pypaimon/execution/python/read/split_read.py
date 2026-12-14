@@ -1132,6 +1132,44 @@ class RawFileSplitRead(SplitRead):
         return fields
 
 
+class _MergePredicate:
+    def __init__(self, predicate, fields, paths=None):
+        # Only top-level timestamp[ns] fields enter the merge as integer ticks.
+        names = predicate_field_names(predicate)
+        timestamps = RecordBatchReader._nanosecond_fields(read_arrow_schema(fields))
+        timestamps = {i: (i, name, typ) for i, name, typ in timestamps
+                      if name in names and (not paths or len(paths[i]) == 1)}
+        self.predicate = self._prepare(predicate, timestamps) if timestamps else predicate
+
+    @classmethod
+    def _prepare(cls, predicate, timestamps):
+        if predicate.method in ('and', 'or'):
+            return predicate.new_literals([cls._prepare(child, timestamps) for child in predicate.literals])
+
+        field = timestamps.get(predicate.index)
+        if field is None:
+            return predicate
+        # Leaves on the same field may need different timestamp representations.
+        literals = predicate.timestamp_literals_in_units(field[2])
+        if literals is None:
+            return _TimestampObjectPredicate(predicate, field)
+        return predicate.new_literals(literals) if predicate.literals else predicate
+
+    def test(self, row):
+        return self.predicate.test(row)
+
+
+class _TimestampObjectPredicate:
+    def __init__(self, predicate, field):
+        self.predicate = predicate
+        self.restore = [field]
+
+    def test(self, row):
+        # Restore only when this leaf is reached, leaving the merge row in ticks.
+        values = RecordBatchReader._restore_timestamps(row.row_tuple, self.restore, row.offset)
+        return self.predicate.test(copy(row).replace(values))
+
+
 class MergeFileSplitRead(SplitRead):
     def __init__(
             self,
@@ -1327,7 +1365,8 @@ class MergeFileSplitRead(SplitRead):
             kv_reader = DropDeleteRecordReader(concat_reader)
         kv_unwrap_reader = KeyValueUnwrapRecordReader(kv_reader)
         if self.predicate_for_reader:
-            reader = FilterRecordReader(kv_unwrap_reader, self.predicate_for_reader)
+            reader = FilterRecordReader(
+                kv_unwrap_reader, _MergePredicate(self.predicate_for_reader, self.value_fields))
         else:
             reader = kv_unwrap_reader
         value_fields = self.value_fields
@@ -1368,10 +1407,9 @@ class MergeFileSplitRead(SplitRead):
                 flat_names = [f.name for f in self.outer_flat_read_type]
                 trimmed = trim_predicate_by_fields(self.predicate, flat_names)
                 if trimmed is not None:
-                    reader = FilterRecordReader(
-                        reader,
-                        rewrite_predicate_indices(
-                            trimmed, self.outer_flat_read_type))
+                    predicate = rewrite_predicate_indices(trimmed, self.outer_flat_read_type)
+                    reader = FilterRecordReader(reader, _MergePredicate(
+                        predicate, self.outer_flat_read_type, self.outer_extract_name_paths))
         if self.limit is not None and not limit_before_convert:
             reader = LimitedRecordReader(reader, self.limit)
         return reader

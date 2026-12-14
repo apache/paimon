@@ -17,11 +17,9 @@
 
 """Adapt already filtered native batches to the existing InternalRow view."""
 
-import polars
-
 from pypaimon.read.reader.field_indices import (
     blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader, _polars_arrow_table
+from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.table.row.offset_row import OffsetRow
 from pypaimon.table.row.row_kind import RowKind
 
@@ -48,8 +46,8 @@ def native_rows(batches, table, fields):
             # Arrow permits duplicate result names; Polars requires unique
             # names. Row access here is positional and retains every copy.
             batch = batch.rename_columns([str(index) for index in range(batch.num_columns)])
-        frame = polars.from_arrow(_polars_arrow_table(batch))
-        for values in RecordBatchReader._iter_df_rows(frame):
+        rows, _ = RecordBatchReader._batch_rows(batch)
+        for values in rows:
             row.replace(values[1:])
             row.set_row_kind_byte(RowKind.from_string(values[0]).value)
             yield row

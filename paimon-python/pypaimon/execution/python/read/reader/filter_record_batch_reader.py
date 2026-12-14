@@ -16,16 +16,14 @@
 # under the License.
 
 import logging
-from datetime import datetime
 from functools import reduce
 from typing import Callable, List, Optional
 
-import pandas
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
-from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimestampLiterals, _timestamp_literal_in_field_units
+from pypaimon.common.predicate import ARRAY_METHODS, Predicate
 from pypaimon.read.push_down_utils import has_array_predicate, predicate_field_names, predicate_supports_arrow_filter
 from pypaimon.read.reader.iface.record_batch_reader import (
     InternalRowWrapperIterator,
@@ -97,45 +95,12 @@ def _prepare_timestamp_predicate(predicate, timestamp_fields):
         field_type = timestamp_types.get(current.field)
         if field_type is None:
             continue
-        if current.method not in ('equal', 'notEqual', 'lessThan', 'lessOrEqual', 'greaterThan',
-                                  'greaterOrEqual', 'in', 'notIn', 'between', 'notBetween',
-                                  'isNull', 'isNotNull'):
+        literals = current.timestamp_literals_in_units(field_type)
+        if literals is None:
+            # All leaves on a field must use the same representation. Leave
+            # incompatible types and timezone mismatches on the existing path.
             del timestamp_types[current.field]
             continue
-        literals = []
-        try:
-            if isinstance(current.literals, TimestampLiterals):
-                ticks = current.literals.in_units(field_type.unit, field_type.tz is not None)
-                if ticks is None:
-                    del timestamp_types[current.field]
-                    continue
-                leaves.append((current, ticks))
-                continue
-            for value in current.literals or []:
-                if value is None or (isinstance(value, pa.TimestampScalar) and not value.is_valid):
-                    literals.append(None)
-                    continue
-                if isinstance(value, pa.TimestampScalar):
-                    compatible = (value.type.tz is None) == (field_type.tz is None)
-                else:
-                    compatible = (isinstance(value, datetime) and value is not pandas.NaT
-                                  and (value.utcoffset() is None) == (field_type.tz is None))
-                if not compatible:
-                    # All leaves on a field must use the same representation. Leave
-                    # incompatible types and timezone mismatches on the existing path.
-                    del timestamp_types[current.field]
-                    break
-                if isinstance(value, pandas.Timestamp):
-                    value = pa.scalar(value.asm8)
-                ticks = _timestamp_literal_in_field_units(value, field_type.unit)
-                if current.method in ('in', 'notIn') and not isinstance(ticks, int):
-                    # A fractional tick cannot equal any stored value.
-                    continue
-                literals.append(ticks)
-        except (OverflowError, ValueError):
-            # A timezone conversion may fail for a valid datetime at a calendar
-            # boundary. Preserve the original comparison and AND / OR short-circuit.
-            del timestamp_types[current.field]
         leaves.append((current, literals))
     if not timestamp_types:
         return predicate, ()

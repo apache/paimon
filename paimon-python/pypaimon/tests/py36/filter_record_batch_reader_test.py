@@ -129,6 +129,44 @@ class FilterRecordBatchReaderTest(unittest.TestCase):
 
 class RecordBatchReaderTest(unittest.TestCase):
     @parameterized.expand([
+        (name + '_' + api, api, tz)
+        for name, tz in [('timestamp', None), ('timestamp_ltz', 'UTC'), ('shanghai', 'Asia/Shanghai')]
+        for api in ['tuple_iterator', 'read_batch']
+    ])
+    def test_row_iteration_preserves_nanoseconds(self, name, api, tz):
+        ticks = [-(2 ** 63), -(2 ** 63) + 1, -2, -1, None, 1001, 1002, 2 ** 63 - 1]
+        column = pa.array(ticks, type=pa.timestamp('ns', tz=tz))
+        reader = _Batches([pa.RecordBatch.from_arrays([column], names=['ts'])])
+        values = [row[0] for row in self._read_rows(reader, api)]
+        self.assertEqual([None if v is None else v.value for v in values], ticks)
+        self.assertEqual(values[0].type, column.type)
+        self.assertEqual(values[-2], pd.Timestamp(1002, unit='ns', tz=tz))
+
+    def test_nanosecond_sequence_boundaries(self):
+        from pypaimon.execution.python.read.reader.data_file_batch_reader import DataFileBatchReader
+        from pypaimon.execution.python.read.reader.sort_merge_reader import builtin_seq_comparator
+        from pypaimon.execution.python.read.table_read import PythonTableRead
+        from pypaimon.read.reader.iface.record_batch_reader import RowPositionReader
+        from pypaimon.table.row.offset_row import OffsetRow
+
+        # The minimum int64 timestamp is a valid sequence value, distinct from NULL.
+        ticks = [None, -(2 ** 63), -(2 ** 63) + 1, -2, -1, 2 ** 63 - 1]
+        batch = pa.RecordBatch.from_arrays([pa.array(ticks, type=pa.timestamp('ns'))], names=['ts'])
+        fields = [DataField(0, 'ts', AtomicType('TIMESTAMP(9)'))]
+        reader = DataFileBatchReader(_Batches([batch]), None, None, ['ts'], fields, 0, 0, False, {})
+        iterator = RowPositionReader(reader).tuple_iterator()
+        rows = [OffsetRow(row, 0, 1) for row in iter(iterator.next, None)]
+        compare = builtin_seq_comparator(fields, ['ts'], True)
+        for left, right in zip(rows, rows[1:]):
+            self.assertLess(compare(left, right), 0)
+            self.assertGreater(compare(right, left), 0)
+
+        values = {'ts': [row.get_field(0) for row in rows]}
+        self.assertEqual(values['ts'], ticks)
+        result, = PythonTableRead._emit_overflow_safe_batches(values, len(rows), batch.schema)
+        self.assertTrue(result.equals(batch))
+
+    @parameterized.expand([
         (name + '_' + api, api, data_type, values, expected)
         for name, data_type, values, expected in [
             ('decimal_array', pa.list_(pa.decimal128(8, 2)),
@@ -265,6 +303,21 @@ class RecordBatchReaderTest(unittest.TestCase):
             self.assertIsNone(iterator.next())
         finally:
             reader.close()
+
+    @unittest.skipIf(hasattr(polars.DataFrame, 'iter_rows'), 'Only old Polars accepts duplicate column names')
+    def test_duplicate_columns_preserve_nanosecond_positions(self):
+        ids = pa.array([3, 4])
+        ts = pa.array([1001, None], type=pa.timestamp('ns'))
+        other = pa.array([1002, 2002], type=ts.type)
+        for names, columns, expected in [
+            (['ts', 'ts', 'v'], [other, ts, ids], [(pd.Timestamp(1001), 3), (None, 4)]),
+            (['id', 'id', 'ts'], [ids, ids, ts], [(3, pd.Timestamp(1001)), (4, None)]),
+            (['v', 'v'], [ts, ids], [(3,), (4,)]),
+        ]:
+            batch = pa.RecordBatch.from_arrays(columns, names=names)
+            for api in ['tuple_iterator', 'read_batch']:
+                with self.subTest(names=names, api=api):
+                    self.assertEqual(self._read_rows(_Batches([batch]), api), expected)
 
     @staticmethod
     def _read_rows(reader, api):

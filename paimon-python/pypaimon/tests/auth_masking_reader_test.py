@@ -18,12 +18,14 @@
 
 import json
 import unittest
+from datetime import datetime
 
 import pyarrow as pa
 
 from pypaimon.execution.python.read.reader.auth_masking_reader import (
     AuthFilterReader,
     AuthMaskingReader,
+    BatchToRecordReaderAdapter,
     ColumnProjectReader,
 )
 from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
@@ -46,6 +48,31 @@ class _FakeBatchReader(RecordBatchReader):
 
     def close(self):
         pass
+
+
+class TestBatchToRecordReaderAdapter(unittest.TestCase):
+
+    def test_preserves_timestamp_units_and_timezone_boundaries(self):
+        batch = pa.RecordBatch.from_pydict({
+            "ns": pa.array([2 ** 63 - 1, None], type=pa.timestamp("ns", tz="Asia/Shanghai")),
+            "us": pa.array([1002, None], type=pa.timestamp("us", tz="UTC")),
+        })
+        rows = BatchToRecordReaderAdapter(_FakeBatchReader([batch])).read_batch()
+
+        row = rows.next()
+        self.assertEqual(row.get_field(0), batch.column(0)[0])
+        self.assertEqual(row.get_field(1), batch.column(1)[0].as_py())
+        self.assertEqual(rows.next().row_tuple, (None, None))
+
+    def test_timestamps_outside_nanosecond_range(self):
+        value = datetime(2500, 1, 1)
+        for unit in ("s", "ms", "us"):
+            with self.subTest(unit=unit):
+                column = pa.array([value, -(2 ** 63)], type=pa.timestamp(unit))
+                batch = pa.RecordBatch.from_pydict({"ts": column})
+                rows = BatchToRecordReaderAdapter(_FakeBatchReader([batch])).read_batch()
+                self.assertEqual(rows.next().get_field(0), value)
+                self.assertEqual(rows.next().get_field(0), column[1])
 
 
 class TestAuthMaskingReaderTransforms(unittest.TestCase):
