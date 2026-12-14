@@ -76,6 +76,7 @@ public class NestedFieldFilterPushDownITCase extends CatalogITCaseBase {
         return Arrays.asList(
                 "CREATE TABLE NT (pk INT, s ROW<a INT, b STRING>, d DOUBLE)",
                 "CREATE TABLE FT (pk INT, s ROW<d DOUBLE, f FLOAT>, d DOUBLE)",
+                "CREATE TABLE ZPT (pk INT, d DOUBLE) PARTITIONED BY (d)",
                 "CREATE TABLE PPT (dt STRING, pk INT, s ROW<a INT>,"
                         + " PRIMARY KEY (dt, pk) NOT ENFORCED) PARTITIONED BY (dt)"
                         + " WITH ('bucket' = '1')");
@@ -185,6 +186,29 @@ public class NestedFieldFilterPushDownITCase extends CatalogITCaseBase {
         assertThat(rowsScannedByPlan("SELECT pk FROM FT WHERE d = 0.0E0")).isEqualTo(1);
         assertThat(rowsScannedByPlan("SELECT pk FROM FT WHERE d <= 0.0E0")).isEqualTo(1);
         assertThat(batchSql("SELECT pk FROM FT WHERE d = 0.0E0")).containsExactly(Row.of(1));
+    }
+
+    /**
+     * A bounded scan consumes a filter on partition keys only, so Flink never re-checks it. A zero
+     * bound is widened to keep both zeros, which suits pruning but not consuming: Flink does not
+     * match {@code -0.0} against an IN list or a DECIMAL {@code 0.0}, so those filters must stay
+     * with Flink and still return nothing.
+     */
+    @Test
+    public void testSignedZeroPartitionFilterIsRechecked() throws Exception {
+        FileStoreTable table = paimonTable("ZPT");
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(1, -0.0d));
+            commit.commit(write.prepareCommit());
+        }
+
+        assertThat(batchSql("SELECT d IN (0.0E0, 1.0E0), d >= 0.0 FROM ZPT"))
+                .containsExactly(Row.of(false, false));
+        assertThat(batchSql("SELECT pk FROM ZPT WHERE d IN (0.0E0, 1.0E0)")).isEmpty();
+        assertThat(batchSql("SELECT pk FROM ZPT WHERE d >= 0.0")).isEmpty();
+        assertThat(batchSql("SELECT pk FROM ZPT WHERE d = 0.0E0")).containsExactly(Row.of(1));
     }
 
     /**

@@ -76,6 +76,14 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
      */
     @Nullable private final org.apache.paimon.types.RowType tableType;
 
+    /**
+     * False once a FLOAT/DOUBLE zero literal is converted. The signed-zero bounds below never drop
+     * a row Flink would match, but can keep one it would not (Flink's {@code IN} and some casts
+     * treat {@code -0.0} and {@code 0.0} as distinct), so such a predicate is only safe for pruning
+     * and Flink must still evaluate the original filter.
+     */
+    private boolean exact = true;
+
     public PredicateConverter(RowType type) {
         this(new PredicateBuilder(toDataType(type)));
     }
@@ -421,10 +429,11 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
      * upper bound ({@code <}) takes {@code -0.0}, the other two take {@code 0.0}, and {@code = 0}
      * becomes the range {@code [-0.0, 0.0]}.
      */
-    private static Object signedZero(Object literal, boolean negative) {
+    private Object signedZero(Object literal, boolean negative) {
         if (!isFloatingPointZero(literal)) {
             return literal;
         }
+        exact = false;
         if (literal instanceof Float) {
             return negative ? -0.0f : 0.0f;
         }
@@ -436,7 +445,7 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
                 && ((Number) literal).doubleValue() == 0;
     }
 
-    private static LeafFunction withZero(boolean negative, LeafFunction op) {
+    private LeafFunction withZero(boolean negative, LeafFunction op) {
         return (field, literal) -> op.apply(field, signedZero(literal, negative));
     }
 
@@ -753,6 +762,20 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
         } catch (UnsupportedExpression e) {
             return Optional.empty();
         }
+    }
+
+    /**
+     * Like {@link #convert(org.apache.paimon.types.RowType, ResolvedExpression)}, but only returns
+     * a predicate that matches exactly the rows Flink would, so the caller may consume the filter
+     * instead of handing it back to Flink.
+     */
+    public static Optional<Predicate> convertExact(
+            org.apache.paimon.types.RowType tableType, ResolvedExpression filter) {
+        PredicateBuilder builder =
+                new PredicateBuilder(toDataType(LogicalTypeConversion.toLogicalType(tableType)));
+        PredicateConverter converter = new PredicateConverter(builder, tableType);
+        Optional<Predicate> predicate = convert(converter, filter);
+        return converter.exact ? predicate : Optional.empty();
     }
 
     /** Encounter an unsupported expression, the caller can choose to ignore this filter branch. */

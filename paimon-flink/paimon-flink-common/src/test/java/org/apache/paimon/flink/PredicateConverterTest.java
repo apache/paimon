@@ -678,6 +678,22 @@ public class PredicateConverterTest {
         // Non-zero literals are pushed as written.
         assertThat(call(BuiltInFunctionDefinitions.EQUALS, field, one).accept(converter))
                 .isEqualTo(builder.equal(0, oneValue));
+
+        // A zero bound is only safe for pruning, never for consuming the filter: Flink's IN
+        // does not match -0.0 against 0.0, yet the widened list does.
+        org.apache.paimon.types.RowType tableType = LogicalTypeConversion.toDataType(rowType);
+        assertThat(
+                        PredicateConverter.convertExact(
+                                tableType, call(BuiltInFunctionDefinitions.EQUALS, field, zero)))
+                .isEmpty();
+        assertThat(
+                        PredicateConverter.convertExact(
+                                tableType, call(BuiltInFunctionDefinitions.IN, field, one, zero)))
+                .isEmpty();
+        assertThat(
+                        PredicateConverter.convertExact(
+                                tableType, call(BuiltInFunctionDefinitions.EQUALS, field, one)))
+                .contains(builder.equal(0, oneValue));
     }
 
     public static Stream<Arguments> provideFloatingPointZeros() {

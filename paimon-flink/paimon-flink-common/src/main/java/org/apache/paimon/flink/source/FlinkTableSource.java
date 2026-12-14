@@ -127,7 +127,9 @@ public abstract class FlinkTableSource
                 unConsumedFilters.add(filter);
             } else {
                 Predicate p = predicateOptional.get();
-                if (isUnbounded() || !p.visit(onlyPartFieldsVisitor)) {
+                if (isUnbounded()
+                        || !p.visit(onlyPartFieldsVisitor)
+                        || !PredicateConverter.convertExact(table.rowType(), filter).isPresent()) {
                     unConsumedFilters.add(filter);
                 } else {
                     consumedFilters.add(filter);
