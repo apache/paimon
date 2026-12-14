@@ -148,6 +148,10 @@ def _recover_incomplete_append(connection, table_name):
             raise RuntimeError("LeRobot components have fewer rows than Dataset metadata.")
         if all(latest[name].next_row_id == count for name, count in expected.items()):
             return []
+        if latest["episodes"].next_row_id == expected["episodes"]:
+            raise RuntimeError(
+                "Cannot verify ownership of extra Frames without matching Episodes. "
+                "If an older append was interrupted, pause writes and recover with the original PyPaimon version.")
         return recovery.restore_legacy(connection.catalog, components, source_rows, ranges, current)
     restored = []
     for name, table in (("frames", frames), ("episodes", episodes)):
@@ -981,7 +985,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             _commit_metadata(connection, tables, tag_name, metadata, table.identifier,
                              frames_snapshot, episodes_snapshot)
         else:
-            for column in ("dataset_id", "index"):
+            for step, column in enumerate(("dataset_id", "index"), start=2):
                 if commit_properties is None:
                     if table.raw_table.create_global_index(column, index_type="btree") <= 0:
                         raise RuntimeError("LeRobot append did not refresh %s index." % column)
@@ -992,7 +996,8 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                     if not index_messages:
                         raise RuntimeError("LeRobot append did not refresh %s index." % column)
                     with closing(table.raw_table.new_batch_write_builder().new_commit()) as index_commit:
-                        _commit_messages(index_commit, index_messages, snapshot_properties=commit_properties)
+                        properties = recovery.commit_properties(pending, step) if pending else commit_properties
+                        _commit_messages(index_commit, index_messages, snapshot_properties=properties)
             kwargs = {}
             if pending:
                 kwargs["snapshot_properties"] = recovery.publication(

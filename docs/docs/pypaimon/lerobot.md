@@ -376,6 +376,11 @@ the original snapshot or a Tag created before the append.
 On REST catalogs, temporary tags protect pre-append snapshots. Pause writes
 before recovery and retry if interrupted.
 
+Before upgrading, resolve interrupted appends with the original PyPaimon version.
+If only Frames committed, verify that the extra rows belong to the failed append
+before calling `conn.recover_lerobot_append(table_name)`. Recovery requires an append
+ID or matching Episodes to verify ownership after the upgrade.
+
 A Dataset commit can succeed even if its response is lost; recovery returning
 `[]` does not mean the import failed. Record Dataset IDs before appending and
 compare them after recovery, with group writes paused:

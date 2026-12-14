@@ -106,8 +106,29 @@ def begin(catalog, components, ranges):
     return state
 
 
-def commit_properties(state):
-    return _properties({"status": "written", "id": state["id"]})
+def _written(state, step):
+    return {"status": "written", "id": state["id"], "step": step}
+
+
+def commit_properties(state, step=1):
+    return _properties(_written(state, step))
+
+
+def _owns_write(table, name, state, latest):
+    base_id = state["base"][name][0]
+    step = latest.id - base_id
+    if not 1 <= step <= (3 if name == "frames" else 1):
+        return False
+    # Each commit advances the snapshot ID by one. An intervening write shifts
+    # the step even if the intermediate snapshots have expired.
+    marker = _state(latest)
+    if "step" in marker:
+        return marker == _written(state, step)
+    # Older markers require an uninterrupted history to establish ownership.
+    if marker != {"status": "written", "id": state["id"]}:
+        return False
+    manager = table.snapshot_manager()
+    return all(_state(manager.get_snapshot_by_id(i)) == marker for i in range(base_id + 1, latest.id))
 
 
 def publication(catalog, components, state, plans, frames_snapshot, episodes_snapshot):
@@ -119,10 +140,11 @@ def publication(catalog, components, state, plans, frames_snapshot, episodes_sna
         table = components[name]
         base = _tag_snapshot(catalog, table.identifier, _tag(state))
         latest = _latest(table)
+        step = 3 if name == "frames" else 1
         if (_identity(base) != state["base"][name] or committed != base.id + 1
-                or latest.id != committed + (2 if name == "frames" else 0)
+                or latest.id != base.id + step
                 or latest.next_row_id != base.next_row_id + sum(plan["info"][field] for plan in plans)
-                or _state(latest) != {"status": "written", "id": state["id"]}):
+                or _state(latest) != _written(state, step)):
             raise RuntimeError("LeRobot %s commit does not match the planned append." % name)
         result[name] = _identity(latest)
     return _properties(dict(state, status="published", snapshots=result))
@@ -164,11 +186,7 @@ def restore(catalog, components, current):
         if "legacy" in state:
             owned = _identity(latest) == state["legacy"][name]
         else:
-            base_id = state["base"][name][0]
-            manager = table.snapshot_manager()
-            owned = latest.id > base_id and all(
-                _state(snapshot) == {"status": "written", "id": state["id"]}
-                for snapshot in (manager.get_snapshot_by_id(i) for i in range(base_id + 1, latest.id + 1)))
+            owned = _owns_write(table, name, state, latest)
         if not owned:
             raise RuntimeError("LeRobot recovery stopped at an independent %s write." % name)
         tag = _tag_snapshot(catalog, table.identifier, _tag(state))

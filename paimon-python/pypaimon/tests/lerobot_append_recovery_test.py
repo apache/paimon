@@ -61,7 +61,8 @@ def test_lost_publication_response(tmp_path, native_rest_catalog, published):
     state = marker(tables["datasets"])
     assert state["status"] == ("published" if published else "pending")
     for name in ("frames", "episodes"):
-        assert marker(tables[name]) == {"status": "written", "id": state["id"]}
+        assert marker(tables[name]) == {"status": "written", "id": state["id"],
+                                        "step": 3 if name == "frames" else 1}
     if not published:
         for name in ("frames", "episodes"):
             table = tables[name]
@@ -237,3 +238,86 @@ def test_failed_recovery_fence_keeps_data(tmp_path, native_rest_catalog, committ
     assert conn.recover_lerobot_append("robot") == ["frames", "episodes"]
     assert rows(conn, "robot_frames").num_rows == 5
     assert rows(conn, "robot_episodes").num_rows == 2
+
+
+@pytest.mark.parametrize("expired", [(1,), (2,), (1, 2)])
+def test_recover_after_intermediate_frames_expire(tmp_path, native_rest_catalog, expired):
+    conn, incoming = _group(tmp_path, native_rest_catalog)
+    frames = _tables(conn)["frames"]
+    base = recovery._latest(frames).id
+    with patch.object(aggregate, "_append_arrow", side_effect=TimeoutError()), pytest.raises(TimeoutError):
+        conn.append_to_lerobot("robot", incoming)
+    assert recovery._latest(frames).id == base + 3
+    for offset in expired:
+        frames.file_io.delete(frames.snapshot_manager().get_snapshot_path(base + offset), recursive=False)
+    assert conn.recover_lerobot_append("robot") == ["frames", "episodes"]
+    assert rows(conn, "robot_frames").num_rows == 5
+    assert rows(conn, "robot_episodes").num_rows == 2
+    conn.append_to_lerobot("robot", incoming)
+    assert rows(conn, "robot_frames").num_rows == 12
+
+
+def test_preserve_legacy_frames_only(tmp_path, native_rest_catalog):
+    conn, incoming = _group(tmp_path, native_rest_catalog)
+    commit_messages = aggregate._commit_messages
+    calls = []
+
+    def stop_before_episodes(commit, messages):
+        if calls:
+            raise TimeoutError("before Episodes")
+        calls.append(commit_messages(commit, messages))
+        return calls[0]
+
+    with patch.object(recovery, "begin", return_value=None), \
+            patch.object(recovery, "commit_properties", return_value=None), \
+            patch.object(aggregate, "_commit_messages", stop_before_episodes), \
+            pytest.raises(TimeoutError, match="before Episodes"):
+        conn.append_to_lerobot("robot", incoming)
+    tables = _tables(conn)
+    before = {name: recovery._identity(recovery._latest(table)) for name, table in tables.items()}
+    with pytest.raises(RuntimeError, match="original PyPaimon version"):
+        conn.recover_lerobot_append("robot")
+    assert rows(conn, "robot_frames").num_rows == 12
+    assert rows(conn, "robot_episodes").num_rows == 2
+    assert before == {name: recovery._identity(recovery._latest(table)) for name, table in tables.items()}
+    assert not any(table.list_tags() for table in tables.values())
+
+
+def test_expired_independent_commit_blocks_rollback(tmp_path, native_rest_catalog):
+    conn, incoming = _group(tmp_path, native_rest_catalog)
+    tables = _tables(conn)
+    frames = tables["frames"]
+    with patch.object(aggregate, "_append_arrow", side_effect=TimeoutError()), pytest.raises(TimeoutError):
+        conn.append_to_lerobot("robot", incoming)
+    state = recovery.pending(recovery._latest(tables["datasets"]))
+    frames.rollback_to(state["base"]["frames"][0] + 1)
+    recovery._record(frames, {}, recovery._latest(frames))
+    independent = recovery._latest(frames)
+    recovery._record(frames, recovery.commit_properties(state, 2), independent)
+    frames.file_io.delete(frames.snapshot_manager().get_snapshot_path(independent.id), recursive=False)
+    with pytest.raises(RuntimeError, match="independent frames"):
+        conn.recover_lerobot_append("robot")
+    assert rows(conn, "robot_frames").num_rows == 12
+    assert rows(conn, "robot_episodes").num_rows == 4
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_pending_without_commit_steps_requires_full_history(tmp_path, native_rest_catalog, expired):
+    conn, incoming = _group(tmp_path, native_rest_catalog)
+    frames = _tables(conn)["frames"]
+    base = recovery._latest(frames).id
+
+    def old_properties(state, *args):
+        return recovery._properties({"status": "written", "id": state["id"]})
+
+    with patch.object(recovery, "commit_properties", old_properties), \
+            patch.object(recovery, "publication", side_effect=TimeoutError()), pytest.raises(TimeoutError):
+        conn.append_to_lerobot("robot", incoming)
+    if expired:
+        frames.file_io.delete(frames.snapshot_manager().get_snapshot_path(base + 1), recursive=False)
+        with pytest.raises(RuntimeError, match="independent frames"):
+            conn.recover_lerobot_append("robot")
+        assert rows(conn, "robot_frames").num_rows == 12
+    else:
+        assert conn.recover_lerobot_append("robot") == ["frames", "episodes"]
+        assert rows(conn, "robot_frames").num_rows == 5
