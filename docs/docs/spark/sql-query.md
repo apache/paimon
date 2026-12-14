@@ -246,6 +246,45 @@ Scans below expressions using `input_file_name()`, `input_file_block_start()`, o
 `input_file_block_length()` are skipped: these functions need the source reader's
 task-local file context, which is not carried through a shuffle.
 
+### Reducing join and rank inputs in Spark 3.2
+
+Two optional extensions in `org.apache.paimon.spark.extensions` can reduce the number
+of rows processed by a join or a window. Add one or both after the Paimon session
+extension at startup. For example, to enable only the join rules, use the following.
+
+```bash
+--conf spark.sql.extensions=org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions,org.apache.paimon.spark.extensions.PaimonJoinExtensions
+```
+
+`PaimonJoinExtensions` applies to unhinted joins when CBO join reordering is off.
+
+* An independent lookup can filter one side of a compound inner join first, even when
+  another input groups rows and uses a `HAVING` filter. The rule keeps the grouped input
+  and its filter together. With exchange reuse enabled, it can preserve the same input
+  as a scalar subquery to allow Spark to share a shuffle.
+* For existence checks it can apply a lookup ahead of a semi join, use a semi join
+  for a positive `IN` projecting only the left key, or group repeated build keys on a
+  null-safe semi join. A distinct left projection can test membership against the
+  integer keys of an unfiltered partitioned fact table. This requires a single equality
+  to a filtered lookup and no other fact columns.
+* A filtered, unpartitioned input with an empty split plan can eliminate an inner join.
+  This requires full scans to be allowed. A row count estimate of zero is insufficient.
+
+Check join output rows and shuffle bytes. Weak filters or nearly unique build keys
+can increase work. Planning the filtered input can involve extra metadata I/O.
+
+`PaimonRankExtensions` handles `RANK() <= K` with one string, integer, long or date
+partition column, one numeric sort column and K from 1 to 1024. Each task drops a row
+only after seeing K strictly better rows in that group. Ties pass through. Spark
+still computes the final rank. Each task stores at most 16384 sort values across at
+most 1024 keys and stops filtering if a new key exceeds the size or capacity limit.
+Many ties can add CPU work without reducing shuffle.
+
+Both extensions require ordinary Paimon append scans in batch queries with ANSI mode
+off. They exclude query authorization, row tracking, data evolution, deletion vectors,
+explicit scan buckets and automatic scan protection tags. Logical rewrites also skip
+per-read overrides.
+
 ### TopN with NaN File Statistics
 
 Spark sorts `NaN` above numeric values. In Spark 3.5.9, descending
