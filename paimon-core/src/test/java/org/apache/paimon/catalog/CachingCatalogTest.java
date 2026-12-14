@@ -20,8 +20,12 @@ package org.apache.paimon.catalog;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.cache.CachingFileIO;
+import org.apache.paimon.fs.cache.LocalMemoryCacheManager;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestSidecar;
 import org.apache.paimon.options.MemorySize;
@@ -37,6 +41,7 @@ import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.table.source.TableScan;
@@ -46,6 +51,7 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.utils.FakeTicker;
+import org.apache.paimon.utils.FileType;
 
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Cache;
 import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
@@ -54,6 +60,7 @@ import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
@@ -77,6 +84,7 @@ import static java.util.Collections.singletonList;
 import static java.util.Collections.singletonMap;
 import static org.apache.paimon.data.BinaryString.fromString;
 import static org.apache.paimon.options.CatalogOptions.CACHE_EXPIRE_AFTER_ACCESS;
+import static org.apache.paimon.options.CatalogOptions.CACHE_FILE_FORMAT_METADATA_MAX_SIZE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_MAX_MEMORY;
@@ -713,6 +721,139 @@ class CachingCatalogTest extends CatalogTestBase {
         assertThat(caching.manifestSidecarCache).isNull();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"append", "primary-key", "data-evolution"})
+    void testFileFormatMetadataReachesReaders(String mode) throws Exception {
+        CachingCatalog caching = new CachingCatalog(catalog, new Options());
+        Identifier id = Identifier.create("db", "cached_data");
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.STRING())
+                        .column("col2", DataTypes.STRING())
+                        .option("file.format", "parquet");
+        if ("primary-key".equals(mode)) {
+            schema.primaryKey("pk").option("bucket", "1");
+        } else if ("data-evolution".equals(mode)) {
+            schema.option("row-tracking.enabled", "true").option("data-evolution.enabled", "true");
+        }
+        caching.createTable(id, schema.build(), false);
+        FileStoreTable table = (FileStoreTable) caching.getTable(id);
+        writeTableForTestManifestCache(table);
+        assertThat(caching.fileFormatMetadataCache.retainedBytes()).isZero();
+        long bytes = 0;
+        for (int i = 0; i < 2; i++) {
+            ReadBuilder read = table.copy(Collections.emptyMap()).newReadBuilder();
+            List<Integer> ids = new ArrayList<>();
+            read.newRead()
+                    .createReader(read.newScan().plan())
+                    .forEachRemaining(row -> ids.add(row.getInt(0)));
+            assertThat(ids).containsExactlyInAnyOrder(1, 2);
+            if (i == 0) {
+                bytes = caching.fileFormatMetadataCache.retainedBytes();
+                assertThat(bytes).isPositive();
+            } else {
+                assertThat(caching.fileFormatMetadataCache.retainedBytes()).isEqualTo(bytes);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "parquet,false",
+        "parquet,true",
+        "blob,false",
+        "blob,true",
+        "row,false",
+        "row,true"
+    })
+    void testCachedMetadataDoesNotMaskLostFiles(String format, boolean cacheBlocks)
+            throws Exception {
+        LocalMemoryCacheManager blocks = new LocalMemoryCacheManager(4096, 4096);
+        FileIO io = Mockito.spy(fileIO);
+        FileIO wrapped =
+                cacheBlocks
+                        ? new CachingFileIO(io, blocks, Collections.singleton(FileType.DATA))
+                        : io;
+        CachingCatalog caching =
+                new CachingCatalog(
+                        new FileSystemCatalog(wrapped, new Path(warehouse)), new Options());
+        Identifier id = Identifier.create("db", "lost_file");
+        boolean blob = "blob".equals(format);
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("file.format", blob ? "parquet" : format);
+        if (blob) {
+            schema.column("data", DataTypes.BLOB())
+                    .option("row-tracking.enabled", "true")
+                    .option("data-evolution.enabled", "true");
+        }
+        caching.createTable(id, schema.build(), false);
+        FileStoreTable table = (FileStoreTable) caching.getTable(id);
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(blob ? GenericRow.of(1, new BlobData(new byte[] {1})) : GenericRow.of(1));
+            commit.commit(write.prepareCommit());
+        }
+
+        DataSplit split = (DataSplit) table.newScan().plan().splits().get(0);
+        int column = blob ? 1 : 0;
+        assertThat(countRows(table, split, column)).isOne();
+        assertThat(caching.fileFormatMetadataCache.retainedBytes()).isPositive();
+        String fileName =
+                split.dataFiles().stream()
+                        .filter(file -> file.fileFormat().equals(format))
+                        .findFirst()
+                        .get()
+                        .fileName();
+        Path path = new Path(split.bucketPath(), fileName);
+
+        // Without either ignore option, a cache hit needs no extra existence check.
+        Table metadataOnly =
+                blob
+                        ? table.copy(singletonMap(CoreOptions.BLOB_AS_DESCRIPTOR.key(), "true"))
+                        : table;
+        int[] projection = blob ? new int[] {column} : new int[0];
+        Mockito.clearInvocations(io);
+        assertThat(countRows(metadataOnly, split, projection)).isOne();
+        Mockito.verify(io, Mockito.never()).exists(path);
+        if (!"row".equals(format)) {
+            Mockito.verify(io, Mockito.never()).newInputStream(path);
+        }
+
+        if (cacheBlocks) {
+            // Evict the data blocks while retaining the memoized size and the format metadata.
+            blocks.putBlock("other-file", 0, new byte[blocks.blockSize()]);
+        }
+        assertThat(fileIO.delete(path, false)).isTrue();
+
+        Table ignoreLost =
+                table.copy(singletonMap(CoreOptions.SCAN_IGNORE_LOST_FILE.key(), "true"));
+        Table ignoreCorrupt =
+                table.copy(singletonMap(CoreOptions.SCAN_IGNORE_CORRUPT_FILE.key(), "true"));
+        assertThat(countRows(ignoreLost, split, column)).isZero();
+        assertThatThrownBy(() -> countRows(ignoreCorrupt, split, column))
+                .isInstanceOf(FileNotFoundException.class);
+
+        Map<String, String> ignoreBoth = new HashMap<>();
+        ignoreBoth.put(CoreOptions.SCAN_IGNORE_LOST_FILE.key(), "true");
+        ignoreBoth.put(CoreOptions.SCAN_IGNORE_CORRUPT_FILE.key(), "true");
+        assertThat(countRows(metadataOnly.copy(ignoreBoth), split, projection)).isZero();
+    }
+
+    private static int countRows(Table table, DataSplit split, int... projection)
+            throws IOException {
+        AtomicInteger count = new AtomicInteger();
+        table.newReadBuilder()
+                .withProjection(projection)
+                .newRead()
+                .createReader(split)
+                .forEachRemaining(row -> count.incrementAndGet());
+        return count.get();
+    }
+
     @Test
     public void testReadCachesAreSharedWithinOneCatalog() throws Exception {
         CachingCatalog caching = new CachingCatalog(catalog, new Options());
@@ -727,20 +868,29 @@ class CachingCatalogTest extends CatalogTestBase {
         assertThat(table.copy(Collections.emptyMap()).globalIndexCache())
                 .isSameAs(caching.globalIndexCache);
 
+        assertThat(table.fileFormatMetadataCache()).isSameAs(caching.fileFormatMetadataCache);
+        assertThat(((FileStoreTable) caching.getTable(second)).fileFormatMetadataCache())
+                .isSameAs(caching.fileFormatMetadataCache);
+        assertThat(table.copy(Collections.emptyMap()).fileFormatMetadataCache())
+                .isSameAs(caching.fileFormatMetadataCache);
+        assertThat(caching.fileFormatMetadataCache.maxBytes()).isEqualTo(64L << 20);
         assertThat(caching.globalIndexCache.metadata().maxBytes()).isEqualTo(32L << 20);
         assertThat(caching.globalIndexCache.content().maxBytes()).isEqualTo(128L << 20);
 
         CachingCatalog other = new CachingCatalog(catalog, new Options());
+        assertThat(other.fileFormatMetadataCache).isNotSameAs(caching.fileFormatMetadataCache);
         assertThat(other.globalIndexCache.metadata())
                 .isNotSameAs(caching.globalIndexCache.metadata());
         assertThat(other.globalIndexCache.content())
                 .isNotSameAs(caching.globalIndexCache.content());
 
         Options options = new Options();
+        options.set(CACHE_FILE_FORMAT_METADATA_MAX_SIZE, MemorySize.ofBytes(0));
         options.set(CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE, MemorySize.ofBytes(0));
         options.set(CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE, MemorySize.ofKibiBytes(32));
         FileStoreTable configured =
                 (FileStoreTable) new CachingCatalog(catalog, options).getTable(first);
+        assertThat(configured.fileFormatMetadataCache().maxBytes()).isZero();
         assertThat(configured.globalIndexCache().metadata().maxBytes()).isZero();
         assertThat(configured.globalIndexCache().content().maxBytes()).isEqualTo(32L << 10);
     }

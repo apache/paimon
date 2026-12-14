@@ -175,3 +175,25 @@ With `spawn`, PyPaimon preserves cache configuration when `CachingFileIO` is pic
 process-local managers across tasks; memory entries are not copied from the parent, and disk caches
 scan their directory on first restore. With `fork`, create the catalog after forking to avoid
 inheriting cache locks.
+
+## Java catalog metadata and index caches
+
+When `cache-enabled` is true (the default), each Java catalog maintains three in-memory
+caches for immutable files. Tables and their copies from the same catalog reuse these caches.
+Each cache grows on demand and evicts its least recently used entries according to their
+estimated memory size. Set any limit to `0` to disable that cache independently.
+
+| Catalog option | Default | Cached data |
+|---|---|---|
+| `cache.file-format-metadata.max-size` | 64 MiB | Parquet footers, ROW footers and block indexes, and decoded BLOB offsets and lengths |
+| `cache.global-index-metadata.max-size` | 32 MiB | BTree, bitmap and multivalue footers and directories, and FM container and partition metadata |
+| `cache.global-index-content.max-size` | 128 MiB | BTree and FM data blocks, bitmap and multivalue dictionary blocks and decoded Roaring bitmaps |
+
+The two global index limits keep frequently read directories in memory even when a scan
+reads many data blocks. With the content cache disabled, FM queries that need suffix
+location fall back to a scan. BLOB payloads are read on demand. Deferred index queries
+reopen their planned files so checkpoint recovery detects a missing index.
+
+These caches work independently of `local-cache.enabled`. Each catalog has its own limits
+and entries. Use separate catalogs for readers with different storage permissions.
+Serializing a table to a worker leaves its catalog caches behind.
