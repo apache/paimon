@@ -73,34 +73,6 @@ public class SparkInternalRowTest {
     @TempDir java.nio.file.Path tempPath;
 
     @Test
-    public void testCompactDecimalRead() {
-        SparkInternalRow sparkRow = SparkInternalRow.create(RowType.of(DataTypes.DECIMAL(18, 2)));
-        for (long value : new long[] {0L, -1L, 1230L, 999999999999999999L, -999999999999999999L}) {
-            sparkRow.replace(GenericRow.of(Decimal.fromUnscaledLong(value, 18, 2)));
-            org.apache.spark.sql.types.Decimal result = sparkRow.getDecimal(0, 18, 2);
-            assertThat(result.toJavaBigDecimal()).isEqualTo(BigDecimal.valueOf(value, 2));
-            assertThat(result.precision()).isEqualTo(18);
-            assertThat(result.scale()).isEqualTo(2);
-        }
-    }
-
-    @Test
-    public void testDecimalReadFallback() {
-        SparkInternalRow row =
-                SparkInternalRow.create(
-                        RowType.of(DataTypes.DECIMAL(18, 2), DataTypes.DECIMAL(38, 2)));
-        BigDecimal wide = new BigDecimal("1234567890123456789012345678.90");
-        row.replace(
-                GenericRow.of(
-                        Decimal.fromUnscaledLong(123L, 10, 1),
-                        Decimal.fromBigDecimal(wide, 38, 2)));
-
-        // A generic row can supply a decimal with a different scale. Do not reinterpret its bits.
-        assertThat(row.getDecimal(0, 18, 2).toJavaBigDecimal()).isEqualTo(new BigDecimal("12.3"));
-        assertThat(row.getDecimal(1, 38, 2).toJavaBigDecimal()).isEqualTo(wide);
-    }
-
-    @Test
     public void test() {
         TimeZone tz = TimeZone.getDefault();
         TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));

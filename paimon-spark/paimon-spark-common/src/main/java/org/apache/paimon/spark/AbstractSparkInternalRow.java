@@ -160,11 +160,6 @@ public abstract class AbstractSparkInternalRow extends SparkInternalRow {
     @Override
     public Decimal getDecimal(int ordinal, int precision, int scale) {
         org.apache.paimon.data.Decimal decimal = row.getDecimal(ordinal, precision, scale);
-        // As in Spark's UnsafeRow, use the declared precision and scale for compact decimals.
-        // Going through java.math.BigDecimal also allocates a scala.math.BigDecimal per value.
-        if (decimal.isCompact() && decimal.precision() == precision && decimal.scale() == scale) {
-            return Decimal.apply(decimal.toUnscaledLong(), precision, scale);
-        }
         return fromPaimon(decimal);
     }
 
