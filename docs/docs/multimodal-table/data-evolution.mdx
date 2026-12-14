@@ -213,6 +213,31 @@ row ID. Assign only the columns you intend to change; assigning every column
 can remove the I/O benefit of a partial update. Partition columns cannot be
 changed by a matched partial update.
 
+#### Runtime target partition pruning in Spark MERGE
+
+For batches that touch a small subset of target partitions, enable runtime pruning
+before Spark plans the target splits:
+
+```sql
+SET spark.paimon.data-evolution.merge-into.dynamic-partition-pruning.enabled = true;
+```
+
+The option is off by default. It applies to a separate Paimon batch source when
+the `ON` clause compares every target partition column directly to a source column
+of the same type using `=` or `<=>`. Supported keys are binary-collated strings,
+booleans, dates, and integral types. The planner preserves whole partition-key tuples.
+MERGE with `WHEN NOT MATCHED BY SOURCE`, an existing static target partition
+predicate, or an unsupported source plan uses the existing target planner. A
+partition set larger than 1,024 entries or a tuple with more than 512 total string
+characters also uses the existing planner. If the narrow shared MERGE join is
+selected, the command uses its pinned source and skips this optimization.
+
+Runtime pruning creates a local Spark checkpoint of the source columns used by
+MERGE so the keys and rows stay consistent for the duration of the command. A lost
+checkpoint can fail the MERGE. Compare complete SQL time and executor storage
+usage before enabling it for a workload that touches most target partitions or
+has a large source batch.
+
 #### Reuse MERGE Matching Results
 
 For `MERGE INTO` statements containing both matched updates and unmatched

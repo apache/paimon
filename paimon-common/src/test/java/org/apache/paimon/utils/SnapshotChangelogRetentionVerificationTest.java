@@ -102,4 +102,91 @@ class SnapshotChangelogRetentionVerificationTest {
         assertThat(config.getChangelogMaxDeletes()).isEqualTo(2);
         assertThat(config.isChangelogDecoupled()).isEqualTo(independent);
     }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testConsumerChangelogOnly(boolean consumerChangelogOnly) {
+        Options options = new Options();
+        options.setString("snapshot.num-retained.min", "1");
+        options.setString("snapshot.num-retained.max", "1");
+        options.setString("changelog.num-retained.max", "100");
+        options.setString("consumer.changelog-only", String.valueOf(consumerChangelogOnly));
+        CoreOptions table = new CoreOptions(options);
+        ExpireConfig expected = table.expireConfig();
+        ExpireConfig actual =
+                ProcedureUtils.fillInSnapshotOptions(table, null, null, null, null).build();
+        assertThat(expected.isConsumerChangelogOnly()).isEqualTo(consumerChangelogOnly);
+        assertThat(actual.isChangelogDecoupled()).isTrue();
+        assertThat(actual.isConsumerChangelogOnly()).isEqualTo(expected.isConsumerChangelogOnly());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        // decoupled table, retain_max override keeps changelogs no longer than snapshots
+        "1, 100, 200, false",
+        // coupled table, retain_max override decouples only this expiration
+        "4, 4, 1, false",
+        // decoupled table, retain_max override still keeps changelogs longer
+        "1, 100, 50, true"
+    })
+    void testConsumerChangelogOnlyWithRetainMaxOverride(
+            int snapshotRetainMax, int changelogRetainMax, int retainMax, boolean expected) {
+        Options options = new Options();
+        options.setString("snapshot.num-retained.min", "1");
+        options.setString("snapshot.num-retained.max", String.valueOf(snapshotRetainMax));
+        options.setString("changelog.num-retained.max", String.valueOf(changelogRetainMax));
+        options.setString("consumer.changelog-only", "true");
+        ExpireConfig config =
+                ProcedureUtils.fillInSnapshotOptions(
+                                new CoreOptions(options), retainMax, null, null, null)
+                        .build();
+        assertThat(config.isChangelogDecoupled()).isEqualTo(changelogRetainMax > retainMax);
+        assertThat(config.isConsumerChangelogOnly()).isEqualTo(expected);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testConsumerChangelogOnlyWithOlderThanOverride(boolean independent) {
+        Options options = new Options();
+        options.setString("consumer.changelog-only", "true");
+        if (independent) {
+            options.setString("changelog.time-retained", "7 d");
+        }
+        long cutoff = System.currentTimeMillis() - Duration.ofHours(1).toMillis();
+        ExpireConfig config =
+                ProcedureUtils.fillInSnapshotOptions(
+                                new CoreOptions(options),
+                                null,
+                                null,
+                                new Timestamp(cutoff).toString(),
+                                null)
+                        .build();
+        assertThat(config.isChangelogDecoupled()).isEqualTo(independent);
+        assertThat(config.isConsumerChangelogOnly()).isEqualTo(independent);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testConsumerChangelogOnlyFollowsPersistedLifecycle(boolean persistedDecoupled) {
+        Options persisted = new Options();
+        persisted.setString("snapshot.num-retained.min", "1");
+        persisted.setString("snapshot.num-retained.max", persistedDecoupled ? "1" : "4");
+        persisted.setString("changelog.num-retained.max", "4");
+        persisted.setString("consumer.changelog-only", "true");
+        // the procedure's dynamic options decouple changelogs only for this expiration
+        Options effective = new Options(persisted.toMap());
+        effective.setString("snapshot.num-retained.max", "1");
+        ExpireConfig config =
+                ProcedureUtils.fillInSnapshotOptions(
+                                new CoreOptions(persisted),
+                                new CoreOptions(effective),
+                                null,
+                                null,
+                                null,
+                                null)
+                        .build();
+        assertThat(config.getSnapshotRetainMax()).isEqualTo(1);
+        assertThat(config.isChangelogDecoupled()).isTrue();
+        assertThat(config.isConsumerChangelogOnly()).isEqualTo(persistedDecoupled);
+    }
 }

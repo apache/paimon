@@ -380,19 +380,19 @@ and snapshots `1` and `2` exist. See [Manage Tags](../maintenance/manage-tags) f
 
 Specify a snapshot and retention period, or omit them to tag the latest snapshot without an
 explicit retention period. `IF NOT EXISTS` leaves an existing tag unchanged; `REPLACE TAG`
-updates an existing tag.
+updates an existing tag (and clears its retention if `RETAIN` is omitted).
 
 ```sql
--- create a tag based on the latest snapshot and no retention.
+-- create a tag based on the latest snapshot without an explicit retention (uses tag.default-time-retained if set).
 ALTER TABLE T CREATE TAG `TAG-1`;
 
--- create a tag based on the latest snapshot and no retention if it doesn't exist.
+-- create a tag based on the latest snapshot if it doesn't exist, without an explicit retention (uses tag.default-time-retained if set).
 ALTER TABLE T CREATE TAG IF NOT EXISTS `TAG-1`;
 
 -- create a tag based on the latest snapshot and retain it for 7 day.
 ALTER TABLE T CREATE TAG `TAG-2` RETAIN 7 DAYS;
 
--- create a tag based on snapshot-1 and no retention.
+-- create a tag based on snapshot-1 without an explicit retention (uses tag.default-time-retained if set).
 ALTER TABLE T CREATE TAG `TAG-3` AS OF VERSION 1;
 
 -- create a tag based on snapshot-2 and retain it for 12 hour.
@@ -403,6 +403,9 @@ ALTER TABLE T REPLACE TAG `TAG-4` AS OF VERSION 2 RETAIN 24 HOURS;
 
 -- Create the tag if missing, or replace it if it exists.
 ALTER TABLE T CREATE OR REPLACE TAG `TAG-5` AS OF VERSION 2 RETAIN 24 HOURS;
+
+-- Without RETAIN, a missing tag uses tag.default-time-retained and an existing tag keeps its retention.
+ALTER TABLE T CREATE OR REPLACE TAG `TAG-5` AS OF VERSION 2;
 ```
 When `tag.automatic-creation` is enabled, only one automatic tag can be created per snapshot.
 

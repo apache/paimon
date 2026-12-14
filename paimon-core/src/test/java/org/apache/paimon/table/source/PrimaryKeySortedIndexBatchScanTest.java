@@ -61,6 +61,7 @@ import java.util.concurrent.CompletableFuture;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
@@ -75,12 +76,16 @@ class PrimaryKeySortedIndexBatchScanTest {
     void testOrdinaryBatchScanUsesSnapshotScopedSortedIndex() {
         ScanFixture fixture = fixture(reader(2));
 
-        TableScan.Plan result = fixture.scan.plan();
+        SnapshotReader.Plan result = (SnapshotReader.Plan) fixture.scan.plan();
 
+        assertThat(result.watermark()).isEqualTo(123L);
+        assertThat(result.snapshotId()).isEqualTo(11L);
+        assertThat(result.snapshot()).isSameAs(fixture.snapshot);
         assertThat(result.splits()).singleElement().isInstanceOf(IndexedSplit.class);
         IndexedSplit indexedSplit = (IndexedSplit) result.splits().get(0);
         assertThat(indexedSplit.dataSplit().dataFiles()).containsExactly(fixture.dataFile);
         assertThat(indexedSplit.rowRanges()).containsExactly(new Range(2, 2));
+        verify(fixture.scan.snapshotReader.snapshotManager(), never()).snapshot(anyLong());
     }
 
     @Test
@@ -144,6 +149,23 @@ class PrimaryKeySortedIndexBatchScanTest {
     }
 
     @Test
+    void testPostProcessPlanSkipsIndexWhenSnapshotIsMissing() {
+        ScanFixture fixture = fixture(reader(2));
+        TableScan.Plan dataPlan =
+                new PlanImpl(
+                        123L,
+                        11L,
+                        null,
+                        Collections.singletonList(dataSplit(11, fixture.dataFile)));
+
+        TableScan.Plan result = fixture.scan.postProcessPlan(dataPlan);
+
+        assertThat(result).isSameAs(dataPlan);
+        verify(fixture.scan.snapshotReader.snapshotManager(), never()).snapshot(anyLong());
+        verify(fixture.scan.snapshotReader, never()).indexFileHandler();
+    }
+
+    @Test
     void testUnindexedFilterSkipsSortedIndexPlanning() {
         ScanFixture fixture = fixture(reader(2));
         Predicate idFilter =
@@ -194,14 +216,13 @@ class PrimaryKeySortedIndexBatchScanTest {
         when(snapshot.schemaId()).thenReturn(schema.id());
         SnapshotManager snapshotManager = mock(SnapshotManager.class);
         when(snapshotManager.latestSnapshot()).thenReturn(snapshot);
-        when(snapshotManager.snapshot(11)).thenReturn(snapshot);
         SnapshotReader snapshotReader = mock(SnapshotReader.class, RETURNS_SELF);
         when(snapshotReader.snapshotManager()).thenReturn(snapshotManager);
         when(snapshotReader.hasNonPartitionFilter()).thenReturn(true);
         when(snapshotReader.read())
                 .thenReturn(
                         new PlanImpl(
-                                null, 11L, snapshot, Collections.<Split>singletonList(dataSplit)));
+                                123L, 11L, snapshot, Collections.<Split>singletonList(dataSplit)));
         IndexFileHandler indexFileHandler = mock(IndexFileHandler.class);
         when(snapshotReader.indexFileHandler()).thenReturn(indexFileHandler);
         when(indexFileHandler.scan(
@@ -229,7 +250,7 @@ class PrimaryKeySortedIndexBatchScanTest {
                         (ignoredFile, ignoredDefinition, ignoredPayloads, ignoredTotalRowCount) ->
                                 reader);
         scan.withFilter(predicate);
-        return new ScanFixture(dataFile, scan);
+        return new ScanFixture(dataFile, scan, snapshot);
     }
 
     private static GlobalIndexReader reader(long rowPosition) {
@@ -294,10 +315,12 @@ class PrimaryKeySortedIndexBatchScanTest {
 
         private final DataFileMeta dataFile;
         private final PrimaryKeyBatchScan scan;
+        private final Snapshot snapshot;
 
-        private ScanFixture(DataFileMeta dataFile, PrimaryKeyBatchScan scan) {
+        private ScanFixture(DataFileMeta dataFile, PrimaryKeyBatchScan scan, Snapshot snapshot) {
             this.dataFile = dataFile;
             this.scan = scan;
+            this.snapshot = snapshot;
         }
     }
 }

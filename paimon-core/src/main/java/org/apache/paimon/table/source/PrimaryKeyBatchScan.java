@@ -135,9 +135,10 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
             return dataPlan;
         }
         SnapshotReader.Plan snapshotPlan = (SnapshotReader.Plan) dataPlan;
+        Snapshot snapshot = snapshotPlan.snapshot();
         if (!options().globalIndexEnabled()
                 || definitions.isEmpty()
-                || snapshotPlan.snapshotId() == null
+                || snapshot == null
                 || snapshotPlan.splits().isEmpty()) {
             return dataPlan;
         }
@@ -162,12 +163,6 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
             dataSplits.add((DataSplit) split);
         }
 
-        long snapshotId = snapshotPlan.snapshotId();
-        Snapshot snapshot = snapshotReader.snapshotManager().snapshot(snapshotId);
-        if (snapshot == null) {
-            return dataPlan;
-        }
-
         IndexFileHandler indexFileHandler = snapshotReader.indexFileHandler();
         if (indexFileHandler == null) {
             return dataPlan;
@@ -183,7 +178,8 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
                                     && definitionFieldIds.contains(meta.indexFieldId());
                         });
         PrimaryKeySortedIndexScan.Plan indexPlan =
-                PrimaryKeySortedIndexScan.plan(snapshotId, dataSplits, definitions, indexEntries);
+                PrimaryKeySortedIndexScan.plan(
+                        snapshot.id(), dataSplits, definitions, indexEntries);
         PrimaryKeySortedIndexScan.ReaderFactory factory =
                 readerFactory == null
                         ? PrimaryKeySortedIndexScan.readerFactory(
@@ -198,8 +194,8 @@ public class PrimaryKeyBatchScan extends AbstractBatchTableScan {
         PrimaryKeySortedIndexResult result = new PrimaryKeySortedIndexResult(evaluated);
         return new PlanImpl(
                 snapshotPlan.watermark(),
-                snapshotPlan.snapshotId(),
-                snapshotPlan.snapshot(),
+                snapshot.id(),
+                snapshot,
                 new ArrayList<>(result.splits()));
     }
 }
