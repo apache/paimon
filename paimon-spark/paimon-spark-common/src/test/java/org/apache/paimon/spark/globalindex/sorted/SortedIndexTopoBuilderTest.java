@@ -18,8 +18,15 @@
 
 package org.apache.paimon.spark.globalindex.sorted;
 
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
+import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexer;
+import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.spark.globalindex.sorted.SortedIndexTopoBuilder.BuildTaskLookup;
 import org.apache.paimon.spark.globalindex.sorted.SortedIndexTopoBuilder.SortedBuildTask;
@@ -31,7 +38,6 @@ import org.apache.paimon.utils.Range;
 
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
-import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.plans.logical.RepartitionByExpression;
 import org.apache.spark.sql.catalyst.plans.logical.Sort;
@@ -43,11 +49,9 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
-
-import scala.collection.JavaConverters;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -62,88 +66,119 @@ public class SortedIndexTopoBuilderTest {
     void testExtractRowArrayMultivalueKeys() {
         RowType elementType =
                 RowType.of(
-                        new DataField(1, "tag_id", DataTypes.INT()),
+                        new DataField(1, "tag_ts", DataTypes.TIMESTAMP(9)),
                         new DataField(2, "tag_key", DataTypes.STRING()),
                         new DataField(3, "ignored", DataTypes.ARRAY(DataTypes.INT())));
         DataField tags = new DataField(0, "tags", DataTypes.ARRAY(elementType));
         Options options = new Options();
-        options.set("fields.tags.index-options", "{\"fields\":\"tag_id,tag_key\"}");
-        GlobalIndexKeyExtractor extractor =
+        options.set("fields.tags.index-options", "{\"fields\":\"tag_ts,tag_key\"}");
+        GlobalIndexKeyExtractor baseExtractor =
                 new MultiValueGlobalIndexer(tags, options).keyExtractor();
+        AtomicInteger extractCalls = new AtomicInteger();
+        GlobalIndexKeyExtractor countingExtractor =
+                new GlobalIndexKeyExtractor() {
+                    @Override
+                    public boolean localSort() {
+                        return baseExtractor.localSort();
+                    }
 
-        RowType selectedReadType =
-                RowType.of(
-                        tags,
-                        SpecialFields.ROW_ID,
-                        new DataField(-1, TASK_ID, DataTypes.BIGINT().notNull()));
+                    @Override
+                    public org.apache.paimon.types.DataType keyType() {
+                        return baseExtractor.keyType();
+                    }
 
-        List<Row> input =
+                    @Override
+                    public void extract(Object sourceValue, KeyConsumer consumer)
+                            throws java.io.IOException {
+                        extractCalls.incrementAndGet();
+                        baseExtractor.extract(sourceValue, consumer);
+                    }
+                };
+
+        RowType readType = RowType.of(tags, SpecialFields.ROW_ID);
+        List<InternalRow> input =
                 Arrays.asList(
-                        RowFactory.create(
-                                JavaConverters.asScalaBufferConverter(
-                                                Arrays.asList(
-                                                        RowFactory.create(
-                                                                10,
-                                                                "color",
-                                                                JavaConverters
-                                                                        .asScalaBufferConverter(
-                                                                                Collections
-                                                                                        .singletonList(
-                                                                                                1))
-                                                                        .asScala()),
-                                                        null,
-                                                        RowFactory.create(null, "scene", null)))
-                                        .asScala(),
-                                0L,
+                        GenericRow.of(
+                                new GenericArray(
+                                        new Object[] {
+                                            GenericRow.of(
+                                                    Timestamp.fromEpochMillis(0L, 100),
+                                                    BinaryString.fromString("color"),
+                                                    new GenericArray(new int[] {1})),
+                                            null,
+                                            GenericRow.of(
+                                                    Timestamp.fromEpochMillis(0L, 200),
+                                                    BinaryString.fromString("scene"),
+                                                    null)
+                                        }),
                                 0L),
-                        RowFactory.create(null, 1L, 0L),
-                        RowFactory.create(
-                                JavaConverters.asScalaBufferConverter(Collections.emptyList())
-                                        .asScala(),
-                                2L,
-                                1L),
-                        RowFactory.create(
-                                JavaConverters.asScalaBufferConverter(
-                                                Collections.singletonList(
-                                                        RowFactory.create(null, null, null)))
-                                        .asScala(),
-                                3L,
-                                1L));
+                        GenericRow.of(null, 1L),
+                        GenericRow.of(new GenericArray(new Object[0]), 2L),
+                        GenericRow.of(
+                                new GenericArray(new Object[] {GenericRow.of(null, null, null)}),
+                                3L));
 
         Iterator<Row> extracted =
-                SortedIndexTopoBuilder.extractPartitionKeys(
-                        input.iterator(), selectedReadType, extractor);
+                SortedIndexTopoBuilder.extractInternalRowKeys(
+                        input.iterator(), readType, tags, 2L, countingExtractor);
+
+        // Consuming the first element's keys must not eagerly extract later elements of the row.
+        assertThat(extracted.hasNext()).isTrue();
+        Row first = extracted.next();
+        assertThat(extractCalls.get()).isEqualTo(1);
+        Row second = extracted.next();
+        assertThat(extractCalls.get()).isEqualTo(1);
+
         List<Row> rows = new ArrayList<>();
+        rows.add(first);
+        rows.add(second);
         extracted.forEachRemaining(rows::add);
 
-        assertThat(rows).hasSize(6);
+        assertThat(rows).hasSize(7);
+        KeySerializer tsSerializer = KeySerializer.create(DataTypes.TIMESTAMP(9));
+
+        byte[] key0 = (byte[]) rows.get(0).get(1);
         assertThat(rows.get(0).getLong(0)).isEqualTo(0L);
         assertThat(rows.get(0).getLong(2)).isEqualTo(0L);
-        assertThat(ByteBuffer.wrap((byte[]) rows.get(0).get(1)).getInt()).isEqualTo(1);
-        assertThat(rows.get(1).getLong(0)).isEqualTo(0L);
-        assertThat(rows.get(1).getLong(2)).isEqualTo(0L);
+        assertThat(ByteBuffer.wrap(key0, 0, Integer.BYTES).getInt()).isEqualTo(1);
+        assertThat(
+                        tsSerializer.deserialize(
+                                MemorySlice.wrap(key0)
+                                        .slice(Integer.BYTES, key0.length - Integer.BYTES)))
+                .isEqualTo(Timestamp.fromEpochMillis(0L, 100));
+
         assertThat((byte[]) rows.get(1).get(1))
                 .isEqualTo(
                         ByteBuffer.allocate(Integer.BYTES + 5)
                                 .putInt(2)
                                 .put("color".getBytes(StandardCharsets.UTF_8))
                                 .array());
-        assertThat((byte[]) rows.get(2).get(1))
+
+        byte[] key2 = (byte[]) rows.get(2).get(1);
+        assertThat(ByteBuffer.wrap(key2, 0, Integer.BYTES).getInt()).isEqualTo(1);
+        assertThat(
+                        tsSerializer.deserialize(
+                                MemorySlice.wrap(key2)
+                                        .slice(Integer.BYTES, key2.length - Integer.BYTES)))
+                .isEqualTo(Timestamp.fromEpochMillis(0L, 200));
+
+        assertThat((byte[]) rows.get(3).get(1))
                 .isEqualTo(
                         ByteBuffer.allocate(Integer.BYTES + 5)
                                 .putInt(2)
                                 .put("scene".getBytes(StandardCharsets.UTF_8))
                                 .array());
+
         // Null array, empty array, and all-null selected fields each preserve a null placeholder.
-        assertThat(rows.get(3).getLong(0)).isEqualTo(0L);
-        assertThat(rows.get(3).isNullAt(1)).isTrue();
-        assertThat(rows.get(3).getLong(2)).isEqualTo(1L);
-        assertThat(rows.get(4).getLong(0)).isEqualTo(1L);
+        assertThat(rows.get(4).getLong(0)).isEqualTo(0L);
         assertThat(rows.get(4).isNullAt(1)).isTrue();
-        assertThat(rows.get(4).getLong(2)).isEqualTo(2L);
+        assertThat(rows.get(4).getLong(2)).isEqualTo(1L);
         assertThat(rows.get(5).getLong(0)).isEqualTo(1L);
         assertThat(rows.get(5).isNullAt(1)).isTrue();
-        assertThat(rows.get(5).getLong(2)).isEqualTo(3L);
+        assertThat(rows.get(5).getLong(2)).isEqualTo(2L);
+        assertThat(rows.get(6).getLong(0)).isEqualTo(1L);
+        assertThat(rows.get(6).isNullAt(1)).isTrue();
+        assertThat(rows.get(6).getLong(2)).isEqualTo(3L);
     }
 
     @Test
