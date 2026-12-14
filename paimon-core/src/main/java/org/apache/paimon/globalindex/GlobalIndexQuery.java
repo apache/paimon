@@ -23,6 +23,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner.IndexMetaFileGroup;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.btree.CompositeBTreePredicate;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
@@ -193,6 +194,15 @@ class GlobalIndexQuery {
             }
         }
 
+        // A deferred lookup opens a reader per child. Batch bitmap lookups only after
+        // composite planning, leaving other index definitions their original comparisons.
+        GlobalIndexEvaluator.combineInPredicates(
+                compound.function(),
+                predicates,
+                field -> {
+                    List<IndexGroup> indexed = groups.get(rowType.getField(field.name()).id());
+                    return indexed != null && indexed.stream().allMatch(IndexGroup::isBitmap);
+                });
         for (int i = 0; i < predicates.size(); i++) {
             Predicate child = predicates.get(i);
             GlobalIndexQuery query = null;
@@ -983,6 +993,10 @@ class GlobalIndexQuery {
 
         private boolean isCompositeBTree() {
             return "btree".equals(type) && !extraFields.isEmpty();
+        }
+
+        private boolean isBitmap() {
+            return BitmapGlobalIndexerFactory.IDENTIFIER.equals(type);
         }
 
         private boolean routed() {
