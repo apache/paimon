@@ -70,6 +70,10 @@ final class FMIndexReadContext {
                 block.checksum);
     }
 
+    Object pageLock(GlobalIndexIOMeta file, FMIndexFile.BlockInfo first, Class<?> type) {
+        return cache.fmPageLock(key(file, first, type));
+    }
+
     boolean contains(GlobalIndexIOMeta file, FMIndexFile.BlockInfo block, Class<?> type) {
         return cache.content().contains(key(file, block, type));
     }

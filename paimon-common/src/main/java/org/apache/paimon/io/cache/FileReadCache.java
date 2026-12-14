@@ -78,7 +78,7 @@ public final class FileReadCache {
 
     public <T> T getOrLoad(Key<T> key, SupplierWithIOException<T> loader, ToLongFunction<T> size)
             throws IOException {
-        if (maxBytes == 0) {
+        if (maxBytes == 0 || maxBytes < Key.overhead(key.path)) {
             return loader.get();
         }
 

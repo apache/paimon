@@ -290,7 +290,8 @@ public class ParquetReaderFactory implements FormatReaderFactory {
                 size += 2L * entry.getValue().length();
             }
         }
-        return size;
+        // Charge a minimum of 8 KiB per footer, as in the Rust reader.
+        return Math.max(8L << 10, size);
     }
 
     @Override

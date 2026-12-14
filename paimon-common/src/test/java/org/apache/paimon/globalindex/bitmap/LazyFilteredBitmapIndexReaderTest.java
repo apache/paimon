@@ -30,6 +30,7 @@ import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
+import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
@@ -654,6 +655,86 @@ public class LazyFilteredBitmapIndexReaderTest {
                         newDirectExecutorService())) {
             assertRows(reader.visitStartsWith(fieldRef, str("tag-")).join(), 2L, 3L);
         }
+    }
+
+    @Test
+    void testContainsAllUnionsPostingsForAKeySpanningFiles() throws Exception {
+        GlobalIndexIOMeta left =
+                writeData(Arrays.asList(Pair.of(str("a"), 0L), Pair.of(str("b"), 1L)));
+        GlobalIndexIOMeta right =
+                writeData(Arrays.asList(Pair.of(str("b"), 0L), Pair.of(str("c"), 1L)));
+        try (GlobalIndexReader reader =
+                new MultiValueBitmapIndexReader(
+                        fileReader,
+                        Arrays.asList(left, right),
+                        KeySerializer.create(dataType),
+                        2,
+                        newDirectExecutorService(),
+                        new GlobalIndexCache(4096, 0))) {
+            assertRows(
+                    reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("a"), str("b")))
+                            .join(),
+                    0L);
+            assertRows(
+                    reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("b"), str("c")))
+                            .join(),
+                    1L);
+            assertRows(
+                    reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("a"), str("c")))
+                            .join());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, 1})
+    void testMultiKeyPredicatesReadOneDictionaryOnceWithoutAdmission(long contentBytes)
+            throws Exception {
+        GlobalIndexIOMeta meta =
+                writeData(
+                        Arrays.asList(
+                                Pair.of(str("a"), 0L),
+                                Pair.of(str("b"), 1L),
+                                Pair.of(str("c"), 2L)));
+        AtomicInteger reads = new AtomicInteger();
+        GlobalIndexFileReader counting =
+                file ->
+                        new SeekableInputStreamWrapper(fileReader.getInputStream(file)) {
+                            @Override
+                            public void seek(long position) throws IOException {
+                                reads.incrementAndGet();
+                                super.seek(position);
+                            }
+                        };
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, contentBytes);
+        List<Object> keys = Arrays.asList(str("c"), str("a"), str("a"), str("b"));
+        List<GlobalIndexIOMeta> files = Collections.singletonList(meta);
+        try (GlobalIndexReader reader =
+                globalIndexer.createReader(
+                        counting, files, 3, null, newDirectExecutorService(), cache)) {
+            assertRows(reader.visitIn(fieldRef, keys).join(), 0L, 1L, 2L);
+            // Footer, directory, one dictionary and three distinct postings.
+            assertThat(reads.getAndSet(0)).isEqualTo(6);
+            assertRows(reader.visitNotIn(fieldRef, keys).join());
+            assertThat(reads.getAndSet(0)).isEqualTo(4);
+        }
+
+        // Multivalue uses the same dictionary and posting format.
+        try (GlobalIndexReader reader =
+                new MultiValueBitmapIndexReader(
+                        counting,
+                        files,
+                        KeySerializer.create(dataType),
+                        3,
+                        newDirectExecutorService(),
+                        cache)) {
+            assertRows(reader.visitArraysOverlap(fieldRef, keys).join(), 0L, 1L, 2L);
+            assertThat(reads.getAndSet(0)).isEqualTo(4);
+            assertRows(
+                    reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("a"), str("b")))
+                            .join());
+            assertThat(reads.get()).isEqualTo(3);
+        }
+        assertThat(cache.content().retainedBytes()).isZero();
     }
 
     @Test

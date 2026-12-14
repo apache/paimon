@@ -29,10 +29,7 @@ import org.apache.paimon.predicate.FieldRef;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -40,7 +37,6 @@ import java.util.concurrent.ExecutorService;
 /** Exposes array-element membership over the bitmap global index format. */
 public class MultiValueBitmapIndexReader implements GlobalIndexReader {
 
-    private final KeySerializer keySerializer;
     private final LazyFilteredBitmapReader bitmapReader;
 
     MultiValueBitmapIndexReader(
@@ -50,7 +46,6 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
             long totalRowCount,
             ExecutorService executor,
             @Nullable GlobalIndexCache sharedCache) {
-        this.keySerializer = keySerializer;
         this.bitmapReader =
                 new LazyFilteredBitmapReader(
                         fileReader, files, keySerializer, 0, totalRowCount, executor, sharedCache);
@@ -85,22 +80,15 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
             return unsupported();
         }
 
-        Map<BitmapGlobalIndexFormat.SerializedKey, Object> distinctLiterals = new LinkedHashMap<>();
         for (Object literal : literals) {
             if (literal == null) {
                 return CompletableFuture.completedFuture(
                         Optional.of(GlobalIndexResult.createEmpty()));
             }
-            distinctLiterals.put(
-                    BitmapGlobalIndexFormat.SerializedKey.fromObject(keySerializer, literal),
-                    literal);
         }
 
         List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
-                new ArrayList<>(distinctLiterals.size());
-        for (Object literal : distinctLiterals.values()) {
-            futures.add(bitmapReader.visitEqual(fieldRef, literal));
-        }
+                bitmapReader.visitAllKeys(fieldRef, literals);
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
                 .thenApply(
                         ignored -> {

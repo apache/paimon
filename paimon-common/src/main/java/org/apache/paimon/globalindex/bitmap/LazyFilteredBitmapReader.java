@@ -24,14 +24,21 @@ import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.SortedFileGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
-import org.apache.paimon.options.CatalogOptions;
+import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
 
@@ -40,7 +47,7 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
 
     private final GlobalIndexFileReader fileReader;
     private final KeySerializer keySerializer;
-    private final GlobalIndexCache cache;
+    @Nullable private final GlobalIndexCache cache;
 
     LazyFilteredBitmapReader(
             GlobalIndexFileReader fileReader,
@@ -53,14 +60,33 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
         super(files, keySerializer, fallbackScanMaxSize, totalRowCount, executor);
         this.fileReader = fileReader;
         this.keySerializer = keySerializer;
-        this.cache =
-                sharedCache == null
-                        ? new GlobalIndexCache(
-                                0,
-                                CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE
-                                        .defaultValue()
-                                        .getBytes())
-                        : sharedCache;
+        this.cache = sharedCache;
+    }
+
+    List<CompletableFuture<Optional<GlobalIndexResult>>> visitAllKeys(
+            FieldRef field, List<Object> literals) {
+        Set<Object> keys = new TreeSet<>(keySerializer.createComparator());
+        keys.addAll(literals);
+        Map<GlobalIndexIOMeta, List<Object>> byFile = new LinkedHashMap<>();
+        List<CompletableFuture<Optional<GlobalIndexResult>>> results = new ArrayList<>();
+        for (Object key : keys) {
+            Optional<List<GlobalIndexIOMeta>> selected = fileSelector.visitEqual(field, key);
+            if (selected.isPresent() && selected.get().size() == 1) {
+                byFile.computeIfAbsent(selected.get().get(0), ignored -> new ArrayList<>())
+                        .add(key);
+            } else {
+                // A key can span several files. Union its postings before intersecting with other
+                // keys.
+                results.add(visitSelectedFiles(selected, reader -> reader.visitEqual(key)));
+            }
+        }
+        byFile.forEach(
+                (file, fileKeys) ->
+                        results.add(
+                                visitSelectedFiles(
+                                        Optional.of(Collections.singletonList(file)),
+                                        reader -> reader.visitAllKeys(fileKeys))));
+        return results;
     }
 
     @Override

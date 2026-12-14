@@ -154,6 +154,20 @@ public class ParquetCandidateRowRangesTest {
     }
 
     @Test
+    public void testSmallFooterUsesMinimumWeight() throws IOException {
+        path = new Path(folder.getPath(), "small.parquet");
+        ParquetWriterFactory factory =
+                new ParquetWriterFactory(new RowDataParquetBuilder(ROW_TYPE, new Options()));
+        FormatWriter writer = factory.create(fileIO.newOutputStream(path, false), "snappy");
+        writer.addElement(GenericRow.of(0, BinaryString.fromString("one"), 0L));
+        writer.close();
+
+        FileReadCache cache = new FileReadCache(8 << 20);
+        candidateRowRanges(builder().greaterThan(0, ROWS), cache);
+        assertThat(cache.retainedBytes()).isEqualTo((8L << 10) + FileReadCache.Key.overhead(path));
+    }
+
+    @Test
     public void testMetadataOnlyCacheHitDoesNotOpenFile() throws IOException {
         FileReadCache cache = new FileReadCache(8 << 20);
         Predicate filter = builder().greaterThan(0, ROWS);

@@ -465,6 +465,13 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             throws IOException {
         Preconditions.checkState(file != null, "Missing FM index file.");
         FMIndexFile.BlockInfo key = info.apply(blocks.get(requested));
+        if (demandPageSize == 0) {
+            // No other scan can reuse this read. Do not serialize scans on the same page.
+            byte[] bytes =
+                    FMIndexFile.readBlocks(input, Collections.singletonList(key), file.fileSize())
+                            .get(0);
+            return decoder.decode(bytes, blocks.get(requested));
+        }
         B hit = readContext.get(file, key, type);
         if (hit != null) {
             return hit;
@@ -484,9 +491,8 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             }
         }
 
-        // Lock the first block of the original page so concurrent lookups on this reader
-        // share the same read even when they request different blocks.
-        synchronized (info.apply(blocks.get(start))) {
+        // Use the original page start before trimming any resident blocks.
+        synchronized (readContext.pageLock(file, info.apply(blocks.get(start)), type)) {
             hit = readContext.get(file, key, type);
             if (hit != null) {
                 return hit;

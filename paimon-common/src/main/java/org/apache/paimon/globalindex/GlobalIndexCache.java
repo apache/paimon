@@ -19,12 +19,18 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.io.cache.FileReadCache;
+import org.apache.paimon.utils.LazyField;
+
+import org.apache.paimon.shade.guava30.com.google.common.collect.Interner;
+import org.apache.paimon.shade.guava30.com.google.common.collect.Interners;
 
 /** Independent catalog budgets shared by all global index readers. */
 public final class GlobalIndexCache {
 
     private final FileReadCache metadata;
     private final FileReadCache content;
+    private final LazyField<Interner<FileReadCache.Key<?>>> fmPageLocks =
+            new LazyField<>(Interners::newWeakInterner);
 
     public GlobalIndexCache(long metadataBytes, long contentBytes) {
         this.metadata = new FileReadCache(metadataBytes);
@@ -37,5 +43,10 @@ public final class GlobalIndexCache {
 
     public FileReadCache content() {
         return content;
+    }
+
+    /** Coordinate demand reads across scans, even when they have separate FM directories. */
+    public Object fmPageLock(FileReadCache.Key<?> firstBlock) {
+        return fmPageLocks.get().intern(firstBlock);
     }
 }

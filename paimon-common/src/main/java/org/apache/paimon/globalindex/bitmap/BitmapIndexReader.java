@@ -36,10 +36,10 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Predicate;
 
 /** Reader for one bitmap global index file. */
@@ -130,6 +130,10 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
         return createResult(in(literals));
     }
 
+    Optional<GlobalIndexResult> visitAllKeys(List<Object> sortedKeys) {
+        return createResult(queryKeys(sortedKeys, true));
+    }
+
     Optional<GlobalIndexResult> visitNotIn(List<Object> literals) {
         return createResult(notIn(literals));
     }
@@ -185,36 +189,58 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
         if (literal == null) {
             return new RoaringNavigableMap64();
         }
-
-        BitmapGlobalIndexFormat.BlockInfo bitmapBlock = findBitmapBlock(literal);
-        if (bitmapBlock == null) {
-            return new RoaringNavigableMap64();
-        }
-
+        List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryBlocks.get();
+        int index = findLogicalDictionaryBlockIndex(blocks, literal);
+        BitmapGlobalIndexFormat.BlockInfo posting =
+                index < 0 ? null : findBitmapBlock(dictionaryBlock(blocks.get(index)), literal);
         // Results are mutable. The cache owns the original bitmap.
-        return copy(readBitmap(bitmapBlock));
+        return posting == null ? new RoaringNavigableMap64() : copy(readBitmap(posting));
     }
 
     private RoaringNavigableMap64 in(List<Object> literals) {
-        RoaringNavigableMap64 result = new RoaringNavigableMap64();
-        Set<BitmapGlobalIndexFormat.SerializedKey> keys = new HashSet<>();
+        Set<Object> keys = new TreeSet<>(comparator);
         for (Object literal : literals) {
-            if (literal == null) {
-                continue;
-            }
-
-            BitmapGlobalIndexFormat.SerializedKey key =
-                    BitmapGlobalIndexFormat.SerializedKey.fromObject(keySerializer, literal);
-            if (!keys.add(key)) {
-                continue;
-            }
-
-            BitmapGlobalIndexFormat.BlockInfo bitmapBlock = findBitmapBlock(literal);
-            if (bitmapBlock != null) {
-                result.or(readBitmap(bitmapBlock));
+            if (literal != null) {
+                keys.add(literal);
             }
         }
-        return result;
+
+        return queryKeys(keys, false);
+    }
+
+    // Logical order keeps keys from each dictionary together even for little-endian numbers.
+    // Hold just the current block when the content cache is disabled or too small.
+    private RoaringNavigableMap64 queryKeys(Iterable<Object> sortedKeys, boolean matchAll) {
+        RoaringNavigableMap64 result = null;
+        List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryBlocks.get();
+        BitmapGlobalIndexFormat.DictionaryBlock current = null;
+        int currentIndex = -1;
+        for (Object key : sortedKeys) {
+            int index = findLogicalDictionaryBlockIndex(blocks, key);
+            if (index >= 0 && index != currentIndex) {
+                current = dictionaryBlock(blocks.get(index));
+                currentIndex = index;
+            }
+            BitmapGlobalIndexFormat.BlockInfo posting =
+                    index < 0 ? null : findBitmapBlock(current, key);
+            if (posting == null) {
+                if (matchAll) {
+                    return new RoaringNavigableMap64();
+                }
+                continue;
+            }
+            if (result == null) {
+                result = copy(readBitmap(posting));
+            } else if (matchAll) {
+                result.and(readBitmap(posting));
+            } else {
+                result.or(readBitmap(posting));
+            }
+            if (matchAll && result.isEmpty()) {
+                break;
+            }
+        }
+        return result == null ? new RoaringNavigableMap64() : result;
     }
 
     private RoaringNavigableMap64 startsWith(Object literal) {
@@ -360,19 +386,9 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
         return Math.max(index, 0);
     }
 
-    private BitmapGlobalIndexFormat.BlockInfo findBitmapBlock(Object key) {
-        List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryBlocks.get();
-        if (blocks.isEmpty()) {
-            return null;
-        }
-
-        int index = findLogicalDictionaryBlockIndex(blocks, key);
-        if (index < 0) {
-            return null;
-        }
-
-        BitmapGlobalIndexFormat.DictionaryBlock dictionaryBlock =
-                dictionaryBlock(blocks.get(index));
+    @Nullable
+    private BitmapGlobalIndexFormat.BlockInfo findBitmapBlock(
+            BitmapGlobalIndexFormat.DictionaryBlock dictionaryBlock, Object key) {
         for (BitmapGlobalIndexFormat.DictionaryEntry entry : dictionaryBlock.entries) {
             int compare =
                     comparator.compare(
