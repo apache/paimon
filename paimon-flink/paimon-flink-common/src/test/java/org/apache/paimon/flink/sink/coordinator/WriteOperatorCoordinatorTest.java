@@ -26,6 +26,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.FlinkConnectorOptions;
 import org.apache.paimon.flink.metrics.FlinkMetricRegistry;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.operation.metrics.ScanMetrics;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
@@ -160,7 +161,7 @@ class WriteOperatorCoordinatorTest extends TableTestBase {
                                     .addGroup("paimon")
                                     .addGroup("database", firstTable.identifier().getDatabaseName())
                                     .addGroup("table", firstTable.name())
-                                    .addGroup("scan");
+                                    .addGroup(ScanMetrics.RESTORE_GROUP_NAME);
             try (WriteOperatorCoordinator second =
                     new WriteOperatorCoordinator(secondTable, registry)) {
                 second.start();
@@ -226,7 +227,7 @@ class WriteOperatorCoordinatorTest extends TableTestBase {
                                 .addGroup("paimon")
                                 .addGroup("database", table.identifier().getDatabaseName())
                                 .addGroup("table", table.name())
-                                .addGroup("scan");
+                                .addGroup(ScanMetrics.RESTORE_GROUP_NAME);
         try (WriteOperatorCoordinator coordinator =
                 new WriteOperatorCoordinator(coordinatorTable, registry)) {
             assertThatThrownBy(coordinator::start).isSameAs(failure);
@@ -400,7 +401,7 @@ class WriteOperatorCoordinatorTest extends TableTestBase {
                         table.identifier().getDatabaseName(),
                         "table",
                         table.name(),
-                        "scan",
+                        ScanMetrics.RESTORE_GROUP_NAME,
                         name)
                 .orElseThrow(AssertionError::new)
                 .getValue();
@@ -413,7 +414,7 @@ class WriteOperatorCoordinatorTest extends TableTestBase {
                         table.identifier().getDatabaseName(),
                         "table",
                         table.name(),
-                        "scan",
+                        ScanMetrics.RESTORE_GROUP_NAME,
                         "scanDuration")
                 .orElseThrow(AssertionError::new);
     }

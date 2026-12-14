@@ -88,12 +88,12 @@ with labels including `database="my_database"` and `table="word_count"`.
         <tr>
             <td>Scan Metrics (Sink Writer)</td>
             <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.scan</td>
+            <td>paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.restoreScan</td>
         </tr>
         <tr>
             <td>Scan Metrics (Sink Coordinator, Flink >= 1.18)</td>
             <td>&lt;host&gt;.jobmanager.&lt;job_name&gt;</td>
-            <td>&lt;writer_operator_name&gt;.coordinator.paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.scan</td>
+            <td>&lt;writer_operator_name&gt;.coordinator.paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.restoreScan</td>
         </tr>
         <tr>
             <td>Lookup Metrics</td>
@@ -143,7 +143,9 @@ the TaskManager. This includes streaming queries with `consumer-id` and `consume
 when `source.checkpoint-align.enabled` is disabled. The `last*` gauges describe the last completed scan
 and start at zero after a restart, until the next scan completes.
 
-Sink scan metrics measure manifest scans used to initialize or recover writers. With
+Sink scan metrics use the `restoreScan` group to measure manifest scans used to initialize or recover
+writers. Query scan metrics use the separate `scan` group and remain active when a writer sharing
+the same metric registry is closed or replaced. With
 `sink.writer-coordinator.enabled = false`, scans are reported by each writer subtask on the TaskManager.
 With writer coordination enabled, writer subtasks initially delegate recovery to the coordinator, so use
 the JobManager sink coordinator metrics for those scans on Flink >= 1.18. On Flink 1.16 and 1.17,

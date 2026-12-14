@@ -25,10 +25,12 @@ import org.apache.paimon.flink.metrics.FlinkMetricRegistry;
 import org.apache.paimon.memory.HeapMemorySegmentPool;
 import org.apache.paimon.memory.MemoryPoolFactory;
 import org.apache.paimon.operation.FileSystemWriteRestore;
+import org.apache.paimon.operation.metrics.ScanMetrics;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataTypes;
 
 import org.apache.flink.metrics.Gauge;
@@ -54,6 +56,19 @@ class FileStoreSinkMetricsTest extends TableTestBase {
         write(table, GenericRow.of(1, 10));
 
         MetricListener metrics = new MetricListener();
+        TableScan queryScan =
+                table.newStreamScan()
+                        .withMetricRegistry(new FlinkMetricRegistry(metrics.getMetricGroup()));
+        queryScan.plan();
+        AbstractMetricGroup<?> queryScanGroup =
+                scanMetricGroup(metrics, table, ScanMetrics.GROUP_NAME);
+        Histogram queryDuration = scanDuration(metrics, table, ScanMetrics.GROUP_NAME);
+        Gauge<Long> querySnapshot =
+                scanGauge(
+                        metrics,
+                        table,
+                        ScanMetrics.GROUP_NAME,
+                        ScanMetrics.LAST_SCANNED_SNAPSHOT_ID);
         CoreOptions options = table.coreOptions();
         AbstractMetricGroup<?> replacementScanGroup;
         try (IOManager flinkIOManager = new IOManagerAsync()) {
@@ -74,6 +89,7 @@ class FileStoreSinkMetricsTest extends TableTestBase {
                 writer.write(GenericRow.of(1, 11));
                 Histogram originalDuration = scanDuration(metrics, table);
                 Gauge<Long> originalSnapshot = scanGauge(metrics, table, "lastScannedSnapshotId");
+                assertThat(originalDuration).isNotSameAs(queryDuration);
                 assertThat(originalDuration.getCount()).isEqualTo(1L);
                 assertThat(originalSnapshot.getValue()).isEqualTo(1L);
 
@@ -84,6 +100,7 @@ class FileStoreSinkMetricsTest extends TableTestBase {
                 assertThat(replacementDuration).isNotSameAs(originalDuration);
                 assertThat(replacementDuration.getCount()).isZero();
                 assertThat(scanGauge(metrics, table, "lastScannedSnapshotId").getValue()).isZero();
+                assertThat(queryScanGroup.isClosed()).isFalse();
 
                 write(table, GenericRow.of(2, 20));
                 writer.write(GenericRow.of(2, 21));
@@ -97,11 +114,18 @@ class FileStoreSinkMetricsTest extends TableTestBase {
                 assertThat(replacementDuration.getCount()).isEqualTo(2L);
                 assertThat(originalDuration.getCount()).isEqualTo(1L);
                 assertThat(originalSnapshot.getValue()).isEqualTo(1L);
+                assertThat(queryDuration.getCount()).isEqualTo(1L);
+                assertThat(querySnapshot.getValue()).isEqualTo(1L);
             } finally {
                 writer.close();
             }
         }
         assertThat(replacementScanGroup.isClosed()).isTrue();
+        assertThat(queryScanGroup.isClosed()).isFalse();
+        queryScan.plan();
+        assertThat(scanDuration(metrics, table, ScanMetrics.GROUP_NAME)).isSameAs(queryDuration);
+        assertThat(queryDuration.getCount()).isEqualTo(2L);
+        assertThat(querySnapshot.getValue()).isEqualTo(2L);
     }
 
     @ParameterizedTest
@@ -235,34 +259,48 @@ class FileStoreSinkMetricsTest extends TableTestBase {
     }
 
     private AbstractMetricGroup<?> scanMetricGroup(MetricListener metrics, FileStoreTable table) {
+        return scanMetricGroup(metrics, table, ScanMetrics.RESTORE_GROUP_NAME);
+    }
+
+    private AbstractMetricGroup<?> scanMetricGroup(
+            MetricListener metrics, FileStoreTable table, String groupName) {
         return (AbstractMetricGroup<?>)
                 metrics.getMetricGroup()
                         .addGroup("paimon")
                         .addGroup("database", table.identifier().getDatabaseName())
                         .addGroup("table", table.name())
-                        .addGroup("scan");
+                        .addGroup(groupName);
     }
 
     private Gauge<Long> scanGauge(MetricListener metrics, FileStoreTable table, String name) {
+        return scanGauge(metrics, table, ScanMetrics.RESTORE_GROUP_NAME, name);
+    }
+
+    private Gauge<Long> scanGauge(
+            MetricListener metrics, FileStoreTable table, String groupName, String name) {
         return metrics.<Long>getGauge(
                         "paimon",
                         "database",
                         table.identifier().getDatabaseName(),
                         "table",
                         table.name(),
-                        "scan",
+                        groupName,
                         name)
                 .orElseThrow(AssertionError::new);
     }
 
     private Histogram scanDuration(MetricListener metrics, FileStoreTable table) {
+        return scanDuration(metrics, table, ScanMetrics.RESTORE_GROUP_NAME);
+    }
+
+    private Histogram scanDuration(MetricListener metrics, FileStoreTable table, String groupName) {
         return metrics.getHistogram(
                         "paimon",
                         "database",
                         table.identifier().getDatabaseName(),
                         "table",
                         table.name(),
-                        "scan",
+                        groupName,
                         "scanDuration")
                 .orElseThrow(AssertionError::new);
     }

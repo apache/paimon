@@ -29,6 +29,7 @@ public class ScanMetrics {
 
     private static final int HISTOGRAM_WINDOW_SIZE = 100;
     public static final String GROUP_NAME = "scan";
+    public static final String RESTORE_GROUP_NAME = "restoreScan";
     public static final String LAST_SCAN_DURATION = "lastScanDuration";
     public static final String SCAN_DURATION = "scanDuration";
     public static final String LAST_SCANNED_SNAPSHOT_ID = "lastScannedSnapshotId";
@@ -48,7 +49,11 @@ public class ScanMetrics {
     private ScanStats latestScan;
 
     public ScanMetrics(MetricRegistry registry, Identifier tableIdentifier) {
-        metricGroup = registry.createTableMetricGroup(GROUP_NAME, tableIdentifier);
+        this(registry, tableIdentifier, GROUP_NAME);
+    }
+
+    public ScanMetrics(MetricRegistry registry, Identifier tableIdentifier, String groupName) {
+        metricGroup = registry.createTableMetricGroup(groupName, tableIdentifier);
         metricGroup.gauge(
                 LAST_SCAN_DURATION, () -> latestScan == null ? 0L : latestScan.getDuration());
         durationHistogram = metricGroup.histogram(SCAN_DURATION, HISTOGRAM_WINDOW_SIZE);

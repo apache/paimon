@@ -184,7 +184,7 @@ public class AbstractFileStoreWriteCloseTest {
                                 if (WriterBufferMetric.GROUP_NAME.equals(groupName)) {
                                     metricClosed.set(true);
                                 }
-                                if (ScanMetrics.GROUP_NAME.equals(groupName)) {
+                                if (ScanMetrics.RESTORE_GROUP_NAME.equals(groupName)) {
                                     scanMetricClosed.set(true);
                                 }
                             }

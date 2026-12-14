@@ -35,6 +35,7 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.operation.RestoreFiles;
+import org.apache.paimon.operation.metrics.ScanMetrics;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
@@ -146,7 +147,7 @@ class TableWriteCoordinatorTest extends TableTestBase {
                                         table.identifier().getDatabaseName(),
                                         "table",
                                         table.name(),
-                                        "scan",
+                                        ScanMetrics.RESTORE_GROUP_NAME,
                                         "scanDuration")
                                 .orElseThrow(AssertionError::new)
                                 .getCount())

@@ -676,7 +676,8 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     @Override
     public FileStoreWrite<T> withMetricRegistry(MetricRegistry metricRegistry) {
         this.compactionMetrics = new CompactionMetrics(metricRegistry, tableIdentifier);
-        this.scanMetrics = new ScanMetrics(metricRegistry, tableIdentifier);
+        this.scanMetrics =
+                new ScanMetrics(metricRegistry, tableIdentifier, ScanMetrics.RESTORE_GROUP_NAME);
         restore.withMetrics(scanMetrics);
         return this;
     }
