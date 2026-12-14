@@ -63,6 +63,7 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.hive.common.FileUtils;
 import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.TableType;
@@ -614,52 +615,59 @@ public class HiveCatalog extends AbstractCatalog {
         TableSchema tableSchema = this.loadTableSchema(identifier);
         if (!tableSchema.partitionKeys().isEmpty()
                 && new CoreOptions(tableSchema.options()).partitionedTableInMetastore()) {
-            for (PartitionStatistics partition : partitions) {
-                Map<String, String> spec = partition.spec();
-                List<String> partitionValues =
-                        tableSchema.partitionKeys().stream()
-                                .map(spec::get)
-                                .collect(Collectors.toList());
-
-                Map<String, String> statistic = new HashMap<>();
-                statistic.put(NUM_FILES_PROP, String.valueOf(partition.fileCount()));
-                statistic.put(TOTAL_SIZE_PROP, String.valueOf(partition.fileSizeInBytes()));
-                statistic.put(NUM_ROWS_PROP, String.valueOf(partition.recordCount()));
-
-                String modifyTimeSeconds = String.valueOf(partition.lastFileCreationTime() / 1000);
-                statistic.put(LAST_UPDATE_TIME_PROP, modifyTimeSeconds);
-
-                statistic.put(TOTAL_BUCKETS, String.valueOf(partition.totalBuckets()));
-
-                // just for being compatible with hive metastore
-                statistic.put(HIVE_LAST_UPDATE_TIME_PROP, modifyTimeSeconds);
-
+            for (List<PartitionStatistics> batch :
+                    Lists.partition(partitions, getBatchGetTableSize())) {
                 try {
-                    Partition hivePartition =
-                            clients()
-                                    .run(
-                                            client ->
-                                                    client.getPartition(
-                                                            identifier.getDatabaseName(),
-                                                            identifier.getTableName(),
-                                                            partitionValues));
-                    hivePartition.setValues(partitionValues);
-                    hivePartition.setLastAccessTime(
-                            (int) (partition.lastFileCreationTime() / 1000));
-                    hivePartition.getParameters().putAll(statistic);
                     clients()
                             .execute(
                                     client ->
-                                            client.alter_partition(
-                                                    identifier.getDatabaseName(),
-                                                    identifier.getTableName(),
-                                                    hivePartition));
-                } catch (NoSuchObjectException e) {
-                    // do nothing if the partition not exists
+                                            alterPartitionStatistics(
+                                                    client,
+                                                    identifier,
+                                                    tableSchema.partitionKeys(),
+                                                    batch));
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
             }
+        }
+    }
+
+    private static void alterPartitionStatistics(
+            IMetaStoreClient client,
+            Identifier identifier,
+            List<String> keys,
+            List<PartitionStatistics> batch)
+            throws TException {
+        String database = identifier.getDatabaseName();
+        String table = identifier.getTableName();
+        Map<List<String>, PartitionStatistics> byValues = new LinkedHashMap<>();
+        for (PartitionStatistics statistics : batch) {
+            List<String> values =
+                    keys.stream().map(statistics.spec()::get).collect(Collectors.toList());
+            byValues.put(values, statistics);
+        }
+        List<String> names =
+                byValues.keySet().stream()
+                        .map(values -> FileUtils.makePartName(keys, values))
+                        .collect(Collectors.toList());
+
+        // HMS may omit missing partitions and return the others in any order.
+        List<Partition> existing = client.getPartitionsByNames(database, table, names);
+        for (Partition partition : existing) {
+            PartitionStatistics statistics = byValues.get(partition.getValues());
+            long seconds = statistics.lastFileCreationTime() / 1000;
+            partition.setLastAccessTime((int) seconds);
+            Map<String, String> parameters = partition.getParameters();
+            parameters.put(NUM_FILES_PROP, String.valueOf(statistics.fileCount()));
+            parameters.put(TOTAL_SIZE_PROP, String.valueOf(statistics.fileSizeInBytes()));
+            parameters.put(NUM_ROWS_PROP, String.valueOf(statistics.recordCount()));
+            parameters.put(LAST_UPDATE_TIME_PROP, String.valueOf(seconds));
+            parameters.put(TOTAL_BUCKETS, String.valueOf(statistics.totalBuckets()));
+            parameters.put(HIVE_LAST_UPDATE_TIME_PROP, String.valueOf(seconds));
+        }
+        if (!existing.isEmpty()) {
+            client.alter_partitions(database, table, existing);
         }
     }
 
