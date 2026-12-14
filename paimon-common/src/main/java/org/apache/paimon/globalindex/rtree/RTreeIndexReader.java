@@ -64,17 +64,20 @@ final class RTreeIndexReader implements Closeable {
         this.input = fileReader.getInputStream(file);
         this.blockCache = new BlockCache(file.filePath(), input, cacheManager);
         try {
+            MemorySlice expected = MemorySlice.wrap(metadata.bytes);
             MemorySlice footer =
                     blockCache.getBlockSlice(
                             file.fileSize() - RTreeIndexFile.FOOTER_SIZE,
                             RTreeIndexFile.FOOTER_SIZE,
-                            MemorySlice::wrap,
+                            bytes -> verifiedFooter(MemorySlice.wrap(bytes), expected),
                             true);
-            if (!footer.equals(MemorySlice.wrap(metadata.bytes))) {
-                throw new IOException("R-tree file footer disagrees with container metadata.");
-            }
-        } catch (IOException | RuntimeException e) {
+            // A cache hit skips the loader and must match this reader's container metadata.
+            verifiedFooter(footer, expected);
+        } catch (RuntimeException e) {
             IOUtils.closeQuietly(input);
+            if (e instanceof UncheckedIOException) {
+                throw ((UncheckedIOException) e).getCause();
+            }
             throw e;
         }
         nullBitmap =
@@ -188,6 +191,15 @@ final class RTreeIndexReader implements Closeable {
         if (id < metadata.firstRow || id > metadata.lastRow || id >= totalRowCount) {
             throw new IOException("Invalid R-tree row ID.");
         }
+    }
+
+    private static MemorySlice verifiedFooter(MemorySlice footer, MemorySlice expected) {
+        if (!footer.equals(expected)) {
+            throw new UncheckedIOException(
+                    new IOException("R-tree file footer disagrees with container metadata."));
+        }
+        // Reuse the metadata copy so the loading reader's second check is an identity comparison.
+        return expected;
     }
 
     private static MemorySlice verifiedBlock(byte[] bytes) {

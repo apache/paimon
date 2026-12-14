@@ -637,6 +637,51 @@ class RTreeGlobalIndexTest {
     }
 
     @Test
+    void testRetryAfterFooterMismatch() throws Exception {
+        RTreeGlobalIndexer indexer = indexer(2, 32);
+        List<GlobalIndexIOMeta> files = write(indexer, Arrays.asList(point(1, 1), null));
+        byte[] bytes = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
+        bytes[bytes.length - 1] ^= 1;
+        MemoryInput corrupt = new MemoryInput(bytes);
+        GlobalIndexFileReader retrying =
+                file -> corrupt.closed ? input.getInputStream(file) : corrupt;
+        try (GlobalIndexReader reader =
+                indexer.createReader(retrying, files, 2, null, newDirectExecutorService())) {
+            assertThatThrownBy(() -> reader.visitIsNull(ref).join())
+                    .hasRootCauseMessage("R-tree file footer disagrees with container metadata.");
+            assertThat(corrupt.closed).isTrue();
+            assertRows(reader.visitIsNull(ref), Collections.singletonList(1L));
+        }
+    }
+
+    @Test
+    void testCachedFooterMustMatchReaderMetadata() throws Exception {
+        RTreeGlobalIndexer indexer = indexer(2, 32);
+        List<GlobalIndexIOMeta> files = write(indexer, Collections.singletonList(point(1, 1)));
+        try (GlobalIndexReader reader = reader(indexer, files, 1)) {
+            assertRows(reader.visitIsNotNull(ref), Collections.singletonList(0L));
+        }
+
+        GlobalIndexIOMeta file = files.get(0);
+        GlobalIndexIOMeta other = write(indexer, Collections.singletonList(point(2, 2))).get(0);
+        GlobalIndexIOMeta mismatch =
+                new GlobalIndexIOMeta(file.filePath(), file.fileSize(), other.metadata());
+        MemoryInput stream = new MemoryInput(new byte[0]);
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        ignored -> stream,
+                        Collections.singletonList(mismatch),
+                        1,
+                        null,
+                        newDirectExecutorService())) {
+            assertThatThrownBy(() -> reader.visitIsNotNull(ref).join())
+                    .hasRootCauseMessage("R-tree file footer disagrees with container metadata.");
+            assertThat(stream.reads).hasValue(0);
+            assertThat(stream.closed).isTrue();
+        }
+    }
+
+    @Test
     void testCorruptFooterPageNullBlockAndTruncationFailQueries() throws Exception {
         RTreeGlobalIndexer indexer = indexer(2, 0);
         for (int kind = 0; kind < 4; kind++) {
