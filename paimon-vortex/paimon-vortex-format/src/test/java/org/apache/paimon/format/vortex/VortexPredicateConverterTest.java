@@ -521,17 +521,16 @@ public class VortexPredicateConverterTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    public void testFloatingPointValuePredicatesNotPushed(boolean isFloat) {
+    public void testFloatingPointValuePredicatesPushed(boolean isFloat) {
         PredicateBuilder builder = new PredicateBuilder(floatingPointRowType(isFloat));
         for (Predicate predicate : floatingPointPredicates(builder, isFloat)) {
             try (Expression expression =
                     VortexPredicateConverter.toVortexExpression(
                             Collections.singletonList(predicate))) {
-                assertNull(expression, predicate.toString());
+                assertValidExpression(expression);
             }
         }
 
-        // Null checks do not compare floating-point values and remain safe to push down.
         for (Predicate predicate : Arrays.asList(builder.isNull(1), builder.isNotNull(1))) {
             try (Expression expression =
                     VortexPredicateConverter.toVortexExpression(
@@ -539,6 +538,11 @@ public class VortexPredicateConverterTest {
                 assertValidExpression(expression);
             }
         }
+
+        // A null comparison literal still needs the residual filter.
+        assertNull(
+                VortexPredicateConverter.toVortexExpression(
+                        Collections.singletonList(builder.equal(1, null))));
 
         Predicate integer = builder.greaterThan(0, 3);
         Predicate floating = builder.greaterThan(1, floatingPointNumber(isFloat, 0.0));
@@ -551,7 +555,7 @@ public class VortexPredicateConverterTest {
                             VortexPredicateConverter.toVortexExpression(
                                     Collections.singletonList(PredicateBuilder.or(children)))) {
                 assertValidExpression(and);
-                assertNull(or);
+                assertValidExpression(or);
             }
         }
     }
@@ -594,7 +598,7 @@ public class VortexPredicateConverterTest {
         List<InternalRow> allRows =
                 readFloatingPointRows(format, rowType, fileIO, file, null, isFloat);
         assertEquals(values.size(), allRows.size());
-        // Paimon considers all NaN signs and payloads equal, unlike Vortex comparisons.
+        // Paimon considers all NaN signs and payloads equal.
         assertEquals(
                 new TreeSet<>(Arrays.asList(8, 9, 10, 11, 12)),
                 matchingIds(allRows, builder.equal(1, floatingPointNaN(isFloat, true, 1))));
@@ -614,11 +618,10 @@ public class VortexPredicateConverterTest {
             List<InternalRow> candidates =
                     readFloatingPointRows(format, rowType, fileIO, file, predicate, isFloat);
             Set<Integer> expected = matchingIds(allRows, predicate);
-            // The direct format reader supplies candidates; the caller applies the residual.
-            assertTrue(
-                    matchingIds(candidates, PredicateBuilder.alwaysTrue()).containsAll(expected),
+            assertEquals(
+                    expected,
+                    matchingIds(candidates, PredicateBuilder.alwaysTrue()),
                     predicate.toString());
-            assertEquals(expected, matchingIds(candidates, predicate), predicate.toString());
         }
     }
 
@@ -632,13 +635,13 @@ public class VortexPredicateConverterTest {
     private static List<Predicate> floatingPointPredicates(
             PredicateBuilder builder, boolean isFloat) {
         List<Predicate> predicates = new ArrayList<>();
-        // A finite literal is also unsafe: the column can contain a negative NaN.
         for (Object literal :
                 Arrays.asList(
                         floatingPointNumber(isFloat, 0.0),
                         floatingPointNaN(isFloat, false, 0x1234),
                         floatingPointNaN(isFloat, true, 1),
-                        null)) {
+                        floatingPointNumber(isFloat, 1.0),
+                        floatingPointNumber(isFloat, -0.0))) {
             predicates.add(builder.equal(1, literal));
             predicates.add(builder.notEqual(1, literal));
             predicates.add(builder.greaterThan(1, literal));
@@ -646,15 +649,27 @@ public class VortexPredicateConverterTest {
             predicates.add(builder.lessThan(1, literal));
             predicates.add(builder.lessOrEqual(1, literal));
         }
+        predicates.add(
+                builder.between(
+                        1, floatingPointNumber(isFloat, -0.0), floatingPointNumber(isFloat, -0.0)));
+        predicates.add(
+                builder.between(
+                        1, floatingPointNumber(isFloat, 0.0), floatingPointNaN(isFloat, false, 1)));
         // Small memberships expand to comparisons; larger ones remain membership leaves.
         for (int size : new int[] {1, 20, 21}) {
             List<Object> literals = new ArrayList<>();
             literals.add(floatingPointNaN(isFloat, true, 1));
             for (int i = 1; i < size; i++) {
-                literals.add(floatingPointNumber(isFloat, i));
+                literals.add(floatingPointNumber(isFloat, i - 1));
             }
             predicates.add(builder.in(1, literals));
             predicates.add(builder.notIn(1, literals));
+            if (size > 20) {
+                List<Object> withNull = new ArrayList<>(literals);
+                withNull.add(null);
+                predicates.add(builder.in(1, withNull));
+                predicates.add(builder.notIn(1, withNull));
+            }
         }
         return predicates;
     }
