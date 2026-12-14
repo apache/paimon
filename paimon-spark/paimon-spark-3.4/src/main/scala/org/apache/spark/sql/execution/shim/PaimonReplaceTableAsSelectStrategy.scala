@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, ReplaceTable, R
 import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, Table, TableCatalog}
 import org.apache.spark.sql.execution.{PaimonTableAsSelectHelper, SparkPlan}
 import org.apache.spark.sql.execution.PaimonTableAsSelectHelper._
-import org.apache.spark.sql.execution.datasources.v2.{AtomicReplaceTableAsSelectExec, PaimonTableAsSelectWriteExec, ReplaceTableAsSelectExec}
+import org.apache.spark.sql.execution.datasources.v2.{AtomicReplaceTableAsSelectExec, DataSourceV2Relation, PaimonTableAsSelectWriteExec, ReplaceTableAsSelectExec}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
@@ -113,6 +113,8 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession)
   }
 
   private def invalidateCache(tableCatalog: TableCatalog, table: Table, ident: Identifier): Unit = {
+    val v2Relation = DataSourceV2Relation.create(table, Some(tableCatalog), Some(ident))
+    spark.sharedState.cacheManager.uncacheQuery(spark, v2Relation, cascade = true)
     tableCatalog.invalidateTable(ident)
   }
 }
