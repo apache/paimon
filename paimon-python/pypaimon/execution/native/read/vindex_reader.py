@@ -69,6 +69,8 @@ class NativeVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
         return _completed_future(results)
 
     def _run_search(self, vectors, limit, include_row_ids, query_options):
+        if include_row_ids is not None and include_row_ids.is_empty():
+            return [None] * len(vectors)
         self._ensure_loaded()
         results = self._reader.search(
             vectors, limit, filter_bytes=_filter_bytes(include_row_ids),
