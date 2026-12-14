@@ -22,6 +22,7 @@ import os
 from threading import Lock
 from types import SimpleNamespace
 from typing import Optional
+from urllib.parse import urlsplit
 
 from pypaimon.common.options.config import CatalogOptions, FuseOptions, OssOptions
 from pypaimon.common.options.options_utils import OptionsUtils
@@ -327,6 +328,29 @@ def _native_table(table):
     return _load_native_table(table)
 
 
+def _resolved_table_cache_binding(path, options):
+    """Reuse only local storage or OSS with explicitly bound credentials.
+
+    Other backends may resolve credentials from an implicit provider during
+    construction. Keep constructing those handles so rotation is not hidden.
+    """
+    if os.path.isabs(path):
+        return ()
+    uri = urlsplit(path)
+    if uri.scheme == 'file' and not uri.netloc and uri.path.startswith('/'):
+        return ()
+    if uri.scheme != 'oss' or not all(options.get(option.key()) for option in (
+            OssOptions.OSS_ENDPOINT, OssOptions.OSS_ACCESS_KEY_ID, OssOptions.OSS_ACCESS_KEY_SECRET)):
+        return None
+    impl = options.get(OssOptions.OSS_IMPL.key(), 'legacy').lower()
+    if impl not in ('legacy', 'cpp', 'jindo'):
+        return None
+    # These are the native Jindo loader's two environment overrides. Explicit
+    # options (including securityToken and library paths) are already in the key.
+    return ((os.environ.get('JINDOSDK_LIBRARY_PATH'), os.environ.get('JINDOSDK_HOME'))
+            if impl == 'jindo' else ())
+
+
 def _load_native_table(table):
     identifier = _validate_native_fuse_binding(table) or table.identifier
     rest_response = _resolved_rest_table_response(table, identifier)
@@ -342,11 +366,26 @@ def _load_native_table(table):
             token_loader=lambda: _rest_data_token(table))
     elif file_io_options is not None:
         from pypaimon_rust.datafusion import Table
-        rt = Table.from_resolved_schema(
-            table.table_path, _resolved_schema_json(table),
-            database=table.identifier.get_database_name(),
-            table=table.identifier.get_table_name(),
-            branch=table.current_branch(), options=file_io_options)
+        resolved = _resolved_schema_json(table)
+
+        def create():
+            return Table.from_resolved_schema(
+                table.table_path, resolved,
+                database=table.identifier.get_database_name(),
+                table=table.identifier.get_table_name(),
+                branch=table.current_branch(), options=file_io_options)
+
+        binding = _resolved_table_cache_binding(table.table_path, file_io_options)
+        if binding is not None:
+            # Ordinary read-option copies share this environment. Retain only
+            # the unpinned table/FileIO; each scan still discovers its snapshot.
+            cache = table.catalog_environment.__dict__.setdefault(
+                '_native_resolved_table_cache', _NativeRestTableCache())
+            key = (table.table_path, table.identifier.get_full_name(), table.current_branch(),
+                   resolved, tuple(sorted(file_io_options.items())), table.file_io, binding)
+            rt = cache.get_or_create(key, create)
+        else:
+            rt = create()
     else:
         from pypaimon_rust.datafusion import PaimonCatalog
         # The Python loader has already resolved /config, including typed

@@ -37,6 +37,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.IOException;
 import java.sql.Timestamp;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -395,6 +396,99 @@ public class ExpireChangelogsProcedureITCase extends CatalogITCaseBase {
         }
         checkSnapshots(paimonTable("word_count").snapshotManager(), 7, 10);
         checkBatchRead(10);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testExpireChangelogsRejectsConflictingDeleteAllArguments(boolean action)
+            throws Exception {
+        ChangelogManager cm = prepareRetainedChangelogs();
+        for (String[] option :
+                new String[][] {
+                    {"retain_max", "10"},
+                    {"retain_min", "10"},
+                    {"older_than", "2099-01-01 00:00:00"},
+                    {"max_deletes", "1"}
+                }) {
+            assertThatThrownBy(() -> expireChangelogs(action, true, option))
+                    .hasStackTraceContaining(
+                            "delete_all cannot be used with retain_max, retain_min, older_than or max_deletes.");
+            checkChangelogs(cm, 1, 6);
+            assertThat(cm.safelyGetAllChangelogs()).hasSize(6);
+            for (long id = 1; id <= 6; id++) {
+                assertThat(cm.longLivedChangelogExists(id)).isTrue();
+            }
+        }
+        checkSnapshots(paimonTable("word_count").snapshotManager(), 7, 10);
+        checkBatchRead(10);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testExpireChangelogsDeleteAllFlag(boolean action) throws Exception {
+        ChangelogManager cm = prepareRetainedChangelogs();
+        // Explicit false still applies retention and the deletion limit.
+        expireChangelogs(
+                action,
+                false,
+                "retain_max",
+                "8",
+                "retain_min",
+                "1",
+                "older_than",
+                "2099-01-01 00:00:00",
+                "max_deletes",
+                "1");
+        checkChangelogs(cm, 2, 6);
+        assertThat(cm.safelyGetAllChangelogs()).hasSize(5);
+        assertThat(paimonTable("word_count").options())
+                .containsEntry("changelog.num-retained.min", "10")
+                .containsEntry("changelog.num-retained.max", "10");
+        checkSnapshots(paimonTable("word_count").snapshotManager(), 7, 10);
+        checkBatchRead(10);
+
+        // Table retention options do not conflict with delete_all on its own.
+        expireChangelogs(action, true);
+        checkAllDeleted(cm);
+        checkSnapshots(paimonTable("word_count").snapshotManager(), 7, 10);
+        checkBatchRead(10);
+    }
+
+    private void expireChangelogs(boolean action, boolean deleteAll, String... options)
+            throws Exception {
+        if (action) {
+            List<String> args =
+                    new ArrayList<>(
+                            Arrays.asList(
+                                    "expire_changelogs",
+                                    "--warehouse",
+                                    path,
+                                    "--database",
+                                    "default",
+                                    "--table",
+                                    "word_count",
+                                    "--delete_all",
+                                    Boolean.toString(deleteAll)));
+            for (int i = 0; i < options.length; i += 2) {
+                args.add("--" + options[i]);
+                args.add(options[i + 1]);
+            }
+            createAction(ExpireChangelogsAction.class, args.toArray(new String[0])).run();
+        } else {
+            StringBuilder statement =
+                    new StringBuilder(
+                                    "CALL sys.expire_changelogs(`table` => 'default.word_count', delete_all => ")
+                            .append(deleteAll);
+            for (int i = 0; i < options.length; i += 2) {
+                statement.append(", ").append(options[i]).append(" => ");
+                if (options[i].equals("older_than")) {
+                    statement.append("'").append(options[i + 1]).append("'");
+                } else {
+                    statement.append(options[i + 1]);
+                }
+            }
+            sql(statement.append(")").toString());
+        }
     }
 
     private ChangelogManager prepareRetainedChangelogs() throws Exception {

@@ -49,6 +49,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.atSnapshot;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.checkCurrentSchema;
+import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.newSourceScan;
 import static org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.validateBlobFields;
 
 /** The pinned source head, read schema, and previous position of a materialized refresh. */
@@ -132,10 +133,7 @@ final class MaterializedSource {
             }
             // Apply the one-sided WHERE to split planning. Only the key is needed in the reader.
             TableScan scan =
-                    table.newScan()
-                            .withReadType(keyType)
-                            .withRowRangeIndex(changedRows)
-                            .withFilter(scanPredicate);
+                    newSourceScan(table, keyType, scanPredicate).withRowRangeIndex(changedRows);
             try (RecordReaderIterator<InternalRow> rows =
                     new RecordReaderIterator<>(
                             table.newRead().withReadType(keyType).createReader(scan.plan()))) {
@@ -202,9 +200,8 @@ final class MaterializedSource {
     private static boolean hasChangedSplits(
             @Nullable FileStoreTable input, Predicate predicate, RowRangeIndex changedRows) {
         return input != null
-                && !input.newScan()
+                && !newSourceScan(input, null, predicate)
                         .withRowRangeIndex(changedRows)
-                        .withFilter(predicate)
                         .plan()
                         .splits()
                         .isEmpty();

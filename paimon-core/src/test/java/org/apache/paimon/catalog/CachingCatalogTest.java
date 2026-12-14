@@ -77,6 +77,7 @@ import static java.util.Collections.singletonList;
 import static java.util.Collections.singletonMap;
 import static org.apache.paimon.data.BinaryString.fromString;
 import static org.apache.paimon.options.CatalogOptions.CACHE_EXPIRE_AFTER_ACCESS;
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_MAX_MEMORY;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_MAX_MEMORY;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SIDECAR_MAX_MEMORY;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SMALL_FILE_MEMORY;
@@ -499,6 +500,30 @@ class CachingCatalogTest extends CatalogTestBase {
         assertThat(wrappedCatalog.tableCache().asMap()).doesNotContainKey(tableIdent);
     }
 
+    @Test
+    public void testInvalidateTablePropagatesThroughChainedCachingCatalogs() throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        CachingCatalog inner = new CachingCatalog(wrapped, new Options());
+        CachingCatalog outer = new CachingCatalog(inner, new Options());
+        Identifier identifier = Identifier.create("db", "t");
+        Table original = Mockito.mock(Table.class);
+        Table refreshed = Mockito.mock(Table.class);
+        when(wrapped.getTable(identifier)).thenReturn(original, refreshed);
+
+        assertThat(outer.getTable(identifier)).isSameAs(original);
+        assertThat(inner.tableCache().asMap()).containsKey(identifier);
+
+        outer.invalidateTable(identifier);
+
+        assertThat(outer.tableCache().asMap()).doesNotContainKey(identifier);
+        assertThat(inner.tableCache().asMap()).doesNotContainKey(identifier);
+        Mockito.verify(wrapped).invalidateTable(identifier);
+        Mockito.verify(wrapped).getTable(identifier);
+        Mockito.verifyNoMoreInteractions(wrapped);
+        assertThat(outer.getTable(identifier)).isSameAs(refreshed);
+        Mockito.verify(wrapped, Mockito.times(2)).getTable(identifier);
+    }
+
     public static Identifier[] sysTables(Identifier tableIdent) {
         return SystemTableLoader.SYSTEM_TABLES.stream()
                 .map(type -> Identifier.fromString(tableIdent.getFullName() + "$" + type))
@@ -685,6 +710,27 @@ class CachingCatalogTest extends CatalogTestBase {
         caching = new CachingCatalog(catalog, options);
         assertThat(caching.manifestCache).isNull();
         assertThat(caching.manifestSidecarCache).isNull();
+    }
+
+    @Test
+    public void testGlobalIndexCacheSharedAcrossTables() throws Exception {
+        CachingCatalog caching = new CachingCatalog(catalog, new Options());
+        Identifier first = Identifier.create("db", "global_index_cache_1");
+        Identifier second = Identifier.create("db", "global_index_cache_2");
+        caching.createTable(first, DEFAULT_TABLE_SCHEMA, false);
+        caching.createTable(second, DEFAULT_TABLE_SCHEMA, false);
+        FileStoreTable table = (FileStoreTable) caching.getTable(first);
+        assertThat(table.globalIndexCache()).isNotNull().isSameAs(caching.globalIndexCache);
+        assertThat(((FileStoreTable) caching.getTable(second)).globalIndexCache())
+                .isSameAs(caching.globalIndexCache);
+        assertThat(table.copy(Collections.emptyMap()).globalIndexCache())
+                .isSameAs(caching.globalIndexCache);
+
+        Options disabled = new Options();
+        disabled.set(CACHE_GLOBAL_INDEX_MAX_MEMORY, MemorySize.ofBytes(0));
+        CachingCatalog noCache = new CachingCatalog(catalog, disabled);
+        assertThat(noCache.globalIndexCache).isNull();
+        assertThat(((FileStoreTable) noCache.getTable(first)).globalIndexCache()).isNull();
     }
 
     @ParameterizedTest

@@ -2718,11 +2718,7 @@ class BlobTest(unittest.TestCase):
         from pypaimon.schema.data_types import AtomicType, DataField
 
         obj = MergeFileSplitRead.__new__(MergeFileSplitRead)
-        obj.read_fields = [
-            DataField(0, "_KEY_id", AtomicType("INT")),
-            DataField(1, "id", AtomicType("INT")),
-        ]
-        obj.value_arity = 1
+        obj.value_fields = [DataField(1, "id", AtomicType("INT"))]
         reader = MergeFileSplitRead._create_blob_view_prescan_reader(
             obj, {"picture"})
         self.assertIsInstance(reader, EmptyRecordBatchReader)
@@ -2737,13 +2733,6 @@ class BlobTest(unittest.TestCase):
         pic = DataField(1, "pic", AtomicType("BLOB"))
         ts = DataField(2, "ts", AtomicType("INT"))
         obj = MergeFileSplitRead.__new__(MergeFileSplitRead)
-        obj.read_fields = [
-            DataField(0, "_KEY_id", AtomicType("INT")),
-            DataField(0, "id", AtomicType("INT")),
-            ts,
-            pic,
-        ]
-        obj.value_arity = 3
 
         class _Table:
             options = CoreOptions(Options({"sequence.field": "ts"}))
@@ -2754,6 +2743,7 @@ class BlobTest(unittest.TestCase):
             ]
 
         obj.table = _Table()
+        obj.value_fields = obj.table.fields
         names = [
             f.name for f in
             MergeFileSplitRead._blob_view_prescan_read_type(obj, {"pic"})

@@ -26,7 +26,6 @@ import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.Projection;
-import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
@@ -63,6 +62,7 @@ final class ProjectedRowDelta {
             RowType inputType,
             RowType outputType,
             List<Range> ranges,
+            @Nullable Predicate scanPredicate,
             Projection projection,
             long budget)
             throws Exception {
@@ -76,8 +76,10 @@ final class ProjectedRowDelta {
         ProjectedRow input = ProjectedRow.from(inputType, readType);
         InternalRowSerializer beforeSerializer = new InternalRowSerializer(outputType);
         InternalRowSerializer afterSerializer = new InternalRowSerializer(outputType);
-        try (RecordReaderIterator<InternalRow> oldRows = open(before, readType, ranges);
-                RecordReaderIterator<InternalRow> newRows = open(after, readType, ranges)) {
+        try (RecordReaderIterator<InternalRow> oldRows =
+                        open(before, readType, ranges, scanPredicate);
+                RecordReaderIterator<InternalRow> newRows =
+                        open(after, readType, ranges, scanPredicate)) {
             InternalRow old = next(oldRows);
             InternalRow updated = next(newRows);
             while (old != null || updated != null) {
@@ -124,10 +126,21 @@ final class ProjectedRowDelta {
     }
 
     private static RecordReaderIterator<InternalRow> open(
-            FileStoreTable table, RowType type, List<Range> ranges) throws IOException {
-        ReadBuilder reader = table.newReadBuilder().withReadType(type);
-        List<Split> splits = RowIdAlignedMaterialization.orderedSourceSplits(reader, ranges);
-        return new RecordReaderIterator<>(reader.newRead().createReader(splits));
+            FileStoreTable table,
+            RowType type,
+            List<Range> ranges,
+            @Nullable Predicate scanPredicate)
+            throws IOException {
+        List<Split> splits =
+                DataEvolutionMaterializedTableRefresh.newSourceScan(table, type, scanPredicate)
+                        .withRowRanges(ranges)
+                        .plan()
+                        .splits();
+        return new RecordReaderIterator<>(
+                table.newRead()
+                        .withReadType(type)
+                        .createReader(
+                                RowIdAlignedMaterialization.orderedSourceSplits(splits, ranges)));
     }
 
     @Nullable

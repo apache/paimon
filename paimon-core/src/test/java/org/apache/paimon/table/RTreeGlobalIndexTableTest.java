@@ -32,6 +32,7 @@ import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexWriter;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.generic.GenericGlobalIndexScanner;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
@@ -41,6 +42,8 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.BBoxIntersects;
+import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
@@ -58,6 +61,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
@@ -67,9 +71,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import static org.apache.paimon.globalindex.rtree.RTreeTestUtils.writeSorted;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** End-to-end tests of R-tree row IDs, coverage and Data Evolution column reconstruction. */
@@ -85,9 +91,34 @@ class RTreeGlobalIndexTableTest extends DataEvolutionTestBase {
                 .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
                 .option("scalar-index.search-mode", "full")
-                .option("rtree-index.page-size", "2")
-                .option("rtree-index.partition-row-count", "2")
+                .option("rtree-index.block-size", "92 b")
                 .build();
+    }
+
+    @Test
+    void testDeferredPlanningKeepsDataForIncompatibleQueryCrs() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(0, point(1, 2)));
+        buildIndex(table, new Range(0, 0));
+        table =
+                getTableDefault()
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED.key(),
+                                        "true"));
+
+        Predicate otherCrs =
+                new LeafPredicate(
+                        BBoxIntersects.INSTANCE,
+                        DataTypes.GEOMETRY("EPSG:4326"),
+                        1,
+                        "geom",
+                        Arrays.asList(40.0, 40.0, 50.0, 50.0));
+
+        assertThat(table.newReadBuilder().withFilter(otherCrs).newScan().plan().splits())
+                .hasSize(1)
+                .allMatch(DataSplit.class::isInstance);
     }
 
     @ParameterizedTest
@@ -114,7 +145,7 @@ class RTreeGlobalIndexTableTest extends DataEvolutionTestBase {
         table = getTableDefault();
         assertThat(table.store().newIndexFileHandler().scan("rtree"))
                 .extracting(entry -> entry.indexFile().rowCount())
-                .containsExactlyInAnyOrder(2L, 1L, 2L, 1L);
+                .containsExactlyInAnyOrder(3L, 3L);
         try (DataEvolutionGlobalIndexScanner scanner =
                 DataEvolutionGlobalIndexScanner.create(table, PartitionPredicate.ALWAYS_TRUE, box)
                         .get()) {
@@ -393,6 +424,9 @@ class RTreeGlobalIndexTableTest extends DataEvolutionTestBase {
                         table.coreOptions().toConfiguration());
         List<Split> splits = read.newScan().plan().splits();
         try {
+            List<Pair<byte[], Long>> geometries =
+                    RTreeGlobalIndexerFactory.IDENTIFIER.equals(type) ? new ArrayList<>() : null;
+            GlobalIndexSingleColumnWriter writer = (GlobalIndexSingleColumnWriter) indexWriter;
             try (RecordReader<InternalRow> reader = read.newRead().createReader(splits);
                     CloseableIterator<InternalRow> rows = reader.toCloseableIterator()) {
                 InternalRow.FieldGetter getter =
@@ -402,10 +436,17 @@ class RTreeGlobalIndexTableTest extends DataEvolutionTestBase {
                     InternalRow row = rows.next();
                     long id = row.getLong(idIndex);
                     if (id >= range.from && id <= range.to) {
-                        ((GlobalIndexSingleColumnWriter) indexWriter)
-                                .write(getter.getFieldOrNull(row), id - range.from);
+                        Object value = getter.getFieldOrNull(row);
+                        if (geometries == null) {
+                            writer.write(value, id - range.from);
+                        } else {
+                            geometries.add(Pair.of((byte[]) value, id - range.from));
+                        }
                     }
                 }
+            }
+            if (geometries != null) {
+                writeSorted(writer, geometries);
             }
             List<ResultEntry> results = indexWriter.finish();
             List<IndexFileMeta> metas =

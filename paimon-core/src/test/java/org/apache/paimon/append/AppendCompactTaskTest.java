@@ -21,6 +21,7 @@ package org.apache.paimon.append;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.TestAppendFileStore;
 import org.apache.paimon.TestKeyValueGenerator;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.compact.CompactManager;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
@@ -153,7 +154,7 @@ public class AppendCompactTaskTest {
                     scan,
                     options,
                     dvMaintainerFactory,
-                    tableName);
+                    Identifier.create(Identifier.UNKNOWN_DATABASE, tableName));
         }
 
         @Override

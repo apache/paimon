@@ -49,7 +49,7 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
   extends Logging {
 
   private lazy val substitutor = new VariableSubstitution()
-  private lazy val astBuilder = new PaimonSqlExtensionsAstBuilder(delegate)
+  private lazy val astBuilder = new PaimonSqlExtensionsAstBuilder(delegate, delegate.parsePlan)
   private val nonReservedIdentifierTokenTypes = Set(
     PaimonSqlExtensionsParser.ALTER,
     PaimonSqlExtensionsParser.AS,
@@ -91,7 +91,15 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
   )
 
   /** Parses a string to a LogicalPlan. */
-  def parsePlan(sqlText: String): LogicalPlan = {
+  def parsePlan(sqlText: String): LogicalPlan =
+    parsePlanWithDelegate(sqlText)(delegate.parsePlan)
+
+  /**
+   * Parses Paimon commands with the Paimon grammar and everything else with `delegateParse`, then
+   * applies the Paimon parser rules to the delegated plan.
+   */
+  protected def parsePlanWithDelegate(sqlText: String)(
+      delegateParse: String => LogicalPlan): LogicalPlan = {
     if (isMaterializedViewCommand(sqlText)) {
       // Keep the definition intact so binding can reject session variable substitution.
       return parse(sqlText)(parser => astBuilder.visit(parser.singleStatement()))
@@ -104,10 +112,12 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
     } else {
       var plan =
         try {
-          delegate.parsePlan(sqlText)
+          delegateParse(sqlText)
         } catch {
           case _: ParseException if maybeCatalogCreateTableLike(sqlTextAfterSubstitution) =>
-            parse(sqlTextAfterSubstitution)(parser => astBuilder.visit(parser.singleStatement()))
+            // Rebuilds the statement for `delegateParse`, which keeps the caller's arguments.
+            val builder = new PaimonSqlExtensionsAstBuilder(delegate, delegateParse)
+            parse(sqlTextAfterSubstitution)(parser => builder.visit(parser.singleStatement()))
               .asInstanceOf[LogicalPlan]
         }
       val sparkSession = PaimonSparkSession.active

@@ -30,7 +30,7 @@ import org.apache.spark.sql.{PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.logical.Distinct
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.types.{StructType, TimestampNTZType, TimestampType}
+import org.apache.spark.sql.types.{StringType, StructType, TimestampNTZType, TimestampType}
 
 import java.util.{List => JList, Map => JMap, Optional}
 import java.util.function.Supplier
@@ -66,7 +66,8 @@ final private[spark] class SparkMaterializedDistinct(
       !keys.forall {
         key =>
           SparkMaterializedView.supportsFileComparison(key.dataType) ||
-          key.dataType == TimestampType || key.dataType == TimestampNTZType
+          key.dataType == StringType || key.dataType == TimestampType ||
+          key.dataType == TimestampNTZType
       }
     ) {
       return Optional.empty()

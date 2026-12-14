@@ -32,6 +32,7 @@ public class RenamingTwoPhaseOutputStream extends TwoPhaseOutputStream {
 
     private static final String TEMP_DIR_NAME = "_temporary";
 
+    private final FileIO fileIO;
     private final Path targetPath;
     private final Path tempPath;
     private final PositionOutputStream tempOutputStream;
@@ -41,6 +42,7 @@ public class RenamingTwoPhaseOutputStream extends TwoPhaseOutputStream {
         if (!overwrite && fileIO.exists(targetPath)) {
             throw new IOException("File " + targetPath + " already exists.");
         }
+        this.fileIO = fileIO;
         this.targetPath = targetPath;
         this.tempPath = generateTempPath(targetPath);
 
@@ -75,7 +77,19 @@ public class RenamingTwoPhaseOutputStream extends TwoPhaseOutputStream {
 
     @Override
     public void close() throws IOException {
-        tempOutputStream.close();
+        try {
+            tempOutputStream.close();
+        } catch (IOException | RuntimeException | Error failure) {
+            // A failed close cannot return a committer, so it must clean its own staging file.
+            try {
+                fileIO.deleteQuietly(tempPath);
+            } catch (Throwable cleanupFailure) {
+                if (cleanupFailure != failure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
+            }
+            throw failure;
+        }
     }
 
     @Override

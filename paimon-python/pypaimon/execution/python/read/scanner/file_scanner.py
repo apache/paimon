@@ -22,6 +22,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
+from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex import ScoredGlobalIndexResult
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
@@ -878,7 +879,8 @@ class FileScanner:
                     return False
             # Java enables value filtering only when batch scans exclude L0.
             # With L0 present, pruning an update can expose an older value.
-            if self.skip_level0 and stats_predicate:
+            if (self.skip_level0 and stats_predicate
+                    and self.table.options.merge_engine() != MergeEngine.SPARSE_UPDATE):
                 if entry.file.value_stats_cols is None and entry.file.write_cols is not None:
                     stats_fields = entry.file.write_cols
                 else:

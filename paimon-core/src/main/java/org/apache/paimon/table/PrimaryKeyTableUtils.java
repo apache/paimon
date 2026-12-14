@@ -24,6 +24,7 @@ import org.apache.paimon.mergetree.compact.DeduplicateMergeFunction;
 import org.apache.paimon.mergetree.compact.FirstRowMergeFunction;
 import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
 import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
+import org.apache.paimon.mergetree.compact.SparseUpdateMergeFunction;
 import org.apache.paimon.mergetree.compact.aggregate.AggregateMergeFunction;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.KeyValueFieldsExtractor;
@@ -83,6 +84,8 @@ public class PrimaryKeyTableUtils {
                 return DeduplicateMergeFunction.factory(conf);
             case PARTIAL_UPDATE:
                 return PartialUpdateMergeFunction.factory(conf, rowType, tableSchema.primaryKeys());
+            case SPARSE_UPDATE:
+                return SparseUpdateMergeFunction.factory(rowType);
             case AGGREGATE:
                 return AggregateMergeFunction.factory(conf, rowType, tableSchema.primaryKeys());
             case FIRST_ROW:

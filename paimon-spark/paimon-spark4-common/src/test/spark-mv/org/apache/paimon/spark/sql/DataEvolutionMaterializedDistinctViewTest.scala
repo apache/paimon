@@ -119,6 +119,32 @@ class DataEvolutionMaterializedDistinctViewTest extends PaimonSparkTestBase {
     }
   }
 
+  test("maintain distinct binary strings through partial updates and duplicate deletion") {
+    withTable("events", "distinct_mv") {
+      createEvents("STRING")
+      sql(
+        """INSERT INTO events VALUES (1, 'x', 1, true), (2, 'x', 1, true), (3, 'X', 1, true),
+          |(4, CAST(X'FF' AS STRING), 1, true), (5, CAST(X'FE' AS STRING), 1, true)""".stripMargin)
+      val query = "SELECT DISTINCT v FROM events"
+      val initial = createAndCheck(query)
+
+      sql("DELETE FROM events WHERE id = 1")
+      val survivor = refreshAndCheck(query, initial)
+      assert(survivor.nextRowId() == initial.nextRowId())
+      checkAnswer(
+        sql("SELECT hex(v) FROM distinct_mv"),
+        Seq(Row("78"), Row("58"), Row("FF"), Row("FE")))
+
+      sql("UPDATE events SET v = 'x ' WHERE id = 2")
+      val moved = refreshAndCheck(query, survivor)
+      assert(moved.nextRowId() == survivor.nextRowId() + 1L)
+
+      sql("DELETE FROM events WHERE id = 4")
+      refreshAndCheck(query, moved)
+      checkAnswer(sql("SELECT hex(v) FROM distinct_mv"), Seq(Row("7820"), Row("58"), Row("FE")))
+    }
+  }
+
   private def createEvents(valueType: String = "INT"): Unit =
     sql(s"""CREATE TABLE events (id INT, v $valueType, marker INT, enabled BOOLEAN)
            |TBLPROPERTIES ('data-evolution.enabled'='true', 'row-tracking.enabled'='true',

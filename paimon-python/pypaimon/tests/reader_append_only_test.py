@@ -23,15 +23,21 @@ import tempfile
 import time
 import unittest
 
+import fastavro
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.dataset as ds
 import pytest
+from parameterized import parameterized
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.read.reader.format_avro_reader import FormatAvroReader
+from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.python.write.file_store_commit import CommitFailRetryResult
 
@@ -105,6 +111,80 @@ class AoReaderTest(unittest.TestCase):
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
         self.assertEqual(actual, self.expected)
+
+    @parameterized.expand(['row', 'avro', 'parquet', 'orc', 'vortex', 'mosaic'])
+    @pytest.mark.python_plan
+    @pytest.mark.python_read
+    @pytest.mark.python_write
+    @pytest.mark.python_commit
+    def test_zero_column_projection(self, file_format):
+        if file_format in ('vortex', 'mosaic'):
+            pytest.importorskip(file_format)
+        schema = Schema.from_pyarrow_schema(self.pa_schema, options={
+            'bucket': '-1', 'file.format': file_format,
+            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
+            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
+        })
+        identifier = 'default.zero_columns_' + file_format
+        self.catalog.create_table(identifier, schema, False)
+        table = self.catalog.get_table(identifier)
+        wb = table.new_batch_write_builder()
+        writer, commit = wb.new_write(), wb.new_commit()
+        try:
+            writer.write_arrow(self.expected.slice(0, 5))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+
+        splits = table.new_read_builder().new_scan().plan().splits()
+        control = table.new_read_builder().with_projection(['user_id']).new_read().to_arrow(splits)
+        self.assertEqual(control.column('user_id').to_pylist(), [1, 2, 3, 4, 5])
+        pb = table.new_read_builder().new_predicate_builder()
+        selected = pb.greater_or_equal('user_id', 3)
+        for predicate, limit, expected_rows in [
+            (None, None, 5), (None, 0, 0), (None, 2, 2),
+            (selected, None, 3), (selected, 2, 2), (pb.greater_than('user_id', 5), None, 0),
+        ]:
+            with self.subTest(predicate=predicate, limit=limit):
+                builder = table.new_read_builder().with_projection([])
+                if predicate is not None:
+                    builder.with_filter(predicate)
+                if limit is not None:
+                    builder.with_limit(limit)
+                read = builder.new_read()
+                result = read.to_arrow(splits)
+                self.assertEqual((result.num_rows, result.num_columns), (expected_rows, 0))
+                batches = read.to_arrow_batch_reader(splits)
+                try:
+                    counts = []
+                    for batch in batches:
+                        self.assertEqual(batch.num_columns, 0)
+                        counts.append(batch.num_rows)
+                    self.assertEqual(sum(counts), expected_rows)
+                finally:
+                    close = getattr(batches, 'close', None)
+                    if close is not None:
+                        close()
+                self.assertEqual([row.arity for row in read.to_iterator(splits)], [0] * expected_rows)
+
+    @parameterized.expand([(0, None), (5, None), (5, True), (5, False)])
+    def test_avro_zero_column_batches(self, num_rows, keep):
+        path = os.path.join(self.tempdir, 'zero_columns_{}_{}.avro'.format(num_rows, keep))
+        schema = {'type': 'record', 'name': 'orders', 'fields': [{'name': 'id', 'type': 'int'}]}
+        with open(path, 'wb') as stream:
+            fastavro.writer(stream, schema, [{'id': i} for i in range(num_rows)])
+        reader = FormatAvroReader(
+            LocalFileIO(), path, [], [DataField(0, 'id', AtomicType('INT'))],
+            None if keep is None else ds.scalar(keep), batch_size=2)
+        try:
+            batches = list(iter(reader.read_arrow_batch, None))
+            self.assertEqual([batch.num_rows for batch in batches],
+                             [2, 2, 1] if num_rows and keep is not False else [])
+            self.assertTrue(all(batch.num_columns == 0 for batch in batches))
+            self.assertIsNone(reader.read_arrow_batch())
+        finally:
+            reader.close()
 
     def test_avro_ao_reader_filter_keeps_rows_past_first_batch(self):
         # A filtered Avro read must not stop when a full batch_size (1024) block
