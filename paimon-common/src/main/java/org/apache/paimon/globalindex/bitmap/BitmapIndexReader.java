@@ -408,14 +408,21 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
     @Nullable
     private BitmapGlobalIndexFormat.BlockInfo findBitmapBlock(
             BitmapGlobalIndexFormat.DictionaryBlock dictionaryBlock, Object key) {
-        for (BitmapGlobalIndexFormat.DictionaryEntry entry : dictionaryBlock.entries) {
+        List<BitmapGlobalIndexFormat.DictionaryEntry> entries = dictionaryBlock.entries;
+        int low = 0;
+        int high = entries.size() - 1;
+        while (low <= high) {
+            int mid = (low + high) >>> 1;
+            BitmapGlobalIndexFormat.DictionaryEntry entry = entries.get(mid);
             int compare =
                     comparator.compare(
                             keySerializer.deserialize(MemorySlice.wrap(entry.key.bytes())), key);
             if (compare == 0) {
                 return entry.bitmapBlock;
-            } else if (compare > 0) {
-                return null;
+            } else if (compare < 0) {
+                low = mid + 1;
+            } else {
+                high = mid - 1;
             }
         }
         return null;
