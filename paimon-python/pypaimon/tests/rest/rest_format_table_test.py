@@ -582,6 +582,49 @@ class RESTFormatTableTest(RESTBaseTest):
             "with_filter(non-partition predicate) must not change scan when no partition spec extracted",
         )
 
+    def test_format_table_with_filter_applies_full_predicate(self):
+        pa_schema = pa.schema([
+            ("id", pa.int64()),
+            ("dt", pa.int32()),
+        ])
+        schema = Schema.from_pyarrow_schema(
+            pa_schema,
+            partition_keys=["dt"],
+            options={"type": "format-table", "file.format": "parquet"},
+        )
+        table_name = "default.format_table_with_filter_full_predicate"
+        try:
+            self.rest_catalog.drop_table(table_name, True)
+        except Exception:
+            pass
+        self.rest_catalog.create_table(table_name, schema, False)
+        table = self.rest_catalog.get_table(table_name)
+        wb = table.new_batch_write_builder()
+        tw = wb.new_write()
+        tc = wb.new_commit()
+        tw.write_pandas(pd.DataFrame({"id": [1], "dt": [10]}))
+        tw.write_pandas(pd.DataFrame({"id": [2], "dt": [11]}))
+        tc.commit(tw.prepare_commit())
+        tw.close()
+        tc.close()
+
+        def read_ids(predicate):
+            builder = table.new_read_builder().with_filter(predicate)
+            splits = builder.new_scan().plan().splits()
+            return sorted(builder.new_read().to_arrow(splits)["id"].to_pylist())
+
+        pb = table.new_read_builder().new_predicate_builder()
+        dt10 = pb.equal("dt", 10)
+        dt11 = pb.equal("dt", 11)
+        missing = pb.equal("id", 99)
+        self.assertEqual(read_ids(dt10), [1])
+        self.assertEqual(read_ids(pb.greater_than("dt", 10)), [2])
+        self.assertEqual(read_ids(pb.is_in("dt", [10, 99])), [1])
+        self.assertEqual(read_ids(missing), [])
+        self.assertEqual(read_ids(pb.and_predicates([dt10, missing])), [])
+        self.assertEqual(read_ids(pb.and_predicates([dt10, dt11])), [])
+        self.assertEqual(read_ids(pb.and_predicates([dt11, dt10])), [])
+
     @parameterized.expand(_format_table_read_write_formats())
     def test_format_table_full_overwrite(self, file_format):
         pa_schema = pa.schema([

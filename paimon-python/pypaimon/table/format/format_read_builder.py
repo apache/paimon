@@ -32,10 +32,20 @@ class FormatReadBuilder:
         self._projection: Optional[List[str]] = None
         self._limit: Optional[int] = None
         self._partition_filter: Optional[dict] = None
+        self._predicate: Optional[Predicate] = None
 
     def with_filter(self, predicate: Predicate) -> "FormatReadBuilder":
         if has_array_predicate(predicate):
             raise NotImplementedError("Array membership filters require a FileStore table")
+        if predicate:
+            # Keep the full predicate for row filtering in the reader. Extracting a
+            # partition spec below only prunes splits; it does not evaluate the
+            # rest of the predicate (e.g. "dt = 10 AND id = 99" or "dt > 10").
+            self._predicate = (
+                predicate
+                if self._predicate is None
+                else PredicateBuilder.and_predicates([self._predicate, predicate])
+            )
         ok = (
             self._partition_filter is None
             and self.table.partition_keys
@@ -74,6 +84,7 @@ class FormatReadBuilder:
             table=self.table,
             projection=self._projection,
             limit=self._limit,
+            predicate=self._predicate,
         )
 
     def new_predicate_builder(self) -> PredicateBuilder:

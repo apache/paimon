@@ -19,6 +19,11 @@ from typing import Any, Dict, Iterator, List, Optional
 
 import pyarrow
 
+from pypaimon.common.predicate import Predicate
+from pypaimon.read.push_down_utils import (
+    predicate_field_names,
+    predicate_supports_arrow_filter,
+)
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.format.format_data_split import FormatDataSplit
 from pypaimon.table.format.format_table import FormatTable, Format
@@ -150,6 +155,61 @@ def _read_file_to_arrow(
     return tbl
 
 
+def _test_predicate_by_name(predicate: Predicate, row: Dict[str, Any]) -> bool:
+    if predicate.method == "and":
+        return all(_test_predicate_by_name(p, row) for p in predicate.literals or [])
+    if predicate.method == "or":
+        return any(_test_predicate_by_name(p, row) for p in predicate.literals or [])
+    tester = Predicate.testers.get(predicate.method)
+    if tester is None:
+        raise ValueError(f"Unsupported predicate method: {predicate.method}")
+    return tester.test_by_value(row.get(predicate.field), predicate.literals)
+
+
+def _apply_predicate(
+    tbl: pyarrow.Table, predicate: Optional[Predicate]
+) -> pyarrow.Table:
+    """Return only the rows matching the full predicate.
+
+    Split pruning by partition spec is not enough: predicates such as
+    "dt > 10", "dt IN (10, 99)" or "dt = 10 AND id = 99" must still be
+    evaluated row by row, otherwise non-matching rows leak into results.
+    """
+    if predicate is None or tbl.num_rows == 0 or tbl.num_columns == 0:
+        return tbl
+    if predicate_supports_arrow_filter(predicate):
+        expr = predicate.to_arrow(tbl.schema)
+        if expr is not None:
+            import pyarrow.dataset as ds
+            return ds.InMemoryDataset(tbl).scanner(filter=expr).to_table()
+    rows = tbl.to_pylist()
+    selected = [
+        i for i, row in enumerate(rows)
+        if _test_predicate_by_name(predicate, row)
+    ]
+    return tbl.take(pyarrow.array(selected, type=pyarrow.int64()))
+
+
+def _read_fields_with_predicate(self) -> Optional[List[str]]:
+    """Projection plus predicate fields, so filtering sees its columns."""
+    if not self.projection:
+        return None
+    predicate = getattr(self, "predicate", None)
+    if predicate is None:
+        return self.projection
+    fields = list(self.projection)
+    for name in sorted(predicate_field_names(predicate)):
+        if name not in fields:
+            fields.append(name)
+    return fields
+
+
+def _project(tbl: pyarrow.Table, projection: Optional[List[str]]) -> pyarrow.Table:
+    if not projection or tbl.num_columns == 0:
+        return tbl
+    existing = [c for c in projection if c in tbl.column_names]
+    return tbl.select(existing) if existing else tbl
+
 def _partition_key_types(
     table: FormatTable,
 ) -> Optional[Dict[str, pyarrow.DataType]]:
@@ -168,7 +228,7 @@ def to_arrow(
     self,
     splits: List[FormatDataSplit],
 ) -> pyarrow.Table:
-    read_fields = self.projection
+    read_fields = _read_fields_with_predicate(self)
     fmt = self.table.format()
     partition_key_types = _partition_key_types(self.table)
     text_col = (
@@ -194,6 +254,7 @@ def to_arrow(
             text_column_name=text_col,
             text_line_delimiter=text_delim,
         )
+        t = _project(_apply_predicate(t, getattr(self, "predicate", None)), self.projection)
         if t.num_rows > 0:
             tables.append(t)
             nrows += t.num_rows
@@ -245,11 +306,12 @@ def to_iterator(
             split,
             fmt,
             split.partition,
-            self.projection,
+            _read_fields_with_predicate(self),
             partition_key_types,
             text_column_name=text_col,
             text_line_delimiter=text_delim,
         )
+        t = _project(_apply_predicate(t, getattr(self, "predicate", None)), self.projection)
         for batch in t.to_batches():
             for i in range(batch.num_rows):
                 if self.limit is not None and n_yielded >= self.limit:
