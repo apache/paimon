@@ -2898,6 +2898,23 @@ public class SparkChainTableITCase {
                                 "dt > '20250815' and dt <= '20250815'"))
                 .isEmpty();
 
+        // A three-term conjunction nests the lower bound in one child of the tree, so the equality
+        // contradicts a nested bound rather than a direct one.
+        assertThat(
+                        fallbackRows(
+                                spark,
+                                "chain_fallback_unsatisfiable",
+                                "dt = '20250817' and (dt > '20250817' and dt < '20250819')"))
+                .isEmpty();
+
+        // The same shape without a contradiction still falls back to the last partition.
+        assertThat(
+                        fallbackRows(
+                                spark,
+                                "chain_fallback_unsatisfiable",
+                                "dt >= '20250814' and (dt > '20250812' and dt < '20250819')"))
+                .containsExactly("[1,1,s1,20250813]");
+
         spark.sql("DROP TABLE IF EXISTS `my_db1`.`chain_fallback_unsatisfiable`;");
         spark.close();
     }
