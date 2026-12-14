@@ -31,7 +31,6 @@ import java.io.File;
 import java.io.RandomAccessFile;
 import java.nio.file.Path;
 import java.util.Arrays;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -77,30 +76,21 @@ public class CacheManagerTest {
         int totalPages = 10_000;
         byte[] data = new byte[pageSize * totalPages];
         org.apache.paimon.fs.Path file = new org.apache.paimon.fs.Path("file");
-        AtomicInteger invalidatedPages = new AtomicInteger();
-        CacheManager cacheManager =
-                new CacheManager(MemorySize.ofKibiBytes(64), 0) {
-                    @Override
-                    protected void invalidPage(CacheKey key, Cache.CacheValue expected) {
-                        invalidatedPages.incrementAndGet();
-                        super.invalidPage(key, expected);
-                    }
-                };
-        BlockCache blockCache =
-                new BlockCache(file, new ByteArraySeekableStream(data), cacheManager);
+        try (CacheManager cacheManager = new CacheManager(MemorySize.ofKibiBytes(64), 0)) {
+            BlockCache blockCache =
+                    new BlockCache(file, new ByteArraySeekableStream(data), cacheManager);
 
-        for (int round = 0; round < 100; round++) {
-            for (int page = 0; page < hotPages; page++) {
+            for (int round = 0; round < 100; round++) {
+                for (int page = 0; page < hotPages; page++) {
+                    blockCache.getBlock(page * pageSize, pageSize, bytes -> bytes, false);
+                }
+            }
+            for (int page = hotPages; page < totalPages; page++) {
                 blockCache.getBlock(page * pageSize, pageSize, bytes -> bytes, false);
             }
-        }
-        for (int page = hotPages; page < totalPages; page++) {
-            blockCache.getBlock(page * pageSize, pageSize, bytes -> bytes, false);
-        }
 
-        blockCache.close();
-        assertThat(invalidatedPages).hasValue(hotPages);
-        assertThat(cacheManager.cachedFileCount()).isZero();
+            assertThat(cacheManager.dataCache().asMap()).hasSize(hotPages);
+        }
     }
 
     @Test

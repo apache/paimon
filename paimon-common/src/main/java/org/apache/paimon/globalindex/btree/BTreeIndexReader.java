@@ -169,7 +169,6 @@ public class BTreeIndexReader implements Closeable {
                 SortedIndexFileMeta.deserialize(globalIndexIOMeta.metadata());
         this.input =
                 new LazySeekableInputStream(() -> fileReader.getInputStream(globalIndexIOMeta));
-        SstFileReader openedReader = null;
         try {
             // prepare file footer
             long fileSize = globalIndexIOMeta.fileSize();
@@ -198,7 +197,6 @@ public class BTreeIndexReader implements Closeable {
                             blockCache,
                             footer.getIndexBlockHandle(),
                             bloomFilter);
-            openedReader = this.reader;
             if (indexMeta.hasAmbiguousNullBounds()) {
                 // Both legacy bounds have zero length. If the SST has a non-null key, it is the
                 // empty key and is both bounds; otherwise this really is an all-null file.
@@ -218,7 +216,6 @@ public class BTreeIndexReader implements Closeable {
             }
         } catch (IOException | RuntimeException e) {
             // Bound recovery can fail after the SST reader has been opened.
-            IOUtils.closeQuietly(openedReader);
             IOUtils.closeQuietly(input);
             throw e;
         }
@@ -304,15 +301,7 @@ public class BTreeIndexReader implements Closeable {
 
     @Override
     public void close() throws IOException {
-        // input is this reader's own handle, so it has to be released even when the reader
-        // itself fails to close. Rethrow the original failure rather than a wrapper.
-        try {
-            IOUtils.closeAll(reader, input);
-        } catch (IOException | RuntimeException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IOException(e);
-        }
+        input.close();
     }
 
     /** Returns a sequential iterator over all non-null key entries in this index file. */
