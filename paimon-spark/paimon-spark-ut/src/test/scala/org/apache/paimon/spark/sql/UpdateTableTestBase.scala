@@ -238,6 +238,73 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon Update: a CHAR key compacted from ORC must match its dynamic bucket index") {
+    assume(gteqSpark3_4)
+    withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+      spark.sql("""
+                  |CREATE TABLE T (k CHAR(3), v INT)
+                  |TBLPROPERTIES ('primary-key'='k', 'bucket'='-1', 'file.format'='orc',
+                  |  'dynamic-bucket.target-row-num'='3',
+                  |  'dynamic-bucket.assigner-parallelism'='1', 'write-only'='true',
+                  |  'num-levels'='2')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES ('a', 10), ('b', 10), ('c', 10)")
+      spark.sql("INSERT INTO T VALUES ('a', 11), ('b', 11), ('c', 11)")
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES ('file.format' = 'parquet')")
+      spark.sql(s"CALL paimon.sys.compact(table => '$dbName0.T')")
+
+      val splits = loadTable("T").newReadBuilder().newScan().plan().splits().asScala
+      val files = splits.flatMap(_.asInstanceOf[DataSplit].dataFiles().asScala)
+      assert(files.nonEmpty && files.forall(_.fileName().endsWith(".parquet")))
+
+      val snapshot = loadTable("T").snapshotManager().latestSnapshotId()
+      Seq(
+        "UPDATE T SET v = 20 WHERE substring(k, 1, 1) = 'b'",
+        """MERGE INTO T USING (SELECT 'b  ' AS k, 30 AS v) s ON T.k = s.k
+          |WHEN MATCHED THEN UPDATE SET k = s.k, v = s.v""".stripMargin
+      ).foreach {
+        statement =>
+          assertThatThrownBy(() => spark.sql(statement).collect())
+            .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+      }
+      assertThat(loadTable("T").snapshotManager().latestSnapshotId()).isEqualTo(snapshot)
+      checkAnswer(
+        spark.sql("SELECT rtrim(k), v, __paimon_bucket FROM T"),
+        Seq(Row("a", 11, 0), Row("b", 11, 0), Row("c", 11, 0)))
+    }
+  }
+
+  Seq(false, true).foreach {
+    partitioned =>
+      test(
+        s"Paimon Update: Parquet CHAR keys keep their dynamic bucket (partitioned=$partitioned)") {
+        assume(gteqSpark3_4)
+        withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {
+          val (partitionColumn, partitionedBy, partitionKey, p) =
+            if (partitioned) ("p INT, ", "PARTITIONED BY (p)", "p,", "1, ") else ("", "", "", "")
+          spark.sql(s"""
+                       |CREATE TABLE T (${partitionColumn}k CHAR(3), v INT) $partitionedBy
+                       |TBLPROPERTIES ('primary-key'='${partitionKey}k', 'bucket'='-1',
+                       |  'file.format'='parquet', 'dynamic-bucket.target-row-num'='3',
+                       |  'dynamic-bucket.assigner-parallelism'='1', 'write-only'='true',
+                       |  'num-levels'='2')
+                       |""".stripMargin)
+          spark.sql(s"INSERT INTO T VALUES ($p'a', 10), ($p'b', 10), ($p'c', 10)")
+          spark.sql(s"INSERT INTO T VALUES ($p'a', 11), ($p'b', 11), ($p'c', 11)")
+          spark.sql(s"CALL paimon.sys.compact(table => '$dbName0.T')")
+
+          spark.sql("UPDATE T SET v = 20 WHERE substring(k, 1, 1) = 'b'")
+          val (source, on) = if (partitioned) ("1 AS p, ", "T.p = s.p AND ") else ("", "")
+          spark.sql(s"""MERGE INTO T USING (SELECT $source'c  ' AS k, 30 AS v) s
+                       |ON ${on}T.k = s.k
+                       |WHEN MATCHED THEN UPDATE SET k = s.k, v = s.v""".stripMargin)
+          checkAnswer(
+            spark.sql("SELECT k, v, __paimon_bucket FROM T"),
+            Seq(Row("a  ", 11, 0), Row("b  ", 20, 0), Row("c  ", 30, 0)))
+        }
+      }
+  }
+
   test("Paimon Update: partial struct assignment preserves stored CHAR sibling bytes") {
     assume(gteqSpark3_4)
     withSparkSQLConf("spark.sql.readSideCharPadding" -> "true") {

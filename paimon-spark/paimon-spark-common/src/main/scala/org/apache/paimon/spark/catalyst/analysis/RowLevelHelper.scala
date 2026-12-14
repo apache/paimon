@@ -21,7 +21,7 @@ package org.apache.paimon.spark.catalyst.analysis
 import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.catalyst.optimizer.OptimizeMetadataOnlyDeleteFromPaimonTable
-import org.apache.paimon.spark.commands.StoredKeyBucket
+import org.apache.paimon.spark.commands.{StoredKeyBucket, StoredKeyInBucketIndex}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.charKeyBucketColumn
 import org.apache.paimon.table.{BucketMode, FileStoreTable, Table}
 
@@ -491,8 +491,28 @@ trait RowLevelHelper extends SQLConfHelper {
               table.schema().logicalBucketKeyType(),
               table.coreOptions()))
       }
+      .orElse(storedKeyInBucketIndex(relation, table, GetStructField(bucketInfo, 0)))
       .getOrElse(IsNotNull(bucketInfo))
     (scan, check)
+  }
+
+  private def storedKeyInBucketIndex(
+      relation: DataSourceV2Relation,
+      table: FileStoreTable,
+      bucket: Expression): Option[Expression] = {
+    if (table.bucketMode() != BucketMode.HASH_DYNAMIC) {
+      return None
+    }
+    // Compaction can rewrite a historical ORC key without its trailing spaces while the dynamic
+    // index still routes the original spelling, so the stored key may be assigned a new bucket.
+    val schema = table.schema()
+    val names = (schema.partitionKeys().asScala ++ schema.trimmedPrimaryKeys().asScala).distinct
+    Some(
+      StoredKeyInBucketIndex(
+        bucket,
+        names.map(name => relation.output.find(_.name == name).get).toSeq,
+        names.map(name => schema.fieldNames().indexOf(name)).toSeq,
+        table))
   }
 
   protected def requireCharKey(

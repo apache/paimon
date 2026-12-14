@@ -21,18 +21,22 @@ package org.apache.paimon.spark.commands
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.CoreOptions.BucketFunctionType
 import org.apache.paimon.bucket.BucketFunction
+import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.data.serializer.InternalRowSerializer
 import org.apache.paimon.spark.{SparkInternalRowWrapper, SparkTypeUtils}
 import org.apache.paimon.spark.catalog.functions.PaimonFunctions
+import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.table.sink.RowPartitionKeyExtractor
 import org.apache.paimon.types.RowType
+import org.apache.paimon.utils.{Int2ShortHashMap, IntIterator}
 
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow => SparkInternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FunctionBuilder
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistryBase
-import org.apache.spark.sql.catalyst.expressions.{Expression, ExpressionInfo, Literal, SpecificInternalRow}
+import org.apache.spark.sql.catalyst.expressions.{Expression, ExpressionInfo, GenericInternalRow, Literal, SpecificInternalRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
-import org.apache.spark.sql.types.{DataType, IntegerType, StructField, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -119,6 +123,70 @@ private[spark] case class StoredKeyBucket(
 
   override protected def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): Expression =
     copy(keys = newChildren.tail, bucketCount = newChildren.head)
+}
+
+/**
+ * Returns whether the stored key's hash is in the dynamic hash index of the given bucket. The
+ * bucket assigner routes a hash to the bucket whose index contains it.
+ */
+private[spark] case class StoredKeyInBucketIndex(
+    bucket: Expression,
+    fields: Seq[Expression],
+    positions: Seq[Int],
+    table: FileStoreTable)
+  extends Expression
+  with CodegenFallback {
+
+  @transient private lazy val rowType = table.schema().logicalRowType()
+  @transient private lazy val extractor = new RowPartitionKeyExtractor(table.schema())
+  @transient private lazy val sparkRow = new GenericInternalRow(rowType.getFieldCount)
+  @transient private lazy val paimonRow =
+    new SparkInternalRowWrapper(SparkTypeUtils.fromPaimonRowType(rowType), rowType.getFieldCount)
+  @transient private lazy val indexFileHandler = table.store().newIndexFileHandler()
+  @transient private lazy val snapshot = Option(table.snapshotManager().latestSnapshot())
+  @transient private lazy val indexes =
+    new java.util.HashMap[(BinaryRow, Int), Int2ShortHashMap]()
+
+  override def children: Seq[Expression] = bucket +: fields
+
+  override def nullable: Boolean = true
+
+  override def dataType: DataType = BooleanType
+
+  override def eval(input: SparkInternalRow): Any = bucket.eval(input) match {
+    case bucketId: Int =>
+      fields.zip(positions).foreach {
+        case (field, position) => sparkRow.update(position, field.eval(input))
+      }
+      val row = paimonRow.replace(sparkRow)
+      val partition = extractor.partition(row)
+      val hashes = Option(indexes.get((partition, bucketId))).getOrElse {
+        val loaded = loadHashes(partition, bucketId)
+        indexes.put((partition.copy(), bucketId), loaded)
+        loaded
+      }
+      Boolean.box(hashes.containsKey(extractor.trimmedPrimaryKey(row).hashCode()))
+    case _ => null
+  }
+
+  private def loadHashes(partition: BinaryRow, bucketId: Int): Int2ShortHashMap = {
+    val hashes = Int2ShortHashMap.builder()
+    snapshot
+      .flatMap(s => Option(indexFileHandler.scanHashIndex(s, partition, bucketId).orElse(null)))
+      .foreach {
+        file =>
+          val iterator = indexFileHandler.hashIndex(partition, bucketId).read(file)
+          try {
+            IntIterator.toInts(iterator).foreach(hash => hashes.put(hash, bucketId.toShort))
+          } finally {
+            iterator.close()
+          }
+      }
+    hashes.build()
+  }
+
+  override protected def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): Expression =
+    copy(bucket = newChildren.head, fields = newChildren.tail)
 }
 
 object BucketExpression {
