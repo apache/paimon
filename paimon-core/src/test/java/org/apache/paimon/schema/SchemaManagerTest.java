@@ -28,6 +28,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIOFinder;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.hadoop.HadoopFileIO;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.iceberg.IcebergOptions;
 import org.apache.paimon.options.ConfigOption;
@@ -1968,6 +1969,112 @@ public class SchemaManagerTest {
                         TablePublicationLock.crossProcessPublicationLockAvailable(
                                 pausingFileIO, tablePath))
                 .isTrue();
+    }
+
+    @Test
+    public void testRejectPartitionLayoutAlterDuringSecondSnapshotWithoutCrossProcessLock()
+            throws Exception {
+        Path warehouse = new Path(tempDir.toString(), "hadoop-layout-race");
+        HadoopFileIO writerFileIO = new HadoopFileIO(warehouse);
+        HadoopFileIO alterFileIO = new HadoopFileIO(warehouse);
+        assertThat(
+                        TablePublicationLock.crossProcessPublicationLockAvailable(
+                                writerFileIO, warehouse))
+                .isFalse();
+
+        FileSystemCatalog writerCatalog = new FileSystemCatalog(writerFileIO, warehouse);
+        writerCatalog.createDatabase("db", false);
+        Identifier identifier = Identifier.create("db", "layout_race");
+        writerCatalog.createTable(
+                identifier,
+                new Schema(
+                        RowType.of(new IntType(), new VarCharType()).getFields(),
+                        Collections.singletonList("f1"),
+                        Collections.emptyList(),
+                        Collections.emptyMap(),
+                        ""),
+                false);
+        FileStoreTable table = (FileStoreTable) writerCatalog.getTable(identifier);
+        writeRows(
+                table,
+                tempDir + "/hadoop-layout-race-1",
+                GenericRow.of(1, BinaryString.fromString("a")));
+
+        CountDownLatch publicationStarted = new CountDownLatch(1);
+        CountDownLatch releasePublication = new CountDownLatch(1);
+        CountDownLatch alterEntered = new CountDownLatch(1);
+        HadoopFileIO pausingWriter =
+                new HadoopFileIO(warehouse) {
+                    @Override
+                    public boolean tryToWriteAtomic(Path path, String content)
+                            throws IOException {
+                        if (path.getName().equals("snapshot-2")) {
+                            publicationStarted.countDown();
+                            try {
+                                if (!releasePublication.await(30, TimeUnit.SECONDS)) {
+                                    throw new IOException(
+                                            "Timed out waiting to release publication");
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException("Publication paused", e);
+                            }
+                        }
+                        return super.tryToWriteAtomic(path, content);
+                    }
+                };
+        FileSystemCatalog pausingCatalog = new FileSystemCatalog(pausingWriter, warehouse);
+        FileSystemCatalog alterCatalog = new FileSystemCatalog(alterFileIO, warehouse);
+        FileStoreTable writer = (FileStoreTable) pausingCatalog.getTable(identifier);
+        String commitUser = UUID.randomUUID().toString();
+        AtomicReference<Exception> alterFailure = new AtomicReference<>();
+        Thread writerThread =
+                new Thread(
+                        () -> {
+                            try (TableWriteImpl<?> write =
+                                            writer.newWrite(commitUser)
+                                                    .withIOManager(
+                                                            IOManager.create(
+                                                                    tempDir
+                                                                            + "/hadoop-layout-race-2"));
+                                    TableCommitImpl commit = writer.newCommit(commitUser)) {
+                                write.write(GenericRow.of(2, BinaryString.fromString("b")));
+                                commit.commit(2, write.prepareCommit(false, 2));
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
+                            }
+                        });
+        Thread alterThread =
+                new Thread(
+                        () -> {
+                            try {
+                                assertThat(publicationStarted.await(30, TimeUnit.SECONDS)).isTrue();
+                                alterEntered.countDown();
+                                alterCatalog.alterTable(
+                                        identifier,
+                                        Collections.singletonList(
+                                                SchemaChange.setOption(
+                                                        "partition.default-name", "EMPTY")),
+                                        false);
+                            } catch (Exception e) {
+                                alterFailure.set(e);
+                            }
+                        });
+        writerThread.start();
+        alterThread.start();
+        assertThat(publicationStarted.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(alterEntered.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(alterThread.isAlive()).isTrue();
+        releasePublication.countDown();
+        writerThread.join(TimeUnit.SECONDS.toMillis(30));
+        alterThread.join(TimeUnit.SECONDS.toMillis(30));
+        assertThat(alterFailure.get()).isInstanceOf(UnsupportedOperationException.class);
+        assertThat(alterFailure.get().getMessage()).contains("publication lock");
+        FileStoreTable published = (FileStoreTable) alterCatalog.getTable(identifier);
+        assertThat(published.options()).doesNotContainEntry("partition.default-name", "EMPTY");
+        assertThat(readRows(published, false))
+                .containsExactlyInAnyOrder("+I 1 a", "+I 2 b");
+        assertThat(published.snapshotManager().latestSnapshot().id()).isEqualTo(2);
     }
 
     @Test

@@ -241,7 +241,7 @@ public class FileSystemSchemaManager implements SchemaManager {
                                                     SchemaManager.identifierFromPath(
                                                             tableRoot.toString(), true, branch)));
             guardPartitionLayoutWithoutCrossProcessLock(
-                    fileIO, tableRoot, branch, oldTableSchema.options(), changes, hasSnapshots);
+                    fileIO, tableRoot, branch, oldTableSchema.options(), changes);
             LazyField<Identifier> lazyIdentifier =
                     new LazyField<>(
                             () ->

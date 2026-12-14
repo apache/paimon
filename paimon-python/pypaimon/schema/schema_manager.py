@@ -386,7 +386,7 @@ def _partition_layout_would_change(old_options, changes) -> bool:
 
 
 def _guard_partition_layout_without_cross_process_lock(
-        file_io: FileIO, table_path: str, old_options, changes, has_snapshots) -> None:
+        file_io: FileIO, table_path: str, old_options, changes) -> None:
     if not _partition_layout_would_change(old_options, changes):
         return
     from pypaimon.snapshot.table_publication_lock import (
@@ -395,13 +395,11 @@ def _guard_partition_layout_without_cross_process_lock(
 
     if cross_process_publication_lock_available(file_io, table_path):
         return
-    if has_snapshots():
-        return
     raise NotImplementedError(
-        "Cannot change partition layout options on a table without a published "
-        "snapshot when the table FileIO does not support a cross-process "
-        "publication lock (for example oss://, s3://, or hdfs://). Publish "
-        "data first, or use a catalog that provides distributed locking.")
+        "Cannot change partition layout options when the table FileIO does not "
+        "support a cross-process publication lock (for example oss://, s3://, "
+        "or hdfs://). Use local file storage or a catalog that provides "
+        "distributed locking.")
 
 
 def _partition_layout(options) -> tuple:
@@ -1517,7 +1515,7 @@ class SchemaManager:
         allow_layout = self._allow_partition_layout_restore(
             old_options, changes, _has_snapshots)
         _guard_partition_layout_without_cross_process_lock(
-            self.file_io, self.table_path, old_options, changes, _has_snapshots)
+            self.file_io, self.table_path, old_options, changes)
         for change in changes:
             if isinstance(change, SetOption):
                 # compare against the accumulated options so repeated changes to

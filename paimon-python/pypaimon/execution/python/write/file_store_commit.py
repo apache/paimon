@@ -712,6 +712,40 @@ class FileStoreCommit:
                     previous_index_manifest, index_adds or [], index_deletes or [])
                 if index_manifest != previous_index_manifest:
                     new_index_manifest = index_manifest
+
+            snapshot_schema = self.table.schema_manager.latest()
+            self._reject_stale_partition_layout(snapshot_schema, commit_entries)
+            self._reject_stale_partition_layout(snapshot_schema, changelog_entries)
+            if update_files:
+                validate_row_id_update_fields(
+                    snapshot_schema, self.table.schema_manager, update_files)
+            snapshot_data = Snapshot(
+                version=3,
+                id=new_snapshot_id,
+                schema_id=snapshot_schema.id,
+                base_manifest_list=base_manifest_list,
+                base_manifest_list_size=base_manifest_list_size,
+                delta_manifest_list=delta_manifest_list,
+                delta_manifest_list_size=delta_manifest_list_size,
+                changelog_manifest_list=changelog_manifest_list_name,
+                changelog_manifest_list_size=changelog_manifest_list_size,
+                changelog_record_count=changelog_record_count,
+                total_record_count=total_record_count,
+                delta_record_count=delta_record_count,
+                commit_user=self.commit_user,
+                writer_version=build_full_version(),
+                commit_identifier=commit_identifier,
+                commit_kind=commit_kind,
+                time_millis=int(time.time() * 1000),
+                watermark=(
+                    latest_snapshot.watermark if latest_snapshot else None),
+                next_row_id=next_row_id,
+                index_manifest=index_manifest,
+                properties=(
+                    dict(snapshot_properties)
+                    if snapshot_properties else None),
+            )
+            statistics = self._generate_partition_statistics(commit_entries)
         except Exception as e:
             try:
                 self._clean_up_tmp_manifests(
@@ -725,41 +759,6 @@ class FileStoreCommit:
 
         try:
             with self.snapshot_commit:
-                snapshot_schema = self.table.schema_manager.latest()
-                self._reject_stale_partition_layout(
-                    snapshot_schema, commit_entries)
-                self._reject_stale_partition_layout(
-                    snapshot_schema, changelog_entries)
-                if update_files:
-                    validate_row_id_update_fields(
-                        snapshot_schema, self.table.schema_manager, update_files)
-                snapshot_data = Snapshot(
-                    version=3,
-                    id=new_snapshot_id,
-                    schema_id=snapshot_schema.id,
-                    base_manifest_list=base_manifest_list,
-                    base_manifest_list_size=base_manifest_list_size,
-                    delta_manifest_list=delta_manifest_list,
-                    delta_manifest_list_size=delta_manifest_list_size,
-                    changelog_manifest_list=changelog_manifest_list_name,
-                    changelog_manifest_list_size=changelog_manifest_list_size,
-                    changelog_record_count=changelog_record_count,
-                    total_record_count=total_record_count,
-                    delta_record_count=delta_record_count,
-                    commit_user=self.commit_user,
-                    writer_version=build_full_version(),
-                    commit_identifier=commit_identifier,
-                    commit_kind=commit_kind,
-                    time_millis=int(time.time() * 1000),
-                    watermark=(
-                        latest_snapshot.watermark if latest_snapshot else None),
-                    next_row_id=next_row_id,
-                    index_manifest=index_manifest,
-                    properties=(
-                        dict(snapshot_properties)
-                        if snapshot_properties else None),
-                )
-                statistics = self._generate_partition_statistics(commit_entries)
                 if lease is not None:
                     lease.check_valid()
                 success = self.snapshot_commit.commit(

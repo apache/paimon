@@ -1095,22 +1095,18 @@ final class SchemaManagerUtils {
             Path tableRoot,
             String branch,
             Map<String, String> oldOptions,
-            List<SchemaChange> changes,
-            LazyField<Boolean> hasSnapshots) {
+            List<SchemaChange> changes) {
         if (!partitionLayoutWouldChange(oldOptions, changes)) {
             return;
         }
         if (TablePublicationLock.crossProcessPublicationLockAvailable(fileIO, tableRoot)) {
             return;
         }
-        if (hasSnapshots.get()) {
-            return;
-        }
         throw new UnsupportedOperationException(
-                "Cannot change partition layout options on a table without a published "
-                        + "snapshot when the table FileIO does not support a cross-process "
-                        + "publication lock (for example oss://, s3://, or hdfs://). Publish "
-                        + "data first, or use a catalog that provides distributed locking.");
+                "Cannot change partition layout options when the table FileIO does not "
+                        + "support a cross-process publication lock (for example oss://, s3://, "
+                        + "or hdfs://). Use local file storage or a catalog that provides "
+                        + "distributed locking.");
     }
 
     private static boolean partitionLayoutWouldChange(

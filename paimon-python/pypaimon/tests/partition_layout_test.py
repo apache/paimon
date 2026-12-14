@@ -118,6 +118,23 @@ class PartitionLayoutTest(unittest.TestCase):
                     schema, [SchemaChange.set_option("partition.default-name", "EMPTY")])
         self.assertIn("cross-process publication lock", str(rejected.exception))
 
+    def test_non_local_file_io_rejects_layout_alter_after_snapshot(self):
+        from unittest.mock import MagicMock, patch
+
+        from pypaimon.schema.schema_manager import SchemaManager
+
+        table_path = "oss://bucket/warehouse/test_db.db/non_local_layout_after"
+        manager = SchemaManager(MagicMock(), table_path)
+        schema = TableSchema(
+            0, 0, [], 0, ["pt"], [], {}, "", 0)
+        with patch(
+                "pypaimon.snapshot.snapshot_manager.SnapshotManager.get_latest_snapshot",
+                return_value=object()):
+            with self.assertRaises(NotImplementedError) as rejected:
+                manager._generate_table_schema(
+                    schema, [SchemaChange.set_option("partition.default-name", "EMPTY")])
+        self.assertIn("cross-process publication lock", str(rejected.exception))
+
     def test_publication_lock_serializes_alter_with_first_snapshot(self):
         identifier = "test_db.concurrent_first_snapshot"
         schema = pa.schema([("id", pa.int64()), ("pt", pa.string())])
@@ -384,3 +401,4 @@ def _run_alter_partition_default(warehouse, identifier, ready_path, finished_pat
         [SchemaChange.set_option("partition.default-name", "EMPTY")])
     with open(finished_path, "w", encoding="utf-8") as finished:
         finished.write("done")
+
