@@ -414,6 +414,103 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
     }
   }
 
+  test("create multivalue global index on array row fields") {
+    withTable("T_CLIP_TAGS") {
+      spark.sql("""
+                  |CREATE TABLE T_CLIP_TAGS (
+                  |  clip_id STRING,
+                  |  data_revision BIGINT,
+                  |  tags ARRAY<STRUCT<
+                  |    tag_id: BIGINT,
+                  |    tag_key: STRING,
+                  |    tag_value: STRING,
+                  |    ignored: ARRAY<INT>>>
+                  |)
+                  |TBLPROPERTIES (
+                  |  'bucket' = '-1',
+                  |  'global-index.enabled' = 'true',
+                  |  'row-tracking.enabled' = 'true',
+                  |  'data-evolution.enabled' = 'true',
+                  |  'fields.tags.index-options' = '{"fields":"tag_id,tag_key,tag_value"}'
+                  |)
+                  |""".stripMargin)
+
+      val structType =
+        "STRUCT<tag_id: BIGINT, tag_key: STRING, tag_value: STRING, ignored: ARRAY<INT>>"
+      val arrayType = s"ARRAY<$structType>"
+      spark.sql(
+        s"""
+           |INSERT INTO T_CLIP_TAGS VALUES
+           |  ('clip-a', 1, array(
+           |    named_struct('tag_id', 10L, 'tag_key', 'room', 'tag_value', 'kitchen', 'ignored', array(1)),
+           |    named_struct('tag_id', 20L, 'tag_key', 'scene', 'tag_value', 'office', 'ignored', array(2)))),
+           |  ('clip-b', 1, array(
+           |    named_struct('tag_id', 20L, 'tag_key', 'room', 'tag_value', 'kitchen', 'ignored', array(3)))),
+           |  ('clip-b', 2, CAST(NULL AS $arrayType)),
+           |  ('clip-c', 1, array(CAST(NULL AS $structType))),
+           |  ('clip-d', 1, CAST(array() AS $arrayType))
+           |""".stripMargin)
+
+      val output = spark
+        .sql(
+          "CALL sys.create_global_index(table => 'test.T_CLIP_TAGS', " +
+            "index_column => 'tags', index_type => 'multivalue', " +
+            "options => 'sorted-index.records-per-file=2')")
+        .collect()
+        .head
+      assert(output.getBoolean(0))
+
+      val table = loadTable("T_CLIP_TAGS")
+      val children = table
+        .rowType()
+        .getField("tags")
+        .`type`()
+        .asInstanceOf[org.apache.paimon.types.ArrayType]
+        .getElementType
+        .asInstanceOf[org.apache.paimon.types.RowType]
+      val expectedIds = Array(
+        children.getField("tag_id").id(),
+        children.getField("tag_key").id(),
+        children.getField("tag_value").id()
+      ).sorted
+
+      val files = table
+        .store()
+        .newIndexFileHandler()
+        .scanEntries()
+        .asScala
+        .map(_.indexFile())
+        .filter(_.indexType() == "multivalue")
+      assert(files.size == 3)
+      assert(files.map(_.rowCount()).sum == 5L)
+      files.foreach {
+        file =>
+          val meta = org.apache.paimon.globalindex.bitmap.MultiValueIndexFileMeta
+            .deserialize(file.globalIndexMeta().indexMeta())
+          assert(meta.indexedChildFieldIds().sameElements(expectedIds))
+      }
+
+      // Building the index must preserve existing row-filtering semantics.
+      val read = table
+        .newReadBuilder()
+        .withFilter(new org.apache.paimon.predicate.PredicateBuilder(table.rowType())
+          .arrayContains("tags.tag_id", 10L))
+      val clips = scala.collection.mutable.ArrayBuffer[String]()
+      read
+        .newRead()
+        .executeFilter()
+        .createReader(read.newScan().plan())
+        .forEachRemaining(row => clips += row.getString(0).toString)
+      assert(clips == Seq("clip-a"))
+
+      // Removing the selector after building the index must not break ordinary scans.
+      spark.sql("ALTER TABLE T_CLIP_TAGS UNSET TBLPROPERTIES ('fields.tags.index-options')")
+      checkAnswer(
+        spark.sql("SELECT clip_id, data_revision FROM T_CLIP_TAGS WHERE tags IS NULL"),
+        Seq(org.apache.spark.sql.Row("clip-b", 2L)))
+    }
+  }
+
   test("create btree global index with multiple partitions") {
     withTable("T") {
       spark.sql("""

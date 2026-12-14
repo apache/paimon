@@ -40,6 +40,7 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.spark.SparkRow;
+import org.apache.paimon.spark.SparkTypeUtils;
 import org.apache.paimon.spark.SparkUtils;
 import org.apache.paimon.spark.globalindex.GlobalIndexTopologyBuilder;
 import org.apache.paimon.spark.util.ScanPlanHelper$;
@@ -65,11 +66,13 @@ import org.apache.spark.sql.Column;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.PaimonUtils;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.api.java.UDF1;
 import org.apache.spark.sql.api.java.UDF2;
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation;
 import org.apache.spark.sql.functions;
+import org.apache.spark.sql.types.StructType;
 
 import javax.annotation.Nullable;
 
@@ -150,13 +153,6 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
             List<DataField> extraFields,
             Options options)
             throws IOException {
-        if (MultiValueGlobalIndexerFactory.IDENTIFIER.equalsIgnoreCase(indexType)
-                && indexField.type() instanceof org.apache.paimon.types.ArrayType
-                && ((org.apache.paimon.types.ArrayType) indexField.type()).getElementType()
-                        instanceof RowType) {
-            throw new UnsupportedOperationException(
-                    "Spark does not yet build ARRAY<ROW> multivalue indexes; use Flink.");
-        }
         extraFields = extraFields == null ? Collections.emptyList() : extraFields;
         List<DataField> indexFields = new ArrayList<>();
         indexFields.add(indexField);
@@ -390,12 +386,14 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                                                                 + rowsPerFile)
                                                 .cast("long"));
                 Dataset<Row> normalized =
-                        selected.select(
-                                functions.col(taskIdField),
-                                functions
-                                        .explode_outer(functions.col(indexField.name()))
-                                        .alias(indexField.name()),
-                                functions.col(SpecialFields.ROW_ID.name()));
+                        normalizeNonIdentityInput(
+                                spark,
+                                selected,
+                                readType,
+                                normalizedReadType,
+                                indexField,
+                                taskIdField,
+                                keyExtractor);
 
                 Dataset<Row> partitioned =
                         sortWithinBuildTasks(
@@ -654,6 +652,82 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 new DataField(BUILD_TASK_ID_FIELD_ID, taskIdField, DataTypes.BIGINT().notNull()),
                 new DataField(sourceField.id(), sourceField.name(), keyType),
                 readType.getField(SpecialFields.ROW_ID.name()));
+    }
+
+    static Dataset<Row> normalizeNonIdentityInput(
+            SparkSession spark,
+            Dataset<Row> selected,
+            RowType readType,
+            RowType normalizedReadType,
+            DataField indexField,
+            String taskIdField,
+            GlobalIndexKeyExtractor keyExtractor) {
+        if (indexField.type() instanceof org.apache.paimon.types.ArrayType
+                && !(((org.apache.paimon.types.ArrayType) indexField.type()).getElementType()
+                        instanceof RowType)) {
+            return selected.select(
+                    functions.col(taskIdField),
+                    functions
+                            .explode_outer(functions.col(indexField.name()))
+                            .alias(indexField.name()),
+                    functions.col(SpecialFields.ROW_ID.name()));
+        }
+        RowType selectedReadType =
+                RowType.of(
+                        indexField,
+                        readType.getField(SpecialFields.ROW_ID.name()),
+                        new DataField(
+                                BUILD_TASK_ID_FIELD_ID, taskIdField, DataTypes.BIGINT().notNull()));
+        StructType normalizedSchema = SparkTypeUtils.fromPaimonRowType(normalizedReadType);
+        JavaRDD<Row> extracted =
+                selected.javaRDD()
+                        .mapPartitions(
+                                (FlatMapFunction<Iterator<Row>, Row>)
+                                        iter ->
+                                                extractPartitionKeys(
+                                                        iter, selectedReadType, keyExtractor));
+        return spark.createDataFrame(extracted, normalizedSchema);
+    }
+
+    static Iterator<Row> extractPartitionKeys(
+            Iterator<Row> input, RowType selectedReadType, GlobalIndexKeyExtractor keyExtractor) {
+        InternalRow.FieldGetter sourceGetter =
+                InternalRow.createFieldGetter(selectedReadType.getTypeAt(0), 0);
+        return new Iterator<Row>() {
+            private final List<Row> buffered = new ArrayList<>();
+            private int bufferPos = 0;
+
+            @Override
+            public boolean hasNext() {
+                while (bufferPos >= buffered.size() && input.hasNext()) {
+                    buffered.clear();
+                    bufferPos = 0;
+                    SparkRow paimonRow = new SparkRow(selectedReadType, input.next());
+                    long rowId = paimonRow.getLong(1);
+                    long taskId = paimonRow.getLong(2);
+                    Object sourceValue = sourceGetter.getFieldOrNull(paimonRow);
+                    try {
+                        keyExtractor.extract(
+                                sourceValue,
+                                key -> buffered.add(RowFactory.create(taskId, key, rowId)));
+                    } catch (IOException e) {
+                        throw new RuntimeException("Failed to extract global index keys.", e);
+                    }
+                    if (buffered.isEmpty()) {
+                        buffered.add(RowFactory.create(taskId, null, rowId));
+                    }
+                }
+                return bufferPos < buffered.size();
+            }
+
+            @Override
+            public Row next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException();
+                }
+                return buffered.get(bufferPos++);
+            }
+        };
     }
 
     /** Map global RowIDs to the original non-overlapping build ranges. */
