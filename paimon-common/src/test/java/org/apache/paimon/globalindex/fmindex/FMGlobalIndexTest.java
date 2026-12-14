@@ -27,6 +27,7 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.VectoredReadable;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -34,6 +35,7 @@ import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
@@ -62,6 +64,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -710,10 +713,98 @@ public class FMGlobalIndexTest {
     }
 
     @Test
-    public void testLocateHintsReleaseEvictedBlocks() {
-        FMIndexReadContext context = new FMIndexReadContext(4);
+    public void testCatalogBudgetsOverrideReaderCache() throws Exception {
+        List<GlobalIndexIOMeta> files =
+                writeData(Arrays.asList(str("banana"), null, str("anagram")), 0);
+        AtomicInteger opens = new AtomicInteger();
+        GlobalIndexFileReader counting =
+                meta -> {
+                    opens.incrementAndGet();
+                    return fileReader.getInputStream(meta);
+                };
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
+        for (int scan = 0; scan < 2; scan++) {
+            try (GlobalIndexReader reader =
+                    indexer.createReader(
+                            counting, files, 3, null, newDirectExecutorService(), cache)) {
+                assertRows(reader.visitContains(fieldRef, str("ana")).join(), 0L, 2L);
+                assertRows(reader.visitIsNull(fieldRef).join(), 1L);
+            }
+            // The two cold queries touch different blocks. Reopening must not read either.
+            assertThat(opens.getAndSet(0)).isEqualTo(scan == 0 ? 2 : 0);
+        }
+
+        GlobalIndexCache metadataOnly = new GlobalIndexCache(1 << 20, 0);
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        counting, files, 3, null, newDirectExecutorService(), metadataOnly)) {
+            assertThat(reader.visitContains(fieldRef, str("ana")).join()).isEmpty();
+            assertRows(reader.visitIsNull(fieldRef).join(), 1L);
+        }
+        assertThat(metadataOnly.metadata().retainedBytes()).isPositive();
+        assertThat(metadataOnly.content().retainedBytes()).isZero();
+    }
+
+    @Test
+    public void testDisabledContentCacheAllowsConcurrentNullScans() throws Exception {
+        List<GlobalIndexIOMeta> files = writeData(Arrays.asList(null, str("hello")), 0);
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 0);
+        try (GlobalIndexReader warm =
+                indexer.createReader(
+                        fileReader, files, 2, null, newDirectExecutorService(), cache)) {
+            assertRows(warm.visitIsNull(fieldRef).join(), 0L);
+        }
+
+        // The two readers share metadata. With content disabled both must be free to read
+        // the same null block independently.
+        CyclicBarrier opened = new CyclicBarrier(2);
+        GlobalIndexFileReader concurrent =
+                meta -> {
+                    try {
+                        opened.await(5, TimeUnit.SECONDS);
+                    } catch (Exception e) {
+                        throw new IOException("FM block reads were serialized", e);
+                    }
+                    return fileReader.getInputStream(meta);
+                };
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try (GlobalIndexReader first =
+                        indexer.createReader(concurrent, files, 2, null, workers, cache);
+                GlobalIndexReader second =
+                        indexer.createReader(concurrent, files, 2, null, workers, cache)) {
+            CompletableFuture<Optional<GlobalIndexResult>> a = first.visitIsNull(fieldRef);
+            CompletableFuture<Optional<GlobalIndexResult>> b = second.visitIsNull(fieldRef);
+            assertRows(a.get(10, TimeUnit.SECONDS), 0L);
+            assertRows(b.get(10, TimeUnit.SECONDS), 0L);
+            assertThat(cache.content().retainedBytes()).isZero();
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testPageLocksAcrossIndependentDirectories() {
         GlobalIndexIOMeta file =
                 new GlobalIndexIOMeta(new Path(basePath, "fm.index"), 8, new byte[0]);
+        GlobalIndexCache cache = new GlobalIndexCache(0, 1 << 20);
+        FMIndexReadContext first = new FMIndexReadContext(cache);
+        FMIndexReadContext second = new FMIndexReadContext(cache);
+        FMIndexReadContext otherCatalog = new FMIndexReadContext(new GlobalIndexCache(0, 1 << 20));
+        FMIndexFile.BlockInfo block = new FMIndexFile.BlockInfo(0, 4, 4, 0, 1);
+        Object lock = first.pageLock(file, block, int[].class);
+        assertThat(second.pageLock(file, new FMIndexFile.BlockInfo(0, 4, 4, 0, 1), int[].class))
+                .isSameAs(lock);
+        assertThat(second.pageLock(file, new FMIndexFile.BlockInfo(4, 4, 4, 0, 2), int[].class))
+                .isNotSameAs(lock);
+        assertThat(otherCatalog.pageLock(file, block, int[].class)).isNotSameAs(lock);
+    }
+
+    @Test
+    public void testLocateHintsReleaseEvictedBlocks() {
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(new Path(basePath, "fm.index"), 8, new byte[0]);
+        long oneBlock = FileReadCache.Key.overhead(file.filePath()) + 4;
+        FMIndexReadContext context = new FMIndexReadContext(new GlobalIndexCache(0, oneBlock));
         FMIndexReadContext.LocateBlocks hits = context.new LocateBlocks(file);
         FMIndexFile.BlockInfo first = new FMIndexFile.BlockInfo(0, 4, 4, 0, 1);
         FMIndexFile.BlockInfo second = new FMIndexFile.BlockInfo(4, 4, 4, 0, 2);

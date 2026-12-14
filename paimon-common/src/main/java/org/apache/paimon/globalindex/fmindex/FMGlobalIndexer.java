@@ -20,6 +20,7 @@ package org.apache.paimon.globalindex.fmindex;
 
 import org.apache.paimon.compression.BlockCompressionFactory;
 import org.apache.paimon.compression.CompressOptions;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexer;
@@ -29,6 +30,7 @@ import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeFamily;
+import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.Range;
 
 import javax.annotation.Nullable;
@@ -47,7 +49,7 @@ public class FMGlobalIndexer implements GlobalIndexer {
     private final int partitionRowCount;
     private final int sampleRate;
     @Nullable private final BlockCompressionFactory compressionFactory;
-    private final FMIndexReadContext readContext;
+    private final LazyField<FMIndexReadContext> localReadContext;
     private final int demandPageSize;
     private final double locateCostRatio;
 
@@ -76,7 +78,8 @@ public class FMGlobalIndexer implements GlobalIndexer {
         this.compressionFactory = BlockCompressionFactory.create(compression);
         long cacheSize = options.get(FMGlobalIndexOptions.READ_CACHE_SIZE).getBytes();
         checkArgument(cacheSize >= 0, "FM index read cache size must be non-negative.");
-        this.readContext = new FMIndexReadContext(cacheSize);
+        this.localReadContext =
+                new LazyField<>(() -> new FMIndexReadContext(new GlobalIndexCache(0, cacheSize)));
         long configuredDemandPageSize =
                 options.get(FMGlobalIndexOptions.DEMAND_PAGE_SIZE).getBytes();
         checkArgument(
@@ -106,6 +109,19 @@ public class FMGlobalIndexer implements GlobalIndexer {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
+        return createReader(fileReader, files, totalRowCount, rowRanges, executor, null);
+    }
+
+    @Override
+    public GlobalIndexReader createReader(
+            GlobalIndexFileReader fileReader,
+            List<GlobalIndexIOMeta> files,
+            long totalRowCount,
+            @Nullable List<Range> rowRanges,
+            ExecutorService executor,
+            @Nullable GlobalIndexCache sharedCache) {
+        FMIndexReadContext readContext =
+                sharedCache == null ? localReadContext.get() : new FMIndexReadContext(sharedCache);
         checkArgument(totalRowCount >= 0, "FM index total row count must be non-negative.");
         if (files.isEmpty()) {
             checkArgument(
