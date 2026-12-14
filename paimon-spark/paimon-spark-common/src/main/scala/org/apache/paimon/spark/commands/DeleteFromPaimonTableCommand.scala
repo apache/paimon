@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.commands
 
 import org.apache.paimon.{CoreOptions, Snapshot}
-import org.apache.paimon.spark.catalyst.analysis.RowLevelHelper.{charKeyCheck, requireCharKey}
+import org.apache.paimon.spark.catalyst.analysis.RowLevelHelper.charKeyWriteback
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.charPrimaryKeysForWriteback
 import org.apache.paimon.spark.schema.SparkSystemColumns.ROW_KIND_COL
@@ -30,7 +30,7 @@ import org.apache.paimon.types.RowKind
 
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.PaimonUtils.createDataset
-import org.apache.spark.sql.catalyst.expressions.{Alias, EqualNullSafe, Expression, Literal, Not}
+import org.apache.spark.sql.catalyst.expressions.{Alias, EqualNullSafe, Expression, Literal, NamedExpression, Not}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Project, SupportsSubquery}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 
@@ -47,9 +47,18 @@ case class DeleteFromPaimonTableCommand(
   private lazy val dataCharKeys =
     charPrimaryKeysForWriteback(table) -- table.partitionKeys().asScala
 
-  private def keyWritebackScan(): (DataSourceV2Relation, Expression) = {
-    if (dataCharKeys.isEmpty) (relation, Literal.TrueLiteral)
-    else charKeyCheck(relation, table)
+  private def keyWritebackScan(): (DataSourceV2Relation, Seq[NamedExpression]) = {
+    if (dataCharKeys.isEmpty) {
+      (relation, relation.output)
+    } else {
+      val (scan, writeKey) = charKeyWriteback(relation, table)
+      val columns = relation.output.map {
+        attr =>
+          if (dataCharKeys.contains(attr.name)) Alias(writeKey(attr, attr), attr.name)()
+          else attr
+      }
+      (scan, columns)
+    }
   }
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
@@ -74,12 +83,11 @@ case class DeleteFromPaimonTableCommand(
 
   private def performPrimaryKeyDelete(sparkSession: SparkSession): Seq[CommitMessage] = {
     val delete = Literal(RowKind.DELETE.toByteValue)
-    val (scan, check) = keyWritebackScan()
-    val kind = if (dataCharKeys.isEmpty) delete else requireCharKey(check, delete)
+    val (scan, written) = keyWritebackScan()
     val rows = Filter(condition, scan)
     val resolver = sparkSession.sessionState.conf.resolver
-    val columns = relation.output.filterNot(attr => resolver(attr.name, ROW_KIND_COL))
-    val df = createDataset(sparkSession, Project(columns :+ Alias(kind, ROW_KIND_COL)(), rows))
+    val columns = written.filterNot(column => resolver(column.name, ROW_KIND_COL))
+    val df = createDataset(sparkSession, Project(columns :+ Alias(delete, ROW_KIND_COL)(), rows))
     writer.write(df)
   }
 
@@ -107,7 +115,7 @@ case class DeleteFromPaimonTableCommand(
         findTouchedFiles(candidateDataSplits, condition, relation, sparkSession)
 
       // Step3: the smallest range of data files that need to be rewritten.
-      val (writebackScan, keyCheck) = keyWritebackScan()
+      val (writebackScan, written) = keyWritebackScan()
       val (touchedFiles, newRelation) =
         extractFilesAndCreateNewScan(touchedFilePaths, dataFilePathToMeta, writebackScan)
 
@@ -119,19 +127,9 @@ case class DeleteFromPaimonTableCommand(
         Filter(Not(EqualNullSafe(condition, Literal.TrueLiteral)), newRelation)
       // Some primary-key merge engines delete by rewriting files. Validate keys on the rows
       // being written, after the filter has removed the rows being deleted.
-      val rowsToWrite = if (dataCharKeys.isEmpty) {
-        toRewriteScanRelation
-      } else {
-        val columns = relation.output.map {
-          attr =>
-            if (dataCharKeys.contains(attr.name)) {
-              Alias(requireCharKey(keyCheck, attr), attr.name)()
-            } else {
-              attr
-            }
-        }
-        Project(columns, toRewriteScanRelation)
-      }
+      val rowsToWrite =
+        if (dataCharKeys.isEmpty) toRewriteScanRelation
+        else Project(written, toRewriteScanRelation)
       var data = createDataset(sparkSession, rowsToWrite)
       if (coreOptions.rowTrackingEnabled()) {
         data = selectWithRowTracking(data)

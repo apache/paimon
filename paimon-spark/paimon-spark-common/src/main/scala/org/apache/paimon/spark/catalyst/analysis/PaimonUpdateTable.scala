@@ -18,13 +18,13 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
-import org.apache.paimon.spark.catalyst.analysis.RowLevelHelper.{charKeyCheck, requireCharKey}
+import org.apache.paimon.spark.catalyst.analysis.RowLevelHelper.charKeyWriteback
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.{UpdatePaimonDataEvolutionTableCommand, UpdatePaimonTableCommand}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.charPrimaryKeysForWriteback
 import org.apache.paimon.table.FileStoreTable
 
-import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, LogicalPlan, UpdateTable}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -154,9 +154,9 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
     val padded = readSidePaddedColumns(update.table, relation)
     val partitions = table.partitionKeys().asScala.toSet
     val dataKeys = charKeys -- partitions
-    val (scan, keyCheck) =
-      if (dataKeys.nonEmpty) charKeyCheck(relation, table)
-      else (relation, TrueLiteral)
+    val (scan, writeKey) =
+      if (dataKeys.nonEmpty) charKeyWriteback(relation, table)
+      else (relation, (_: Attribute, value: Expression) => value)
     val pad = padReads(padded) _
     val assignments = update.assignments.map(a => a.copy(value = pad(a.value)))
     val aligned = assignmentUtils.alignUpdateAssignments(
@@ -169,7 +169,7 @@ object PaimonUpdateTable extends Rule[LogicalPlan] with RowLevelHelper with Expr
         val value = if (dataKeys.contains(attr.name)) {
           // UPDATE validation has already ruled out changing primary keys. Read the key as
           // stored so both the write key and its bucket match the row read by the scan.
-          requireCharKey(keyCheck, attr)
+          writeKey(attr, attr)
         } else if (
           charKeys.contains(attr.name) || assignment.key.semanticEquals(assignment.value)
         ) {

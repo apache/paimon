@@ -2169,27 +2169,186 @@ trait MergeIntoPrimaryKeyTableTest extends PaimonSparkTestBase with PaimonPrimar
     }
   }
 
-  test("Paimon MergeInto: CHAR primary key update keeps ORC rows in their buckets") {
+  for (javaWritten <- Seq(false, true)) {
+    val writer = if (javaWritten) "unpadded Java API" else "Spark"
+    test(s"Paimon DML: reject short CHAR keys read back from ORC ($writer)") {
+      assume(gteqSpark3_4)
+      withTable("char_source", "target") {
+        sql("""CREATE TABLE target (p CHAR(3), v INT)
+              |TBLPROPERTIES ('primary-key' = 'p', 'bucket' = '8', 'file.format' = 'orc')
+              |""".stripMargin)
+        val keys = 'a' to 'p'
+        if (javaWritten) {
+          writeWithJavaApi(
+            "target",
+            keys.map(key => GenericRow.of(BinaryString.fromString(key.toString), Int.box(10))): _*)
+        } else {
+          sql(s"INSERT INTO target VALUES ${keys.map(key => s"('$key', 10)").mkString(", ")}")
+        }
+        sql("CREATE TABLE char_source (p CHAR(3), v INT)")
+        sql(s"INSERT INTO char_source VALUES ${keys.map(key => s"('$key', 30)").mkString(", ")}")
+        val buckets = sql("SELECT p, __paimon_bucket FROM target").collect().toSeq
+        val snapshotId = loadTable("target").snapshotManager().latestSnapshotId()
+        Seq(
+          "UPDATE target SET v = 20 WHERE length(p) = 3",
+          "UPDATE target SET p = p, v = 20 WHERE length(p) = 3",
+          "MERGE INTO target t USING char_source s ON t.p = s.p " +
+            "WHEN MATCHED THEN UPDATE SET v = s.v",
+          "MERGE INTO target t USING char_source s ON t.p = s.p WHEN MATCHED THEN UPDATE SET *",
+          "MERGE INTO target t USING char_source s ON t.p = s.p WHEN MATCHED THEN DELETE",
+          "DELETE FROM target WHERE length(p) = 3 AND substring(p, 1, 1) <= 'h'"
+        ).foreach {
+          statement =>
+            assertThatThrownBy(() => sql(statement).collect())
+              .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+            assertThat(loadTable("target").snapshotManager().latestSnapshotId())
+              .isEqualTo(snapshotId)
+            checkAnswer(sql("SELECT p, v FROM target"), keys.map(key => Row(s"$key  ", 10)))
+            checkAnswer(sql("SELECT p, __paimon_bucket FROM target"), buckets)
+        }
+      }
+    }
+  }
+
+  Seq("orc", "parquet", "avro").foreach {
+    writer =>
+      test(s"Paimon DML: write back full-length CHAR keys stored in ORC ($writer)") {
+        assume(gteqSpark3_4)
+        withTable("char_source", "target") {
+          sql("""CREATE TABLE target (p CHAR(3), v INT)
+                |TBLPROPERTIES ('primary-key' = 'p', 'bucket' = '8', 'file.format' = 'orc')
+                |""".stripMargin)
+          val keys = ('a' to 'p').map(key => s"$key$key$key")
+          sql(s"INSERT INTO target VALUES ${keys.map(key => s"('$key', 10)").mkString(", ")}")
+          sql(s"INSERT INTO target VALUES ${keys.map(key => s"('$key', 11)").mkString(", ")}")
+          sql("CALL sys.compact(table => 'target')")
+          sql(s"ALTER TABLE target SET TBLPROPERTIES ('file.format' = '$writer')")
+          val buckets = sql("SELECT p, __paimon_bucket FROM target").collect().toSeq
+          def checkTarget(remaining: Seq[String], v: Int): Unit = {
+            checkAnswer(sql("SELECT p, v FROM target"), remaining.map(key => Row(key, v)))
+            checkAnswer(
+              sql("SELECT p, __paimon_bucket FROM target"),
+              buckets.filter(row => remaining.contains(row.getString(0))))
+          }
+
+          sql("UPDATE target SET v = 20 WHERE length(p) = 3")
+          checkTarget(keys, 20)
+
+          sql("CREATE TABLE char_source (p CHAR(3), v INT)")
+          sql(s"INSERT INTO char_source VALUES ${keys.map(key => s"('$key', 30)").mkString(", ")}")
+          sql(
+            "MERGE INTO target t USING char_source s ON t.p = s.p WHEN MATCHED THEN UPDATE SET v = s.v")
+          checkTarget(keys, 30)
+
+          sql("""
+                |MERGE INTO target t USING (SELECT * FROM char_source WHERE p <= 'ddd') s
+                |ON t.p = s.p
+                |WHEN MATCHED THEN DELETE
+                |""".stripMargin)
+          checkTarget(keys.drop(4), 30)
+
+          sql("DELETE FROM target WHERE length(p) = 3 AND substring(p, 1, 1) <= 'h'")
+          checkTarget(keys.drop(8), 30)
+        }
+      }
+  }
+
+  test("Paimon DML: reject a short ORC CHAR key outside the bucket key") {
+    assume(gteqSpark3_4)
+    withTable("target") {
+      sql("""CREATE TABLE target (id INT, p CHAR(3), v INT)
+            |TBLPROPERTIES ('primary-key' = 'id,p', 'bucket-key' = 'id', 'bucket' = '8',
+            |'file.format' = 'orc')
+            |""".stripMargin)
+      sql("INSERT INTO target VALUES (1, 'e', 10), (2, 'fff', 10)")
+      val snapshotId = loadTable("target").snapshotManager().latestSnapshotId()
+      assertThatThrownBy(() => sql("UPDATE target SET v = 20 WHERE id = 1").collect())
+        .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+      assertThat(loadTable("target").snapshotManager().latestSnapshotId()).isEqualTo(snapshotId)
+
+      sql("UPDATE target SET v = 20 WHERE id = 2")
+      checkAnswer(sql("SELECT id, p, v FROM target"), Seq(Row(1, "e  ", 10), Row(2, "fff", 20)))
+    }
+  }
+
+  for (mergeEngine <- Seq("deduplicate", "partial-update")) {
+    test(s"Paimon DML: reject short ORC CHAR keys in dynamic buckets ($mergeEngine)") {
+      assume(gteqSpark3_4)
+      withTable("char_source", "target") {
+        sql(s"""CREATE TABLE target (p CHAR(3), v INT)
+               |TBLPROPERTIES ('primary-key' = 'p', 'bucket' = '-1', 'file.format' = 'orc',
+               |'merge-engine' = '$mergeEngine', 'dynamic-bucket.initial-buckets' = '1',
+               |'dynamic-bucket.assigner-parallelism' = '1')
+               |""".stripMargin)
+        // One file, so that deleting `a` by rewriting the file must write `b` back.
+        sql("INSERT INTO target SELECT /*+ REPARTITION(1) */ * FROM VALUES ('a', 10), ('b', 10)")
+        sql("CREATE TABLE char_source (p CHAR(3), v INT)")
+        sql("INSERT INTO char_source VALUES ('a', 30)")
+        val snapshotId = loadTable("target").snapshotManager().latestSnapshotId()
+        // Partial-update deletes by rewriting the files.
+        val statements = if (mergeEngine == "partial-update") {
+          Seq("DELETE FROM target WHERE length(p) = 3 AND p = 'a'")
+        } else {
+          Seq(
+            "UPDATE target SET v = 20 WHERE length(p) = 3",
+            "DELETE FROM target WHERE length(p) = 3 AND p = 'a'",
+            "MERGE INTO target t USING char_source s ON t.p = s.p " +
+              "WHEN MATCHED THEN UPDATE SET v = s.v",
+            "MERGE INTO target t USING char_source s ON t.p = s.p WHEN MATCHED THEN DELETE"
+          )
+        }
+        statements.foreach {
+          statement =>
+            assertThatThrownBy(() => sql(statement).collect())
+              .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+            assertThat(loadTable("target").snapshotManager().latestSnapshotId())
+              .isEqualTo(snapshotId)
+            checkAnswer(sql("SELECT p, v FROM target"), Seq(Row("a  ", 10), Row("b  ", 10)))
+        }
+      }
+    }
+  }
+
+  test("Paimon DML: Avro CHAR keys stay writable in dynamic buckets") {
     assume(gteqSpark3_4)
     withTable("char_source", "target") {
-      sql(
-        """CREATE TABLE target (p CHAR(3), v INT)
-          |TBLPROPERTIES ('primary-key' = 'p', 'bucket' = '8', 'file.format' = 'orc')""".stripMargin)
-      sql("CREATE TABLE char_source (p CHAR(3), v INT)")
-      val keys = 'a' to 'p'
-      val targetValues = keys.map(key => s"('$key', 10)").mkString(", ")
-      val sourceValues = keys.map(key => s"('$key', 30)").mkString(", ")
-      sql(s"INSERT INTO target VALUES $targetValues")
-      sql(s"INSERT INTO char_source VALUES $sourceValues")
-
-      sql("UPDATE target SET p = p, v = 20 WHERE length(p) = 3")
-      checkAnswer(sql("SELECT p, v FROM target"), keys.map(key => Row(s"$key  ", 20)))
-
-      sql("""
-            |MERGE INTO target t USING char_source s ON t.p = s.p
-            |WHEN MATCHED THEN UPDATE SET *
+      sql("""CREATE TABLE target (p CHAR(3), v INT)
+            |TBLPROPERTIES ('primary-key' = 'p', 'bucket' = '-1', 'file.format' = 'avro')
             |""".stripMargin)
-      checkAnswer(sql("SELECT p, v FROM target"), keys.map(key => Row(s"$key  ", 30)))
+      sql("INSERT INTO target VALUES ('a', 10), ('b', 10)")
+      sql("CREATE TABLE char_source (p CHAR(3), v INT)")
+      sql("INSERT INTO char_source VALUES ('a', 30)")
+
+      sql("UPDATE target SET v = 20 WHERE length(p) = 3")
+      sql(
+        "MERGE INTO target t USING char_source s ON t.p = s.p WHEN MATCHED THEN UPDATE SET v = s.v")
+      sql("DELETE FROM target WHERE length(p) = 3 AND p = 'b'")
+      withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+        checkAnswer(sql("SELECT p, v FROM target"), Row("a  ", 30))
+      }
+    }
+  }
+
+  test("Paimon DML: reject a padded Parquet CHAR key once the table writes ORC") {
+    assume(gteqSpark3_4)
+    withTable("target") {
+      sql("""CREATE TABLE target (p CHAR(3), v INT)
+            |TBLPROPERTIES ('primary-key' = 'p', 'bucket' = '8', 'file.format' = 'parquet')
+            |""".stripMargin)
+      sql("INSERT INTO target VALUES ('a', 10)")
+      sql("ALTER TABLE target SET TBLPROPERTIES ('file.format' = 'orc')")
+      val snapshotId = loadTable("target").snapshotManager().latestSnapshotId()
+      Seq(
+        "UPDATE target SET v = 20 WHERE length(p) = 3",
+        "DELETE FROM target WHERE length(p) = 3 AND p = 'a'"
+      ).foreach {
+        statement =>
+          assertThatThrownBy(() => sql(statement).collect())
+            .hasStackTraceContaining("Cannot preserve the stored CHAR primary key")
+          assertThat(loadTable("target").snapshotManager().latestSnapshotId())
+            .isEqualTo(snapshotId)
+          checkAnswer(sql("SELECT p, v FROM target"), Row("a  ", 10))
+      }
     }
   }
 

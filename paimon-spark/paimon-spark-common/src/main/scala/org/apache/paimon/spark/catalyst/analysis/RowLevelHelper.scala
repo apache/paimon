@@ -22,12 +22,13 @@ import org.apache.paimon.spark.{PostponeMergeOnRead, SparkTable}
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.catalyst.optimizer.OptimizeMetadataOnlyDeleteFromPaimonTable
 import org.apache.paimon.spark.commands.StoredKeyBucket
-import org.apache.paimon.spark.schema.PaimonMetadataColumn.charKeyBucketColumn
+import org.apache.paimon.spark.schema.PaimonMetadataColumn.{charKeyBucketColumn, writesExactCharKeys}
 import org.apache.paimon.table.{BucketMode, FileStoreTable, Table}
+import org.apache.paimon.types.CharType
 
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, BinaryExpression, Cast, EqualNullSafe, EqualTo, Expression, ExprId, GetStructField, GreaterThan, GreaterThanOrEqual, If, In, InheritAnalysisRules, IsNotNull, IsNull, LessThan, LessThanOrEqual, Literal, Not, Or, OuterReference, RuntimeReplaceable, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, BinaryExpression, Cast, EndsWith, EqualNullSafe, EqualTo, Expression, ExprId, GetStructField, GreaterThan, GreaterThanOrEqual, If, In, InheritAnalysisRules, IsNotNull, IsNull, Length, LessThan, LessThanOrEqual, Literal, Not, Or, OuterReference, RuntimeReplaceable, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, LogicalPlan, MergeIntoTable, Project, UpdateTable}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -450,7 +451,35 @@ trait RowLevelHelper extends SQLConfHelper {
 
 object RowLevelHelper {
 
-  private[spark] def charKeyCheck(
+  /**
+   * Returns the scan for writing back rows with CHAR data keys, and the value to write for a key
+   * given its stored value. The value fails the row when its original key and bucket cannot be
+   * verified.
+   */
+  private[spark] def charKeyWriteback(
+      relation: DataSourceV2Relation,
+      table: FileStoreTable): (DataSourceV2Relation, (Attribute, Expression) => Expression) = {
+    val (scan, preserved) = charKeyCheck(relation, table)
+    if (PostponeMergeOnRead.usesCustomSource(table)) {
+      (scan, (_, value) => requireCharKey(preserved, value))
+    } else {
+      // ORC drops the trailing spaces of a CHAR key when reading, and neither the file nor the
+      // bucket always tells which spelling was written. A key that fills its declared length has
+      // no spaces to lose. A key that keeps trailing spaces would lose them in an ORC file.
+      val writesOrc = !writesExactCharKeys(table)
+      val write = (key: Attribute, value: Expression) => {
+        val exact = table.rowType().getField(key.name).`type`() match {
+          case char: CharType => Or(preserved, EqualTo(Length(value), Literal(char.getLength)))
+          case _ => preserved
+        }
+        val check = if (writesOrc) And(exact, Not(EndsWith(value, Literal(" ")))) else exact
+        requireCharKey(check, value)
+      }
+      (scan, write)
+    }
+  }
+
+  private def charKeyCheck(
       relation: DataSourceV2Relation,
       table: FileStoreTable): (DataSourceV2Relation, Expression) = {
     // This reader cannot expose the split metadata needed to verify a data key.

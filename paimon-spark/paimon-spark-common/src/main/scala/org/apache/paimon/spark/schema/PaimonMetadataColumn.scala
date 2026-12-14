@@ -144,8 +144,16 @@ object PaimonMetadataColumn {
     CHAR_KEY_BUCKET.copy(name = name, allowMixedCharKeyRows = canVerifyBucket)
   }
 
-  def charPrimaryKeysForWriteback(table: FileStoreTable): Set[String] = {
+  /** Whether every file `table` writes keeps the exact bytes of a CHAR key, as Parquet and Avro. */
+  private[spark] def writesExactCharKeys(table: FileStoreTable): Boolean = {
     val options = table.coreOptions()
+    val exact = Set("parquet", "avro")
+    !PostponeMergeOnRead.usesCustomSource(table) &&
+    exact.contains(options.formatType()) &&
+    options.fileFormatPerLevel().values().asScala.forall(exact.contains)
+  }
+
+  def charPrimaryKeysForWriteback(table: FileStoreTable): Set[String] = {
     val charKeys = table
       .schema()
       .logicalPrimaryKeysType()
@@ -154,12 +162,15 @@ object PaimonMetadataColumn {
       .filter(_.`type`().getTypeRoot == CHAR)
       .map(_.name())
       .toSet
-    val usesParquet = !PostponeMergeOnRead.usesCustomSource(table) &&
-      options.formatType() == "parquet" &&
-      options.fileFormatPerLevel().values().asScala.forall(_ == "parquet")
-    // Partition values retain their exact spelling in metadata. A padded partition predicate can
-    // also reach rows with CHAR data keys, which must pass the per-split check before writeback.
-    if (usesParquet || table.partitionKeys().asScala.exists(charKeys.contains)) charKeys
-    else Set.empty
+    // The custom postpone reader cannot expose the split metadata needed to verify a data key.
+    // Partition values retain their exact spelling in metadata.
+    if (
+      PostponeMergeOnRead.usesCustomSource(table) &&
+      !table.partitionKeys().asScala.exists(charKeys.contains)
+    ) {
+      Set.empty
+    } else {
+      charKeys
+    }
   }
 }

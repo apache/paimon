@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.catalyst.analysis
 
 import org.apache.paimon.spark.SparkTable
-import org.apache.paimon.spark.catalyst.analysis.RowLevelHelper.{charKeyCheck, requireCharKey}
+import org.apache.paimon.spark.catalyst.analysis.RowLevelHelper.{charKeyWriteback, requireCharKey}
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.{MergeIntoPaimonDataEvolutionTable, MergeIntoPaimonTable}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.charPrimaryKeysForWriteback
@@ -28,7 +28,6 @@ import org.apache.paimon.table.PrimaryKeyTableUtils.validatePKUpsertDeletable
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, EqualNullSafe, Expression, ExprId, StringTrimRight, SubqueryExpression}
-import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper}
@@ -234,11 +233,11 @@ case class PaimonMergeInto(spark: SparkSession)
 
     val relation = PaimonRelation.getPaimonRelation(merge.targetTable)
     val dataKeys = charKeys -- storeTable.partitionKeys().asScala
-    val (scan, keyCheck) =
-      if (dataKeys.nonEmpty) charKeyCheck(relation, storeTable)
-      else (relation, TrueLiteral)
+    val (scan, writeKey) =
+      if (dataKeys.nonEmpty) charKeyWriteback(relation, storeTable)
+      else (relation, (_: Attribute, value: Expression) => value)
     def guard(key: Attribute, value: Expression): Expression = {
-      if (dataKeys.contains(key.name)) requireCharKey(keyCheck, value)
+      if (dataKeys.contains(key.name)) writeKey(key, value)
       else value
     }
     val target = merge.targetTable.transform {
