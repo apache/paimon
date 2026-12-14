@@ -21,16 +21,15 @@ package org.apache.paimon.globalindex.btree;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
-import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.io.cache.CacheManager;
-import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.IntType;
@@ -102,11 +101,7 @@ public class BTreeIndexReaderCloseTest {
         AtomicInteger closed = new AtomicInteger();
         BTreeIndexReader reader =
                 new BTreeIndexReader(
-                        keySerializer,
-                        tracking(closed),
-                        meta,
-                        new CacheManager(MemorySize.VALUE_8_MB, 0),
-                        null);
+                        keySerializer, tracking(closed), meta, new GlobalIndexCache(), null);
         assertThat(closed).hasValue(0);
 
         reader.close();
@@ -128,12 +123,29 @@ public class BTreeIndexReaderCloseTest {
                                         keySerializer,
                                         tracking(closed),
                                         meta,
-                                        new CacheManager(MemorySize.VALUE_8_MB, 0),
+                                        new GlobalIndexCache(),
                                         null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("bad magic number");
 
         assertThat(closed).hasValue(1);
+    }
+
+    @Test
+    public void testClosePropagatesInputFailure() throws Exception {
+        IOException failure = new IOException("close failed");
+        GlobalIndexFileReader fileReader =
+                file ->
+                        new SeekableInputStreamWrapper(fileIO.newInputStream(file.filePath())) {
+                            @Override
+                            public void close() throws IOException {
+                                super.close();
+                                throw failure;
+                            }
+                        };
+        BTreeIndexReader reader =
+                new BTreeIndexReader(keySerializer, fileReader, meta, new GlobalIndexCache(), null);
+        assertThatThrownBy(reader::close).isSameAs(failure);
     }
 
     private Path path(String fileName) {
@@ -150,35 +162,13 @@ public class BTreeIndexReaderCloseTest {
     }
 
     private GlobalIndexFileReader tracking(AtomicInteger closed) {
-        return ioMeta -> {
-            SeekableInputStream delegate = fileIO.newInputStream(ioMeta.filePath());
-            return new SeekableInputStream() {
-                @Override
-                public void seek(long desired) throws IOException {
-                    delegate.seek(desired);
-                }
-
-                @Override
-                public long getPos() throws IOException {
-                    return delegate.getPos();
-                }
-
-                @Override
-                public int read() throws IOException {
-                    return delegate.read();
-                }
-
-                @Override
-                public int read(byte[] b, int off, int len) throws IOException {
-                    return delegate.read(b, off, len);
-                }
-
-                @Override
-                public void close() throws IOException {
-                    closed.incrementAndGet();
-                    delegate.close();
-                }
-            };
-        };
+        return file ->
+                new SeekableInputStreamWrapper(fileIO.newInputStream(file.filePath())) {
+                    @Override
+                    public void close() throws IOException {
+                        closed.incrementAndGet();
+                        super.close();
+                    }
+                };
     }
 }

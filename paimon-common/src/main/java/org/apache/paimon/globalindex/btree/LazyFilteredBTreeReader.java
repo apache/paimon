@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex.btree;
 
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
@@ -28,7 +29,6 @@ import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.TopN;
-import org.apache.paimon.sst.BlockCache;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
@@ -53,7 +53,7 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
 
     private final KeySerializer keySerializer;
     private final List<DataField> indexFields;
-    private final BlockCache.Factory cacheFactory;
+    private final GlobalIndexCache cache;
     private final GlobalIndexFileReader fileReader;
     @Nullable private final RoaringNavigableMap64 rowIdFilter;
     private final Comparator<Object> comparator;
@@ -67,13 +67,13 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
             List<DataField> indexFields,
             KeySerializer keySerializer,
             GlobalIndexFileReader fileReader,
-            BlockCache.Factory cacheFactory,
+            GlobalIndexCache cache,
             long fallbackScanMaxSize,
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
         super(files, keySerializer, fallbackScanMaxSize, totalRowCount, executor);
-        this.cacheFactory = cacheFactory;
+        this.cache = cache;
         this.fileReader = fileReader;
         this.keySerializer = keySerializer;
         this.indexFields = indexFields;
@@ -302,7 +302,7 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
     @Override
     protected BTreeIndexReader openReader(GlobalIndexIOMeta meta) {
         try {
-            return new BTreeIndexReader(keySerializer, fileReader, meta, cacheFactory, rowIdFilter);
+            return new BTreeIndexReader(keySerializer, fileReader, meta, cache, rowIdFilter);
         } catch (IOException e) {
             throw new RuntimeException("Can't create BTree index reader for " + meta.filePath(), e);
         }
