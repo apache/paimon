@@ -31,11 +31,11 @@ import org.apache.paimon.table.source.snapshot.TimeTravelUtil.InconsistentTagBuc
 import org.apache.spark.sql.PaimonUtils.{createDataset, normalizeExprs, toAttributes, translateFilterV2}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.analysis.{FunctionRegistryBase, MultiInstanceRelation}
+import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistryBase, MultiInstanceRelation}
 import org.apache.spark.sql.catalyst.analysis.TableFunctionRegistry.TableFunctionBuilder
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, CreateArray, CreateMap, CreateNamedStruct, Expression, ExpressionInfo, ExprId, Literal, OuterReference, Unevaluable}
 import org.apache.spark.sql.catalyst.plans.{Inner, JoinType}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project, Statistics, SubqueryAlias, UnaryNode}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project, Statistics, UnaryNode}
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
@@ -457,11 +457,9 @@ object PaimonTableValuedFunctions {
 
   private def extractDynamicVectorSearch(
       plan: LogicalPlan): Option[DynamicVectorSearchExtraction] = {
-    plan match {
-      case SubqueryAlias(_, child) =>
-        extractDynamicVectorSearch(child).map {
-          extraction => extraction.copy(projectOutput = plan.output)
-        }
+    // Match through aliases on either the function or the subquery, keeping the original
+    // plan's output qualifiers for references from the enclosing query.
+    EliminateSubqueryAliases(plan) match {
       case Project(projectList, Filter(condition, relation: DynamicVectorSearchRelation))
           if projectList.forall(_.resolved) && condition.resolved =>
         Some(DynamicVectorSearchExtraction(relation, projectList, plan.output, Seq(condition)))
@@ -469,10 +467,9 @@ object PaimonTableValuedFunctions {
           if projectList.forall(_.resolved) =>
         Some(DynamicVectorSearchExtraction(relation, projectList, plan.output, Nil))
       case Filter(condition, relation: DynamicVectorSearchRelation) if condition.resolved =>
-        Some(
-          DynamicVectorSearchExtraction(relation, relation.output, relation.output, Seq(condition)))
+        Some(DynamicVectorSearchExtraction(relation, relation.output, plan.output, Seq(condition)))
       case relation: DynamicVectorSearchRelation =>
-        Some(DynamicVectorSearchExtraction(relation, relation.output, relation.output, Nil))
+        Some(DynamicVectorSearchExtraction(relation, relation.output, plan.output, Nil))
       case _ => None
     }
   }

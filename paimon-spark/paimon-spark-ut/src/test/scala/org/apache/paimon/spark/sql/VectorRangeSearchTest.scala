@@ -18,10 +18,14 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.data.{GenericArray, GenericRow, Timestamp}
 import org.apache.paimon.predicate.VectorDistanceRange
+import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.catalyst.plans.logical.LateralVectorSearch
 import org.apache.paimon.spark.execution.LateralVectorSearchExec
+import org.apache.paimon.types.DataTypes
 
 import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted, StageInfo}
@@ -533,6 +537,21 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
       } == Seq(Set("__paimon_search_score")))
       assert(countDf.head().getLong(0) == 3L)
 
+      val aliased = spark.sql("""
+                                |SELECT q.id, r.id
+                                |FROM VALUES (10, array(0.0F, 0.0F), 0.9F),
+                                |            (20, array(0.0F, 0.0F), 0.75F) AS q(id, v, threshold),
+                                |LATERAL (
+                                |  SELECT x.id
+                                |  FROM vector_search(
+                                |    'range_score_filter', 'v', q.v, 0, 'max_distance=1.0') AS x
+                                |  WHERE x.__paimon_search_score >= q.threshold
+                                |) r
+                                |""".stripMargin)
+      assert(
+        aliased.collect().map(row => (row.getInt(0), row.getInt(1))).sorted.toList ==
+          List((10, 1), (20, 1), (20, 2)))
+
       withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
         val computed = spark.sql("""
                                    |SELECT r.quotient
@@ -545,6 +564,64 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
                                    |) r
                                    |""".stripMargin)
         assert(computed.collect().map(_.getLong(0)).sorted.toList == List(5L, 10L))
+      }
+    }
+  }
+
+  test("distance-bounded searches apply Spark's microsecond timestamp filters before ranking") {
+    withTable("range_ts") {
+      val schema = Schema
+        .newBuilder()
+        .column("id", DataTypes.INT())
+        .column("ts", DataTypes.TIMESTAMP(9))
+        .column("v", DataTypes.ARRAY(DataTypes.FLOAT()))
+        .option("bucket", "-1")
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .option("ivf-flat.metric", "l2")
+        .build()
+      paimonCatalog.createTable(Identifier.create(dbName0, "range_ts"), schema, false)
+
+      // Write through Paimon to retain the nanoseconds Spark truncates when reading row 1.
+      def row(id: Int, ts: Timestamp, x: Float): GenericRow =
+        GenericRow.of(Int.box(id), ts, new GenericArray(Array(x, 0.0f)))
+
+      val builder = loadTable("range_ts").newBatchWriteBuilder()
+      val write = builder.newWrite()
+      val commit = builder.newCommit()
+      try {
+        write.write(row(1, Timestamp.fromEpochMillis(123, 456789), 0.0f))
+        write.write(row(2, Timestamp.fromEpochMillis(0), 0.5f))
+        commit.commit(write.prepareCommit())
+      } finally {
+        write.close()
+        commit.close()
+      }
+
+      val Array(probe) =
+        spark.sql("SELECT CAST(ts AS STRING), typeof(ts) FROM range_ts WHERE id = 1").collect()
+      assert(probe.getString(0).endsWith(".123456"))
+      val literal =
+        s"${probe.getString(1).toUpperCase(java.util.Locale.ROOT)} '${probe.getString(0)}'"
+      val bounds = "map('max_distance', '1.0')"
+      // For <>, the nearest row must be excluded before k = 1 selects the other row.
+      for {
+        k <- Seq(0, 1)
+        (op, expected) <- Seq("=" -> 1, "<>" -> 2)
+      } {
+        val filter = s"ts $op $literal"
+        def search(vector: String): String =
+          s"SELECT id FROM vector_search('range_ts', 'v', $vector, $k, $bounds) WHERE $filter"
+        val standalone = search("array(0.0F, 0.0F)")
+        val lateral =
+          s"""
+             |SELECT r.id FROM VALUES (array(0.0F, 0.0F)) AS q(v),
+             |LATERAL (${search("q.v")}) r
+             |""".stripMargin
+        Seq(standalone, lateral).foreach {
+          query =>
+            assert(spark.sql(query).collect().map(_.getInt(0)).toList == List(expected), query)
+        }
       }
     }
   }
@@ -629,11 +706,11 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
                 |SELECT q.query_id, r.id, r.__paimon_search_score
                 |FROM $queries,
                 |LATERAL (
-                |  SELECT id, __paimon_search_score
+                |  SELECT x.id, x.__paimon_search_score
                 |  FROM vector_search(
                 |    'range_topk', 'v', q.qv, 2,
-                |    map('min_distance', '0.25', 'max_distance', '1.0'))
-                |  WHERE tag = 'keep'
+                |    map('min_distance', '0.25', 'max_distance', '1.0')) x
+                |  WHERE x.tag = 'keep'
                 |) r
                 |""".stripMargin)
         .collect()
@@ -646,10 +723,10 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
                 |SELECT q.query_id, r._ROW_ID
                 |FROM $queries,
                 |LATERAL (
-                |  SELECT _ROW_ID
+                |  SELECT x._ROW_ID
                 |  FROM vector_search(
                 |    'range_topk', 'v', q.qv, 1,
-                |    map('min_distance', '1.0', 'max_distance', '1.0'))
+                |    map('min_distance', '1.0', 'max_distance', '1.0')) x
                 |) r
                 |""".stripMargin)
         .collect()
