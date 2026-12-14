@@ -24,9 +24,8 @@ import org.apache.paimon.reader.RecordReader.RecordIterator
 import org.apache.paimon.table.source.{ReadBuilder, Split, TableRead}
 import org.apache.paimon.utils.{IOUtils, ThreadPoolUtils}
 
-import java.util.concurrent.{CompletableFuture, CompletionException, ExecutionException, Executor}
+import java.util.concurrent.{CompletableFuture, ExecutionException, Executor}
 
-import scala.collection.JavaConverters._
 import scala.collection.mutable
 
 private[spark] case class PrefetchPartition(splits: Seq[Split], depth: Int)
@@ -97,14 +96,15 @@ final private[spark] class PrefetchingSplitReader(
 
   override def close(): Unit = {
     closed = true
-    // Cancelling an in-flight future could discard an opened reader. Drain unconsumed opens
-    // instead. A failed speculative open has already closed its reader and was never requested.
-    val readers = pending.dequeueAll(_ => true).flatMap {
+    // A cancelled task must not wait for storage. A running open still owns its
+    // reader until completion, and a failed open already closed its own reader.
+    pending.dequeueAll(_ => true).foreach {
       future =>
-        try Option(future.join())
-        catch { case _: CompletionException => None }
+        future.whenComplete(
+          (opened: Opened, _: Throwable) => {
+            if (opened != null) IOUtils.closeQuietly(opened)
+          })
     }
-    IOUtils.closeAll(readers.asJava)
   }
 }
 

@@ -196,7 +196,7 @@ case class BinPackingSplits(coreOptions: CoreOptions, readRowSizeRatio: Double =
     partitions.toSeq
   }
 
-  private def copyDataSplit(
+  private[spark] def copyDataSplit(
       split: DataSplit,
       dataFiles: Seq[DataFileMeta],
       deletionFiles: Seq[DeletionFile]): DataSplit = {

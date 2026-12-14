@@ -110,7 +110,9 @@ A scan with fewer files than cores can divide a large file into disjoint row ran
 For example, `SET spark.sql.paimon.parquet.targetRowsPerTask=500000` targets half a
 million rows per task. The default is `0` (disabled). Each eligible single-file split
 can produce up to 16 tasks, bounded by Spark's default parallelism. The reader enforces
-exact row positions even if Parquet cannot skip pages.
+exact row positions even if Parquet cannot skip pages. After runtime partition pruning,
+the scan does not introduce new ranges because Spark may have already planned a
+single-partition aggregate.
 
 This applies only to plain, single-file Parquet partitions of ordinary append tables.
 Pushed limits, top-N, metadata, row tracking, data evolution, deletion vectors and query
@@ -119,17 +121,18 @@ storage requests, bytes read and task duration before reducing the target.
 
 ## Prefetching Parquet splits
 
-On high-latency storage, a task reading several splits can open later splits and read
-their first batches while processing the current one. For example,
-`SET spark.sql.paimon.parquet.prefetch=2` looks ahead by up to two splits in the same
-task. Splits are consumed in order. The default is `0` (disabled) and the maximum is 3.
+On high-latency storage, a task can open later files and read their first batches
+while processing the current file. For example, `SET spark.sql.paimon.parquet.prefetch=2`
+looks ahead by up to two files in the same task, including files packed into a single
+split. The reader preserves file order. The default is `0` (disabled) and the maximum is 3.
 
 Only plain Parquet splits of ordinary append tables qualify. Primary keys, row tracking,
 data evolution, deletion vectors, query authorization, metadata columns, pushed limits
 and top-N use the regular reader.
 
 Each extra reader can hold a batch and an open stream. Check executor memory and storage
-requests, especially for early exits. Background I/O may fall outside the CPU and byte
+requests, especially for early exits. If a task ends during a speculative read, the
+reader releases that batch when the read completes. Background I/O may fall outside the CPU and byte
 counters of Spark's task thread.
 
 ## Columnar Parquet reads

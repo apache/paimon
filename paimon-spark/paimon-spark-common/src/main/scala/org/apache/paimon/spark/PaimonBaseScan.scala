@@ -24,7 +24,7 @@ import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder, VectorSearch}
 import org.apache.paimon.spark.PostponeMergeOnRead.MergePlan
 import org.apache.paimon.spark.metric.SparkMetricRegistry
-import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, PaimonStatistics, PaimonSupportsRuntimeFiltering, SparkHybridSearchBuilderImpl, SparkVectorSearchBuilderImpl}
+import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, BinPackingSplits, PaimonStatistics, PaimonSupportsRuntimeFiltering, SparkHybridSearchBuilderImpl, SparkVectorSearchBuilderImpl}
 import org.apache.paimon.spark.sources.PaimonMicroBatchStream
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.{DataTable, FileStoreTable, InnerTable}
@@ -194,19 +194,18 @@ abstract class PaimonBaseScan(table: InnerTable)
       !PaimonAppendScan.isSimple(this) || readTableRowType.getFieldCount == 0
     ) return packed
 
-    // Only fan out under-parallelized scans. Each task still opens its own Parquet footer.
+    // A runtime filter can leave just one file in a formerly packed partition.
+    // Spark 3.2 may already have eliminated an exchange on the original single
+    // partition. Never introduce extra ranges after runtime filtering.
     val fanOut =
-      if (target > 0)
+      if (target > 0 && pushedRuntimePartitionFilters.isEmpty)
         math.min(16, SparkSession.active.sparkContext.defaultParallelism / packed.size)
       else 1
     if (fanOut < 2 && depth <= 0) return packed
+    lazy val packing = BinPackingSplits(coreOptions, readRowSizeRatio)
     packed.flatMap {
       part =>
         part.splits match {
-          case ss
-              if depth > 0 && ss.size > 1 && part.isInstanceOf[SimplePaimonInputPartition] &&
-                ss.forall(rawParquet) =>
-            Seq(PrefetchPartition(ss, math.min(depth, ss.size - 1)))
           case Seq(ds: DataSplit)
               if fanOut >= 2 && part.isInstanceOf[SimplePaimonInputPartition] &&
                 rawParquet(ds) && ds.dataFiles().size() == 1 &&
@@ -218,6 +217,18 @@ abstract class PaimonBaseScan(table: InnerTable)
                 val range = new Range(rows * i / count, rows * (i + 1) / count - 1)
                 PaimonInputPartition(new IndexedSplit(ds, Collections.singletonList(range), null))
             }
+          case ss
+              if depth > 0 && part.isInstanceOf[SimplePaimonInputPartition] &&
+                ss.forall(rawParquet) =>
+            // Packing can combine all files in one bucket into a single DataSplit.
+            // Keep the Spark task intact and open its files in the original order.
+            val files = ss.flatMap {
+              case ds: DataSplit if ds.dataFiles().size() > 1 =>
+                ds.dataFiles().asScala.map(file => packing.copyDataSplit(ds, Seq(file), Nil))
+              case single => Seq(single)
+            }
+            if (files.size > 1) Seq(PrefetchPartition(files, math.min(depth, files.size - 1)))
+            else Seq(part)
           case _ => Seq(part)
         }
     }

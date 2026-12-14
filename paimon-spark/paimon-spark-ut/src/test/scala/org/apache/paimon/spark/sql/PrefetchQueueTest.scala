@@ -25,10 +25,11 @@ import org.apache.paimon.spark.{PrefetchingSplitReader, PrefetchPartition}
 import org.apache.paimon.table.source.{ReadBuilder, Split, TableRead}
 
 import org.mockito.Mockito.{mock, verify, when}
+import org.mockito.invocation.InvocationOnMock
 import org.scalatest.funsuite.AnyFunSuite
 
 import java.io.IOException
-import java.util.concurrent.Executor
+import java.util.concurrent.{CountDownLatch, Executor, Executors, TimeUnit}
 
 import scala.collection.mutable
 
@@ -95,5 +96,38 @@ class PrefetchQueueTest extends AnyFunSuite {
     }
     inputs.batches.foreach(b => verify(b).releaseBatch())
     inputs.files.foreach(f => verify(f).close())
+  }
+
+  test("closing does not wait for a running speculative read and releases its batch once") {
+    val inputs = new Inputs
+    val opened = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val executor = Executors.newSingleThreadExecutor()
+    val closer = Executors.newSingleThreadExecutor()
+    when(inputs.files.last.readBatch()).thenAnswer(
+      (_: InvocationOnMock) => {
+        opened.countDown()
+        release.await()
+        inputs.batches.last
+      })
+    val reader = inputs.reader(executor)
+    try {
+      reader.nextReader().close()
+      assert(opened.await(10, TimeUnit.SECONDS))
+      closer
+        .submit(new Runnable {
+          override def run(): Unit = reader.close()
+        })
+        .get(10, TimeUnit.SECONDS)
+      reader.close()
+    } finally {
+      release.countDown()
+      executor.shutdown()
+      closer.shutdown()
+      assert(executor.awaitTermination(10, TimeUnit.SECONDS))
+      assert(closer.awaitTermination(10, TimeUnit.SECONDS))
+    }
+    inputs.files.foreach(f => verify(f).close())
+    inputs.batches.foreach(b => verify(b).releaseBatch())
   }
 }

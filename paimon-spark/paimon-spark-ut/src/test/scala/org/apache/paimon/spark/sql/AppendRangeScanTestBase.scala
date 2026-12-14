@@ -88,4 +88,30 @@ abstract class AppendRangeScanTestBase extends PaimonSparkTestBase {
       }
     }
   }
+
+  test("runtime pruning must not split a single-partition global aggregate") {
+    withTable("facts", "dim") {
+      sql("""CREATE TABLE facts (id BIGINT, p INT) USING paimon PARTITIONED BY (p)
+            |TBLPROPERTIES ('file.format'='parquet')""".stripMargin)
+      sql("CREATE TABLE dim (k INT, keep INT) USING paimon")
+      sql("INSERT INTO facts SELECT id, IF(id<64, 0, 1) FROM range(0, 128, 1, 1)")
+      sql("INSERT INTO dim VALUES (0,1), (1,0)")
+      withSparkSQLConf(
+        "spark.sql.files.minPartitionNum" -> "1",
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true",
+        "spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly" -> "false",
+        "spark.sql.optimizer.dynamicPartitionPruning.useStats" -> "false",
+        "spark.sql.paimon.parquet.targetRowsPerTask" -> "16"
+      ) {
+        assert(getPaimonScan("SELECT * FROM facts").inputPartitions.size == 1)
+        val df = spark.sql("""SELECT /*+ BROADCAST(d) */ SUM(f.id), COUNT(*) FROM facts f
+                             |JOIN dim d ON f.p=d.k WHERE d.keep=1""".stripMargin)
+        val rows = df.collect().map(_.toString).toList
+        val plan = df.queryExecution.executedPlan.toString
+        assert(rows == List("[2016,64]"), (rows, plan))
+        assert(plan.toLowerCase(java.util.Locale.ROOT).contains("dynamicpruning"), plan)
+      }
+    }
+  }
 }

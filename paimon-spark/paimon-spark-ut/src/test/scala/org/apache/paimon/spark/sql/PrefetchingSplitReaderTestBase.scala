@@ -46,4 +46,29 @@ abstract class PrefetchingSplitReaderTestBase extends PaimonSparkTestBase {
       }
     }
   }
+
+  test("prefetch individual files packed into one unpartitioned split") {
+    withTable("t") {
+      sql("CREATE TABLE t (id BIGINT) USING paimon TBLPROPERTIES ('file.format'='parquet')")
+      sql("INSERT INTO t SELECT id FROM range(0,64,1,1)")
+      sql("INSERT INTO t SELECT id FROM range(64,128,1,1)")
+      withSparkSQLConf("spark.sql.files.minPartitionNum" -> "1") {
+        val query = "SELECT id, input_file_name() FROM t"
+        val packed = getPaimonScan(query).inputPartitions
+        assert(packed.size == 1 && packed.head.splits.size == 1)
+        val expected = spark.sql(query).collect().toList.sortBy(_.getLong(0))
+        assert(expected.size == 128 && expected.map(_.getString(1)).distinct.size == 2)
+        withSparkSQLConf("spark.sql.paimon.parquet.prefetch" -> "2") {
+          val parts = getPaimonScan(query).inputPartitions
+          assert(parts.size == 1 && parts.head.isInstanceOf[PrefetchPartition], parts)
+          assert(parts.head.splits.size == 2)
+          for (vectorized <- Seq("false", "true")) {
+            withSparkSQLConf("spark.sql.paimon.vectorized" -> vectorized) {
+              assert(spark.sql(query).collect().toList.sortBy(_.getLong(0)) == expected)
+            }
+          }
+        }
+      }
+    }
+  }
 }
