@@ -31,6 +31,7 @@ import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.io.cache.CacheManager;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.sst.BlockCache;
 import org.apache.paimon.types.DataField;
@@ -47,6 +48,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
@@ -81,7 +84,8 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
     private final GlobalIndexKeyExtractor keyExtractor;
     private final Options options;
     private final long fallbackScanMaxSize;
-    private final LazyField<CacheManager> cacheManager;
+    private final LazyField<CacheManager> localCache =
+            new LazyField<>(BTreeGlobalIndexer::createLocalCache);
 
     public BTreeGlobalIndexer(List<DataField> fields, Options options) {
         this.fields = new ArrayList<>(fields);
@@ -101,14 +105,14 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
         this.options = options;
         this.fallbackScanMaxSize =
                 options.get(BTreeIndexOptions.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE).getBytes();
-        this.cacheManager =
-                new LazyField<>(
-                        () ->
-                                new CacheManager(
-                                        options.get(BTreeIndexOptions.BTREE_INDEX_CACHE_SIZE),
-                                        options.get(
-                                                BTreeIndexOptions
-                                                        .BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO)));
+    }
+
+    // Keep standalone blocks scoped to open readers so a new reader validates the file again.
+    private static CacheManager createLocalCache() {
+        long metadata = CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE.defaultValue().getBytes();
+        long content = CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE.defaultValue().getBytes();
+        long total = metadata + content;
+        return new CacheManager(MemorySize.ofBytes(total), (double) metadata / total);
     }
 
     @Override
@@ -160,7 +164,7 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
                 keySerializer,
                 fileReader,
                 sharedCache == null
-                        ? BlockCache.forReader(cacheManager.get())
+                        ? BlockCache.forReader(localCache.get())
                         : BlockCache.forCatalog(sharedCache.metadata(), sharedCache.content()),
                 fallbackScanMaxSize,
                 totalRowCount,

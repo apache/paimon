@@ -142,9 +142,16 @@ public class BTreeSharedCacheTest {
 
     @Test
     public void testScansWithoutSharedCacheReloadTheFile() throws Exception {
-        assertThat(scanEqual(500, null)).isEqualTo(1);
-        assertThat(scanEqual(500, null)).isEqualTo(1);
+        BTreeGlobalIndexer indexer =
+                new BTreeGlobalIndexer(Collections.singletonList(FIELD), new Options());
+        assertThat(scanEqual(indexer, 500, null)).isOne();
+        assertThat(scanEqual(500, null)).isOne();
         assertThat(opened).hasValue(2);
+
+        // Reusing the same indexer must not mask a missing file after its reader closed.
+        java.nio.file.Files.delete(java.nio.file.Paths.get(meta.filePath().toUri()));
+        assertThatThrownBy(() -> scanEqual(indexer, 500, null))
+                .hasRootCauseInstanceOf(IOException.class);
     }
 
     @Test
@@ -262,6 +269,12 @@ public class BTreeSharedCacheTest {
     private long scanEqual(int key, @Nullable GlobalIndexCache sharedCache) throws Exception {
         BTreeGlobalIndexer indexer =
                 new BTreeGlobalIndexer(Collections.singletonList(FIELD), new Options());
+        return scanEqual(indexer, key, sharedCache);
+    }
+
+    private long scanEqual(
+            BTreeGlobalIndexer indexer, int key, @Nullable GlobalIndexCache sharedCache)
+            throws Exception {
         try (GlobalIndexReader reader =
                 indexer.createReader(
                         fileReader,

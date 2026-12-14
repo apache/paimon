@@ -141,7 +141,6 @@ public abstract class AbstractIndexReaderTest {
                 };
         fileReader = meta -> fileIO.newInputStream(meta.filePath());
         options = new Options();
-        options.set(BTreeIndexOptions.BTREE_INDEX_CACHE_SIZE, MemorySize.ofMebiBytes(8));
         globalIndexer =
                 new BTreeGlobalIndexer(
                         Collections.singletonList(new DataField(1, "testField", dataType)),
