@@ -25,6 +25,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.TestAppendFileStore;
 import org.apache.paimon.TestFileStore;
 import org.apache.paimon.TestKeyValueGenerator;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.catalog.RenamingSnapshotCommit;
 import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.data.BinaryRow;
@@ -49,14 +50,18 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
+import org.apache.paimon.metrics.Gauge;
+import org.apache.paimon.metrics.TestMetricRegistry;
 import org.apache.paimon.operation.commit.CommitChanges;
 import org.apache.paimon.operation.commit.ConflictDetection;
 import org.apache.paimon.operation.commit.ManifestEntryChanges;
 import org.apache.paimon.operation.commit.RetryCommitResult;
+import org.apache.paimon.operation.metrics.CommitMetrics;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.stats.ColStats;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.stats.StatsFileHandler;
@@ -139,6 +144,57 @@ import static org.mockito.Mockito.withSettings;
 public class FileStoreCommitTest extends FileStoreCommitTestBase {
 
     private static final Logger LOG = LoggerFactory.getLogger(FileStoreCommitTest.class);
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCommittedSchemaIdMetric(boolean overwrite) throws Exception {
+        TestFileStore store = createStore(false);
+        CommitMetrics metrics =
+                new CommitMetrics(
+                        new TestMetricRegistry(), Identifier.create("myDatabase", "myTable"));
+        Gauge<?> lastCommittedSchemaId =
+                (Gauge<?>)
+                        metrics.getMetricGroup()
+                                .getMetrics()
+                                .get(CommitMetrics.LAST_COMMITTED_SCHEMA_ID);
+        Gauge<?> lastCommittedSnapshotId =
+                (Gauge<?>)
+                        metrics.getMetricGroup()
+                                .getMetrics()
+                                .get(CommitMetrics.LAST_COMMITTED_SNAPSHOT_ID);
+        FileSystemSchemaManager schemaManager =
+                new FileSystemSchemaManager(store.fileIO(), store.options().path());
+
+        try (FileStoreCommitImpl commit = store.newCommit()) {
+            commit.withMetrics(metrics);
+            assertThat(lastCommittedSchemaId.getValue()).isEqualTo(-1L);
+            assertThat(lastCommittedSnapshotId.getValue()).isEqualTo(-1L);
+
+            commit.ignoreEmptyCommit(false);
+            for (long schemaId = 0; schemaId < 2; schemaId++) {
+                ManifestCommittable committable = new ManifestCommittable(schemaId);
+                assertThat(
+                                overwrite
+                                        ? commit.overwritePartition(
+                                                Collections.emptyMap(), committable)
+                                        : commit.commit(committable, false))
+                        .isEqualTo(1);
+                Snapshot snapshot = checkNotNull(store.snapshotManager().latestSnapshot());
+                assertThat(snapshot.schemaId()).isEqualTo(schemaId);
+                assertThat(lastCommittedSchemaId.getValue()).isEqualTo(snapshot.schemaId());
+                assertThat(lastCommittedSnapshotId.getValue()).isEqualTo(snapshot.id());
+
+                schemaManager.commitChanges(
+                        SchemaChange.addColumn("newField" + schemaId, DataTypes.INT()));
+                assertThat(lastCommittedSchemaId.getValue()).isEqualTo(schemaId);
+            }
+
+            commit.ignoreEmptyCommit(true);
+            assertThat(commit.commit(new ManifestCommittable(2), false)).isZero();
+            assertThat(lastCommittedSchemaId.getValue()).isEqualTo(1L);
+            assertThat(lastCommittedSnapshotId.getValue()).isEqualTo(2L);
+        }
+    }
 
     @ParameterizedTest
     @CsvSource({
@@ -2798,6 +2854,9 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
             committable.addProperty("test-property", "kept");
         }
         String commitUser = "retry-false-success";
+        CommitMetrics metrics =
+                new CommitMetrics(
+                        new TestMetricRegistry(), Identifier.create("myDatabase", "myTable"));
         try (FileStoreCommitImpl commit =
                 newCommitWithSnapshotCommit(
                         store,
@@ -2805,6 +2864,7 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
                         new FalseSuccessSnapshotCommit(
                                 new RenamingSnapshotCommit(
                                         store.snapshotManager(), Lock.empty())))) {
+            commit.withMetrics(metrics);
             commit.commit(committable, false, refreshState);
         }
 
@@ -2813,6 +2873,13 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
         assertThat(latestSnapshot.commitUser()).isEqualTo(commitUser);
         assertThat(latestSnapshot.commitIdentifier()).isEqualTo(identifier);
         assertThat(latestSnapshot.refreshState()).isEqualTo(refreshState);
+        assertThat(
+                        ((Gauge<?>)
+                                        metrics.getMetricGroup()
+                                                .getMetrics()
+                                                .get(CommitMetrics.LAST_COMMITTED_SCHEMA_ID))
+                                .getValue())
+                .isEqualTo(latestSnapshot.schemaId());
         if (withRefreshState) {
             assertThat(latestSnapshot.properties())
                     .containsExactlyEntriesOf(Collections.singletonMap("test-property", "kept"));

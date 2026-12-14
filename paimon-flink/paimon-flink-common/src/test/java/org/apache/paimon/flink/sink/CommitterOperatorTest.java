@@ -795,6 +795,7 @@ public class CommitterOperatorTest extends CommitterTestBase {
                         .getOneInputOperator()
                         .getMetricGroup()
                         .addGroup("paimon")
+                        .addGroup("database", table.identifier().getDatabaseName())
                         .addGroup("table", table.name())
                         .addGroup("commit");
         assertThat(TestingMetricUtils.getGauge(commitMetricGroup, "lastTableFilesAdded").getValue())

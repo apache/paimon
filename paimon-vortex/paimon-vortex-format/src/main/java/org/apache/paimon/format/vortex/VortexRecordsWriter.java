@@ -249,8 +249,7 @@ public class VortexRecordsWriter implements BundleFormatWriter {
                 nativeWriter.writeBatch(array.memoryAddress(), schema.memoryAddress());
             } finally {
                 writeNanos += System.nanoTime() - start;
-                // The native writer moves the array and borrows the schema. Release what is
-                // still ours.
+                // Release any export the native writer did not take ownership of.
                 ArrowUtils.releaseCDataIfNeeded(array, schema);
             }
         }

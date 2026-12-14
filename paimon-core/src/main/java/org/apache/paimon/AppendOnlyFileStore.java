@@ -18,6 +18,7 @@
 
 package org.apache.paimon;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
 import org.apache.paimon.format.FileFormatDiscover;
@@ -55,9 +56,16 @@ public class AppendOnlyFileStore extends AbstractFileStore<InternalRow> {
             RowType partitionType,
             RowType bucketKeyType,
             RowType rowType,
-            String tableName,
+            Identifier tableIdentifier,
             CatalogEnvironment catalogEnvironment) {
-        super(fileIO, schemaManager, schema, tableName, options, partitionType, catalogEnvironment);
+        super(
+                fileIO,
+                schemaManager,
+                schema,
+                tableIdentifier,
+                options,
+                partitionType,
+                catalogEnvironment);
         this.bucketKeyType = bucketKeyType;
         this.rowType = rowType;
     }
@@ -119,7 +127,7 @@ public class AppendOnlyFileStore extends AbstractFileStore<InternalRow> {
                     snapshotManager(),
                     newScan(),
                     options,
-                    tableName);
+                    tableIdentifier);
         } else {
             BucketedDvMaintainer.Factory dvMaintainerFactory =
                     options.deletionVectorsEnabled()
@@ -137,7 +145,7 @@ public class AppendOnlyFileStore extends AbstractFileStore<InternalRow> {
                     newScan(),
                     options,
                     dvMaintainerFactory,
-                    tableName,
+                    tableIdentifier,
                     schemaManager);
         }
     }

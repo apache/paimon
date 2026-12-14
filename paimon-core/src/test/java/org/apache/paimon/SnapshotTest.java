@@ -87,12 +87,7 @@ public class SnapshotTest {
         Map<String, Long> sources = new LinkedHashMap<>();
         sources.put("events@main", 7L);
         sources.put("annotations@main", 3_000_000_000L);
-        Snapshot snapshot =
-                snapshotWithRefreshState(
-                        new RefreshState(
-                                sources,
-                                Collections.singletonMap("events@main", "snapshot-uuid"),
-                                Collections.singletonMap("events@main", "12:schema-fingerprint")));
+        Snapshot snapshot = snapshotWithRefreshState(new RefreshState(sources));
         sources.put("events@main", 8L);
 
         assertThat(snapshot.refreshState().sourceSnapshots())
@@ -103,20 +98,7 @@ public class SnapshotTest {
         assertThat(json).contains("\"refreshState\"", "\"sourceSnapshots\"");
         Snapshot restored = Snapshot.fromJson(json);
         assertThat(restored).isEqualTo(snapshot).hasSameHashCodeAs(snapshot);
-        assertThat(restored.refreshState().sourceSnapshotUuids())
-                .containsEntry("events@main", "snapshot-uuid");
-        assertThat(restored.refreshState().sourceSchemaVersions())
-                .containsEntry("events@main", "12:schema-fingerprint");
-
         ObjectNode legacyJson = JsonSerdeUtil.fromJson(json, ObjectNode.class);
-        ObjectNode legacyState = (ObjectNode) legacyJson.get("refreshState");
-        legacyState.remove("sourceSnapshotUuids");
-        legacyState.remove("sourceSchemaVersions");
-        Snapshot idOnly = Snapshot.fromJson(legacyJson.toString());
-        assertThat(idOnly.refreshState().sourceSnapshots())
-                .isEqualTo(snapshot.refreshState().sourceSnapshots());
-        assertThat(idOnly.refreshState().sourceSnapshotUuids()).isEmpty();
-        assertThat(idOnly.refreshState().sourceSchemaVersions()).isEmpty();
         legacyJson.remove("refreshState");
         Snapshot legacy = Snapshot.fromJson(legacyJson.toString());
         assertThat(legacy.refreshState()).isNull();

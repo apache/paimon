@@ -111,19 +111,17 @@ public class LookupChangelogMergeFunctionWrapper<T>
             T lookupResult = lookup.apply(mergeFunction.key());
             if (lookupResult != null) {
                 if (lookupStrategy.deletionVector) {
-                    String fileName;
-                    long rowPosition;
                     if (lookupResult instanceof PositionedKeyValue) {
-                        PositionedKeyValue positionedKeyValue = (PositionedKeyValue) lookupResult;
-                        highLevel = positionedKeyValue.keyValue();
-                        fileName = positionedKeyValue.fileName();
-                        rowPosition = positionedKeyValue.rowPosition();
+                        PositionedKeyValue hit = (PositionedKeyValue) lookupResult;
+                        if (deletionVectorsMaintainer.notifyNewDeletion(
+                                hit.fileName(), hit.rowPosition())) {
+                            highLevel = hit.keyValue();
+                        }
                     } else {
                         FilePosition position = (FilePosition) lookupResult;
-                        fileName = position.fileName();
-                        rowPosition = position.rowPosition();
+                        deletionVectorsMaintainer.notifyNewDeletion(
+                                position.fileName(), position.rowPosition());
                     }
-                    deletionVectorsMaintainer.notifyNewDeletion(fileName, rowPosition);
                 } else {
                     highLevel = (KeyValue) lookupResult;
                 }

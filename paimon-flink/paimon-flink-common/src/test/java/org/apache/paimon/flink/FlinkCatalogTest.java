@@ -21,6 +21,7 @@ package org.apache.paimon.flink;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.TableType;
 import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.catalog.PropertyChange;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.options.Options;
@@ -211,6 +212,19 @@ public class FlinkCatalogTest extends FlinkCatalogTestBase {
 
         // test materialized table exist
         assertThat(catalog.tableExists(tablePath)).isTrue();
+
+        Table backingTable =
+                ((FlinkCatalog) catalog)
+                        .catalog()
+                        .getTable(
+                                Identifier.create(
+                                        tablePath.getDatabaseName(), tablePath.getObjectName()));
+        assertThat(backingTable.options())
+                .containsEntry("materialized-table.interval-freshness", "3")
+                .containsEntry("materialized-table.interval-freshness.time-unit", "MINUTE")
+                .containsEntry("materialized-table.logical-refresh-mode", "AUTOMATIC")
+                .containsEntry("materialized-table.refresh-mode", "CONTINUOUS")
+                .containsEntry("materialized-table.refresh-status", "INITIALIZING");
 
         // test get materialized table
         CatalogBaseTable actualTable = catalog.getTable(tablePath);

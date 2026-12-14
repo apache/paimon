@@ -80,6 +80,14 @@ on the clustering column.
 | `deletion-vectors.enabled` | Must be `true` (not required for `first-row` merge engine) |
 | `merge-engine` | `deduplicate` (default) or `first-row` only |
 
+With deletion vectors enabled, Spark batch snapshot reads can include uncompacted records by
+setting `deletion-vectors.merge-on-read = true`. Each bucket groups level-0 files with clustered
+files whose primary-key ranges may overlap. Clustered files with provably disjoint primary keys
+can be read separately. The merge reader indexes pending records by primary key, spilling to
+local disk when the index reaches `sort-spill-buffer-size`, and streams the clustered files
+with their deletion vectors applied. Spark file-path and row-position metadata are available
+for splits that can be read directly.
+
 ## When to Use
 
 PK Clustering Override is beneficial when:

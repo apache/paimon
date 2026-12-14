@@ -21,57 +21,29 @@ package org.apache.paimon;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonInclude;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
-
-import javax.annotation.Nullable;
 
 import java.io.Serializable;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Objects;
 
-/** Source snapshots and read schemas applied by a materialized table refresh. */
+/** Source progress published by a materialized table refresh. */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public final class RefreshState implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
     private final Map<String, Long> sourceSnapshots;
-    private final Map<String, String> sourceSnapshotUuids;
-    private final Map<String, String> sourceSchemaVersions;
-
-    public RefreshState(Map<String, Long> sourceSnapshots) {
-        this(sourceSnapshots, null, null);
-    }
 
     @JsonCreator
-    public RefreshState(
-            @JsonProperty("sourceSnapshots") Map<String, Long> sourceSnapshots,
-            @JsonProperty("sourceSnapshotUuids") @Nullable Map<String, String> sourceSnapshotUuids,
-            @JsonProperty("sourceSchemaVersions") @Nullable
-                    Map<String, String> sourceSchemaVersions) {
+    public RefreshState(@JsonProperty("sourceSnapshots") Map<String, Long> sourceSnapshots) {
         this.sourceSnapshots = Collections.unmodifiableMap(new LinkedHashMap<>(sourceSnapshots));
-        this.sourceSnapshotUuids = copyOptionalMap(sourceSnapshotUuids);
-        this.sourceSchemaVersions = copyOptionalMap(sourceSchemaVersions);
     }
 
     @JsonGetter("sourceSnapshots")
     public Map<String, Long> sourceSnapshots() {
         return sourceSnapshots;
-    }
-
-    @JsonGetter("sourceSnapshotUuids")
-    @JsonInclude(JsonInclude.Include.NON_EMPTY)
-    public Map<String, String> sourceSnapshotUuids() {
-        return sourceSnapshotUuids == null ? Collections.emptyMap() : sourceSnapshotUuids;
-    }
-
-    @JsonGetter("sourceSchemaVersions")
-    @JsonInclude(JsonInclude.Include.NON_EMPTY)
-    public Map<String, String> sourceSchemaVersions() {
-        return sourceSchemaVersions == null ? Collections.emptyMap() : sourceSchemaVersions;
     }
 
     @Override
@@ -80,19 +52,11 @@ public final class RefreshState implements Serializable {
             return false;
         }
         RefreshState that = (RefreshState) other;
-        return sourceSnapshots.equals(that.sourceSnapshots)
-                && sourceSnapshotUuids().equals(that.sourceSnapshotUuids())
-                && sourceSchemaVersions().equals(that.sourceSchemaVersions());
+        return sourceSnapshots.equals(that.sourceSnapshots);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(sourceSnapshots, sourceSnapshotUuids(), sourceSchemaVersions());
-    }
-
-    private static <T> Map<String, T> copyOptionalMap(@Nullable Map<String, T> values) {
-        return values == null || values.isEmpty()
-                ? Collections.emptyMap()
-                : Collections.unmodifiableMap(new LinkedHashMap<>(values));
+        return sourceSnapshots.hashCode();
     }
 }

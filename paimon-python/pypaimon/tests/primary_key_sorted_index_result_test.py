@@ -42,6 +42,7 @@ class PrimaryKeySortedIndexResultTest(unittest.TestCase):
         self.assertEqual(7, result.snapshot_id)
         self.assertEqual(1, len(result.splits))
         self.assertIsInstance(result.splits[0], IndexedSplit)
+        self.assertFalse(result.splits[0].data_split().raw_convertible)
         self.assertEqual([Range(1, 2), Range(5, 5)], result.splits[0].row_ranges())
 
     def test_invalid_position_falls_back_to_raw_file_split(self):
@@ -57,6 +58,22 @@ class PrimaryKeySortedIndexResultTest(unittest.TestCase):
 
         self.assertIsInstance(result.splits[0], DataSplit)
         self.assertNotIsInstance(result.splits[0], IndexedSplit)
+        self.assertTrue(result.splits[0].raw_convertible)
+
+    def test_uncovered_file_falls_back_to_raw_convertible_split(self):
+        data_file = SimpleNamespace(file_name="data.parquet", row_count=10,
+                                    file_size=1, file_path=None)
+        source = DataSplit([data_file], GenericRow([], []), 0, raw_convertible=True)
+        file_plan = SimpleNamespace(source_split=source, file_index=0, data_file=data_file)
+        evaluated = SimpleNamespace(file=file_plan, result=None)
+
+        result = PrimaryKeySortedIndexResult(
+            SimpleNamespace(snapshot_id=7, files=[evaluated]))
+
+        self.assertEqual(1, len(result.splits))
+        self.assertIsInstance(result.splits[0], DataSplit)
+        self.assertNotIsInstance(result.splits[0], IndexedSplit)
+        self.assertTrue(result.splits[0].raw_convertible)
 
 
 if __name__ == "__main__":

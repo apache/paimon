@@ -645,8 +645,9 @@ public class LocalKvDb implements Closeable {
      *
      * <p>The iterator merges the MemTable and all overlapping SST files in key order. For duplicate
      * keys, the newest source wins and tombstones suppress older values. The iterator must be
-     * closed before modifying or closing the database. Closing releases the levels read lock so a
-     * concurrent compaction can publish its result.
+     * closed before modifying or closing the database. With asynchronous compaction, the iterator
+     * holds the levels read lock and must be closed on the thread that opened it. With synchronous
+     * compaction, callers can hand the iterator to another thread using external synchronization.
      */
     public RangeIterator rangeIterator(byte[] fromInclusive, @Nullable byte[] toExclusive)
             throws IOException {
@@ -665,6 +666,10 @@ public class LocalKvDb implements Closeable {
         LsmLevels.RangeSnapshot snapshot = levels.openRangeSnapshot(from, to, keyComparator);
         try {
             RangeIterator iterator = new RangeIterator(snapshot, memoryEntries, fromInclusive, to);
+            if (compaction instanceof SyncLsmCompactor) {
+                // Foreground writes already require all range iterators to be closed.
+                snapshot.close();
+            }
             openRangeIterators++;
             return iterator;
         } catch (IOException | RuntimeException e) {
@@ -729,6 +734,15 @@ public class LocalKvDb implements Closeable {
 
     @Override
     public void close() throws IOException {
+        close(true);
+    }
+
+    /** Closes the database and discards writes still buffered in memory. */
+    public void closeWithoutFlushing() throws IOException {
+        close(false);
+    }
+
+    private void close(boolean flushOnClose) throws IOException {
         if (closed) {
             return;
         }
@@ -745,11 +759,16 @@ public class LocalKvDb implements Closeable {
             failure = e;
         }
         try {
-            if (!memTable.isEmpty()) {
+            if (!flushOnClose) {
+                memTable.clear();
+                memTableSize = 0;
+            } else if (!memTable.isEmpty()) {
                 flushMemTable();
             }
             if (failure == null) {
-                compaction.scheduleIfNeeded();
+                if (flushOnClose) {
+                    compaction.scheduleIfNeeded();
+                }
                 compaction.await();
             }
         } catch (IOException e) {

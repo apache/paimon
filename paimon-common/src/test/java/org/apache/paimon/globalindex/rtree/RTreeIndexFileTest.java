@@ -63,7 +63,7 @@ class RTreeIndexFileTest {
                                             Collections.singletonList(new Range(0, 1)),
                                             executor))
                     .isInstanceOf(IllegalArgumentException.class)
-                    .hasRootCauseMessage("Invalid R-tree header counts or row range.");
+                    .hasRootCauseMessage("Invalid R-tree footer counts or row range.");
         } finally {
             executor.shutdownNow();
         }
@@ -76,20 +76,72 @@ class RTreeIndexFileTest {
                     {1, 0, 0},
                     {1, Long.MAX_VALUE - 1, Long.MAX_VALUE - 1},
                     {2, 0, Long.MAX_VALUE - 1},
-                    {3, Long.MAX_VALUE - 3, Long.MAX_VALUE - 1}
+                    {3, Long.MAX_VALUE - 3, Long.MAX_VALUE - 1},
+                    {Long.MAX_VALUE, 0, Long.MAX_VALUE - 1}
                 }) {
             RTreeIndexFile.Metadata meta =
                     RTreeIndexFile.Metadata.read(
-                            file((int) source[0], source[1], source[2]), Long.MAX_VALUE);
-            assertThat(meta.rowCount()).isEqualTo((int) source[0]);
+                            file(source[0], source[1], source[2]), Long.MAX_VALUE);
+            assertThat(meta.rowCount()).isEqualTo(source[0]);
             assertThat(meta.firstRow).isEqualTo(source[1]);
             assertThat(meta.lastRow).isEqualTo(source[2]);
         }
     }
 
-    private static GlobalIndexIOMeta file(int rows, long firstRow, long lastRow) {
+    @Test
+    void testRoundTripRowAndPageCountsBeyondIntegerRange() {
+        long rows = (1L << 32) - 1;
+        RTreeIndexFile.Metadata footer =
+                new RTreeIndexFile.Metadata(
+                        2, rows, 0, rows, 0, rows - 1, BoundingBox.of(0, 0, 1, 1), 0, 32);
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(
+                        new Path("rtree.index"), footer.fileSize(), rows, footer.bytes);
+
+        RTreeIndexFile.Metadata actual = RTreeIndexFile.Metadata.read(file, rows);
+        assertThat(actual.rowCount()).isEqualTo(rows);
+        assertThat(actual.pages).isEqualTo(rows);
+        assertThat(actual.levelCounts[0]).isEqualTo(1L << 31);
+        assertThat(actual.rowsOffset()).isEqualTo(92L * rows);
+    }
+
+    @Test
+    void testRejectsRowCountOverflow() {
+        RTreeIndexFile.Metadata footer =
+                new RTreeIndexFile.Metadata(
+                        2,
+                        0,
+                        Long.MAX_VALUE,
+                        1,
+                        0,
+                        Long.MAX_VALUE - 1,
+                        BoundingBox.empty(),
+                        32,
+                        32);
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(new Path("rtree.index"), footer.fileSize(), footer.bytes);
+
+        assertThatThrownBy(() -> RTreeIndexFile.Metadata.read(file, Long.MAX_VALUE))
+                .hasRootCauseMessage("Invalid R-tree footer counts or row range.");
+    }
+
+    @Test
+    void testRejectsFileSizeOverflow() {
+        long rows = Long.MAX_VALUE;
+        RTreeIndexFile.Metadata footer =
+                new RTreeIndexFile.Metadata(
+                        2, rows, 0, rows, 0, rows - 1, BoundingBox.of(0, 0, 1, 1), 0, 32);
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(new Path("rtree.index"), Long.MAX_VALUE, rows, footer.bytes);
+
+        assertThatThrownBy(() -> RTreeIndexFile.Metadata.read(file, rows))
+                .hasRootCauseMessage("R-tree file size exceeds the signed 64-bit range.");
+    }
+
+    private static GlobalIndexIOMeta file(long rows, long firstRow, long lastRow) {
         RTreeIndexFile.Metadata meta =
-                new RTreeIndexFile.Metadata(2, 0, rows, 0, firstRow, lastRow, BoundingBox.empty());
+                new RTreeIndexFile.Metadata(
+                        2, 0, rows, 0, firstRow, lastRow, BoundingBox.empty(), 32, 0);
         return new GlobalIndexIOMeta(new Path("rtree.index"), meta.fileSize(), rows, meta.bytes);
     }
 }
