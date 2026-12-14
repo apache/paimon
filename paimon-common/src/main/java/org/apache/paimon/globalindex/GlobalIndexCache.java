@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.globalindex.rtree.RTreePageLoads;
 import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.utils.LazyField;
 
@@ -34,6 +35,7 @@ public final class GlobalIndexCache {
     private final FileReadCache content;
     private final LazyField<Interner<FileReadCache.Key<?>>> fmPageLocks =
             new LazyField<>(Interners::newWeakInterner);
+    private final LazyField<RTreePageLoads> rtreePageLoads = new LazyField<>(RTreePageLoads::new);
 
     /** Use the catalog defaults for an indexer without a shared catalog cache. */
     public GlobalIndexCache() {
@@ -53,6 +55,11 @@ public final class GlobalIndexCache {
 
     public FileReadCache content() {
         return content;
+    }
+
+    /** Share outstanding R-tree reads within this cache only. */
+    public RTreePageLoads rtreePageLoads() {
+        return rtreePageLoads.get();
     }
 
     /** Coordinate demand reads across scans, even when they have separate FM directories. */

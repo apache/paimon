@@ -158,7 +158,7 @@ public class CatalogOptions {
                     .defaultValue(MemorySize.ofMebiBytes(32))
                     .withDescription(
                             "Maximum memory per catalog for global index footers and directories, "
-                                    + "including FM partition metadata. Set to 0 to disable.");
+                                    + "including FM partition metadata and R-tree branch pages. Set to 0 to disable.");
 
     public static final ConfigOption<MemorySize> CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE =
             key("cache.global-index-content.max-size")
@@ -166,7 +166,8 @@ public class CatalogOptions {
                     .defaultValue(MemorySize.ofMebiBytes(128))
                     .withDescription(
                             "Maximum memory per catalog for decoded BTree and FM blocks, bitmap "
-                                    + "and multivalue dictionaries and Roaring bitmaps. Set to 0 "
+                                    + "and multivalue dictionaries and Roaring bitmaps, and R-tree leaf pages "
+                                    + "and row-ID bitmaps. Set to 0 "
                                     + "to disable. FM suffix location requires a content cache.");
 
     public static final ConfigOption<Boolean> CASE_SENSITIVE =

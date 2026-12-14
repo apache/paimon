@@ -25,8 +25,12 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.VectoredReadable;
+import org.apache.paimon.fs.cache.CachingSeekableInputStream;
+import org.apache.paimon.fs.cache.LocalDiskCacheManager;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.geo.BoundingBox;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -52,6 +56,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+import org.apache.paimon.utils.SemaphoredDelegatingExecutor;
 
 import org.apache.paimon.shade.guava30.com.google.common.io.Resources;
 
@@ -59,11 +64,19 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedByInterruptException;
+import java.nio.channels.ClosedChannelException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -75,6 +88,7 @@ import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -458,11 +472,46 @@ class RTreeGlobalIndexTest {
                         indexer.createReader(traced, files, 3, null, newDirectExecutorService())) {
             assertRows(first.visitBBoxIntersects(ref, 0, 0, 0, 0), Collections.singletonList(0L));
             assertRows(second.visitBBoxIntersects(ref, 0, 0, 0, 0), Collections.singletonList(0L));
-            assertThat(streams).hasSize(2);
+            assertThat(streams).hasSize(1);
             assertThat(streams.get(0).reads).hasValue(3);
-            assertThat(streams.get(1).reads).hasValue(0);
         }
         assertThat(streams).allMatch(stream -> stream.closed);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"4096,4096,0", "4096,0,3", "0,4096,2", "0,0,5", "128,128,5"})
+    void testCatalogCacheAcrossIndexers(int metadataBytes, int contentBytes, int secondReads)
+            throws Exception {
+        RTreeGlobalIndexer indexer = indexer(2, 32);
+        List<GlobalIndexIOMeta> files =
+                write(indexer, Arrays.asList(point(0, 0), point(1, 1), point(2, 2), null));
+        byte[] bytes = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
+        GlobalIndexCache cache = new GlobalIndexCache(metadataBytes, contentBytes);
+        for (int i = 0; i < 3; i++) {
+            // A second indexer can reuse the first one's blocks, but a second catalog cannot.
+            RTreeGlobalIndexer scanner = i == 1 ? indexer(2, 32) : indexer;
+            GlobalIndexCache catalog = i == 2 ? new GlobalIndexCache() : cache;
+            MemoryInput stream = new MemoryInput(bytes);
+            try (GlobalIndexReader reader =
+                    scanner.createReader(
+                            ignored -> stream,
+                            files,
+                            4,
+                            null,
+                            newDirectExecutorService(),
+                            catalog)) {
+                assertRows(
+                        reader.visitBBoxIntersects(ref, 0, 0, 0, 0), Collections.singletonList(0L));
+                assertRows(reader.visitIsNull(ref), Collections.singletonList(3L));
+                assertRows(reader.visitIsNotNull(ref), Arrays.asList(0L, 1L, 2L));
+            }
+            // Footer and root go to metadata. One leaf and two bitmaps go to content.
+            int expected = i == 1 ? secondReads : 5;
+            assertThat(stream.reads).hasValue(expected);
+            assertThat(stream.closed).isEqualTo(expected != 0);
+        }
+        assertThat(cache.metadata().retainedBytes()).isLessThanOrEqualTo(metadataBytes);
+        assertThat(cache.content().retainedBytes()).isLessThanOrEqualTo(contentBytes);
     }
 
     @Test
@@ -648,9 +697,102 @@ class RTreeGlobalIndexTest {
         try (GlobalIndexReader reader =
                 indexer.createReader(retrying, files, 2, null, newDirectExecutorService())) {
             assertThatThrownBy(() -> reader.visitIsNull(ref).join())
-                    .hasRootCauseMessage("R-tree file footer disagrees with container metadata.");
+                    .hasRootCauseMessage("R-tree checksum mismatch.");
             assertThat(corrupt.closed).isTrue();
             assertRows(reader.visitIsNull(ref), Collections.singletonList(1L));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"manifest", "footer", "wrapped", "leaf", "waiter"})
+    void testIndependentReadersOnColdCatalogLoad(String scenario) throws Exception {
+        RTreeGlobalIndexer indexer = indexer(2, 32);
+        List<GlobalIndexIOMeta> files = write(indexer, Collections.singletonList(point(1, 1)));
+        GlobalIndexIOMeta file = files.get(0);
+        boolean leaf = scenario.equals("leaf");
+        boolean mismatch = scenario.equals("manifest");
+        boolean cancelWaiter = scenario.equals("waiter");
+        GlobalIndexIOMeta first =
+                mismatch
+                        ? new GlobalIndexIOMeta(
+                                file.filePath(),
+                                file.fileSize(),
+                                write(indexer, Collections.singletonList(point(2, 2)))
+                                        .get(0)
+                                        .metadata())
+                        : file;
+        byte[] data = Files.readAllBytes(java.nio.file.Paths.get(file.filePath().toUri()));
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        class BlockedInput extends MemoryInput implements VectoredReadable {
+            BlockedInput() {
+                super(data);
+            }
+
+            @Override
+            public int pread(long position, byte[] target, int offset, int length)
+                    throws IOException {
+                if ((position == 0) == leaf) {
+                    reading.countDown();
+                    assertThat(awaitUninterruptibly(release, 10, TimeUnit.SECONDS)).isTrue();
+                    if (leaf) {
+                        throw new IOException("Stream aborted");
+                    }
+                    if (scenario.equals("wrapped")) {
+                        throw new UncheckedIOException(new IOException("Stream aborted"));
+                    }
+                    if (!mismatch && !cancelWaiter) {
+                        throw new InterruptedIOException("Request cancelled");
+                    }
+                }
+                System.arraycopy(data, (int) position, target, offset, length);
+                return length;
+            }
+        }
+
+        GlobalIndexCache catalog = new GlobalIndexCache();
+        ExecutorService owner = Executors.newSingleThreadExecutor();
+        ExecutorService waiter = Executors.newSingleThreadExecutor();
+        MemoryInput other = new MemoryInput(data);
+        try (GlobalIndexReader left =
+                        indexer.createReader(
+                                ignored -> new BlockedInput(),
+                                Collections.singletonList(first),
+                                1,
+                                null,
+                                owner,
+                                catalog);
+                GlobalIndexReader right =
+                        indexer(2, 32)
+                                .createReader(ignored -> other, files, 1, null, waiter, catalog)) {
+            CompletableFuture<Optional<GlobalIndexResult>> a =
+                    left.visitBBoxIntersects(ref, 0, 0, 3, 3);
+            CompletableFuture<Optional<GlobalIndexResult>> b;
+            try {
+                assertThat(reading.await(10, TimeUnit.SECONDS)).isTrue();
+                b = right.visitBBoxIntersects(ref, 0, 0, 3, 3);
+                assertThatThrownBy(() -> b.get(100, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(TimeoutException.class);
+                if (cancelWaiter) {
+                    waiter.shutdownNow();
+                    assertThatThrownBy(() -> b.get(5, TimeUnit.SECONDS))
+                            .hasRootCauseInstanceOf(InterruptedIOException.class);
+                }
+            } finally {
+                release.countDown();
+            }
+            if (cancelWaiter) {
+                assertRows(a, Collections.singletonList(0L));
+                assertThat(other.reads).hasValue(0);
+            } else {
+                assertThatThrownBy(() -> a.get(5, TimeUnit.SECONDS))
+                        .hasRootCauseInstanceOf(IOException.class);
+                assertRows(b, Collections.singletonList(0L));
+                assertThat(other.reads).hasValue(mismatch || leaf ? 1 : 2);
+            }
+        } finally {
+            owner.shutdownNow();
+            waiter.shutdownNow();
         }
     }
 
@@ -666,18 +808,17 @@ class RTreeGlobalIndexTest {
         GlobalIndexIOMeta other = write(indexer, Collections.singletonList(point(2, 2))).get(0);
         GlobalIndexIOMeta mismatch =
                 new GlobalIndexIOMeta(file.filePath(), file.fileSize(), other.metadata());
-        MemoryInput stream = new MemoryInput(new byte[0]);
         try (GlobalIndexReader reader =
                 indexer.createReader(
-                        ignored -> stream,
+                        ignored -> {
+                            throw new AssertionError("Cached footer should not open the file.");
+                        },
                         Collections.singletonList(mismatch),
                         1,
                         null,
                         newDirectExecutorService())) {
             assertThatThrownBy(() -> reader.visitIsNotNull(ref).join())
                     .hasRootCauseMessage("R-tree file footer disagrees with container metadata.");
-            assertThat(stream.reads).hasValue(0);
-            assertThat(stream.closed).isTrue();
         }
     }
 
@@ -1188,13 +1329,833 @@ class RTreeGlobalIndexTest {
         }
     }
 
+    private List<GlobalIndexIOMeta> writePointFiles(
+            RTreeGlobalIndexer indexer, int fileCount, int rowsPerFile) throws IOException {
+        List<GlobalIndexIOMeta> files = new ArrayList<>();
+        for (int f = 0; f < fileCount; f++) {
+            try (RTreeIndexWriter writer = indexer.createWriter(output)) {
+                for (int i = 0; i < rowsPerFile; i++) {
+                    writer.write(BoundingBox.of(i, 0, i, 0), (long) f * rowsPerFile + i);
+                }
+                files.addAll(metas(writer.finish()));
+            }
+        }
+        return files;
+    }
+
+    @Test
+    void testAtMost64AdjacentLeavesPerRead() throws Exception {
+        int rows = 65 * 65;
+        int pageBytes = RTreeIndexFile.pageBytes(65);
+        RTreeGlobalIndexer indexer = indexer(65, 0);
+        List<GlobalIndexIOMeta> files = writePointFiles(indexer, 1, rows);
+        byte[] data = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
+        List<Integer> lengths = new ArrayList<>();
+        class Positioned extends MemoryInput implements VectoredReadable {
+            Positioned() {
+                super(data);
+            }
+
+            @Override
+            public int pread(long position, byte[] target, int offset, int length) {
+                if (position < 65L * pageBytes) {
+                    lengths.add(length);
+                }
+                System.arraycopy(data, (int) position, target, offset, length);
+                return length;
+            }
+        }
+
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        ignored -> new Positioned(),
+                        files,
+                        rows,
+                        null,
+                        newDirectExecutorService())) {
+            assertThat(
+                            reader.visitBBoxIntersects(ref, 0, 0, rows, 0)
+                                    .join()
+                                    .get()
+                                    .results()
+                                    .getLongCardinality())
+                    .isEqualTo(rows);
+            assertThat(lengths).containsExactly(64 * pageBytes, pageBytes);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1024, 768, 256, 32})
+    void testBoundConcurrentLeafBuffers(int blockKiB) throws Exception {
+        int fileCount = 4;
+        int rows = 24 * 1638;
+        RTreeGlobalIndexer indexer = indexer(1638, 0);
+        List<GlobalIndexIOMeta> files = writePointFiles(indexer, fileCount, rows);
+        int window = 512 << 10;
+        int blockBytes = blockKiB << 10;
+        int pageBytes = RTreeIndexFile.pageBytes(1638);
+        LocalDiskCacheManager disk =
+                new LocalDiskCacheManager(directory.toString(), Long.MAX_VALUE, blockBytes);
+        CountDownLatch reading = new CountDownLatch(fileCount);
+        AtomicInteger allocated = new AtomicInteger();
+        GlobalIndexFileReader source =
+                file ->
+                        new CachingSeekableInputStream(io, file.filePath(), disk) {
+                            @Override
+                            public int pread(long pos, byte[] target, int off, int len)
+                                    throws IOException {
+                                if (pos == 0) {
+                                    allocated.addAndGet(target.length);
+                                    reading.countDown();
+                                    assertThat(awaitUninterruptibly(reading, 10, TimeUnit.SECONDS))
+                                            .isTrue();
+                                }
+                                assertThat(target.length).isLessThanOrEqualTo(window);
+                                if (len > pageBytes) {
+                                    assertThat((pos + len - 1) / window).isEqualTo(pos / window);
+                                    assertThat((pos + len - 1) / blockBytes)
+                                            .isEqualTo(pos / blockBytes);
+                                }
+                                return super.pread(pos, target, off, len);
+                            }
+                        };
+        ExecutorService executor = Executors.newFixedThreadPool(fileCount);
+        try (GlobalIndexReader reader =
+                indexer.createReader(source, files, (long) rows * fileCount, null, executor)) {
+            assertThat(
+                            reader.visitBBoxIntersects(ref, 0, 0, rows, 0)
+                                    .get(15, TimeUnit.SECONDS)
+                                    .get()
+                                    .results()
+                                    .toRangeList())
+                    .containsExactly(new Range(0, (long) rows * fileCount - 1));
+            // Fill the first batch in each file, even when the page cache is disabled.
+            int pages = Math.max(1, Math.min(window, blockBytes) / pageBytes);
+            assertThat(allocated.get()).isEqualTo(fileCount * pages * pageBytes);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "1638, 0, 1024",
+        "1638, 1, 1024",
+        "1638, 15, 1024",
+        "1639, 1, 1024",
+        "2000, 3, 1024",
+        "1638, 0, 256",
+        "1638, 9, 768",
+        "1638, 17, 384",
+        "1638, 0, 100"
+    })
+    void testPointDoesNotWaitForNextDiskBlock(int entries, int firstLeaf, int blockKiB)
+            throws Exception {
+        int blockBytes = blockKiB << 10;
+        int pageBytes = RTreeIndexFile.pageBytes(entries);
+        int firstBlock = firstLeaf * pageBytes / blockBytes;
+        // The point lookup needs only one block, even when the next leaf straddles two.
+        assertThat(((firstLeaf + 1) * pageBytes - 1) / blockBytes).isEqualTo(firstBlock);
+        int rows = 40 * entries;
+        int first = firstLeaf * entries;
+        RTreeGlobalIndexer indexer = indexer(entries, 64);
+        List<GlobalIndexIOMeta> files = writePointFiles(indexer, 1, rows);
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        LocalDiskCacheManager disk =
+                new LocalDiskCacheManager(directory.toString(), Long.MAX_VALUE, blockBytes) {
+                    @Override
+                    public byte[] getBlock(String path, int block) {
+                        if (block == firstBlock + 1) {
+                            reading.countDown();
+                            assertThat(awaitUninterruptibly(release, 10, TimeUnit.SECONDS))
+                                    .isTrue();
+                        }
+                        return super.getBlock(path, block);
+                    }
+                };
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        file -> new CachingSeekableInputStream(io, file.filePath(), disk),
+                        files,
+                        rows,
+                        null,
+                        executor)) {
+            CompletableFuture<Optional<GlobalIndexResult>> scan =
+                    reader.visitBBoxIntersects(ref, first, 0, rows, 0);
+            try {
+                assertThat(reading.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(
+                                reader.visitBBoxIntersects(ref, first, 0, first, 0)
+                                        .get(3, TimeUnit.SECONDS)
+                                        .get()
+                                        .results()
+                                        .toRangeList())
+                        .containsExactly(new Range(first, first));
+                assertThat(scan).isNotDone();
+            } finally {
+                release.countDown();
+            }
+            assertThat(scan.get(10, TimeUnit.SECONDS).get().results().toRangeList())
+                    .containsExactly(new Range(first, rows - 1));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 100})
+    void testBatchOnlyAdjacentMissingLeaves(int cachePages) throws Exception {
+        int bytes = RTreeIndexFile.pageBytes(4);
+        RTreeGlobalIndexer indexer = indexer(4, cachePages);
+        List<GlobalIndexIOMeta> files;
+        try (RTreeIndexWriter writer = indexer.createWriter(output)) {
+            for (int i = 0; i < 15; i++) {
+                writer.write(BoundingBox.of(i, 0, i, 0), i);
+            }
+            files = metas(writer.finish());
+        }
+        byte[] data = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
+        List<Long> positions = new ArrayList<>();
+        List<Integer> lengths = new ArrayList<>();
+        class Positioned extends MemoryInput implements VectoredReadable {
+            Positioned() {
+                super(data);
+            }
+
+            @Override
+            public int batchSizeForVectorReads() {
+                return 2 * RTreeIndexFile.pageBytes(4);
+            }
+
+            @Override
+            public int pread(long position, byte[] target, int offset, int length) {
+                if (position < 4L * RTreeIndexFile.pageBytes(4)) {
+                    positions.add(position);
+                    lengths.add(length);
+                }
+                System.arraycopy(data, (int) position, target, offset, length);
+                return length;
+            }
+        }
+
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        ignored -> new Positioned(),
+                        files,
+                        15,
+                        Collections.singletonList(new Range(3, 14)),
+                        newDirectExecutorService())) {
+            assertRows(reader.visitBBoxIntersects(ref, 5, 0, 6, 0), Arrays.asList(5L, 6L));
+            assertRows(
+                    reader.visitBBoxIntersects(ref, 0, 0, 14, 0),
+                    Arrays.asList(3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L, 12L, 13L, 14L));
+            assertThat(positions).containsExactly((long) bytes, 0L, 2L * bytes);
+            assertThat(lengths)
+                    .containsExactly(bytes, cachePages == 0 ? 2 * bytes : bytes, 2 * bytes);
+        }
+
+        // A reader close keeps the verified pages in the indexer's cache. Use a fresh
+        // indexer so the corrupt second page is read and fails the range.
+        data[bytes + 8] ^= 1;
+        try (GlobalIndexReader reader =
+                indexer(4, cachePages)
+                        .createReader(
+                                ignored -> new Positioned(),
+                                files,
+                                15,
+                                null,
+                                newDirectExecutorService())) {
+            assertThatThrownBy(() -> reader.visitBBoxIntersects(ref, 0, 0, 14, 0).join())
+                    .hasRootCauseMessage("R-tree checksum mismatch.");
+            assertRows(reader.visitBBoxIntersects(ref, 0, 0, 3, 0), Arrays.asList(0L, 1L, 2L, 3L));
+            data[bytes + 8] ^= 1;
+            assertRows(reader.visitBBoxIntersects(ref, 7, 0, 8, 0), Arrays.asList(7L, 8L));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 100})
+    void testInvalidLeafWithValidChecksum(int cachePages) throws Exception {
+        List<GlobalIndexIOMeta> files =
+                write(indexer(4, cachePages), Arrays.asList(point(0, 0), point(1, 1)));
+        byte[] data = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
+        byte[] page = Arrays.copyOf(data, RTreeIndexFile.pageBytes(4));
+        for (int offset : new int[] {0, 4, 8, 24, 40}) {
+            System.arraycopy(data, 0, page, 0, page.length);
+            ByteBuffer buffer = ByteBuffer.wrap(page);
+            if (offset == 0) {
+                buffer.putInt(0, 5);
+            } else if (offset == 4) {
+                buffer.putInt(4, 1);
+            } else if (offset == 40) {
+                buffer.putLong(40, 2);
+            } else {
+                buffer.putDouble(offset, offset == 8 ? Double.NaN : -1);
+            }
+            RTreeIndexFile.checksum(page);
+            byte[] invalid = data.clone();
+            System.arraycopy(page, 0, invalid, 0, page.length);
+            // Each variant must load its own bytes even when the checksum is valid.
+            try (GlobalIndexReader reader =
+                    indexer(4, cachePages)
+                            .createReader(
+                                    ignored -> new MemoryInput(invalid),
+                                    files,
+                                    2,
+                                    null,
+                                    newDirectExecutorService())) {
+                assertThatThrownBy(() -> reader.visitBBoxIntersects(ref, 1, 1, 1, 1).join())
+                        .hasRootCauseInstanceOf(IOException.class);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testConcurrentBatchAndSinglePageShareLoads(boolean singlePage) throws Exception {
+        checkConcurrentPageReads(singlePage, false);
+    }
+
+    @Test
+    void testFailedBatchDoesNotFailReaderOfHealthyPage() throws Exception {
+        checkConcurrentPageReads(true, true);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPageLoadCancellationDoesNotCancelWaiters(boolean batch) throws Exception {
+        checkSerialPageLoad(
+                batch,
+                batch ? new ClosedByInterruptException() : new ClosedChannelException(),
+                false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testInterruptedRequestDoesNotCancelWaiters(boolean interrupted) throws Exception {
+        // I/O clients may consume the interrupt before throwing an exception without a cause.
+        checkSerialPageLoad(
+                false, new InterruptedIOException("Request aborted") {}, false, interrupted);
+    }
+
+    @Test
+    void testInterruptStopsSparseSinglePageReads() throws Exception {
+        RTreeGlobalIndexer indexer = indexer(8, 100);
+        List<GlobalIndexIOMeta> files = alternatingLeaves(indexer);
+        byte[] data = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
+        AtomicInteger leaves = new AtomicInteger();
+        class InterruptingInput extends MemoryInput implements VectoredReadable {
+            InterruptingInput() {
+                super(data);
+            }
+
+            @Override
+            public int pread(long position, byte[] target, int offset, int length) {
+                System.arraycopy(data, (int) position, target, offset, length);
+                if (position < 6L * RTreeIndexFile.pageBytes(8)) {
+                    leaves.incrementAndGet();
+                    if (position == 0) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return length;
+            }
+        }
+
+        ExecutorService executor = Executors.newFixedThreadPool(1);
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        ignored -> new InterruptingInput(), files, 48, null, executor)) {
+            assertThatThrownBy(
+                            () ->
+                                    reader.visitBBoxIntersects(ref, 0, 0, 47, 0)
+                                            .get(5, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(InterruptedIOException.class);
+            assertThat(leaves).hasValue(1);
+            // The cancelled reader still published its complete page.
+            assertThat(
+                            reader.visitBBoxIntersects(ref, 0, 0, 7, 0)
+                                    .get(5, TimeUnit.SECONDS)
+                                    .get()
+                                    .results()
+                                    .getLongCardinality())
+                    .isEqualTo(8);
+            assertThat(leaves).hasValue(1);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private List<GlobalIndexIOMeta> alternatingLeaves(RTreeGlobalIndexer indexer)
+            throws IOException {
+        try (RTreeIndexWriter writer = indexer.createWriter(output)) {
+            for (int i = 0; i < 48; i++) {
+                int y = (i / 8) % 2;
+                writer.write(BoundingBox.of(i, y, i, y), i);
+            }
+            return metas(writer.finish());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testSerialBatchDoesNotReserveLaterRange(boolean onePermit) throws Exception {
+        checkSerialPageLoad(true, null, onePermit);
+    }
+
+    private void checkSerialPageLoad(
+            boolean batch, @Nullable IOException cancellation, boolean onePermit) throws Exception {
+        checkSerialPageLoad(batch, cancellation, onePermit, false);
+    }
+
+    private void checkSerialPageLoad(
+            boolean batch,
+            @Nullable IOException cancellation,
+            boolean onePermit,
+            boolean interrupted)
+            throws Exception {
+        boolean cancel = cancellation != null;
+        int pageBytes = RTreeIndexFile.pageBytes(4);
+        RTreeGlobalIndexer indexer = indexer(4, 100);
+        List<GlobalIndexIOMeta> files;
+        try (RTreeIndexWriter writer = indexer.createWriter(output)) {
+            for (int i = 0; i < 16; i++) {
+                int y = cancel && batch ? 0 : (i / 4) % 2;
+                writer.write(BoundingBox.of(i, y, i, y), i);
+            }
+            files = metas(writer.finish());
+        }
+        byte[] data = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger first = new AtomicInteger();
+        AtomicInteger later = new AtomicInteger();
+        class Positioned extends MemoryInput implements VectoredReadable {
+            Positioned() {
+                super(data);
+            }
+
+            @Override
+            public int pread(long position, byte[] target, int offset, int length)
+                    throws IOException {
+                if (position == 0 && first.incrementAndGet() == 1) {
+                    started.countDown();
+                    assertThat(awaitUninterruptibly(release, 10, TimeUnit.SECONDS)).isTrue();
+                    if (cancellation != null) {
+                        assertThat(length).isEqualTo((batch ? 4 : 1) * pageBytes);
+                        if (interrupted) {
+                            Thread.currentThread().interrupt();
+                        }
+                        throw cancellation;
+                    }
+                }
+                if (position == 2L * pageBytes) {
+                    later.incrementAndGet();
+                }
+                System.arraycopy(data, (int) position, target, offset, length);
+                return length;
+            }
+        }
+
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        ExecutorService ownerPool =
+                onePermit ? new SemaphoredDelegatingExecutor(executor, 1, false) : executor;
+        try (GlobalIndexReader reader =
+                        indexer.createReader(
+                                ignored -> new Positioned(), files, 16, null, ownerPool);
+                GlobalIndexReader waiter =
+                        indexer.createReader(
+                                ignored -> new Positioned(), files, 16, null, executor)) {
+            CompletableFuture<?> owner = reader.visitBBoxIntersects(ref, 0, 0, batch ? 15 : 3, 0);
+            try {
+                assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+                int x = cancel ? 0 : 8;
+                CompletableFuture<Optional<GlobalIndexResult>> other =
+                        waiter.visitBBoxIntersects(ref, x, 0, x + 3, 0);
+                if (cancel) {
+                    assertThatThrownBy(() -> other.get(100, TimeUnit.MILLISECONDS))
+                            .isInstanceOf(TimeoutException.class);
+                    // Interrupting another waiter must not wait for or cancel the shared load.
+                    ExecutorService stopping = Executors.newFixedThreadPool(1);
+                    try (GlobalIndexReader extra =
+                            indexer.createReader(
+                                    ignored -> new Positioned(), files, 16, null, stopping)) {
+                        CompletableFuture<?> waiting = extra.visitBBoxIntersects(ref, 0, 0, 3, 0);
+                        assertThatThrownBy(() -> waiting.get(100, TimeUnit.MILLISECONDS))
+                                .isInstanceOf(TimeoutException.class);
+                        stopping.shutdownNow();
+                        assertThatThrownBy(() -> waiting.get(3, TimeUnit.SECONDS))
+                                .hasRootCauseInstanceOf(InterruptedIOException.class);
+                        assertThat(owner).isNotDone();
+                        assertThat(other).isNotDone();
+                    } finally {
+                        stopping.shutdownNow();
+                    }
+                    release.countDown();
+                    assertThatThrownBy(() -> owner.get(10, TimeUnit.SECONDS))
+                            .hasRootCause(cancellation);
+                }
+                assertThat(other.get(5, TimeUnit.SECONDS).get().results().getLongCardinality())
+                        .isEqualTo(4);
+            } finally {
+                release.countDown();
+            }
+            if (!cancel) {
+                owner.get(10, TimeUnit.SECONDS);
+                assertThat(later).hasValue(1);
+            }
+            assertThat(first).hasValue(cancel ? 2 : 1);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testWaitersShareFailedPage(boolean coalesced) throws Exception {
+        checkFailedLoad(coalesced, false, false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testCancelledRetryReleasesOtherWaiters(boolean finalFailure) throws Exception {
+        checkFailedLoad(true, true, finalFailure);
+    }
+
+    private void checkFailedLoad(boolean coalesced, boolean cancelRetry, boolean finalFailure)
+            throws Exception {
+        int pageBytes = RTreeIndexFile.pageBytes(4);
+        RTreeGlobalIndexer indexer = indexer(4, 100);
+        List<GlobalIndexIOMeta> files;
+        try (RTreeIndexWriter writer = indexer.createWriter(output)) {
+            for (int i = 0; i < 16; i++) {
+                int y = coalesced ? 0 : (i / 4) % 2;
+                writer.write(BoundingBox.of(i, y, i, y), i);
+            }
+            files = metas(writer.finish());
+        }
+        byte[] data = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
+        CountDownLatch failedPage = new CountDownLatch(1);
+        CountDownLatch retryStarted = new CountDownLatch(1);
+        CountDownLatch finishRetry = new CountDownLatch(1);
+        CountDownLatch joined = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger attempts = new AtomicInteger();
+        class Positioned extends MemoryInput implements VectoredReadable {
+            Positioned() {
+                super(data);
+            }
+
+            @Override
+            public int pread(long position, byte[] target, int offset, int length)
+                    throws IOException {
+                if (finalFailure && position == pageBytes && length == pageBytes) {
+                    // The late reader has joined the retry of page 2 and is reading page 1.
+                    joined.countDown();
+                    assertThat(awaitUninterruptibly(resume, 10, TimeUnit.SECONDS)).isTrue();
+                }
+                if (position <= 2L * pageBytes && position + length > 2L * pageBytes) {
+                    int attempt = attempts.incrementAndGet();
+                    if (attempt == 2 && coalesced) {
+                        retryStarted.countDown();
+                        assertThat(awaitUninterruptibly(finishRetry, 10, TimeUnit.SECONDS))
+                                .isTrue();
+                        if (cancelRetry) {
+                            throw new ClosedByInterruptException();
+                        }
+                    }
+                    if (cancelRetry && attempt > 2) {
+                        if (finalFailure) {
+                            throw new IOException("Retry failed");
+                        }
+                        System.arraycopy(data, (int) position, target, offset, length);
+                        return length;
+                    }
+                    failedPage.countDown();
+                    assertThat(awaitUninterruptibly(release, 10, TimeUnit.SECONDS)).isTrue();
+                    if (!coalesced) {
+                        // A timeout without a thread interrupt is still a shared read failure.
+                        throw new SocketTimeoutException("Unreadable page 2");
+                    }
+                    throw new IOException("Unreadable page 2");
+                }
+                System.arraycopy(data, (int) position, target, offset, length);
+                return length;
+            }
+        }
+
+        ExecutorService executor = Executors.newFixedThreadPool(8);
+        try (GlobalIndexReader reader =
+                indexer.createReader(ignored -> new Positioned(), files, 16, null, executor)) {
+            CompletableFuture<?> batch = reader.visitBBoxIntersects(ref, 0, 0, 15, 0);
+            List<CompletableFuture<?>> waiters = new ArrayList<>();
+            try {
+                assertThat(failedPage.await(10, TimeUnit.SECONDS)).isTrue();
+                for (int i = 0; i < 6; i++) {
+                    waiters.add(reader.visitBBoxIntersects(ref, 8, 0, 11, 0));
+                }
+                for (CompletableFuture<?> waiter : waiters) {
+                    assertThatThrownBy(() -> waiter.get(50, TimeUnit.MILLISECONDS))
+                            .isInstanceOf(TimeoutException.class);
+                }
+            } finally {
+                release.countDown();
+            }
+            if (coalesced) {
+                // A new batch arriving during the single-page retry must also join it.
+                try {
+                    assertThat(retryStarted.await(10, TimeUnit.SECONDS)).isTrue();
+                    CompletableFuture<?> late = reader.visitBBoxIntersects(ref, 4, 0, 11, 0);
+                    if (finalFailure) {
+                        assertThat(joined.await(10, TimeUnit.SECONDS)).isTrue();
+                        finishRetry.countDown();
+                        // Let all early waiters observe the permanent failure before the
+                        // late reader reaches page 2. It must not initiate a fourth read.
+                        for (CompletableFuture<?> waiter : waiters) {
+                            assertThatThrownBy(() -> waiter.get(5, TimeUnit.SECONDS))
+                                    .isInstanceOf(ExecutionException.class);
+                        }
+                        assertThat(attempts).hasValue(3);
+                    } else {
+                        assertThatThrownBy(() -> late.get(100, TimeUnit.MILLISECONDS))
+                                .isInstanceOf(TimeoutException.class);
+                        assertThat(attempts).hasValue(2);
+                    }
+                    waiters.add(late);
+                } finally {
+                    resume.countDown();
+                    finishRetry.countDown();
+                }
+            }
+            if (cancelRetry) {
+                assertThatThrownBy(() -> batch.get(10, TimeUnit.SECONDS))
+                        .hasRootCauseMessage("Unreadable page 2");
+                int cancelled = 0;
+                int failed = 0;
+                for (CompletableFuture<?> waiter : waiters) {
+                    try {
+                        waiter.get(10, TimeUnit.SECONDS);
+                    } catch (ExecutionException failure) {
+                        Throwable cause = failure;
+                        while (cause.getCause() != null) {
+                            cause = cause.getCause();
+                        }
+                        if (cause instanceof ClosedByInterruptException) {
+                            cancelled++;
+                        } else {
+                            assertThat(cause)
+                                    .isInstanceOf(IOException.class)
+                                    .hasMessage("Retry failed");
+                            failed++;
+                        }
+                    }
+                }
+                assertThat(cancelled).isEqualTo(1);
+                assertThat(failed).isEqualTo(finalFailure ? waiters.size() - 1 : 0);
+                assertThat(attempts).hasValue(3);
+                return;
+            }
+            waiters.add(batch);
+            for (CompletableFuture<?> waiter : waiters) {
+                assertThatThrownBy(() -> waiter.get(10, TimeUnit.SECONDS))
+                        .hasRootCauseMessage("Unreadable page 2");
+            }
+            // A failed multi-page read cannot identify the bad page. Allow one shared retry.
+            assertThat(attempts).hasValue(coalesced ? 2 : 1);
+            assertThat(
+                            reader.visitBBoxIntersects(ref, 0, 0, 3, 0)
+                                    .get(10, TimeUnit.SECONDS)
+                                    .get()
+                                    .results()
+                                    .toRangeList())
+                    .containsExactly(new Range(0, 3));
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 100})
+    void testShareInFlightPagesBeforeAllocatingBuffers(int cachePages) throws Exception {
+        int leafSize = RTreeIndexFile.pageBytes(4);
+        RTreeGlobalIndexer indexer = indexer(4, cachePages);
+        List<GlobalIndexIOMeta> files;
+        try (RTreeIndexWriter writer = indexer.createWriter(output)) {
+            for (int i = 0; i < 16; i++) {
+                writer.write(BoundingBox.of(i, 0, i, 0), i);
+            }
+            files = metas(writer.finish());
+        }
+        byte[] data = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
+        boolean overlap = cachePages > 1;
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch firstPage = new CountDownLatch(1);
+        AtomicInteger firstReads = new AtomicInteger();
+        AtomicInteger allocated = new AtomicInteger();
+        class Positioned extends MemoryInput implements VectoredReadable {
+            Positioned() {
+                super(data);
+            }
+
+            @Override
+            public int pread(long position, byte[] target, int offset, int length) {
+                if (position == 0) {
+                    firstReads.incrementAndGet();
+                    allocated.set(target.length);
+                    firstPage.countDown();
+                }
+                if (position == (overlap ? leafSize : 0)) {
+                    reading.countDown();
+                    assertThat(awaitUninterruptibly(release, 10, TimeUnit.SECONDS)).isTrue();
+                }
+                System.arraycopy(data, (int) position, target, offset, length);
+                return length;
+            }
+        }
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        long budget = (long) cachePages * leafSize;
+        GlobalIndexCache cache = new GlobalIndexCache(budget, budget);
+        GlobalIndexFileReader source = ignored -> new Positioned();
+        try (GlobalIndexReader reader =
+                        indexer.createReader(source, files, 16, null, executor, cache);
+                GlobalIndexReader other =
+                        indexer(4, cachePages)
+                                .createReader(source, files, 16, null, executor, cache)) {
+            CompletableFuture<Optional<GlobalIndexResult>> first =
+                    reader.visitBBoxIntersects(ref, overlap ? 4 : 0, 0, overlap ? 15 : 3, 0);
+            CompletableFuture<Optional<GlobalIndexResult>> second;
+            try {
+                assertThat(reading.await(10, TimeUnit.SECONDS)).isTrue();
+                second = other.visitBBoxIntersects(ref, 0, 0, overlap ? 15 : 3, 0);
+                assertThat(firstPage.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> second.get(100, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(TimeoutException.class);
+            } finally {
+                release.countDown();
+            }
+            assertThat(first.get(10, TimeUnit.SECONDS).get().results().getLongCardinality())
+                    .isEqualTo(overlap ? 12 : 4);
+            assertThat(second.get(10, TimeUnit.SECONDS).get().results().getLongCardinality())
+                    .isEqualTo(overlap ? 16 : 4);
+            assertThat(firstReads).hasValue(1);
+            assertThat(allocated).hasValue(leafSize);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private void checkConcurrentPageReads(boolean singlePage, boolean failBatch) throws Exception {
+        int pageBytes = RTreeIndexFile.pageBytes(4);
+        RTreeGlobalIndexer indexer = indexer(4, 100);
+        List<GlobalIndexIOMeta> files;
+        try (RTreeIndexWriter writer = indexer.createWriter(output)) {
+            for (int i = 0; i < 16; i++) {
+                // Select disjoint pages 0 and 2 for the failing batch.
+                int y = failBatch ? (i / 4) % 2 : 0;
+                writer.write(BoundingBox.of(i, y, i, y), i);
+            }
+            files = metas(writer.finish());
+        }
+        byte[] data = Files.readAllBytes(java.nio.file.Paths.get(files.get(0).filePath().toUri()));
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch blocked = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        AtomicInteger leafBytes = new AtomicInteger();
+        class Positioned extends MemoryInput implements VectoredReadable {
+            Positioned() {
+                super(data);
+            }
+
+            @Override
+            public int pread(long position, byte[] target, int offset, int length)
+                    throws IOException {
+                if (failBatch && position == 2L * pageBytes) {
+                    blocked.countDown();
+                    assertThat(awaitUninterruptibly(finish, 10, TimeUnit.SECONDS)).isTrue();
+                    throw new IOException("Failed to read page 2");
+                }
+                if (position < 4L * pageBytes && leafBytes.getAndAdd(length) == 0) {
+                    reading.countDown();
+                    assertThat(awaitUninterruptibly(release, 10, TimeUnit.SECONDS)).isTrue();
+                }
+                System.arraycopy(data, (int) position, target, offset, length);
+                return length;
+            }
+        }
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (GlobalIndexReader first =
+                        indexer.createReader(
+                                ignored -> new Positioned(), files, 16, null, executor);
+                GlobalIndexReader second =
+                        indexer.createReader(
+                                ignored -> new Positioned(), files, 16, null, executor)) {
+            CompletableFuture<Optional<GlobalIndexResult>> all =
+                    first.visitBBoxIntersects(ref, 0, 0, 15, 0);
+            CompletableFuture<Optional<GlobalIndexResult>> subset;
+            try {
+                assertThat(reading.await(10, TimeUnit.SECONDS)).isTrue();
+                subset =
+                        failBatch
+                                ? second.visitBBoxIntersects(ref, 0, 0, 3, 0)
+                                : second.visitBBoxIntersects(ref, 4, 0, singlePage ? 7 : 15, 0);
+                assertThatThrownBy(() -> subset.get(100, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(TimeoutException.class);
+            } finally {
+                release.countDown();
+            }
+            if (failBatch) {
+                try {
+                    assertThat(blocked.await(10, TimeUnit.SECONDS)).isTrue();
+                    assertThat(subset.get(3, TimeUnit.SECONDS).get().results().toRangeList())
+                            .containsExactly(new Range(0, 3));
+                    assertThat(all).isNotDone();
+                    assertThat(leafBytes).hasValue(pageBytes);
+                } finally {
+                    finish.countDown();
+                }
+                assertThatThrownBy(() -> all.get(10, TimeUnit.SECONDS))
+                        .hasRootCauseMessage("Failed to read page 2");
+                return;
+            }
+            assertThat(all.get(10, TimeUnit.SECONDS).get().results().getLongCardinality())
+                    .isEqualTo(16);
+            assertThat(subset.get(10, TimeUnit.SECONDS).get().results().getLongCardinality())
+                    .isEqualTo(singlePage ? 4 : 12);
+            assertThat(leafBytes).hasValue(4 * pageBytes);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     private RTreeGlobalIndexer indexer(int pageSize, int cachePages) {
         Options options = new Options();
         int blockSize = RTreeIndexFile.pageBytes(pageSize);
         options.set(RTreeIndexOptions.BLOCK_SIZE, MemorySize.ofBytes(blockSize));
-        options.set(
-                RTreeIndexOptions.CACHE_SIZE, MemorySize.ofBytes((long) cachePages * blockSize));
-        return new RTreeGlobalIndexer(field, options);
+        if (cachePages > 1) {
+            return new RTreeGlobalIndexer(field, options);
+        }
+        long bytes = (long) cachePages * blockSize;
+        GlobalIndexCache cache = new GlobalIndexCache(bytes, bytes);
+        return new RTreeGlobalIndexer(field, options) {
+            @Override
+            public GlobalIndexReader createReader(
+                    GlobalIndexFileReader fileReader,
+                    List<GlobalIndexIOMeta> files,
+                    long totalRowCount,
+                    @Nullable List<Range> rowRanges,
+                    ExecutorService executor) {
+                return super.createReader(
+                        fileReader, files, totalRowCount, rowRanges, executor, cache);
+            }
+        };
     }
 
     private List<GlobalIndexIOMeta> write(RTreeGlobalIndexer indexer, List<byte[]> values)
