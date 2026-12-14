@@ -23,6 +23,7 @@ import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.cache.CachingSeekableInputStream;
 import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.types.RowType;
@@ -64,6 +65,9 @@ public class RowFormatReaderFactory implements FormatReaderFactory {
                                     new FileReadCache.Key<>(path, fileSize, Metadata.class),
                                     () -> readMetadata(in, path, fileSize),
                                     Metadata::retainedSizeInBytes);
+            if (cache != null) {
+                CachingSeekableInputStream.ensureFileAvailable(in);
+            }
             return new RowFormatReader(
                     in,
                     path,

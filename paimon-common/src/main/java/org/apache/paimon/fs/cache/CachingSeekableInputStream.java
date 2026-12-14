@@ -47,6 +47,8 @@ public class CachingSeekableInputStream extends SeekableInputStream implements V
     private final Object lock = new Object();
     private long pos;
     private volatile long fileSize;
+    // Guarded by lock. A size memoized by another stream can outlive the file.
+    private boolean fileStatusChecked;
     private volatile boolean closed;
 
     public CachingSeekableInputStream(FileIO fileIO, Path path, LocalCacheManager cache) {
@@ -60,7 +62,27 @@ public class CachingSeekableInputStream extends SeekableInputStream implements V
         this.cache = cache;
         this.cacheKey = cacheKey;
         this.fileSize = fileSize;
+        this.fileStatusChecked = fileSize >= 0;
         this.pos = 0;
+    }
+
+    /** Checks the backing file when a cached footer lets a lazy stream skip its first read. */
+    public static void ensureFileAvailable(SeekableInputStream stream) throws IOException {
+        if (stream instanceof CachingSeekableInputStream) {
+            CachingSeekableInputStream in = (CachingSeekableInputStream) stream;
+            synchronized (in.lock) {
+                if (!in.fileStatusChecked && in.remoteStream.get() == null) {
+                    in.fileSize = in.loadFileSize();
+                }
+            }
+        }
+    }
+
+    private long loadFileSize() throws IOException {
+        long size = fileIO.getFileStatus(path).getLen();
+        cache.putFileSize(cacheKey, size);
+        fileStatusChecked = true;
+        return size;
     }
 
     private long fileSize() throws IOException {
@@ -75,8 +97,7 @@ public class CachingSeekableInputStream extends SeekableInputStream implements V
             if (current < 0) {
                 current = cache.getFileSize(cacheKey);
                 if (current < 0) {
-                    current = fileIO.getFileStatus(path).getLen();
-                    cache.putFileSize(cacheKey, current);
+                    current = loadFileSize();
                 }
                 fileSize = current;
             }

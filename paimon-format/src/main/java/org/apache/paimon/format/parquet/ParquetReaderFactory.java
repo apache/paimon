@@ -33,6 +33,7 @@ import org.apache.paimon.format.shredding.ShreddingFormatReader;
 import org.apache.paimon.format.shredding.ShreddingReadPlanFactories;
 import org.apache.paimon.format.shredding.ShreddingReadPlanFactory;
 import org.apache.paimon.fs.LazySeekableInputStream;
+import org.apache.paimon.fs.cache.CachingSeekableInputStream;
 import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
@@ -62,6 +63,7 @@ import org.apache.parquet.filter2.predicate.ParquetFilters;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.FileMetaData.EncryptionType;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.io.ColumnIOFactory;
 import org.apache.parquet.io.MessageColumnIO;
@@ -269,6 +271,12 @@ public class ParquetReaderFactory implements FormatReaderFactory {
     }
 
     private static long footerSize(ParquetMetadata footer) {
+        // A plaintext footer can contain encrypted column metadata. Skip caching it so weighing
+        // the footer never needs keys for columns outside the projection.
+        if (footer.getFileMetaData().getEncryptionType() != EncryptionType.UNENCRYPTED) {
+            return -1;
+        }
+
         // Estimate the decoded schema, row groups, column chunks and user metadata.
         long size = 256L + 256L * footer.getFileMetaData().getSchema().getColumns().size();
         for (BlockMetaData block : footer.getBlocks()) {
@@ -325,6 +333,12 @@ public class ParquetReaderFactory implements FormatReaderFactory {
 
         // The reader owns the open stream from here, so close it if the setup below fails.
         try {
+            // Open before returning any rows, even for an empty projection. DataFileRecordReader
+            // checks for lost files during reader creation. Fully pruned reads can stay lazy.
+            if (context.metadataCache() != null && !reader.getRowGroups().isEmpty()) {
+                CachingSeekableInputStream.ensureFileAvailable(inputStream.in());
+            }
+
             ShreddingReadPlan readPlan =
                     ShreddingReadPlanFactories.createReadPlan(
                             readType,
