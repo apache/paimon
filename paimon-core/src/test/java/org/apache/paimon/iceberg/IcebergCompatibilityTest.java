@@ -1160,6 +1160,25 @@ public class IcebergCompatibilityTest {
             assertThat(table.fileIO().exists(new Path(first.currentSnapshot().manifestList())))
                     .isFalse();
             assertThat(getIcebergResult()).containsExactlyInAnyOrder("Record(1)", "Record(2)");
+
+            write.write(GenericRow.of(3));
+            commit.commit(3, write.prepareCommit(false, 3));
+
+            IcebergMetadata third =
+                    IcebergMetadata.fromPath(
+                            table.fileIO(),
+                            new Path(table.location(), "metadata/v3.metadata.json"));
+            assertThat(third.snapshots())
+                    .extracting(IcebergSnapshot::snapshotId)
+                    .containsExactly(3L);
+            assertThat(third.refs()).doesNotContainKey("first");
+            assertThat(table.fileIO().exists(new Path(first.currentSnapshot().manifestList())))
+                    .isFalse();
+            assertThat(table.fileIO().exists(new Path(second.currentSnapshot().manifestList())))
+                    .isFalse();
+            assertThat(getIcebergTable().snapshot(1L)).isNull();
+            assertThat(getIcebergResult())
+                    .containsExactlyInAnyOrder("Record(1)", "Record(2)", "Record(3)");
         }
     }
 

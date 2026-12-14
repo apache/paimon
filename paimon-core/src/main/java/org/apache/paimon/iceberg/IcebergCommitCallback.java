@@ -1211,7 +1211,8 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             firstRetained++;
         }
         // Manifest cleanup compares each expired snapshot to its immediate successor.
-        List<IcebergSnapshot> toExpireExceptLast = snapshots.subList(0, firstRetained + 1);
+        List<IcebergSnapshot> snapshotsThroughFirstRetained =
+                snapshots.subList(0, firstRetained + 1);
         snapshots = snapshots.subList(firstRetained, snapshots.size());
 
         // Tags can only be included in Iceberg if they point to an Iceberg snapshot that
@@ -1281,10 +1282,11 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             // cleanup only after the catalog serves the new head: a skipped or failed
             // publication must not delete files an external pointer still references
             deleteApplicableMetadataFiles(snapshotId);
-            for (int i = 0; i + 1 < toExpireExceptLast.size(); i++) {
+            for (int i = 0; i + 1 < snapshotsThroughFirstRetained.size(); i++) {
                 expireManifestList(
-                        new Path(toExpireExceptLast.get(i).manifestList()).getName(),
-                        new Path(toExpireExceptLast.get(i + 1).manifestList()).getName());
+                        new Path(snapshotsThroughFirstRetained.get(i).manifestList()).getName(),
+                        new Path(snapshotsThroughFirstRetained.get(i + 1).manifestList())
+                                .getName());
             }
         }
     }
