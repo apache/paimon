@@ -31,11 +31,13 @@ import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.fmindex.FMGlobalIndexOptions;
 import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexReader;
 import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexerFactory;
+import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
@@ -958,6 +960,60 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                 .containsExactly(5L);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    public void testFullTextSearchWithExactFMContains(String scalarMode) throws Exception {
+        Options options = new Options();
+        options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 1);
+        options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
+        FileStoreTable table =
+                createTable("full_text_fm_" + scalarMode, scalarMode, false).copy(options.toMap());
+        writeDocuments(table, RANKED_DOCUMENTS);
+        buildAndCommitIndex(table, RANKED_DOCUMENTS);
+        buildAndCommitTextColumnIndex(table, RANKED_DOCUMENTS, FMGlobalIndexerFactory.IDENTIFIER);
+        buildAndCommitIdBTreeIndex(table, RANKED_DOCUMENTS.length);
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate contains = builder.contains(1, BinaryString.fromString("zeta"));
+        Predicate filter = PredicateBuilder.and(builder.greaterOrEqual(0, 0), contains);
+        assertThat(searchWithFilter(table, contains, 1).results()).containsExactly(5L);
+        assertThat(searchWithFilter(table, filter, 1).results()).containsExactly(5L);
+
+        // A union with BTree candidates on the same column still requires refinement.
+        buildAndCommitBTreeIndex(table, RANKED_DOCUMENTS);
+        assertThat(searchWithFilter(table, contains, 1).results()).isEmpty();
+    }
+
+    @Test
+    public void testFullTextSearchWithExactBitmapStringPredicates() throws Exception {
+        FileStoreTable table = createTable("full_text_bitmap", "fast", false);
+        String[] documents = {"paimon alpha", "paimon zeta"};
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitTextColumnIndex(table, documents, BitmapGlobalIndexerFactory.IDENTIFIER);
+        // A BTree whose schema is unavailable cannot participate in the union.
+        buildAndCommitTextColumnIndex(
+                table,
+                documents,
+                BTreeGlobalIndexerFactory.IDENTIFIER,
+                new DataEvolutionIndexSourceMeta(1, Long.MAX_VALUE).serialize());
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        for (Predicate filter :
+                Arrays.asList(
+                        builder.contains(1, BinaryString.fromString("zet")),
+                        builder.endsWith(1, BinaryString.fromString("zeta")),
+                        builder.like(1, BinaryString.fromString("%z_ta")))) {
+            assertThat(searchWithFilter(table, filter, 1).results()).containsExactly(1L);
+        }
+
+        Predicate withNull =
+                PredicateBuilder.and(
+                        builder.contains(1, BinaryString.fromString("zet")),
+                        builder.contains(1, null));
+        assertThat(searchWithFilter(table, withNull, 1).results()).isEmpty();
+    }
+
     @Test
     public void testFullTextSearchWithDisabledFMReadCache() throws Exception {
         Options options = new Options();
@@ -969,7 +1025,7 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         assertThat(table.globalIndexCache().content().maxBytes()).isPositive();
         writeDocuments(table, RANKED_DOCUMENTS);
         buildAndCommitIndex(table, RANKED_DOCUMENTS);
-        buildAndCommitBTreeIndex(table, RANKED_DOCUMENTS, FMGlobalIndexerFactory.IDENTIFIER);
+        buildAndCommitTextColumnIndex(table, RANKED_DOCUMENTS, FMGlobalIndexerFactory.IDENTIFIER);
 
         // Disabling FM locate leaves full mode to evaluate the filter on the data.
         Predicate filter =
@@ -986,7 +1042,7 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         FileStoreTable table = createTable("full_text_declined_" + scalarMode, scalarMode, false);
         writeDocuments(table, RANKED_DOCUMENTS);
         buildAndCommitIndex(table, RANKED_DOCUMENTS);
-        buildAndCommitBTreeIndex(table, RANKED_DOCUMENTS, FMGlobalIndexerFactory.IDENTIFIER);
+        buildAndCommitTextColumnIndex(table, RANKED_DOCUMENTS, FMGlobalIndexerFactory.IDENTIFIER);
 
         Predicate filter =
                 new PredicateBuilder(table.rowType())
@@ -2257,11 +2313,17 @@ public class FullTextSearchBuilderTest extends TableTestBase {
 
     private void buildAndCommitBTreeIndex(FileStoreTable table, String[] documents)
             throws Exception {
-        buildAndCommitBTreeIndex(table, documents, BTreeGlobalIndexerFactory.IDENTIFIER);
+        buildAndCommitTextColumnIndex(table, documents, BTreeGlobalIndexerFactory.IDENTIFIER);
     }
 
-    private void buildAndCommitBTreeIndex(
+    private void buildAndCommitTextColumnIndex(
             FileStoreTable table, String[] documents, String indexType) throws Exception {
+        buildAndCommitTextColumnIndex(table, documents, indexType, null);
+    }
+
+    private void buildAndCommitTextColumnIndex(
+            FileStoreTable table, String[] documents, String indexType, @Nullable byte[] sourceMeta)
+            throws Exception {
         Options options = table.coreOptions().toConfiguration();
         DataField textField = table.rowType().getField(TEXT_FIELD_NAME);
 
@@ -2280,9 +2342,10 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                         table.fileIO(),
                         table.coreOptions(),
                         rowRange,
-                        textField.id(),
+                        Collections.singletonList(textField),
                         indexType,
-                        entries);
+                        entries,
+                        sourceMeta);
 
         DataIncrement dataIncrement = DataIncrement.indexIncrement(indexFiles);
         CommitMessage message =
