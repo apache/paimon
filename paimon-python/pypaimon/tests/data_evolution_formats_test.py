@@ -1372,6 +1372,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
             'embedding': pa.array([[1., 2.], [3., 4.]], pa.list_(pa.float32(), 2)),
             'v2': pa.array([[5., 6.], [7., 8.]], pa.list_(pa.float32(), 2)),
             'image': pa.array([b'a', b'b'], pa.large_binary()),
+            'image2': pa.array([b'c', b'd'], pa.large_binary()),
         })
         schema = Schema.from_pyarrow_schema(data.schema, options={
             'row-tracking.enabled': 'true',
@@ -1428,6 +1429,8 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         commit(data.select(['embedding']).slice(0, 1), first_row_id=0)
         check('5,7', {'_ROW_ID': [0, 1, 2], 'embedding': [[1., 2.], None, None],
                       'image': [None, b'a', b'b']})
+        commit(data.select(['image', 'image2']), first_row_id=1)
+        check('7,8', {'_ROW_ID': [1, 2], 'image': [b'a', b'b'], 'image2': [b'c', b'd']})
 
     def test_blob_vector_partial_write_vector_only(self):
         """Blob+vector table with with_write_type(['embed']) — vector-only partial write.

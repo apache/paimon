@@ -129,11 +129,11 @@ class NativeTableRead:
         rust_splits = []
         for split in splits:
             # Native field merging requires a normal file to anchor the row range.
-            if (read.table.options.data_evolution_enabled()
+            if (read.table.options.data_evolution_enabled() and split.files
                     and all(DataFileMeta.is_vector_file(f.file_name) or DataFileMeta.is_blob_file(f.file_name)
                             for f in split.files)
-                    and any(DataFileMeta.is_vector_file(f.file_name) for f in split.files)):
-                return self._fallback("incremental vector updates without a normal file require the Python reader")
+                    and (len(split.files) > 1 or DataFileMeta.is_vector_file(split.files[0].file_name))):
+                return self._fallback("BLOB or vector merges require a normal file for native reads")
             if not self._split_files_supported(split):
                 return self._fallback(
                     "a split contains a file unsupported by the native reader")
