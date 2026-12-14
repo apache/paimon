@@ -830,29 +830,6 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
             if (predicate == null || tableSchema.partitionKeys().size() != 1) {
                 return null;
             }
-            if (predicate instanceof PartitionPredicate.DefaultPartitionPredicate) {
-                WidenResult widened =
-                        widenPredicate(
-                                ((PartitionPredicate.DefaultPartitionPredicate) predicate)
-                                        .predicate());
-                return widened.status == WidenStatus.WIDENED
-                        ? PartitionPredicate.fromPredicate(
-                                tableSchema.logicalPartitionType(), widened.predicate)
-                        : null;
-            }
-            if (predicate instanceof PartitionPredicate.AndPartitionPredicate) {
-                List<PartitionPredicate> widened = new ArrayList<>();
-                for (PartitionPredicate child :
-                        ((PartitionPredicate.AndPartitionPredicate) predicate).predicates()) {
-                    PartitionPredicate newChild = toUpperBoundPartitionPredicate(child);
-                    if (newChild != null) {
-                        widened.add(newChild);
-                    } else if (!isLowerBoundOnly(child)) {
-                        return null;
-                    }
-                }
-                return PartitionPredicate.and(widened);
-            }
             if (predicate instanceof PartitionPredicate.MultiplePartitionPredicate) {
                 // An explicit partition list (scan API) is widened to the largest listed value.
                 Set<BinaryRow> partitions =
@@ -869,7 +846,37 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
                         new PredicateBuilder(tableSchema.logicalPartitionType())
                                 .lessOrEqual(0, maxLiteral));
             }
-            return null;
+            // Flatten nested AND partition predicates and check the joint constraints, so that a
+            // contradiction between sibling nodes is not lost.
+            List<Predicate> conjuncts = new ArrayList<>();
+            if (!collectConjuncts(predicate, conjuncts) || conjuncts.isEmpty()) {
+                return null;
+            }
+            WidenResult widened = widenPredicate(new CompoundPredicate(And.INSTANCE, conjuncts));
+            return widened.status == WidenStatus.WIDENED
+                    ? PartitionPredicate.fromPredicate(
+                            tableSchema.logicalPartitionType(), widened.predicate)
+                    : null;
+        }
+
+        /** Collects single-column conjuncts of a partition predicate tree. */
+        private boolean collectConjuncts(PartitionPredicate predicate, List<Predicate> result) {
+            if (predicate instanceof PartitionPredicate.DefaultPartitionPredicate) {
+                flattenAnd(
+                        ((PartitionPredicate.DefaultPartitionPredicate) predicate).predicate(),
+                        result);
+                return true;
+            }
+            if (predicate instanceof PartitionPredicate.AndPartitionPredicate) {
+                for (PartitionPredicate child :
+                        ((PartitionPredicate.AndPartitionPredicate) predicate).predicates()) {
+                    if (!collectConjuncts(child, result)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return false;
         }
 
         /**
@@ -920,11 +927,15 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         }
 
         private WidenResult widenAnd(CompoundPredicate and) {
-            if (isUnsatisfiable(and)) {
+            // PredicateBuilder builds a binary tree for three or more conjuncts, so nested
+            // conjunctions are flattened before their joint constraints are checked.
+            List<Predicate> flattened = new ArrayList<>();
+            flattenAnd(and, flattened);
+            if (isUnsatisfiable(flattened)) {
                 return WidenResult.UNSATISFIABLE;
             }
             List<Predicate> children = new ArrayList<>();
-            for (Predicate child : and.children()) {
+            for (Predicate child : flattened) {
                 if (isNotNull(child)) {
                     // IS NOT NULL is trivially true for a partition column in this context.
                     continue;
@@ -944,6 +955,17 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
             return children.isEmpty()
                     ? WidenResult.NO_UPPER_BOUND
                     : WidenResult.widened(new CompoundPredicate(And.INSTANCE, children));
+        }
+
+        private void flattenAnd(Predicate predicate, List<Predicate> result) {
+            if (predicate instanceof CompoundPredicate
+                    && ((CompoundPredicate) predicate).function() instanceof And) {
+                for (Predicate child : ((CompoundPredicate) predicate).children()) {
+                    flattenAnd(child, result);
+                }
+            } else {
+                result.add(predicate);
+            }
         }
 
         private WidenResult widenOr(CompoundPredicate or) {
@@ -966,12 +988,12 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
          * Conservatively checks whether a conjunction over the single partition key is
          * unsatisfiable, for example an inverted BETWEEN or two conflicting equalities.
          */
-        private boolean isUnsatisfiable(CompoundPredicate and) {
+        private boolean isUnsatisfiable(List<Predicate> conjuncts) {
             DataType type = tableSchema.logicalPartitionType().getTypeAt(0);
             LiteralBound lower = null;
             LiteralBound upper = null;
             List<List<Object>> exactValueSets = new ArrayList<>();
-            for (Predicate child : and.children()) {
+            for (Predicate child : conjuncts) {
                 if (!(child instanceof LeafPredicate)) {
                     continue;
                 }
@@ -1148,12 +1170,6 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
                 }
             }
             return max;
-        }
-
-        private boolean isLowerBoundOnly(PartitionPredicate predicate) {
-            return predicate instanceof PartitionPredicate.DefaultPartitionPredicate
-                    && isLowerBoundOnly(
-                            ((PartitionPredicate.DefaultPartitionPredicate) predicate).predicate());
         }
 
         private boolean isLowerBoundOnly(Predicate predicate) {

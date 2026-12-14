@@ -1127,6 +1127,38 @@ public class FallbackReadFileStoreTableTest {
     }
 
     @Test
+    public void testFallbackLastWithNestedUnsatisfiablePredicates() throws Exception {
+        ChainTableFileStoreTable table =
+                createChainTable(Collections.emptyMap(), rowData(20250813, 1));
+        PredicateBuilder builder = new PredicateBuilder(ROW_TYPE);
+
+        // A three-term conjunction is a binary tree, so the equality contradicts a lower bound that
+        // is nested in one child. The conjunction is empty and must not be widened.
+        assertThat(
+                        readAndCollect(
+                                table,
+                                scan ->
+                                        scan.withFilter(
+                                                PredicateBuilder.and(
+                                                        builder.equal(0, 20250817),
+                                                        builder.greaterThan(0, 20250817),
+                                                        builder.lessThan(0, 20250819)))))
+                .isEmpty();
+
+        // The same shape without a contradiction still reads the last partition.
+        assertThat(
+                        readAndCollect(
+                                table,
+                                scan ->
+                                        scan.withFilter(
+                                                PredicateBuilder.and(
+                                                        builder.greaterOrEqual(0, 20250814),
+                                                        builder.greaterThan(0, 20250812),
+                                                        builder.lessThan(0, 20250819)))))
+                .containsExactly(Pair.of(20250813, 1));
+    }
+
+    @Test
     public void testFallbackLastWithIsNotNull() throws Exception {
         ChainTableFileStoreTable table =
                 createChainTable(Collections.emptyMap(), rowData(20250813, 1));

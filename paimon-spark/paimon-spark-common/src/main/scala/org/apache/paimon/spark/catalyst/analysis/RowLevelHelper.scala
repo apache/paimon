@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
+import org.apache.paimon.CoreOptions
 import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalyst.optimizer.OptimizeMetadataOnlyDeleteFromPaimonTable
 import org.apache.paimon.table.{FallbackReadFileStoreTable, FileStoreTable, Table}
@@ -27,6 +28,8 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeS
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, MergeIntoTable, UpdateTable}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
+
+import java.util.Collections
 
 trait RowLevelHelper extends SQLConfHelper {
 
@@ -39,15 +42,17 @@ trait RowLevelHelper extends SQLConfHelper {
   /**
    * Row-level writes must read exactly the partitions they write to. A
    * [[FallbackReadFileStoreTable]] may widen a missing partition to an older one
-   * (`chain-table.fallback-last-enabled`) or read another branch, so planning a DELETE/UPDATE/MERGE
-   * on it would rewrite rows outside the original condition.
+   * (`chain-table.fallback-last-enabled`), so the widening is disabled for the mutation scan while
+   * the exact branch fallback of `scan.fallback-branch` is preserved.
    */
   protected def rowLevelWriteTable(table: FileStoreTable): FileStoreTable = table match {
-    case fallback: FallbackReadFileStoreTable => fallback.wrapped()
+    case fallback: FallbackReadFileStoreTable =>
+      fallback.copy(
+        Collections.singletonMap(CoreOptions.CHAIN_TABLE_FALLBACK_LAST_ENABLED.key(), "false"))
     case other => other
   }
 
-  /** Rewires `relation` to [[rowLevelWriteTable]] so plan reads do not go through the fallback. */
+  /** Rewires `relation` to [[rowLevelWriteTable]] so plan reads are not widened. */
   protected def rowLevelWriteRelation(
       relation: DataSourceV2Relation,
       writeTable: FileStoreTable): DataSourceV2Relation = {

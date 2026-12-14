@@ -182,6 +182,30 @@ class BranchProcedureTest extends PaimonSparkTestBase with StreamTest {
     }
   }
 
+  test("Paimon Branch: row-level update with scan.fallback-branch") {
+    withTable("T") {
+      sql("""
+            |CREATE TABLE T (
+            |    pt STRING NOT NULL,
+            |    id BIGINT NOT NULL,
+            |    v STRING
+            |) PARTITIONED BY (pt)
+            |TBLPROPERTIES ('primary-key' = 'pt,id', 'bucket' = '1')
+            |""".stripMargin)
+
+      sql("CALL sys.create_branch('test.T', 'fallback')")
+      sql("INSERT INTO `T$branch_fallback` PARTITION (pt = '20250813') VALUES (1, 'old')")
+      sql("ALTER TABLE T SET TBLPROPERTIES ('scan.fallback-branch' = 'fallback')")
+
+      // The row exists only on the fallback branch.
+      checkAnswer(sql("SELECT * FROM T WHERE pt = '20250813'"), Row("20250813", 1L, "old") :: Nil)
+
+      // The UPDATE reads the row through the branch fallback and writes it to the current branch.
+      sql("UPDATE T SET v = 'new' WHERE pt = '20250813' AND id = 1")
+      checkAnswer(sql("SELECT * FROM T WHERE pt = '20250813'"), Row("20250813", 1L, "new") :: Nil)
+    }
+  }
+
   test("Paimon Procedure: rename branch") {
     withTable("T") {
       sql("CREATE TABLE T (a INT, b STRING) TBLPROPERTIES ('primary-key'='a', 'bucket'='3')")
