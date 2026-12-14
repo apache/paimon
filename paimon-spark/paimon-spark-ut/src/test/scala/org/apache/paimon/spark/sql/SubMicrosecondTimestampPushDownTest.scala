@@ -30,7 +30,7 @@ import org.apache.paimon.types.DataTypes
  */
 class SubMicrosecondTimestampPushDownTest extends PaimonSparkTestBase {
 
-  test("pre-ranking vector search filters compare Spark's microsecond values") {
+  test("vector search filters top-level and nested timestamps before top-k ranking") {
     withTable("ts_vectors") {
       createTable("ts_vectors", partitioned = false)
       spark
@@ -40,25 +40,30 @@ class SubMicrosecondTimestampPushDownTest extends PaimonSparkTestBase {
                |  options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=1')
                |""".stripMargin)
         .collect()
-      val literal = truncatedLiteral("ts_vectors")
+      val literal = timestampLiteral("ts_vectors", 1)
+      val epoch = timestampLiteral("ts_vectors", 2)
+      assert(literal.endsWith(".123456'"))
 
       def ids(query: String): List[Int] =
         spark.sql(query).collect().map(_.getInt(0)).toList.sorted
 
-      // Spark reads id 1 as the literal and id 2 as the epoch. Id 1 is nearer to the query, so
-      // k = 1 only returns id 2 when the filter is applied before ranking.
+      // The nearest row (id 3) is exactly one microsecond past the literal and must be
+      // excluded before ranking. Of the remaining rows, id 1 is nearer than id 2.
+      val topK = "SELECT id FROM vector_search('ts_vectors', 'v', array(0.0F, 0.0F), 1)"
+      assert(ids(topK) == List(3))
       Seq(
         s"ts = $literal" -> List(1),
         s"ts < $literal" -> List(2),
-        s"ts <= $literal" -> List(1, 2)
+        s"ts <= $literal" -> List(1, 2),
+        s"meta.ts = $epoch" -> List(2),
+        s"meta.ts = $literal" -> List(1),
+        s"meta.ts <=> $literal" -> List(1),
+        s"meta.ts <= $literal" -> List(1, 2),
+        s"meta.ts IN ($epoch, $literal)" -> List(1, 2)
       ).foreach {
         case (filter, expected) =>
           assert(ids(s"SELECT id FROM ts_vectors WHERE $filter") == expected, filter)
-          assert(
-            ids(
-              s"SELECT id FROM vector_search('ts_vectors', 'v', array(0.0F, 0.0F), 1) WHERE $filter") ==
-              expected.take(1),
-            filter)
+          assert(ids(s"$topK WHERE $filter") == expected.take(1), filter)
           assert(
             ids(
               s"""
@@ -75,7 +80,7 @@ class SubMicrosecondTimestampPushDownTest extends PaimonSparkTestBase {
   test("partition filters keep the partition Spark's microsecond value matches") {
     withTable("ts_partitioned") {
       createTable("ts_partitioned", partitioned = true)
-      val literal = truncatedLiteral("ts_partitioned")
+      val literal = timestampLiteral("ts_partitioned", 1)
       assert(
         spark
           .sql(s"SELECT id FROM ts_partitioned WHERE ts = $literal")
@@ -85,16 +90,13 @@ class SubMicrosecondTimestampPushDownTest extends PaimonSparkTestBase {
     }
   }
 
-  /**
-   * Creates a table whose row 1 stores 00:00:00.123456789 and row 2 the epoch, with row 1 nearer to
-   * the origin. The rows are written with the Paimon API to keep nanosecond precision, each in its
-   * own file.
-   */
+  /** Write each row in its own file through the Paimon API to retain nanosecond precision. */
   private def createTable(name: String, partitioned: Boolean): Unit = {
     val builder = Schema
       .newBuilder()
       .column("id", DataTypes.INT())
       .column("ts", DataTypes.TIMESTAMP(9))
+      .column("meta", DataTypes.ROW(DataTypes.FIELD(0, "ts", DataTypes.TIMESTAMP(9))))
       .column("v", DataTypes.ARRAY(DataTypes.FLOAT()))
       .option("bucket", "-1")
       .option("row-tracking.enabled", "true")
@@ -104,12 +106,14 @@ class SubMicrosecondTimestampPushDownTest extends PaimonSparkTestBase {
       builder.partitionKeys("ts")
     }
     paimonCatalog.createTable(Identifier.create(dbName0, name), builder.build(), false)
+
+    def row(id: Int, ts: Timestamp, x: Float): GenericRow =
+      GenericRow.of(Int.box(id), ts, GenericRow.of(ts), new GenericArray(Array(x, 0.0f)))
+
     Seq(
-      GenericRow.of(
-        Int.box(1),
-        Timestamp.fromEpochMillis(123, 456789),
-        new GenericArray(Array(0.0f, 0.0f))),
-      GenericRow.of(Int.box(2), Timestamp.fromEpochMillis(0), new GenericArray(Array(0.5f, 0.0f)))
+      row(1, Timestamp.fromEpochMillis(123, 456789), 0.25f),
+      row(2, Timestamp.fromEpochMillis(0), 0.5f),
+      row(3, Timestamp.fromEpochMillis(123, 457000), 0.0f)
     ).foreach {
       row =>
         val writeBuilder = loadTable(name).newBatchWriteBuilder()
@@ -125,11 +129,10 @@ class SubMicrosecondTimestampPushDownTest extends PaimonSparkTestBase {
     }
   }
 
-  /** Returns a typed SQL literal for row 1's timestamp as Spark reads it. */
-  private def truncatedLiteral(table: String): String = {
+  /** Returns a typed SQL literal for the timestamp as Spark reads it. */
+  private def timestampLiteral(table: String, id: Int): String = {
     val Array(probe) =
-      spark.sql(s"SELECT CAST(ts AS STRING), typeof(ts) FROM $table WHERE id = 1").collect()
-    assert(probe.getString(0).endsWith(".123456"))
+      spark.sql(s"SELECT CAST(ts AS STRING), typeof(ts) FROM $table WHERE id = $id").collect()
     // A typed literal stays a literal during analysis, where LATERAL predicates are converted.
     s"${probe.getString(1).toUpperCase(java.util.Locale.ROOT)} '${probe.getString(0)}'"
   }

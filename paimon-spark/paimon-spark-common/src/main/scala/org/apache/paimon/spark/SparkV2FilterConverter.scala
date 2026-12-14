@@ -19,7 +19,7 @@
 package org.apache.paimon.spark
 
 import org.apache.paimon.data.Timestamp
-import org.apache.paimon.predicate.{FieldTransform, Predicate, PredicateBuilder, Transform}
+import org.apache.paimon.predicate.{FieldTransform, NestedFieldTransform, Predicate, PredicateBuilder, Transform}
 import org.apache.paimon.spark.util.SparkExpressionConverter.{toPaimonArrayLiteral, toPaimonLiteral, toPaimonTransform}
 import org.apache.paimon.types.{ArrayType, DataTypeChecks, DataTypeFamily, RowType}
 
@@ -226,14 +226,16 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
    * Spark reads a timestamp with sub-microsecond precision truncated to whole microseconds, so a
    * comparison with a microsecond literal L holds for the stored values in [L, L + 1us). For such a
    * column, returns L + 1us so callers can compare the stored values with the microsecond
-   * boundaries Spark sees. Returns None when the values Spark sees are the stored values.
+   * boundaries Spark sees. Only direct field accesses, including nested fields, can use these
+   * boundaries. Keep null literals unchanged so that IN and NOT IN retain SQL null semantics.
    */
   private def nextMicro(transform: Transform, literal: Object): Option[Timestamp] = {
     if (!exceedsSparkTimestampPrecision(transform)) {
       None
     } else {
       (transform, literal) match {
-        case (_: FieldTransform, timestamp: Timestamp) =>
+        case (_: FieldTransform | _: NestedFieldTransform, null) => None
+        case (_: FieldTransform | _: NestedFieldTransform, timestamp: Timestamp) =>
           Some(Timestamp.fromMicros(Math.addExact(timestamp.toMicros, 1L)))
         case _ =>
           throw new UnsupportedOperationException(
