@@ -19,21 +19,16 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.spark.extensions.{CompactDecimalProduct, PaimonDecimalProductExtensions, PaimonLookupAggregateExtensions}
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.expressions.UnscaledValue
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 
 abstract class PaimonDecimalProductTestBase extends PaimonSparkTestBase {
-  override protected def sparkConf: SparkConf = {
-    val conf = super.sparkConf.set("spark.sql.ansi.enabled", "false")
-    conf.set(
-      "spark.sql.extensions",
-      conf.get("spark.sql.extensions") + "," + classOf[PaimonDecimalProductExtensions].getName +
-        "," + classOf[PaimonLookupAggregateExtensions].getName
-    )
-  }
+  override protected def sparkConf: SparkConf =
+    super.sparkConf
+      .set("spark.sql.ansi.enabled", "false")
+      .set("spark.paimon.decimal.compact-arithmetic.enabled", "true")
 
   private def unscaled(plan: LogicalPlan): Boolean =
     plan.find(_.expressions.exists(_.find(_.isInstanceOf[UnscaledValue]).isDefined)).isDefined
@@ -53,7 +48,7 @@ abstract class PaimonDecimalProductTestBase extends PaimonSparkTestBase {
         val plan = opt.queryExecution.optimizedPlan
         assert(unscaled(plan) == changed, plan.treeString)
         val result = opt.collect().map(_.toString).sorted.toList
-        withSparkSQLConf("spark.sql.optimizer.excludedRules" -> CompactDecimalProduct.ruleName) {
+        withSparkSQLConf("spark.paimon.decimal.compact-arithmetic.enabled" -> "false") {
           val base = spark.sql(query)
           assert(!unscaled(base.queryExecution.optimizedPlan))
           assert(opt.schema == base.schema, plan.treeString)
@@ -96,7 +91,7 @@ abstract class PaimonDecimalProductTestBase extends PaimonSparkTestBase {
       val plan = df.queryExecution.optimizedPlan
       assert(unscaled(plan))
       val actual = df.collect().map(_.toString).sorted.toList
-      withSparkSQLConf("spark.sql.optimizer.excludedRules" -> CompactDecimalProduct.ruleName) {
+      withSparkSQLConf("spark.paimon.decimal.compact-arithmetic.enabled" -> "false") {
         val original = spark.sql(query)
         assert(df.schema == original.schema)
         assert(actual == original.collect().map(_.toString).sorted.toList)
@@ -104,17 +99,29 @@ abstract class PaimonDecimalProductTestBase extends PaimonSparkTestBase {
     }
   }
 
-  test("a compact product can still be aggregated before a lookup when registered first") {
+  test("enable compact products and lookup aggregation independently in one session") {
     withTable("f", "d") {
       sql("CREATE TABLE f (k INT, qty INT, price DECIMAL(7,2)) USING paimon")
       sql("CREATE TABLE d (id INT) USING paimon")
       sql("INSERT INTO f VALUES (1,5,1.21), (2,2,3.08), (1,-1,0.02), (3,8,1.02), (2,1,NULL)")
       sql("INSERT INTO d VALUES (1),(1),(2)")
       withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false") {
-        val df = spark.sql("SELECT id, sum(qty * price) FROM f JOIN d ON k=id GROUP BY id")
-        val plan = df.queryExecution.optimizedPlan
-        assert(unscaled(plan) && plan.treeString.contains("_paimon_partial"), plan.treeString)
-        assert(df.collect().map(_.toString).sorted.toList == List("[1,12.06]", "[2,6.16]"))
+        val query = "SELECT id, sum(qty * price) FROM f JOIN d ON k=id GROUP BY id"
+        def check(decimal: Boolean, lookup: Boolean): Unit = {
+          val df = spark.sql(query)
+          val plan = df.queryExecution.optimizedPlan
+          assert(unscaled(plan) == decimal, plan.treeString)
+          assert(plan.treeString.contains("_paimon_partial") == lookup, plan.treeString)
+          assert(df.collect().map(_.toString).sorted.toList == List("[1,12.06]", "[2,6.16]"))
+        }
+        check(decimal = true, lookup = false)
+        withSparkSQLConf("spark.paimon.aggregate.before-lookup.enabled" -> "true") {
+          check(decimal = true, lookup = true)
+          withSparkSQLConf("spark.paimon.decimal.compact-arithmetic.enabled" -> "false") {
+            check(decimal = false, lookup = true)
+          }
+        }
+        check(decimal = true, lookup = false)
       }
     }
   }
@@ -129,6 +136,25 @@ abstract class PaimonDecimalProductTestBase extends PaimonSparkTestBase {
       val df = spark.sql("SELECT i*price, i*amount FROM pk JOIN t ON pk.i=t.k")
       assert(!unscaled(df.queryExecution.optimizedPlan))
       assert(df.collect().toList.map(_.toString) == List("[6.50,1.00]"))
+    }
+  }
+
+  test("keep exact products in an independent append subtree with mixed siblings") {
+    withTable("pk", "t") {
+      sql("""CREATE TABLE pk (k INT) USING paimon TBLPROPERTIES ('primary-key'='k')""")
+      sql("CREATE TABLE t (i INT, price DECIMAL(7,2)) USING paimon")
+      sql("INSERT INTO pk VALUES (1)")
+      sql("INSERT INTO t VALUES (3,0.50),(-1,0.10),(1,NULL)")
+      val totals = "(SELECT SUM(i * price) AS total FROM t) s"
+      Seq(
+        s"$totals CROSS JOIN pk",
+        s"pk CROSS JOIN $totals",
+        s"$totals CROSS JOIN (VALUES (1)) AS p(k)").foreach {
+        from =>
+          val df = spark.sql(s"SELECT total, k FROM $from")
+          assert(unscaled(df.queryExecution.optimizedPlan), df.queryExecution.optimizedPlan)
+          assert(df.collect().map(_.toString).toList == List("[1.40,1]"))
+      }
     }
   }
 

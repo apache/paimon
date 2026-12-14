@@ -18,9 +18,10 @@
 
 package org.apache.paimon.spark.extensions
 
+import org.apache.paimon.spark.SparkConnectorOptions
 import org.apache.paimon.spark.catalyst.Compatibility
+import org.apache.paimon.spark.util.OptionUtils
 
-import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Sum}
 import org.apache.spark.sql.catalyst.plans.Inner
@@ -30,14 +31,14 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{DecimalType, IntegerType, LongType, NumericType, StringType}
 
 /** Opt in to partial aggregation before a many-to-one or many-to-many dimension join. */
-class PaimonLookupAggregateExtensions extends (SparkSessionExtensions => Unit) {
-  override def apply(extensions: SparkSessionExtensions): Unit =
-    extensions.injectPreCBORule(_ => AggregateBeforeLookup)
-}
-
 private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with PredicateHelper {
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (plan.isStreaming || conf.ansiEnabled || conf.joinReorderEnabled) return plan
+    if (
+      !OptionUtils
+        .getOptionString(SparkConnectorOptions.AGGREGATE_BEFORE_LOOKUP_ENABLED)
+        .toBoolean ||
+      plan.isStreaming || conf.ansiEnabled || conf.joinReorderEnabled
+    ) return plan
     plan.transformUp {
       case a: Aggregate if a.groupingExpressions.nonEmpty && !PaimonAggregateSupport.hasHint(a) =>
         rewrite(a).getOrElse(a)

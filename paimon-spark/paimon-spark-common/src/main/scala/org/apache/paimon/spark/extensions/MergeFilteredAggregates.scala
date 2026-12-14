@@ -18,6 +18,9 @@
 
 package org.apache.paimon.spark.extensions
 
+import org.apache.paimon.spark.SparkConnectorOptions
+import org.apache.paimon.spark.util.OptionUtils
+
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Complete, Count}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
@@ -34,7 +37,12 @@ import org.apache.spark.sql.types.{DecimalType, NumericType}
 private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with PredicateHelper {
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!plan.resolved || plan.isStreaming || conf.ansiEnabled || !conf.subqueryReuseEnabled) {
+    if (
+      !OptionUtils
+        .getOptionString(SparkConnectorOptions.MERGE_FILTERED_AGGREGATES_ENABLED)
+        .toBoolean ||
+      !plan.resolved || plan.isStreaming || conf.ansiEnabled || !conf.subqueryReuseEnabled
+    ) {
       return plan
     }
     plan.resolveOperatorsDown {

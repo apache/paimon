@@ -18,9 +18,10 @@
 
 package org.apache.paimon.spark.extensions
 
+import org.apache.paimon.spark.SparkConnectorOptions
 import org.apache.paimon.spark.catalyst.Compatibility.unwrapDecimalOperand
+import org.apache.paimon.spark.util.OptionUtils
 
-import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -28,11 +29,6 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{Decimal, DecimalType, IntegerType, LongType}
 
 /** Use Spark's long arithmetic for exact compact decimal expressions over append columns. */
-class PaimonDecimalProductExtensions extends (SparkSessionExtensions => Unit) {
-  override def apply(extensions: SparkSessionExtensions): Unit =
-    extensions.injectPreCBORule(_ => CompactDecimalProduct)
-}
-
 private[spark] object CompactDecimalProduct extends Rule[LogicalPlan] {
   private case class Operand(value: Expression, precision: Int, scale: Int)
 
@@ -108,26 +104,28 @@ private[spark] object CompactDecimalProduct extends Rule[LogicalPlan] {
   }
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (plan.isStreaming) return plan
-
-    // A union inherits the first child's attribute IDs. Checking only the referenced
-    // attributes would let an eligible first child hide a primary-key or non-Paimon input.
-    val inputs = plan.collectLeaves()
     if (
-      !inputs.forall {
-        case r: DataSourceV2Relation => PaimonAppendRelation.ordinaryAppend(r)
-        case _ => false
-      }
+      !OptionUtils
+        .getOptionString(SparkConnectorOptions.COMPACT_DECIMAL_ARITHMETIC_ENABLED)
+        .toBoolean || plan.isStreaming
     ) return plan
-    lazy val fields = AttributeSet(inputs.flatMap(_.output))
 
     plan.transformUp {
       case node @ (_: Aggregate | _: Project) =>
+        // UNION inherits its first child's attribute IDs. Check every input to the
+        // expression, without disqualifying an independent branch of the query.
+        lazy val inputs = node.collectLeaves()
+        lazy val eligible = inputs.forall {
+          case r: DataSourceV2Relation => PaimonAppendRelation.ordinaryAppend(r)
+          case _ => false
+        }
+        lazy val fields = AttributeSet(inputs.flatMap(_.output))
         node.transformExpressionsDown {
           // Exactness for every input also protects ANSI errors. Preserve the
           // original expression whenever overflow or rounding is possible.
           case e @ (_: CheckOverflow | _: Multiply | _: Add | _: Subtract | _: Divide)
-              if e.dataType.isInstanceOf[DecimalType] && e.references.subsetOf(fields) =>
+              if e.dataType.isInstanceOf[DecimalType] && eligible && e.references.subsetOf(
+                fields) =>
             arithmetic(e)
               .map(o => MakeDecimal(o.value, o.precision, o.scale, !conf.ansiEnabled))
               .filter(_.nullable == e.nullable)

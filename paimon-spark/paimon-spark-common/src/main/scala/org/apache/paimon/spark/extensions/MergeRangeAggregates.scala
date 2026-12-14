@@ -18,7 +18,9 @@
 
 package org.apache.paimon.spark.extensions
 
-import org.apache.spark.sql.SparkSessionExtensions
+import org.apache.paimon.spark.SparkConnectorOptions
+import org.apache.paimon.spark.util.OptionUtils
+
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Complete, Count}
 import org.apache.spark.sql.catalyst.plans.Cross
@@ -26,17 +28,6 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{DecimalType, IntegerType}
-
-/**
- * Register after PaimonSparkSessionExtensions. Combine repeated scalar aggregates before each
- * subquery independently prunes columns and plans a V2 scan.
- */
-class PaimonRangeAggregateExtensions extends (SparkSessionExtensions => Unit) {
-  override def apply(extensions: SparkSessionExtensions): Unit = {
-    extensions.injectPostHocResolutionRule(_ => MergeRangeAggregates)
-    extensions.injectPostHocResolutionRule(_ => MergeFilteredAggregates)
-  }
-}
 
 // Spark 4 adds an optional hint to Aggregate. Match the common fields by name.
 private[spark] object GlobalAppendAggregate {
@@ -47,6 +38,7 @@ private[spark] object GlobalAppendAggregate {
   }
 }
 
+/** Share the scan before individual subqueries prune columns and push down filters. */
 private[spark] object MergeRangeAggregates extends Rule[LogicalPlan] {
 
   private case class Candidate(
@@ -56,6 +48,11 @@ private[spark] object MergeRangeAggregates extends Rule[LogicalPlan] {
       source: DataSourceV2Relation)
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan match {
+    case _
+        if !OptionUtils
+          .getOptionString(SparkConnectorOptions.MERGE_RANGE_AGGREGATES_ENABLED)
+          .toBoolean =>
+      plan
     case p: Project
         if p.resolved && !p.isStreaming && !conf.ansiEnabled &&
           conf.subqueryReuseEnabled && p.projectList.forall(_.deterministic) =>

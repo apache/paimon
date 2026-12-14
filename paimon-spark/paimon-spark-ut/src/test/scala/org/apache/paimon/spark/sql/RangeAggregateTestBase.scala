@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.spark.extensions.{PaimonAppendRelation, PaimonRangeAggregateExtensions}
+import org.apache.paimon.spark.extensions.PaimonAppendRelation
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.plans.Cross
@@ -30,13 +30,11 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import java.util.Collections
 
 abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
-  override protected def sparkConf: SparkConf = {
-    val conf = super.sparkConf.set("spark.sql.ansi.enabled", "false")
-    conf.set(
-      "spark.sql.extensions",
-      conf.get("spark.sql.extensions") + "," + classOf[PaimonRangeAggregateExtensions].getName)
-  }
+  override protected def sparkConf: SparkConf =
+    super.sparkConf
+      .set("spark.sql.ansi.enabled", "false")
 
+  private val enabled = "spark.paimon.aggregate.merge-ranges.enabled"
   private val reuse = "spark.sql.execution.reuseSubquery"
 
   private def bucket(lo: Int, hi: Int, limit: Int): String = {
@@ -56,7 +54,7 @@ abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
       val baselinePlan = baseline.queryExecution.analyzed
       assert(baselinePlan.collect { case j: Join if j.joinType == Cross => j }.isEmpty)
       val rows = baseline.collect().toList
-      withSparkSQLConf(reuse -> "true") {
+      withSparkSQLConf(reuse -> "true", enabled -> "true") {
         val df = spark.sql(query)
         val plan = df.queryExecution.analyzed
         val joins = plan.collect { case j: Join if j.joinType == Cross => j }
@@ -90,16 +88,17 @@ abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
     }
   }
 
-  test("combine distinct ranges even when Spark enables native subquery reuse") {
+  test("opt in to range merging per session with native subquery reuse enabled") {
     withTable("sales") {
       sql("CREATE TABLE sales (qty INT, tax DECIMAL(9,2), net DECIMAL(9,2)) USING paimon")
       sql("INSERT INTO sales VALUES (1, 1, 4), (21, 2, 8), (22, 3, 9), (55, 4, NULL)")
-      withSparkSQLConf(reuse -> "false") {
-        // Skip our post-hoc resolution rule, then let both queries run through
-        // the same optimizer, including Spark's native subquery reuse.
+      val other = spark.newSession()
+      other.sql(s"USE paimon.$dbName0")
+      other.conf.set(reuse, "true")
+      withSparkSQLConf(reuse -> "true") {
         val baseline = spark.sql(query)
         assert(baseline.queryExecution.analyzed.subqueries.nonEmpty)
-        withSparkSQLConf(reuse -> "true") {
+        withSparkSQLConf(enabled -> "true") {
           val merged = spark.sql(query)
           def scans(df: org.apache.spark.sql.DataFrame): Int = {
             val p = df.queryExecution.optimizedPlan
@@ -107,9 +106,11 @@ abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
           }
           assert(scans(baseline) > 1, baseline.queryExecution.optimizedPlan)
           assert(scans(merged) == 1, merged.queryExecution.optimizedPlan)
+          assert(other.sql(query).queryExecution.analyzed.subqueries.nonEmpty)
           assert(merged.schema == baseline.schema)
           assert(merged.collect().toList == baseline.collect().toList)
         }
+        assert(spark.sql(query).queryExecution.analyzed.subqueries.nonEmpty)
       }
     }
   }
@@ -138,7 +139,7 @@ abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
   }
 
   test("leave scan-side effects, deletion vectors and read options on the original plan") {
-    withSparkSQLConf(reuse -> "true") {
+    withSparkSQLConf(reuse -> "true", enabled -> "true") {
       val definition = "CREATE TABLE sales (qty INT, tax DECIMAL(9,2), net DECIMAL(9,2))"
       val rules = Seq(
         "scan.plan-auto-tag-for-read.time-retained" -> "1 h",

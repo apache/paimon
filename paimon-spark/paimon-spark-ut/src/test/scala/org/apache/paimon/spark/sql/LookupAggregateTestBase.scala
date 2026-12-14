@@ -19,17 +19,14 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.spark.extensions.PaimonLookupAggregateExtensions
 
 import org.apache.spark.SparkConf
 
 abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
-  override protected def sparkConf: SparkConf = {
-    val conf = super.sparkConf.set("spark.sql.ansi.enabled", "false")
-    conf.set(
-      "spark.sql.extensions",
-      conf.get("spark.sql.extensions") + "," + classOf[PaimonLookupAggregateExtensions].getName)
-  }
+  override protected def sparkConf: SparkConf =
+    super.sparkConf
+      .set("spark.sql.ansi.enabled", "false")
+      .set("spark.paimon.aggregate.before-lookup.enabled", "true")
 
   test("handle missing keys, duplicate dimension keys and nullable facts") {
     withTable("fact", "dim", "dates") {
@@ -93,14 +90,14 @@ abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
         """SELECT name AS customer, city, yr, SUM(v) AS total
           |FROM labels JOIN sales ON id=fk JOIN days ON dt=d
           |WHERE yr BETWEEN 2001 AND 2002 GROUP BY name, city, yr""".stripMargin
-      val rule = "org.apache.paimon.spark.extensions.AggregateBeforeLookup"
+      val enabled = "spark.paimon.aggregate.before-lookup.enabled"
       val small = base.replace("SUM(v)", "SUM(w+w)")
       def check(query: String, rewrite: Boolean): Unit = {
         val df = spark.sql(query)
         val plan = df.queryExecution.optimizedPlan.treeString
         assert(plan.contains("_paimon_partial") == rewrite, plan)
         val rows = df.collect().map(_.toString).sorted.toList
-        withSparkSQLConf("spark.sql.optimizer.excludedRules" -> rule) {
+        withSparkSQLConf(enabled -> "false") {
           val ref = spark.sql(query)
           assert(!ref.queryExecution.optimizedPlan.treeString.contains("_paimon_partial"))
           assert(ref.schema == df.schema)

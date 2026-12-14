@@ -19,24 +19,22 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.spark.extensions.PaimonRangeAggregateExtensions
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 
 abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
-  override protected def sparkConf: SparkConf = {
-    val conf = super.sparkConf.set("spark.sql.ansi.enabled", "false")
-    conf.set(
-      "spark.sql.extensions",
-      conf.get("spark.sql.extensions") + "," + classOf[PaimonRangeAggregateExtensions].getName)
-  }
+  override protected def sparkConf: SparkConf =
+    super.sparkConf
+      .set("spark.sql.ansi.enabled", "false")
+      .set("spark.paimon.aggregate.merge-filtered.enabled", "true")
 
   private def check(query: String, expected: Int): Unit = {
-    withSparkSQLConf("spark.sql.execution.reuseSubquery" -> "false") {
+    val enabled = "spark.paimon.aggregate.merge-filtered.enabled"
+    withSparkSQLConf(enabled -> "false") {
       val reference = spark.sql(query)
       val rows = reference.collect().toList
-      withSparkSQLConf("spark.sql.execution.reuseSubquery" -> "true") {
+      withSparkSQLConf(enabled -> "true") {
         val result = spark.sql(query)
         val plan = result.queryExecution.optimizedPlan
         val scans = plan.collect { case scan: DataSourceV2ScanRelation => scan }
@@ -60,6 +58,9 @@ abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
       sql("INSERT INTO sales VALUES (1, NULL), (1, 2), (2, 3), (2, 3), (NULL, 1)")
       check(query, 1)
       withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        check(query, 3)
+      }
+      withSparkSQLConf("spark.sql.execution.reuseSubquery" -> "false") {
         check(query, 3)
       }
       check(query.replace("COUNT(v)", "SUM(v)"), 3)
