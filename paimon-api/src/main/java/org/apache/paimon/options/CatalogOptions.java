@@ -144,6 +144,15 @@ public class CatalogOptions {
                     .withDescription(
                             "Controls the maximum number of deletion vector meta that can be cached.");
 
+    public static final ConfigOption<MemorySize> CACHE_GLOBAL_INDEX_MAX_MEMORY =
+            key("cache.global-index.max-memory")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(128))
+                    .withDescription(
+                            "Controls the maximum memory to cache global index file blocks, shared "
+                                    + "by scans of all tables loaded from the catalog. Set to 0 to "
+                                    + "disable.");
+
     public static final ConfigOption<Boolean> CASE_SENSITIVE =
             ConfigOptions.key("case-sensitive")
                     .booleanType()

@@ -81,6 +81,11 @@ public class Bitmap64DeletionVector implements DeletionVector {
     }
 
     @Override
+    public boolean isRangeDeleted(long startInclusive, long endExclusive) {
+        return roaringBitmap.containsRange(startInclusive, endExclusive);
+    }
+
+    @Override
     public boolean isEmpty() {
         return roaringBitmap.isEmpty();
     }

@@ -67,6 +67,7 @@ public class SortedGlobalIndexWriter implements Serializable {
     private final FileStoreTable table;
     private final RowType rowType;
     private final Options options;
+    private final boolean singleFilePerShard;
     private Options indexOptions;
 
     private List<DataField> indexFields;
@@ -78,10 +79,17 @@ public class SortedGlobalIndexWriter implements Serializable {
     }
 
     public SortedGlobalIndexWriter(Table table, String indexType, Options options) {
+        this(table, indexType, options, false);
+    }
+
+    /** A row ID shard already bounds the size of a scalar bitmap file. */
+    public SortedGlobalIndexWriter(
+            Table table, String indexType, Options options, boolean singleFilePerShard) {
         this.indexType = indexType;
         this.table = (FileStoreTable) table;
         this.rowType = this.table.rowType();
         this.options = options;
+        this.singleFilePerShard = singleFilePerShard;
         this.indexOptions = options;
     }
 
@@ -112,7 +120,7 @@ public class SortedGlobalIndexWriter implements Serializable {
     }
 
     public long recordsPerRange() {
-        return (long) (targetRecordsPerFile() * FLOATING);
+        return singleFilePerShard ? Long.MAX_VALUE : (long) (targetRecordsPerFile() * FLOATING);
     }
 
     public long targetRecordsPerFile() {

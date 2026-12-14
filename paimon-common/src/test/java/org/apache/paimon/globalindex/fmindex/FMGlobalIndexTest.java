@@ -63,6 +63,10 @@ import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -647,6 +651,79 @@ public class FMGlobalIndexTest {
         assertThatThrownBy(() -> new FMGlobalIndexer(dataField, invalidPageSize))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("demand page size");
+    }
+
+    @Test
+    public void testConcurrentQueriesShareReadsWithinOneReader() throws Exception {
+        Options options = new Options();
+        options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 2);
+        options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
+        indexer = new FMGlobalIndexer(dataField, options);
+        List<GlobalIndexIOMeta> files =
+                writeData(Arrays.asList(str("banana"), null, str("cabana")), 0);
+        AtomicInteger reads = new AtomicInteger();
+        fileReader =
+                meta -> new CountingVectoredInput(fileIO.newInputStream(meta.filePath()), reads);
+
+        ExecutorService workers = Executors.newFixedThreadPool(8);
+        List<Integer> counts = new ArrayList<>();
+        try {
+            for (int queries : new int[] {1, 8}) {
+                indexer = new FMGlobalIndexer(dataField, options);
+                try (GlobalIndexReader reader = createReader(files, 3)) {
+                    CyclicBarrier start = new CyclicBarrier(queries);
+                    List<Future<Void>> tasks = new ArrayList<>();
+                    for (int i = 0; i < queries; i++) {
+                        tasks.add(
+                                workers.submit(
+                                        () -> {
+                                            start.await(10, TimeUnit.SECONDS);
+                                            assertRows(
+                                                    reader.visitContains(fieldRef, str("ana"))
+                                                            .join(),
+                                                    0L,
+                                                    2L);
+                                            assertRows(reader.visitIsNull(fieldRef).join(), 1L);
+                                            return null;
+                                        }));
+                    }
+                    for (Future<Void> task : tasks) {
+                        task.get(15, TimeUnit.SECONDS);
+                    }
+                    counts.add(reads.getAndSet(0));
+                    assertRows(reader.visitContains(fieldRef, str("ana")).join(), 0L, 2L);
+                    assertThat(reads).hasValue(0);
+                }
+                // Reopening on the same indexer validates the directory again and reuses blocks.
+                try (GlobalIndexReader reopened = createReader(files, 3)) {
+                    assertRows(reopened.visitContains(fieldRef, str("ana")).join(), 0L, 2L);
+                    assertRows(reopened.visitIsNull(fieldRef).join(), 1L);
+                    assertThat(reads.getAndSet(0)).isPositive().isLessThan(counts.get(0));
+                }
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+        // A fresh indexer loads its own blocks once, regardless of query count.
+        assertThat(counts.get(0)).isPositive();
+        assertThat(counts.get(1)).isEqualTo(counts.get(0));
+    }
+
+    @Test
+    public void testLocateHintsReleaseEvictedBlocks() {
+        FMIndexReadContext context = new FMIndexReadContext(4);
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(new Path(basePath, "fm.index"), 8, new byte[0]);
+        FMIndexReadContext.LocateBlocks hits = context.new LocateBlocks(file);
+        FMIndexFile.BlockInfo first = new FMIndexFile.BlockInfo(0, 4, 4, 0, 1);
+        FMIndexFile.BlockInfo second = new FMIndexFile.BlockInfo(4, 4, 4, 0, 2);
+        int[] values = {1};
+        context.put(file, first, int[].class, values, 4);
+        assertThat(hits.get(first, int[].class)).isSameAs(values);
+        context.put(file, second, int[].class, new int[] {2}, 4);
+        assertThat(hits.get(first, int[].class)).isNull();
+        context.put(file, first, int[].class, new int[] {1}, 4);
+        assertThat(hits.get(first, int[].class)).isNotSameAs(values).containsExactly(1);
     }
 
     @Test
