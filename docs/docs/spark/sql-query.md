@@ -267,7 +267,9 @@ extension at startup. For example, to enable only the join rules, use the follow
   for a positive `IN` projecting only the left key, or group repeated build keys on a
   null-safe semi join. A distinct left projection can test membership against the
   integer keys of an unfiltered partitioned fact table. This requires a single equality
-  to a filtered lookup and no other fact columns.
+  to a filtered lookup and no other fact columns. This last rewrite only applies when
+  automatic broadcast joins are disabled, including any adaptive broadcast threshold.
+  Keeping the inner join lets Spark broadcast a small left input.
 * A filtered, unpartitioned input with an empty split plan can eliminate an inner join.
   This requires full scans to be allowed. A row count estimate of zero is insufficient.
 

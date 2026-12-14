@@ -345,7 +345,9 @@ abstract class PaimonJoinExtensionsTestBase extends PaimonSparkTestBase {
       sql("INSERT INTO r VALUES (1, 1), (1, 2), (2, 1), (2, 2), (4, 3), (NULL, 2)")
       val joins = " FROM src JOIN lookup ON src.k=lookup.k JOIN r ON src.k=r.k WHERE src.active=1"
       val q = "SELECT DISTINCT src.v" + joins
-      withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false") {
+      withSparkSQLConf(
+        "spark.sql.cbo.joinReorder.enabled" -> "false",
+        "spark.sql.autoBroadcastJoinThreshold" -> "-1") {
         def semi(query: String) = spark
           .sql(query)
           .queryExecution
@@ -357,6 +359,11 @@ abstract class PaimonJoinExtensionsTestBase extends PaimonSparkTestBase {
         val df = spark.sql(q)
         val optimized = df.queryExecution.optimizedPlan
         assert(semi(q) == 1, optimized)
+        withSparkSQLConf(
+          "spark.sql.adaptive.enabled" -> "true",
+          "spark.sql.adaptive.autoBroadcastJoinThreshold" -> "16384") {
+          assert(semi(q) == 0)
+        }
         assert(
           optimized.find {
             case Join(_, _: Aggregate, LeftSemi, _, _) => true
@@ -372,6 +379,37 @@ abstract class PaimonJoinExtensionsTestBase extends PaimonSparkTestBase {
         assert(semi(q.replace(" WHERE src.active=1", "")) == 0)
         assert(semi("SELECT src.v, count(1)" + joins + " GROUP BY src.v") == 0)
         assert(spark.sql("SELECT src.v" + joins).collect.length == 9)
+      }
+    }
+  }
+
+  test("preserve a broadcastable left input when distinct fact keys are expensive") {
+    withTable("src", "lookup", "facts") {
+      sql("CREATE TABLE src (k INT, v INT, active INT) USING paimon")
+      sql("CREATE TABLE lookup (k INT) USING paimon")
+      sql("CREATE TABLE facts (k INT, dt INT) USING paimon PARTITIONED BY (dt)")
+      sql("INSERT INTO src VALUES (1,21,1), (2,31,0), (3,42,1)")
+      sql("INSERT INTO lookup VALUES (1), (1), (3)")
+      sql("INSERT INTO facts SELECT CAST(id AS INT), 1 FROM range(0,100000,1,1)")
+      withSparkSQLConf(
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.cbo.joinReorder.enabled" -> "false",
+        "spark.sql.autoBroadcastJoinThreshold" -> "16384") {
+        val df = spark.sql("""SELECT DISTINCT src.v FROM src JOIN lookup ON src.k=lookup.k
+                             |JOIN facts ON src.k=facts.k WHERE src.active=1""".stripMargin)
+        val plan = df.queryExecution.sparkPlan
+        assert(
+          plan.find {
+            case b: BroadcastHashJoinExec =>
+              b.buildSide.toString == "BuildLeft" && b.joinType == Inner
+            case _ => false
+          }.isDefined,
+          plan)
+        assert(df.queryExecution.optimizedPlan.find {
+          case j: Join => j.joinType == LeftSemi
+          case _ => false
+        }.isEmpty)
+        assert(df.collect().map(_.getInt(0)).sorted.toList == List(21, 42))
       }
     }
   }

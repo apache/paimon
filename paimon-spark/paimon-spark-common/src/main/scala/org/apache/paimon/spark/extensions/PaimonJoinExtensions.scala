@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, LongType}
 
 /**
@@ -134,6 +135,15 @@ private[spark] object PushDownLookupJoins extends Rule[LogicalPlan] with Predica
     ) return false
     val t = j.right.output.head.dataType
     if (t != IntegerType && t != LongType) return false
+
+    // Before V2 pushdown we cannot ask the left input for statistics. A semi
+    // join cannot broadcast its left side, so leave that choice to Spark
+    // whenever static or adaptive planning can select a broadcast join.
+    if (
+      conf.autoBroadcastJoinThreshold >= 0 ||
+      (conf.adaptiveExecutionEnabled &&
+        conf.getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD).exists(_ >= 0))
+    ) return false
 
     val chain = steps(j.left)
     chain.size >= 2 && chain.forall(
