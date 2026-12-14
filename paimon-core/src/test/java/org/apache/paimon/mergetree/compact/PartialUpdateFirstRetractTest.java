@@ -21,11 +21,14 @@ package org.apache.paimon.mergetree.compact;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.mergetree.compact.aggregate.FieldAggregator;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.UserDefinedSeqComparator;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -214,6 +217,71 @@ class PartialUpdateFirstRetractTest {
                                 RowKind.UPDATE_AFTER,
                                 GenericRow.of(1, 11, null)));
         assertThat(function.getResult().value()).isEqualTo(GenericRow.of(1, 11, 20));
+    }
+
+    @Test
+    void testAggregatorIsResetOncePerKey() {
+        RowType type =
+                RowType.of(DataTypes.INT().notNull(), DataTypes.BIGINT(), DataTypes.BIGINT());
+        InternalRow.FieldGetter[] getters = new InternalRow.FieldGetter[type.getFieldCount()];
+        for (int i = 0; i < getters.length; i++) {
+            getters[i] = InternalRow.createFieldGetter(type.getTypeAt(i), i);
+        }
+        CountingResetAgg aggregator = new CountingResetAgg(type);
+        MergeFunction<KeyValue> function =
+                new PartialUpdateMergeFunction(
+                        getters,
+                        false,
+                        Collections.singletonMap(
+                                2, UserDefinedSeqComparator.create(type, new int[] {2}, true)),
+                        Collections.singletonMap(1, aggregator),
+                        true,
+                        false,
+                        Collections.emptySet(),
+                        new boolean[] {false, true, true});
+        function.reset();
+        assertThat(aggregator.resets).isEqualTo(1);
+        function.add(
+                new KeyValue()
+                        .replace(
+                                GenericRow.of(1),
+                                1,
+                                RowKind.UPDATE_BEFORE,
+                                GenericRow.of(1, 5L, 1L)));
+        function.getResult();
+        function.reset();
+        assertThat(aggregator.resets).isEqualTo(2);
+    }
+
+    /** A sum without an extension of the retraction-first methods, which counts its resets. */
+    private static class CountingResetAgg extends FieldAggregator {
+
+        private static final long serialVersionUID = 1L;
+
+        private int resets;
+
+        private CountingResetAgg(RowType type) {
+            super("counting", type.getTypeAt(1));
+        }
+
+        @Override
+        public Object agg(Object accumulator, Object inputField) {
+            return accumulator == null || inputField == null
+                    ? (accumulator == null ? inputField : accumulator)
+                    : (long) accumulator + (long) inputField;
+        }
+
+        @Override
+        public Object retract(Object accumulator, Object retractField) {
+            return accumulator == null || retractField == null
+                    ? accumulator
+                    : (long) accumulator - (long) retractField;
+        }
+
+        @Override
+        public void reset() {
+            resets++;
+        }
     }
 
     private ReducerMergeFunctionWrapper newReducer() {

@@ -142,6 +142,10 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final List<WrapperWithFieldIndex<FieldsComparator>> fieldSeqComparators;
     private final boolean fieldSequenceEnabled;
     private final List<WrapperWithFieldIndex<FieldAggregator>> fieldAggregators;
+    private final List<WrapperWithFieldIndex<FieldAggregator>> retractionFirstAggregators;
+    /** The retraction-first aggregators that are not the field aggregators themselves. */
+    private final List<FieldAggregator> extraAggregators;
+
     private final Map<Integer, Object> emptyAccumulators;
 
     private final boolean removeRecordOnDelete;
@@ -163,6 +167,11 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
      */
     private boolean meetInsert;
 
+    /**
+     * The aggregators of the current merge, see {@link FieldAggregator#retractionFirstAggregator}.
+     */
+    private List<WrapperWithFieldIndex<FieldAggregator>> aggregators;
+
     protected PartialUpdateMergeFunction(
             InternalRow.FieldGetter[] getters,
             boolean ignoreDelete,
@@ -176,6 +185,17 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         this.ignoreDelete = ignoreDelete;
         this.fieldSeqComparators = getKeySortedListFromMap(fieldSeqComparators);
         this.fieldAggregators = getKeySortedListFromMap(fieldAggregators);
+        this.retractionFirstAggregators = new ArrayList<>();
+        this.extraAggregators = new ArrayList<>();
+        for (WrapperWithFieldIndex<FieldAggregator> field : this.fieldAggregators) {
+            FieldAggregator aggregator = field.getValue().retractionFirstAggregator();
+            retractionFirstAggregators.add(
+                    new WrapperWithFieldIndex<>(aggregator, field.fieldIndex));
+            if (aggregator != field.getValue()) {
+                extraAggregators.add(aggregator);
+            }
+        }
+        this.aggregators = this.fieldAggregators;
         // Aggregators that define an empty accumulator start from it, or from null for a nullable
         // field, instead of from a leading retraction. Other fields are seeded as before.
         this.emptyAccumulators = new HashMap<>();
@@ -212,7 +232,9 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         this.notNullColumnFilled = false;
         this.row = new GenericRow(getters.length);
         this.latestSequenceNumber = 0;
+        this.aggregators = fieldAggregators;
         fieldAggregators.forEach(w -> w.getValue().reset());
+        extraAggregators.forEach(FieldAggregator::reset);
     }
 
     @Override
@@ -224,6 +246,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
             if (!notNullColumnFilled) {
                 if (fieldSequenceEnabled && !ignoreDelete) {
                     initRetractRow(row, kv.value());
+                    aggregators = retractionFirstAggregators;
                 } else {
                     initRow(row, kv.value());
                 }
@@ -295,7 +318,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                 fieldSeqComparators.iterator();
         WrapperWithFieldIndex<FieldsComparator> curComparator =
                 comparatorIter.hasNext() ? comparatorIter.next() : null;
-        Iterator<WrapperWithFieldIndex<FieldAggregator>> aggIter = fieldAggregators.iterator();
+        Iterator<WrapperWithFieldIndex<FieldAggregator>> aggIter = aggregators.iterator();
         WrapperWithFieldIndex<FieldAggregator> curAgg = aggIter.hasNext() ? aggIter.next() : null;
 
         boolean[] isProcessedSequenceField = new boolean[getters.length];
@@ -381,6 +404,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     currentDeleteRow = true;
                     row = new GenericRow(getters.length);
                     initRow(row, kv.value());
+                    aggregators = fieldAggregators;
                     return;
                 }
             }
@@ -391,7 +415,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                 fieldSeqComparators.iterator();
         WrapperWithFieldIndex<FieldsComparator> curComparator =
                 comparatorIter.hasNext() ? comparatorIter.next() : null;
-        Iterator<WrapperWithFieldIndex<FieldAggregator>> aggIter = fieldAggregators.iterator();
+        Iterator<WrapperWithFieldIndex<FieldAggregator>> aggIter = aggregators.iterator();
         WrapperWithFieldIndex<FieldAggregator> curAgg = aggIter.hasNext() ? aggIter.next() : null;
 
         for (int i = 0; i < getters.length; i++) {
@@ -433,8 +457,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                         if (aggregator == null) {
                             row.setField(i, null);
                         } else {
-                            // retract agg field
-                            Object accumulator = getters[i].getFieldOrNull(row);
+                            // retract agg field, whose accumulator may be wider than its type
+                            Object accumulator = row.getField(i);
                             row.setField(
                                     i,
                                     aggregator.retract(
@@ -443,7 +467,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     }
                 } else if (aggregator != null) {
                     // retract agg field for old sequence
-                    Object accumulator = getters[i].getFieldOrNull(row);
+                    Object accumulator = row.getField(i);
                     row.setField(
                             i,
                             aggregator.retract(accumulator, getters[i].getFieldOrNull(kv.value())));
@@ -457,6 +481,14 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         // contribution, so those start empty, even if their sequence group skips every record.
         initRow(row, value);
         emptyAccumulators.forEach(row::setField);
+        for (WrapperWithFieldIndex<FieldAggregator> field : retractionFirstAggregators) {
+            int i = field.fieldIndex;
+            row.setField(
+                    i,
+                    field.getValue()
+                            .retractionFirstAccumulator(
+                                    row.getField(i), getters[i].getFieldOrNull(value)));
+        }
     }
 
     private GenericRow copyRow(GenericRow row) {
@@ -493,18 +525,23 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
         RowKind rowKind = currentDeleteRow || !meetInsert ? RowKind.DELETE : RowKind.INSERT;
         GenericRow result = row;
-        if (fieldSequenceEnabled && !meetInsert && !currentDeleteRow && !ignoreDelete) {
-            // A later merge retracts the DELETE payload again. Let each aggregator convert its
-            // retraction-only accumulator, and keep the accumulator for subsequent calls to add().
-            for (WrapperWithFieldIndex<FieldAggregator> field : fieldAggregators) {
+        if (aggregators == retractionFirstAggregators) {
+            // The merge started with a retraction. Let each aggregator convert its accumulator
+            // into the field type, and keep the accumulator for subsequent calls to add(). If the
+            // merge only retracted, a later merge retracts the DELETE payload again.
+            boolean retractionOnly = !meetInsert && !currentDeleteRow;
+            for (WrapperWithFieldIndex<FieldAggregator> field : aggregators) {
                 int i = field.fieldIndex;
                 Object accumulator = row.getField(i);
-                Object retraction = field.getValue().retractionResult(accumulator);
-                if (retraction != accumulator) {
+                Object value =
+                        retractionOnly
+                                ? field.getValue().retractionResult(accumulator)
+                                : field.getValue().mergedResult(accumulator);
+                if (value != accumulator) {
                     if (result == row) {
                         result = copyRow(row);
                     }
-                    result.setField(i, retraction);
+                    result.setField(i, value);
                 }
             }
         }
