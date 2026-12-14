@@ -1068,6 +1068,25 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
     }
 
     @Test
+    void testOverBudgetBitmapRetriesPartialVectorFilter() throws Exception {
+        FileStoreTable table = createTable("vector_bitmap_budget_and", schemaBuilder(false));
+        String[] names = {"alpha", "beta", "gamma"};
+        float[][] vectors = {{1.0f, 0.0f}, {0.6f, 0.8f}, {0.0f, 1.0f}};
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitIdBTreeIndex(table, names.length);
+        long budget = buildAndCommitIdBitmapIndex(table);
+        table =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size", budget + " b"));
+
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate filter = PredicateBuilder.and(b.greaterOrEqual(0, 1), b.notEqual(0, 2));
+        assertThat(search(table, filter, 1)).containsExactly(1L);
+    }
+
+    @Test
     public void testPartiallyIndexedConjunctionRanksOnlyMatchingRows() throws Exception {
         createTableDefault();
         FileStoreTable table = getTableDefault();

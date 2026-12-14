@@ -820,18 +820,12 @@ class GlobalIndexQuery {
                         Range.sortAndMergeOverlap(ranges, true));
         // An alternative can replace an over-budget Bitmap only if it evaluated every live row
         // requested by the ranked lookup. Otherwise the caller must use its normal fallback.
-        if (eligibleRows != null) {
-            if (!evaluated || declined) {
-                return Optional.empty();
-            }
-            if (bitmapBudgetDeclined) {
-                RoaringNavigableMap64 covered =
-                        GlobalIndexResult.fromRanges(evaluatedCoverage).results();
-                covered.and(eligibleRows);
-                if (covered.getLongCardinality() != eligibleRows.getLongCardinality()) {
-                    return Optional.empty();
-                }
-            }
+        if (eligibleRows != null
+                && (!evaluated
+                        || declined
+                        || (bitmapBudgetDeclined
+                                && !coversRows(evaluatedCoverage, eligibleRows)))) {
+            return Optional.empty();
         }
         return evaluated || (!declined && !bitmapBudgetDeclined)
                 ? Optional.of(
@@ -844,6 +838,15 @@ class GlobalIndexQuery {
                                         ? Collections.emptyList()
                                         : Collections.singletonList(predicate)))
                 : Optional.empty();
+    }
+
+    static boolean coversRows(@Nullable List<Range> coverage, RoaringNavigableMap64 rows) {
+        if (coverage == null) {
+            return false;
+        }
+        RoaringNavigableMap64 covered = GlobalIndexResult.fromRanges(coverage).results();
+        covered.and(rows);
+        return covered.getLongCardinality() == rows.getLongCardinality();
     }
 
     private Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>>

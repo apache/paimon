@@ -449,17 +449,28 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         if (eligibleRows == null) {
             return globalIndexEvaluator.evaluateWithContributingFields(predicate);
         }
+        Optional<GlobalIndexEvaluator.Evaluation> evaluation;
         try (GlobalIndexEvaluator evaluator = createEvaluator(eligibleRows)) {
-            Optional<GlobalIndexEvaluator.Evaluation> evaluation =
-                    evaluator.evaluateWithContributingFields(predicate, eligibleRows);
-            if (evaluation.isPresent()) {
-                return evaluation;
-            }
+            evaluation = evaluator.evaluateWithContributingFields(predicate, eligibleRows);
         }
-        // The eager union requires all readers to answer. A second look at the metadata can
-        // identify an alternative index whose coverage makes the declined Bitmap redundant.
-        return bitmapBudgetFallback(predicate)
-                .flatMap(alternative -> evaluateQuery(alternative, eligibleRows));
+        if (evaluation.map(GlobalIndexEvaluator.Evaluation::allPredicatesEvaluated).orElse(false)) {
+            return evaluation;
+        }
+        // An AND can still supply candidates when a Bitmap reader declined one conjunct.
+        // The retry must cover the entire ranking scope, including the other conjuncts.
+        Optional<GlobalIndexEvaluator.Evaluation> alternative =
+                bitmapBudgetFallback(predicate)
+                        .flatMap(queryPlan -> evaluateQuery(queryPlan, eligibleRows))
+                        .filter(
+                                result ->
+                                        GlobalIndexQuery.coversRows(
+                                                result.coveredRanges(), eligibleRows));
+        return !evaluation.isPresent()
+                        || alternative
+                                .map(GlobalIndexEvaluator.Evaluation::allPredicatesEvaluated)
+                                .orElse(false)
+                ? alternative
+                : evaluation;
     }
 
     Optional<GlobalIndexQuery> bitmapBudgetFallback(Predicate predicate) {

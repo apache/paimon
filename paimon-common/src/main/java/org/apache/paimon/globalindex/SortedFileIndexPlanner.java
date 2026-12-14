@@ -155,9 +155,14 @@ class SortedFileIndexPlanner extends SortedFileMetaSelector {
     @Override
     public Optional<List<GlobalIndexIOMeta>> visitBetween(
             FieldRef fieldRef, Object from, Object to) {
+        return selectRangeFiles(from, to, true, true);
+    }
+
+    Optional<List<GlobalIndexIOMeta>> selectRangeFiles(
+            Object from, Object to, boolean fromInclusive, boolean toInclusive) {
         return to == null
                 ? Optional.empty()
-                : fallback(() -> super.visitBetween(fieldRef, from, to), from);
+                : fallback(() -> selectRange(from, to, fromInclusive, toInclusive), from);
     }
 
     @Override

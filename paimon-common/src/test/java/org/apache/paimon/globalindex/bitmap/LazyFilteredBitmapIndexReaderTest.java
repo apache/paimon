@@ -357,6 +357,12 @@ public class LazyFilteredBitmapIndexReaderTest {
             assertRows(reader.visitGreaterThan(intFieldRef, 255).join(), 6L, 7L);
             assertRows(reader.visitGreaterOrEqual(intFieldRef, 255).join(), 5L, 6L, 7L);
             assertRows(reader.visitBetween(intFieldRef, -256, 255).join(), 1L, 2L, 3L, 4L, 5L);
+            assertRows(
+                    reader.visitRange(intFieldRef, -256, 255, false, true).join(), 2L, 3L, 4L, 5L);
+            assertRows(
+                    reader.visitRange(intFieldRef, -256, 255, true, false).join(), 1L, 2L, 3L, 4L);
+            assertRows(reader.visitRange(intFieldRef, -256, 255, false, false).join(), 2L, 3L, 4L);
+            assertRows(reader.visitRange(intFieldRef, -256, -256, false, true).join());
             assertRows(reader.visitBetween(intFieldRef, -255, 254).join(), 2L, 3L, 4L);
             assertRows(
                     reader.visitBetween(intFieldRef, -2000, 2000).join(),
@@ -621,7 +627,13 @@ public class LazyFilteredBitmapIndexReaderTest {
                         .createShardedReader(counting, shards, newDirectExecutorService())) {
             assertThat(reader.visitContains(fieldRef, str("a")).join()).isEmpty();
             assertThat(reader.visitLike(fieldRef, str("%a%")).join()).isEmpty();
+            assertThat(reader.visitRange(fieldRef, str("Alpha"), str("Delta"), true, true).join())
+                    .isEmpty();
             assertThat(counting.openCount()).isZero();
+            assertRows(
+                    reader.visitRange(fieldRef, str("Alpha"), str("Delta"), true, false).join(),
+                    0L);
+            assertThat(counting.openCount()).isEqualTo(1);
             assertRows(reader.visitEqual(fieldRef, str("Alpha")).join(), 0L);
             assertRows(reader.visitGreaterOrEqual(fieldRef, str("D")).join(), 1L << 32);
             assertThat(counting.openCount()).isEqualTo(2);

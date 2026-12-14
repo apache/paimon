@@ -245,10 +245,29 @@ public class SortedFileMetaSelector implements FunctionVisitor<Optional<List<Glo
     @Override
     public Optional<List<GlobalIndexIOMeta>> visitBetween(
             FieldRef fieldRef, Object from, Object to) {
-        if (from == null || to == null || compareKeys(from, to) > 0) {
+        return selectRange(from, to, true, true);
+    }
+
+    protected Optional<List<GlobalIndexIOMeta>> selectRange(
+            Object from, Object to, boolean fromInclusive, boolean toInclusive) {
+        if (from == null || to == null) {
             return Optional.of(Collections.emptyList());
         }
-        return Optional.of(filter(meta -> !meta.onlyNulls() && overlaps(meta, from, to)));
+        int boundsOrder = compareKeys(from, to);
+        if (boundsOrder > 0 || (boundsOrder == 0 && !(fromInclusive && toInclusive))) {
+            return Optional.of(Collections.emptyList());
+        }
+        return Optional.of(
+                filter(
+                        meta -> {
+                            if (meta.onlyNulls()) {
+                                return false;
+                            }
+                            int lower = compareLastKey(meta, from);
+                            int upper = compareFirstKey(meta, to);
+                            return (lower > 0 || (fromInclusive && lower == 0))
+                                    && (upper < 0 || (toInclusive && upper == 0));
+                        }));
     }
 
     @Override

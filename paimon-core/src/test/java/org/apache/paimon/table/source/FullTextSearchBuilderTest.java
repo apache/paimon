@@ -27,6 +27,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ResultEntry;
@@ -189,6 +190,112 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                         .withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 1))
                         .executeLocal();
         assertThat(result.results()).containsExactly(1L, 2L, 3L, 4L, 5L);
+    }
+
+    @Test
+    void testOverBudgetBitmapRetriesPartialRankedFilter() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        String[] documents = {
+            "paimon lake", "paimon lake", "paimon lake", "paimon lake", "paimon lake", "paimon lake"
+        };
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitIdBTreeIndex(table, documents.length);
+        long firstShard = buildAndCommitIdIndexRange(table, "bitmap", new Range(0, 2));
+        long secondShard = buildAndCommitIdIndexRange(table, "bitmap", new Range(3, 5));
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate lower = b.greaterOrEqual(0, 1);
+        Predicate upper = b.notEqual(0, 3);
+        Predicate conjunction = PredicateBuilder.and(lower, upper);
+
+        for (long budget :
+                new long[] {firstShard + secondShard, Math.max(firstShard, secondShard)}) {
+            FileStoreTable configured =
+                    table.copy(
+                            Collections.singletonMap(
+                                    "bitmap-index.fallback-scan-max-size", budget + " b"));
+            assertThat(searchWithFilter(configured, conjunction, 6).results())
+                    .as("AND with a Bitmap budget of %d bytes", budget)
+                    .containsExactly(1L, 2L, 4L, 5L);
+            assertThat(
+                            searchWithFilter(configured, PredicateBuilder.and(upper, lower), 6)
+                                    .results())
+                    .containsExactly(1L, 2L, 4L, 5L);
+            assertThat(
+                            searchWithFilter(
+                                            configured,
+                                            PredicateBuilder.or(conjunction, b.equal(0, 0)),
+                                            6)
+                                    .results())
+                    .containsExactly(0L, 1L, 2L, 4L, 5L);
+            assertThat(
+                            searchWithFilter(
+                                            configured,
+                                            PredicateBuilder.and(lower, b.equal(0, 7)),
+                                            6)
+                                    .results())
+                    .isEmpty();
+            Predicate bounded = PredicateBuilder.and(b.greaterOrEqual(0, 0), b.lessThan(0, 2));
+            assertThat(searchWithFilter(configured, bounded, 6).results())
+                    .as("paired range bounds with a Bitmap budget of %d bytes", budget)
+                    .containsExactly(0L, 1L);
+            Predicate shardBoundary =
+                    PredicateBuilder.and(b.greaterOrEqual(0, 0), b.lessThan(0, 3));
+            assertThat(searchWithFilter(configured, shardBoundary, 6).results())
+                    .as(
+                            "exclusive bound at a shard boundary with a Bitmap budget of %d bytes",
+                            budget)
+                    .containsExactly(0L, 1L, 2L);
+        }
+    }
+
+    @Test
+    void testOverBudgetBitmapKeepsOriginalCandidatesWhenRetryIsUnsafe() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        String[] documents = {"keyword", "keyword", "keyword", "keyword", "keyword", "keyword"};
+        writeDocuments(table, documents);
+        buildAndCommitIdBTreeIndex(table, documents.length);
+        buildAndCommitBTreeIndex(table, Arrays.copyOf(documents, 3));
+        long firstShard = buildAndCommitIdIndexRange(table, "bitmap", new Range(0, 2));
+        long secondShard = buildAndCommitIdIndexRange(table, "bitmap", new Range(3, 5));
+        table =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size",
+                                Math.max(firstShard, secondShard) + " b"));
+        List<IndexFileMeta> files = new ArrayList<>();
+        for (String indexType : Arrays.asList("btree", "bitmap")) {
+            table.store()
+                    .newIndexFileHandler()
+                    .scan(indexType)
+                    .forEach(entry -> files.add(entry.indexFile()));
+        }
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate lower = b.greaterOrEqual(0, 1);
+        RoaringNavigableMap64 eligible = GlobalIndexResult.fromRange(new Range(0, 5)).results();
+        try (DataEvolutionGlobalIndexScanner scanner =
+                DataEvolutionGlobalIndexScanner.createForScalarFilters(
+                                table, table.latestSnapshot().get(), null, files)
+                        .get()) {
+            // The retry can evaluate both predicates, but the content index covers only [0, 2].
+            Predicate gap =
+                    PredicateBuilder.and(lower, b.equal(1, BinaryString.fromString("keyword")));
+            Evaluation partial = scanner.scanWithCoverage(gap, eligible).get();
+            assertThat(partial.allPredicatesEvaluated()).isFalse();
+            assertThat(partial.result().results()).containsExactly(0L, 1L, 2L);
+
+            // The retry can cover the eligible rows for id but cannot evaluate NOT LIKE.
+            Predicate unsupported =
+                    PredicateBuilder.and(
+                            lower,
+                            b.notEqual(0, 3),
+                            b.notLike(1, BinaryString.fromString("%missing%")));
+            partial = scanner.scanWithCoverage(unsupported, eligible).get();
+            assertThat(partial.allPredicatesEvaluated()).isFalse();
+            assertThat(partial.result().results()).containsExactly(0L, 1L, 2L, 4L, 5L);
+        }
     }
 
     @ParameterizedTest

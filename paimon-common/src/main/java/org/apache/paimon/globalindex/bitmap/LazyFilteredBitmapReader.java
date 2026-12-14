@@ -287,6 +287,17 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
     }
 
     @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitRange(
+            FieldRef fieldRef, Object from, Object to, boolean fromInclusive, boolean toInclusive) {
+        return visitRange(
+                from,
+                to,
+                fromInclusive,
+                toInclusive,
+                reader -> reader.visitRange(from, to, fromInclusive, toInclusive));
+    }
+
+    @Override
     protected Optional<GlobalIndexResult> visitBetween(
             BitmapIndexReader reader, Object from, Object to) {
         return reader.visitBetween(from, to);
