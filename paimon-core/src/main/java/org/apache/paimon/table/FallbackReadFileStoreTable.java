@@ -30,6 +30,7 @@ import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.options.Options;
@@ -174,6 +175,12 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
     public FileStoreTable switchToBranch(String branchName) {
         return new FallbackReadFileStoreTable(
                 switchWrappedToBranch(branchName), other, wrappedFirst);
+    }
+
+    @Override
+    public void setFileFormatMetadataCache(FileReadCache cache) {
+        super.setFileFormatMetadataCache(cache);
+        other.setFileFormatMetadataCache(cache);
     }
 
     @Override

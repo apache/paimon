@@ -35,6 +35,7 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.DataFileRecordReader;
 import org.apache.paimon.io.FileIndexEvaluator;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.mergetree.compact.ConcatRecordReader;
 import org.apache.paimon.partition.PartitionUtils;
 import org.apache.paimon.predicate.Predicate;
@@ -103,6 +104,7 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
     @Nullable private TopN topN;
     @Nullable private Long limit;
     @Nullable private ReadBatchSizer readBatchSizer;
+    @Nullable private FileReadCache fileFormatMetadataCache;
 
     public RawFileSplitRead(
             FileIO fileIO,
@@ -172,6 +174,11 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
     @Override
     public SplitRead<InternalRow> withLimit(@Nullable Long limit) {
         this.limit = limit;
+        return this;
+    }
+
+    public RawFileSplitRead withFileFormatMetadataCache(@Nullable FileReadCache cache) {
+        this.fileFormatMetadataCache = cache;
         return this;
     }
 
@@ -380,7 +387,8 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
                         dataFilePathFactory.toPath(file),
                         file.fileSize(),
                         selection,
-                        readBatchSizer);
+                        readBatchSizer,
+                        fileFormatMetadataCache);
         if (rowTrackingEnabled) {
             formatReaderContext.withFallbackFields(
                     file.firstRowId() == null

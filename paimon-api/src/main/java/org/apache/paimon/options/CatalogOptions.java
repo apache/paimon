@@ -144,6 +144,14 @@ public class CatalogOptions {
                     .withDescription(
                             "Controls the maximum number of deletion vector meta that can be cached.");
 
+    public static final ConfigOption<MemorySize> CACHE_FILE_FORMAT_METADATA_MAX_SIZE =
+            key("cache.file-format-metadata.max-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(64))
+                    .withDescription(
+                            "Maximum memory per catalog for Parquet footers, ROW metadata and "
+                                    + "decoded BLOB indexes. Set to 0 to disable.");
+
     public static final ConfigOption<MemorySize> CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE =
             key("cache.global-index-metadata.max-size")
                     .memoryType()

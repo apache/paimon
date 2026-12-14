@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.GlobalIndexCache;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
@@ -51,6 +52,7 @@ import static org.apache.paimon.options.CatalogOptions.CACHE_DV_MAX_NUM;
 import static org.apache.paimon.options.CatalogOptions.CACHE_ENABLED;
 import static org.apache.paimon.options.CatalogOptions.CACHE_EXPIRE_AFTER_ACCESS;
 import static org.apache.paimon.options.CatalogOptions.CACHE_EXPIRE_AFTER_WRITE;
+import static org.apache.paimon.options.CatalogOptions.CACHE_FILE_FORMAT_METADATA_MAX_SIZE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_MAX_MEMORY;
@@ -79,6 +81,7 @@ public class CachingCatalog extends DelegateCatalog {
     // partition cache will affect data latency
     @Nullable protected Cache<Identifier, List<Partition>> partitionCache;
     @Nullable protected DVMetaCache dvMetaCache;
+    protected final FileReadCache fileFormatMetadataCache;
     protected final GlobalIndexCache globalIndexCache;
 
     public CachingCatalog(Catalog wrapped, Options options) {
@@ -133,6 +136,8 @@ public class CachingCatalog extends DelegateCatalog {
         }
 
         // Preserve explicit zero budgets so readers do not fall back to private caches.
+        this.fileFormatMetadataCache =
+                new FileReadCache(options.get(CACHE_FILE_FORMAT_METADATA_MAX_SIZE).getBytes());
         this.globalIndexCache =
                 new GlobalIndexCache(
                         options.get(CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE).getBytes(),
@@ -332,6 +337,7 @@ public class CachingCatalog extends DelegateCatalog {
             if (dvMetaCache != null) {
                 storeTable.setDVMetaCache(dvMetaCache);
             }
+            storeTable.setFileFormatMetadataCache(fileFormatMetadataCache);
             storeTable.setGlobalIndexCache(globalIndexCache);
         }
 

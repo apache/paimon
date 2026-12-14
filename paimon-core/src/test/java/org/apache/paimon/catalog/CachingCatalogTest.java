@@ -77,6 +77,7 @@ import static java.util.Collections.singletonList;
 import static java.util.Collections.singletonMap;
 import static org.apache.paimon.data.BinaryString.fromString;
 import static org.apache.paimon.options.CatalogOptions.CACHE_EXPIRE_AFTER_ACCESS;
+import static org.apache.paimon.options.CatalogOptions.CACHE_FILE_FORMAT_METADATA_MAX_SIZE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_MAX_MEMORY;
@@ -713,6 +714,43 @@ class CachingCatalogTest extends CatalogTestBase {
         assertThat(caching.manifestSidecarCache).isNull();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"append", "primary-key", "data-evolution"})
+    void testFileFormatMetadataReachesReaders(String mode) throws Exception {
+        CachingCatalog caching = new CachingCatalog(catalog, new Options());
+        Identifier id = Identifier.create("db", "cached_data");
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.STRING())
+                        .column("col2", DataTypes.STRING())
+                        .option("file.format", "parquet");
+        if ("primary-key".equals(mode)) {
+            schema.primaryKey("pk").option("bucket", "1");
+        } else if ("data-evolution".equals(mode)) {
+            schema.option("row-tracking.enabled", "true").option("data-evolution.enabled", "true");
+        }
+        caching.createTable(id, schema.build(), false);
+        FileStoreTable table = (FileStoreTable) caching.getTable(id);
+        writeTableForTestManifestCache(table);
+        assertThat(caching.fileFormatMetadataCache.retainedBytes()).isZero();
+        long bytes = 0;
+        for (int i = 0; i < 2; i++) {
+            ReadBuilder read = table.copy(Collections.emptyMap()).newReadBuilder();
+            List<Integer> ids = new ArrayList<>();
+            read.newRead()
+                    .createReader(read.newScan().plan())
+                    .forEachRemaining(row -> ids.add(row.getInt(0)));
+            assertThat(ids).containsExactlyInAnyOrder(1, 2);
+            if (i == 0) {
+                bytes = caching.fileFormatMetadataCache.retainedBytes();
+                assertThat(bytes).isPositive();
+            } else {
+                assertThat(caching.fileFormatMetadataCache.retainedBytes()).isEqualTo(bytes);
+            }
+        }
+    }
+
     @Test
     public void testReadCachesAreSharedWithinOneCatalog() throws Exception {
         CachingCatalog caching = new CachingCatalog(catalog, new Options());
@@ -727,20 +765,29 @@ class CachingCatalogTest extends CatalogTestBase {
         assertThat(table.copy(Collections.emptyMap()).globalIndexCache())
                 .isSameAs(caching.globalIndexCache);
 
+        assertThat(table.fileFormatMetadataCache()).isSameAs(caching.fileFormatMetadataCache);
+        assertThat(((FileStoreTable) caching.getTable(second)).fileFormatMetadataCache())
+                .isSameAs(caching.fileFormatMetadataCache);
+        assertThat(table.copy(Collections.emptyMap()).fileFormatMetadataCache())
+                .isSameAs(caching.fileFormatMetadataCache);
+        assertThat(caching.fileFormatMetadataCache.maxBytes()).isEqualTo(64L << 20);
         assertThat(caching.globalIndexCache.metadata().maxBytes()).isEqualTo(32L << 20);
         assertThat(caching.globalIndexCache.content().maxBytes()).isEqualTo(128L << 20);
 
         CachingCatalog other = new CachingCatalog(catalog, new Options());
+        assertThat(other.fileFormatMetadataCache).isNotSameAs(caching.fileFormatMetadataCache);
         assertThat(other.globalIndexCache.metadata())
                 .isNotSameAs(caching.globalIndexCache.metadata());
         assertThat(other.globalIndexCache.content())
                 .isNotSameAs(caching.globalIndexCache.content());
 
         Options options = new Options();
+        options.set(CACHE_FILE_FORMAT_METADATA_MAX_SIZE, MemorySize.ofBytes(0));
         options.set(CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE, MemorySize.ofBytes(0));
         options.set(CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE, MemorySize.ofKibiBytes(32));
         FileStoreTable configured =
                 (FileStoreTable) new CachingCatalog(catalog, options).getTable(first);
+        assertThat(configured.fileFormatMetadataCache().maxBytes()).isZero();
         assertThat(configured.globalIndexCache().metadata().maxBytes()).isZero();
         assertThat(configured.globalIndexCache().content().maxBytes()).isEqualTo(32L << 10);
     }
