@@ -31,12 +31,12 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -63,30 +63,49 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
         this.cache = sharedCache;
     }
 
-    List<CompletableFuture<Optional<GlobalIndexResult>>> visitAllKeys(
+    CompletableFuture<Optional<GlobalIndexResult>> visitAllKeys(
             FieldRef field, List<Object> literals) {
         Set<Object> keys = new TreeSet<>(keySerializer.createComparator());
         keys.addAll(literals);
         Map<GlobalIndexIOMeta, List<Object>> byFile = new LinkedHashMap<>();
-        List<CompletableFuture<Optional<GlobalIndexResult>>> results = new ArrayList<>();
+        Map<Object, RoaringNavigableMap64> spanningKeys =
+                new TreeMap<>(keySerializer.createComparator());
         for (Object key : keys) {
             Optional<List<GlobalIndexIOMeta>> selected = fileSelector.visitEqual(field, key);
-            if (selected.isPresent() && selected.get().size() == 1) {
-                byFile.computeIfAbsent(selected.get().get(0), ignored -> new ArrayList<>())
-                        .add(key);
-            } else {
-                // A key can span several files. Union its postings before intersecting with other
-                // keys.
-                results.add(visitSelectedFiles(selected, reader -> reader.visitEqual(key)));
+            if (!selected.isPresent()) {
+                return CompletableFuture.completedFuture(Optional.empty());
+            }
+            if (selected.get().isEmpty()) {
+                return CompletableFuture.completedFuture(
+                        Optional.of(GlobalIndexResult.createEmpty()));
+            }
+            if (selected.get().size() > 1) {
+                spanningKeys.put(key, new RoaringNavigableMap64());
+            }
+            for (GlobalIndexIOMeta file : selected.get()) {
+                byFile.computeIfAbsent(file, ignored -> new ArrayList<>()).add(key);
             }
         }
-        byFile.forEach(
-                (file, fileKeys) ->
-                        results.add(
-                                visitSelectedFiles(
-                                        Optional.of(Collections.singletonList(file)),
-                                        reader -> reader.visitAllKeys(fileKeys))));
-        return results;
+
+        // Scan each file once. Intersect file-local keys immediately, but wait for every file
+        // to contribute to a spanning key's union before intersecting it.
+        List<CompletableFuture<Optional<RoaringNavigableMap64>>> results = new ArrayList<>();
+        for (Map.Entry<GlobalIndexIOMeta, List<Object>> entry : byFile.entrySet()) {
+            List<Object> fileKeys = entry.getValue();
+            results.add(visitFile(entry.getKey(), r -> r.visitAllKeys(fileKeys, spanningKeys)));
+        }
+        return CompletableFuture.allOf(results.toArray(new CompletableFuture[0]))
+                .thenApply(
+                        ignored -> {
+                            List<RoaringNavigableMap64> matches =
+                                    new ArrayList<>(spanningKeys.values());
+                            results.forEach(future -> future.join().ifPresent(matches::add));
+                            RoaringNavigableMap64 result = matches.get(0);
+                            for (int i = 1; i < matches.size() && !result.isEmpty(); i++) {
+                                result.and(matches.get(i));
+                            }
+                            return Optional.of(GlobalIndexResult.create(result));
+                        });
     }
 
     @Override

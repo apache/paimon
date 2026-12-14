@@ -35,8 +35,10 @@ import javax.annotation.Nullable;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
@@ -130,8 +132,10 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
         return createResult(in(literals));
     }
 
-    Optional<GlobalIndexResult> visitAllKeys(List<Object> sortedKeys) {
-        return createResult(queryKeys(sortedKeys, true));
+    // A file with only spanning keys contributes to their unions but has no local intersection.
+    Optional<RoaringNavigableMap64> visitAllKeys(
+            List<Object> sortedKeys, Map<Object, RoaringNavigableMap64> spanningKeys) {
+        return Optional.ofNullable(queryKeys(sortedKeys, true, spanningKeys));
     }
 
     Optional<GlobalIndexResult> visitNotIn(List<Object> literals) {
@@ -205,12 +209,17 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
             }
         }
 
-        return queryKeys(keys, false);
+        RoaringNavigableMap64 result = queryKeys(keys, false, Collections.emptyMap());
+        return result == null ? new RoaringNavigableMap64() : result;
     }
 
     // Logical order keeps keys from each dictionary together even for little-endian numbers.
     // Hold just the current block when the content cache is disabled or too small.
-    private RoaringNavigableMap64 queryKeys(Iterable<Object> sortedKeys, boolean matchAll) {
+    @Nullable
+    private RoaringNavigableMap64 queryKeys(
+            Iterable<Object> sortedKeys,
+            boolean matchAll,
+            Map<Object, RoaringNavigableMap64> spanningKeys) {
         RoaringNavigableMap64 result = null;
         List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryBlocks.get();
         BitmapGlobalIndexFormat.DictionaryBlock current = null;
@@ -223,6 +232,16 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
             }
             BitmapGlobalIndexFormat.BlockInfo posting =
                     index < 0 ? null : findBitmapBlock(current, key);
+            RoaringNavigableMap64 union = spanningKeys.get(key);
+            if (union != null) {
+                if (posting != null) {
+                    RoaringNavigableMap64 bitmap = readBitmap(posting);
+                    synchronized (union) {
+                        union.or(bitmap);
+                    }
+                }
+                continue;
+            }
             if (posting == null) {
                 if (matchAll) {
                     return new RoaringNavigableMap64();
@@ -240,7 +259,7 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
                 break;
             }
         }
-        return result == null ? new RoaringNavigableMap64() : result;
+        return result;
     }
 
     private RoaringNavigableMap64 startsWith(Object literal) {

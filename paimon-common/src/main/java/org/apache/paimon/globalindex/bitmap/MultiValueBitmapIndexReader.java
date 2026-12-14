@@ -87,24 +87,7 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
             }
         }
 
-        List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
-                bitmapReader.visitAllKeys(fieldRef, literals);
-        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
-                .thenApply(
-                        ignored -> {
-                            Optional<GlobalIndexResult> result = Optional.empty();
-                            for (CompletableFuture<Optional<GlobalIndexResult>> future : futures) {
-                                Optional<GlobalIndexResult> current = future.join();
-                                if (!current.isPresent()) {
-                                    return Optional.empty();
-                                }
-                                result =
-                                        result.isPresent()
-                                                ? Optional.of(result.get().and(current.get()))
-                                                : current;
-                            }
-                            return result;
-                        });
+        return bitmapReader.visitAllKeys(fieldRef, literals);
     }
 
     @Override

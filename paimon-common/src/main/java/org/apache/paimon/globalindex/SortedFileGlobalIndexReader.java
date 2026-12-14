@@ -341,12 +341,15 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
                 new ArrayList<>(selected.size());
         for (GlobalIndexIOMeta meta : selected) {
-            futures.add(
-                    CompletableFuture.supplyAsync(
-                            () -> visitor.apply(getOrCreateReader(meta)), executor));
+            futures.add(visitFile(meta, visitor));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
                 .thenApply(v -> unionResults(futures));
+    }
+
+    protected <T> CompletableFuture<T> visitFile(GlobalIndexIOMeta meta, Function<R, T> visitor) {
+        return CompletableFuture.supplyAsync(
+                () -> visitor.apply(getOrCreateReader(meta)), executor);
     }
 
     protected CompletableFuture<Optional<GlobalIndexResult>> visitAllFiles(

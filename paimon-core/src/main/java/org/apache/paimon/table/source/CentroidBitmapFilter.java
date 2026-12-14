@@ -20,6 +20,7 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.bitmap.CentroidBitmapIndex;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -179,10 +180,6 @@ final class CentroidBitmapFilter {
             List<Predicate> children;
             if (Or.INSTANCE.equals(function)) {
                 children = PredicateBuilder.splitOr(predicate);
-                LeafPredicate in = sameColumnIn(children);
-                if (in != null) {
-                    return bind(in, rowType, extraFieldIds, fields);
-                }
             } else if (And.INSTANCE.equals(function)) {
                 children = PredicateBuilder.splitAnd(predicate);
             } else {
@@ -191,7 +188,7 @@ final class CentroidBitmapFilter {
             if (children.isEmpty()) {
                 return null;
             }
-
+            GlobalIndexEvaluator.combineInPredicates(function, children, ignored -> true);
             List<Predicate> boundChildren = new ArrayList<>(children.size());
             for (Predicate child : children) {
                 Predicate bound = bind(child, rowType, extraFieldIds, fields);
@@ -200,7 +197,9 @@ final class CentroidBitmapFilter {
                 }
                 boundChildren.add(bound);
             }
-            return new CompoundPredicate(function, boundChildren);
+            return boundChildren.size() == 1
+                    ? boundChildren.get(0)
+                    : new CompoundPredicate(function, boundChildren);
         }
         if (!(predicate instanceof LeafPredicate)) {
             return null;
@@ -224,28 +223,5 @@ final class CentroidBitmapFilter {
         }
         fields.add(field);
         return leaf;
-    }
-
-    @Nullable
-    private static LeafPredicate sameColumnIn(List<Predicate> children) {
-        // PredicateBuilder represents short IN lists as an OR of equalities.
-        LeafPredicate first = null;
-        List<Object> values = new ArrayList<>();
-        for (Predicate child : children) {
-            if (!(child instanceof LeafPredicate)) {
-                return null;
-            }
-            LeafPredicate leaf = (LeafPredicate) child;
-            if (!Equal.INSTANCE.equals(leaf.function()) || !leaf.fieldRefOptional().isPresent()) {
-                return null;
-            }
-            if (first == null) {
-                first = leaf;
-            } else if (!first.fieldRefOptional().equals(leaf.fieldRefOptional())) {
-                return null;
-            }
-            values.add(leaf.literals().get(0));
-        }
-        return first == null ? null : LeafPredicate.of(first.transform(), In.INSTANCE, values);
     }
 }
