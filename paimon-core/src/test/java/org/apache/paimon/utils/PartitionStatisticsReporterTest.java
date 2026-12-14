@@ -32,14 +32,16 @@ import org.apache.paimon.table.PartitionModification;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
 import org.apache.paimon.shade.guava30.com.google.common.collect.Maps;
 
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.Collections;
 import java.util.List;
@@ -47,16 +49,31 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 /** Test for {@link PartitionStatisticsReporter}. */
 public class PartitionStatisticsReporterTest {
 
     @TempDir java.nio.file.Path tempDir;
 
-    @Test
-    public void testReportAction() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "false, true"})
+    public void testReportAction(boolean primaryKey, boolean dataEvolution) throws Exception {
         Path tablePath = new Path(tempDir.toString(), "table");
         SchemaManager schemaManager = new FileSystemSchemaManager(LocalFileIO.create(), tablePath);
+        Map<String, String> options = Maps.newHashMap();
+        if (primaryKey) {
+            options.put("bucket", "1");
+        }
+        if (dataEvolution) {
+            options.put("row-tracking.enabled", "true");
+            options.put("data-evolution.enabled", "true");
+        }
         Schema schema =
                 new Schema(
                         Lists.newArrayList(
@@ -64,8 +81,8 @@ public class PartitionStatisticsReporterTest {
                                 new DataField(1, "c2", DataTypes.STRING()),
                                 new DataField(2, "c3", DataTypes.STRING())),
                         Collections.singletonList("c1"),
-                        Collections.emptyList(),
-                        Maps.newHashMap(),
+                        primaryKey ? Lists.newArrayList("c1", "c2") : Collections.emptyList(),
+                        options,
                         "");
         schemaManager.createTable(schema);
 
@@ -124,8 +141,12 @@ public class PartitionStatisticsReporterTest {
                     }
                 };
 
+        FileStoreTable reportingTable = spy(table);
+        SnapshotReader reader = spy(table.newSnapshotReader());
+        doReturn(reader).when(reportingTable).newSnapshotReader();
+        PartitionModification modification = spy(partitionModification);
         PartitionStatisticsReporter action =
-                new PartitionStatisticsReporter(table, partitionModification);
+                new PartitionStatisticsReporter(reportingTable, modification);
         long time = 1729598544974L;
         action.report("c1=a/", time);
         assertThat(partitionParams).containsKey("c1=a/");
@@ -135,7 +156,32 @@ public class PartitionStatisticsReporterTest {
         assertThat(stats.fileSizeInBytes()).isGreaterThan(0); // fileSizeInBytes
         assertThat(stats.fileCount()).isEqualTo(1);
         assertThat(stats.lastFileCreationTime()).isEqualTo(1729598544974L);
-        assertThat(stats.totalBuckets()).isEqualTo(-1);
+        assertThat(stats.totalBuckets()).isEqualTo(primaryKey ? 1 : -1);
+
+        Map<String, Long> requested = Maps.newHashMap();
+        requested.put("c1=a/", time);
+        requested.put("c1=b/", time + 1);
+        requested.put("c1=empty/", time + 2);
+        partitionParams.clear();
+        action.report(requested);
+        action.report(Collections.emptyMap());
+        if (dataEvolution) {
+            verify(reader, never()).partitionEntries();
+            verify(reader, times(4)).read();
+        } else {
+            verify(reader, times(2)).partitionEntries();
+            verify(reader, never()).read();
+        }
+        verify(modification, times(2)).alterPartitions(anyList());
+        assertThat(partitionParams).hasSize(3);
+        assertThat(partitionParams.get("c1=a/").recordCount()).isEqualTo(2);
+        assertThat(partitionParams.get("c1=b/").recordCount()).isEqualTo(1);
+        assertThat(partitionParams.get("c1=b/").lastFileCreationTime()).isEqualTo(time + 1);
+        PartitionStatistics empty = partitionParams.get("c1=empty/");
+        assertThat(empty.fileCount()).isZero();
+        assertThat(empty.recordCount()).isZero();
+        assertThat(empty.fileSizeInBytes()).isZero();
+        assertThat(empty.lastFileCreationTime()).isEqualTo(time + 2);
         action.close();
         assertThat(closed).isTrue();
     }
