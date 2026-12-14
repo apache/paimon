@@ -22,7 +22,7 @@ import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.extensions.{PaimonRankCandidates, PaimonRankExtensions}
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{ExplainMode, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 
 abstract class PaimonRankTestBase extends PaimonSparkTestBase {
@@ -47,6 +47,8 @@ abstract class PaimonRankTestBase extends PaimonSparkTestBase {
     assert(outputs.size == (if (enabled) 1 else 0), plan.treeString)
     if (expectPruning) {
       assert(outputs.head >= result.size && outputs.head < 10000L, outputs)
+      val formatted = df.queryExecution.explainString(ExplainMode.fromString("formatted"))
+      assert(formatted.contains("PaimonRankCandidates"), formatted)
     }
     withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
       val base = spark.sql(stmt)
