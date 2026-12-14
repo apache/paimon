@@ -134,7 +134,7 @@ class NativeTableRead:
             if read.table.options.data_evolution_enabled() and any(map(is_dedicated, split.files)):
                 if len(split.files) == 1:
                     needs_merge = (DataFileMeta.is_vector_file(split.files[0].file_name)
-                                   or any(f.id == SpecialFields.SEQUENCE_NUMBER.id for f in read.read_type))
+                                   or any(f.id == SpecialFields.SEQUENCE_NUMBER.id for f in read._scan_read_type))
                 else:
                     needs_merge = any(all(map(is_dedicated, group)) for group in row_id_groups(split.files))
                 if needs_merge:

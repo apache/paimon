@@ -1441,6 +1441,12 @@ class DataEvolutionFormatsTest(unittest.TestCase):
 
         commit(data.select(['image']), first_row_id=1)
         check('5,6', {'_ROW_ID': [1, 2], 'image': [b'a', b'b'], 'embedding': [None, None]})
+        delta = table.copy({'incremental-between': '5,6'})
+        pb = delta.new_read_builder().with_projection(['_SEQUENCE_NUMBER']).new_predicate_builder()
+        for seq, images in [(6, [b'a', b'b']), (5, [])]:
+            with self.subTest(sequence_filter=seq):
+                rb = delta.new_read_builder().with_projection(['image']).with_filter(pb.equal('_SEQUENCE_NUMBER', seq))
+                self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).to_pydict(), {'image': images})
         check('4,6', {'_ROW_ID': [1, 2], 'v2': [None, [7., 8.]], 'image': [b'a', b'b']})
         commit(data.select(['embedding']).slice(0, 1), first_row_id=0)
         check('5,7', {'_ROW_ID': [0, 1, 2], 'embedding': [[1., 2.], None, None],
