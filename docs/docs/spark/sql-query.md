@@ -248,46 +248,43 @@ task-local file context, which is not carried through a shuffle.
 
 ### Reducing join and rank inputs
 
-In Spark 3 and Spark 4, two optional extensions in
-`org.apache.paimon.spark.extensions` can reduce the number of rows processed by
-a join or a window. Add one or both after the Paimon session
-extension at startup. For example, to enable only the join rules, use the following.
+The standard `PaimonSparkSessionExtensions` registers four independent optimizations
+in Spark 3 and Spark 4. All are disabled by default. Enable only the ones that help
+your workload. For example, to filter rank candidates for subsequent queries, run
 
-```bash
---conf spark.sql.extensions=org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions,org.apache.paimon.spark.extensions.PaimonJoinExtensions
+```sql
+SET `spark.paimon.rank.filter-candidates.enabled`=true;
 ```
 
-`PaimonJoinExtensions` applies to unhinted joins when CBO join reordering is off.
+The three join optimizations preserve join order. They skip hinted joins and
+respect CBO join reordering.
 
-* An independent lookup can filter one side of a compound inner join first, even when
-  another input groups rows and uses a `HAVING` filter. The rule keeps the grouped input
-  and its filter together. With exchange reuse enabled, it can preserve the same input
-  as a scalar subquery to allow Spark to share a shuffle.
-* For existence checks it can apply a lookup ahead of a semi join, use a semi join
-  for a positive `IN` projecting only the left key, or group repeated build keys on a
-  null-safe semi join. A distinct left projection can test membership against the
-  integer keys of an unfiltered partitioned fact table. This requires a single equality
-  to a filtered lookup and no other fact columns. This last rewrite only applies when
-  automatic broadcast joins are disabled, including any adaptive broadcast threshold.
-  Keeping the inner join lets Spark broadcast a small left input.
-* A filtered, unpartitioned input with an empty split plan can eliminate an inner join.
-  This requires full scans to be allowed. A row count estimate of zero is insufficient.
+* `spark.paimon.join.in-subquery.enabled` can use a semi join inside a positive
+  `IN` filter on a partitioned append table. When the subquery projects only a left
+  key, additional matches on the right cannot add that key to the membership set.
+  The filter stays in place. `NOT IN` and correlated checks keep their original plans.
+* `spark.paimon.join.deduplicate-semi-keys.enabled` groups repeated build
+  keys before a null-safe semi join, such as one produced by `INTERSECT`. It targets
+  a projection of integer or long columns from a lookup joined to a partitioned
+  append table and a filtered lookup. Nearly unique keys can make grouping more
+  expensive than exchanging the original rows.
+* `spark.paimon.join.prune-empty.enabled` can eliminate an inner join
+  when a filtered, unpartitioned input has an empty split plan. This requires
+  full scans to be allowed. A row count estimate of zero is insufficient. Planning
+  the filtered input can require additional metadata reads.
 
-Check join output rows and shuffle bytes. Weak filters or nearly unique build keys
-can increase work. Planning the filtered input can involve extra metadata I/O.
+`spark.paimon.rank.filter-candidates.enabled` handles `RANK() <= K` with
+one string, integer, long or date partition column, one numeric sort column and K
+from 1 to 1024. Each task drops a row only after seeing K strictly better rows in
+that group. Ties pass through. Spark still computes the final rank. Each task stores
+at most 16384 sort values across at most 1024 keys and stops filtering if a new key
+exceeds the size or capacity limit. Many ties can add CPU work without reducing
+shuffle. On Spark 3.5 and later, the strategy leaves a native `WindowGroupLimit` in
+place and only filters candidates when Spark has not planned that operator.
 
-`PaimonRankExtensions` handles `RANK() <= K` with one string, integer, long or date
-partition column, one numeric sort column and K from 1 to 1024. Each task drops a row
-only after seeing K strictly better rows in that group. Ties pass through. Spark
-still computes the final rank. Each task stores at most 16384 sort values across at
-most 1024 keys and stops filtering if a new key exceeds the size or capacity limit.
-Many ties can add CPU work without reducing shuffle. On Spark 3.5 and later, the
-extension leaves a native `WindowGroupLimit` in place and only filters candidates
-when Spark has not planned that operator.
-
-Both extensions require ordinary Paimon append scans in batch queries with ANSI mode
-off. With ANSI mode enabled (the Spark 4 default), Spark retains its normal plan.
-The extensions exclude query authorization, row tracking, data evolution, deletion vectors,
+These optimizations target ordinary Paimon append tables in batch queries with ANSI
+mode off. With ANSI mode enabled (the Spark 4 default), Spark retains its normal plan.
+The rules exclude query authorization, row tracking, data evolution, deletion vectors,
 explicit scan buckets and automatic scan protection tags. Logical rewrites also skip
 per-read overrides.
 

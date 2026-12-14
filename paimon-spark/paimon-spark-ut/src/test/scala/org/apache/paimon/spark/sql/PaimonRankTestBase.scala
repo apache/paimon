@@ -19,19 +19,19 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.spark.extensions.{PaimonRankCandidates, PaimonRankExtensions}
+import org.apache.paimon.spark.extensions.PaimonRankCandidates
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.execution.{ExplainMode, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 
 abstract class PaimonRankTestBase extends PaimonSparkTestBase {
-  override protected def sparkConf: SparkConf = {
-    val conf = super.sparkConf.set("spark.sql.optimizer.windowGroupLimitThreshold", "-1")
-    conf.set(
-      "spark.sql.extensions",
-      conf.get("spark.sql.extensions") + "," + classOf[PaimonRankExtensions].getName)
-  }
+  private val rankFilter = "spark.paimon.rank.filter-candidates.enabled"
+
+  override protected def sparkConf: SparkConf =
+    super.sparkConf
+      .set("spark.sql.optimizer.windowGroupLimitThreshold", "-1")
+      .set(rankFilter, "true")
 
   private def check(stmt: String, enabled: Boolean = true, expectPruning: Boolean = false): Unit = {
     val df = spark.sql(stmt)
@@ -49,8 +49,11 @@ abstract class PaimonRankTestBase extends PaimonSparkTestBase {
       assert(outputs.head >= result.size && outputs.head < 10000L, outputs)
       val formatted = df.queryExecution.explainString(ExplainMode.fromString("formatted"))
       assert(formatted.contains("PaimonRankCandidates"), formatted)
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        assert(!spark.sql(stmt).queryExecution.sparkPlan.toString.contains("PaimonRankCandidates"))
+      }
     }
-    withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+    withSparkSQLConf(rankFilter -> "false") {
       val base = spark.sql(stmt)
       assert(result == base.collect().map(_.toString).sorted.toList, stmt)
       assert(!base.queryExecution.executedPlan.toString.contains("PaimonRankCandidates"))

@@ -114,6 +114,7 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     }
 
     // optimization rules
+    extensions.injectPreCBORule(_ => OptimizePaimonSemiJoins)
     extensions.injectOptimizerRule(spark => ReplacePaimonFunctions(spark))
     extensions.injectOptimizerRule(spark => OptimizeMetadataOnlyDeleteFromPaimonTable(spark))
     extensions.injectOptimizerRule(_ => MergePaimonScalarSubqueries)
@@ -144,6 +145,8 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
 
     // planner extensions
     extensions.injectPlannerStrategy(spark => PaimonStrategy(spark))
+    extensions.injectPlannerStrategy(spark => new PaimonJoinStrategy(spark))
+    extensions.injectPlannerStrategy(spark => new PaimonRankStrategy(spark))
     // old compatible
     extensions.injectPlannerStrategy(spark => OldCompatibleStrategy(spark))
 

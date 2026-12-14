@@ -19,118 +19,66 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.spark.extensions.PaimonJoinExtensions
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.catalyst.expressions.EqualTo
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join}
 import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
-import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 
 abstract class PaimonJoinExtensionsTestBase extends PaimonSparkTestBase {
-  override protected def sparkConf: SparkConf = {
-    val conf = super.sparkConf.set("spark.sql.ansi.enabled", "false")
-    conf.set(
-      "spark.sql.extensions",
-      conf.get("spark.sql.extensions") + "," + classOf[PaimonJoinExtensions].getName)
-  }
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set("spark.sql.ansi.enabled", "false")
 
-  test("push down dimension filters and keep cross-input predicates and duplicate keys") {
+  private val optimizeIn = "spark.paimon.join.in-subquery.enabled"
+  private val deduplicate = "spark.paimon.join.deduplicate-semi-keys.enabled"
+  private val pruneEmpty = "spark.paimon.join.prune-empty.enabled"
+
+  test("preserve a compound join before equally selective lookups with opposite key skew") {
     withTable("a", "b", "dim") {
-      sql("CREATE TABLE a (id INT, n INT, dt INT) USING paimon")
-      sql("CREATE TABLE b (id INT, m INT, dt INT) USING paimon")
-      sql("CREATE TABLE dim (k INT, w INT, active INT) USING paimon")
-      sql("INSERT INTO a VALUES (1, 2, 10), (2, 3, 11), (NULL, 99, 10)")
-      sql("INSERT INTO b VALUES (1, 1, 11), (1, 1, 12), (1, 2, 10), (2, 1, 10)")
-      sql("INSERT INTO dim VALUES (10, 1, 1), (10, 1, 1), (11, 1, 0), (12, 2, 0)")
-      val query =
-        """SELECT a.id, b.dt, d.w, e.k FROM a JOIN b ON a.id=b.id
-          |JOIN dim d ON d.k=a.dt JOIN dim e ON e.k=b.dt
-          |WHERE d.w=e.w AND b.m<a.n AND d.active=1""".stripMargin
-      withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false") {
-        val df = spark.sql(query)
-        val plan = df.queryExecution.optimizedPlan
-        val joins = plan.collect { case j: Join => j }
-        assert(joins.size == 3)
-        assert(joins.head.condition.get.collect { case e: EqualTo => e }.size == 2, plan.treeString)
-        assert(df.collect().map(_.toSeq).toList == List.fill(2)(Seq(1, 11, 1, 11)))
-        Seq("spark.sql.ansi.enabled", "spark.sql.cbo.joinReorder.enabled").foreach {
-          key =>
-            withSparkSQLConf(key -> "true") {
-              val unchanged = spark.sql(query)
-              val root = unchanged.queryExecution.optimizedPlan.collect { case j: Join => j }.head
-              assert(root.right.find(_.isInstanceOf[Join]).isEmpty, root.treeString)
-              assert(unchanged.collect().toList == df.collect().toList)
-            }
-        }
-        val hinted = spark.sql(query.replace("SELECT ", "SELECT /*+ MERGE(b) */ "))
-        val base = hinted.queryExecution.optimizedPlan.collect { case j: Join => j }
-        assert(base.last.hint.rightHint.isDefined, base.toString)
-        assert(hinted.collect().toList == df.collect().toList)
-      }
-    }
-  }
-
-  test("keep a filtered group intact while moving a separate dimension in a wide join") {
-    withTable("a", "b", "d", "g", "cal") {
-      sql("CREATE TABLE a (id INT, k INT, dt INT) USING paimon")
-      sql("CREATE TABLE b (x INT, y INT, v INT) USING paimon")
-      sql("CREATE TABLE d (sk INT, active INT) USING paimon")
-      sql("CREATE TABLE g (z INT, cost INT) USING paimon")
-      sql("CREATE TABLE cal (day_id INT) USING paimon")
-      sql("INSERT INTO a VALUES (1,10,9), (1,10,9), (2,11,9), (3,12,9), (4,NULL,9)")
-      sql("INSERT INTO b VALUES (10,1,2), (10,1,3), (11,2,4), (12,3,5), (NULL,4,6)")
-      sql("INSERT INTO d VALUES (10,1), (10,1), (11,1), (12,0), (NULL,1)")
-      sql("INSERT INTO g VALUES (10,1), (10,2), (11,NULL), (12,7), (NULL,5)")
-      sql("INSERT INTO cal VALUES (9)")
-      val extra = (1 to 14).map(i => s"JOIN cal c$i ON a.dt=c$i.day_id").mkString(" ")
-      val query =
-        s"""SELECT a.id, b.v FROM a JOIN b ON a.k=b.x AND a.id=b.y
-           |JOIN (SELECT z FROM g GROUP BY z HAVING sum(cost)>2) t ON a.k=t.z
-           |$extra JOIN d ON d.sk=a.k AND d.active=1""".stripMargin
-      withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false") {
-        def check(stmt: String, moved: Boolean): Unit = {
-          val df = spark.sql(stmt)
+      sql("CREATE TABLE a (i INT, dt INT, k INT) USING paimon")
+      sql("CREATE TABLE b (ii INT, ts INT) USING paimon")
+      sql("CREATE TABLE dim (x INT, active INT) USING paimon")
+      sql("INSERT INTO a SELECT CAST(id AS INT), 1, IF(id=0,8,7) FROM range(0,128,1,1)")
+      sql("INSERT INTO b SELECT 0,1 FROM range(0,64,1,1)")
+      sql("""INSERT INTO dim
+            |SELECT CASE WHEN id IN (0,64) THEN 8 WHEN id<64 THEN 7
+            |            WHEN id<128 THEN 9 ELSE 10 END,
+            |       CASE WHEN id<64 THEN 1 WHEN id<128 THEN 2 ELSE 0 END
+            |FROM range(0,6400,1,1)""".stripMargin)
+      withSparkSQLConf(
+        optimizeIn -> "true",
+        deduplicate -> "true",
+        pruneEmpty -> "true",
+        "spark.sql.cbo.enabled" -> "true",
+        "spark.sql.cbo.joinReorder.enabled" -> "false") {
+        val first = "SELECT COUNT(*) FROM a JOIN b ON a.i=b.ii AND a.dt=b.ts"
+        val lookup = " JOIN dim ON a.k=dim.x WHERE dim.active="
+        assert(spark.sql(first).head().getLong(0) == 64L)
+        def check(active: Int): Unit = {
+          val df = spark.sql(first + lookup + active)
           val plan = df.queryExecution.optimizedPlan
           val joins = plan.collect { case j: Join => j }
-          val pair = joins.find(_.condition.exists(_.collect { case e: EqualTo => e }.size == 2))
-          assert(pair.isDefined, plan.treeString)
-          assert(pair.get.left.find(_.isInstanceOf[Join]).isDefined == moved, plan.treeString)
-          assert(
-            joins.count(_.right.find(_.isInstanceOf[Aggregate]).isDefined) == 1,
-            plan.treeString)
-          assert(
-            df.collect().map(_.toSeq).sortBy(_(1).asInstanceOf[Int]).toList ==
-              List.fill(4)(Seq(1, 2)) ++ List.fill(4)(Seq(1, 3)))
+          assert(joins.size == 2, plan.treeString)
+          val keys = joins.last.condition.get.references.map(_.name).toSet
+          assert(keys == Set("i", "dt", "ii", "ts"), plan.treeString)
+          assert(df.head().getLong(0) == 64L)
         }
-        check(query, moved = true)
-        check(query.replace("SELECT a.id", "SELECT /*+ MERGE(b) */ a.id"), moved = false)
+        check(1)
+        // Both filters keep 64 of 6400 rows. Joining the lookup first can
+        // multiply rows or discard almost all of them, even with column stats.
+        Seq("a", "b", "dim").foreach(
+          t => sql(s"ANALYZE TABLE $t COMPUTE STATISTICS FOR ALL COLUMNS"))
+        for ((active, matches) <- Seq(1 -> 8002L, 2 -> 1L)) {
+          assert(spark.sql("SELECT COUNT(*) FROM a" + lookup + active).head().getLong(0) == matches)
+          check(active)
+        }
       }
     }
   }
 
-  test("reorder a chain of overlapping compound joins only once") {
-    withTable("a", "b", "c") {
-      Seq("a", "b", "c").foreach {
-        table =>
-          sql(s"CREATE TABLE $table (k INT, v INT) USING paimon")
-          sql(s"INSERT INTO $table VALUES (1, 2), (1, 3)")
-      }
-      val query =
-        """SELECT a.k, b.v, c.v FROM a
-          |JOIN b ON a.k=b.k AND a.v=b.v
-          |JOIN c ON a.k=c.k AND a.v=c.v""".stripMargin
-      withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false") {
-        val df = spark.sql(query)
-        assert(df.collect().map(_.toSeq).toSet == Set(Seq(1, 2, 2), Seq(1, 3, 3)))
-      }
-    }
-  }
-
-  test("filter lookups before existence checks without multiplying or dropping matches") {
+  test("simplify only the inner join of a positive IN without moving existence checks") {
     withTable("f", "d", "e", "x", "y") {
       sql("CREATE TABLE f (k INT, a INT, b INT, p INT) USING paimon PARTITIONED BY (p)")
       sql("CREATE TABLE d (a INT, enabled INT) USING paimon")
@@ -157,22 +105,29 @@ abstract class PaimonJoinExtensionsTestBase extends PaimonSparkTestBase {
         assert(df.collect().map(r => (r.getInt(0), r.getInt(1))).toList.sorted == expected)
         df.queryExecution.optimizedPlan.collect { case j: Join => j }
       }
-      withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false") {
-        val correlated = check(base + exists)
-        assert(correlated.take(2).map(_.joinType).toSet == Set(LeftAnti, LeftSemi))
-        val in = check(base + keys)
-        assert(in.head.joinType == LeftSemi)
-        assert(in.count(_.joinType == LeftSemi) == 2, in.toString)
-        val notIn = spark.sql(base + "f.k NOT IN (" + subquery + ")")
-        assert(notIn.collect().isEmpty)
-        assert(
-          notIn.queryExecution.optimizedPlan.collect { case j: Join => j }.head.joinType == Inner)
-        val hinted = check(base + keys.replace("SELECT x.k", "SELECT /*+ MERGE(y) */ x.k"))
-        assert(hinted.exists(_.hint.rightHint.isDefined))
-        assert(hinted.count(_.joinType == LeftSemi) == 1)
-        withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
-          assert(check(base + keys).count(_.joinType == LeftSemi) == 1)
+      withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false", deduplicate -> "true") {
+        val original = check(base + exists).map(_.joinType)
+        assert(original.contains(LeftAnti) && original.contains(LeftSemi))
+        assert(check(base + keys).count(_.joinType == LeftSemi) == 1)
+        withSparkSQLConf(optimizeIn -> "true") {
+          assert(check(base + exists).map(_.joinType) == original)
+          val in = check(base + keys)
+          assert(in.head.joinType == Inner, in.toString)
+          assert(in.count(_.joinType == LeftSemi) == 2, in.toString)
+          val notIn = spark.sql(base + "f.k NOT IN (" + subquery + ")")
+          assert(notIn.collect().isEmpty)
+          assert(
+            notIn.queryExecution.optimizedPlan.collect { case j: Join => j }.head.joinType == Inner)
+          val hinted = check(base + keys.replace("SELECT x.k", "SELECT /*+ MERGE(y) */ x.k"))
+          assert(hinted.exists(_.hint.rightHint.isDefined))
+          assert(hinted.count(_.joinType == LeftSemi) == 1)
+          for (key <- Seq("spark.sql.ansi.enabled", "spark.sql.cbo.joinReorder.enabled")) {
+            withSparkSQLConf(key -> "true") {
+              assert(check(base + keys).count(_.joinType == LeftSemi) == 1)
+            }
+          }
         }
+        assert(check(base + keys).count(_.joinType == LeftSemi) == 1)
       }
     }
   }
@@ -189,9 +144,11 @@ abstract class PaimonJoinExtensionsTestBase extends PaimonSparkTestBase {
       val limit = "spark.sql.autoBroadcastJoinThreshold"
       withSparkSQLConf(
         limit -> "16384",
+        pruneEmpty -> "true",
         "spark.sql.cbo.enabled" -> "true",
         "spark.sql.cbo.joinReorder.enabled" -> "false",
-        "spark.sql.adaptive.enabled" -> "false") {
+        "spark.sql.adaptive.enabled" -> "false"
+      ) {
         val df = spark.sql(query)
         val dim = df.queryExecution.optimizedPlan.collectFirst {
           case f: Filter if f.output.exists(_.name == "grp") => f
@@ -235,18 +192,34 @@ abstract class PaimonJoinExtensionsTestBase extends PaimonSparkTestBase {
       withSparkSQLConf(
         "spark.sql.cbo.joinReorder.enabled" -> "false",
         "spark.sql.adaptive.enabled" -> "false") {
-        assert(pruned(query))
-        assert(spark.sql(query).collect().isEmpty)
-        assert(!pruned(query.replace("SELECT", "SELECT /*+ MERGE(d) */")))
-        val outer = "SELECT f.k FROM f LEFT JOIN d ON f.k=d.k AND d.x=7"
-        assert(!pruned(outer))
-        assert(spark.sql(outer).collect().length == 2)
-        withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
-          assert(!pruned(query))
-        }
-        sql("INSERT INTO d VALUES (2,7)")
+        val other = spark.newSession()
+        other.sql(s"USE paimon.$dbName0")
+        other.conf.set("spark.sql.adaptive.enabled", "false")
         assert(!pruned(query))
-        assert(spark.sql(query).head().getInt(0) == 2)
+        withSparkSQLConf(pruneEmpty -> "true") {
+          assert(pruned(query))
+          assert(
+            other
+              .sql(query)
+              .queryExecution
+              .sparkPlan
+              .find(_.isInstanceOf[LocalTableScanExec])
+              .isEmpty)
+          assert(spark.sql(query).collect().isEmpty)
+          assert(!pruned(query.replace("SELECT", "SELECT /*+ MERGE(d) */")))
+          val outer = "SELECT f.k FROM f LEFT JOIN d ON f.k=d.k AND d.x=7"
+          assert(!pruned(outer))
+          assert(spark.sql(outer).collect().length == 2)
+          withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+            assert(!pruned(query))
+          }
+        }
+        assert(!pruned(query))
+        sql("INSERT INTO d VALUES (2,7)")
+        withSparkSQLConf(pruneEmpty -> "true") {
+          assert(!pruned(query))
+          assert(spark.sql(query).head().getInt(0) == 2)
+        }
       }
     }
   }
@@ -265,120 +238,28 @@ abstract class PaimonJoinExtensionsTestBase extends PaimonSparkTestBase {
         """SELECT x,y FROM keys LEFT SEMI JOIN
           |(SELECT d.a,d.b FROM f JOIN d ON f.k=d.k JOIN e ON f.p=e.p WHERE e.flag=1) t
           |ON x <=> t.a AND y <=> t.b""".stripMargin
-      withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false") {
-        val df = spark.sql(query)
-        val build = df.queryExecution.optimizedPlan.collect {
-          case j: Join if j.joinType == LeftSemi => j.right
-        }.head
-        assert(build.isInstanceOf[Aggregate], build.treeString)
-        val rows = df.collect()
-        assert(rows.length == 3 && rows.count(r => r.isNullAt(0) && r.getInt(1) == 7) == 1)
-        assert(rows.count(r => !r.isNullAt(0) && r.getInt(0) == 5) == 2)
-        val inner = spark.sql(query.replace("LEFT SEMI JOIN", "JOIN"))
-        assert(inner.queryExecution.optimizedPlan.find(_.isInstanceOf[Aggregate]).isEmpty)
-        assert(inner.collect().length == 9)
-      }
-    }
-  }
-
-  test("keep the same exchange input as a scalar subquery over a shared compound join") {
-    withTable("a", "b", "d", "items") {
-      sql("CREATE TABLE a (k INT, n INT, fk INT, v INT) USING paimon")
-      sql("CREATE TABLE b (id INT, ticket INT) USING paimon")
-      sql("CREATE TABLE d (id INT, keep INT, tag STRING) USING paimon")
-      sql("CREATE TABLE items (id INT, color INT) USING paimon")
-      sql("""INSERT INTO a VALUES (1, 1, 10, 4), (1, 2, 10, 8),
-            |(2, 3, 20, 6), (2, 3, 10, 16), (NULL, 1, 10, 42)""".stripMargin)
-      sql("INSERT INTO b VALUES (1, 1), (1, 1), (1, 2), (2, 3), (3, 3), (NULL, 1)")
-      sql("INSERT INTO d VALUES (10, 1, 'x'), (10, 0, 'y'), (20, 0, 'z')")
-      sql("INSERT INTO items VALUES (1, 1), (1, 1), (2, 2), (3, 1)")
-      val grouped =
-        """SELECT a.k, d.tag, color, SUM(v) AS amount FROM a
-          |JOIN b ON a.k = b.id AND a.n = b.ticket
-          |JOIN d ON a.fk = d.id JOIN items i ON a.k = i.id
-          |WHERE d.keep = 1 GROUP BY a.k, d.tag, color""".stripMargin
-      val query =
-        s"""WITH matches AS ($grouped)
-           |SELECT k, tag, SUM(amount) FROM matches WHERE color = 1
-           |GROUP BY k, tag HAVING SUM(amount) > (SELECT AVG(amount) FROM matches)""".stripMargin
-      withSparkSQLConf(
-        "spark.sql.cbo.joinReorder.enabled" -> "false",
-        "spark.sql.adaptive.enabled" -> "false",
-        "spark.sql.autoBroadcastJoinThreshold" -> "-1") {
-        def check(q: String, lookups: Int): Unit = {
-          val df = spark.sql(q)
-          val plan = df.queryExecution.optimizedPlan
-          val compound = plan.collect {
-            case j: Join if j.condition.exists(_.collect { case e: EqualTo => e }.size == 2) => j
-          }.head
-          assert(compound.left.collect { case j: Join => j }.size == lookups, plan.treeString)
-          if (lookups == 1) {
-            val physical = df.queryExecution.executedPlan
-            assert(
-              (physical +: physical.subqueriesAll).exists(
-                _.find(_.isInstanceOf[ReusedExchangeExec]).isDefined),
-              physical.treeString)
-          }
-          assert(df.collect().map(_.toSeq).toList == List(Seq(1, "x", 32L)))
-        }
-        withSparkSQLConf("spark.sql.exchange.reuse" -> "true") {
-          check(query, 1)
-          // Matching column names and join keys alone cannot establish reuse.
-          val other = grouped.replace("d.keep = 1", "d.keep = 0")
-          check(query.replace("AVG(amount) FROM matches", s"AVG(amount) FROM ($other) alt"), 2)
-          check(query.replace("AVG(amount) FROM matches", "AVG(v) FROM a JOIN d ON a.fk = d.id"), 2)
-        }
-        withSparkSQLConf("spark.sql.exchange.reuse" -> "false") {
-          check(query, 2)
-        }
-      }
-    }
-  }
-
-  test("a distinct left projection only needs membership of a bare fact key") {
-    withTable("r", "src", "lookup") {
-      sql("CREATE TABLE src (k INT, v INT, active INT) USING paimon")
-      sql("CREATE TABLE lookup (k INT, v INT) USING paimon")
-      sql("CREATE TABLE r (k INT, daykey INT) USING paimon PARTITIONED BY(daykey)")
-      sql("INSERT INTO src VALUES (1, 21, 1), (1, 21, 1), (2, 21, 0), (3, 31, 1), (4, 42, 1)")
-      sql("INSERT INTO lookup VALUES (1, 1), (1, 2), (3, 5), (4, 7)")
-      sql("INSERT INTO r VALUES (1, 1), (1, 2), (2, 1), (2, 2), (4, 3), (NULL, 2)")
-      val joins = " FROM src JOIN lookup ON src.k=lookup.k JOIN r ON src.k=r.k WHERE src.active=1"
-      val q = "SELECT DISTINCT src.v" + joins
-      withSparkSQLConf(
-        "spark.sql.cbo.joinReorder.enabled" -> "false",
-        "spark.sql.autoBroadcastJoinThreshold" -> "-1") {
-        def semi(query: String) = spark
+      withSparkSQLConf("spark.sql.cbo.joinReorder.enabled" -> "false", optimizeIn -> "true") {
+        def grouped = spark
           .sql(query)
           .queryExecution
           .optimizedPlan
           .collect {
-            case j: Join if j.joinType == LeftSemi => j
+            case j: Join if j.joinType == LeftSemi => j.right
           }
-          .size
-        val df = spark.sql(q)
-        val optimized = df.queryExecution.optimizedPlan
-        assert(semi(q) == 1, optimized)
-        withSparkSQLConf(
-          "spark.sql.adaptive.enabled" -> "true",
-          "spark.sql.adaptive.autoBroadcastJoinThreshold" -> "16384") {
-          assert(semi(q) == 0)
+          .head
+          .isInstanceOf[Aggregate]
+        assert(!grouped)
+        withSparkSQLConf(deduplicate -> "true") {
+          assert(grouped)
+          val df = spark.sql(query)
+          val rows = df.collect()
+          assert(rows.length == 3 && rows.count(r => r.isNullAt(0) && r.getInt(1) == 7) == 1)
+          assert(rows.count(r => !r.isNullAt(0) && r.getInt(0) == 5) == 2)
+          val inner = spark.sql(query.replace("LEFT SEMI JOIN", "JOIN"))
+          assert(inner.queryExecution.optimizedPlan.find(_.isInstanceOf[Aggregate]).isEmpty)
+          assert(inner.collect().length == 9)
         }
-        assert(
-          optimized.find {
-            case Join(_, _: Aggregate, LeftSemi, _, _) => true
-            case _ => false
-          }.isDefined,
-          optimized)
-        assert(df.collect.map(_.getInt(0)).sorted.toList == List(21, 42))
-        assert(semi("SELECT src.v" + joins) == 0)
-        assert(semi("SELECT DISTINCT r.daykey" + joins) == 0)
-        assert(semi("SELECT /*+ BROADCAST(r) */ DISTINCT src.v" + joins) == 0)
-        assert(semi(q + " AND r.k>1") == 0)
-        assert(semi(q.replace("JOIN r ON", "LEFT JOIN r ON")) == 0)
-        assert(semi(q.replace(" WHERE src.active=1", "")) == 0)
-        assert(semi("SELECT src.v, count(1)" + joins + " GROUP BY src.v") == 0)
-        assert(spark.sql("SELECT src.v" + joins).collect.length == 9)
+        assert(!grouped)
       }
     }
   }
@@ -394,9 +275,14 @@ abstract class PaimonJoinExtensionsTestBase extends PaimonSparkTestBase {
       withSparkSQLConf(
         "spark.sql.adaptive.enabled" -> "false",
         "spark.sql.cbo.joinReorder.enabled" -> "false",
-        "spark.sql.autoBroadcastJoinThreshold" -> "16384") {
-        val df = spark.sql("""SELECT DISTINCT src.v FROM src JOIN lookup ON src.k=lookup.k
-                             |JOIN facts ON src.k=facts.k WHERE src.active=1""".stripMargin)
+        optimizeIn -> "true",
+        deduplicate -> "true",
+        pruneEmpty -> "true",
+        "spark.sql.autoBroadcastJoinThreshold" -> "16384"
+      ) {
+        val query = """SELECT DISTINCT src.v FROM src JOIN lookup ON src.k=lookup.k
+                      |JOIN facts ON src.k=facts.k WHERE src.active=1""".stripMargin
+        val df = spark.sql(query)
         val plan = df.queryExecution.sparkPlan
         assert(
           plan.find {
@@ -405,11 +291,14 @@ abstract class PaimonJoinExtensionsTestBase extends PaimonSparkTestBase {
             case _ => false
           }.isDefined,
           plan)
-        assert(df.queryExecution.optimizedPlan.find {
-          case j: Join => j.joinType == LeftSemi
-          case _ => false
-        }.isEmpty)
-        assert(df.collect().map(_.getInt(0)).sorted.toList == List(21, 42))
+        for (threshold <- Seq("16384", "-1")) {
+          withSparkSQLConf("spark.sql.autoBroadcastJoinThreshold" -> threshold) {
+            val distinct = spark.sql(query)
+            val joins = distinct.queryExecution.optimizedPlan.collect { case j: Join => j }
+            assert(joins.size == 2 && joins.forall(_.joinType == Inner), joins)
+            assert(distinct.collect().map(_.getInt(0)).sorted.toList == List(21, 42))
+          }
+        }
       }
     }
   }

@@ -18,10 +18,11 @@
 
 package org.apache.paimon.spark.extensions
 
-import org.apache.paimon.spark.{PaimonAppendScan, PaimonScan}
+import org.apache.paimon.spark.{PaimonAppendScan, PaimonScan, SparkConnectorOptions}
+import org.apache.paimon.spark.util.OptionUtils
 
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{SparkSession, SparkSessionExtensions}
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Window}
@@ -36,11 +37,6 @@ import org.apache.spark.sql.types.{DataType, DateType, IntegerType, LongType, Nu
 import java.util.{HashMap, PriorityQueue}
 
 /** Filter impossible top ranks before shuffling ordinary append rows. */
-class PaimonRankExtensions extends (SparkSessionExtensions => Unit) {
-  override def apply(extensions: SparkSessionExtensions): Unit =
-    extensions.injectPlannerStrategy(s => new PaimonRankStrategy(s))
-}
-
 private[spark] class PaimonRankStrategy(s: SparkSession) extends SparkStrategy {
   private val groupTypes = Set[DataType](StringType, IntegerType, LongType, DateType)
 
@@ -59,7 +55,9 @@ private[spark] class PaimonRankStrategy(s: SparkSession) extends SparkStrategy {
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
     case Filter(cond @ LessThanOrEqual(r: Attribute, IntegerLiteral(k)), w: Window)
-        if !plan.isStreaming && !s.sessionState.conf.ansiEnabled && k > 0 && k <= 1024 =>
+        if OptionUtils
+          .getOptionString(SparkConnectorOptions.FILTER_RANK_CANDIDATES_ENABLED)
+          .toBoolean && !plan.isStreaming && !s.sessionState.conf.ansiEnabled && k > 0 && k <= 1024 =>
       (w.windowExpressions, w.partitionSpec, w.orderSpec) match {
         case (
               Seq(alias @ Alias(WindowExpression(_: Rank, _), _)),

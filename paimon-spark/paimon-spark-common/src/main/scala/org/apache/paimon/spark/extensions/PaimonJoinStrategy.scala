@@ -18,7 +18,7 @@
 
 package org.apache.paimon.spark.extensions
 
-import org.apache.paimon.spark.{PaimonAppendScan, PaimonScan}
+import org.apache.paimon.spark.{PaimonAppendScan, PaimonScan, SparkConnectorOptions}
 import org.apache.paimon.spark.util.OptionUtils
 
 import org.apache.spark.sql.SparkSession
@@ -37,7 +37,9 @@ private[spark] class PaimonJoinStrategy(spark: SparkSession)
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
     case j @ Join(_, _, Inner, Some(_), JoinHint.NONE)
-        if !j.isStreaming && !sqlConf.ansiEnabled && !sqlConf.joinReorderEnabled &&
+        if OptionUtils
+          .getOptionString(SparkConnectorOptions.PRUNE_EMPTY_JOINS_ENABLED)
+          .toBoolean && !j.isStreaming && !sqlConf.ansiEnabled && !sqlConf.joinReorderEnabled &&
           OptionUtils.readAllowFullScan() && emptyInnerJoin(j) =>
       // Let Spark select the version-specific physical operator for an empty batch.
       Seq(planLater(LocalRelation(j.output)))
