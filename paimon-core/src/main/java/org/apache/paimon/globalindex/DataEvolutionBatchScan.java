@@ -100,6 +100,11 @@ public class DataEvolutionBatchScan implements DataTableScan {
     }
 
     @Override
+    public AppendBatchTableScan batchScan() {
+        return batchScan;
+    }
+
+    @Override
     public DataTableScan withShard(int indexOfThisSubtask, int numberOfParallelSubtasks) {
         batchScan.withShard(indexOfThisSubtask, numberOfParallelSubtasks);
         return this;

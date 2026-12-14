@@ -56,6 +56,7 @@ import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
+import org.apache.paimon.table.system.FilesTable;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
@@ -120,6 +121,24 @@ public class ChainTableFileStoreTableTest {
         String uuid = UUID.randomUUID().toString();
         commitUser = uuid;
         tableName = "chain_t_" + uuid.replace("-", "");
+    }
+
+    @Test
+    public void testFilesTableListsOnlyMainBranchPartitions() throws Exception {
+        createChainTable(options -> {});
+        FileStoreTable table = loadTable();
+        writeWithCommit(
+                table.switchToBranch(SNAPSHOT_BRANCH),
+                row(1L, 1L, "snapshot", "CN", "20250810", "20"));
+        writeWithCommit(table, row(2L, 1L, "main", "US", "20250810", "20"));
+
+        ReadBuilder builder = new FilesTable(loadTable()).newReadBuilder();
+        List<String> partitions = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                builder.newRead().createReader(builder.newScan().plan())) {
+            reader.forEachRemaining(row -> partitions.add(row.getString(0).toString()));
+        }
+        assertThat(partitions).containsExactly("{US, 20250810, 20}");
     }
 
     @ParameterizedTest

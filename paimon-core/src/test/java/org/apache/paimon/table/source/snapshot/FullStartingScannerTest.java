@@ -62,6 +62,21 @@ public class FullStartingScannerTest extends ScannerTestBase {
     }
 
     @Test
+    public void testPreparedEmptyScanStaysEmptyAfterFirstCommit() throws Exception {
+        FullStartingScanner scanner = new FullStartingScanner(table.snapshotManager());
+        assertThat(scanner.prepareRead(snapshotReader)).isNull();
+
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                StreamTableCommit commit = table.newCommit(commitUser)) {
+            write.write(rowData(1, 10, 100L));
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+
+        assertThat(scanner.scanPartitions(snapshotReader)).isEmpty();
+        assertThat(scanner.scan(snapshotReader)).isInstanceOf(StartingScanner.NoSnapshot.class);
+    }
+
+    @Test
     public void testNoSnapshot() {
         SnapshotManager snapshotManager = table.snapshotManager();
         FullStartingScanner scanner = new FullStartingScanner(snapshotManager);

@@ -18,8 +18,16 @@
 
 package org.apache.paimon.table.source;
 
+import javax.annotation.Nullable;
+
 /** Table scan for data table. */
 public interface DataTableScan extends InnerTableScan {
+
+    /** Returns the underlying batch scan when a single branch determines the starting snapshot. */
+    @Nullable
+    default AbstractBatchTableScan batchScan() {
+        return null;
+    }
 
     /** Specify the shard to be read, and allocate sharded files to read records. */
     DataTableScan withShard(int indexOfThisSubtask, int numberOfParallelSubtasks);
