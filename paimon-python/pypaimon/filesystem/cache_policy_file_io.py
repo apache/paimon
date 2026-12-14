@@ -20,6 +20,7 @@ import logging
 import os
 import socket
 import threading
+import weakref
 from typing import Dict, List
 from urllib.parse import urlparse
 
@@ -81,6 +82,10 @@ class CachePolicyFileIO(FileIO):
     WRITE_CACHE_ENABLED_TAG = "write"
     DISABLE_CACHE_TAG = "none"
 
+    _INSTANCES = weakref.WeakSet()
+    _INSTANCES_LOCK = threading.Lock()
+    _FORK_LOCK = threading.Lock()
+
     @classmethod
     def create(cls, path: str, catalog_options: Options, file_io_factory=None) -> FileIO:
         """Create an origin FileIO, wrapping it only when cache policy is active."""
@@ -111,12 +116,25 @@ class CachePolicyFileIO(FileIO):
         return result
 
     @classmethod
+    def _parse_policy_tags(cls, policy) -> set:
+        if not policy:
+            return set()
+        return {
+            token.strip().lower()
+            for token in str(policy).split(",")
+            if token.strip()
+        }
+
+    @classmethod
     def _cache_enabled(cls, options: Options) -> bool:
-        policy = options.get(CatalogOptions.IO_CACHE_POLICY)
-        return (
-            policy is not None
-            and cls.DISABLE_CACHE_TAG not in policy
-        )
+        tags = cls._parse_policy_tags(options.get(CatalogOptions.IO_CACHE_POLICY))
+        if cls.DISABLE_CACHE_TAG in tags:
+            return False
+        return bool(tags & {
+            cls.META_CACHE_ENABLED_TAG,
+            cls.READ_CACHE_ENABLED_TAG,
+            cls.WRITE_CACHE_ENABLED_TAG,
+        })
 
     def __init__(
             self,
@@ -133,13 +151,19 @@ class CachePolicyFileIO(FileIO):
         self._file_io_factory = file_io_factory
         self._cache_file_io = None
         self._cache_unavailable = False
+        self._closed = False
         self._cache_file_io_lock = threading.RLock()
         self._filesystem_path_prefix = self._infer_filesystem_path_prefix()
 
-        policy = catalog_options.get(CatalogOptions.IO_CACHE_POLICY) or ""
-        self.meta_cache_enabled = self.META_CACHE_ENABLED_TAG in policy
-        self.read_cache_enabled = self.READ_CACHE_ENABLED_TAG in policy
-        self.write_cache_enabled = self.WRITE_CACHE_ENABLED_TAG in policy
+        policy_tags = self._parse_policy_tags(
+            catalog_options.get(CatalogOptions.IO_CACHE_POLICY))
+        policy_active = self.DISABLE_CACHE_TAG not in policy_tags
+        self.meta_cache_enabled = (
+            policy_active and self.META_CACHE_ENABLED_TAG in policy_tags)
+        self.read_cache_enabled = (
+            policy_active and self.READ_CACHE_ENABLED_TAG in policy_tags)
+        self.write_cache_enabled = (
+            policy_active and self.WRITE_CACHE_ENABLED_TAG in policy_tags)
 
         whitelist = catalog_options.get(CatalogOptions.IO_CACHE_WHITELIST)
         if whitelist is not None and whitelist.strip() == "*":
@@ -159,6 +183,7 @@ class CachePolicyFileIO(FileIO):
             ]
 
         self._initialize_filesystem()
+        self._register_for_fork()
         _LOG.info(
             "Cache enabled with cache policy: meta cache enabled %s, read cache "
             "enabled %s, write cache enabled %s, whitelist file types: %s, "
@@ -185,34 +210,78 @@ class CachePolicyFileIO(FileIO):
         self.__dict__.update(state)
         self._process_id = os.getpid()
         self._cache_file_io_lock = threading.RLock()
+        if not hasattr(self, "_closed"):
+            self._closed = False
         self._initialize_filesystem()
+        self._register_for_fork()
+
+    def _register_for_fork(self):
+        # _INSTANCES_LOCK only guards WeakSet registration, never I/O or factories.
+        with self._INSTANCES_LOCK:
+            CachePolicyFileIO._INSTANCES.add(self)
+
+    def _reset_for_child(self, pid: int):
+        self._cache_file_io_lock = threading.RLock()
+        self._cache_file_io = None
+        self._origin_delegate = None
+        self._process_id = pid
+
+    @classmethod
+    def _before_fork(cls):
+        cls._INSTANCES_LOCK.acquire()
+
+    @classmethod
+    def _after_fork_in_parent(cls):
+        cls._INSTANCES_LOCK.release()
+
+    @classmethod
+    def _after_fork_in_child(cls):
+        cls._INSTANCES_LOCK = threading.Lock()
+        cls._FORK_LOCK = threading.Lock()
+        pid = os.getpid()
+        for file_io in list(cls._INSTANCES):
+            file_io._reset_for_child(pid)
 
     def _ensure_process(self):
-        if self._process_id != os.getpid():
-            # A fork does not run __setstate__. The thread holding the inherited
-            # lock may not exist in the child; rebuild its backends lazily too.
-            self._cache_file_io_lock = threading.RLock()
-            self._cache_file_io = None
-            self._origin_delegate = None
-            self._process_id = os.getpid()
+        pid = os.getpid()
+        if self._process_id == pid:
+            return
+        with self._FORK_LOCK:
+            if self._process_id != pid:
+                # A fork does not run __setstate__. Reset inherited locks and
+                # delegates atomically under the fork guard lock.
+                self._reset_for_child(pid)
 
     @property
     def _origin_file_io(self):
         self._ensure_process()
-        if self._origin_delegate is None:
+        if self._closed:
+            raise ValueError("CachePolicyFileIO is closed.")
+        delegate = self._origin_delegate
+        if delegate is None:
             with self._cache_file_io_lock:
-                if self._origin_delegate is None:
-                    self._origin_delegate = self._file_io_factory(
+                if self._closed:
+                    raise ValueError("CachePolicyFileIO is closed.")
+                delegate = self._origin_delegate
+                if delegate is None:
+                    delegate = self._file_io_factory(
                         self._path, self._origin_options(self.properties))
-        return self._origin_delegate
+                    self._origin_delegate = delegate
+        return delegate
 
     def _get_cache_file_io(self, path, operation) -> FileIO:
         self._ensure_process()
-        if self._cache_file_io is None:
+        if self._closed:
+            raise ValueError("CachePolicyFileIO is closed.")
+        delegate = self._cache_file_io
+        if delegate is None:
             with self._cache_file_io_lock:
+                if self._closed:
+                    raise ValueError("CachePolicyFileIO is closed.")
                 if self._cache_unavailable:
                     return self._origin_file_io
-                if self._cache_file_io is None:
+                delegate = self._cache_file_io
+                if delegate is None:
                     candidate = None
                     try:
                         candidate = self._file_io_factory(self._path, self._cache_options)
@@ -227,19 +296,24 @@ class CachePolicyFileIO(FileIO):
                         self._disable_cache(path, operation, error)
                         return self._origin_file_io
                     self._cache_file_io = candidate
-        return self._cache_file_io
+                    delegate = candidate
+        return delegate
 
     def _disable_cache(self, path, operation, error):
         self._ensure_process()
         with self._cache_file_io_lock:
             if not self._cache_unavailable:
                 self._cache_unavailable = True
+                origin_endpoint = (
+                    self._origin_delegate.properties.get(OssOptions.OSS_ENDPOINT)
+                    if self._origin_delegate is not None
+                    else self._origin_options(self.properties).get(OssOptions.OSS_ENDPOINT))
                 _LOG.warning(
                     "CACHE_POLICY_FALLBACK operation=%s cache_endpoint=%s "
                     "origin_endpoint=%s path=%s failure_type=%s; "
                     "using origin for subsequent operations on this FileIO",
                     operation, self._cache_options.get(OssOptions.OSS_ENDPOINT),
-                    self._origin_file_io.properties.get(OssOptions.OSS_ENDPOINT),
+                    origin_endpoint,
                     path, type(error).__name__,
                     exc_info=(type(error), error, error.__traceback__))
 
@@ -432,11 +506,25 @@ class CachePolicyFileIO(FileIO):
         return getattr(self._origin_file_io, name)
 
     def close(self):
-        try:
-            self._origin_file_io.close()
-        finally:
-            if self._cache_file_io is not None:
-                self._cache_file_io.close()
+        self._ensure_process()
+        with self._cache_file_io_lock:
+            if self._closed:
+                return
+            self._closed = True
+            origin = self._origin_delegate
+            cache = self._cache_file_io
+            self._origin_delegate = None
+            self._cache_file_io = None
+        first_error = None
+        for delegate in (origin, cache):
+            if delegate is not None:
+                try:
+                    delegate.close()
+                except Exception as error:
+                    if first_error is None:
+                        first_error = error
+        if first_error is not None:
+            raise first_error
 
 
 class _CachePolicyFileSystemHandler(FileSystemHandler):
@@ -555,7 +643,7 @@ class _CachePolicyFileSystemHandler(FileSystemHandler):
 
     def delete_root_dir_contents(self):
         return self._origin_execute(
-            self._file_io._path, "delete", lambda fs, p: fs.delete_dir_contents("/", accept_root_dir=True))
+            self._file_io._path, "delete", lambda fs, p: fs.delete_dir_contents("", accept_root_dir=True))
 
     def delete_file(self, path: str):
         return self._origin_execute(path, "delete", lambda fs, p: fs.delete_file(p))
@@ -581,3 +669,11 @@ class _CachePolicyFileSystemHandler(FileSystemHandler):
     def open_append_stream(self, path: str, metadata):
         kwargs = {} if metadata is None else {"metadata": metadata}
         return self._execute(path, "write", lambda fs, p: fs.open_append_stream(p, **kwargs))
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=CachePolicyFileIO._before_fork,
+        after_in_parent=CachePolicyFileIO._after_fork_in_parent,
+        after_in_child=CachePolicyFileIO._after_fork_in_child,
+    )

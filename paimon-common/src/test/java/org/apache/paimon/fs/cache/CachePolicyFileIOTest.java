@@ -116,6 +116,8 @@ class CachePolicyFileIOTest {
             fileIO.mkdirs(ROOT);
             fileIO.rename(DATA, MUTABLE);
             fileIO.tryToWriteAtomic(MUTABLE, "value");
+            fileIO.overwriteFileUtf8(DATA, "value");
+            fileIO.overwriteHintFile(MUTABLE, "1");
             fileIO.newTwoPhaseOutputStream(DATA, true);
             fileIO.createBlobPresignedUrl(
                     ROOT, new BlobDescriptor(DATA.toString(), 0, 1), Duration.ofMinutes(1));
@@ -132,6 +134,8 @@ class CachePolicyFileIOTest {
                             "mkdirs",
                             "rename",
                             "atomic",
+                            "overwrite",
+                            "overwrite-hint",
                             "two-phase",
                             "presign",
                             "archive",
@@ -143,7 +147,8 @@ class CachePolicyFileIOTest {
 
     @Test
     void testDisabledPolicyStillAppliesOriginEndpoint() throws Exception {
-        for (String policy : new String[] {null, "none"}) {
+        for (String policy :
+                new String[] {null, "", "  ", "unknown", "metadata", "none", "none,read"}) {
             Options options = options();
             if (policy == null) {
                 options.remove(IO_CACHE_POLICY);
@@ -689,6 +694,16 @@ class CachePolicyFileIOTest {
         public boolean tryToWriteAtomic(Path path, String content) {
             calls.add("atomic");
             return true;
+        }
+
+        @Override
+        public void overwriteFileUtf8(Path path, String content) {
+            calls.add("overwrite");
+        }
+
+        @Override
+        public void overwriteHintFile(Path path, String content) {
+            calls.add("overwrite-hint");
         }
 
         @Override

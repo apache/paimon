@@ -294,6 +294,16 @@ public class CachePolicyFileIO implements FileIO, HadoopOptionsProvider {
     }
 
     @Override
+    public void overwriteFileUtf8(Path path, String content) throws IOException {
+        fileIO(path, "overwrite").overwriteFileUtf8(path, content);
+    }
+
+    @Override
+    public void overwriteHintFile(Path path, String content) throws IOException {
+        fileIO(path, "overwrite").overwriteHintFile(path, content);
+    }
+
+    @Override
     public TwoPhaseOutputStream newTwoPhaseOutputStream(Path path, boolean overwrite)
             throws IOException {
         return fileIO(path, "two-phase-write").newTwoPhaseOutputStream(path, overwrite);

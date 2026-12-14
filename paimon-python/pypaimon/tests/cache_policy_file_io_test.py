@@ -824,6 +824,7 @@ class CachePolicyFileIOTest(unittest.TestCase):
             ("read", (False, True, False)),
             ("write", (False, False, True)),
             ("meta,read,write", (True, True, True)),
+            (" META , Read , unknown ", (True, True, False)),
         ]
         for policy, expected in cases:
             with self.subTest(policy=policy):
@@ -955,7 +956,18 @@ class CachePolicyFileIOTest(unittest.TestCase):
                 self.assertEqual(b"cache", input_file.read())
 
     def test_missing_or_none_policy_disables_wrapper(self):
-        for policy in (None, "none", "none,read"):
+        for policy in (
+                None,
+                "",
+                "   ",
+                ",",
+                "unknown",
+                "metadata",
+                "read-only",
+                "none",
+                "NONE",
+                "none,read",
+                "read, none"):
             with self.subTest(policy=policy):
                 factory = _RecordingFactory()
                 file_io = CachePolicyFileIO.create(
@@ -967,6 +979,126 @@ class CachePolicyFileIOTest(unittest.TestCase):
                 self.assertEqual(1, len(factory.calls))
                 self.assertEqual(
                     "origin-endpoint", factory.calls[0][1].get(OssOptions.OSS_ENDPOINT))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_fork_child_concurrent_access_initializes_delegates_once(self):
+        factory = _RecordingFactory()
+        file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+        file_io.new_input_stream(DATA_PATH)
+        parent_calls = len(factory.calls)
+        child = os.fork()
+        if child == 0:
+            signal.alarm(8)
+            try:
+                barrier = threading.Barrier(8)
+
+                def worker(index):
+                    barrier.wait()
+                    target = DATA_PATH if index % 2 == 0 else LATEST_PATH
+                    return file_io.new_input_stream(target)[0]
+
+                with ThreadPoolExecutor(max_workers=8) as executor:
+                    results = list(executor.map(worker, range(8)))
+                self.assertEqual(parent_calls + 2, len(factory.calls))
+                self.assertTrue(all("cache-endpoint" in results[i] for i in range(0, 8, 2)))
+                self.assertTrue(all("origin-endpoint" in results[i] for i in range(1, 8, 2)))
+                os._exit(0)
+            except BaseException:
+                os._exit(1)
+        _, status = os.waitpid(child, 0)
+        self.assertTrue(os.WIFEXITED(status), status)
+        self.assertEqual(0, os.WEXITSTATUS(status))
+        file_io.close()
+
+    def test_ensure_process_concurrent_reset_without_at_fork_is_thread_safe(self):
+        factory = _RecordingFactory()
+        file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+        before = len(factory.calls)
+        file_io._process_id = -1
+        barrier = threading.Barrier(8)
+
+        def get_origin(_):
+            barrier.wait()
+            return file_io._origin_file_io
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            delegates = list(executor.map(get_origin, range(8)))
+        self.assertEqual(before + 1, len(factory.calls))
+        self.assertEqual(1, len({id(delegate) for delegate in delegates}))
+        file_io.close()
+
+    def test_close_after_fork_does_not_create_delegates_and_prevents_reopening(self):
+        factory = _RecordingFactory()
+        file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+        created_before = len(factory.calls)
+        file_io._reset_for_child(os.getpid())
+        file_io.close()
+        file_io.close()
+        self.assertEqual(created_before, len(factory.calls))
+        with self.assertRaises(ValueError):
+            file_io.new_input_stream(DATA_PATH)
+        with self.assertRaises(ValueError):
+            file_io.exists(LATEST_PATH)
+
+    def test_close_attempts_both_delegates_and_preserves_first_error(self):
+        factory = _RecordingFactory()
+        file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+        file_io.new_input_stream(DATA_PATH)
+        origin = factory.calls[0][2]
+        cache = factory.calls[1][2]
+        origin_error = RuntimeError("origin close failed")
+        cache_error = RuntimeError("cache close failed")
+        closed = []
+
+        def fail_origin():
+            closed.append("origin")
+            raise origin_error
+
+        def fail_cache():
+            closed.append("cache")
+            raise cache_error
+
+        origin.close = fail_origin
+        cache.close = fail_cache
+        with self.assertRaises(RuntimeError) as caught:
+            file_io.close()
+        self.assertIs(origin_error, caught.exception)
+        self.assertEqual(["origin", "cache"], closed)
+        # Repeated close is idempotent and delegates are not recreated.
+        file_io.close()
+        self.assertEqual(["origin", "cache"], closed)
+        self.assertEqual(2, len(factory.calls))
+        with self.assertRaises(ValueError):
+            file_io.new_input_stream(DATA_PATH)
+
+    def test_delete_root_dir_contents_delegates_empty_root_to_origin(self):
+        factory = _RecordingFactory()
+        file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+        file_io._filesystem_handler.delete_root_dir_contents()
+        self.assertEqual(1, len(factory.calls))
+        self.assertEqual(
+            [("delete_dir_contents", "", {"accept_root_dir": True})],
+            factory.calls[0][2].filesystem.calls,
+        )
+        file_io.close()
+
+        with tempfile.TemporaryDirectory() as origin_dir:
+            nested = os.path.join(origin_dir, "bucket-0", "data.orc")
+            os.makedirs(os.path.dirname(nested))
+            with open(nested, "wb") as output:
+                output.write(b"data")
+            options = _options()
+            origin_file_io = _LocalArrowFileIO("origin", options, origin_dir)
+            local_policy = CachePolicyFileIO(
+                TABLE_ROOT,
+                options,
+                origin_file_io,
+                options,
+                lambda path, cache_options: origin_file_io,
+            )
+            local_policy.filesystem.delete_dir_contents("", accept_root_dir=True)
+            self.assertEqual([], os.listdir(origin_dir))
+            local_policy.close()
 
     def test_policy_does_not_require_vpc_validation(self):
         file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), _RecordingFactory())

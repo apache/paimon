@@ -25,6 +25,7 @@ import org.apache.paimon.utils.FileType;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 import static org.apache.paimon.rest.RESTCatalogOptions.IO_CACHE_POLICY;
@@ -46,10 +47,28 @@ public final class CachePolicy implements Serializable {
 
     public CachePolicy(Options options) {
         String policy = options.get(IO_CACHE_POLICY);
-        enabled = policy != null && !policy.contains("none");
-        metaEnabled = enabled && policy.contains("meta");
-        readEnabled = enabled && policy.contains("read");
-        writeEnabled = enabled && policy.contains("write");
+        boolean hasNone = false;
+        boolean meta = false;
+        boolean read = false;
+        boolean write = false;
+        if (policy != null) {
+            for (String token : policy.split(",")) {
+                String tag = token.trim().toLowerCase(Locale.ROOT);
+                if ("none".equals(tag)) {
+                    hasNone = true;
+                } else if ("meta".equals(tag)) {
+                    meta = true;
+                } else if ("read".equals(tag)) {
+                    read = true;
+                } else if ("write".equals(tag)) {
+                    write = true;
+                }
+            }
+        }
+        metaEnabled = !hasNone && meta;
+        readEnabled = !hasNone && read;
+        writeEnabled = !hasNone && write;
+        enabled = metaEnabled || readEnabled || writeEnabled;
         whitelist = FileType.parseWhitelist(options.get(IO_CACHE_WHITELIST));
         // Keep the option's original default for legacy JindoCache while remote endpoint
         // routing allows all paths by default.

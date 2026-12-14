@@ -41,6 +41,7 @@ class CachePolicyTest {
     void testOperationTagsAndCombinations() {
         for (String tags : new String[] {"meta", "read", "write", "meta,read,write"}) {
             CachePolicy policy = new CachePolicy(options(tags));
+            assertThat(policy.enabled()).isTrue();
             for (String operation : new String[] {"meta", "read", "write"}) {
                 assertThat(policy.shouldCache(DATA, operation))
                         .as("%s with %s", tags, operation)
@@ -49,15 +50,35 @@ class CachePolicyTest {
             assertThat(policy.shouldCache(DATA, "list")).isFalse();
             assertThat(policy.shouldCache(DATA, "delete")).isFalse();
         }
+        CachePolicy trimmedAndMixedCase = new CachePolicy(options(" META , Read , unknown "));
+        assertThat(trimmedAndMixedCase.enabled()).isTrue();
+        assertThat(trimmedAndMixedCase.shouldCache(DATA, "meta")).isTrue();
+        assertThat(trimmedAndMixedCase.shouldCache(DATA, "read")).isTrue();
+        assertThat(trimmedAndMixedCase.shouldCache(DATA, "write")).isFalse();
     }
 
     @Test
     void testDisabledPolicies() {
-        for (String tags : new String[] {null, "none", "none,read"}) {
+        for (String tags :
+                new String[] {
+                    null,
+                    "",
+                    "   ",
+                    ",",
+                    "unknown",
+                    "metadata",
+                    "read-only",
+                    "none",
+                    "NONE",
+                    "none,read",
+                    "read, none"
+                }) {
             Options options = options(tags);
             CachePolicy policy = new CachePolicy(options);
-            assertThat(policy.enabled()).isFalse();
-            assertThat(policy.shouldCache(DATA, "read")).isFalse();
+            assertThat(policy.enabled()).as("policy=%s", tags).isFalse();
+            assertThat(policy.shouldCache(DATA, "meta")).as("policy=%s", tags).isFalse();
+            assertThat(policy.shouldCache(DATA, "read")).as("policy=%s", tags).isFalse();
+            assertThat(policy.shouldCache(DATA, "write")).as("policy=%s", tags).isFalse();
         }
     }
 
