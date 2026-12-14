@@ -39,17 +39,23 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Semaphore;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Exact byte-oriented FM index with independently readable Lance-style partitions. */
 public class FMGlobalIndexer implements GlobalIndexer {
 
+    private static final int MAX_CONCURRENT_FILE_READS = 8;
+
     private final int partitionTextLength;
     private final int partitionRowCount;
     private final int sampleRate;
     @Nullable private final BlockCompressionFactory compressionFactory;
-    private final LazyField<FMIndexReadContext> localReadContext;
+    private final long readCacheSize;
+    private final LazyField<GlobalIndexCache> localCache;
+    // A scan creates a separate reader per row range on this indexer.
+    private final Semaphore fileReadPermits = new Semaphore(MAX_CONCURRENT_FILE_READS);
     private final int demandPageSize;
     private final double locateCostRatio;
 
@@ -76,10 +82,9 @@ public class FMGlobalIndexer implements GlobalIndexer {
                         options.get(FMGlobalIndexOptions.COMPRESSION),
                         options.get(FMGlobalIndexOptions.COMPRESSION_LEVEL));
         this.compressionFactory = BlockCompressionFactory.create(compression);
-        long cacheSize = options.get(FMGlobalIndexOptions.READ_CACHE_SIZE).getBytes();
-        checkArgument(cacheSize >= 0, "FM index read cache size must be non-negative.");
-        this.localReadContext =
-                new LazyField<>(() -> new FMIndexReadContext(new GlobalIndexCache(0, cacheSize)));
+        this.readCacheSize = options.get(FMGlobalIndexOptions.READ_CACHE_SIZE).getBytes();
+        checkArgument(readCacheSize >= 0, "FM index read cache size must be non-negative.");
+        this.localCache = new LazyField<>(() -> new GlobalIndexCache(0, readCacheSize));
         long configuredDemandPageSize =
                 options.get(FMGlobalIndexOptions.DEMAND_PAGE_SIZE).getBytes();
         checkArgument(
@@ -102,6 +107,13 @@ public class FMGlobalIndexer implements GlobalIndexer {
                 fileWriter, partitionTextLength, partitionRowCount, sampleRate, compressionFactory);
     }
 
+    FMIndexReadContext readContext(@Nullable GlobalIndexCache sharedCache) {
+        return new FMIndexReadContext(
+                sharedCache == null ? localCache.get() : sharedCache,
+                readCacheSize,
+                fileReadPermits);
+    }
+
     @Override
     public GlobalIndexReader createReader(
             GlobalIndexFileReader fileReader,
@@ -120,8 +132,7 @@ public class FMGlobalIndexer implements GlobalIndexer {
             @Nullable List<Range> rowRanges,
             ExecutorService executor,
             @Nullable GlobalIndexCache sharedCache) {
-        FMIndexReadContext readContext =
-                sharedCache == null ? localReadContext.get() : new FMIndexReadContext(sharedCache);
+        FMIndexReadContext readContext = readContext(sharedCache);
         checkArgument(totalRowCount >= 0, "FM index total row count must be non-negative.");
         if (files.isEmpty()) {
             checkArgument(

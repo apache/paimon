@@ -54,6 +54,7 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
     @Nullable private final ContainerMetadataLoader containerLoader;
     @Nullable private final FMIndexFile.PartitionMeta partition;
     private final int demandPageSize;
+    private final long cacheKeyBytes;
     private final double locateCostRatio;
 
     @Nullable private volatile Metadata metadata;
@@ -73,7 +74,8 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
         this.readContext = readContext;
         this.containerLoader = containerLoader;
         this.partition = partition;
-        this.demandPageSize = readContext.effectiveDemandPageSize(demandPageSize);
+        this.demandPageSize = demandPageSize;
+        this.cacheKeyBytes = FileReadCache.Key.overhead(file.filePath());
         this.locateCostRatio = locateCostRatio;
     }
 
@@ -88,7 +90,8 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
         this.readContext = readContext;
         this.containerLoader = null;
         this.partition = null;
-        this.demandPageSize = readContext.effectiveDemandPageSize(demandPageSize);
+        this.demandPageSize = demandPageSize;
+        this.cacheKeyBytes = 0;
         this.locateCostRatio = locateCostRatio;
     }
 
@@ -183,7 +186,7 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
                     break;
                 }
             }
-            if (hasNonEmptyNeedle && !readContext.supportsLocate(file)) {
+            if (hasNonEmptyNeedle && !readContext.supportsLocate(cacheKeyBytes)) {
                 return Optional.empty();
             }
             // Like Milvus, decline index evaluation when occurrence-level SA location is too
@@ -267,7 +270,7 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
     }
 
     private boolean shouldLocate(Metadata metadata, SearchInterval interval) {
-        if (!readContext.supportsLocate(file)) {
+        if (!readContext.supportsLocate(cacheKeyBytes)) {
             return false;
         }
         FMIndexFile.Directory directory = metadata.directory;
@@ -465,7 +468,9 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             throws IOException {
         Preconditions.checkState(file != null, "Missing FM index file.");
         FMIndexFile.BlockInfo key = info.apply(blocks.get(requested));
-        if (demandPageSize == 0) {
+        // Rank blocks discard the word and prefix counts on decode. Sample arrays have no header.
+        long overhead = cacheKeyBytes - (type == int[].class ? 0 : 2 * Integer.BYTES);
+        if (key.uncompressedLength + overhead > readContext.contentBytes) {
             // No other scan can reuse this read. Do not serialize scans on the same page.
             byte[] bytes =
                     FMIndexFile.readBlocks(input, Collections.singletonList(key), file.fileSize())
@@ -479,11 +484,15 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
         // Validated vectors have fixed-width blocks, except for the last one. A short
         // final block can still fit on the preceding demand page.
         int full = info.apply(blocks.get(0)).uncompressedLength;
-        int width = Math.max(1, demandPageSize / full);
+        // Limit both the read size and the cached page so read-ahead cannot evict the demand block.
+        long cacheWidth = readContext.contentBytes / (full + overhead);
+        int width = (int) Math.max(1, Math.min(demandPageSize / full, cacheWidth));
         int last = blocks.size() - 1;
         int start = requested / width * width;
         int end = Math.min(blocks.size(), start + width);
-        if (width * full + info.apply(blocks.get(last)).uncompressedLength <= demandPageSize) {
+        int tail = info.apply(blocks.get(last)).uncompressedLength;
+        if (width * full + tail <= demandPageSize
+                && width * (full + overhead) + tail + overhead <= readContext.contentBytes) {
             if (end == last) {
                 end++;
             } else if (start == last && last > 0) {

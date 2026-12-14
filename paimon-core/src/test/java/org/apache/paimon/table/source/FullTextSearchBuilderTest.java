@@ -32,6 +32,7 @@ import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
+import org.apache.paimon.globalindex.fmindex.FMGlobalIndexOptions;
 import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexReader;
 import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexerFactory;
@@ -41,6 +42,7 @@ import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
@@ -954,6 +956,25 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                                         1)
                                 .results())
                 .containsExactly(5L);
+    }
+
+    @Test
+    public void testFullTextSearchWithDisabledFMReadCache() throws Exception {
+        Options options = new Options();
+        options.set(FMGlobalIndexOptions.READ_CACHE_SIZE, MemorySize.ofBytes(0));
+        options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 1);
+        options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
+        FileStoreTable table =
+                createTable("full_text_fm_no_cache", "full", false).copy(options.toMap());
+        assertThat(table.globalIndexCache().content().maxBytes()).isPositive();
+        writeDocuments(table, RANKED_DOCUMENTS);
+        buildAndCommitIndex(table, RANKED_DOCUMENTS);
+        buildAndCommitBTreeIndex(table, RANKED_DOCUMENTS, FMGlobalIndexerFactory.IDENTIFIER);
+
+        // Disabling FM locate leaves full mode to evaluate the filter on the data.
+        Predicate filter =
+                new PredicateBuilder(table.rowType()).contains(1, BinaryString.fromString("zeta"));
+        assertThat(searchWithFilter(table, filter, 1).results()).containsExactly(5L);
     }
 
     @ParameterizedTest(name = "scalar-index.search-mode={0}")

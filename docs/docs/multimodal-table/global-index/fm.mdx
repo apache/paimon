@@ -101,9 +101,14 @@ supported when the shared field option is absent.
 | `fm-index.sa-sample-rate` | `32` | Suffix-array sample rate. A smaller power of two speeds locate at the cost of a larger index. |
 | `fm-index.compression` | `lz4` | Compression codec for independently checksummed FM blocks. |
 | `fm-index.compression-level` | `1` | Compression level for codecs which support levels. |
-| `fm-index.read-cache-size` | `64 mb` | Maximum decoded rank and sample block cache per indexer. |
+| `fm-index.read-cache-size` | `64 mb` | Maximum size of the local FM block cache. With a shared catalog cache, this limits the decoded blocks loaded per demand page. |
 | `fm-index.demand-page-size` | `512 kb` | Target contiguous range size when demand-loading blocks. |
 | `fm-index.locate-cost-ratio` | `0.001` | Maximum estimated suffix-array locate work relative to source text bytes before declining index evaluation. |
+
+When readers share a catalog cache, `cache.global-index-content.max-size` limits the total
+size of cached blocks across tables. Setting either this option or `fm-index.read-cache-size`
+to `0` disables FM block caching and suffix location. The catalog can still cache FM directories
+under `cache.global-index-metadata.max-size`.
 
 `fm-index.partition-size` and `fm-index.partition-row-count` bound build memory and the unit of
 independent reads. Smaller partitions reduce peak construction memory but increase the number of

@@ -32,7 +32,6 @@ import java.util.function.Supplier;
 /** Shared bounded LRU and read-concurrency guard for FM blocks. */
 final class FMIndexReadContext {
 
-    private static final int DEFAULT_MAX_CONCURRENT_FILE_READS = 8;
     // A full decoded quaternary rank block contains packed words plus four rank-prefix integers
     // per 64 words and one terminal prefix. It is larger than a bit-rank or sampled-value block.
     private static final long QUAD_BLOCK_WORD_BYTES = FMIndexFile.BLOCK_WORDS * Long.BYTES;
@@ -44,19 +43,18 @@ final class FMIndexReadContext {
             QUAD_BLOCK_WORD_BYTES + QUAD_BLOCK_PREFIX_BYTES;
 
     final GlobalIndexCache cache;
-    private final Semaphore fileReadPermits = new Semaphore(DEFAULT_MAX_CONCURRENT_FILE_READS);
+    final long contentBytes;
+    private final Semaphore fileReadPermits;
 
-    FMIndexReadContext(GlobalIndexCache cache) {
+    FMIndexReadContext(GlobalIndexCache cache, long readCacheSize, Semaphore fileReadPermits) {
         this.cache = cache;
+        // Either the FM reader or the catalog can disable blocks without disabling metadata.
+        this.contentBytes = Math.min(readCacheSize, cache.content().maxBytes());
+        this.fileReadPermits = fileReadPermits;
     }
 
-    int effectiveDemandPageSize(int configuredPageSize) {
-        return (int) Math.min(configuredPageSize, cache.content().maxBytes());
-    }
-
-    boolean supportsLocate(GlobalIndexIOMeta file) {
-        return cache.content().maxBytes()
-                >= MIN_LOCATE_CACHE_BYTES + FileReadCache.Key.overhead(file.filePath());
+    boolean supportsLocate(long cacheKeyBytes) {
+        return contentBytes >= MIN_LOCATE_CACHE_BYTES + cacheKeyBytes;
     }
 
     private static <T> FileReadCache.Key<T> key(
