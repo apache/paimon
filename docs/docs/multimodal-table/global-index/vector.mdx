@@ -475,61 +475,62 @@ cross a boundary in either direction even with full probing.
 
 ### Spark SQL Range Search
 
-The SQL signature is
-`vector_range_search(table, column, query_vector, distance_bounds[, search_options])`.
-Pass a constant map with numeric `min_distance`, `max_distance`, or both as the fourth
-argument. Both endpoints are inclusive and use the distance units listed above. Use the optional
-fifth argument for execution options as a constant map or semicolon-separated `key=value` string.
-The returned rows expose `__paimon_search_score` for ranking.
-`vector_range_search` requires `spark.paimon.read.allow.fullScan=true` on partitioned tables,
-including queries with a partition filter.
-Automatic read protection tags (`scan.plan-auto-tag-for-read.time-retained`) are unsupported
-for `vector_range_search`.
+On a Data Evolution table with a single-vector column, pass `min_distance`,
+`max_distance`, or both in the fifth argument of
+`vector_search(table, column, query_vector, k[, options])`. The bounds are finite
+and inclusive, in the distance units listed above. Use a constant map or a
+semicolon-separated `key=value` string for both bounds and execution options.
 
-```sql
-SELECT id, __paimon_search_score
-FROM vector_range_search(
-    'my_table', 'embedding', array(1.0f, 2.0f, 3.0f),
-    map('max_distance', 0.2D)
-);
-```
+- Set `k = 0` to stream all matches without ranking them. This requires at least one distance bound.
+- Set `k > 0` to select up to `k` matches per query. Distance bounds and pushed
+  `WHERE` predicates apply before the top-k selection.
 
-For batch retrieval, use a lateral query with one query vector per input row. Spark searches the
-reference table on executors and returns each matching row alongside its query ID.
-
-```sql
-SELECT q.query_id, r.id, r.__paimon_search_score
-FROM VALUES
-    (1, array(1.0f, 2.0f, 3.0f)),
-    (2, array(3.0f, 2.0f, 1.0f))
-AS q(query_id, query_vector),
-LATERAL (
-    SELECT id, __paimon_search_score
-    FROM vector_range_search(
-        'my_table', 'embedding', q.query_vector,
-        map('min_distance', 0.05D, 'max_distance', 0.2D),
-        map('ivf.nprobe', '1')
-    )
-) r;
-```
-
-To select up to `k` best matches within a distance range (standalone or in a `LATERAL` query), pass
-`min_distance`, `max_distance`, or both in the fifth `options` argument of `vector_search`:
+With the sample cosine index above, the first query returns rows 101 and
+102. The second query uses the same range and returns only row 102, the
+closer match.
 
 ```sql
 SELECT id, __paimon_search_score
 FROM vector_search(
-    'my_table', 'embedding', array(1.0f, 2.0f, 3.0f), 10,
-    map('min_distance', '0.05', 'max_distance', '0.20')
+    'my_table', 'embedding', array(2.0f, 1.0f, 0.0f), 0,
+    map('max_distance', '0.2')
+);
+
+SELECT id, __paimon_search_score
+FROM vector_search(
+    'my_table', 'embedding', array(2.0f, 1.0f, 0.0f), 1,
+    map('max_distance', '0.2')
 )
-ORDER BY __paimon_search_score DESC;
+ORDER BY __paimon_search_score DESC, id;
 ```
 
-Pushed `WHERE` predicates apply before the `k` matches are selected. With
-`vector-search.distribute.enabled=true`, a standalone search whose plan has more than one task runs
-each task on a Spark executor and merges the per-task matches on the driver. A single-task plan is
-searched on the driver. `LATERAL` queries search each input partition in parallel. Distance-bounded
-searches on partitioned tables require `spark.paimon.read.allow.fullScan=true`.
+Use a lateral query to search once per input vector. The following query
+streams the matches for each input row alongside its query ID.
+
+```sql
+SELECT q.query_id, r.id, r.__paimon_search_score
+FROM VALUES
+    (1, array(2.0f, 1.0f, 0.0f)),
+    (2, array(1.0f, 2.0f, 0.0f))
+AS q(query_id, query_vector),
+LATERAL (
+    SELECT id, __paimon_search_score
+    FROM vector_search(
+        'my_table', 'embedding', q.query_vector, 0,
+        'min_distance=0.05;max_distance=0.2;ivf.nprobe=1'
+    )
+) r;
+```
+
+For standalone top-k searches with `vector-search.distribute.enabled=true`,
+Spark distributes multi-task plans to executors and merges the per-task results
+on the driver. Single-task plans run on the driver. `LATERAL` queries search each
+input partition in parallel.
+
+On partitioned tables, distance-bounded searches require
+`spark.paimon.read.allow.fullScan=true`, even with a partition filter.
+Queries with `k = 0` do not support automatic read protection tags
+(`scan.plan-auto-tag-for-read.time-retained`).
 
 ## Choose an Index Type
 

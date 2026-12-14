@@ -510,11 +510,11 @@ case class LateralVectorSearchExec(
   }
 
   private def executeRange(range: VectorDistanceRange): RDD[InternalRow] = {
-    PaimonBaseScan.requireFullScanForDistanceRange(innerTable, "vector_range_search")
+    PaimonBaseScan.requireFullScanForDistanceRange(innerTable, "vector_search with k = 0")
     val effectiveOptions = new CoreOptions(new Options(innerTable.options(), options.asJava))
     require(
       effectiveOptions.scanPlanAutoTagTimeRetained() == null,
-      "vector_range_search does not support scan.plan-auto-tag-for-read.time-retained.")
+      "vector_search with k = 0 does not support scan.plan-auto-tag-for-read.time-retained.")
     val builder = innerTable
       .newVectorSearchBuilder()
       .withVectorColumn(columnName)
