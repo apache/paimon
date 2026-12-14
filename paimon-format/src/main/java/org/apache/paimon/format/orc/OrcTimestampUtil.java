@@ -27,6 +27,9 @@ import org.apache.hadoop.hive.ql.exec.vector.MapColumnVector;
 import org.apache.hadoop.hive.ql.exec.vector.StructColumnVector;
 import org.apache.hadoop.hive.ql.exec.vector.TimestampColumnVector;
 import org.apache.hadoop.hive.ql.exec.vector.VectorizedRowBatch;
+import org.apache.orc.ColumnStatistics;
+import org.apache.orc.TimestampColumnStatistics;
+import org.apache.orc.TypeDescription;
 
 import java.nio.charset.StandardCharsets;
 
@@ -62,6 +65,33 @@ public final class OrcTimestampUtil {
     private static final int NANOS_PER_SECOND = 1_000_000_000;
 
     private OrcTimestampUtil() {}
+
+    /**
+     * Shifted-negative files that touch the epoch second can store values in mixed statistics and
+     * wall-clock space, so ORC SearchArgument comparisons are not trustworthy.
+     */
+    public static boolean orcSearchArgumentUnsafeForShiftedNegativeEpoch(
+            org.apache.orc.Reader reader) {
+        if (!isShiftedNegativeTimestampWrite(reader)) {
+            return false;
+        }
+        ColumnStatistics[] columnStatistics = reader.getStatistics();
+        for (TypeDescription child : reader.getSchema().getChildren()) {
+            if (child.getCategory() != TypeDescription.Category.TIMESTAMP) {
+                continue;
+            }
+            ColumnStatistics stats = columnStatistics[child.getId()];
+            if (!(stats instanceof TimestampColumnStatistics)) {
+                continue;
+            }
+            TimestampColumnStatistics timestampStats = (TimestampColumnStatistics) stats;
+            if (timestampStats.getNumberOfValues() > 0
+                    && timestampStats.getMinimumUTC().getTime() < 1000L) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     public static boolean isShiftedNegativeTimestampWrite(org.apache.orc.Reader reader) {
         if (!reader.getMetadataKeys().contains(SHIFTED_NEGATIVE_TIMESTAMP_WRITE_KEY)) {
@@ -235,25 +265,20 @@ public final class OrcTimestampUtil {
         long time = orcMillis;
         if (shiftedNegativeTimestampWrite) {
             time = undoWriteShiftAndRestore(orcMillis, orcNanos);
-        } else {
-            time = restoreWallClockMillis(orcMillis, orcNanos);
-        }
-        if (!shiftedNegativeTimestampWrite) {
             if (time == -1 && orcNanos >= 999_999_000) {
                 return Timestamp.fromEpochMillis(-1, 999_999);
             }
             if (time == -1000 && orcNanos >= 999_000_000) {
                 return Timestamp.fromEpochMillis(-1, 999_999);
             }
-            if (time == 999
-                    && (orcNanos == 999_000_000
-                            || orcNanos == 999_999_000
-                            || orcNanos == 999_999_999)) {
+            if (time == 999 && (orcNanos == 999_999_000 || orcNanos == 999_999_999)) {
                 return Timestamp.fromEpochMillis(-1, 999_999);
             }
             if (time == 0 && orcNanos == 999_999_000) {
                 return Timestamp.fromEpochMillis(-1, 999_999);
             }
+        } else {
+            time = restoreWallClockMillis(orcMillis, orcNanos);
         }
         return Timestamp.fromEpochMillis(time, nanoOfMillisecond(time, orcNanos));
     }

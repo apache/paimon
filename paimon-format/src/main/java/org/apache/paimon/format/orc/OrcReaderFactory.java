@@ -36,6 +36,7 @@ import org.apache.paimon.format.shredding.ShreddingReadPlanFactories;
 import org.apache.paimon.format.shredding.ShreddingReadPlanFactory;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader.RecordIterator;
@@ -78,6 +79,7 @@ public class OrcReaderFactory implements FormatReaderFactory {
     protected final TypeDescription schema;
     protected final RowType tableType;
     protected final List<OrcFilters.Predicate> conjunctPredicates;
+    protected final List<Predicate> residualPredicates;
     protected final int batchSize;
     protected final boolean deletionVectorsEnabled;
     protected final boolean legacyTimestampLtzType;
@@ -94,10 +96,30 @@ public class OrcReaderFactory implements FormatReaderFactory {
             final int batchSize,
             final boolean deletionVectorsEnabled,
             final boolean legacyTimestampLtzType) {
+        this(
+                hadoopConfig,
+                readType,
+                conjunctPredicates,
+                batchSize,
+                deletionVectorsEnabled,
+                legacyTimestampLtzType,
+                null);
+    }
+
+    public OrcReaderFactory(
+            final org.apache.hadoop.conf.Configuration hadoopConfig,
+            final RowType readType,
+            final List<OrcFilters.Predicate> conjunctPredicates,
+            final int batchSize,
+            final boolean deletionVectorsEnabled,
+            final boolean legacyTimestampLtzType,
+            @Nullable final List<Predicate> residualPredicates) {
         this.hadoopConfig = checkNotNull(hadoopConfig);
         this.schema = convertToOrcSchema(readType);
         this.tableType = readType;
         this.conjunctPredicates = checkNotNull(conjunctPredicates);
+        this.residualPredicates =
+                residualPredicates == null ? Collections.emptyList() : residualPredicates;
         this.batchSize = batchSize;
         this.deletionVectorsEnabled = deletionVectorsEnabled;
         this.legacyTimestampLtzType = legacyTimestampLtzType;
@@ -151,12 +173,18 @@ public class OrcReaderFactory implements FormatReaderFactory {
                                     prolepticWallClock,
                                     shiftedNegativeTimestampWrite);
 
+            boolean unsafeShiftedEpochSearchArgument =
+                    OrcTimestampUtil.orcSearchArgumentUnsafeForShiftedNegativeEpoch(fileReader);
+            List<OrcFilters.Predicate> orcSearchPredicates =
+                    unsafeShiftedEpochSearchArgument
+                            ? Collections.emptyList()
+                            : conjunctPredicates;
             OrcRecordReader orcReader =
                     createRecordReader(
                             hadoopConfig,
                             fileReader,
                             physicalReadSchema,
-                            conjunctPredicates,
+                            orcSearchPredicates,
                             0,
                             context.fileSize(),
                             context.selection(),
@@ -168,9 +196,14 @@ public class OrcReaderFactory implements FormatReaderFactory {
                             defaultBatchSize,
                             readBatchSizer,
                             batchFactory);
-            return readPlan.isIdentity()
-                    ? orcVectorizedReader
-                    : new ShreddingFormatReader(orcVectorizedReader, readPlan);
+            FileRecordReader<InternalRow> reader =
+                    readPlan.isIdentity()
+                            ? orcVectorizedReader
+                            : new ShreddingFormatReader(orcVectorizedReader, readPlan);
+            if (unsafeShiftedEpochSearchArgument && !residualPredicates.isEmpty()) {
+                reader = new OrcResidualPredicateRecordReader(reader, residualPredicates);
+            }
+            return reader;
         } catch (IOException | RuntimeException e) {
             IOUtils.closeQuietly(fileReader);
             throw e;

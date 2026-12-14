@@ -47,6 +47,8 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hive.ql.exec.vector.TimestampColumnVector;
 import org.apache.hadoop.hive.ql.exec.vector.VectorizedRowBatch;
 import org.apache.orc.OrcFile;
+import org.apache.orc.Reader;
+import org.apache.orc.TimestampColumnStatistics;
 import org.apache.orc.TypeDescription;
 import org.apache.orc.Writer;
 import org.junit.jupiter.api.Test;
@@ -451,10 +453,16 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
         TimeZone original = TimeZone.getDefault();
         try {
             TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-            Timestamp minusOne = Timestamp.fromEpochMillis(-1, 999_999);
-            Path path = new Path(parent, UUID.randomUUID() + ".orc");
-            writeStockEncodedTimestamps(path, Collections.singletonList(minusOne));
-            assertTimestamps(path, Collections.singletonList(minusOne));
+            Timestamp plus999 = Timestamp.fromEpochMillis(999L, 0);
+            Path plusPath = new Path(parent, UUID.randomUUID() + ".orc");
+            writeStockEncodedTimestamps(plusPath, Collections.singletonList(plus999));
+            assertTimestamps(plusPath, Collections.singletonList(plus999));
+
+            assertStockOrcTimestampReadback(999L, 999_000_000, Timestamp.fromEpochMillis(999L, 0));
+            assertStockOrcTimestampReadback(
+                    999L, 999_999_000, Timestamp.fromEpochMillis(999L, 999_000));
+            assertStockOrcTimestampReadback(
+                    999L, 999_999_999, Timestamp.fromEpochMillis(999L, 999_999));
         } finally {
             TimeZone.setDefault(original);
         }
@@ -517,6 +525,95 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
     }
 
     @Test
+    public void testIntegralSecondBoundaryTimestampGreaterThanPushdown() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            Timestamp value = Timestamp.fromEpochMillis(-1500L, 0);
+            Path path = new Path(parent, UUID.randomUUID() + ".orc");
+            writeTimestamps(path, Collections.singletonList(value));
+            assertPredicateKeepsRow(
+                    path,
+                    new PredicateBuilder(timestampRowType())
+                            .greaterThan(0, Timestamp.fromEpochMillis(-2000L)));
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    public void testNegativeEpochMixedFractionalTimestampStats() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            List<Timestamp> values =
+                    Arrays.asList(
+                            Timestamp.fromEpochMillis(-2000L),
+                            Timestamp.fromEpochMillis(-1999L),
+                            Timestamp.fromEpochMillis(-1500L));
+            Path path = new Path(parent, UUID.randomUUID() + ".orc");
+            writeTimestamps(path, values);
+            assertTimestampStatsOmitted(path);
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    public void testShiftedNegativeEpochTwoValueTimestampStatsOmitted() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            List<Timestamp> values =
+                    Arrays.asList(
+                            Timestamp.fromEpochMillis(-1999L), Timestamp.fromEpochMillis(-1500L));
+            Path path = new Path(parent, UUID.randomUUID() + ".orc");
+            writeTimestamps(path, values);
+            assertTimestampStatsOmitted(path);
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    public void testShiftedNegativePositiveOnlyTimestampStatsExact() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            List<Timestamp> values =
+                    Arrays.asList(
+                            Timestamp.fromEpochMillis(5_000L), Timestamp.fromEpochMillis(6_000L));
+            Path path = new Path(parent, UUID.randomUUID() + ".orc");
+            writeTimestamps(path, values);
+            assertTimestampStats(path, values);
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    public void testPositiveRangeLiteralPushdownWithMixedEpochValues() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            List<Timestamp> values =
+                    Arrays.asList(
+                            Timestamp.fromEpochMillis(-1500L),
+                            Timestamp.fromEpochMillis(600L),
+                            Timestamp.fromEpochMillis(800L));
+            Path path = new Path(parent, UUID.randomUUID() + ".orc");
+            writeTimestamps(path, values);
+            PredicateBuilder builder = new PredicateBuilder(timestampRowType());
+            assertPredicateRowCount(
+                    path, builder.lessThan(0, Timestamp.fromEpochMillis(1000L)), 3);
+            assertPredicateRowCount(
+                    path, builder.greaterThan(0, Timestamp.fromEpochMillis(500L)), 2);
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
     public void testProlepticTimestampSubSecondStatsOrder() throws Exception {
         TimeZone original = TimeZone.getDefault();
         try {
@@ -536,6 +633,11 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
     }
 
     private void assertPredicateKeepsRow(Path path, Predicate predicate) throws IOException {
+        assertPredicateRowCount(path, predicate, 1);
+    }
+
+    private void assertPredicateRowCount(Path path, Predicate predicate, int expected)
+            throws IOException {
         RowType rowType = timestampRowType();
         List<Predicate> filters = new ArrayList<>();
         filters.add(predicate);
@@ -549,7 +651,7 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
         List<InternalRow> result = new ArrayList<>();
         reader.forEachRemaining(row -> result.add(serializer.copy(row)));
         reader.close();
-        assertThat(result).hasSize(1);
+        assertThat(result).hasSize(expected);
     }
 
     @Test
@@ -847,30 +949,95 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
         assertThat(result).containsExactlyElementsOf(expected);
     }
 
+    private void assertTimestampStatsOmitted(Path path) throws IOException {
+        RowType rowType = timestampRowType();
+        OrcSimpleStatsExtractor extractor =
+                new OrcSimpleStatsExtractor(
+                        rowType, SimpleColStatsCollector.createFullStatsFactories(1), false);
+        SimpleColStats stats = extractor.extract(fileIO, path, fileIO.getFileSize(path))[0];
+        assertThat(stats.min()).isNull();
+        assertThat(stats.max()).isNull();
+        assertThat(stats.nullCount()).isEqualTo(0L);
+    }
+
     private void assertTimestampStats(Path path, List<Timestamp> values) throws IOException {
         RowType rowType = timestampRowType();
         OrcSimpleStatsExtractor extractor =
                 new OrcSimpleStatsExtractor(
                         rowType, SimpleColStatsCollector.createFullStatsFactories(1), false);
         SimpleColStats stats = extractor.extract(fileIO, path, fileIO.getFileSize(path))[0];
-        Timestamp min = null;
-        Timestamp max = null;
+        if (shiftedNegativeEpochTimestampBoundsOmitted(path)) {
+            assertThat(stats.min()).isNull();
+            assertThat(stats.max()).isNull();
+        } else {
+            Timestamp min = null;
+            Timestamp max = null;
+            for (Timestamp value : values) {
+                if (value == null) {
+                    continue;
+                }
+                if (min == null || value.compareTo(min) < 0) {
+                    min = value;
+                }
+                if (max == null || value.compareTo(max) > 0) {
+                    max = value;
+                }
+            }
+            assertThat(stats.min()).isEqualTo(min);
+            assertThat(stats.max()).isEqualTo(max);
+        }
         long nulls = 0;
         for (Timestamp value : values) {
             if (value == null) {
                 nulls++;
-                continue;
-            }
-            if (min == null || value.compareTo(min) < 0) {
-                min = value;
-            }
-            if (max == null || value.compareTo(max) > 0) {
-                max = value;
             }
         }
-        assertThat(stats.min()).isEqualTo(min);
-        assertThat(stats.max()).isEqualTo(max);
         assertThat(stats.nullCount()).isEqualTo(nulls);
+    }
+
+    private boolean shiftedNegativeEpochTimestampBoundsOmitted(Path path) throws IOException {
+        try (Reader reader =
+                OrcReaderFactory.createReader(new Configuration(false), fileIO, path, null)) {
+            if (!OrcTimestampUtil.isShiftedNegativeTimestampWrite(reader)) {
+                return false;
+            }
+            TimestampColumnStatistics timestampStats =
+                    (TimestampColumnStatistics)
+                            reader.getStatistics()[reader.getSchema().findSubtype("f0").getId()];
+            return timestampStats.getMinimumUTC().getTime() < 1000L;
+        }
+    }
+
+    private void assertStockOrcTimestampReadback(long orcMillis, int orcNanos, Timestamp expected)
+            throws Exception {
+        Path path = new Path(parent, UUID.randomUUID() + ".orc");
+        writeStockRawOrcTimestamp(path, orcMillis, orcNanos);
+        assertTimestamps(path, Collections.singletonList(expected));
+    }
+
+    private void writeStockRawOrcTimestamp(Path path, long orcMillis, int orcNanos)
+            throws IOException {
+        TypeDescription schema =
+                TypeDescription.createStruct().addField("f0", TypeDescription.createTimestamp());
+        org.apache.hadoop.fs.Path hadoopPath =
+                new org.apache.hadoop.fs.Path(path.toUri().toString());
+        Writer writer =
+                OrcFile.createWriter(
+                        hadoopPath,
+                        OrcFile.writerOptions(new Configuration(false))
+                                .setSchema(schema)
+                                .useUTCTimestamp(true)
+                                .setProlepticGregorian(true));
+        VectorizedRowBatch batch = schema.createRowBatch();
+        TimestampColumnVector column = (TimestampColumnVector) batch.cols[0];
+        java.sql.Timestamp sql = new java.sql.Timestamp(orcMillis);
+        sql.setNanos(orcNanos);
+        column.set(0, sql);
+        column.setIsUTC(true);
+        column.setUsingProlepticCalendar(true);
+        batch.size = 1;
+        writer.addRowBatch(batch);
+        writer.close();
     }
 
     private void assertEqualityKeeps(Path path, Timestamp value) throws IOException {

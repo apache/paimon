@@ -430,6 +430,20 @@ public class OrcFilterConverterTest {
                 .isEmpty();
     }
 
+    @Test
+    public void testNegativeIntegralSecondTimestampRangePushdownSuppressed() {
+        PredicateBuilder builder =
+                new PredicateBuilder(
+                        new RowType(
+                                Collections.singletonList(
+                                        new DataField(0, "ts", new TimestampType(6)))));
+        Timestamp literal = Timestamp.fromEpochMillis(-2000L);
+        assertThat(builder.greaterThan(0, literal).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEmpty();
+        assertThat(builder.lessThan(0, literal).visit(OrcPredicateFunctionVisitor.VISITOR))
+                .isEmpty();
+    }
+
     static class Tuple4 {
         DataType dataType;
         PredicateLeaf.Type type;

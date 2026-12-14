@@ -149,6 +149,7 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
                             field,
                             stats,
                             nullCount,
+                            rowCount,
                             prolepticWallClock,
                             shiftedNegativeTimestampWrite);
         } catch (Exception e) {
@@ -163,6 +164,7 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
             DataField field,
             ColumnStatistics stats,
             long nullCount,
+            long rowCount,
             boolean prolepticWallClock,
             boolean shiftedNegativeTimestampWrite) {
         switch (field.type().getTypeRoot()) {
@@ -244,23 +246,35 @@ public class OrcSimpleStatsExtractor implements SimpleStatsExtractor {
             case TIMESTAMP_WITHOUT_TIME_ZONE:
                 assertStatsClass(field, stats, TimestampColumnStatistics.class);
                 TimestampColumnStatistics timestampStats = (TimestampColumnStatistics) stats;
-                Timestamp min =
-                        wallClockTimestamp(
-                                timestampStats.getMinimumUTC(),
-                                prolepticWallClock,
-                                shiftedNegativeTimestampWrite);
-                Timestamp max =
-                        wallClockTimestamp(
-                                timestampStats.getMaximumUTC(),
-                                prolepticWallClock,
-                                shiftedNegativeTimestampWrite);
-                if (min != null && max != null && min.compareTo(max) > 0) {
-                    Timestamp swap = min;
-                    min = max;
-                    max = swap;
-                }
-                if (min != null && max != null && min.compareTo(max) > 0) {
-                    return new SimpleColStats(null, null, nullCount);
+                Timestamp min;
+                Timestamp max;
+                if (prolepticWallClock) {
+                    java.sql.Timestamp minimumUtc = timestampStats.getMinimumUTC();
+                    java.sql.Timestamp maximumUtc = timestampStats.getMaximumUTC();
+                    if (shiftedNegativeTimestampWrite && minimumUtc.getTime() < 1000L) {
+                        return new SimpleColStats(null, null, nullCount);
+                    }
+                    min = OrcTimestampUtil.fromOrcStatistics(minimumUtc.getTime(), minimumUtc.getNanos());
+                    max = OrcTimestampUtil.fromOrcStatistics(maximumUtc.getTime(), maximumUtc.getNanos());
+                    if (min != null && max != null && min.compareTo(max) > 0) {
+                        Timestamp swap = min;
+                        min = max;
+                        max = swap;
+                    }
+                } else {
+                    min =
+                            wallClockTimestamp(
+                                    timestampStats.getMinimumUTC(),
+                                    false,
+                                    shiftedNegativeTimestampWrite);
+                    max =
+                            wallClockTimestamp(
+                                    timestampStats.getMaximumUTC(),
+                                    false,
+                                    shiftedNegativeTimestampWrite);
+                    if (min != null && max != null && min.compareTo(max) > 0) {
+                        return new SimpleColStats(null, null, nullCount);
+                    }
                 }
                 return new SimpleColStats(min, max, nullCount);
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
