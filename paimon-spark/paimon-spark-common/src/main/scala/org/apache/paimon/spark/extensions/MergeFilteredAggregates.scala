@@ -54,10 +54,11 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
   private case class Branch(fields: Seq[Alias], predicates: Seq[Expression], input: LogicalPlan)
 
   private def branch(p: LogicalPlan): Option[Branch] = p match {
-    case Aggregate(Nil, fields, Filter(condition, input))
-        if fields.nonEmpty && fields.forall(supported) && simple(condition) &&
-          condition.references.subsetOf(input.outputSet) && allowedInput(input) =>
-      Some(Branch(fields.map(_.asInstanceOf[Alias]), splitConjunctivePredicates(condition), input))
+    case GlobalAppendAggregate(fields, Filter(condition, input))
+        if fields.nonEmpty && fields.forall(supported) && allowedInput(input) =>
+      val predicate = PaimonAggregateSupport.normalizeRanges(condition)
+      if (!simple(predicate) || !predicate.references.subsetOf(input.outputSet)) return None
+      Some(Branch(fields.map(_.asInstanceOf[Alias]), splitConjunctivePredicates(predicate), input))
     case _ => None
   }
 

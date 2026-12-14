@@ -24,9 +24,9 @@ import org.apache.paimon.spark.extensions.PaimonRangeAggregateExtensions
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 
-class MergeFilteredAggregatesTest extends PaimonSparkTestBase {
+abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
   override protected def sparkConf: SparkConf = {
-    val conf = super.sparkConf
+    val conf = super.sparkConf.set("spark.sql.ansi.enabled", "false")
     conf.set(
       "spark.sql.extensions",
       conf.get("spark.sql.extensions") + "," + classOf[PaimonRangeAggregateExtensions].getName)

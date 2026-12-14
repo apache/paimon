@@ -18,6 +18,8 @@
 
 package org.apache.paimon.spark.extensions
 
+import org.apache.paimon.spark.catalyst.Compatibility
+
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Sum}
@@ -37,7 +39,8 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (plan.isStreaming || conf.ansiEnabled || conf.joinReorderEnabled) return plan
     plan.transformUp {
-      case a: Aggregate if a.groupingExpressions.nonEmpty => rewrite(a).getOrElse(a)
+      case a: Aggregate if a.groupingExpressions.nonEmpty && !PaimonAggregateSupport.hasHint(a) =>
+        rewrite(a).getOrElse(a)
     }
   }
 
@@ -106,35 +109,37 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
     // Group by the physical fact key before carrying any descriptive columns. Keep the
     // original join and final grouping so missing and duplicate dimension keys still count.
     val subtotal = agg.aggregateFunction match {
+      // Preserve non-default evaluation modes such as try_sum.
+      case s: Sum if s != new Sum(s.child) => return None
       case Count(Seq(Literal(1, IntegerType))) if byKey && star(left) =>
         agg.copy(resultId = NamedExpression.newExprId)
       case s: Sum if byKey && keys.size == 1 && (input(left) || star(left)) && compact(s.child) =>
         agg.copy(resultId = NamedExpression.newExprId)
       case s: Sum
-          if !byKey && star(left) && !s.failOnError &&
+          if !byKey && star(left) &&
             s.references.nonEmpty && s.references.intersect(root.right.outputSet).isEmpty &&
             compact(s.child, wide = true) =>
         // Different lookup keys may contribute opposite signs to the same group.
         // Keep the subtotal in Spark's accumulator type until the final range check.
         val d = agg.dataType.asInstanceOf[DecimalType]
         if (d.precision <= 18) {
-          // Match Spark 3.2 DecimalAggregates, which sums unscaled longs.
+          // Match Spark DecimalAggregates, which sums unscaled longs.
           if (conf.optimizerExcludedRules.exists(_.contains("DecimalAggregates"))) return None
-          Sum(UnscaledValue(s.child)).toAggregateExpression()
+          new Sum(UnscaledValue(s.child)).toAggregateExpression()
         } else {
           // A decimal SUM adds ten digits of precision. Use all 38 digits for
           // intermediate groups before restoring the original result precision.
-          Sum(Cast(s.child, DecimalType(28, d.scale))).toAggregateExpression()
+          new Sum(new Cast(s.child, DecimalType(28, d.scale), None)).toAggregateExpression()
         }
       case _ => return None
     }
     val partial = Alias(subtotal, "_paimon_partial")()
-    val total = Sum(partial.toAttribute).toAggregateExpression()
+    val total = new Sum(partial.toAttribute).toAggregateExpression()
     val result = agg.dataType match {
       case LongType => Coalesce(Seq(total, Literal(0L)))
       case d: DecimalType if partial.dataType == LongType =>
         MakeDecimal(total, d.precision, d.scale, true)
-      case d: DecimalType => Cast(total, d)
+      case d: DecimalType => new Cast(total, d, None)
       case _ => return None
     }
     val group =
@@ -200,10 +205,11 @@ private[spark] object AggregateBeforeLookup extends Rule[LogicalPlan] with Predi
     case _: Attribute | _: Literal => !wide || e.dataType.isInstanceOf[NumericType]
     case _: Divide | _: Add | _: Subtract if wide =>
       e.children.forall(simple(_, wide))
-    case _: CheckOverflow | _: PromotePrecision | _: Multiply | _: Cast | _: MakeDecimal |
-        _: UnscaledValue =>
+    case _: CheckOverflow | _: Multiply | _: Cast | _: MakeDecimal | _: UnscaledValue =>
       e.children.forall(simple(_, wide))
-    case _ => false
+    case other =>
+      val child = Compatibility.unwrapDecimalOperand(other)
+      (child ne other) && simple(child, wide)
   }
 
   private def compact(e: Expression, wide: Boolean = false): Boolean = e.dataType match {

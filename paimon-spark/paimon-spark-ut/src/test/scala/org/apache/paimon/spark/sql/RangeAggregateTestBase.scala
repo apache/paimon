@@ -29,9 +29,9 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import java.util.Collections
 
-class RangeAggregateTest extends PaimonSparkTestBase {
+abstract class RangeAggregateTestBase extends PaimonSparkTestBase {
   override protected def sparkConf: SparkConf = {
-    val conf = super.sparkConf
+    val conf = super.sparkConf.set("spark.sql.ansi.enabled", "false")
     conf.set(
       "spark.sql.extensions",
       conf.get("spark.sql.extensions") + "," + classOf[PaimonRangeAggregateExtensions].getName)
@@ -86,6 +86,30 @@ class RangeAggregateTest extends PaimonSparkTestBase {
       check(query.replace("41 AND 60", "21 AND 40"), merge = true)
       withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
         check(query, merge = false)
+      }
+    }
+  }
+
+  test("combine distinct ranges even when Spark enables native subquery reuse") {
+    withTable("sales") {
+      sql("CREATE TABLE sales (qty INT, tax DECIMAL(9,2), net DECIMAL(9,2)) USING paimon")
+      sql("INSERT INTO sales VALUES (1, 1, 4), (21, 2, 8), (22, 3, 9), (55, 4, NULL)")
+      withSparkSQLConf(reuse -> "false") {
+        // Skip our post-hoc resolution rule, then let both queries run through
+        // the same optimizer, including Spark's native subquery reuse.
+        val baseline = spark.sql(query)
+        assert(baseline.queryExecution.analyzed.subqueries.nonEmpty)
+        withSparkSQLConf(reuse -> "true") {
+          val merged = spark.sql(query)
+          def scans(df: org.apache.spark.sql.DataFrame): Int = {
+            val p = df.queryExecution.optimizedPlan
+            (p +: p.subqueriesAll).map(_.collect { case r: DataSourceV2ScanRelation => r }.size).sum
+          }
+          assert(scans(baseline) > 1, baseline.queryExecution.optimizedPlan)
+          assert(scans(merged) == 1, merged.queryExecution.optimizedPlan)
+          assert(merged.schema == baseline.schema)
+          assert(merged.collect().toList == baseline.collect().toList)
+        }
       }
     }
   }

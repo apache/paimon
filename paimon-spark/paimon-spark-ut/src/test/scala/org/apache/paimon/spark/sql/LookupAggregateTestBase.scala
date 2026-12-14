@@ -23,9 +23,9 @@ import org.apache.paimon.spark.extensions.PaimonLookupAggregateExtensions
 
 import org.apache.spark.SparkConf
 
-class LookupAggregateTest extends PaimonSparkTestBase {
+abstract class LookupAggregateTestBase extends PaimonSparkTestBase {
   override protected def sparkConf: SparkConf = {
-    val conf = super.sparkConf
+    val conf = super.sparkConf.set("spark.sql.ansi.enabled", "false")
     conf.set(
       "spark.sql.extensions",
       conf.get("spark.sql.extensions") + "," + classOf[PaimonLookupAggregateExtensions].getName)
@@ -64,6 +64,9 @@ class LookupAggregateTest extends PaimonSparkTestBase {
         check(sum.replace("dim WHERE", "dim, dates WHERE dt=d AND year=1998 AND"), true)
         check(count.replace("COUNT(*)", "COUNT(DISTINCT qty)"), false)
         check(sum.replace("SUM", "AVG"), false)
+        if (gteqSpark3_3) {
+          check(sum.replace("SUM", "TRY_SUM"), false)
+        }
         check(sum.replace("qty*amount", "CAST(qty*amount AS DECIMAL(25,2))"), false)
         check(sum.replace("qty*amount", "CAST(id AS DECIMAL(8,2))"), false)
         check(sum.replace("GROUP BY id", "GROUP BY id, dt"), false)

@@ -20,7 +20,7 @@ package org.apache.paimon.spark.catalyst
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.TableOutputResolver
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, Expression, PromotePrecision}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, RepartitionByExpression, V2WriteCommand}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.ui.SQLPlanMetric
@@ -28,6 +28,12 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DataType
 
 object Compatibility {
+
+  // Spark 3.2 and 3.3 wrap decimal operands before checking overflow.
+  def unwrapDecimalOperand(e: Expression): Expression = e match {
+    case PromotePrecision(child) => child
+    case _ => e
+  }
 
   def repartitionByExpression(
       expressions: Seq[Expression],

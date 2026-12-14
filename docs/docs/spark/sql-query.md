@@ -199,7 +199,7 @@ To inspect row kinds, including deletes, query the [`audit_log` system table](..
 
 ## Query Optimization
 
-### Optional aggregate rules for Spark 3.2
+### Optional aggregate rules for Spark 3 and Spark 4
 
 For batch queries on ordinary Paimon append tables, register the desired extensions at
 session startup after `PaimonSparkSessionExtensions`. For example, to share scans across
@@ -232,7 +232,10 @@ The extensions in `org.apache.paimon.spark.extensions` can be enabled independen
   when an integral multiplier works for every input. From scale 2 to scale 6, division by 2
   multiplies the unscaled value by 5000. Division by 3 keeps Spark's rounding behavior.
 
-The rules skip streaming queries and ANSI mode. Inputs with per-read overrides, query
+All three extensions skip streaming queries. In ANSI mode (the Spark 4 default), the
+range and lookup extensions leave the plan unchanged. Compact decimal evaluation
+requires a proof that the result is exact for every input and preserves nullability.
+Inputs with per-read overrides, query
 authorization, row tracking, data evolution, deletion vectors, an explicit scan bucket
 or automatic scan protection tags are excluded.
 

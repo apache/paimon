@@ -25,9 +25,9 @@ import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.expressions.UnscaledValue
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 
-class PaimonDecimalProductTest extends PaimonSparkTestBase {
+abstract class PaimonDecimalProductTestBase extends PaimonSparkTestBase {
   override protected def sparkConf: SparkConf = {
-    val conf = super.sparkConf
+    val conf = super.sparkConf.set("spark.sql.ansi.enabled", "false")
     conf.set(
       "spark.sql.extensions",
       conf.get("spark.sql.extensions") + "," + classOf[PaimonDecimalProductExtensions].getName +
@@ -70,7 +70,12 @@ class PaimonDecimalProductTest extends PaimonSparkTestBase {
       check("SELECT CAST(i AS DECIMAL(9,0))*z, CAST(x AS DECIMAL(6,1))*z FROM t", false)
       check("SELECT k*x, y*i, CAST(i AS DECIMAL(5,0))*x, CAST(x AS DECIMAL(4,0))*i FROM t", false)
       withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
-        check("SELECT i*x, x*z, x+z, x-z, x/2 FROM t", false)
+        check("SELECT i*x, x*z, x+z, x-z, x/2 FROM t", true)
+        check("SELECT x/3, z/7, x+y FROM t", false)
+        val division = spark.sql("SELECT x / (i - i) FROM t WHERE i = -1")
+        assert(!unscaled(division.queryExecution.optimizedPlan))
+        val error = intercept[Exception](division.collect())
+        assert(error.getMessage.toLowerCase(java.util.Locale.ROOT).contains("zero"))
       }
       check(
         """SELECT i*x FROM (SELECT CAST(id AS INT) i, CAST(id/3 AS DECIMAL(7,2)) x

@@ -18,6 +18,8 @@
 
 package org.apache.paimon.spark.extensions
 
+import org.apache.paimon.spark.catalyst.Compatibility.unwrapDecimalOperand
+
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
@@ -36,47 +38,60 @@ private[spark] object CompactDecimalProduct extends Rule[LogicalPlan] {
 
   // Peel only lossless widening casts. A narrower integer part can turn an input
   // into null, and reducing the scale can round it before multiplication.
-  private def operand(e: Expression): Option[Operand] = e match {
+  private def operand(input: Expression): Option[Operand] = unwrapDecimalOperand(input) match {
     case c: Cast if c.dataType.isInstanceOf[DecimalType] =>
       val t = c.dataType.asInstanceOf[DecimalType]
       operand(c.child).filter {
         x => t.scale >= x.scale && t.precision - t.scale >= x.precision - x.scale
       }
-    case CheckOverflow(expr, d, true) if d.precision <= 18 && d.scale >= 0 =>
-      // Same-scale sums and differences need at most one extra digit.
-      def combine(x: Expression, y: Expression)(
-          op: (Expression, Expression) => Expression): Option[Expression] =
-        for {
-          a <- operand(x)
-          b <- operand(y)
-          if a.scale == d.scale && b.scale == d.scale
-          if math.max(a.precision, b.precision) < d.precision
-        } yield op(a.value, b.value)
-      val raw = expr match {
-        case Add(PromotePrecision(x), PromotePrecision(y), false) =>
-          combine(x, y)(Add(_, _, false))
-        case Subtract(PromotePrecision(x), PromotePrecision(y), false) =>
-          combine(x, y)(Subtract(_, _, false))
-        case Multiply(PromotePrecision(x), PromotePrecision(y), false) =>
-          for {
-            a <- operand(x)
-            b <- operand(y)
-            if a.precision + b.precision <= d.precision && a.scale + b.scale == d.scale
-          } yield Multiply(a.value, b.value, false)
-        case Divide(PromotePrecision(x), Literal(c: Decimal, _: DecimalType), false)
-            if c.scale >= 0 =>
-          operand(x).flatMap(exactDivision(_, c, d))
-        case _ => None
-      }
-      raw.map(Operand(_, d.precision, d.scale))
     case a: Attribute =>
       a.dataType match {
-        case IntegerType => Some(Operand(Cast(a, LongType), 10, 0))
+        case IntegerType => Some(Operand(new Cast(a, LongType, None), 10, 0))
         case d: DecimalType if d.precision <= 18 && d.scale >= 0 =>
           Some(Operand(UnscaledValue(a), d.precision, d.scale))
         case _ => None
       }
-    case _ => None
+    case e => arithmetic(e)
+  }
+
+  // Spark 3.2/3.3 carry the result type on CheckOverflow. Newer arithmetic
+  // expressions own the same range check. Never strip a narrowing cast.
+  private def arithmetic(e: Expression): Option[Operand] = {
+    val d = e.dataType match {
+      case decimal: DecimalType if decimal.precision <= 18 && decimal.scale >= 0 => decimal
+      case _ => return None
+    }
+    val expr = e match {
+      case check: CheckOverflow => check.child
+      case _ => e
+    }
+    def combine(x: Expression, y: Expression)(
+        op: (Expression, Expression) => Expression): Option[Expression] =
+      for {
+        a <- operand(x)
+        b <- operand(y)
+        if a.scale == d.scale && b.scale == d.scale
+        if math.max(a.precision, b.precision) < d.precision
+      } yield op(a.value, b.value)
+
+    val raw = expr match {
+      case a: Add => combine(a.left, a.right)(new Add(_, _))
+      case s: Subtract => combine(s.left, s.right)(new Subtract(_, _))
+      case m: Multiply =>
+        for {
+          a <- operand(m.left)
+          b <- operand(m.right)
+          if a.precision + b.precision <= d.precision && a.scale + b.scale == d.scale
+        } yield new Multiply(a.value, b.value)
+      case div: Divide =>
+        unwrapDecimalOperand(div.right) match {
+          case Literal(c: Decimal, _: DecimalType) if c.scale >= 0 =>
+            operand(div.left).flatMap(exactDivision(_, c, d))
+          case _ => None
+        }
+      case _ => None
+    }
+    raw.map(Operand(_, d.precision, d.scale))
   }
 
   // An unscaled quotient is a product only when 10^(outScale - inScale) / c
@@ -89,11 +104,11 @@ private[spark] object CompactDecimalProduct extends Rule[LogicalPlan] {
     val (factor, remainder) = BigInt(10).pow(power) /% divisor
     val maximum = (BigInt(10).pow(a.precision) - 1) * factor.abs
     if (remainder != 0 || maximum >= BigInt(10).pow(d.precision)) None
-    else Some(Multiply(a.value, Literal(factor.toLong), false))
+    else Some(new Multiply(a.value, Literal(factor.toLong)))
   }
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (plan.isStreaming || conf.ansiEnabled) return plan
+    if (plan.isStreaming) return plan
 
     lazy val fields = AttributeSet(plan.collect {
       case r: DataSourceV2Relation if PaimonAppendRelation.ordinaryAppend(r) => r.output
@@ -102,9 +117,14 @@ private[spark] object CompactDecimalProduct extends Rule[LogicalPlan] {
     plan.transformUp {
       case node @ (_: Aggregate | _: Project) =>
         node.transformExpressionsDown {
-          case e @ CheckOverflow(_, d, true)
-              if d.precision <= 18 && e.references.subsetOf(fields) =>
-            operand(e).map(o => MakeDecimal(o.value, o.precision, o.scale, true)).getOrElse(e)
+          // Exactness for every input also protects ANSI errors. Preserve the
+          // original expression whenever overflow or rounding is possible.
+          case e @ (_: CheckOverflow | _: Multiply | _: Add | _: Subtract | _: Divide)
+              if e.dataType.isInstanceOf[DecimalType] && e.references.subsetOf(fields) =>
+            arithmetic(e)
+              .map(o => MakeDecimal(o.value, o.precision, o.scale, !conf.ansiEnabled))
+              .filter(_.nullable == e.nullable)
+              .getOrElse(e)
         }
     }
   }

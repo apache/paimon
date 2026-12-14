@@ -28,13 +28,22 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{DecimalType, IntegerType}
 
 /**
- * Opt-in Spark 3.2 experiment. Register after PaimonSparkSessionExtensions. Combine repeated scalar
- * aggregates before each subquery independently prunes columns and plans a V2 scan.
+ * Register after PaimonSparkSessionExtensions. Combine repeated scalar aggregates before each
+ * subquery independently prunes columns and plans a V2 scan.
  */
 class PaimonRangeAggregateExtensions extends (SparkSessionExtensions => Unit) {
   override def apply(extensions: SparkSessionExtensions): Unit = {
     extensions.injectPostHocResolutionRule(_ => MergeRangeAggregates)
     extensions.injectPostHocResolutionRule(_ => MergeFilteredAggregates)
+  }
+}
+
+// Spark 4 adds an optional hint to Aggregate. Match the common fields by name.
+private[spark] object GlobalAppendAggregate {
+  def unapply(p: LogicalPlan): Option[(Seq[NamedExpression], LogicalPlan)] = p match {
+    case a: Aggregate if a.groupingExpressions.isEmpty && !PaimonAggregateSupport.hasHint(a) =>
+      Some(a.aggregateExpressions -> a.child)
+    case _ => None
   }
 }
 
@@ -93,14 +102,16 @@ private[spark] object MergeRangeAggregates extends Rule[LogicalPlan] {
   }
 
   private def candidate(s: ScalarSubquery): Option[Candidate] = s.plan match {
-    case Aggregate(Nil, Seq(Alias(a: AggregateExpression, _)), Filter(cond, child))
+    case GlobalAppendAggregate(Seq(Alias(a: AggregateExpression, _)), Filter(cond, child))
         if s.children.isEmpty && !s.plan.isStreaming && a.mode == Complete &&
-          !a.isDistinct && a.filter.isEmpty && supported(a) && isRange(cond) =>
+          !a.isDistinct && a.filter.isEmpty && supported(a) =>
+      val range = PaimonAggregateSupport.normalizeRanges(cond)
+      if (!isRange(range)) return None
       stripAlias(child) match {
         case r: DataSourceV2Relation
             if PaimonAppendRelation.ordinaryAppend(r) &&
-              a.references.subsetOf(r.outputSet) && cond.references.subsetOf(r.outputSet) =>
-          Some(Candidate(s, a, cond, r))
+              a.references.subsetOf(r.outputSet) && range.references.subsetOf(r.outputSet) =>
+          Some(Candidate(s, a, range, r))
         case _ => None
       }
     case _ => None
