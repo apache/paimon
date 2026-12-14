@@ -1,0 +1,152 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.spark.extensions
+
+import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Complete, Count}
+import org.apache.spark.sql.catalyst.plans.{Cross, Inner}
+import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.types.{DecimalType, NumericType}
+
+/**
+ * Combine products of single-row aggregates before column pruning and filter pushdown give each
+ * input a different scan. Preserve the shared predicates outside the aggregate so that Catalyst
+ * still sees join keys and Paimon can prune files.
+ */
+private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with PredicateHelper {
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (!plan.resolved || plan.isStreaming || conf.ansiEnabled || !conf.subqueryReuseEnabled) {
+      return plan
+    }
+    plan.resolveOperatorsDown {
+      case join: Join if product(join) => combine(join).getOrElse(join)
+    }
+  }
+
+  private def product(j: Join): Boolean =
+    (j.joinType == Cross || j.joinType == Inner) && j.condition.isEmpty && j.hint == JoinHint.NONE
+
+  private def flatten(p: LogicalPlan): Seq[LogicalPlan] = p match {
+    case j: Join if product(j) => flatten(j.left) ++ flatten(j.right)
+    case a: SubqueryAlias => flatten(a.child)
+    case _ => Seq(p)
+  }
+
+  private case class Branch(fields: Seq[Alias], predicates: Seq[Expression], input: LogicalPlan)
+
+  private def branch(p: LogicalPlan): Option[Branch] = p match {
+    case Aggregate(Nil, fields, Filter(condition, input))
+        if fields.nonEmpty && fields.forall(supported) && simple(condition) &&
+          condition.references.subsetOf(input.outputSet) && allowedInput(input) =>
+      Some(Branch(fields.map(_.asInstanceOf[Alias]), splitConjunctivePredicates(condition), input))
+    case _ => None
+  }
+
+  private def combine(join: Join): Option[LogicalPlan] = {
+    val children = flatten(join)
+    if (children.length > 16) return None
+    val branches = children.flatMap(branch)
+    if (branches.length != children.length || branches.map(_.fields.size).sum > 32) return None
+    val input = branches.head.input
+    if (!branches.tail.forall(b => sameInputs(input, b.input))) {
+      return None
+    }
+
+    val normalized: Seq[Branch] = branches.map {
+      b =>
+        val attrs = AttributeMap(b.input.output.zip(input.output))
+        def rebind(e: Expression): Expression =
+          e.transform { case a: Attribute => attrs(a) }
+        b.copy(
+          fields = b.fields.map(a => rebind(a).asInstanceOf[Alias]),
+          predicates = b.predicates.map(rebind))
+    }
+    val common = normalized.map(_.predicates).reduceLeft(_.intersect(_))
+    // Never introduce a Cartesian product below the aggregate.
+    if (input.isInstanceOf[Join] && !connected(input, common)) return None
+    val residuals = normalized.map(_.predicates.diff(common).reduceLeftOption(And))
+    if (residuals.exists(_.isEmpty) || residuals.distinct.size != branches.size) return None
+
+    val fields = normalized.zip(residuals).flatMap {
+      case (b, filter) =>
+        b.fields.map {
+          alias =>
+            val agg = alias.child.asInstanceOf[AggregateExpression]
+            alias.withNewChildren(Seq(agg.copy(filter = filter))).asInstanceOf[NamedExpression]
+        }
+    }
+    val predicate = (common :+ residuals.flatten.reduceLeft(Or)).reduceLeft(And)
+    val result = Aggregate(Nil, fields, Filter(predicate, input))
+    if (result.resolved && result.schema == join.schema) Some(result) else None
+  }
+
+  private def sameInputs(a: LogicalPlan, b: LogicalPlan): Boolean = {
+    def sources(p: LogicalPlan) = p.collect { case r: DataSourceV2Relation => r }
+    val left = sources(a)
+    val right = sources(b)
+    a.schema == b.schema && a.sameResult(b) && left.size == right.size &&
+    left.zip(right).forall {
+      case (l, r) =>
+        l.table == r.table && l.catalog == r.catalog &&
+        l.identifier == r.identifier && l.options == r.options
+    }
+  }
+
+  private def connected(plan: LogicalPlan, common: Seq[Expression]): Boolean = plan match {
+    case j: Join =>
+      common.exists {
+        case EqualTo(l: Attribute, r: Attribute) =>
+          (j.left.outputSet.contains(l) && j.right.outputSet.contains(r)) ||
+          (j.left.outputSet.contains(r) && j.right.outputSet.contains(l))
+        case _ => false
+      } && connected(j.left, common) && connected(j.right, common)
+    case _ => true
+  }
+
+  private def allowedInput(p: LogicalPlan): Boolean = p match {
+    case a: SubqueryAlias => allowedInput(a.child)
+    case j: Join if product(j) => allowedInput(j.left) && allowedInput(j.right)
+    case r: DataSourceV2Relation => PaimonAppendRelation.ordinaryAppend(r)
+    case _ => false
+  }
+
+  private def simple(e: Expression): Boolean = e match {
+    case _: Literal | _: AttributeReference => true
+    case _: And | _: Or | _: BinaryComparison | _: Add | _: Subtract =>
+      e.children.forall(simple)
+    case c: Cast if c.dataType.isInstanceOf[NumericType] => simple(c.child)
+    case _ => false
+  }
+
+  private def supported(e: NamedExpression): Boolean = e match {
+    case Alias(a: AggregateExpression, _) if a.mode == Complete && a.filter.isEmpty =>
+      a.aggregateFunction match {
+        case Count(Seq(_: Attribute)) => true
+        case Count(Seq(Literal(1, _))) => !a.isDistinct
+        case avg: Average =>
+          !a.isDistinct && avg.child.isInstanceOf[Attribute] &&
+          avg.child.dataType.isInstanceOf[DecimalType]
+        case _ => false
+      }
+    case _ => false
+  }
+}
