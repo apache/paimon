@@ -70,6 +70,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 
+import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.ALL_DATE_TO_STRING;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TO_STRING;
 import static org.apache.paimon.utils.TypeUtils.OBJECT_MAPPER;
 
@@ -490,18 +491,24 @@ public class DebeziumSchemaUtils {
         }
 
         // Mapping by avro schema type
-        return fromDebeziumAvroType(schema);
+        return fromDebeziumAvroType(schema, typeMapping);
     }
 
-    private static DataType fromDebeziumAvroType(Schema schema) {
+    private static DataType fromDebeziumAvroType(Schema schema, TypeMapping typeMapping) {
         LogicalType logicalType = schema.getLogicalType();
         if (logicalType != null) {
             if (logicalType instanceof LogicalTypes.Date) {
-                return DataTypes.DATE();
+                return typeMapping.containsMode(ALL_DATE_TO_STRING)
+                        ? DataTypes.STRING()
+                        : DataTypes.DATE();
             } else if (logicalType instanceof LogicalTypes.TimestampMillis) {
-                return DataTypes.TIMESTAMP_MILLIS();
+                return typeMapping.containsMode(ALL_DATE_TO_STRING)
+                        ? DataTypes.STRING()
+                        : DataTypes.TIMESTAMP_MILLIS();
             } else if (logicalType instanceof LogicalTypes.TimestampMicros) {
-                return DataTypes.TIMESTAMP();
+                return typeMapping.containsMode(ALL_DATE_TO_STRING)
+                        ? DataTypes.STRING()
+                        : DataTypes.TIMESTAMP();
             } else if (logicalType instanceof LogicalTypes.Decimal) {
                 LogicalTypes.Decimal decimalType = (LogicalTypes.Decimal) logicalType;
                 return DataTypes.DECIMAL(decimalType.getPrecision(), decimalType.getScale());
@@ -510,9 +517,13 @@ public class DebeziumSchemaUtils {
             } else if (logicalType instanceof LogicalTypes.TimeMicros) {
                 return DataTypes.TIME(6);
             } else if (logicalType instanceof LogicalTypes.LocalTimestampMicros) {
-                return DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE();
+                return typeMapping.containsMode(ALL_DATE_TO_STRING)
+                        ? DataTypes.STRING()
+                        : DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE();
             } else if (logicalType instanceof LogicalTypes.LocalTimestampMillis) {
-                return DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3);
+                return typeMapping.containsMode(ALL_DATE_TO_STRING)
+                        ? DataTypes.STRING()
+                        : DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3);
             } else {
                 throw new UnsupportedOperationException(
                         String.format("Don't support logical avro type '%s' yet.", logicalType));
@@ -539,16 +550,16 @@ public class DebeziumSchemaUtils {
             case RECORD:
                 List<DataField> fields = new ArrayList<>();
                 for (Schema.Field field : schema.getFields()) {
-                    DataType fieldType = fromDebeziumAvroType(field.schema());
+                    DataType fieldType = fromDebeziumAvroType(field.schema(), typeMapping);
                     fields.add(DataTypes.FIELD(field.pos(), field.name(), fieldType, field.doc()));
                 }
                 return DataTypes.ROW(fields.toArray(new DataField[0]));
             case ARRAY:
                 Schema elementSchema = schema.getElementType();
-                DataType elementType = fromDebeziumAvroType(elementSchema);
+                DataType elementType = fromDebeziumAvroType(elementSchema, typeMapping);
                 return DataTypes.ARRAY(elementType);
             case MAP:
-                DataType valueType = fromDebeziumAvroType(schema.getValueType());
+                DataType valueType = fromDebeziumAvroType(schema.getValueType(), typeMapping);
                 return DataTypes.MAP(DataTypes.STRING(), valueType);
             case UNION:
                 List<Schema> unionTypes = schema.getTypes();
@@ -563,7 +574,7 @@ public class DebeziumSchemaUtils {
                                             () ->
                                                     new IllegalStateException(
                                                             "Union type does not contain a non-null type"));
-                    return fromDebeziumAvroType(actualSchema)
+                    return fromDebeziumAvroType(actualSchema, typeMapping)
                             .copy(true); // Return nullable version of the non-null type
                 }
                 // Handle generic unions or throw an exception

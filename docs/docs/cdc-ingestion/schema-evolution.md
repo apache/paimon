@@ -78,6 +78,7 @@ Pass a comma-separated list using `--type_mapping`. Option names use **hyphens**
 | `tinyint1-not-bool` | Map MySQL `TINYINT(1)` to `TINYINT` instead of `BOOLEAN`. |
 | `to-nullable` | Ignore source `NOT NULL` constraints, except for primary keys. |
 | `to-string` | Map source types to `STRING` where supported by the source parser. |
+| `all-date-to-string` | Map `DATE`, `DATETIME` and `TIMESTAMP` (MySQL types and Debezium Avro date / timestamp logical types) to `STRING`; other types keep their default mapping. |
 | `char-to-string` | Map MySQL `CHAR(n)` and `VARCHAR(n)` to `STRING`. |
 | `longtext-to-bytes` | Map MySQL `LONGTEXT` to `BYTES`. |
 | `decimal-no-change` | Keep an existing target `DECIMAL` column's type unchanged during schema evolution. |
