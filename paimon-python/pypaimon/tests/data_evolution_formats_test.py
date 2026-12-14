@@ -1357,6 +1357,58 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         self.assertEqual(actual2.column('doc').to_pylist(),
                          [b'aaa', b'bbb', b'ccc', b'ddd', b'eee'])
 
+    def test_incremental_vector_blob_backfill_with_row_id(self):
+        data = pa.table({
+            'id': [10, 11],
+            'embedding': pa.array([[1., 2.], [3., 4.]], pa.list_(pa.float32(), 2)),
+            'image': pa.array([b'a', b'b'], pa.large_binary()),
+        })
+        schema = Schema.from_pyarrow_schema(data.schema, options={
+            'row-tracking.enabled': 'true',
+            'data-evolution.enabled': 'true',
+            'vector.file.format': 'parquet',
+        })
+        name = 'default.incremental_vector_blob'
+        self.catalog.create_table(name, schema, False)
+        table = self.catalog.get_table(name)
+        builder = table.new_batch_write_builder()
+
+        def commit(batch, first_row_id=None):
+            writer = builder.new_write().with_write_type(batch.column_names)
+            committer = builder.new_commit()
+            try:
+                writer.write_arrow(batch)
+                messages = writer.prepare_commit()
+                if first_row_id is not None:
+                    for message in messages:
+                        for file in message.new_files:
+                            file.first_row_id = first_row_id
+                committer.commit(messages)
+            finally:
+                writer.close()
+                committer.close()
+
+        commit(pa.table({'id': [9]}))
+        commit(data.select(['id']))
+        commit(data.select(['embedding', 'image']), first_row_id=1)
+        delta = table.copy({'incremental-between': '2,3'})
+        for columns in (['_ROW_ID', 'embedding', 'image'], ['_ROW_ID', 'embedding'], ['_ROW_ID']):
+            with self.subTest(columns=columns):
+                rb = delta.new_read_builder().with_projection(columns)
+                actual = rb.new_read().to_arrow(rb.new_scan().plan().splits())
+                self.assertEqual(actual['_ROW_ID'].to_pylist(), [1, 2])
+                for col in columns[1:]:
+                    self.assertEqual(actual[col].to_pylist(), data[col].to_pylist())
+
+        # A window of vector-only updates has no normal or BLOB file to supply its range.
+        commit(data.select(['embedding']).slice(0, 1), first_row_id=0)
+        commit(data.select(['embedding']).slice(1, 1), first_row_id=2)
+        delta = table.copy({'incremental-between': '3,5'})
+        rb = delta.new_read_builder().with_projection(['_ROW_ID', 'embedding'])
+        actual = rb.new_read().to_arrow(rb.new_scan().plan().splits()).sort_by('_ROW_ID')
+        self.assertEqual(actual['_ROW_ID'].to_pylist(), [0, 2])
+        self.assertEqual(actual['embedding'].to_pylist(), data['embedding'].to_pylist())
+
     def test_blob_vector_partial_write_vector_only(self):
         """Blob+vector table with with_write_type(['embed']) — vector-only partial write.
 

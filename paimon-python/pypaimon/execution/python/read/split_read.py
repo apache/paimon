@@ -1644,12 +1644,18 @@ class DataEvolutionSplitRead(SplitRead):
     def _create_union_reader(self, need_merge_files: List[DataFileMeta], deletion_vector=None) -> RecordReader:
         fields_files = self._split_field_bunches(need_merge_files)
         read_ids = {field.id for field in self.read_fields}
+        # Incremental backfills may contain only dedicated files. A vector file
+        # can supply row IDs just like a normal data file in that case.
+        vector_row_ids = (SpecialFields.ROW_ID.id in read_ids
+                          and not any(isinstance(b, DataBunch) for b in fields_files))
         vector_files = []
         for file in need_merge_files:
             if DataFileMeta.is_vector_file(file.file_name):
                 if not file.write_cols:
                     raise ValueError("Vector file must have write columns.")
                 field_ids = read_ids.intersection(self._get_field_ids_from_write_cols(file))
+                if vector_row_ids:
+                    field_ids.add(SpecialFields.ROW_ID.id)
                 if field_ids:
                     vector_files.append((file, field_ids))
 
@@ -1663,8 +1669,16 @@ class DataEvolutionSplitRead(SplitRead):
                     ids = vector_ids.intersection(self._get_field_ids_from_write_cols(file))
                     if ids:
                         inline_files.append((file, ids))
-            logical_range = fields_files[0].files()[0].non_null_row_id_range()
-            selected = [logical_range]
+            if fields_files:
+                first = fields_files[0]
+                logical_range = (first.logical_range() if isinstance(first, BlobBunch)
+                                 else first.files()[0].non_null_row_id_range())
+                selected = [logical_range]
+            else:
+                # Disjoint vector-only updates must not emit rows in the gaps.
+                selected = Range.merge_sorted_as_possible(
+                    [file.non_null_row_id_range() for file, _ in vector_files])
+                logical_range = Range(selected[0].from_, selected[-1].to)
             if self.row_ranges is not None:
                 selected = Range.and_(selected, Range.merge_sorted_as_possible(self.row_ranges))
             # Apply LIMIT to live rows before choosing the merge path only if no filter can reject them.
