@@ -20,11 +20,14 @@ package org.apache.paimon.table;
 
 import org.apache.paimon.FileStore;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.operation.LocalOrphanFilesClean;
 import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.table.query.LocalTableQuery;
@@ -58,6 +61,14 @@ import java.util.Optional;
  */
 public interface FileStoreTable extends DataTable {
 
+    /** Reads statistics attached to an already resolved snapshot. */
+    default Optional<Statistics> statistics(@Nullable Snapshot snapshot) {
+        if (snapshot == null || snapshot.statistics() == null) {
+            return Optional.empty();
+        }
+        return Optional.of(store().newStatsFileHandler().readStats(snapshot.statistics()));
+    }
+
     /** Factory to create a snapshot reader for the actual table scanned. */
     @FunctionalInterface
     interface SnapshotReaderFactory {
@@ -80,6 +91,12 @@ public interface FileStoreTable extends DataTable {
     void setStatsCache(Cache<String, Statistics> cache);
 
     void setDVMetaCache(DVMetaCache cache);
+
+    /** Sets the block cache shared by global index readers, usually owned by the catalog. */
+    void setGlobalIndexCache(CacheManager cache);
+
+    @Nullable
+    CacheManager globalIndexCache();
 
     @Override
     default RowType rowType() {
@@ -123,6 +140,15 @@ public interface FileStoreTable extends DataTable {
     DataTableScan newScan(SnapshotReaderFactory snapshotReaderFactory);
 
     CatalogEnvironment catalogEnvironment();
+
+    /** Returns the catalog identifier, falling back to the table location. */
+    default Identifier identifier() {
+        Identifier identifier = catalogEnvironment().identifier();
+        return identifier == null
+                ? SchemaManager.identifierFromPath(
+                        location().toString(), true, coreOptions().branch())
+                : identifier;
+    }
 
     /**
      * Copies the table definition with dynamic options. Immutable option changes fail immediately;

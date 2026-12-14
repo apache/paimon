@@ -186,6 +186,9 @@ class ReadBuilderExplainTest(unittest.TestCase):
         is_null = Predicate(method='isNull', index=0, field='val', literals=None)
         self.assertEqual(render_predicate(is_null), "val IS NULL")
 
+        self.assertEqual(render_predicate(Predicate('isNaN', 0, 'score')), "is_nan(score)")
+        self.assertEqual(render_predicate(Predicate('notLike', 0, 'name', ['pro-%'])), "name NOT LIKE 'pro-%'")
+
         and_p = Predicate(method='and', index=None, field=None, literals=[eq, in_p])
         self.assertEqual(
             render_predicate(and_p),

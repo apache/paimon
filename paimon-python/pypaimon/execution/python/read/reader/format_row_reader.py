@@ -30,6 +30,7 @@ from pypaimon.schema.data_types import (
     ArrayType, DataField, MapType, MultisetType, PyarrowFieldParser, RowType, VectorType, AtomicType
 )
 from pypaimon.table.special_fields import SpecialFields
+from pypaimon.utils.arrow_utils import zero_column_batch
 
 FOOTER_SIZE = 32
 MAGIC = 0x524F5753  # "ROWS"
@@ -306,6 +307,8 @@ class FormatRowReader(RecordBatchReader):
         return decompressor.decompress(compressed_data, max_output_size=uncompressed_size)
 
     def _build_table(self, columns: List[List], row_count: int) -> pa.Table:
+        if not self._read_field_names:
+            return pa.Table.from_batches([zero_column_batch(row_count, self._physical_schema.metadata)])
         pydict = {
             field.name: columns[i]
             for i, field in enumerate(self._projected_fields)

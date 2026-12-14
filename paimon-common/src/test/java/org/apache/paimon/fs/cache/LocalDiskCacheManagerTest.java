@@ -22,10 +22,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -88,6 +91,47 @@ class LocalDiskCacheManagerTest {
         byte[] remaining0 = cache.getBlock("f", 0);
         byte[] remaining1 = cache.getBlock("f", 1);
         assertThat(remaining0 == null || remaining1 == null).isTrue();
+    }
+
+    @Test
+    void testEvictionWhenAnotherManagerHasRemovedTheBlock() {
+        LocalDiskCacheManager first = new LocalDiskCacheManager(cacheDir, 2, 1);
+        LocalDiskCacheManager second = new LocalDiskCacheManager(cacheDir, 1, 1);
+        first.putBlock("file", 0, new byte[] {10});
+        first.putBlock("file", 1, new byte[] {11});
+
+        assertThat(second.getBlock("file", 0)).containsExactly(10);
+        second.putBlock("other", 0, new byte[] {20});
+
+        first.putBlock("file", 2, new byte[] {12});
+        first.putBlock("file", 3, new byte[] {13});
+        assertThat(first.getBlock("file", 1)).isNull();
+        assertThat(first.getBlock("file", 2)).containsExactly(12);
+        assertThat(first.getBlock("file", 3)).containsExactly(13);
+        assertThat(first.currentSize()).isEqualTo(2);
+    }
+
+    @Test
+    void testEvictionRetriesBlockAfterDeletionFails() throws IOException {
+        LocalDiskCacheManager cache = new LocalDiskCacheManager(cacheDir, 1, 1);
+        cache.putBlock("file", 0, new byte[] {10});
+        Path block;
+        try (Stream<Path> paths = Files.walk(tempDir)) {
+            block = paths.filter(Files::isRegularFile).findFirst().get();
+        }
+        Files.delete(block);
+        Files.createDirectory(block);
+        Path child = Files.createFile(block.resolve("child"));
+
+        cache.putBlock("file", 1, new byte[] {11});
+        assertThat(child).exists();
+        assertThat(cache.currentSize()).isEqualTo(2);
+
+        Files.delete(child);
+        cache.putBlock("file", 2, new byte[] {12});
+        assertThat(block).doesNotExist();
+        assertThat(cache.currentSize()).isOne();
+        assertThat(cache.getBlock("file", 2)).containsExactly(12);
     }
 
     @Test

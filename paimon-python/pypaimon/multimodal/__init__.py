@@ -33,6 +33,7 @@ from pypaimon.multimodal.hdf5 import (
 from pypaimon.multimodal.lerobot.dataset import (
     PaimonDatasetReader,
     PaimonLeRobotDataset,
+    PaimonMultiLeRobotDataset,
 )
 from pypaimon.multimodal.rosbag import (
     RosbagLoadResult,
@@ -52,7 +53,7 @@ from pypaimon.multimodal.temporal import (
     join_asof,
     join_window,
 )
-from pypaimon.multimodal.video import VideoFrameCollator
+from pypaimon.multimodal.video import VideoFrameCollator, VideoMetadataCache
 from pypaimon.table.row.blob import Blob, BlobDescriptor, VideoFrameDescriptor
 from pypaimon.table.data_evolution_merge_into import (
     lit,
@@ -75,6 +76,7 @@ __all__ = [
     "ObjectInfo",
     "PaimonDatasetReader",
     "PaimonLeRobotDataset",
+    "PaimonMultiLeRobotDataset",
     "PutObjectResult",
     "RosbagLoadResult",
     "RosbagSource",
@@ -83,6 +85,7 @@ __all__ = [
     "TemporalAlignment",
     "VectorRoute",
     "VideoFrameCollator",
+    "VideoMetadataCache",
     "VideoFrameDescriptor",
     "connect",
     "interpolate",

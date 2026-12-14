@@ -41,12 +41,14 @@ import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
 import java.io.Closeable;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
@@ -71,11 +73,20 @@ public class GlobalIndexEvaluator implements Closeable {
     private final IntFunction<Collection<GlobalIndexReader>> readersFunction;
     private final Map<Integer, Collection<GlobalIndexReader>> indexReadersCache;
     private final ContainsRefinementEvaluator containsRefinementEvaluator;
+    @Nullable private final GlobalIndexResult eligibleRows;
 
     public GlobalIndexEvaluator(
             RowType rowType, IntFunction<Collection<GlobalIndexReader>> readersFunction) {
+        this(rowType, readersFunction, null);
+    }
+
+    private GlobalIndexEvaluator(
+            RowType rowType,
+            IntFunction<Collection<GlobalIndexReader>> readersFunction,
+            @Nullable GlobalIndexResult eligibleRows) {
         this.rowType = rowType;
         this.readersFunction = readersFunction;
+        this.eligibleRows = eligibleRows;
         this.indexReadersCache = new ConcurrentHashMap<>();
         this.containsRefinementEvaluator =
                 new ContainsRefinementEvaluator(
@@ -109,6 +120,17 @@ public class GlobalIndexEvaluator implements Closeable {
         return await(visitAsync(predicate));
     }
 
+    /** Evaluate branch proofs only within the rows eligible for ranking. */
+    public Optional<Evaluation> evaluateWithContributingFields(
+            @Nullable Predicate predicate, RoaringNavigableMap64 eligibleRows) {
+        return new GlobalIndexEvaluator(
+                        rowType,
+                        fieldId ->
+                                indexReadersCache.computeIfAbsent(fieldId, readersFunction::apply),
+                        GlobalIndexResult.create(eligibleRows))
+                .evaluateWithContributingFields(predicate);
+    }
+
     public Optional<GlobalIndexResult> evaluateTopN(TopN topN) {
         FieldRef fieldRef = topN.orders().get(0).field();
         int fieldId = rowType.getField(fieldRef.name()).id();
@@ -140,10 +162,24 @@ public class GlobalIndexEvaluator implements Closeable {
     }
 
     private CompletableFuture<Optional<Evaluation>> visitAsync(Predicate predicate) {
-        if (predicate instanceof LeafPredicate) {
-            return visitLeafAsync((LeafPredicate) predicate);
-        }
-        return visitCompoundAsync((CompoundPredicate) predicate);
+        CompletableFuture<Optional<Evaluation>> result =
+                predicate instanceof LeafPredicate
+                        ? visitLeafAsync((LeafPredicate) predicate)
+                        : visitCompoundAsync((CompoundPredicate) predicate);
+        return eligibleRows == null
+                ? result
+                : result.thenApply(value -> value.map(this::restrictToEligibleRows));
+    }
+
+    private Evaluation restrictToEligibleRows(Evaluation evaluation) {
+        GlobalIndexResult matches = evaluation.result().and(eligibleRows);
+        boolean empty = matches.results().isEmpty();
+        return new Evaluation(
+                matches,
+                evaluation.contributingFieldIds(),
+                evaluation.coveredRanges(),
+                empty || evaluation.allPredicatesEvaluated(),
+                empty ? Collections.emptyList() : evaluation.evaluatedPredicates());
     }
 
     private CompletableFuture<Optional<Evaluation>> visitLeafAsync(LeafPredicate predicate) {
@@ -154,7 +190,9 @@ public class GlobalIndexEvaluator implements Closeable {
         }
         FieldRef fieldRef = fieldRefOptional.get();
         return visitFieldAsync(
-                fieldRef, reader -> lookup.function().visit(reader, fieldRef, lookup.literals()));
+                predicate,
+                fieldRef,
+                reader -> lookup.function().visit(reader, fieldRef, lookup.literals()));
     }
 
     static LeafPredicate indexLookup(LeafPredicate leaf) {
@@ -167,6 +205,7 @@ public class GlobalIndexEvaluator implements Closeable {
     }
 
     private CompletableFuture<Optional<Evaluation>> visitFieldAsync(
+            Predicate predicate,
             FieldRef fieldRef,
             Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>> visitor) {
         int fieldId = rowType.getField(fieldRef.name()).id();
@@ -202,7 +241,14 @@ public class GlobalIndexEvaluator implements Closeable {
                             return compoundResult.map(
                                     result ->
                                             new Evaluation(
-                                                    result, Collections.singleton(fieldId), null));
+                                                    result,
+                                                    Collections.singleton(fieldId),
+                                                    null,
+                                                    true,
+                                                    result.results().isEmpty()
+                                                            ? Collections.emptyList()
+                                                            : Collections.singletonList(
+                                                                    predicate)));
                         });
     }
 
@@ -235,17 +281,7 @@ public class GlobalIndexEvaluator implements Closeable {
                     }
                     LeafPredicate lower = isLowerBound(first) ? first : second;
                     LeafPredicate upper = isLowerBound(first) ? second : first;
-                    FieldRef field = first.fieldRefOptional().get();
-                    range =
-                            visitFieldAsync(
-                                    field,
-                                    reader ->
-                                            reader.visitRange(
-                                                    field,
-                                                    lower.literals().get(0),
-                                                    upper.literals().get(0),
-                                                    lower.function() instanceof GreaterOrEqual,
-                                                    upper.function() instanceof LessOrEqual));
+                    range = visitRangeAsync(lower, upper);
                     children.remove(j);
                     break;
                 }
@@ -261,6 +297,37 @@ public class GlobalIndexEvaluator implements Closeable {
                                 results.add(f.join());
                             }
                             return combineResults(results, predicate);
+                        });
+    }
+
+    private CompletableFuture<Optional<Evaluation>> visitRangeAsync(
+            LeafPredicate lower, LeafPredicate upper) {
+        CompoundPredicate range = new CompoundPredicate(And.INSTANCE, Arrays.asList(lower, upper));
+        FieldRef field = lower.fieldRefOptional().get();
+        return visitFieldAsync(
+                        range,
+                        field,
+                        reader ->
+                                reader.visitRange(
+                                        field,
+                                        lower.literals().get(0),
+                                        upper.literals().get(0),
+                                        lower.function() instanceof GreaterOrEqual,
+                                        upper.function() instanceof LessOrEqual))
+                .thenComposeAsync(
+                        result -> {
+                            if (result.isPresent()) {
+                                return CompletableFuture.completedFuture(
+                                        eligibleRows == null
+                                                ? result
+                                                : result.map(this::restrictToEligibleRows));
+                            }
+                            return visitAsync(lower)
+                                    .thenCombine(
+                                            visitAsync(upper),
+                                            (left, right) ->
+                                                    combineResults(
+                                                            Arrays.asList(left, right), range));
                         });
     }
 
@@ -283,6 +350,8 @@ public class GlobalIndexEvaluator implements Closeable {
     private Optional<Evaluation> combineResults(
             List<Optional<Evaluation>> results, CompoundPredicate predicate) {
         Set<Integer> contributingFieldIds = new HashSet<>();
+        List<Predicate> evaluatedPredicates = new ArrayList<>();
+        boolean allPredicatesEvaluated = true;
         if (predicate.function() instanceof Or) {
             GlobalIndexResult compoundResult = GlobalIndexResult.createEmpty();
             for (Optional<Evaluation> child : results) {
@@ -291,8 +360,18 @@ public class GlobalIndexEvaluator implements Closeable {
                 }
                 compoundResult = compoundResult.or(child.get().result());
                 contributingFieldIds.addAll(child.get().contributingFieldIds());
+                if (!child.get().result().results().isEmpty()) {
+                    evaluatedPredicates.addAll(child.get().evaluatedPredicates());
+                }
+                allPredicatesEvaluated &= child.get().allPredicatesEvaluated();
             }
-            return Optional.of(new Evaluation(compoundResult, contributingFieldIds, null));
+            return Optional.of(
+                    new Evaluation(
+                            compoundResult,
+                            contributingFieldIds,
+                            null,
+                            allPredicatesEvaluated,
+                            evaluatedPredicates));
         } else {
             Optional<GlobalIndexResult> compoundResult = Optional.empty();
             for (Optional<Evaluation> child : results) {
@@ -304,29 +383,49 @@ public class GlobalIndexEvaluator implements Closeable {
                         compoundResult = Optional.of(child.get().result());
                     }
                     contributingFieldIds.addAll(child.get().contributingFieldIds());
+                    evaluatedPredicates.addAll(child.get().evaluatedPredicates());
+                    allPredicatesEvaluated &= child.get().allPredicatesEvaluated();
+                } else {
+                    allPredicatesEvaluated = false;
                 }
                 if (compoundResult.isPresent() && compoundResult.get().results().isEmpty()) {
+                    // An empty intersection decides this branch regardless of later conjuncts.
+                    allPredicatesEvaluated = true;
+                    evaluatedPredicates.clear();
                     break;
                 }
             }
-            return compoundResult.map(result -> new Evaluation(result, contributingFieldIds, null));
+            final boolean complete = allPredicatesEvaluated;
+            return compoundResult.map(
+                    result ->
+                            new Evaluation(
+                                    result,
+                                    contributingFieldIds,
+                                    null,
+                                    complete,
+                                    evaluatedPredicates));
         }
     }
 
-    /**
-     * Matches and fields whose supported index results contributed; discarded branches excluded.
-     */
+    /** Matches, coverage and conditions supporting the remaining candidates. */
     public static final class Evaluation {
 
         private final GlobalIndexResult result;
         private final Set<Integer> contributingFieldIds;
         @Nullable private final List<Range> coveredRanges;
+        private final boolean allPredicatesEvaluated;
+        private final List<Predicate> evaluatedPredicates;
 
         Evaluation(
                 GlobalIndexResult result,
                 Collection<Integer> contributingFieldIds,
-                @Nullable List<Range> coveredRanges) {
+                @Nullable List<Range> coveredRanges,
+                boolean allPredicatesEvaluated,
+                Collection<Predicate> evaluatedPredicates) {
             this.result = result;
+            this.allPredicatesEvaluated = allPredicatesEvaluated;
+            this.evaluatedPredicates =
+                    Collections.unmodifiableList(new ArrayList<>(evaluatedPredicates));
             this.coveredRanges =
                     coveredRanges == null
                             ? null
@@ -344,8 +443,21 @@ public class GlobalIndexEvaluator implements Closeable {
             return coveredRanges;
         }
 
+        /**
+         * Whether every condition was evaluated or an AND was proven empty in the covered ranges.
+         * This does not guarantee exact index matches.
+         */
+        public boolean allPredicatesEvaluated() {
+            return allPredicatesEvaluated;
+        }
+
         public Set<Integer> contributingFieldIds() {
             return contributingFieldIds;
+        }
+
+        /** Conditions contributing candidates; proven-empty branches are excluded. */
+        public List<Predicate> evaluatedPredicates() {
+            return evaluatedPredicates;
         }
     }
 

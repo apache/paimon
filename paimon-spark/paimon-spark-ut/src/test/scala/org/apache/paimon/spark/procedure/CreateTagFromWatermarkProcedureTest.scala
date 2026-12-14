@@ -155,6 +155,22 @@ class CreateTagFromWatermarkProcedureTest extends PaimonSparkTestBase {
     )
   }
 
+  test("Paimon Procedure: create tag from watermark uses the table's default time retained") {
+    spark.sql("CREATE TABLE T (k INT, v STRING) TBLPROPERTIES ('tag.default-time-retained'='1 d')")
+
+    writeWithWatermark("T", 1000L, GenericRow.of(Integer.valueOf(1), BinaryString.fromString("a")))
+
+    spark.sql(
+      "CALL sys.create_tag_from_watermark(table => 'test.T', tag => 'tag1', watermark => 1000)")
+    spark.sql(
+      "CALL sys.create_tag_from_watermark(" +
+        "table => 'test.T', tag => 'tag2', watermark => 1000, time_retained => '2 h')")
+
+    checkAnswer(
+      spark.sql("SELECT tag_name, time_retained FROM `T$tags`"),
+      Row("tag1", "PT24H") :: Row("tag2", "PT2H") :: Nil)
+  }
+
   private var commitIdentifier = 0L
 
   private def writeWithWatermark(

@@ -281,8 +281,12 @@ public class ConfigOptionsDocGenerator {
                 String fileName = entry.getFileName().toString();
                 Matcher matcher = CLASS_NAME_PATTERN.matcher(fileName);
                 if (matcher.matches()) {
+                    // Inspect exclusion annotations before initializing any option values.
                     classConsumer.accept(
-                            Class.forName(packageName + '.' + matcher.group(CLASS_NAME_GROUP)));
+                            Class.forName(
+                                    packageName + '.' + matcher.group(CLASS_NAME_GROUP),
+                                    false,
+                                    ConfigOptionsDocGenerator.class.getClassLoader()));
                 }
             }
         }

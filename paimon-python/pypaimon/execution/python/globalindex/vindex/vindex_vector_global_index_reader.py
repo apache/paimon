@@ -17,6 +17,8 @@
 
 """Vector index queries using the paimon-vindex Python SDK."""
 
+import math
+
 import numpy as np
 
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader, _completed_future
@@ -167,6 +169,8 @@ def _values_for_query(values, query_index, effective_k):
 
 def _convert_distance_to_score(distance, metric):
     if metric == "l2":
+        if distance < 0.0 and math.isfinite(distance):
+            distance = 0.0
         return 1.0 / (1.0 + distance)
     if metric == "cosine":
         return 1.0 - distance

@@ -54,6 +54,7 @@ public class CommitStats {
     private final long numPartitionsWritten;
     private final long numBucketsWritten;
     private final long lastCommittedSnapshotId;
+    private final long lastCommittedSchemaId;
 
     public CommitStats(
             List<ManifestEntry> appendTableFiles,
@@ -63,7 +64,8 @@ public class CommitStats {
             long commitDuration,
             int generatedSnapshots,
             int attempts,
-            long lastCommittedSnapshotId) {
+            long lastCommittedSnapshotId,
+            long lastCommittedSchemaId) {
         List<ManifestEntry> addedTableFiles =
                 appendTableFiles.stream()
                         .filter(f -> FileKind.ADD.equals(f.kind()))
@@ -113,6 +115,7 @@ public class CommitStats {
         this.generatedSnapshots = generatedSnapshots;
         this.attempts = attempts;
         this.lastCommittedSnapshotId = lastCommittedSnapshotId;
+        this.lastCommittedSchemaId = lastCommittedSchemaId;
     }
 
     @VisibleForTesting
@@ -243,5 +246,10 @@ public class CommitStats {
     @VisibleForTesting
     protected long getLastCommittedSnapshotId() {
         return lastCommittedSnapshotId;
+    }
+
+    @VisibleForTesting
+    protected long getLastCommittedSchemaId() {
+        return lastCommittedSchemaId;
     }
 }

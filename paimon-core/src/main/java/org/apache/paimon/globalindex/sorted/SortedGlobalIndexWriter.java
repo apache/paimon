@@ -29,10 +29,13 @@ import org.apache.paimon.globalindex.GlobalIndexWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
+import org.apache.paimon.globalindex.rtree.RTreeIndexOptions;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
@@ -51,6 +54,7 @@ import java.util.List;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createIndexWriter;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.toIndexFileMetas;
+import static org.apache.paimon.globalindex.sorted.SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Writer for sorted global indexes. */
@@ -63,6 +67,7 @@ public class SortedGlobalIndexWriter implements Serializable {
     private final FileStoreTable table;
     private final RowType rowType;
     private final Options options;
+    private final boolean singleFilePerShard;
     private Options indexOptions;
 
     private List<DataField> indexFields;
@@ -74,10 +79,17 @@ public class SortedGlobalIndexWriter implements Serializable {
     }
 
     public SortedGlobalIndexWriter(Table table, String indexType, Options options) {
+        this(table, indexType, options, false);
+    }
+
+    /** A row ID shard already bounds the size of a scalar bitmap file. */
+    public SortedGlobalIndexWriter(
+            Table table, String indexType, Options options, boolean singleFilePerShard) {
         this.indexType = indexType;
         this.table = (FileStoreTable) table;
         this.rowType = this.table.rowType();
         this.options = options;
+        this.singleFilePerShard = singleFilePerShard;
         this.indexOptions = options;
     }
 
@@ -108,8 +120,18 @@ public class SortedGlobalIndexWriter implements Serializable {
     }
 
     public long recordsPerRange() {
-        return (long)
-                (indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE) * FLOATING);
+        return singleFilePerShard ? Long.MAX_VALUE : (long) (targetRecordsPerFile() * FLOATING);
+    }
+
+    public long targetRecordsPerFile() {
+        ConfigOption<Long> recordsPerFile =
+                RTreeGlobalIndexerFactory.IDENTIFIER.equals(indexType)
+                                && indexOptions.contains(RTreeIndexOptions.RECORDS_PER_FILE)
+                        ? RTreeIndexOptions.RECORDS_PER_FILE
+                        : SORTED_INDEX_RECORDS_PER_FILE;
+        long target = indexOptions.get(recordsPerFile);
+        checkArgument(target > 0, "%s must be positive.", recordsPerFile.key());
+        return target;
     }
 
     public Options indexOptions() {
@@ -119,10 +141,17 @@ public class SortedGlobalIndexWriter implements Serializable {
     public List<CommitMessage> buildForSinglePartition(
             Range rowRange, BinaryRow partition, Iterator<InternalRow> data, long scanSnapshotId)
             throws IOException {
+        return buildForSinglePartition(
+                rowRange, partition, () -> data.hasNext() ? data.next() : null, scanSnapshotId);
+    }
+
+    List<CommitMessage> buildForSinglePartition(
+            Range rowRange, BinaryRow partition, RowSupplier data, long scanSnapshotId)
+            throws IOException {
         FieldGetter indexFieldGetter = InternalRow.createFieldGetter(keyExtractor.keyType(), 0);
         try (SortedSingleColumnIndexWriter writer = createTaskWriter(rowRange)) {
-            while (data.hasNext()) {
-                InternalRow row = data.next();
+            InternalRow row;
+            while ((row = data.next()) != null) {
                 long localRowId = row.getLong(1) - rowRange.from;
                 writer.write(indexFieldGetter.getFieldOrNull(row), localRowId);
             }
@@ -135,12 +164,19 @@ public class SortedGlobalIndexWriter implements Serializable {
         }
     }
 
+    @FunctionalInterface
+    interface RowSupplier {
+        InternalRow next() throws IOException;
+    }
+
     /** Creates a task writer which owns file rotation and source-row coverage semantics. */
     public SortedSingleColumnIndexWriter createTaskWriter(Range rowRange) throws IOException {
         if (keyExtractor.isIdentity()) {
-            return new SortedSingleColumnIndexWriter(recordsPerRange(), this::createWriter);
+            return new SortedSingleColumnIndexWriter(
+                    recordsPerRange(), this::createWriter, keyExtractor::toWriterKey);
         }
-        return SortedSingleColumnIndexWriter.forSourceRowCount(rowRange.count(), createWriter());
+        return SortedSingleColumnIndexWriter.forSourceRowCount(
+                rowRange.count(), createWriter(), keyExtractor::toWriterKey);
     }
 
     public GlobalIndexSingleColumnWriter createWriter() throws IOException {
