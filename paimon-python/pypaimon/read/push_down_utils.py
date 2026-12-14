@@ -103,21 +103,23 @@ def rewrite_predicate_indices(
     if input_predicate is None:
         return None
     name_to_pos = {f.name: i for i, f in enumerate(read_fields)}
-    return _rewrite_by_name(input_predicate, name_to_pos)
-
-
-def _rewrite_by_name(p: Predicate, name_to_pos: Dict[str, int]) -> Predicate:
-    if p.method == 'and' or p.method == 'or':
-        return p.new_literals(
-            [_rewrite_by_name(c, name_to_pos) for c in (p.literals or [])]
-        )
-    if p.field is None or p.field not in name_to_pos:
-        raise ValueError(
-            "Cannot rewrite predicate index for leaf {!r}: field {!r} is not "
-            "in read fields {}. The caller must ensure all referenced columns "
-            "are projected.".format(p, p.field, list(name_to_pos))
-        )
-    return p.new_index(name_to_pos[p.field])
+    result = []
+    pending = [(input_predicate, result)]
+    while pending:
+        predicate, siblings = pending.pop()
+        if predicate.method in ('and', 'or'):
+            children = []
+            siblings.append(predicate.new_literals(children))
+            pending.extend((child, children) for child in reversed(predicate.literals or []))
+        elif predicate.field is not None and predicate.field in name_to_pos:
+            siblings.append(predicate.new_index(name_to_pos[predicate.field]))
+        else:
+            raise ValueError(
+                "Cannot rewrite predicate index for leaf {!r}: field {!r} is not "
+                "in read fields {}. The caller must ensure all referenced columns "
+                "are projected.".format(predicate, predicate.field, list(name_to_pos))
+            )
+    return result[0]
 
 
 def _change_index(input_predicate: Predicate, mapping: Dict[int, int]):
@@ -134,12 +136,14 @@ def _change_index(input_predicate: Predicate, mapping: Dict[int, int]):
 
 def predicate_field_names(predicate: Predicate) -> Set[str]:
     """Return all column names referenced by predicate leaves."""
-    if predicate.field is not None:
-        return {predicate.field}
     involved_fields = set()
-    if predicate.literals:
-        for sub_predicate in predicate.literals:
-            involved_fields.update(predicate_field_names(sub_predicate))
+    pending = [predicate]
+    while pending:
+        current = pending.pop()
+        if current.field is not None:
+            involved_fields.add(current.field)
+        elif current.literals:
+            pending.extend(current.literals)
     return involved_fields
 
 

@@ -47,16 +47,26 @@ case class CreateOrReplaceTagExec(
         val snapshotIdOpt = tagOptions.snapshotId
 
         if ((create || replace) && !tagExists) {
-          if (snapshotIdOpt.isDefined) {
-            paimonTable.createTag(tagName, snapshotIdOpt.get, timeRetained)
-          } else {
-            paimonTable.createTag(tagName, timeRetained)
+          (snapshotIdOpt, tagOptions.timeRetained) match {
+            case (Some(snapshotId), Some(retained)) =>
+              paimonTable.createTag(tagName, snapshotId, retained)
+            case (Some(snapshotId), None) => paimonTable.createTag(tagName, snapshotId)
+            case (None, Some(retained)) => paimonTable.createTag(tagName, retained)
+            case (None, None) => paimonTable.createTag(tagName)
           }
         } else if (replace) {
+          // CREATE OR REPLACE TAG without RETAIN keeps the existing tag's retention, so
+          // re-running the same statement does not turn an expiring tag into a permanent one.
+          val replaceRetained =
+            if (create && tagOptions.timeRetained.isEmpty) {
+              paimonTable.tagManager().getOrThrow(tagName).getTagTimeRetained
+            } else {
+              timeRetained
+            }
           if (snapshotIdOpt.isDefined) {
-            paimonTable.replaceTag(tagName, snapshotIdOpt.get, timeRetained)
+            paimonTable.replaceTag(tagName, snapshotIdOpt.get, replaceRetained)
           } else {
-            paimonTable.replaceTag(tagName, null, timeRetained)
+            paimonTable.replaceTag(tagName, null, replaceRetained)
           }
         } else {
           if (ifNotExists) {

@@ -45,7 +45,7 @@ The dependency baseline for this Paimon version is Flink CDC **3.5.0**.
 
 ## Synchronizing Tables
 
-By using [MongoDBSyncTableAction](https://paimon.apache.org/docs/master/api/java/org/apache/paimon/flink/action/cdc/mongodb/MongoDBSyncTableAction.html) in a Flink DataStream job or directly through `flink run`, users can synchronize one collection from MongoDB into one Paimon table.
+By using [MongoDBSyncTableAction](https://github.com/apache/paimon/blob/master/paimon-flink/paimon-flink-cdc/src/main/java/org/apache/paimon/flink/action/cdc/mongodb/MongoDBSyncTableAction.java) in a Flink DataStream job or directly through `flink run`, users can synchronize one collection from MongoDB into one Paimon table.
 
 ### Schema and Document Identity
 
@@ -129,7 +129,7 @@ Command syntax (square brackets indicate optional arguments):
 
 ## Synchronizing Databases
 
-By using [MongoDBSyncDatabaseAction](https://paimon.apache.org/docs/master/api/java/org/apache/paimon/flink/action/cdc/mongodb/MongoDBSyncDatabaseAction.html) in a Flink DataStream job or directly through `flink run`, users can synchronize the whole MongoDB database into one Paimon database.
+By using [MongoDBSyncDatabaseAction](https://github.com/apache/paimon/blob/master/paimon-flink/paimon-flink-cdc/src/main/java/org/apache/paimon/flink/action/cdc/mongodb/MongoDBSyncDatabaseAction.java) in a Flink DataStream job or directly through `flink run`, users can synchronize the whole MongoDB database into one Paimon database.
 
 Each collection maps to its own target table, with `_id` as the source primary key. The action
 creates missing tables from the corresponding collection's events and evolves existing schemas.
