@@ -149,6 +149,15 @@ public class DebeziumSchemaUtils {
             return Base64.getEncoder().encodeToString(bytes);
         }
 
+        if (rawValue != null) {
+            // schema might not carry the connect name, for example when it is produced by a
+            // custom avro converter, so also check the avro logical types here
+            String transformed = transformAvroLogicalType(rawValue, logicalType);
+            if (transformed != null) {
+                return transformed;
+            }
+        }
+
         return transformRawValue(
                 rawValue,
                 debeziumType,
@@ -162,6 +171,33 @@ public class DebeziumSchemaUtils {
     /** Plain binary values, excluding logical types such as BIT, DECIMAL and geometry. */
     public static boolean isPlainBinaryType(String debeziumType, @Nullable String schemaName) {
         return "bytes".equals(debeziumType) && schemaName == null;
+    }
+
+    /**
+     * Transform temporal values by the avro logical type. Returns null if the logical type is not a
+     * temporal one, then the caller should fall back to debezium connect names.
+     */
+    @Nullable
+    private static String transformAvroLogicalType(
+            String rawValue, @Nullable LogicalType logicalType) {
+        if (logicalType instanceof LogicalTypes.Date) {
+            return DateTimeUtils.toLocalDate(Integer.parseInt(rawValue)).toString();
+        } else if (logicalType instanceof LogicalTypes.TimestampMillis
+                || logicalType instanceof LogicalTypes.LocalTimestampMillis) {
+            return DateTimeUtils.formatLocalDateTime(
+                    DateTimeUtils.toLocalDateTime(Long.parseLong(rawValue), ZoneOffset.UTC), 3);
+        } else if (logicalType instanceof LogicalTypes.TimestampMicros
+                || logicalType instanceof LogicalTypes.LocalTimestampMicros) {
+            long microseconds = Long.parseLong(rawValue);
+            long seconds = microseconds / 1_000_000;
+            long nanoAdjustment = (microseconds % 1_000_000) * 1_000;
+            LocalDateTime localDateTime =
+                    Instant.ofEpochSecond(seconds, nanoAdjustment)
+                            .atZone(ZoneOffset.UTC)
+                            .toLocalDateTime();
+            return DateTimeUtils.formatLocalDateTime(localDateTime, 6);
+        }
+        return null;
     }
 
     /** Collect Base64-encoded source fields before computed and metadata outputs are added. */

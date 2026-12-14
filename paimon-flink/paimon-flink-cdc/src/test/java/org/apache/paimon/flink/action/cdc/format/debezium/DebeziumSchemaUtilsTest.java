@@ -28,6 +28,7 @@ import org.apache.avro.Schema;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -246,5 +247,36 @@ public class DebeziumSchemaUtilsTest {
         Assertions.assertEquals(
                 DataTypes.STRING().copy(true),
                 DebeziumSchemaUtils.avroToPaimonDataType(nullableTimestampSchema, typeMapping));
+    }
+
+    @Test
+    public void testTransformAvroRawValueByLogicalType() {
+        TypeMapping typeMapping = TypeMapping.parse(new String[] {"all-date-to-string"});
+
+        // values of schemas which do not carry the debezium connect name
+        Assertions.assertEquals(
+                "2023-01-01",
+                DebeziumSchemaUtils.transformAvroRawValue(
+                        "19358",
+                        LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT)),
+                        typeMapping,
+                        null,
+                        ZoneOffset.UTC));
+        Assertions.assertEquals(
+                "2023-01-01 00:00:00.000",
+                DebeziumSchemaUtils.transformAvroRawValue(
+                        "1672531200000",
+                        LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG)),
+                        typeMapping,
+                        null,
+                        ZoneOffset.UTC));
+        Assertions.assertEquals(
+                "2023-01-01 00:00:00.123456",
+                DebeziumSchemaUtils.transformAvroRawValue(
+                        "1672531200123456",
+                        LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG)),
+                        typeMapping,
+                        null,
+                        ZoneOffset.UTC));
     }
 }
