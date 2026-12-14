@@ -57,7 +57,7 @@ class FormatTableWrite:
     def write_pandas(self, df) -> None:
         from pypaimon.execution.python.write.format_table_write import _write_pandas
 
-        return _write_pandas(self, df)
+        return _write_pandas(self, df, self._execution)
 
     def prepare_commit(self) -> List[FormatTableCommitMessage]:
         return self._execution.prepare_commit()

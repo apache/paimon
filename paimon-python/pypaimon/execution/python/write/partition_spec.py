@@ -28,6 +28,25 @@ _UNREPRESENTABLE_PARTITION_VALUE = object()
 _JAVA_WHITESPACE = ''.join(chr(value) for value in range(33))
 
 
+def _distinct_values(column) -> tuple:
+    """The rows' codes, an Arrow array, and the values they stand for, the last for null. Floats are told apart by
+    bits, as 0.0 and -0.0 are equal. A type that does not encode, such as an ARRAY of an earlier version's
+    partition, gives each row its own code."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    keyed = column
+    if pa.types.is_float32(column.type) or pa.types.is_float64(column.type):
+        keyed = column.view(pa.int32() if pa.types.is_float32(column.type) else pa.int64())
+    try:
+        encoded = keyed.dictionary_encode()
+    except pa.ArrowNotImplementedError:
+        return pa.array(range(len(column)), pa.int64()), column.to_pylist() + [None]
+    values = encoded.dictionary
+    if keyed is not column:
+        values = values.view(column.type)
+    return pc.fill_null(encoded.indices, len(values)), values.to_pylist() + [None]
+
+
 def _python_scalar(value):
     """A NumPy scalar, such as an element of a pandas Series or array, as the Python value it holds.
 
@@ -55,13 +74,12 @@ def _python_scalar(value):
 
 
 def _typed_partition_value(value, data_type, legacy_ltz=False, directory=False):
-    """A value that selects partitions, of a static partition or a filter, in the partition type.
+    """A static partition's or a filter's value in the partition type, None for null, and
+    _UNREPRESENTABLE_PARTITION_VALUE where the type does not hold it.
 
     Text converts as a directory name does, as Java casts a static partition. A Python value converts only to the
-    same value of the type: 1.5 is no INT, and a datetime with microseconds no TIMESTAMP(3), which rounding would
-    turn into another partition's value. As Python has no single-precision literal, a float is also the FLOAT that
-    it spells, such as 0.1 of 0.1f, but 0.1000000001 is none. None for null, and _UNREPRESENTABLE_PARTITION_VALUE
-    for a value that the type does not hold.
+    same value, not to one it rounds to, such as 1.5 to an INT; a float is also the FLOAT that it spells, such as
+    0.1 of 0.1f.
     """
     import pyarrow as pa
     from pypaimon.schema.data_types import PyarrowFieldParser
@@ -110,12 +128,9 @@ def _partition_spec_value(value, data_type, legacy_ltz=False, directory=False):
     DECIMAL uses HALF_UP with precision overflow represented as NULL.
     Already typed Python values retain the existing public API contract.
 
-    ``directory`` reads a directory name, which other writers name differently:
-    Float.toString names a FLOAT differently before and since JDK 19, such as
-    2.68873286E11 and 2.6887329E11, and Java reads only its own JDK's name.
-    Earlier PyPaimon versions named directories with str() of the values, such
-    as inf or an LTZ value with its offset, which read as those versions read
-    them.
+    ``directory`` also reads the names of other writers: either JDK's name of a
+    FLOAT, such as 2.68873286E11 and 2.6887329E11 (#11164), and earlier PyPaimon
+    versions' str() of a value, such as inf.
     """
     try:
         return _cast_partition_text(value, data_type, legacy_ltz, directory)
