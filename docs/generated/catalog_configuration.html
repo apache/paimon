@@ -51,6 +51,24 @@ under the License.
             <td>Cache expiration policy: marks cache entries to expire after a specified duration has passed since their last refresh.</td>
         </tr>
         <tr>
+            <td><h5>cache.file-format-metadata.max-size</h5></td>
+            <td style="word-wrap: break-word;">64 mb</td>
+            <td>MemorySize</td>
+            <td>Maximum memory per catalog for Parquet footers, ROW metadata and decoded BLOB indexes. Set to 0 to disable.</td>
+        </tr>
+        <tr>
+            <td><h5>cache.global-index-content.max-size</h5></td>
+            <td style="word-wrap: break-word;">128 mb</td>
+            <td>MemorySize</td>
+            <td>Maximum memory per catalog for decoded BTree and FM blocks, bitmap and multivalue dictionaries and Roaring bitmaps. Set to 0 to disable. FM suffix location requires a content cache.</td>
+        </tr>
+        <tr>
+            <td><h5>cache.global-index-metadata.max-size</h5></td>
+            <td style="word-wrap: break-word;">32 mb</td>
+            <td>MemorySize</td>
+            <td>Maximum memory per catalog for global index footers and directories, including FM partition metadata. Set to 0 to disable.</td>
+        </tr>
+        <tr>
             <td><h5>cache.manifest-sidecar.max-memory</h5></td>
             <td style="word-wrap: break-word;">64 mb</td>
             <td>MemorySize</td>

@@ -30,6 +30,7 @@ import pypaimon.multimodal as pm
 from pypaimon import Schema as PaimonSchema
 from pypaimon.multimodal.lerobot import aggregate
 from pypaimon.catalog.catalog_exception import TableNotExistException
+from pypaimon.multimodal.lerobot.dataset import _LegacyPaimonMultiLeRobotDataset
 from pypaimon.multimodal.lerobot.metadata import (
     _COMPANION_OPTION_KEYS, _append_arrow, _managed_table_options,
 )
@@ -90,15 +91,23 @@ def test_first_import_and_later_append(tmp_path, video, parallelism, empty_snaps
         after = conn.get_table("empty_" + component).raw_table
         assert after.table_path == before.table_path
         assert after.table_schema == before.table_schema
-    for tag, count in (("first", 5), (None, 10)):
-        reader = pm.PaimonLeRobotDataset(conn.get_table("empty_frames"), tag_name=tag, video_backend="pyav")
-        try:
-            assert len(reader) == count
-            assert [int(reader[index]["index"]) for index in range(count)] == list(range(count))
-            if video:
-                assert tuple(reader[0]["camera"].shape) == (3, 16, 16)
-        finally:
-            reader.close()
+    table = conn.get_table("empty_frames")
+    with closing(pm.PaimonLeRobotDataset(table, tag_name="first", video_backend="pyav")) as reader:
+        assert len(reader) == 5
+        assert [int(reader[i]["index"]) for i in range(5)] == list(range(5))
+        if video:
+            assert tuple(reader[0]["camera"].shape) == (3, 16, 16)
+    with closing(pm.PaimonMultiLeRobotDataset(table, video_backend="pyav")) as reader:
+        assert len(reader) == 10
+        samples = [reader[i] for i in range(10)]
+        indices = [int(sample["index"]) for sample in samples]
+        if isinstance(reader, _LegacyPaimonMultiLeRobotDataset):
+            assert indices == list(range(10))
+        else:
+            assert indices == list(range(5)) * 2
+            assert [int(sample["dataset_index"]) for sample in samples] == [0] * 5 + [1] * 5
+        if video:
+            assert tuple(samples[5]["camera"].shape) == (3, 16, 16)
 
 
 def test_append_method_accepts_empty_group(tmp_path):
