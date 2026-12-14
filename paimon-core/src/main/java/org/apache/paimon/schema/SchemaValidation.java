@@ -94,6 +94,8 @@ import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT;
 import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP;
 import static org.apache.paimon.CoreOptions.INCREMENTAL_TO_AUTO_TAG;
 import static org.apache.paimon.CoreOptions.MAP_STORAGE_LAYOUT;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_FULL_COMPACTION_ON_DELETE;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PRIMARY_KEY;
 import static org.apache.paimon.CoreOptions.SCAN_CREATION_TIME_MILLIS;
 import static org.apache.paimon.CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS;
@@ -104,6 +106,7 @@ import static org.apache.paimon.CoreOptions.SCAN_TIMESTAMP;
 import static org.apache.paimon.CoreOptions.SCAN_TIMESTAMP_MILLIS;
 import static org.apache.paimon.CoreOptions.SCAN_VERSION;
 import static org.apache.paimon.CoreOptions.SCAN_WATERMARK;
+import static org.apache.paimon.CoreOptions.SEQUENCE_FIELD;
 import static org.apache.paimon.CoreOptions.SNAPSHOT_NUM_RETAINED_MAX;
 import static org.apache.paimon.CoreOptions.SNAPSHOT_NUM_RETAINED_MIN;
 import static org.apache.paimon.CoreOptions.STREAMING_READ_OVERWRITE;
@@ -206,6 +209,8 @@ public class SchemaValidation {
         validateSequenceGroupSortOrder(schema, options);
 
         validateMergeFunction(schema);
+
+        validatePartialUpdateFullCompactionOnDelete(options);
 
         ChangelogProducer changelogProducer = options.changelogProducer();
         if (schema.primaryKeys().isEmpty() && changelogProducer != ChangelogProducer.NONE) {
@@ -944,6 +949,50 @@ public class SchemaValidation {
         }
 
         createMergeFunctionFactory(schema);
+    }
+
+    private static void validatePartialUpdateFullCompactionOnDelete(CoreOptions options) {
+        if (!options.partialUpdateFullCompactionOnDelete()) {
+            return;
+        }
+
+        String key = PARTIAL_UPDATE_FULL_COMPACTION_ON_DELETE.key();
+        checkArgument(
+                options.mergeEngine() == MergeEngine.PARTIAL_UPDATE,
+                "'%s' is only supported for the partial-update merge engine.",
+                key);
+        checkArgument(
+                options.toConfiguration().get(PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE),
+                "'%s' requires '%s' to be enabled.",
+                key,
+                PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key());
+        checkArgument(
+                options.toMap().keySet().stream().noneMatch(k -> isSequenceGroupOption(k)),
+                "'%s' is not supported with sequence-group.",
+                key);
+        // a late record with a smaller sequence field sorts before the compacted new row and
+        // fills its null fields, because compaction no longer keeps the -D boundary
+        checkArgument(
+                options.sequenceField().isEmpty(),
+                "'%s' is not supported with '%s'.",
+                key,
+                SEQUENCE_FIELD.key());
+        checkArgument(
+                !options.deletionVectorsEnabled(),
+                "'%s' is not supported with deletion vectors.",
+                key);
+        checkArgument(
+                options.changelogProducer() == ChangelogProducer.NONE,
+                "'%s' is only supported when '%s' is '%s'.",
+                key,
+                CHANGELOG_PRODUCER.key(),
+                ChangelogProducer.NONE);
+        checkArgument(!options.needLookup(), "'%s' is not supported with lookup.", key);
+        // postpone records are merged before meeting the real bucket, losing the -D boundary
+        checkArgument(
+                options.bucket() != BucketMode.POSTPONE_BUCKET,
+                "'%s' is not supported with postpone bucket.",
+                key);
     }
 
     private static void validateMapStorageLayout(TableSchema schema, CoreOptions options) {

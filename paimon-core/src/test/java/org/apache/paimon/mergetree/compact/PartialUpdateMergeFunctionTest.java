@@ -1593,6 +1593,7 @@ public class PartialUpdateMergeFunctionTest {
     public void testRemoveRecordOnDeleteStartsANewRowAfterDelete() {
         Options options = new Options();
         options.set("partial-update.remove-record-on-delete", "true");
+        options.set("partial-update.full-compaction-on-delete", "true");
         MergeFunction<KeyValue> function =
                 PartialUpdateMergeFunction.factory(
                                 options,
@@ -1703,6 +1704,30 @@ public class PartialUpdateMergeFunctionTest {
         assertThat(function.getResult().valueKind())
                 .as("delete record %s", deleted)
                 .isEqualTo(expectedKind);
+    }
+
+    @Test
+    public void testFullCompactionOnDeleteStartsNewRowAfterDelete() {
+        RowType rowType = RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT());
+        for (boolean fullCompactionOnDelete : new boolean[] {true, false}) {
+            Options options = new Options();
+            options.set("partial-update.remove-record-on-delete", "true");
+            options.set(
+                    "partial-update.full-compaction-on-delete",
+                    String.valueOf(fullCompactionOnDelete));
+            MergeFunction<KeyValue> func =
+                    PartialUpdateMergeFunction.factory(options, rowType, ImmutableList.of("f0"))
+                            .create();
+            func.reset();
+
+            add(func, RowKind.INSERT, 1, 1, 1);
+            add(func, RowKind.DELETE, 1, 2, 2);
+            add(func, RowKind.INSERT, 1, 3, null);
+
+            assertThat(func.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+            // without the option, the record still inherits the values of the -D record
+            validate(func, 1, 3, fullCompactionOnDelete ? null : 2);
+        }
     }
 
     private void add(MergeFunction<KeyValue> function, Integer... f) {

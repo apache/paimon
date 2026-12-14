@@ -803,6 +803,65 @@ class SchemaValidationTest {
     }
 
     @Test
+    public void testPartialUpdateFullCompactionOnDelete() {
+        String key = CoreOptions.PARTIAL_UPDATE_FULL_COMPACTION_ON_DELETE.key();
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.MERGE_ENGINE.key(), "partial-update");
+        options.put(CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key(), "true");
+        options.put(key, "true");
+        assertThatCode(() -> validateFullCompactionOnDelete(options)).doesNotThrowAnyException();
+
+        assertFullCompactionOnDeleteRejected(
+                options, CoreOptions.MERGE_ENGINE.key(), "aggregation", "partial-update");
+        assertFullCompactionOnDeleteRejected(
+                options,
+                CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key(),
+                "false",
+                CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key());
+        assertFullCompactionOnDeleteRejected(
+                options, "fields.f1.sequence-group", "f2", "sequence-group");
+        assertFullCompactionOnDeleteRejected(
+                options, CoreOptions.SEQUENCE_FIELD.key(), "f1", CoreOptions.SEQUENCE_FIELD.key());
+        assertFullCompactionOnDeleteRejected(
+                options, CoreOptions.DELETION_VECTORS_ENABLED.key(), "true", "deletion vectors");
+        assertFullCompactionOnDeleteRejected(
+                options,
+                CoreOptions.CHANGELOG_PRODUCER.key(),
+                "input",
+                CoreOptions.CHANGELOG_PRODUCER.key());
+        assertFullCompactionOnDeleteRejected(
+                options, CoreOptions.FORCE_LOOKUP.key(), "true", "lookup");
+        assertFullCompactionOnDeleteRejected(options, BUCKET.key(), "-2", "postpone bucket");
+    }
+
+    private void assertFullCompactionOnDeleteRejected(
+            Map<String, String> validOptions, String key, String value, String message) {
+        Map<String, String> options = new HashMap<>(validOptions);
+        options.put(key, value);
+        assertThatThrownBy(() -> validateFullCompactionOnDelete(options))
+                .hasMessageContaining(message);
+    }
+
+    private void validateFullCompactionOnDelete(Map<String, String> options) {
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "id", DataTypes.INT()),
+                        new DataField(1, "f1", DataTypes.INT()),
+                        new DataField(2, "f2", DataTypes.INT()),
+                        new DataField(
+                                3,
+                                "mv",
+                                DataTypes.ROW(
+                                        DataTypes.INT(),
+                                        DataTypes.STRING(),
+                                        DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()))));
+        Map<String, String> tableOptions = new HashMap<>(options);
+        tableOptions.putIfAbsent(BUCKET.key(), "1");
+        validateTableSchema(
+                new TableSchema(1, fields, 10, emptyList(), singletonList("id"), tableOptions, ""));
+    }
+
+    @Test
     public void testPartialUpdateAllowsBlobViewField() {
         List<DataField> fields =
                 Arrays.asList(

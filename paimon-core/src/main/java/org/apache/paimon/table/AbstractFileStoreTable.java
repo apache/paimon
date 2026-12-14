@@ -95,6 +95,7 @@ import java.util.SortedMap;
 import java.util.function.BiConsumer;
 import java.util.function.LongConsumer;
 
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_FULL_COMPACTION_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PATH;
 import static org.apache.paimon.CoreOptions.QUERY_AUTH_ENABLED;
@@ -458,9 +459,10 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                     if (!Objects.equals(oldValue, newValue)
                             && !SchemaManager.isUnchangedNormalizedKey(
                                     k, oldValue, newValue, tableSchema)) {
-                        // Every reader and writer must agree on it, otherwise -D records written
-                        // by one job make the merge of the others fail.
-                        if (PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key().equals(k)) {
+                        // Every reader and writer must agree on them, otherwise -D records
+                        // written or compacted by one job are merged wrongly by the others.
+                        if (PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key().equals(k)
+                                || PARTIAL_UPDATE_FULL_COMPACTION_ON_DELETE.key().equals(k)) {
                             if (Boolean.parseBoolean(oldValue) != Boolean.parseBoolean(newValue)) {
                                 throw new UnsupportedOperationException(
                                         String.format(

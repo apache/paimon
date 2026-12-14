@@ -54,6 +54,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.FIELDS_PREFIX;
 import static org.apache.paimon.CoreOptions.FIELDS_SEPARATOR;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_FULL_COMPACTION_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP;
 import static org.apache.paimon.options.ConfigOptions.key;
@@ -137,6 +138,12 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final Map<Integer, FieldsComparator> deleteGroupComparators;
     private final boolean[] nullables;
     private final boolean[] isSequenceField;
+    /**
+     * Whether a record after a -D record starts from an empty row. Only safe with {@link
+     * CoreOptions#PARTIAL_UPDATE_FULL_COMPACTION_ON_DELETE}, which guarantees a -D record is never
+     * merged with newer records without all older data of the same key.
+     */
+    private final boolean fullCompactionOnDelete;
 
     private InternalRow currentKey;
     private long latestSequenceNumber;
@@ -160,7 +167,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
             boolean fieldSequenceEnabled,
             boolean removeRecordOnDelete,
             Set<Integer> sequenceGroupPartialDelete,
-            boolean[] nullables) {
+            boolean[] nullables,
+            boolean fullCompactionOnDelete) {
         this.getters = getters;
         this.ignoreDelete = ignoreDelete;
         this.fieldSeqComparators = getKeySortedListFromMap(fieldSeqComparators);
@@ -181,6 +189,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                         }
                     }
                 });
+        this.fullCompactionOnDelete = fullCompactionOnDelete;
     }
 
     @Override
@@ -242,10 +251,11 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         latestSequenceNumber = kv.sequenceNumber();
         if (fieldSeqComparators.isEmpty()) {
             if (currentDeleteRow) {
-                // The record was removed by the previous delete, so later records start a new
-                // row instead of keeping the deleted record's values in their null fields.
                 currentDeleteRow = false;
-                row = new GenericRow(getters.length);
+                if (fullCompactionOnDelete) {
+                    // the record was removed by the -D record, do not inherit its values
+                    row = new GenericRow(getters.length);
+                }
             }
             updateNonNullFields(kv);
         } else {
@@ -474,12 +484,15 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
         private final boolean removeRecordOnDelete;
 
+        private final boolean fullCompactionOnDelete;
+
         private Set<Integer> sequenceGroupPartialDelete;
 
         private Factory(Options options, RowType rowType, List<String> primaryKeys) {
             this.ignoreDelete = options.get(CoreOptions.IGNORE_DELETE);
             this.rowType = rowType;
             this.removeRecordOnDelete = options.get(PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE);
+            this.fullCompactionOnDelete = options.get(PARTIAL_UPDATE_FULL_COMPACTION_ON_DELETE);
             String removeRecordOnSequenceGroup =
                     options.get(PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP);
             this.sequenceGroupPartialDelete = new HashSet<>();
@@ -687,7 +700,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     removeRecordOnDelete,
                     projectedSequenceGroupPartialDelete,
                     ArrayUtils.toPrimitiveBoolean(
-                            fieldTypes.stream().map(DataType::isNullable).toArray(Boolean[]::new)));
+                            fieldTypes.stream().map(DataType::isNullable).toArray(Boolean[]::new)),
+                    fullCompactionOnDelete);
         }
 
         @Override
