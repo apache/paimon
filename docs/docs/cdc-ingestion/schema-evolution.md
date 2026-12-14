@@ -89,6 +89,11 @@ MySQL-specific options do not change the behavior of unrelated source parsers. I
 mapping and later schema evolution are separate steps: `to-string` determines the mapped schema,
 while `allow-non-string-to-string` allows an existing target column to evolve.
 
+Mapping options only apply to columns read from the source table. Columns declared with
+`--computed_column` keep the type declared in their expression, and `--metadata_column` types are
+fixed by the metadata converter, so neither is affected by any mapping option (including
+`to-string` and `all-date-to-string`).
+
 ## Next Steps
 
 - Add [computed columns](./action-configuration#computed-functions) when deriving partition values.
