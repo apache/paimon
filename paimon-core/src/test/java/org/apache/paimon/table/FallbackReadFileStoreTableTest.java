@@ -1114,7 +1114,7 @@ public class FallbackReadFileStoreTableTest {
                                                         builder.lessOrEqual(0, 20250813)))))
                 .isEmpty();
 
-        // Mutually exclusive equalities are empty and must not be widened.
+        // Two different equalities on the same column match nothing and must not be widened.
         assertThat(
                         readAndCollect(
                                 table,
