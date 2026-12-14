@@ -34,8 +34,10 @@ import org.apache.spark.sql.types.{IntegerType, LongType}
  * predicate. Do not override hints or CBO join order.
  */
 class PaimonJoinExtensions extends (SparkSessionExtensions => Unit) {
-  override def apply(extensions: SparkSessionExtensions): Unit =
+  override def apply(extensions: SparkSessionExtensions): Unit = {
     extensions.injectPreCBORule(_ => PushDownLookupJoins)
+    extensions.injectPlannerStrategy(spark => new PaimonJoinStrategy(spark))
+  }
 }
 
 private[spark] object PushDownLookupJoins extends Rule[LogicalPlan] with PredicateHelper {

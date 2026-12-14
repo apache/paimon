@@ -25,6 +25,7 @@ import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.expressions.EqualTo
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join}
+import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 
@@ -211,6 +212,40 @@ class PaimonJoinExtensionsTest extends PaimonSparkTestBase {
         sql("INSERT INTO dim VALUES (1, 0)")
         checkShuffle(query)
         assert(spark.sql(query).head().getLong(0) == 40250L)
+      }
+    }
+  }
+
+  test("prune an unhinted inner join only for a proven empty split plan") {
+    withTable("f", "d", "e") {
+      sql("CREATE TABLE f (k INT, p INT) USING paimon PARTITIONED BY (p)")
+      sql("CREATE TABLE d (k INT, x INT) USING paimon")
+      sql("CREATE TABLE e (k INT, active INT) USING paimon")
+      sql("INSERT INTO f VALUES (1,1), (2,2)")
+      sql("INSERT INTO d VALUES (1,1), (2,2)")
+      sql("INSERT INTO e VALUES (1,1), (2,1)")
+      val query = "SELECT f.k FROM f JOIN d ON f.k=d.k JOIN e ON e.k=f.p WHERE d.x=7 AND e.active=1"
+      def pruned(q: String): Boolean = spark
+        .sql(q)
+        .queryExecution
+        .sparkPlan
+        .find(_.isInstanceOf[LocalTableScanExec])
+        .isDefined
+      withSparkSQLConf(
+        "spark.sql.cbo.joinReorder.enabled" -> "false",
+        "spark.sql.adaptive.enabled" -> "false") {
+        assert(pruned(query))
+        assert(spark.sql(query).collect().isEmpty)
+        assert(!pruned(query.replace("SELECT", "SELECT /*+ MERGE(d) */")))
+        val outer = "SELECT f.k FROM f LEFT JOIN d ON f.k=d.k AND d.x=7"
+        assert(!pruned(outer))
+        assert(spark.sql(outer).collect().length == 2)
+        withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+          assert(!pruned(query))
+        }
+        sql("INSERT INTO d VALUES (2,7)")
+        assert(!pruned(query))
+        assert(spark.sql(query).head().getInt(0) == 2)
       }
     }
   }
