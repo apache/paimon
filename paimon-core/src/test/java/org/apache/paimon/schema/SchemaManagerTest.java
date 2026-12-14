@@ -58,6 +58,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -831,8 +832,9 @@ public class SchemaManagerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"sum", "product"})
-    public void testRenameColumnWithAggregateOverflowCheck(String function) throws Exception {
+    @CsvSource({"sum, true", "sum, false", "product, true", "product, false"})
+    public void testRenameColumnWithAggregateOverflowCheck(String function, String failOnOverflow)
+            throws Exception {
         String overflowSuffix = "." + function + ".fail-on-overflow";
         Schema schema =
                 Schema.newBuilder()
@@ -841,7 +843,7 @@ public class SchemaManagerTest {
                         .primaryKey("id")
                         .option("merge-engine", "aggregation")
                         .option("fields.amount.aggregate-function", function)
-                        .option("fields.amount" + overflowSuffix, "true")
+                        .option("fields.amount" + overflowSuffix, failOnOverflow)
                         .build();
         retryArtificialException(() -> manager.createTable(schema));
 
@@ -850,7 +852,7 @@ public class SchemaManagerTest {
                         () -> manager.commitChanges(SchemaChange.renameColumn("amount", "total")));
         assertThat(renamed.options())
                 .containsEntry("fields.total.aggregate-function", function)
-                .containsEntry("fields.total" + overflowSuffix, "true")
+                .containsEntry("fields.total" + overflowSuffix, failOnOverflow)
                 .doesNotContainKeys(
                         "fields.amount.aggregate-function", "fields.amount" + overflowSuffix);
     }
