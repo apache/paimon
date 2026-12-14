@@ -108,6 +108,7 @@ class PythonFormatTableWrite:
         )
         self._written_paths: List[str] = []
         self._overwritten_dirs: set = set()
+        self._cleanup_failed = False
         opt = table.options().get(
             "format-table.partition-path-only-value", "false"
         )
@@ -145,6 +146,11 @@ class PythonFormatTableWrite:
         return _write_arrow(self, data)
 
     def write_arrow_batch(self, data: pyarrow.RecordBatch) -> None:
+        if self._cleanup_failed:
+            raise RuntimeError(
+                "FormatTableWrite cannot be reused after overwrite cleanup failed. "
+                "Abort the written files and create a new writer."
+            )
         partition_keys = self.table.partition_keys
         if not partition_keys:
             part_spec = {}
@@ -196,11 +202,16 @@ class PythonFormatTableWrite:
                 )
             )
             if should_delete:
-                if self.table.file_io.exists(dir_path):
-                    from pypaimon.execution.python.write.format_table_commit import (
-                        _delete_data_files_in_path,
-                    )
-                    _delete_data_files_in_path(self.table.file_io, dir_path)
+                try:
+                    if self.table.file_io.exists(dir_path):
+                        from pypaimon.execution.python.write.format_table_commit import (
+                            _delete_data_files_in_path,
+                        )
+                        _delete_data_files_in_path(self.table.file_io, dir_path)
+                except Exception:
+                    # Earlier partitions may already contain new files; retrying would append them again.
+                    self._cleanup_failed = True
+                    raise
                 self._overwritten_dirs.add(dir_path)
         self.table.file_io.check_or_mkdirs(dir_path)
 

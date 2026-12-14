@@ -20,25 +20,34 @@ from typing import List
 import pyarrow.fs as pafs
 
 from pypaimon.table.format.format_table import FormatTable
-from pypaimon.execution.python.read.format_table_scan import _is_data_file_name
+from pypaimon.execution.python.read.format_table_scan import _is_data_file_name, _is_reserved_dir_name
 from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
 
 
 def _delete_data_files_in_path(file_io, path: str) -> None:
     try:
         infos = file_io.list_status(path)
-    except Exception:
+    except FileNotFoundError:
         return
+    except Exception as e:
+        raise OSError(f"Failed to list data files in {path}") from e
     for info in infos:
+        name = info.path.split("/")[-1] if "/" in info.path else info.path
         if info.type == pafs.FileType.Directory:
+            if _is_reserved_dir_name(name):
+                continue
             _delete_data_files_in_path(file_io, info.path)
         elif info.type == pafs.FileType.File:
-            name = info.path.split("/")[-1] if "/" in info.path else info.path
             if _is_data_file_name(name):
                 try:
-                    file_io.delete(info.path, False)
-                except Exception:
-                    pass
+                    delete_failed = not file_io.delete(info.path, False) and file_io.exists(info.path)
+                except FileNotFoundError:
+                    # Another writer may have removed the file after it was listed.
+                    continue
+                except Exception as e:
+                    raise OSError(f"Failed to delete data file {info.path}") from e
+                if delete_failed:
+                    raise OSError(f"Failed to delete data file {info.path}")
 
 
 class PythonFormatTableCommit:

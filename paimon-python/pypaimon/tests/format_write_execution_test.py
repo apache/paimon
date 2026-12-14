@@ -118,15 +118,33 @@ def test_format_overwrite_and_explicit_abort_keep_other_files(tmp_path):
     writer.write_pandas(pd.DataFrame({'id': [1, 2], 'pt': ['a', 'b']}))
     old_paths = writer.prepare_commit()[0].written_paths
     writer.close()
+    data_schema = pq.ParquetFile(old_paths[0]).schema_arrow
     partition_a = Path(old_paths[0]).parent
     marker = partition_a / '_retained_metadata'
     marker.write_text('keep')
+    reserved_names = ('_temporary', '.staging', 'schema')
+    reserved_files = []
+    for name in reserved_names:
+        path = partition_a / name / 'data.parquet'
+        path.parent.mkdir()
+        pq.write_table(pa.table({'id': [99], 'pt': ['a']}), str(path))
+        reserved_files.append(path)
+    original_list_status = table.file_io.list_status
+
+    def list_status(path):
+        if Path(path).name in reserved_names:
+            raise PermissionError(f"Cannot list {path}")
+        return original_list_status(path)
 
     builder = table.new_batch_write_builder().overwrite({'pt': 'a'})
     overwrite = builder.new_write()
-    overwrite.write_arrow_batch(pa.record_batch([[3], ['a']], names=['id', 'pt']))
-    overwrite.write_arrow_batch(pa.record_batch([[4], ['a']], names=['id', 'pt']))
-    messages = overwrite.prepare_commit()
+    with patch.object(table.file_io, 'list_status', side_effect=list_status):
+        overwrite.write_arrow_batch(pa.record_batch([[3], ['a']], schema=data_schema))
+        overwrite.write_arrow_batch(pa.record_batch([[4], ['a']], schema=data_schema))
+        messages = overwrite.prepare_commit()
+        reader = table.new_read_builder()
+        rows = reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist()
+        assert sorted(row['id'] for row in rows) == [2, 3, 4]
     assert marker.read_text() == 'keep'
     assert not Path(old_paths[0]).exists()
     assert Path(old_paths[1]).exists()
@@ -138,7 +156,107 @@ def test_format_overwrite_and_explicit_abort_keep_other_files(tmp_path):
     assert all(not Path(path).exists() for path in messages[0].written_paths)
     assert marker.read_text() == 'keep'
     assert Path(old_paths[1]).exists()
+    assert _rows(reserved_files) == [99, 99, 99]
     commit.close()
+
+
+@pytest.mark.parametrize('failure', ['delete_false', 'delete_error', 'list_error'])
+def test_format_overwrite_cleanup_failure_requires_fresh_writer(tmp_path, failure):
+    table = _table(tmp_path, {'target-file-row-num': '1'})
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(pa.table({'id': [1, 2, 3, 4], 'pt': ['a', 'b', 'b', 'c']}))
+    old_paths = writer.prepare_commit()[0].written_paths
+    writer.close()
+    directory = Path(table.location()) / 'pt=b'
+    old_partition_files = {Path(path) for path in old_paths if Path(path).parent == directory}
+
+    method = 'list_status' if failure == 'list_error' else 'delete'
+    original = getattr(table.file_io, method)
+    error = (OSError('listing failed') if failure == 'list_error'
+             else PermissionError('deletion denied'))
+    delete_count = 0
+    failed_path = None
+
+    def fail_cleanup(path, *args):
+        nonlocal delete_count, failed_path
+        should_fail = method == 'list_status' and str(path) == str(directory)
+        if method == 'delete' and Path(path).parent == directory:
+            delete_count += 1
+            should_fail = delete_count == 2
+        if should_fail:
+            failed_path = str(path)
+            if failure == 'delete_false':
+                return False
+            raise error
+        return original(path, *args)
+
+    builder = table.new_batch_write_builder().overwrite({})
+    overwrite = builder.new_write()
+    commit = builder.new_commit()
+    data = pa.table({'id': [5, 6], 'pt': ['a', 'b']})
+    try:
+        with patch.object(table.file_io, method, side_effect=fail_cleanup):
+            with pytest.raises(OSError) as exc:
+                overwrite.write_arrow(data)
+        assert failed_path in str(exc.value)
+        if failure != 'delete_false':
+            assert exc.value.__cause__ is error
+        assert set(directory.glob('*.parquet')) <= old_partition_files
+        messages = overwrite.prepare_commit()
+        assert _rows(messages[0].written_paths) == [5]
+
+        files_after_failure = set(Path(table.location()).rglob('*.parquet'))
+        with pytest.raises(RuntimeError, match='Abort.*new writer'):
+            overwrite.write_arrow(data)
+        assert set(Path(table.location()).rglob('*.parquet')) == files_after_failure
+        assert overwrite.prepare_commit() == messages
+
+        commit.abort(messages)
+        overwrite.close()
+        overwrite = builder.new_write()
+        overwrite.write_arrow(data)
+        commit.commit(overwrite.prepare_commit())
+        reader = table.new_read_builder()
+        rows = reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist()
+        assert sorted((row['pt'], row['id']) for row in rows) == [('a', 5), ('b', 6), ('c', 4)]
+    finally:
+        overwrite.close()
+        commit.close()
+
+
+@pytest.mark.parametrize('delete_result', ['false', 'not_found'])
+def test_format_overwrite_succeeds_after_concurrent_delete(tmp_path, delete_result):
+    table = _table(tmp_path)
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(pa.table({'id': [1], 'pt': ['a']}))
+    old_path = writer.prepare_commit()[0].written_paths[0]
+    writer.close()
+    directory = Path(old_path).parent
+    original_delete = table.file_io.delete
+
+    def delete_after_concurrent_removal(path, recursive=False):
+        if path == old_path:
+            # The helper has listed this real file, but another writer removes it first.
+            Path(path).unlink()
+            if delete_result == 'not_found':
+                raise FileNotFoundError(path)
+        return original_delete(path, recursive)
+
+    builder = table.new_batch_write_builder().overwrite({'pt': 'a'})
+    overwrite = builder.new_write()
+    commit = builder.new_commit()
+    try:
+        with patch.object(table.file_io, 'delete', side_effect=delete_after_concurrent_removal) as delete:
+            overwrite.write_arrow(pa.table({'id': [2], 'pt': ['a']}))
+        delete.assert_called_once_with(old_path, False)
+        messages = overwrite.prepare_commit()
+        commit.commit(messages)
+        assert set(directory.glob('*.parquet')) == {
+            Path(path) for path in messages[0].written_paths}
+        assert _rows(directory.glob('*.parquet')) == [2]
+    finally:
+        overwrite.close()
+        commit.close()
 
 
 @pytest.mark.parametrize('value', ['0', '-1', str(2 ** 63)])
