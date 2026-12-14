@@ -18,21 +18,20 @@
 
 package org.apache.paimon.globalindex.rtree;
 
-import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.LazySeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.VectoredReadable;
 import org.apache.paimon.fs.cache.CachingSeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.geo.BoundingBox;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
-import org.apache.paimon.io.cache.CacheKey;
-import org.apache.paimon.io.cache.CacheManager;
+import org.apache.paimon.globalindex.rtree.RTreePageLoads.PageLoad;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySlice;
-import org.apache.paimon.options.MemorySize;
-import org.apache.paimon.sst.BlockCache;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.RoaringNavigableMap64;
@@ -43,20 +42,12 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
-import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
-import java.nio.channels.ClosedChannelException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.ExecutionException;
 
 /** Reads the tree pages and row-ID bitmaps in one R-tree index file. */
 final class RTreeIndexReader implements Closeable {
@@ -65,12 +56,12 @@ final class RTreeIndexReader implements Closeable {
     private static final int MAX_BATCH_BYTES = 512 << 10;
 
     private final RTreeIndexFile.Metadata metadata;
-    private final SeekableInputStream input;
-    private final int maxBatchPages;
-    private final Path path;
-    private final PageCache cacheManager;
+    private final LazySeekableInputStream input;
+    private final GlobalIndexIOMeta file;
+    private final FileReadCache content;
+    private final RTreePageLoads loads;
     private final boolean cacheLeaves;
-    private final BlockCache blockCache;
+    private final FileReadCache directories;
     private final long totalRowCount;
     @Nullable private final RoaringNavigableMap64 rowIdFilter;
     private final LazyField<RoaringNavigableMap64> nullBitmap;
@@ -80,46 +71,33 @@ final class RTreeIndexReader implements Closeable {
             GlobalIndexFileReader fileReader,
             GlobalIndexIOMeta file,
             RTreeIndexFile.Metadata metadata,
-            PageCache cacheManager,
+            GlobalIndexCache cache,
             long totalRowCount,
             @Nullable RoaringNavigableMap64 rowIdFilter)
             throws IOException {
         this.metadata = metadata;
-        this.path = file.filePath();
-        this.cacheManager = cacheManager;
-        int pageBytes = RTreeIndexFile.pageBytes(metadata.pageSize);
-        this.cacheLeaves = cacheManager.canFitPage(pageBytes, false);
+        this.file = file;
+        this.content = cache.content();
+        this.loads = cache.rtreePageLoads();
+        this.cacheLeaves =
+                RTreeIndexFile.pageBytes(metadata.pageSize)
+                        <= content.maxBytes() - FileReadCache.Key.overhead(file.filePath());
         this.totalRowCount = totalRowCount;
         this.rowIdFilter = rowIdFilter;
-        this.input = fileReader.getInputStream(file);
-        this.blockCache = new BlockCache(file.filePath(), input, cacheManager);
+        this.input = new LazySeekableInputStream(() -> fileReader.getInputStream(file));
+        this.directories = cache.metadata();
         try {
-            // The disk cache otherwise reloads the same block for every leaf. A plain
-            // local file already handles single-page reads cheaply.
-            if (input instanceof VectoredReadable
-                    && !(input instanceof LocalFileIO.LocalSeekableInputStream)) {
-                int budget =
-                        Math.min(
-                                MAX_BATCH_BYTES,
-                                ((VectoredReadable) input).batchSizeForVectorReads());
-                maxBatchPages = Math.max(1, Math.min(64, budget / pageBytes));
-            } else {
-                maxBatchPages = 1;
-            }
-            MemorySlice expected = MemorySlice.wrap(metadata.bytes);
             MemorySlice footer =
-                    blockCache.getBlockSlice(
+                    readBlock(
+                            directories,
                             file.fileSize() - RTreeIndexFile.FOOTER_SIZE,
-                            RTreeIndexFile.FOOTER_SIZE,
-                            bytes -> verifiedFooter(MemorySlice.wrap(bytes), expected),
-                            true);
-            // A cache hit skips the loader and must match this reader's container metadata.
-            verifiedFooter(footer, expected);
-        } catch (RuntimeException e) {
-            IOUtils.closeQuietly(input);
-            if (e instanceof UncheckedIOException) {
-                throw ((UncheckedIOException) e).getCause();
+                            RTreeIndexFile.FOOTER_SIZE);
+            // The physical footer is shared. The expected manifest belongs to this reader.
+            if (!footer.equals(MemorySlice.wrap(metadata.bytes))) {
+                throw new IOException("R-tree file footer disagrees with container metadata.");
             }
+        } catch (IOException | RuntimeException e) {
+            IOUtils.closeQuietly(input);
             throw e;
         }
         nullBitmap =
@@ -174,9 +152,7 @@ final class RTreeIndexReader implements Closeable {
                 scanLeaf(readLeaf(node, pending, pageBytes), query, result);
                 continue;
             }
-            MemorySlice block =
-                    blockCache.getBlockSlice(
-                            node.id * pageBytes, pageBytes, RTreeIndexReader::verifiedBlock, true);
+            MemorySlice block = readBlock(directories, node.id * pageBytes, pageBytes);
             ByteBuffer page = block.segment().wrap(block.offset(), block.length());
             int count = page.getInt();
             int level = page.getInt();
@@ -262,7 +238,7 @@ final class RTreeIndexReader implements Closeable {
         // Link all waiters to the same single-page retry, even if that retry is cancelled.
         PageLoad load = node.loading;
         while (true) {
-            MemorySlice page = load.await();
+            MemorySlice page = load.await(input);
             if (page != null) {
                 return page;
             }
@@ -291,15 +267,15 @@ final class RTreeIndexReader implements Closeable {
     // Reserve a miss without holding the cache's mapping lock during I/O. A page too
     // large for the cache can still serve readers waiting on this same read.
     private boolean claim(PageRef node, int bytes) {
-        node.key = CacheKey.forPosition(path, node.id * bytes, bytes, false);
+        node.key = key(node.id * bytes, bytes);
         if (cacheLeaves) {
-            node.page = cacheManager.getPageSliceIfPresent(node.key);
+            node.page = content.get(node.key);
             if (node.page != null) {
                 return false;
             }
         }
         PageLoad load = new PageLoad();
-        PageLoad other = cacheManager.loading.putIfAbsent(node.key, load);
+        PageLoad other = loads.loading.putIfAbsent(node.key, load);
         if (other != null) {
             node.loading = other;
             return false;
@@ -307,7 +283,7 @@ final class RTreeIndexReader implements Closeable {
         node.loading = load;
         if (cacheLeaves) {
             // Another reader may have published the page between lookup and reservation.
-            node.page = cacheManager.getPageSliceIfPresent(node.key);
+            node.page = content.get(node.key);
             if (node.page != null) {
                 release(node);
                 return false;
@@ -317,8 +293,26 @@ final class RTreeIndexReader implements Closeable {
     }
 
     private void release(PageRef node) {
-        cacheManager.loading.remove(node.key, node.loading);
+        loads.loading.remove(node.key, node.loading);
         node.loading.complete(node.page);
+    }
+
+    private int batchLimit(long offset, int bytes) throws IOException {
+        SeekableInputStream stream = input.delegate();
+        // Plain local files already handle single-page reads cheaply.
+        if (!(stream instanceof VectoredReadable)
+                || stream instanceof LocalFileIO.LocalSeekableInputStream) {
+            return 1;
+        }
+        int remaining = MAX_BATCH_BYTES - (int) (offset % MAX_BATCH_BYTES);
+        if (stream instanceof CachingSeekableInputStream) {
+            // A point lookup sharing this batch must not wait for another cache block.
+            // A leaf that straddles a block boundary is always read on its own.
+            int blockBytes = ((CachingSeekableInputStream) stream).cacheBlockSize();
+            remaining = Math.min(remaining, blockBytes - (int) (offset % blockBytes));
+        }
+        int budget = Math.min(remaining, ((VectoredReadable) stream).batchSizeForVectorReads());
+        return Math.max(1, Math.min(64, budget / bytes));
     }
 
     private MemorySlice loadPages(PageRef first, @Nullable ArrayDeque<PageRef> pending, int bytes)
@@ -328,15 +322,8 @@ final class RTreeIndexReader implements Closeable {
         List<PageRef> siblings = null;
         try {
             long offset = first.id * bytes;
-            if (maxBatchPages > 1 && pending != null && !pending.isEmpty()) {
-                int remaining = MAX_BATCH_BYTES - (int) (offset % MAX_BATCH_BYTES);
-                if (input instanceof CachingSeekableInputStream) {
-                    // A point lookup sharing this batch must not wait for another cache block.
-                    // A leaf that straddles a block boundary is always read on its own.
-                    int blockBytes = ((CachingSeekableInputStream) input).cacheBlockSize();
-                    remaining = Math.min(remaining, blockBytes - (int) (offset % blockBytes));
-                }
-                int limit = Math.min(maxBatchPages, remaining / bytes);
+            if (pending != null && !pending.isEmpty()) {
+                int limit = batchLimit(offset, bytes);
                 int count = 1;
                 for (PageRef next : pending) {
                     if (count >= limit || next.level != 0 || next.id != first.id + count) {
@@ -355,14 +342,7 @@ final class RTreeIndexReader implements Closeable {
 
             int count = 1 + (siblings == null ? 0 : siblings.size());
             byte[] data = new byte[count * bytes];
-            if (input instanceof VectoredReadable) {
-                ((VectoredReadable) input).preadFully(offset, data, 0, data.length);
-            } else {
-                synchronized (input) {
-                    input.seek(offset);
-                    IOUtils.readFully(input, data);
-                }
-            }
+            input.preadFully(offset, data, 0, data.length);
             for (int i = 0; i < count; i++) {
                 PageRef node = i == 0 ? first : siblings.get(i - 1);
                 publish(node, data, i * bytes, bytes);
@@ -370,7 +350,9 @@ final class RTreeIndexReader implements Closeable {
             return first.page;
         } catch (Throwable failure) {
             if (siblings == null || siblings.isEmpty()) {
-                first.loading.fail(failure);
+                // A retry must never claim the failed load itself.
+                loads.loading.remove(first.key, first.loading);
+                first.loading.failRead(failure, input);
             }
             throw failure;
         } finally {
@@ -385,19 +367,16 @@ final class RTreeIndexReader implements Closeable {
 
     private void publish(PageRef node, byte[] data, int start, int bytes) throws IOException {
         try {
+            RTreeIndexFile.verify(data, start, bytes);
             if (cacheLeaves) {
-                // The page cache weighs each entry separately. A slice of a batch would
-                // keep the entire buffer alive after the other pages are evicted.
+                // Do not pin the rest of a batch after sibling pages are evicted.
                 node.page =
-                        cacheManager.getPageSlice(
-                                node.key,
-                                key ->
-                                        data.length == bytes
-                                                ? data
-                                                : Arrays.copyOfRange(data, start, start + bytes),
-                                RTreeIndexReader::verifiedBlock);
+                        MemorySlice.wrap(
+                                data.length == bytes
+                                        ? data
+                                        : Arrays.copyOfRange(data, start, start + bytes));
+                content.put(node.key, node.page, bytes);
             } else {
-                RTreeIndexFile.verify(data, start, bytes);
                 node.page = MemorySlice.wrap(data).slice(start, bytes);
             }
             node.loading.complete(node.page);
@@ -413,9 +392,8 @@ final class RTreeIndexReader implements Closeable {
         if (length == 0) {
             return rows;
         }
-        MemorySlice block =
-                blockCache.getBlockSlice(offset, length, RTreeIndexReader::verifiedBlock, false);
         try {
+            MemorySlice block = readBlock(content, offset, length);
             rows.deserialize(block.getHeapMemory(), block.offset(), length - Integer.BYTES);
             if (rows.getLongCardinality() != count) {
                 throw new IOException("Invalid R-tree bitmap row count.");
@@ -434,21 +412,54 @@ final class RTreeIndexReader implements Closeable {
         }
     }
 
-    private static MemorySlice verifiedFooter(MemorySlice footer, MemorySlice expected) {
-        if (!footer.equals(expected)) {
-            throw new UncheckedIOException(
-                    new IOException("R-tree file footer disagrees with container metadata."));
-        }
-        // Reuse the metadata copy so the loading reader's second check is an identity comparison.
-        return expected;
+    private FileReadCache.Key<MemorySlice> key(long offset, int bytes) {
+        return new FileReadCache.Key<>(
+                file.filePath(), file.fileSize(), MemorySlice.class, offset, bytes, 0);
     }
 
-    private static MemorySlice verifiedBlock(byte[] bytes) {
-        try {
-            RTreeIndexFile.verify(bytes);
-            return MemorySlice.wrap(bytes);
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
+    private MemorySlice readBlock(FileReadCache pool, long offset, int length) throws IOException {
+        FileReadCache.Key<MemorySlice> key = key(offset, length);
+        MemorySlice cached = pool.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        // A cancelled reader must be able to leave a cold catalog load independently.
+        // Use the same interruptible reservations as leaves instead of joining a shared future.
+        while (true) {
+            checkInterrupted();
+            PageLoad load = new PageLoad();
+            PageLoad other = loads.loading.putIfAbsent(key, load);
+            if (other != null) {
+                MemorySlice block = other.await(input);
+                if (block != null) {
+                    return block;
+                }
+                continue;
+            }
+            MemorySlice block = null;
+            try {
+                block = pool.get(key);
+                if (block == null) {
+                    byte[] data = new byte[length];
+                    try {
+                        input.preadFully(offset, data, 0, length);
+                    } catch (Throwable e) {
+                        loads.loading.remove(key, load);
+                        load.failRead(e, input);
+                        throw e;
+                    }
+                    RTreeIndexFile.verify(data);
+                    block = MemorySlice.wrap(data);
+                    pool.put(key, block, length);
+                }
+                return block;
+            } catch (Throwable failure) {
+                load.fail(failure);
+                throw failure;
+            } finally {
+                loads.loading.remove(key, load);
+                load.complete(block);
+            }
         }
     }
 
@@ -457,61 +468,11 @@ final class RTreeIndexReader implements Closeable {
         input.close();
     }
 
-    private static final class PageLoad extends CompletableFuture<MemorySlice> {
-        @Nullable private PageLoad retry;
-
-        private void fail(Throwable failure) {
-            // Cancellation belongs to the loader. Let the owner release its claim in
-            // finally before waking others to retry with their own streams.
-            if (!cancelled(failure)) {
-                completeExceptionally(failure);
-            }
-        }
-
-        private static boolean cancelled(Throwable failure) {
-            for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-                if (cause instanceof ClosedChannelException
-                        || cause instanceof InterruptedException
-                        || cause instanceof CancellationException) {
-                    return true;
-                }
-                // The client may already have cleared the interrupt flag. A socket timeout
-                // also extends InterruptedIOException but is a failure of the shared read.
-                if (cause instanceof InterruptedIOException
-                        && !(cause instanceof SocketTimeoutException)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        @Nullable
-        private MemorySlice await() throws InterruptedIOException {
-            try {
-                return get();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new InterruptedIOException("Interrupted waiting for an R-tree page.");
-            } catch (ExecutionException e) {
-                throw new CompletionException(e.getCause());
-            }
-        }
-    }
-
-    /** Readers of one indexer share resident pages and outstanding leaf reads. */
-    static final class PageCache extends CacheManager {
-        private final ConcurrentMap<CacheKey, PageLoad> loading = new ConcurrentHashMap<>();
-
-        PageCache(MemorySize size, double highPriorityPoolRatio) {
-            super(size, highPriorityPoolRatio);
-        }
-    }
-
     private static final class PageRef {
         private final long id;
         private final int level;
         @Nullable private MemorySlice page;
-        @Nullable private CacheKey key;
+        @Nullable private FileReadCache.Key<MemorySlice> key;
         @Nullable private PageLoad loading;
 
         private PageRef(long id, int level) {

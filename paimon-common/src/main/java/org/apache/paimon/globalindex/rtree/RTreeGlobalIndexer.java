@@ -19,13 +19,13 @@
 package org.apache.paimon.globalindex.rtree;
 
 import org.apache.paimon.geo.BoundingBox;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.globalindex.rtree.RTreeIndexReader.PageCache;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
@@ -72,7 +72,7 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
 
     private final DataField field;
     private final int pageSize;
-    private final LazyField<PageCache> cacheManager;
+    private final LazyField<GlobalIndexCache> localCache = new LazyField<>(GlobalIndexCache::new);
 
     public RTreeGlobalIndexer(DataField field, Options options) {
         checkArgument(
@@ -89,12 +89,6 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
                 (int)
                         ((blockBytes - RTreeIndexFile.PAGE_OVERHEAD_BYTES)
                                 / RTreeIndexFile.ENTRY_BYTES);
-        cacheManager =
-                new LazyField<>(
-                        () ->
-                                new PageCache(
-                                        options.get(RTreeIndexOptions.CACHE_SIZE),
-                                        options.get(RTreeIndexOptions.HIGH_PRIORITY_POOL_RATIO)));
     }
 
     @Override
@@ -119,7 +113,24 @@ public class RTreeGlobalIndexer implements SortedGlobalIndexer {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
+        return createReader(fileReader, files, totalRowCount, rowRanges, executor, null);
+    }
+
+    @Override
+    public GlobalIndexReader createReader(
+            GlobalIndexFileReader fileReader,
+            List<GlobalIndexIOMeta> files,
+            long totalRowCount,
+            @Nullable List<Range> rowRanges,
+            ExecutorService executor,
+            @Nullable GlobalIndexCache sharedCache) {
         return new LazyFilteredRTreeReader(
-                field, fileReader, files, totalRowCount, rowRanges, executor, cacheManager.get());
+                field,
+                fileReader,
+                files,
+                totalRowCount,
+                rowRanges,
+                executor,
+                sharedCache == null ? localCache.get() : sharedCache);
     }
 }
