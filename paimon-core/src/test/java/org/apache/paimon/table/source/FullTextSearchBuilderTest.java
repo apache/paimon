@@ -27,6 +27,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.ResultEntry;
@@ -44,7 +45,6 @@ import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
-import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
@@ -1015,14 +1015,13 @@ public class FullTextSearchBuilderTest extends TableTestBase {
     }
 
     @Test
-    public void testFullTextSearchWithDisabledFMReadCache() throws Exception {
+    public void testFullTextSearchWithDisabledContentCache() throws Exception {
         Options options = new Options();
-        options.set(FMGlobalIndexOptions.READ_CACHE_SIZE, MemorySize.ofBytes(0));
         options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 1);
         options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
         FileStoreTable table =
                 createTable("full_text_fm_no_cache", "full", false).copy(options.toMap());
-        assertThat(table.globalIndexCache().content().maxBytes()).isPositive();
+        table.setGlobalIndexCache(new GlobalIndexCache(1 << 20, 0));
         writeDocuments(table, RANKED_DOCUMENTS);
         buildAndCommitIndex(table, RANKED_DOCUMENTS);
         buildAndCommitTextColumnIndex(table, RANKED_DOCUMENTS, FMGlobalIndexerFactory.IDENTIFIER);

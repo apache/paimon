@@ -46,10 +46,9 @@ final class FMIndexReadContext {
     final long contentBytes;
     private final Semaphore fileReadPermits;
 
-    FMIndexReadContext(GlobalIndexCache cache, long readCacheSize, Semaphore fileReadPermits) {
+    FMIndexReadContext(GlobalIndexCache cache, Semaphore fileReadPermits) {
         this.cache = cache;
-        // Either the FM reader or the catalog can disable blocks without disabling metadata.
-        this.contentBytes = Math.min(readCacheSize, cache.content().maxBytes());
+        this.contentBytes = cache.content().maxBytes();
         this.fileReadPermits = fileReadPermits;
     }
 

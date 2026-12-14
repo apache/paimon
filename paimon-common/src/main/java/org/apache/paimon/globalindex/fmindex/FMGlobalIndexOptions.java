@@ -57,15 +57,6 @@ public final class FMGlobalIndexOptions {
                     .defaultValue(1)
                     .withDescription("Compression level used by codecs which support levels.");
 
-    public static final ConfigOption<MemorySize> READ_CACHE_SIZE =
-            ConfigOptions.key("fm-index.read-cache-size")
-                    .memoryType()
-                    .defaultValue(MemorySize.ofMebiBytes(64))
-                    .withDescription(
-                            "Maximum size of the local FM block cache. With a shared catalog cache, "
-                                    + "this limits the decoded blocks loaded per demand page. "
-                                    + "Set to 0 to disable FM block caching and suffix location.");
-
     public static final ConfigOption<MemorySize> DEMAND_PAGE_SIZE =
             ConfigOptions.key("fm-index.demand-page-size")
                     .memoryType()

@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Semaphore;
 
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Exact byte-oriented FM index with independently readable Lance-style partitions. */
@@ -52,8 +53,13 @@ public class FMGlobalIndexer implements GlobalIndexer {
     private final int partitionRowCount;
     private final int sampleRate;
     @Nullable private final BlockCompressionFactory compressionFactory;
-    private final long readCacheSize;
-    private final LazyField<GlobalIndexCache> localCache;
+    // Without a catalog, reuse blocks within this indexer but revalidate directories on open.
+    private final LazyField<GlobalIndexCache> localCache =
+            new LazyField<>(
+                    () ->
+                            new GlobalIndexCache(
+                                    0,
+                                    CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE.defaultValue().getBytes()));
     // A scan creates a separate reader per row range on this indexer.
     private final Semaphore fileReadPermits = new Semaphore(MAX_CONCURRENT_FILE_READS);
     private final int demandPageSize;
@@ -82,9 +88,6 @@ public class FMGlobalIndexer implements GlobalIndexer {
                         options.get(FMGlobalIndexOptions.COMPRESSION),
                         options.get(FMGlobalIndexOptions.COMPRESSION_LEVEL));
         this.compressionFactory = BlockCompressionFactory.create(compression);
-        this.readCacheSize = options.get(FMGlobalIndexOptions.READ_CACHE_SIZE).getBytes();
-        checkArgument(readCacheSize >= 0, "FM index read cache size must be non-negative.");
-        this.localCache = new LazyField<>(() -> new GlobalIndexCache(0, readCacheSize));
         long configuredDemandPageSize =
                 options.get(FMGlobalIndexOptions.DEMAND_PAGE_SIZE).getBytes();
         checkArgument(
@@ -109,9 +112,7 @@ public class FMGlobalIndexer implements GlobalIndexer {
 
     FMIndexReadContext readContext(@Nullable GlobalIndexCache sharedCache) {
         return new FMIndexReadContext(
-                sharedCache == null ? localCache.get() : sharedCache,
-                readCacheSize,
-                fileReadPermits);
+                sharedCache == null ? localCache.get() : sharedCache, fileReadPermits);
     }
 
     @Override

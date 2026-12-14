@@ -78,6 +78,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -716,7 +717,7 @@ public class FMGlobalIndexTest {
     }
 
     @Test
-    public void testCatalogBudgetsOverrideReaderCache() throws Exception {
+    public void testCatalogSharesDirectoriesAndBlocksAcrossReaders() throws Exception {
         List<GlobalIndexIOMeta> files =
                 writeData(Arrays.asList(str("banana"), null, str("anagram")), 0);
         AtomicInteger opens = new AtomicInteger();
@@ -868,22 +869,23 @@ public class FMGlobalIndexTest {
     }
 
     @Test
-    public void testZeroReadCacheDeclinesLocate() throws Exception {
+    public void testContentBudgetControlsLocate() throws Exception {
         Options options = new Options();
         options.set(FMGlobalIndexOptions.PARTITION_ROW_COUNT, 10);
         options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 1024);
         options.set(FMGlobalIndexOptions.COMPRESSION, "none");
-        options.set(FMGlobalIndexOptions.READ_CACHE_SIZE, MemorySize.ofBytes(0));
         options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
         indexer = new FMGlobalIndexer(dataField, options);
         String value = String.join("", Collections.nCopies(3_000, "x")) + "unique-needle";
         List<GlobalIndexIOMeta> files = writeData(Collections.singletonList(str(value)), 0);
 
+        assertThat(indexer.readContext(null).contentBytes)
+                .isEqualTo(CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE.defaultValue().getBytes());
         try (GlobalIndexReader reader = createReader(files, 1)) {
-            assertThat(reader.visitContains(fieldRef, str("unique-needle")).join()).isEmpty();
+            assertRows(reader.visitContains(fieldRef, str("unique-needle")).join(), 0L);
         }
 
-        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 0);
         try (GlobalIndexReader reader =
                 indexer.createReader(
                         fileReader, files, 1, null, newDirectExecutorService(), cache)) {
@@ -895,11 +897,10 @@ public class FMGlobalIndexTest {
     }
 
     @Test
-    public void testZeroReadCacheScansNullBitmapOncePerBlock() throws Exception {
+    public void testZeroContentBudgetScansNullBitmapOncePerBlock() throws Exception {
         Options options = new Options();
         options.set(FMGlobalIndexOptions.PARTITION_ROW_COUNT, 1_000);
         options.set(FMGlobalIndexOptions.COMPRESSION, "none");
-        options.set(FMGlobalIndexOptions.READ_CACHE_SIZE, MemorySize.ofBytes(0));
         indexer = new FMGlobalIndexer(dataField, options);
         List<BinaryString> values = new ArrayList<>();
         for (int row = 0; row < 1_000; row++) {
@@ -912,7 +913,15 @@ public class FMGlobalIndexTest {
                 meta ->
                         new CountingVectoredInput(
                                 fileIO.newInputStream(meta.filePath()), preadCalls);
-        try (GlobalIndexReader reader = createReader(files, values.size())) {
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 0);
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        fileReader,
+                        files,
+                        values.size(),
+                        null,
+                        newDirectExecutorService(),
+                        cache)) {
             assertRows(
                     reader.visitIsNull(fieldRef).join(),
                     java.util.stream.LongStream.range(0, values.size())
@@ -1098,12 +1107,11 @@ public class FMGlobalIndexTest {
     }
 
     @Test
-    public void testDemandPagingDoesNotOutgrowReadCache() throws Exception {
+    public void testDemandPagingDoesNotOutgrowContentBudget() throws Exception {
         Options options = new Options();
         options.set(FMGlobalIndexOptions.PARTITION_SIZE, MemorySize.ofMebiBytes(1));
         options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 32);
         options.set(FMGlobalIndexOptions.COMPRESSION, "none");
-        options.set(FMGlobalIndexOptions.READ_CACHE_SIZE, MemorySize.ofKibiBytes(64));
         options.set(FMGlobalIndexOptions.DEMAND_PAGE_SIZE, MemorySize.ofKibiBytes(512));
         indexer = new FMGlobalIndexer(dataField, options);
         // Two full sample blocks take exactly 64 KiB before accounting for their cache keys.
@@ -1120,10 +1128,13 @@ public class FMGlobalIndexTest {
                                 fileIO.newInputStream(meta.filePath()),
                                 new AtomicInteger(),
                                 maximumPread);
-        try (GlobalIndexReader reader = createReader(files, 1)) {
+        GlobalIndexCache cache = new GlobalIndexCache(0, MemorySize.ofKibiBytes(64).getBytes());
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        fileReader, files, 1, null, newDirectExecutorService(), cache)) {
             assertRows(reader.visitContains(fieldRef, BinaryString.fromBytes(needle)).join(), 0L);
         }
-        assertThat(maximumPread.get()).isLessThan(MemorySize.ofKibiBytes(64).getBytes());
+        assertThat(maximumPread.get()).isLessThan(cache.content().maxBytes());
     }
 
     private List<GlobalIndexIOMeta> writeData(List<BinaryString> values, long firstRowId)
