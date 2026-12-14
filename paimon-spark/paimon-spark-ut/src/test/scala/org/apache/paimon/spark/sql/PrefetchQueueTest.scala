@@ -24,6 +24,7 @@ import org.apache.paimon.reader.RecordReader.RecordIterator
 import org.apache.paimon.spark.{PrefetchingSplitReader, PrefetchPartition}
 import org.apache.paimon.table.source.{ReadBuilder, Split, TableRead}
 
+import org.apache.spark.SparkConf
 import org.mockito.Mockito.{mock, verify, when}
 import org.mockito.invocation.InvocationOnMock
 import org.scalatest.funsuite.AnyFunSuite
@@ -34,6 +35,22 @@ import java.util.concurrent.{CountDownLatch, Executor, Executors, TimeUnit}
 import scala.collection.mutable
 
 class PrefetchQueueTest extends AnyFunSuite {
+
+  test("use the application configuration for the executor's prefetch pool") {
+    val key = "spark.paimon.read.parquet.prefetch-threads"
+    def poolSize(conf: SparkConf): Int = {
+      val pool = PrefetchingSplitReader.createPool(conf)
+      try pool.getMaximumPoolSize
+      finally pool.shutdown()
+    }
+    assert(poolSize(new SparkConf(false)) == 32)
+    assert(poolSize(new SparkConf(false).set(key, "2")) == 2)
+    for (value <- Seq("0", "-1")) {
+      val error =
+        intercept[IllegalArgumentException](poolSize(new SparkConf(false).set(key, value)))
+      assert(error.getMessage.contains(key))
+    }
+  }
 
   private class Inputs {
     val builder = mock(classOf[ReadBuilder])

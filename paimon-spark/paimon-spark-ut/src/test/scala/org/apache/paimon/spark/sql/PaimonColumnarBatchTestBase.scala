@@ -28,7 +28,7 @@ import org.apache.paimon.utils.RoaringBitmap32
 import org.apache.spark.sql.execution.ColumnarToRowExec
 
 abstract class PaimonColumnarBatchTestBase extends PaimonSparkTestBase {
-  private val vectorized = "spark.sql.paimon.vectorized"
+  private val vectorized = "spark.paimon.read.parquet.vectorized.enabled"
 
   private def columnar(query: String): Boolean =
     getPaimonScan(query).toBatch.isInstanceOf[PaimonColumnarBatch]
@@ -50,7 +50,7 @@ abstract class PaimonColumnarBatchTestBase extends PaimonSparkTestBase {
         val expected = result
         assert(expected.map(_.getString(9)).distinct.size == 6)
         for (depth <- Seq("0", "2")) {
-          withSparkSQLConf(vectorized -> "true", "spark.sql.paimon.parquet.prefetch" -> depth) {
+          withSparkSQLConf(vectorized -> "true", "spark.paimon.read.parquet.prefetch" -> depth) {
             assert(columnar(query))
             assert(
               spark
@@ -79,7 +79,7 @@ abstract class PaimonColumnarBatchTestBase extends PaimonSparkTestBase {
       def result = spark.sql(query).collect().toList.sortBy(_.getLong(4))
       val expected = result
       assert(expected.nonEmpty)
-      withSparkSQLConf(vectorized -> "true", "spark.sql.paimon.parquet.prefetch" -> "2") {
+      withSparkSQLConf(vectorized -> "true", "spark.paimon.read.parquet.prefetch" -> "2") {
         assert(columnar(query))
         assert(result == expected)
       }

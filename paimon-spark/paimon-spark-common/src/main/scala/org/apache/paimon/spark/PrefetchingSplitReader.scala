@@ -24,7 +24,9 @@ import org.apache.paimon.reader.RecordReader.RecordIterator
 import org.apache.paimon.table.source.{ReadBuilder, Split, TableRead}
 import org.apache.paimon.utils.{IOUtils, ThreadPoolUtils}
 
-import java.util.concurrent.{CompletableFuture, ExecutionException, Executor}
+import org.apache.spark.{SparkConf, SparkEnv}
+
+import java.util.concurrent.{CompletableFuture, ExecutionException, Executor, ThreadPoolExecutor}
 
 import scala.collection.mutable
 
@@ -110,7 +112,16 @@ final private[spark] class PrefetchingSplitReader(
 
 private[spark] object PrefetchingSplitReader {
 
-  private lazy val pool = ThreadPoolUtils.createCachedThreadPool(32, "paimon-split-prefetch")
+  // All sessions share this executor. A task's SQLConf must not determine the pool size.
+  private lazy val pool = createPool(SparkEnv.get.conf)
+
+  private[spark] def createPool(conf: SparkConf): ThreadPoolExecutor = {
+    val option = SparkConnectorOptions.READ_PARQUET_PREFETCH_THREADS
+    val key = s"spark.paimon.${option.key()}"
+    val threads = conf.getInt(key, option.defaultValue())
+    require(threads > 0, s"$key must be positive")
+    ThreadPoolUtils.createCachedThreadPool(threads, "paimon-split-prefetch")
+  }
 
   final class Opened(
       val input: TableRead,

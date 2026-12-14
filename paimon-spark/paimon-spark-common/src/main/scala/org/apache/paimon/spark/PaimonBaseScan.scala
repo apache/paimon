@@ -155,7 +155,9 @@ abstract class PaimonBaseScan(table: InnerTable)
     ensureNoFullScan()
     val batch = super.toBatch
     if (
-      !conf.getConfString("spark.sql.paimon.vectorized", "false").toBoolean ||
+      !OptionUtils
+        .getOptionString(SparkConnectorOptions.READ_PARQUET_VECTORIZED_ENABLED)
+        .toBoolean ||
       !PaimonAppendScan.isSimple(this) || requiredSchema.isEmpty || !requiredSchema.fields.forall(
         _.dataType match {
           case IntegerType | LongType | ShortType | FloatType | DoubleType | ByteType | DateType |
@@ -187,10 +189,18 @@ abstract class PaimonBaseScan(table: InnerTable)
   // Version-specific bucket planning bypasses this path when preserving data grouping.
   override protected def getInputPartitions(splits: Array[Split]): Seq[PaimonInputPartition] = {
     val packed = super.getInputPartitions(splits)
-    val target = conf.getConfString("spark.sql.paimon.parquet.targetRowsPerTask", "0").toLong
-    val depth = math.min(3, conf.getConfString("spark.sql.paimon.parquet.prefetch", "0").toInt)
+    val target =
+      OptionUtils.getOptionString(SparkConnectorOptions.READ_PARQUET_TARGET_ROWS_PER_TASK).toLong
+    val depth =
+      math.min(3, OptionUtils.getOptionString(SparkConnectorOptions.READ_PARQUET_PREFETCH).toInt)
+    require(
+      target >= 0,
+      s"spark.paimon.${SparkConnectorOptions.READ_PARQUET_TARGET_ROWS_PER_TASK.key()} must be non-negative")
+    require(
+      depth >= 0,
+      s"spark.paimon.${SparkConnectorOptions.READ_PARQUET_PREFETCH.key()} must be non-negative")
     if (
-      (target <= 0 && depth <= 0) || packed.isEmpty ||
+      (target == 0 && depth == 0) || packed.isEmpty ||
       !PaimonAppendScan.isSimple(this) || readTableRowType.getFieldCount == 0
     ) return packed
 
@@ -201,7 +211,7 @@ abstract class PaimonBaseScan(table: InnerTable)
       if (target > 0 && pushedRuntimePartitionFilters.isEmpty)
         math.min(16, SparkSession.active.sparkContext.defaultParallelism / packed.size)
       else 1
-    if (fanOut < 2 && depth <= 0) return packed
+    if (fanOut < 2 && depth == 0) return packed
     lazy val packing = BinPackingSplits(coreOptions, readRowSizeRatio)
     packed.flatMap {
       part =>

@@ -21,7 +21,64 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.globalindex.IndexedSplit
 import org.apache.paimon.spark.{PaimonColumnarBatch, PaimonSparkTestBase}
 
+import org.apache.spark.SparkConf
+
 abstract class AppendRangeScanTestBase extends PaimonSparkTestBase {
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set("spark.default.parallelism", "4")
+
+  test("reject negative split targets and prefetch depths") {
+    withTable("t") {
+      sql("CREATE TABLE t (id BIGINT) USING paimon")
+      sql("INSERT INTO t VALUES (1)")
+      for (
+        key <- Seq(
+          "spark.paimon.read.parquet.target-rows-per-task",
+          "spark.paimon.read.parquet.prefetch")
+      ) {
+        withSparkSQLConf(key -> "-1") {
+          val error = intercept[IllegalArgumentException] {
+            getPaimonScan("SELECT id FROM t").inputPartitions
+          }
+          assert(error.getMessage.contains(key))
+        }
+      }
+    }
+  }
+
+  test("one split with row ranges keeps the whole scan on the row reader") {
+    withTable("t") {
+      sql("""CREATE TABLE t (id BIGINT) USING paimon
+            |TBLPROPERTIES ('file.format'='parquet', 'write-only'='true')""".stripMargin)
+      sql("INSERT INTO t SELECT id FROM range(0,64,1,1)")
+      sql("INSERT INTO t SELECT id FROM range(64,72,1,1)")
+      val query = "SELECT id FROM t"
+      val vectorized = "spark.paimon.read.parquet.vectorized.enabled"
+      val target = "spark.paimon.read.parquet.target-rows-per-task"
+      def columnar: Boolean = getPaimonScan(query).toBatch.isInstanceOf[PaimonColumnarBatch]
+      withSparkSQLConf("spark.sql.files.minPartitionNum" -> "2") {
+        assert(!columnar)
+        try {
+          sql(s"SET `$vectorized`=true")
+          assert(columnar)
+          sql(s"SET `$target`=16")
+          val splits = getPaimonScan(query).inputPartitions.flatMap(_.splits)
+          assert(
+            splits.exists(_.isInstanceOf[IndexedSplit]) && splits.exists(
+              !_.isInstanceOf[IndexedSplit]))
+          assert(!columnar)
+          assert(
+            spark.sql(query).collect().map(_.getLong(0)).sorted.toList == (0L until 72L).toList)
+          sql(s"RESET `$target`")
+          assert(columnar)
+        } finally {
+          sql(s"RESET `$target`")
+          sql(s"RESET `$vectorized`")
+        }
+        assert(!columnar)
+      }
+    }
+  }
 
   test("parallel scan keeps exact file positions including the last partial page") {
     withTable("t") {
@@ -33,11 +90,11 @@ abstract class AppendRangeScanTestBase extends PaimonSparkTestBase {
       def sliced(scan: org.apache.paimon.spark.PaimonScan): Boolean =
         scan.inputPartitions.exists(_.splits.exists(_.isInstanceOf[IndexedSplit]))
       assert(!sliced(getPaimonScan(query)))
-      withSparkSQLConf("spark.sql.paimon.parquet.targetRowsPerTask" -> "12347") {
+      withSparkSQLConf("spark.paimon.read.parquet.target-rows-per-task" -> "12347") {
         assert(!sliced(getPaimonScan(query)))
       }
       val before = spark.sql(query).collect().sortBy(_.getLong(0))
-      withSparkSQLConf("spark.sql.paimon.parquet.targetRowsPerTask" -> "2000") {
+      withSparkSQLConf("spark.paimon.read.parquet.target-rows-per-task" -> "2000") {
         val scan = getPaimonScan(query)
         assert(!sliced(scan.copy(pushedLimit = Some(10))))
         assert(!sliced(getPaimonScan("SELECT id, __paimon_file_path FROM t")))
@@ -49,8 +106,8 @@ abstract class AppendRangeScanTestBase extends PaimonSparkTestBase {
         val after = spark.sql(query).collect().sortBy(_.getLong(0))
         assert(before.toList == after.toList)
         withSparkSQLConf(
-          "spark.sql.paimon.vectorized" -> "true",
-          "spark.sql.paimon.parquet.prefetch" -> "2") {
+          "spark.paimon.read.parquet.vectorized.enabled" -> "true",
+          "spark.paimon.read.parquet.prefetch" -> "2") {
           val indexed = getPaimonScan(query)
           assert(sliced(indexed))
           assert(!indexed.toBatch.isInstanceOf[PaimonColumnarBatch])
@@ -74,9 +131,9 @@ abstract class AppendRangeScanTestBase extends PaimonSparkTestBase {
         withSparkSQLConf(
           "spark.sql.sources.v2.bucketing.enabled" -> "true",
           "spark.paimon.scan.preserve-data-grouping" -> "true",
-          "spark.sql.paimon.parquet.targetRowsPerTask" -> "64",
-          "spark.sql.paimon.parquet.prefetch" -> "2",
-          "spark.sql.paimon.vectorized" -> "true"
+          "spark.paimon.read.parquet.target-rows-per-task" -> "64",
+          "spark.paimon.read.parquet.prefetch" -> "2",
+          "spark.paimon.read.parquet.vectorized.enabled" -> "true"
         ) {
           val scan = getPaimonScan(query)
           val parts = scan.inputPartitions
@@ -102,7 +159,7 @@ abstract class AppendRangeScanTestBase extends PaimonSparkTestBase {
         "spark.sql.optimizer.dynamicPartitionPruning.enabled" -> "true",
         "spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly" -> "false",
         "spark.sql.optimizer.dynamicPartitionPruning.useStats" -> "false",
-        "spark.sql.paimon.parquet.targetRowsPerTask" -> "16"
+        "spark.paimon.read.parquet.target-rows-per-task" -> "16"
       ) {
         assert(getPaimonScan("SELECT * FROM facts").inputPartitions.size == 1)
         val df = spark.sql("""SELECT /*+ BROADCAST(d) */ SUM(f.id), COUNT(*) FROM facts f

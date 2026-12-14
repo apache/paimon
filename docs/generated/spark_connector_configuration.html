@@ -57,6 +57,30 @@ under the License.
             <td>Whether to read row in the form of changelog (add rowkind column in row to represent its change type).</td>
         </tr>
         <tr>
+            <td><h5>read.parquet.prefetch</h5></td>
+            <td style="word-wrap: break-word;">0</td>
+            <td>Integer</td>
+            <td>Number of subsequent Parquet files to prefetch per task for append tables. Values above three are capped at three. Zero disables prefetching.</td>
+        </tr>
+        <tr>
+            <td><h5>read.parquet.prefetch-threads</h5></td>
+            <td style="word-wrap: break-word;">32</td>
+            <td>Integer</td>
+            <td>Maximum number of prefetch threads shared by tasks in each executor. Set a positive value in the Spark application configuration before startup.</td>
+        </tr>
+        <tr>
+            <td><h5>read.parquet.target-rows-per-task</h5></td>
+            <td style="word-wrap: break-word;">0</td>
+            <td>Long</td>
+            <td>Target number of rows per task for splitting a single Parquet file of an append table. Set to zero to disable splitting.</td>
+        </tr>
+        <tr>
+            <td><h5>read.parquet.vectorized.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether to return columnar batches for eligible Parquet scans of append tables.</td>
+        </tr>
+        <tr>
             <td><h5>read.repartition-large-blob-scan.enabled</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>

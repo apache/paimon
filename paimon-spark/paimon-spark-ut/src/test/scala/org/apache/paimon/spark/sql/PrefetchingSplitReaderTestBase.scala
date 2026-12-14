@@ -34,7 +34,7 @@ abstract class PrefetchingSplitReaderTestBase extends PaimonSparkTestBase {
         val base = spark.sql(query).collect().toList.sortBy(_.getLong(0))
         assert(base.map(_.getString(3)).distinct.size == 16)
         for (depth <- Seq(1, 2, 8))
-          withSparkSQLConf("spark.sql.paimon.parquet.prefetch" -> depth.toString) {
+          withSparkSQLConf("spark.paimon.read.parquet.prefetch" -> depth.toString) {
             val grouped = shape.collect { case p: PrefetchPartition => p }
             assert(grouped.nonEmpty && grouped.forall(p => p.depth <= 3 && p.depth < p.splits.size))
             val metadata = getPaimonScan("SELECT id, __paimon_file_path FROM t")
@@ -43,6 +43,7 @@ abstract class PrefetchingSplitReaderTestBase extends PaimonSparkTestBase {
             assert(fetched == base)
             assert(spark.sql(query + " LIMIT 2").collect().length == 2)
           }
+        assert(!shape.exists(_.isInstanceOf[PrefetchPartition]))
       }
     }
   }
@@ -58,12 +59,12 @@ abstract class PrefetchingSplitReaderTestBase extends PaimonSparkTestBase {
         assert(packed.size == 1 && packed.head.splits.size == 1)
         val expected = spark.sql(query).collect().toList.sortBy(_.getLong(0))
         assert(expected.size == 128 && expected.map(_.getString(1)).distinct.size == 2)
-        withSparkSQLConf("spark.sql.paimon.parquet.prefetch" -> "2") {
+        withSparkSQLConf("spark.paimon.read.parquet.prefetch" -> "2") {
           val parts = getPaimonScan(query).inputPartitions
           assert(parts.size == 1 && parts.head.isInstanceOf[PrefetchPartition], parts)
           assert(parts.head.splits.size == 2)
           for (vectorized <- Seq("false", "true")) {
-            withSparkSQLConf("spark.sql.paimon.vectorized" -> vectorized) {
+            withSparkSQLConf("spark.paimon.read.parquet.vectorized.enabled" -> vectorized) {
               assert(spark.sql(query).collect().toList.sortBy(_.getLong(0)) == expected)
             }
           }

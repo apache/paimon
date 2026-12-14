@@ -192,6 +192,37 @@ public class SparkConnectorOptions {
                                     + "Skips the shuffle if this count is no greater than the existing input partition count. "
                                     + "Does not change the number of scan tasks.");
 
+    public static final ConfigOption<Long> READ_PARQUET_TARGET_ROWS_PER_TASK =
+            key("read.parquet.target-rows-per-task")
+                    .longType()
+                    .defaultValue(0L)
+                    .withDescription(
+                            "Target number of rows per task for splitting a single Parquet file of an append "
+                                    + "table. Set to zero to disable splitting.");
+
+    public static final ConfigOption<Integer> READ_PARQUET_PREFETCH =
+            key("read.parquet.prefetch")
+                    .intType()
+                    .defaultValue(0)
+                    .withDescription(
+                            "Number of subsequent Parquet files to prefetch per task for append tables. Values "
+                                    + "above three are capped at three. Zero disables prefetching.");
+
+    public static final ConfigOption<Integer> READ_PARQUET_PREFETCH_THREADS =
+            key("read.parquet.prefetch-threads")
+                    .intType()
+                    .defaultValue(32)
+                    .withDescription(
+                            "Maximum number of prefetch threads shared by tasks in each executor. Set a "
+                                    + "positive value in the Spark application configuration before startup.");
+
+    public static final ConfigOption<Boolean> READ_PARQUET_VECTORIZED_ENABLED =
+            key("read.parquet.vectorized.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to return columnar batches for eligible Parquet scans of append tables.");
+
     public static final ConfigOption<Boolean> FORMAT_TABLE_REPAIR_COLLECT_STATISTICS =
             key("format-table.repair.collect-statistics")
                     .booleanType()

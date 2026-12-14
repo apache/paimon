@@ -102,16 +102,25 @@ other table options.
 
 ## Parallel reads of a single Parquet file
 
-The following three read options are available in the Spark 3 and Spark 4 connectors.
+The Spark 3 and Spark 4 connectors support three opt-in read paths. Use `SET` and
+`RESET` to change them for subsequent queries in a session.
 Scans that preserve bucket grouping retain the original task layout and row reader.
 
-A scan with fewer files than cores can divide a large file into disjoint row ranges.
-For example, `SET spark.sql.paimon.parquet.targetRowsPerTask=500000` targets half a
-million rows per task. The default is `0` (disabled). Each eligible single-file split
-can produce up to 16 tasks, bounded by Spark's default parallelism. The reader enforces
-exact row positions even if Parquet cannot skip pages. After runtime partition pruning,
-the scan does not introduce new ranges because Spark may have already planned a
-single-partition aggregate.
+When a scan has fewer files than cores, it can divide a large file into disjoint row
+ranges. The target must be non-negative. Zero disables splitting and is the default.
+To target half a million rows per task and restore the default after your query, use
+the following statements. Quote keys containing hyphens with backticks for `RESET`.
+
+```sql
+SET `spark.paimon.read.parquet.target-rows-per-task`=500000;
+-- Run the query here.
+RESET `spark.paimon.read.parquet.target-rows-per-task`;
+```
+
+Each eligible single-file split can produce up to 16 tasks, bounded by Spark's default
+parallelism. The reader enforces exact row positions even if Parquet cannot skip pages.
+After runtime partition pruning, the scan does not introduce new ranges because Spark
+may have already planned a single-partition aggregate.
 
 This applies only to plain, single-file Parquet partitions of ordinary append tables.
 Pushed limits, top-N, metadata, row tracking, data evolution, deletion vectors and query
@@ -121,9 +130,16 @@ storage requests, bytes read and task duration before reducing the target.
 ## Prefetching Parquet splits
 
 On high-latency storage, a task can open later files and read their first batches
-while processing the current file. For example, `SET spark.sql.paimon.parquet.prefetch=2`
+while processing the current file. For example, `SET spark.paimon.read.parquet.prefetch=2`
 looks ahead by up to two files in the same task, including files packed into a single
-split. The reader preserves file order. The default is `0` (disabled) and the maximum is 3.
+split. The reader preserves file order. Set a non-negative depth. The default is
+`0` (disabled). Values above 3 are capped at 3.
+
+All tasks on an executor share a pool of 32 prefetch threads by default. To change
+the limit, pass a positive value at application startup, for example
+`--conf spark.paimon.read.parquet.prefetch-threads=8`. A session-level `SET` cannot
+resize this pool. The limit bounds concurrent reads, while each task can still retain
+batches up to its prefetch depth.
 
 Only plain Parquet splits of ordinary append tables qualify. Primary keys, row tracking,
 data evolution, deletion vectors, query authorization, metadata columns, pushed limits
@@ -136,15 +152,17 @@ counters of Spark's task thread.
 
 ## Columnar Parquet reads
 
-Set `spark.sql.paimon.vectorized=true` to expose flat Parquet batches directly to Spark.
-The default is `false`. The reader supports booleans, integral types, floating point types,
-dates, strings and decimals. When a cast or a position filter returns transformed rows,
-the reader builds batches from those rows so that Spark sees the transformations.
+Set `spark.paimon.read.parquet.vectorized.enabled=true` to expose flat Parquet batches
+directly to Spark. The default is `false`. The reader supports booleans, integral types,
+floating point types, dates, strings and decimals. When a cast or a position filter
+returns transformed rows, the reader builds batches from those rows so that Spark sees
+the transformations.
 
 This option applies to ordinary append tables. A mixed-format scan, unsupported column,
 primary key, metadata column, pushed limit, top-N, query authorization, row tracking,
 data evolution or deletion vector keeps the row reader. Check the physical plan and
 compare executor CPU time. Rebuilding batches can cost more than row conversion.
 
-A split divided into row ranges uses the row reader. Other eligible tasks can combine
-prefetching with columnar reads. All three options are disabled by default.
+Spark chooses one reader for the entire scan. If even one file is divided into row
+ranges, all tasks in that scan use the row reader. When no file is split into ranges,
+eligible scans can combine prefetching with columnar reads.
