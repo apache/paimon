@@ -48,7 +48,7 @@ import java.util.function.Supplier;
 public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         implements GlobalIndexReader {
 
-    private final SortedFileMetaSelector fileSelector;
+    protected final SortedFileMetaSelector fileSelector;
     private final List<GlobalIndexIOMeta> files;
     private final Map<Path, R> readerCache;
     private final ExecutorService executor;

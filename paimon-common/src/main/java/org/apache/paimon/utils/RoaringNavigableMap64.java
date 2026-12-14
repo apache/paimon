@@ -346,6 +346,11 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
         roaring64NavigableMap.clear();
     }
 
+    /** Estimates the memory held by the decoded bitmap and its containers. */
+    public long retainedSizeInBytes() {
+        return roaring64NavigableMap.getLongSizeInBytes();
+    }
+
     public byte[] serialize() throws IOException {
         try (ByteArrayOutputStream bos = new ByteArrayOutputStream();
                 DataOutputStream dos = new DataOutputStream(bos)) {

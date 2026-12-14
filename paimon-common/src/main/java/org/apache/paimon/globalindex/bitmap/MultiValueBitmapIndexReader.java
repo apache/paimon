@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex.bitmap;
 
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -25,11 +26,10 @@ import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.predicate.FieldRef;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -37,7 +37,6 @@ import java.util.concurrent.ExecutorService;
 /** Exposes array-element membership over the bitmap global index format. */
 public class MultiValueBitmapIndexReader implements GlobalIndexReader {
 
-    private final KeySerializer keySerializer;
     private final LazyFilteredBitmapReader bitmapReader;
 
     MultiValueBitmapIndexReader(
@@ -45,11 +44,11 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
             List<GlobalIndexIOMeta> files,
             KeySerializer keySerializer,
             long totalRowCount,
-            ExecutorService executor) {
-        this.keySerializer = keySerializer;
+            ExecutorService executor,
+            @Nullable GlobalIndexCache sharedCache) {
         this.bitmapReader =
                 new LazyFilteredBitmapReader(
-                        fileReader, files, keySerializer, 0, totalRowCount, executor);
+                        fileReader, files, keySerializer, 0, totalRowCount, executor, sharedCache);
     }
 
     @Override
@@ -81,22 +80,15 @@ public class MultiValueBitmapIndexReader implements GlobalIndexReader {
             return unsupported();
         }
 
-        Map<BitmapGlobalIndexFormat.SerializedKey, Object> distinctLiterals = new LinkedHashMap<>();
         for (Object literal : literals) {
             if (literal == null) {
                 return CompletableFuture.completedFuture(
                         Optional.of(GlobalIndexResult.createEmpty()));
             }
-            distinctLiterals.put(
-                    BitmapGlobalIndexFormat.SerializedKey.fromObject(keySerializer, literal),
-                    literal);
         }
 
         List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
-                new ArrayList<>(distinctLiterals.size());
-        for (Object literal : distinctLiterals.values()) {
-            futures.add(bitmapReader.visitEqual(fieldRef, literal));
-        }
+                bitmapReader.visitAllKeys(fieldRef, literals);
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
                 .thenApply(
                         ignored -> {
