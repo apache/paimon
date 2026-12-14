@@ -18,15 +18,24 @@
 class VideoGroupRollingPolicy:
     """Tracks deferred rolling at physical-video group boundaries."""
 
-    def __init__(self):
+    def __init__(self, mixed_media=False):
+        self.mixed_media = mixed_media
         self.current_group = None
         self.pending_roll = False
 
     def should_roll_before(self, next_group) -> bool:
-        return self.pending_roll and self.current_group != next_group
+        if not self.pending_roll or self.current_group == next_group:
+            return False
+        if not self.mixed_media or next_group is None:
+            return True
+        # Only retain uninterrupted payloads present when the roll was requested.
+        self.current_group = tuple(old if old == new else None
+                                   for old, new in zip(self.current_group, next_group))
+        return not any(payload is not None for payload in self.current_group)
 
     def record(self, group) -> None:
-        self.current_group = group
+        if not self.pending_roll:
+            self.current_group = group
 
     def defer_roll(self) -> bool:
         if self.current_group is None:

@@ -55,8 +55,11 @@ for one frame per row and `streamIndex=0` for the first audio stream. Keep sourc
 A run groups equal-sized windows from one payload and stream at a fixed stride.
 For example, 16,000-sample windows with stride 8,000 overlap by half.
 Payload reuse is local to each file and requires the same source reader/FileIO identity and
-`(uri, offset, length)`. With audio and video columns, a video change alone does not split a recording.
-Video packs can still roll independently. See the
+`(uri, offset, length)`.
+
+With audio and video columns, the parent file waits for all payloads active at the row or size
+limit to change before rolling. A payload that starts during this wait can span two files
+and be stored twice. Media files can also roll independently. See the
 [file format specification](../concepts/spec/fileformat#audio) for encodings and row mapping.
 
 ## Read Samples

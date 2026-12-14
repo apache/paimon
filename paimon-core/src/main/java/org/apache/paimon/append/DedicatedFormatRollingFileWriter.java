@@ -54,7 +54,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -116,6 +115,7 @@ public class DedicatedFormatRollingFileWriter
     private final long targetFileSize;
     private final long targetFileRowNum;
     private final int[] mediaFieldIndexes;
+    private final boolean mixedMedia;
 
     // State management
     private final List<FileWriterAbortExecutor> closedWriters;
@@ -129,8 +129,7 @@ public class DedicatedFormatRollingFileWriter
             vectorStoreWriter;
     private long recordCount = 0;
     private long currentFileRecordCount = 0;
-    private @Nullable List<BlobDescriptor> currentMediaGroup;
-    private boolean pendingGroupAwareRoll;
+    private @Nullable List<BlobDescriptor> pendingMediaGroup;
     private boolean closed = false;
 
     public DedicatedFormatRollingFileWriter(
@@ -160,6 +159,10 @@ public class DedicatedFormatRollingFileWriter
         this.targetFileSize = targetFileSize;
         this.targetFileRowNum = targetFileRowNum;
         this.mediaFieldIndexes = mediaFieldIndexes(writeSchema, context);
+        this.mixedMedia =
+                context != null
+                        && context.audioFrameFields().stream().anyMatch(writeSchema::containsField)
+                        && context.videoFrameFields().stream().anyMatch(writeSchema::containsField);
         this.results = new ArrayList<>();
         this.closedWriters = new ArrayList<>();
 
@@ -354,7 +357,7 @@ public class DedicatedFormatRollingFileWriter
     public void write(InternalRow row) throws IOException {
         try {
             List<BlobDescriptor> nextMediaGroup = mediaPayloadDescriptors(row);
-            if (pendingGroupAwareRoll && !Objects.equals(currentMediaGroup, nextMediaGroup)) {
+            if (pendingMediaGroup != null && !continuesPendingGroup(nextMediaGroup)) {
                 closeCurrentWriter();
             }
             if (writerFactory != null && currentWriter == null) {
@@ -377,13 +380,12 @@ public class DedicatedFormatRollingFileWriter
             }
             recordCount++;
             currentFileRecordCount++;
-            currentMediaGroup = nextMediaGroup;
 
-            if (rollingFile()) {
+            if (pendingMediaGroup == null && rollingFile()) {
                 if (nextMediaGroup == null) {
                     closeCurrentWriter();
                 } else {
-                    pendingGroupAwareRoll = true;
+                    pendingMediaGroup = nextMediaGroup;
                 }
             }
         } catch (Throwable e) {
@@ -494,8 +496,7 @@ public class DedicatedFormatRollingFileWriter
         // Reset current writer
         currentWriter = null;
         currentFileRecordCount = 0;
-        currentMediaGroup = null;
-        pendingGroupAwareRoll = false;
+        pendingMediaGroup = null;
     }
 
     private static int[] mediaFieldIndexes(RowType writeSchema, @Nullable BlobFileContext context) {
@@ -514,28 +515,39 @@ public class DedicatedFormatRollingFileWriter
         if (mediaFieldIndexes.length == 0) {
             return null;
         }
-        // Video packs roll independently. Keep the parent group together while the
-        // recording is unchanged, falling back to the video group on audio-less rows.
         List<BlobDescriptor> descriptors = new ArrayList<>(mediaFieldIndexes.length);
-        boolean hasAudio = false;
         boolean hasMedia = false;
         for (int index : mediaFieldIndexes) {
             Blob blob = row.isNullAt(index) ? null : row.getBlob(index);
             AudioFrameDescriptor audio = blob == null ? null : AudioFrameDescriptor.fromBlob(blob);
-            BlobDescriptor descriptor = null;
-            if (audio != null) {
-                if (!hasAudio) {
-                    Collections.fill(descriptors, null);
-                    hasAudio = true;
-                }
-                descriptor = audio.payloadDescriptor();
-            } else if (!hasAudio && blob != null) {
-                descriptor = VideoFrameDescriptor.payloadDescriptor(blob);
-            }
+            BlobDescriptor descriptor =
+                    blob == null
+                            ? null
+                            : audio != null
+                                    ? audio.payloadDescriptor()
+                                    : VideoFrameDescriptor.payloadDescriptor(blob);
             descriptors.add(descriptor);
             hasMedia |= descriptor != null;
         }
         return hasMedia ? descriptors : null;
+    }
+
+    private boolean continuesPendingGroup(@Nullable List<BlobDescriptor> next) {
+        if (!mixedMedia || next == null) {
+            return pendingMediaGroup.equals(next);
+        }
+        // Only payloads active at the roll threshold may defer it. Staggered changes
+        // must not keep the parent file open indefinitely.
+        boolean shared = false;
+        for (int i = 0; i < next.size(); i++) {
+            BlobDescriptor payload = pendingMediaGroup.get(i);
+            if (payload != null && payload.equals(next.get(i))) {
+                shared = true;
+            } else {
+                pendingMediaGroup.set(i, null);
+            }
+        }
+        return shared;
     }
 
     /** Closes the main writer and returns its metadata. */

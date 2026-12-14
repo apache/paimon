@@ -1686,6 +1686,46 @@ public class BlobTableTest extends TableTestBase {
                 .isInstanceOf(UnsupportedOperationException.class);
     }
 
+    @Test
+    public void testStaggeredMediaRolling() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("audio", DataTypes.BLOB())
+                        .column("video", DataTypes.BLOB())
+                        .option(CoreOptions.TARGET_FILE_ROW_NUM.key(), "1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.AUDIO_FRAME_FIELD.key(), "audio")
+                        .option(CoreOptions.VIDEO_FRAME_FIELD.key(), "video")
+                        .build();
+        catalog.createTable(identifier(), schema, true);
+        java.nio.file.Path source = tempPath.resolve("media");
+        java.nio.file.Files.write(source, new byte[4]);
+        String uri = new Path(source.toUri()).toString();
+        UriReader reader = UriReader.fromFile(LocalFileIO.create());
+        // Audio changes on row 1, video on row 2. The new audio must not extend the first group.
+        List<InternalRow> rows = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            rows.add(
+                    GenericRow.of(
+                            i,
+                            Blob.fromDescriptor(
+                                    reader, new AudioFrameDescriptor(uri, i == 0 ? 0 : 1, 1, i)),
+                            Blob.fromDescriptor(
+                                    reader, new VideoFrameDescriptor(uri, 2 + i / 2, 1, i % 2))));
+        }
+        FileStoreTable table = getTableDefault();
+        writeRows(table, rows);
+        assertThat(
+                        table.store().newScan().plan().files().stream()
+                                .map(org.apache.paimon.manifest.ManifestEntry::file)
+                                .filter(file -> file.fileName().endsWith(".video"))
+                                .map(DataFileMeta::rowCount)
+                                .collect(Collectors.toList()))
+                .isEqualTo(Arrays.asList(2L, 2L));
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testAudioRollingAndCompaction(boolean withVideo) throws Exception {

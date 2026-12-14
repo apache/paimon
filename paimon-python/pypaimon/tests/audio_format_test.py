@@ -245,19 +245,17 @@ def test_source_identity_is_preserved_in_pack_and_decode(tmp_path):
         assert len(AudioFileMeta(stream, target.stat().st_size).lengths) == 2
 
 
-@pytest.mark.parametrize('with_video', [False, True])
-def test_audio_table_round_trip_projection_filter_and_native_fallback(tmp_path, with_video):
+@pytest.mark.parametrize('audio_frames, video_frames', [(16, 0), (16, 4), (4, 16)])
+def test_audio_table_round_trip_projection_filter_and_native_fallback(tmp_path, audio_frames, video_frames):
     sf = pytest.importorskip('soundfile')
-    source = tmp_path / 'source.wav'
-    samples = np.arange(64, dtype='float32').reshape(32, 2) / 64
-    sf.write(str(source), samples, 48000, subtype='FLOAT')
+    samples = np.arange(32, dtype='float32').reshape(16, 2) / 64
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('db', False)
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'audio', AtomicType('BLOB'))]
     options = {'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
                'audio-frame-field': 'audio', 'target-file-row-num': '1', 'blob.target-file-size': '1 b',
                'write.native.enabled': 'true', 'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'}
-    if with_video:
+    if video_frames:
         fields.append(DataField(2, 'video', AtomicType('BLOB')))
         options['video-frame-field'] = 'video'
     catalog.create_table('db.t', Schema(fields=fields, options=options), False)
@@ -266,12 +264,15 @@ def test_audio_table_round_trip_projection_filter_and_native_fallback(tmp_path, 
     write, commit = builder.new_write(), builder.new_commit()
     try:
         for i in range(16):
-            values = [i, frame(table.file_io, source, i)]
-            if with_video:
-                path = tmp_path / f'video-{i // 4}.mp4'
-                if i % 4 == 0:
+            if i % audio_frames == 0:
+                source = tmp_path / f'audio-{i // audio_frames}.wav'
+                sf.write(str(source), samples[i:i + audio_frames], 48000, subtype='FLOAT')
+            values = [i, frame(table.file_io, source, i % audio_frames)]
+            if video_frames:
+                path = tmp_path / f'video-{i // video_frames}.mp4'
+                if i % video_frames == 0:
                     path.write_bytes(b'video')
-                video = VideoFrameDescriptor(path.as_uri(), 0, 5, i % 4)
+                video = VideoFrameDescriptor(path.as_uri(), 0, 5, i % video_frames)
                 values.append(Blob.from_descriptor(UriReader.from_file(table.file_io), video))
             write.write_row(GenericRow(values, table.fields))
         commit.commit(write.prepare_commit())
@@ -288,10 +289,13 @@ def test_audio_table_round_trip_projection_filter_and_native_fallback(tmp_path, 
         np.testing.assert_array_equal(waveform, samples[row['id']:row['id'] + 1])
         assert rate == 48000
     packs = list((tmp_path / 'warehouse').rglob('*.audio'))
-    assert len(packs) == 1
-    with packs[0].open('rb') as stream:
-        meta = AudioFileMeta(stream, packs[0].stat().st_size)
-        assert meta.row_count == 16 and len(meta.lengths) == 1
+    assert len(packs) == 16 // audio_frames
+    for pack in packs:
+        with pack.open('rb') as stream:
+            meta = AudioFileMeta(stream, pack.stat().st_size)
+            assert meta.row_count == audio_frames and len(meta.lengths) == 1
+    if video_frames:
+        assert len(list((tmp_path / 'warehouse').rglob('*.video'))) == 16 // video_frames
 
 
 @pytest.mark.parametrize('overrides', [
