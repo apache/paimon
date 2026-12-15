@@ -20,6 +20,7 @@ package org.apache.paimon;
 
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.index.IndexFileHandler;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.manifest.IndexManifestFile;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestList;
@@ -121,6 +122,8 @@ public interface FileStore<T> {
             boolean caseSensitive);
 
     List<TagCallback> createTagCallbacks(FileStoreTable table);
+
+    void setFileFormatMetadataCache(FileReadCache cache);
 
     void setManifestCache(SegmentsCache<Path> manifestCache);
 

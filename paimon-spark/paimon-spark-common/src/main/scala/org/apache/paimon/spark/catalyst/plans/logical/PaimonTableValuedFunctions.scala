@@ -28,12 +28,13 @@ import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.table.{DataTable, FileStoreTable, FullTextSearchTable, HybridSearchTable, InnerTable, VectorSearchTable}
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil.InconsistentTagBucketException
 
+import org.apache.spark.SPARK_VERSION
 import org.apache.spark.sql.PaimonUtils.{createDataset, normalizeExprs, toAttributes, translateFilterV2}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistryBase, MultiInstanceRelation}
 import org.apache.spark.sql.catalyst.analysis.TableFunctionRegistry.TableFunctionBuilder
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, CreateArray, CreateMap, CreateNamedStruct, Expression, ExpressionInfo, ExprId, Literal, OuterReference, Unevaluable}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, CreateArray, CreateMap, CreateNamedStruct, Expression, ExpressionInfo, ExprId, Literal, OuterReference, RuntimeReplaceable, Unevaluable}
 import org.apache.spark.sql.catalyst.plans.{Inner, JoinType}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project, Statistics, UnaryNode}
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
@@ -666,6 +667,17 @@ case class VectorSearchQuery(override val args: Seq[Expression])
 
   private[logical] def createVectorSearch(search: VectorSearchArgs): VectorSearch = {
     val VectorSearchArgs(columnName, query, limit, options, distanceRange) = search
+
+    def evaluateArray(name: String): ArrayData = {
+      require(
+        query.deterministic && query.find(_.isInstanceOf[Unevaluable]).isEmpty,
+        s"$name must be a deterministic expression that Spark can evaluate during analysis."
+      )
+      val values = query.eval().asInstanceOf[ArrayData]
+      require(values != null, s"$name cannot be null")
+      values
+    }
+
     query.dataType match {
       case ArrayType(ArrayType(elementType, _), _)
           if elementType == FloatType || elementType == DoubleType =>
@@ -673,12 +685,7 @@ case class VectorSearchQuery(override val args: Seq[Expression])
           throw new UnsupportedOperationException(
             "vector_search distance bounds require a single query vector.")
         }
-        require(
-          query.deterministic && !query.exists(_.isInstanceOf[Unevaluable]),
-          "Query matrix must be a deterministic expression that Spark can evaluate during analysis."
-        )
-        val rows = query.eval().asInstanceOf[ArrayData]
-        require(rows != null, "Query matrix cannot be null")
+        val rows = evaluateArray("Query matrix")
         val vectors = Array.tabulate(rows.numElements()) {
           i =>
             require(!rows.isNullAt(i), "Query vectors cannot be null")
@@ -687,9 +694,19 @@ case class VectorSearchQuery(override val args: Seq[Expression])
         VectorSearch.multiVector(vectors, limit, columnName, options.asJava)
       case ArrayType(_: ArrayType, _) =>
         throw new IllegalArgumentException("A query matrix requires FLOAT or DOUBLE coordinates.")
-      case _ =>
-        new VectorSearch(extractQueryVector(query), limit, columnName, options.asJava)
+      case ArrayType(elementType, _) if elementType == FloatType || elementType == DoubleType =>
+        // Spark 3 cannot evaluate RuntimeReplaceable expressions before optimization.
+        require(
+          SPARK_VERSION >= "4.0" || query.find(_.isInstanceOf[RuntimeReplaceable]).isEmpty,
+          "Query vector contains an expression that Spark cannot evaluate during analysis."
+        )
+        val vector = readQueryVector(evaluateArray("Query vector"), elementType)
+        require(vector.nonEmpty, "Query vector cannot be empty")
+        require(vector.forall(java.lang.Float.isFinite), "Query vector coordinates must be finite.")
+        new VectorSearch(vector, limit, columnName, options.asJava)
           .withDistanceRange(distanceRange.orNull)
+      case _ =>
+        throw new IllegalArgumentException("A query vector requires FLOAT or DOUBLE coordinates.")
     }
   }
 

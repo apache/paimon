@@ -43,6 +43,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.types.DataType;
@@ -140,6 +141,51 @@ public class BlobFileFormatTest {
             assertThat(stream.readCount).isEqualTo(readCount);
             assertThat(stream.seekCount).isEqualTo(seekCount);
             assertThat(iterator.skip()).isFalse();
+        }
+    }
+
+    @Test
+    public void testCachedIndexIsIndependentOfSelectionAndPayload() throws IOException {
+        BlobFileFormat format = new BlobFileFormat(true, BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE);
+        RowType rowType = RowType.of(DataTypes.BLOB());
+        try (PositionOutputStream out = fileIO.newOutputStream(file, false)) {
+            FormatWriter writer = format.createWriterFactory(rowType).create(out, null);
+            writer.addElement(GenericRow.of(new BlobData("first".getBytes())));
+            writer.addElement(GenericRow.of(new BlobData("second".getBytes())));
+            writer.close();
+        }
+
+        TrackingLocalFileIO tracking = new TrackingLocalFileIO();
+        FileReadCache cache = new FileReadCache(4096);
+        FormatReaderFactory factory = format.createReaderFactory(null, rowType, null);
+        for (int position : new int[] {1, 0}) {
+            RoaringBitmap32 selection = new RoaringBitmap32();
+            selection.add(position);
+            FormatReaderContext context =
+                    new FormatReaderContext(
+                            tracking, file, tracking.getFileSize(file), selection, null, cache);
+            tracking.lastInputStream = null;
+            try (FileRecordReader<InternalRow> reader = factory.createReader(context)) {
+                FileRecordIterator<InternalRow> batch = reader.readBatch();
+                assertThat(batch.next().getBlob(0)).isInstanceOf(BlobRef.class);
+                assertThat(batch.returnedPosition()).isEqualTo(position);
+                assertThat(batch.next()).isNull();
+                assertThat(tracking.lastInputStream == null).isEqualTo(position == 0);
+            }
+        }
+
+        // Inline mode can reuse the same index but still needs to fetch the selected payload.
+        tracking.lastInputStream = null;
+        FormatReaderFactory inline =
+                new BlobFileFormat(false, BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE)
+                        .createReaderFactory(null, rowType, null);
+        try (FileRecordReader<InternalRow> reader =
+                inline.createReader(
+                        new FormatReaderContext(
+                                tracking, file, tracking.getFileSize(file), null, null, cache))) {
+            assertThat(tracking.lastInputStream).isNull();
+            assertThat(reader.readBatch().next().getBlob(0).toData()).isEqualTo("first".getBytes());
+            assertThat(tracking.lastInputStream.readCount).isEqualTo("first".getBytes().length);
         }
     }
 
