@@ -138,9 +138,11 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final Map<Integer, FieldsComparator> deleteGroupComparators;
     private final boolean[] nullables;
     private final boolean[] isSequenceField;
-    // ordering fields and protected fields of each sequence group
+    // ordering fields and nullable protected fields of each sequence group
     private final int[][] groupSequenceFields;
     private final int[][] groupProtectedFields;
+    // NOT NULL fields of skipped sequence groups that keep the value of the first record
+    private final List<Integer> keptNotNullFields = new ArrayList<>();
 
     private InternalRow currentKey;
     private long latestSequenceNumber;
@@ -194,7 +196,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                                     .collect(Collectors.toList());
                     List<Integer> protectedFields =
                             groups.computeIfAbsent(sequenceFields, k -> new ArrayList<>());
-                    if (!isSequenceField[w.fieldIndex]) {
+                    if (!isSequenceField[w.fieldIndex] && nullables[w.fieldIndex]) {
                         protectedFields.add(w.fieldIndex);
                     }
                 });
@@ -214,6 +216,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         this.currentDeleteRow = false;
         this.meetInsert = false;
         this.notNullColumnFilled = false;
+        this.keptNotNullFields.clear();
         this.row = new GenericRow(getters.length);
         this.latestSequenceNumber = 0;
         fieldAggregators.forEach(w -> w.getValue().reset());
@@ -223,6 +226,13 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     public void add(KeyValue kv) {
         // refresh key object to avoid reference overwritten
         currentKey = kv.key();
+        if (!keptNotNullFields.isEmpty()) {
+            // the first record is not the only one, so merge as if it had skipped these fields
+            for (int field : keptNotNullFields) {
+                row.setField(field, null);
+            }
+            keptNotNullFields.clear();
+        }
         if (kv.valueKind().isRetract()) {
 
             if (!notNullColumnFilled) {
@@ -325,6 +335,12 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
                 if (isEmptySequenceGroup(kv, seqComparator, isProcessedSequenceField)) {
                     // skip null sequence group
+                    if (!notNullColumnFilled && !nullables[i]) {
+                        // The result of a single record can't leave a NOT NULL field null, so it
+                        // keeps the value, which the null sequence skips in later merges.
+                        row.setField(i, getters[i].getFieldOrNull(kv.value()));
+                        keptNotNullFields.add(i);
+                    }
                     continue;
                 }
 

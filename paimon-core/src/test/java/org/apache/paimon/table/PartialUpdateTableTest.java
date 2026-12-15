@@ -180,6 +180,40 @@ public class PartialUpdateTableTest {
         }
     }
 
+    @Test
+    public void testNullSequenceGroupWithNotNullField() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("a", DataTypes.INT().notNull())
+                        .column("ts", DataTypes.INT())
+                        .column("d", DataTypes.INT())
+                        .primaryKey("k")
+                        .option("bucket", "1")
+                        .option("merge-engine", "partial-update")
+                        .option("fields.ts.sequence-group", "a")
+                        .build();
+        Identifier id = Identifier.create("my_db", "null_sequence_group_not_null");
+        catalog.createTable(id, schema, false);
+        Table table = catalog.getTable(id);
+
+        StreamWriteBuilder writer = table.newStreamWriteBuilder();
+        try (StreamTableWrite write = writer.newWrite();
+                StreamTableCommit commit = writer.newCommit()) {
+            write.withIOManager(new IOManagerImpl(tempDir.toString()));
+            write.write(GenericRow.of(1, 50, 10, 6));
+            commit.commit(0, write.prepareCommit(true, 0));
+
+            // 'a' can't be null, so the written record keeps it and the null sequence skips it
+            write.write(GenericRow.of(1, 10, null, 7));
+            write.write(GenericRow.of(2, 10, null, 7));
+            commit.commit(1, write.prepareCommit(true, 1));
+            assertThat(readRows(table))
+                    .containsExactlyInAnyOrder(
+                            GenericRow.of(1, 50, 10, 7), GenericRow.of(2, 10, null, 7));
+        }
+    }
+
     private static List<GenericRow> readRows(Table table) throws Exception {
         ReadBuilder read = table.newReadBuilder();
         List<GenericRow> result = new ArrayList<>();

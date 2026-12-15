@@ -142,6 +142,46 @@ public class PartialUpdateMergeFunctionTest {
         assertThat(wrapper.getResult()).isSameAs(nullSequence);
     }
 
+    @Test
+    public void testSequenceGroupNullWithNotNullField() {
+        Options options = new Options();
+        options.set("fields.f3.sequence-group", "f1,f2");
+        options.set("fields.f1.aggregate-function", "sum");
+        RowType rowType =
+                RowType.of(
+                        DataTypes.INT(),
+                        DataTypes.INT().notNull(),
+                        DataTypes.INT(),
+                        DataTypes.INT(),
+                        DataTypes.INT());
+        MergeFunctionFactory<KeyValue> factory =
+                PartialUpdateMergeFunction.factory(options, rowType, ImmutableList.of("f0"));
+        ReducerMergeFunctionWrapper inputWrapper =
+                new ReducerMergeFunctionWrapper(factory.create(), true);
+
+        // only the nullable field of the skipped group is cleared, f1 keeps its value
+        inputWrapper.reset();
+        inputWrapper.add(
+                new KeyValue()
+                        .replace(GenericRow.of(1), 0, RowKind.INSERT, row(1, 10, 9, null, 7)));
+        assertThat(inputWrapper.getResult().value()).isEqualTo(row(1, 10, null, null, 7));
+
+        // nothing to clear
+        KeyValue notNullOnly =
+                new KeyValue()
+                        .replace(GenericRow.of(1), 1, RowKind.INSERT, row(1, 10, null, null, 7));
+        inputWrapper.reset();
+        inputWrapper.add(notNullOnly);
+        assertThat(inputWrapper.getResult()).isSameAs(notNullOnly);
+
+        // the kept value is not merged with the next records
+        MergeFunction<KeyValue> func = factory.create();
+        func.reset();
+        add(func, 1, 10, 9, null, 7);
+        add(func, 1, 20, 8, 5, 8);
+        validate(func, 1, 20, 8, 5, 8);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testSequenceGroupSortOrder(boolean explicitAscendingOrder) {
