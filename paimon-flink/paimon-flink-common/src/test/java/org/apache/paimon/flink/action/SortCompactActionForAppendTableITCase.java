@@ -31,6 +31,7 @@ import org.apache.paimon.operation.AppendOnlyFileStoreScan;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -395,10 +396,19 @@ public class SortCompactActionForAppendTableITCase extends ActionITCaseBase {
         sortCompactAction.run();
     }
 
-    @Test
-    public void testConcurrentAppendToSamePartitionFailsInsteadOfLosingData() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testConcurrentAppendToSamePartitionFailsInsteadOfLosingData(boolean strictMode)
+            throws Exception {
         prepareData(10, 1);
-        SortCompactAction action = createAction("order", "size", Collections.singletonList("f1"));
+        // Strict mode is forced for sort compact, so the table setting does not matter.
+        SortCompactAction action =
+                createAction(
+                        "order",
+                        "size",
+                        Collections.singletonList("f1"),
+                        Lists.newArrayList(
+                                "--table_conf", "commit.strict-mode.enabled=" + strictMode));
         // Plan the job, which pins the snapshot to read.
         action.build();
 
@@ -415,6 +425,41 @@ public class SortCompactActionForAppendTableITCase extends ActionITCaseBase {
         Assertions.assertThat(getTable().latestSnapshot().get().id())
                 .isEqualTo(snapshotBeforeCompact);
         Assertions.assertThat(getData(tableName)).hasSize(2 * 10 * 10 + 2 * 2);
+    }
+
+    @Test
+    public void testSortCompactAfterColumnReorder() throws Exception {
+        catalog.createDatabase(database, true);
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .option("bucket", "-1")
+                        .build(),
+                false);
+        for (int i = 1; i <= 2; i++) {
+            BatchWriteBuilder builder = getTable().newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite();
+                    BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(i, i * 10));
+                commit.commit(write.prepareCommit());
+            }
+        }
+        // Move b to the first position without writing a new snapshot.
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.updateColumnPosition(SchemaChange.Move.first("b")),
+                false);
+
+        createAction("order", "size", Collections.singletonList("a")).run();
+
+        List<String> rows = new ArrayList<>();
+        for (InternalRow row : getData(tableName)) {
+            rows.add(row.getInt(0) + "," + row.getInt(1));
+        }
+        // Rows are (b, a) in the current schema.
+        Assertions.assertThat(rows).containsExactlyInAnyOrder("10,1", "20,2");
     }
 
     @ParameterizedTest

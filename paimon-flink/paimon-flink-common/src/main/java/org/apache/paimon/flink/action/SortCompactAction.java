@@ -109,25 +109,25 @@ public class SortCompactAction extends CompactAction {
         // If someone appends to these partitions while the job is running, the appended files are
         // not in the sorted data and would be silently dropped. So pin the read to one snapshot
         // and use strict mode to fail the commit instead. An empty table counts as snapshot 0.
+        // Strict mode is forced because the check is skipped when it is disabled.
+        // copyWithoutTimeTravel keeps the current schema, which the sorter and sink use too.
         Snapshot readSnapshot = readSnapshot(fileStoreTable);
-        FileStoreTable sourceTable = fileStoreTable;
-        if (readSnapshot != null) {
-            Map<String, String> pinRead = new HashMap<>();
-            for (ConfigOption<?> option : TIME_TRAVEL_OPTIONS) {
-                pinRead.put(option.key(), null);
-            }
-            pinRead.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(readSnapshot.id()));
-            sourceTable = fileStoreTable.copy(pinRead);
+        Map<String, String> pinOptions = new HashMap<>();
+        for (ConfigOption<?> option : TIME_TRAVEL_OPTIONS) {
+            pinOptions.put(option.key(), null);
         }
-        fileStoreTable =
-                fileStoreTable.copy(
-                        Collections.singletonMap(
-                                CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
-                                String.valueOf(readSnapshot == null ? 0 : readSnapshot.id())));
+        if (readSnapshot != null) {
+            pinOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(readSnapshot.id()));
+        }
+        pinOptions.put(
+                CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                String.valueOf(readSnapshot == null ? 0 : readSnapshot.id()));
+        pinOptions.put(CoreOptions.COMMIT_STRICT_MODE_ENABLED.key(), "true");
+        fileStoreTable = fileStoreTable.copyWithoutTimeTravel(pinOptions);
 
         Map<String, String> tableConfig = fileStoreTable.options();
         FlinkSourceBuilder sourceBuilder =
-                new FlinkSourceBuilder(sourceTable)
+                new FlinkSourceBuilder(fileStoreTable)
                         .sourceName(
                                 ObjectIdentifier.of(
                                                 catalogName,
