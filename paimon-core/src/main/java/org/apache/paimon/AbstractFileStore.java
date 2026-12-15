@@ -29,6 +29,7 @@ import org.apache.paimon.iceberg.IcebergCommitCallback;
 import org.apache.paimon.iceberg.IcebergOptions;
 import org.apache.paimon.iceberg.IcebergPreCommitValidation;
 import org.apache.paimon.index.IndexFileHandler;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.manifest.IndexManifestFile;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestList;
@@ -109,6 +110,7 @@ abstract class AbstractFileStore<T> implements FileStore<T> {
     protected final RowType partitionType;
     protected final CatalogEnvironment catalogEnvironment;
 
+    @Nullable protected FileReadCache fileFormatMetadataCache;
     @Nullable private SegmentsCache<Path> readManifestCache;
     @Nullable private SegmentsCache<Path> manifestSidecarCache;
     @Nullable private Cache<Path, Snapshot> snapshotCache;
@@ -582,6 +584,11 @@ abstract class AbstractFileStore<T> implements FileStore<T> {
     @Override
     public ServiceManager newServiceManager() {
         return new ServiceManager(fileIO, options.path());
+    }
+
+    @Override
+    public void setFileFormatMetadataCache(FileReadCache cache) {
+        this.fileFormatMetadataCache = cache;
     }
 
     @Override

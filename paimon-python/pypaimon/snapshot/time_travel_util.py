@@ -32,7 +32,33 @@ SCAN_KEYS = [
     CoreOptions.SCAN_WATERMARK.key(),
     CoreOptions.SCAN_TIMESTAMP.key(),
     CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
+    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
+    CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
 ]
+
+
+def resolve_creation_timestamp_snapshot(snapshot_manager, creation_time_millis):
+    """Resolve the first retained snapshot committed at or after the timestamp.
+
+    Expiration can leave gaps in snapshot IDs, so ``previous + 1`` may already
+    be gone. Use the next retained snapshot instead of silently widening the
+    read to the head. ``None`` means every retained snapshot is older, so the
+    caller keeps the latest snapshot and filters files by creation time.
+    """
+    previous_snapshot_id = snapshot_manager.earlier_than_time_mills(creation_time_millis)
+    if previous_snapshot_id is None:
+        return None
+    starting_snapshot = snapshot_manager.get_snapshot_by_id(previous_snapshot_id + 1)
+    if starting_snapshot is not None:
+        return starting_snapshot
+    latest_snapshot = snapshot_manager.get_latest_snapshot()
+    if latest_snapshot is None:
+        return None
+    for snapshot_id in range(previous_snapshot_id + 2, latest_snapshot.id + 1):
+        starting_snapshot = snapshot_manager.get_snapshot_by_id(snapshot_id)
+        if starting_snapshot is not None:
+            return starting_snapshot
+    return None
 
 
 def _parse_timestamp_to_millis(timestamp_str: str) -> int:
@@ -92,6 +118,11 @@ class TimeTravelUtil:
         - scan.timestamp-millis: Travel to the latest snapshot <= the given timestamp (ms)
         - scan.timestamp: Travel by timestamp string (e.g. '2023-12-01 12:00:00')
         - scan.watermark: Travel to the first snapshot with watermark >= the given value
+        - scan.file-creation-time-millis: The latest snapshot; the scanner keeps
+          only files created at or after the given time
+        - scan.creation-time-millis: The first retained snapshot committed at or
+          after the given time; falls back to the latest snapshot with the
+          file creation-time filter
 
         Args:
             options: The options containing time travel parameters
@@ -188,5 +219,22 @@ class TimeTravelUtil:
                     f"No snapshot found with watermark greater than or equal to {watermark}."
                 )
             return snapshot
+        elif key == CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key():
+            if snapshot_manager is None:
+                raise ValueError(
+                    "snapshot_manager is required to resolve scan.file-creation-time-millis"
+                )
+            # The scanner itself filters manifest entries by file creation time.
+            return snapshot_manager.get_latest_snapshot()
+        elif key == CoreOptions.SCAN_CREATION_TIME_MILLIS.key():
+            if snapshot_manager is None:
+                raise ValueError(
+                    "snapshot_manager is required to resolve scan.creation-time-millis"
+                )
+            creation_time_millis = int(core_options.scan_creation_time_millis())
+            snapshot = resolve_creation_timestamp_snapshot(
+                snapshot_manager, creation_time_millis)
+            return snapshot if snapshot is not None \
+                else snapshot_manager.get_latest_snapshot()
         else:
             raise ValueError(f"Unsupported time travel mode: {key}")

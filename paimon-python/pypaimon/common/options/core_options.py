@@ -843,6 +843,21 @@ class CoreOptions:
         )
     )
 
+    REST_COMMIT_LOCK_ENABLED: ConfigOption[bool] = (
+        ConfigOptions.key("rest.commit.lock-enabled")
+        .boolean_type()
+        .default_value(False)
+        .with_description("Whether the REST catalog supports commit leases for this table.")
+    )
+
+    REST_COMMIT_RETRY_ACQUIRE_LOCK: ConfigOption[bool] = (
+        ConfigOptions.key("rest.commit.retry-acquire-lock")
+        .boolean_type()
+        .default_value(False)
+        .with_description("Acquire a REST commit lease on publication retries. Requires "
+                          "rest.commit.lock-enabled on the table. The first attempt is optimistic.")
+    )
+
     COMMIT_MAX_RETRIES: ConfigOption[int] = (
         ConfigOptions.key("commit.max-retries")
         .int_type()
@@ -1673,6 +1688,12 @@ class CoreOptions:
     def scan_watermark(self, default=None):
         return self.options.get(CoreOptions.SCAN_WATERMARK, default)
 
+    def scan_file_creation_time_millis(self, default=None):
+        return self.options.get(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS, default)
+
+    def scan_creation_time_millis(self, default=None):
+        return self.options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS, default)
+
     def source_split_target_size(self, default=None):
         return self.options.get(CoreOptions.SOURCE_SPLIT_TARGET_SIZE, default).get_bytes()
 
@@ -1831,6 +1852,12 @@ class CoreOptions:
 
     def snapshot_ignore_empty_commit(self) -> bool:
         return self.options.get(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
+
+    def rest_commit_retry_acquire_lock(self) -> bool:
+        return self.options.get(CoreOptions.REST_COMMIT_RETRY_ACQUIRE_LOCK)
+
+    def rest_commit_lock_enabled(self) -> bool:
+        return self.options.get(CoreOptions.REST_COMMIT_LOCK_ENABLED)
 
     def commit_max_retries(self) -> int:
         return self.options.get(CoreOptions.COMMIT_MAX_RETRIES)

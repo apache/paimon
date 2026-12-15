@@ -1127,6 +1127,62 @@ public class IcebergCompatibilityTest {
     }
 
     @Test
+    public void testIcebergOnlyRetainsLatestSnapshot() throws Exception {
+        RowType rowType = RowType.of(new DataType[] {DataTypes.INT()}, new String[] {"k"});
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN.key(), "1");
+        options.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MAX.key(), "1");
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType, Collections.emptyList(), Collections.emptyList(), -1, options);
+
+        String user = UUID.randomUUID().toString();
+        try (TableWriteImpl<?> write = table.newWrite(user);
+                TableCommitImpl commit = table.newCommit(user)) {
+            write.write(GenericRow.of(1));
+            commit.commit(1, write.prepareCommit(false, 1));
+            table.createTag("first", 1);
+            IcebergMetadata first =
+                    IcebergMetadata.fromPath(
+                            table.fileIO(),
+                            new Path(table.location(), "metadata/v1.metadata.json"));
+            write.write(GenericRow.of(2));
+            commit.commit(2, write.prepareCommit(false, 2));
+
+            IcebergMetadata second =
+                    IcebergMetadata.fromPath(
+                            table.fileIO(),
+                            new Path(table.location(), "metadata/v2.metadata.json"));
+            assertThat(second.snapshots())
+                    .extracting(IcebergSnapshot::snapshotId)
+                    .containsExactly(2L);
+            assertThat(second.refs()).doesNotContainKey("first");
+            assertThat(table.fileIO().exists(new Path(first.currentSnapshot().manifestList())))
+                    .isFalse();
+            assertThat(getIcebergResult()).containsExactlyInAnyOrder("Record(1)", "Record(2)");
+
+            write.write(GenericRow.of(3));
+            commit.commit(3, write.prepareCommit(false, 3));
+
+            IcebergMetadata third =
+                    IcebergMetadata.fromPath(
+                            table.fileIO(),
+                            new Path(table.location(), "metadata/v3.metadata.json"));
+            assertThat(third.snapshots())
+                    .extracting(IcebergSnapshot::snapshotId)
+                    .containsExactly(3L);
+            assertThat(third.refs()).doesNotContainKey("first");
+            assertThat(table.fileIO().exists(new Path(first.currentSnapshot().manifestList())))
+                    .isFalse();
+            assertThat(table.fileIO().exists(new Path(second.currentSnapshot().manifestList())))
+                    .isFalse();
+            assertThat(getIcebergTable().snapshot(1L)).isNull();
+            assertThat(getIcebergResult())
+                    .containsExactlyInAnyOrder("Record(1)", "Record(2)", "Record(3)");
+        }
+    }
+
+    @Test
     public void testIcebergSnapshotExpire() throws Exception {
         RowType rowType =
                 RowType.of(
@@ -1948,6 +2004,63 @@ public class IcebergCompatibilityTest {
 
         write.close();
         commit.close();
+    }
+
+    @Test
+    public void testUnsupportedFormatVersionReportsVersion() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        -1,
+                        Collections.singletonMap(IcebergOptions.FORMAT_VERSION.key(), "1"));
+
+        assertThatThrownBy(() -> new IcebergCommitCallback(table, UUID.randomUUID().toString()))
+                .hasMessage(
+                        "Unsupported iceberg format version! Only version 2 or version 3 is valid, "
+                                + "but current version is 1");
+    }
+
+    @Test
+    public void testDowngradingFormatVersionReportsBothVersions() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        -1,
+                        Collections.singletonMap(IcebergOptions.FORMAT_VERSION.key(), "3"));
+
+        String commitUser = UUID.randomUUID().toString();
+        TableWriteImpl<?> write = table.newWrite(commitUser);
+        TableCommitImpl commit = table.newCommit(commitUser);
+        write.write(GenericRow.of(1, 10));
+        commit.commit(1, write.prepareCommit(false, 1));
+        write.close();
+        commit.close();
+
+        FileStoreTable downgraded =
+                table.copy(Collections.singletonMap(IcebergOptions.FORMAT_VERSION.key(), "2"));
+        TableWriteImpl<?> downgradedWrite = downgraded.newWrite(commitUser);
+        TableCommitImpl downgradedCommit = downgraded.newCommit(commitUser);
+        downgradedWrite.write(GenericRow.of(2, 20));
+        assertThatThrownBy(
+                        () -> downgradedCommit.commit(2, downgradedWrite.prepareCommit(false, 2)))
+                .hasStackTraceContaining(
+                        "format version in base metadata is 3, "
+                                + "and it's bigger than the current format version 2");
+        downgradedWrite.close();
+        try {
+            downgradedCommit.close();
+        } catch (Exception ignored) {
+        }
     }
 
     @ParameterizedTest

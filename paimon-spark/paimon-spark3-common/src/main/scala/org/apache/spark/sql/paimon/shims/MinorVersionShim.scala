@@ -21,6 +21,7 @@ package org.apache.spark.sql.paimon.shims
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationRef, LogicalPlan, MergeAction, MergeIntoTable}
 import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, Distribution}
+import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 
@@ -69,4 +70,6 @@ object MinorVersionShim {
       requiredNumPartitions: Option[Int]): Distribution = {
     ClusteredDistribution(expressions, requiredNumPartitions = requiredNumPartitions)
   }
+
+  def columnStatsOptimizerRule(): Option[Rule[LogicalPlan]] = None
 }

@@ -27,13 +27,16 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.VectoredReadable;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.ResultEntry;
+import org.apache.paimon.globalindex.UnionGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
@@ -47,6 +50,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -62,12 +66,20 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -650,28 +662,249 @@ public class FMGlobalIndexTest {
     }
 
     @Test
-    public void testZeroReadCacheDeclinesLocate() throws Exception {
+    public void testConcurrentQueriesShareReadsWithinOneReader() throws Exception {
+        Options options = new Options();
+        options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 2);
+        options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
+        indexer = new FMGlobalIndexer(dataField, options);
+        List<GlobalIndexIOMeta> files =
+                writeData(Arrays.asList(str("banana"), null, str("cabana")), 0);
+        AtomicInteger reads = new AtomicInteger();
+        fileReader =
+                meta -> new CountingVectoredInput(fileIO.newInputStream(meta.filePath()), reads);
+
+        ExecutorService workers = Executors.newFixedThreadPool(8);
+        List<Integer> counts = new ArrayList<>();
+        try {
+            for (int queries : new int[] {1, 8}) {
+                indexer = new FMGlobalIndexer(dataField, options);
+                try (GlobalIndexReader reader = createReader(files, 3)) {
+                    CyclicBarrier start = new CyclicBarrier(queries);
+                    List<Future<Void>> tasks = new ArrayList<>();
+                    for (int i = 0; i < queries; i++) {
+                        tasks.add(
+                                workers.submit(
+                                        () -> {
+                                            start.await(10, TimeUnit.SECONDS);
+                                            assertRows(
+                                                    reader.visitContains(fieldRef, str("ana"))
+                                                            .join(),
+                                                    0L,
+                                                    2L);
+                                            assertRows(reader.visitIsNull(fieldRef).join(), 1L);
+                                            return null;
+                                        }));
+                    }
+                    for (Future<Void> task : tasks) {
+                        task.get(15, TimeUnit.SECONDS);
+                    }
+                    counts.add(reads.getAndSet(0));
+                    assertRows(reader.visitContains(fieldRef, str("ana")).join(), 0L, 2L);
+                    assertThat(reads).hasValue(0);
+                }
+                // A reader on the same indexer can reuse both the directory and the blocks.
+                try (GlobalIndexReader reopened = createReader(files, 3)) {
+                    assertRows(reopened.visitContains(fieldRef, str("ana")).join(), 0L, 2L);
+                    assertRows(reopened.visitIsNull(fieldRef).join(), 1L);
+                    assertThat(reads).hasValue(0);
+                }
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+        // A fresh indexer loads its own blocks once, regardless of query count.
+        assertThat(counts.get(0)).isPositive();
+        assertThat(counts.get(1)).isEqualTo(counts.get(0));
+    }
+
+    @Test
+    public void testCatalogSharesDirectoriesAndBlocksAcrossReaders() throws Exception {
+        List<GlobalIndexIOMeta> files =
+                writeData(Arrays.asList(str("banana"), null, str("anagram")), 0);
+        AtomicInteger opens = new AtomicInteger();
+        GlobalIndexFileReader counting =
+                meta -> {
+                    opens.incrementAndGet();
+                    return fileReader.getInputStream(meta);
+                };
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
+        for (int scan = 0; scan < 2; scan++) {
+            try (GlobalIndexReader reader =
+                    indexer.createReader(
+                            counting, files, 3, null, newDirectExecutorService(), cache)) {
+                assertRows(reader.visitContains(fieldRef, str("ana")).join(), 0L, 2L);
+                assertRows(reader.visitIsNull(fieldRef).join(), 1L);
+            }
+            // The two cold queries touch different blocks. Reopening must not read either.
+            assertThat(opens.getAndSet(0)).isEqualTo(scan == 0 ? 2 : 0);
+        }
+
+        GlobalIndexCache metadataOnly = new GlobalIndexCache(1 << 20, 0);
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        counting, files, 3, null, newDirectExecutorService(), metadataOnly)) {
+            assertThat(reader.visitContains(fieldRef, str("ana")).join()).isEmpty();
+            assertRows(reader.visitIsNull(fieldRef).join(), 1L);
+        }
+        assertThat(metadataOnly.metadata().retainedBytes()).isPositive();
+        assertThat(metadataOnly.content().retainedBytes()).isZero();
+    }
+
+    @Test
+    public void testCatalogReadersShareFileReadLimit() throws Exception {
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
+        CountDownLatch firstEight = new CountDownLatch(8);
+        CountDownLatch allNine = new CountDownLatch(9);
+        CountDownLatch release = new CountDownLatch(1);
+        GlobalIndexFileReader blocking =
+                meta -> {
+                    firstEight.countDown();
+                    allNine.countDown();
+                    try {
+                        if (!release.await(10, TimeUnit.SECONDS)) {
+                            throw new IOException("Timed out waiting to release FM reads");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException(e);
+                    }
+                    return fileReader.getInputStream(meta);
+                };
+        ExecutorService workers = Executors.newFixedThreadPool(9);
+        try {
+            List<GlobalIndexReader> readers = new ArrayList<>();
+            // Each row range has a separate file and reader, all from the same indexer.
+            for (int i = 0; i < 9; i++) {
+                List<GlobalIndexIOMeta> files = writeData(Collections.singletonList(null), 0);
+                readers.add(indexer.createReader(blocking, files, 1, null, workers, cache));
+            }
+            try (GlobalIndexReader union = new UnionGlobalIndexReader(readers)) {
+                CompletableFuture<Optional<GlobalIndexResult>> result = union.visitIsNull(fieldRef);
+                assertThat(firstEight.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(allNine.await(200, TimeUnit.MILLISECONDS)).isFalse();
+                release.countDown();
+                assertRows(result.get(5, TimeUnit.SECONDS), 0L);
+                assertThat(allNine.getCount()).isZero();
+            }
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 8192})
+    public void testUncacheableBlocksAllowConcurrentNullScans(int contentBytes) throws Exception {
+        indexer = new FMGlobalIndexer(dataField, new Options());
+        // The bitmap and rank prefixes take 8,068 bytes. Adding the key exceeds 8 KiB.
+        List<BinaryString> rows = new ArrayList<>(Collections.nCopies(64_000, str("")));
+        rows.set(0, null);
+        List<GlobalIndexIOMeta> files = writeData(rows, 0);
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, contentBytes);
+        try (GlobalIndexReader warm =
+                indexer.createReader(
+                        fileReader, files, rows.size(), null, newDirectExecutorService(), cache)) {
+            assertRows(warm.visitIsNull(fieldRef).join(), 0L);
+        }
+
+        // The readers share metadata and must be free to read the same null block independently.
+        CyclicBarrier opened = new CyclicBarrier(2);
+        GlobalIndexFileReader concurrent =
+                meta -> {
+                    try {
+                        opened.await(5, TimeUnit.SECONDS);
+                    } catch (Exception e) {
+                        throw new IOException("FM block reads were serialized", e);
+                    }
+                    return fileReader.getInputStream(meta);
+                };
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try (GlobalIndexReader first =
+                        indexer.createReader(concurrent, files, rows.size(), null, workers, cache);
+                GlobalIndexReader second =
+                        indexer.createReader(
+                                concurrent, files, rows.size(), null, workers, cache)) {
+            CompletableFuture<Optional<GlobalIndexResult>> a = first.visitIsNull(fieldRef);
+            CompletableFuture<Optional<GlobalIndexResult>> b = second.visitIsNull(fieldRef);
+            assertRows(a.get(10, TimeUnit.SECONDS), 0L);
+            assertRows(b.get(10, TimeUnit.SECONDS), 0L);
+            assertThat(cache.content().retainedBytes()).isZero();
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testPageLocksAcrossIndependentDirectories() {
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(new Path(basePath, "fm.index"), 8, new byte[0]);
+        GlobalIndexCache cache = new GlobalIndexCache(0, 1 << 20);
+        FMIndexReadContext first = indexer.readContext(cache);
+        FMIndexReadContext second = indexer.readContext(cache);
+        FMIndexReadContext otherCatalog = indexer.readContext(new GlobalIndexCache(0, 1 << 20));
+        FMIndexFile.BlockInfo block = new FMIndexFile.BlockInfo(0, 4, 4, 0, 1);
+        Object lock = first.pageLock(file, block, int[].class);
+        assertThat(second.pageLock(file, new FMIndexFile.BlockInfo(0, 4, 4, 0, 1), int[].class))
+                .isSameAs(lock);
+        assertThat(second.pageLock(file, new FMIndexFile.BlockInfo(4, 4, 4, 0, 2), int[].class))
+                .isNotSameAs(lock);
+        assertThat(otherCatalog.pageLock(file, block, int[].class)).isNotSameAs(lock);
+    }
+
+    @Test
+    public void testLocateHintsReleaseEvictedBlocks() {
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(new Path(basePath, "fm.index"), 8, new byte[0]);
+        long oneBlock = FileReadCache.Key.overhead(file.filePath()) + 4;
+        FMIndexReadContext context = indexer.readContext(new GlobalIndexCache(0, oneBlock));
+        FMIndexReadContext.LocateBlocks hits = context.new LocateBlocks(file);
+        FMIndexFile.BlockInfo first = new FMIndexFile.BlockInfo(0, 4, 4, 0, 1);
+        FMIndexFile.BlockInfo second = new FMIndexFile.BlockInfo(4, 4, 4, 0, 2);
+        int[] values = {1};
+        context.put(file, first, int[].class, values, 4);
+        assertThat(hits.get(first, int[].class)).isSameAs(values);
+        context.put(file, second, int[].class, new int[] {2}, 4);
+        assertThat(hits.get(first, int[].class)).isNull();
+        context.put(file, first, int[].class, new int[] {1}, 4);
+        assertThat(hits.get(first, int[].class)).isNotSameAs(values).containsExactly(1);
+    }
+
+    @Test
+    public void testContentBudgetControlsLocate() throws Exception {
         Options options = new Options();
         options.set(FMGlobalIndexOptions.PARTITION_ROW_COUNT, 10);
         options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 1024);
         options.set(FMGlobalIndexOptions.COMPRESSION, "none");
-        options.set(FMGlobalIndexOptions.READ_CACHE_SIZE, MemorySize.ofBytes(0));
         options.set(FMGlobalIndexOptions.LOCATE_COST_RATIO, 1d);
         indexer = new FMGlobalIndexer(dataField, options);
         String value = String.join("", Collections.nCopies(3_000, "x")) + "unique-needle";
         List<GlobalIndexIOMeta> files = writeData(Collections.singletonList(str(value)), 0);
 
+        GlobalIndexCache local = indexer.readContext(null).cache;
+        assertThat(local.metadata().maxBytes())
+                .isEqualTo(CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE.defaultValue().getBytes());
+        assertThat(local.content().maxBytes())
+                .isEqualTo(CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE.defaultValue().getBytes());
         try (GlobalIndexReader reader = createReader(files, 1)) {
-            assertThat(reader.visitContains(fieldRef, str("unique-needle")).join()).isEmpty();
+            assertRows(reader.visitContains(fieldRef, str("unique-needle")).join(), 0L);
         }
+
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 0);
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        fileReader, files, 1, null, newDirectExecutorService(), cache)) {
+            assertThat(reader.visitContains(fieldRef, str("unique-needle")).join()).isEmpty();
+            assertRows(reader.visitIsNotNull(fieldRef).join(), 0L);
+        }
+        assertThat(cache.metadata().retainedBytes()).isPositive();
+        assertThat(cache.content().retainedBytes()).isZero();
     }
 
     @Test
-    public void testZeroReadCacheScansNullBitmapOncePerBlock() throws Exception {
+    public void testZeroContentBudgetScansNullBitmapOncePerBlock() throws Exception {
         Options options = new Options();
         options.set(FMGlobalIndexOptions.PARTITION_ROW_COUNT, 1_000);
         options.set(FMGlobalIndexOptions.COMPRESSION, "none");
-        options.set(FMGlobalIndexOptions.READ_CACHE_SIZE, MemorySize.ofBytes(0));
         indexer = new FMGlobalIndexer(dataField, options);
         List<BinaryString> values = new ArrayList<>();
         for (int row = 0; row < 1_000; row++) {
@@ -684,7 +917,15 @@ public class FMGlobalIndexTest {
                 meta ->
                         new CountingVectoredInput(
                                 fileIO.newInputStream(meta.filePath()), preadCalls);
-        try (GlobalIndexReader reader = createReader(files, values.size())) {
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 0);
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        fileReader,
+                        files,
+                        values.size(),
+                        null,
+                        newDirectExecutorService(),
+                        cache)) {
             assertRows(
                     reader.visitIsNull(fieldRef).join(),
                     java.util.stream.LongStream.range(0, values.size())
@@ -827,6 +1068,10 @@ public class FMGlobalIndexTest {
                 writeData(Arrays.asList(str("needle-0"), str("other-1")), 0).get(0);
         GlobalIndexIOMeta second =
                 writeData(Arrays.asList(str("needle-2"), str("other-3")), 2).get(0);
+        // Even a cache hit must compare the new manifest with the cached container layout.
+        try (GlobalIndexReader reader = createReader(Arrays.asList(first, second), 4)) {
+            assertRows(reader.visitIsNotNull(fieldRef).join(), 0L, 1L, 2L, 3L);
+        }
         List<GlobalIndexIOMeta> swapped =
                 Arrays.asList(
                         new GlobalIndexIOMeta(
@@ -870,15 +1115,15 @@ public class FMGlobalIndexTest {
     }
 
     @Test
-    public void testDemandPagingDoesNotOutgrowReadCache() throws Exception {
+    public void testDemandPagingDoesNotOutgrowContentBudget() throws Exception {
         Options options = new Options();
         options.set(FMGlobalIndexOptions.PARTITION_SIZE, MemorySize.ofMebiBytes(1));
         options.set(FMGlobalIndexOptions.SA_SAMPLE_RATE, 32);
         options.set(FMGlobalIndexOptions.COMPRESSION, "none");
-        options.set(FMGlobalIndexOptions.READ_CACHE_SIZE, MemorySize.ofKibiBytes(64));
         options.set(FMGlobalIndexOptions.DEMAND_PAGE_SIZE, MemorySize.ofKibiBytes(512));
         indexer = new FMGlobalIndexer(dataField, options);
-        byte[] value = new byte[FMIndexFile.QUAD_BLOCK_VALUES * 3 + 137];
+        // Two full sample blocks take exactly 64 KiB before accounting for their cache keys.
+        byte[] value = new byte[FMIndexFile.QUAD_BLOCK_VALUES * 4 + 137];
         new Random(817_331).nextBytes(value);
         byte[] needle = Arrays.copyOfRange(value, 177_777, 177_905);
         List<GlobalIndexIOMeta> files =
@@ -891,10 +1136,13 @@ public class FMGlobalIndexTest {
                                 fileIO.newInputStream(meta.filePath()),
                                 new AtomicInteger(),
                                 maximumPread);
-        try (GlobalIndexReader reader = createReader(files, 1)) {
+        GlobalIndexCache cache = new GlobalIndexCache(0, MemorySize.ofKibiBytes(64).getBytes());
+        try (GlobalIndexReader reader =
+                indexer.createReader(
+                        fileReader, files, 1, null, newDirectExecutorService(), cache)) {
             assertRows(reader.visitContains(fieldRef, BinaryString.fromBytes(needle)).join(), 0L);
         }
-        assertThat(maximumPread.get()).isLessThanOrEqualTo(MemorySize.ofKibiBytes(64).getBytes());
+        assertThat(maximumPread.get()).isLessThan(cache.content().maxBytes());
     }
 
     private List<GlobalIndexIOMeta> writeData(List<BinaryString> values, long firstRowId)

@@ -25,9 +25,11 @@ import org.apache.paimon.spark.{PaimonBatch, PaimonInputPartition, PaimonNumSpli
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.spark.schema.PaimonMetadataColumn._
 import org.apache.paimon.spark.util.{OptionUtils, SplitUtils}
-import org.apache.paimon.table.{SpecialFields, Table}
+import org.apache.paimon.stats
+import org.apache.paimon.table.{FileStoreTable, SpecialFields, Table}
 import org.apache.paimon.table.BlobDescriptorReadUtils
-import org.apache.paimon.table.source.{ReadBuilder, Split}
+import org.apache.paimon.table.source.{DataSplit, ReadBuilder, Split}
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.TypeUtils
 
@@ -35,6 +37,8 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Batch, Scan, Statistics, SupportsReportStatistics}
 import org.apache.spark.sql.types.StructType
+
+import java.util.Optional
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ListBuffer
@@ -59,8 +63,18 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   def pushedVariantExtractions: Map[Seq[String], Seq[VariantExtractionInfo]] = Map.empty
   def pushedMapSelectedKeys: Map[String, Seq[String]] = Map.empty
 
-  // Runtime push down
-  val pushedRuntimePartitionFilters: ListBuffer[PartitionPredicate] = ListBuffer.empty
+  // Runtime push down: appended under the scan's monitor, read as a snapshot.
+  private val runtimePartitionFilters: ListBuffer[PartitionPredicate] = ListBuffer.empty
+
+  /** Snapshot of the accumulated runtime partition filters. */
+  def pushedRuntimePartitionFilters: Seq[PartitionPredicate] = synchronized {
+    runtimePartitionFilters.toList
+  }
+
+  protected def appendRuntimePartitionFilters(filters: Seq[PartitionPredicate]): Unit =
+    synchronized {
+      runtimePartitionFilters.appendAll(filters)
+    }
 
   // Input splits and partitions
   def inputSplits: Array[Split] = getInputSplits
@@ -131,10 +145,19 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     TypeUtils.withMissingFields(tableRowType, readTableRowType, partitionFields.asJava)
   }
 
-  lazy val readBuilder: ReadBuilder = {
+  private lazy val initialReadBuilder: ReadBuilder = buildReadBuilder(pushedPartitionFilters)
+
+  /**
+   * The scan's ReadBuilder; runtime filtering swaps in a rebuilt instance, so readers pairing it
+   * with inputPartitions must use batchInputPartitionsAndReadBuilder.
+   */
+  def readBuilder: ReadBuilder = initialReadBuilder
+
+  /** Builds a ReadBuilder; runtime filtering rebuilds one instead of mutating the previous. */
+  protected def buildReadBuilder(partitionFilters: Seq[PartitionPredicate]): ReadBuilder = {
     val _readBuilder = table.newReadBuilder().withReadType(readRowTypeWithPartitions)
-    if (pushedPartitionFilters.nonEmpty) {
-      _readBuilder.withPartitionFilter(PartitionPredicate.and(pushedPartitionFilters.asJava))
+    if (partitionFilters.nonEmpty) {
+      _readBuilder.withPartitionFilter(PartitionPredicate.and(partitionFilters.asJava))
     }
     if (pushedDataFilters.nonEmpty) {
       _readBuilder.withFilter(pushedDataFilters.asJava)
@@ -146,6 +169,11 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     pushedLimit.foreach(_readBuilder.withLimit)
     pushedTopN.foreach(_readBuilder.withTopN)
     _readBuilder.dropStats()
+  }
+
+  /** Partitions and ReadBuilder of the same filter generation, published together by toBatch. */
+  protected def batchInputPartitionsAndReadBuilder: (Seq[PaimonInputPartition], ReadBuilder) = {
+    (inputPartitions, readBuilder)
   }
 
   override def readSchema(): StructType = {
@@ -181,21 +209,44 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
         blobAsDescriptor)
     val uriReaderFactory =
       BlobDescriptorReadUtils.createUriReaderFactory(table, blobDescriptorFieldIndices)
+    val (batchPartitions, batchReadBuilder) = batchInputPartitionsAndReadBuilder
     PaimonBatch(
-      inputPartitions = inputPartitions,
-      readBuilder = readBuilder,
+      inputPartitions = batchPartitions,
+      readBuilder = batchReadBuilder,
       blobAsDescriptor = blobAsDescriptor,
       metadataColumns = metadataColumns,
       dataProjection = dataProjection
     )(uriReaderFactory = uriReaderFactory, blobDescriptorFieldIndices = blobDescriptorFieldIndices)
   }
 
+  protected def tableStatisticsWithFreshness(
+      splits: Array[Split]): (Optional[stats.Statistics], Boolean) = {
+    table match {
+      case fileStore: FileStoreTable =>
+        val snapshot = TimeTravelUtil.tryTravelOrLatest(fileStore)
+        val tableStats = fileStore.statistics(snapshot)
+        val splitSnapshotMismatch = snapshot != null && splits.exists {
+          case ds: DataSplit => ds.snapshotId() > 0L && ds.snapshotId() != snapshot.id()
+          case _ => false
+        }
+        val matches =
+          tableStats.isPresent && !splitSnapshotMismatch &&
+            PaimonStatistics.matchesSnapshot(fileStore, snapshot, tableStats.get)
+        (tableStats, matches)
+      case _ =>
+        (table.statistics(), true)
+    }
+  }
+
   def estimateStatistics: Statistics = {
+    val splits = inputSplits
+    val (tableStats, statsMatchSnapshot) = tableStatisticsWithFreshness(splits)
     PaimonStatistics(
-      inputSplits,
+      splits,
       SparkTypeUtils.toPaimonRowType(readSchema()),
       table.rowType(),
-      table.statistics())
+      tableStats,
+      statsMatchSnapshot = statsMatchSnapshot)
   }
 
   def readRowSizeRatio: Double = {

@@ -170,9 +170,18 @@ public class SparkCatalog extends SparkBaseCatalog
                 options.getBoolean(
                         DISABLE_CREATE_TABLE_IN_DEFAULT_DB.key(),
                         DISABLE_CREATE_TABLE_IN_DEFAULT_DB.defaultValue());
-        this.v1FunctionEnabled =
+        boolean v1FunctionRequested =
                 options.getBoolean(V1FUNCTION_ENABLED.key(), V1FUNCTION_ENABLED.defaultValue())
                         && DelegateCatalog.rootCatalog(catalog) instanceof RESTCatalog;
+        // The v1 function parser rewrite and registry rely on Spark 3.4+ APIs, so disable
+        // the feature on older Spark instead of failing catalog initialization.
+        this.v1FunctionEnabled =
+                v1FunctionRequested && sparkSession.version().compareTo("3.4") >= 0;
+        if (v1FunctionRequested && !v1FunctionEnabled) {
+            LOG.info(
+                    "Disable v1 function on Spark {}: it requires Spark 3.4+",
+                    sparkSession.version());
+        }
         if (v1FunctionEnabled) {
             this.v1FunctionRegistry = new PaimonV1FunctionRegistry(sparkSession);
         }
