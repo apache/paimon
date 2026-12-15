@@ -514,52 +514,52 @@ try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(plan)
 
 ### Distance Range Search (Java)
 
-Use `newPrimaryKeyVectorRangeRead` for a configured single-vector column. Each call searches one
-snapshot and identifies a row by partition, bucket, data file and position within that file.
-The result keeps the file and deletion-vector selections needed to read that snapshot after
-a concurrent commit.
+Use `newVectorRangeRead` on a configured single-vector column. The same Java API works on
+[Data Evolution tables](../multimodal-table/global-index/vector). On a primary-key table,
+`plan()` selects a snapshot and creates one task per partition and bucket. Each match keeps its
+data file and row position, so the reader can fetch the correct row after a concurrent commit.
 
 Pass one or more queries at execution time. All queries share the same range and filters.
-Without a limit, `searchBatch` delivers up to 4,096 matches for one query per callback in
-unspecified order. Process each chunk before returning to keep memory bounded.
+Without a limit, run `searchBatch` for each task. The callback receives the zero-based query
+index and up to 4,096 matches in unspecified order. Process each chunk before returning to
+keep memory bounded.
 
 ```java
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.reader.RecordReader;
-import org.apache.paimon.table.source.PrimaryKeyVectorRangeRead;
-import org.apache.paimon.table.source.PrimaryKeyVectorResult;
+import org.apache.paimon.table.source.VectorRangeRead;
 import org.apache.paimon.types.RowType;
 
 import java.util.Collections;
-import java.util.List;
 
 float[][] queries = {{1, 0, 0}, {0, 1, 0}};
 VectorDistanceRange range = VectorDistanceRange.closed(0.05, 0.2);
 RowType projection = table.rowType().project(Collections.singletonList("id"));
-PrimaryKeyVectorRangeRead read = table.newVectorSearchBuilder()
+VectorRangeRead read = table.newVectorSearchBuilder()
         .withVectorColumn("embedding")
-        .newPrimaryKeyVectorRangeRead(range);
+        .newVectorRangeRead(range);
 
-read.searchBatch(queries, (queryIndex, chunk) -> {
-    try (RecordReader<InternalRow> rows = read.createReader(chunk, projection)) {
-        rows.forEachRemaining(row -> System.out.println(queryIndex + " " + row.getLong(0)));
-    }
-});
+for (VectorRangeRead.Task task : read.plan()) {
+    read.searchBatch(task, queries, (queryIndex, chunk) -> {
+        try (RecordReader<InternalRow> rows = read.createBatchReader(task, chunk, projection)) {
+            rows.forEachRemaining(row -> System.out.println(queryIndex + " " + row.getLong(0)));
+        }
+    });
+}
 ```
 
 Set a positive limit to keep the best K matches **within** the range across all files, buckets
 and partitions. For squared distances 0, 1, 4 and 9, the best two in `[1, 9]` are 1 and 4.
+`searchTopK` searches all tasks locally. This example reads the rows for the first query.
 
 ```java
-PrimaryKeyVectorRangeRead limited = table.newVectorSearchBuilder()
+VectorRangeRead limited = table.newVectorSearchBuilder()
         .withVectorColumn("embedding")
         .withLimit(2)
-        .newPrimaryKeyVectorRangeRead(range);
-List<PrimaryKeyVectorResult> results = limited.searchTopK(queries);
-PrimaryKeyVectorResult first = results.get(0);
-first.positions().forEach(hit -> System.out.println(hit.score()));
-try (RecordReader<InternalRow> rows = limited.createReader(first, projection)) {
+        .newVectorRangeRead(range);
+VectorRangeRead.TopKResult topK = limited.searchTopK(queries);
+try (RecordReader<InternalRow> rows = limited.createTopKReader(topK, 0, projection)) {
     rows.forEachRemaining(row -> System.out.println(row.getLong(0)));
 }
 ```
@@ -572,6 +572,9 @@ try (RecordReader<InternalRow> rows = limited.createReader(first, projection)) {
   float score. [Data Evolution](../multimodal-table/global-index/vector) ranks by decreasing
   score and breaks ties by global row ID. Both readers return rows in unspecified order.
   Use `ScoreRecordIterator.returnedScore()` after each `next()` to get the current row's score.
+  For physical positions, each primary-key chunk and each entry in `topK.results()` is a
+  `PrimaryKeyScoredResult` with a `positions()` method. The three-argument callback that supplies
+  global row IDs is specific to Data Evolution.
 - Partition and scalar filters and deletion vectors apply before the limit. The default
   `detail` mode also checks eligible compacted files without an active index. Use
   `withOption("vector-index.search-mode", "fast")` to search only indexed files.

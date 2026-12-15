@@ -37,12 +37,14 @@ import org.apache.paimon.table.ExpireSnapshotsImpl;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.source.BucketVectorSearchSplit;
+import org.apache.paimon.table.source.PrimaryKeyScoredResult;
 import org.apache.paimon.table.source.PrimaryKeySearchPosition;
-import org.apache.paimon.table.source.PrimaryKeyVectorRangeRead;
-import org.apache.paimon.table.source.PrimaryKeyVectorResult;
+import org.apache.paimon.table.source.VectorRangeRead;
 import org.apache.paimon.table.source.VectorSearchBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.TraceableFileIO;
 
 import org.junit.jupiter.api.Test;
@@ -104,13 +106,13 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
         return table.newVectorSearchBuilder().withVectorColumn("embedding");
     }
 
-    private static PrimaryKeyVectorResult top(
+    private static PrimaryKeyScoredResult matches(VectorRangeRead.TopKResult result, int query) {
+        return (PrimaryKeyScoredResult) result.results().get(query);
+    }
+
+    private static PrimaryKeyScoredResult top(
             FileStoreTable table, VectorDistanceRange range, float[][] query) throws IOException {
-        return search(table)
-                .withLimit(10)
-                .newPrimaryKeyVectorRangeRead(range)
-                .searchTopK(query)
-                .get(0);
+        return matches(search(table).withLimit(10).newVectorRangeRead(range).searchTopK(query), 0);
     }
 
     private static List<BucketVectorSearchSplit> buckets(FileStoreTable table) {
@@ -119,13 +121,22 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
                 .collect(Collectors.toList());
     }
 
+    private static RowType projection(FileStoreTable table) {
+        return table.rowType().project(Collections.singletonList("id"));
+    }
+
     private static Map<Integer, Float> rows(
-            FileStoreTable table, PrimaryKeyVectorRangeRead read, PrimaryKeyVectorResult result)
+            FileStoreTable table,
+            VectorRangeRead read,
+            VectorRangeRead.TopKResult result,
+            int query)
             throws IOException {
+        return rows(read.createTopKReader(result, query, projection(table)));
+    }
+
+    private static Map<Integer, Float> rows(RecordReader<InternalRow> input) throws IOException {
         Map<Integer, Float> scores = new HashMap<>();
-        try (RecordReader<InternalRow> reader =
-                read.createReader(
-                        result, table.rowType().project(Collections.singletonList("id")))) {
+        try (RecordReader<InternalRow> reader = input) {
             RecordReader.RecordIterator<InternalRow> batch;
             while ((batch = reader.readBatch()) != null) {
                 try {
@@ -146,6 +157,85 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
         return scores;
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void sharedRangeReadersForBothTableTypes(boolean primaryKey) throws Exception {
+        FileStoreTable table =
+                create(
+                        primaryKey
+                                ? schema("ivf-flat", "l2", 2).build()
+                                : Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                                        .option("bucket", "-1")
+                                        .option("data-evolution.enabled", "true")
+                                        .option("row-tracking.enabled", "true")
+                                        .build());
+        write(table, ioManager, row(0, 0, 0), row(1, 1, 0), row(2, 2, 0), row(3, 3, 0));
+
+        float[][] queries = {{0, 0}, {3, 0}};
+        VectorDistanceRange range = closed(1, 4);
+        VectorRangeRead read = search(table).newVectorRangeRead(range);
+        VectorRangeRead worker = InstantiationUtil.clone(read);
+        List<Map<Integer, Float>> streamed = Arrays.asList(new HashMap<>(), new HashMap<>());
+        for (VectorRangeRead.Task task : read.plan()) {
+            worker.searchBatch(
+                    task,
+                    queries,
+                    (query, chunk) -> {
+                        RecordReader<InternalRow> reader =
+                                worker.createBatchReader(task, chunk, projection(table));
+                        streamed.get(query).putAll(rows(reader));
+                    });
+        }
+        assertThat(streamed.get(0)).hasSize(2).containsEntry(1, 0.5F).containsEntry(2, 0.2F);
+        assertThat(streamed.get(1)).hasSize(2).containsEntry(2, 0.5F).containsEntry(1, 0.2F);
+
+        VectorRangeRead limited = search(table).withLimit(1).newVectorRangeRead(range);
+        VectorRangeRead.TopKResult result = limited.searchTopK(queries);
+        assertThat(rows(table, limited, result, 0)).containsOnlyKeys(1).containsEntry(1, 0.5F);
+        assertThat(rows(table, limited, result, 1)).containsOnlyKeys(2).containsEntry(2, 0.5F);
+    }
+
+    @Test
+    void preplannedTopKSearchesOnlySelectedBucketsAtThePlannedSnapshot() throws Exception {
+        FileStoreTable table =
+                create(
+                        schema("ivf-flat", "l2", 2)
+                                .column("pt", DataTypes.INT())
+                                .partitionKeys("pt")
+                                .primaryKey("pt", "id")
+                                .build());
+        write(
+                table,
+                ioManager,
+                GenericRow.of(1, vector(1, 0), 0),
+                GenericRow.of(2, vector(2, 0), 1));
+        VectorRangeRead read = search(table).withLimit(2).newVectorRangeRead(closed(1, 4));
+        List<VectorRangeRead.Task> tasks = read.plan();
+        assertThat(tasks).hasSize(2);
+        long snapshot = table.latestSnapshot().get().id();
+        write(table, ioManager, GenericRow.of(1, vector(9, 0), 0));
+
+        List<Integer> ids = new ArrayList<>();
+        for (VectorRangeRead.Task task : tasks) {
+            VectorRangeRead.Task copy = InstantiationUtil.clone(task);
+            assertThat(copy.snapshot().id()).isEqualTo(snapshot);
+            VectorRangeRead.TopKResult result =
+                    read.searchTopK(Collections.singletonList(copy), ORIGIN);
+            assertThat(result.snapshot().id()).isEqualTo(snapshot);
+            Map<Integer, Float> selected = rows(table, read, result, 0);
+            assertThat(selected).hasSize(1);
+            ids.addAll(selected.keySet());
+        }
+        assertThat(ids).containsExactlyInAnyOrder(1, 2);
+        assertThat(rows(table, read, read.searchTopK(ORIGIN), 0)).containsOnlyKeys(2);
+        List<VectorRangeRead.Task> mixed = Arrays.asList(tasks.get(0), read.plan().get(0));
+        assertThatThrownBy(() -> read.searchTopK(mixed, ORIGIN))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("same snapshot");
+    }
+
     @Test
     void rangeBeforeTopKAndReadAtSearchSnapshot() throws Exception {
         FileStoreTable table = create(schema("ivf-flat", "l2", 2).build());
@@ -157,35 +247,33 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
                 row(2, 2, 0),
                 row(3, 3, 0),
                 GenericRow.of(4, null));
-        PrimaryKeyVectorRangeRead read =
-                search(table).withLimit(2).newPrimaryKeyVectorRangeRead(closed(1, 9));
-        List<PrimaryKeyVectorResult> results =
+        VectorRangeRead read = search(table).withLimit(2).newVectorRangeRead(closed(1, 9));
+        VectorRangeRead.TopKResult results =
                 read.searchTopK(new float[][] {{0, 0}, {3, 0}, {10, 0}});
-        assertThat(results).hasSize(3);
-        assertThat(results.get(0).positions())
+        assertThat(results.results()).hasSize(3);
+        assertThat(matches(results, 0).positions())
                 .extracting(PrimaryKeySearchPosition::score)
                 .containsExactly(0.5F, 0.2F);
-        assertThat(results.get(2).positions()).isEmpty();
-        assertThat(rows(table, read, results.get(2))).isEmpty();
+        assertThat(matches(results, 2).positions()).isEmpty();
+        assertThat(rows(table, read, results, 2)).isEmpty();
         VectorDistanceRange betweenFloats =
                 closed(Math.nextUp(1.0), Math.nextDown((double) Math.nextUp(1F)));
         assertThat(top(table, betweenFloats, ORIGIN).positions()).isEmpty();
         assertThat(top(table, closed(1, 1), ORIGIN).positions()).hasSize(1);
-        long snapshot = results.get(0).snapshotId();
+        long snapshot = matches(results, 0).snapshotId();
         write(table, ioManager, GenericRow.ofKind(RowKind.DELETE, 1, vector(1, 0)), row(2, 6, 0));
-        assertThat(rows(table, read, results.get(0)))
+        assertThat(rows(table, read, results, 0))
                 .containsOnlyKeys(1, 2)
                 .containsEntry(1, 0.5F)
                 .containsEntry(2, 0.2F);
-        assertThat(rows(table, read, results.get(1))).containsEntry(2, 0.5F).containsEntry(1, 0.2F);
-        assertThat(rows(table, read, read.searchTopK(ORIGIN).get(0))).containsOnlyKeys(3);
-        PrimaryKeyVectorRangeRead historical =
+        assertThat(rows(table, read, results, 1)).containsEntry(2, 0.5F).containsEntry(1, 0.2F);
+        assertThat(rows(table, read, read.searchTopK(ORIGIN), 0)).containsOnlyKeys(3);
+        VectorRangeRead historical =
                 search(table)
                         .withOption("scan.snapshot-id", String.valueOf(snapshot))
                         .withLimit(1)
-                        .newPrimaryKeyVectorRangeRead(atLeast(1));
-        assertThat(rows(table, historical, historical.searchTopK(ORIGIN).get(0)))
-                .containsOnlyKeys(1);
+                        .newVectorRangeRead(atLeast(1));
+        assertThat(rows(table, historical, historical.searchTopK(ORIGIN), 0)).containsOnlyKeys(1);
     }
 
     @Test
@@ -216,15 +304,15 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
                 Arrays.asList(
                         predicates.equal(table.rowType().getFieldIndex("category"), 7),
                         predicates.isNull(table.rowType().getFieldIndex("extra")))) {
-            PrimaryKeyVectorRangeRead read =
+            VectorRangeRead read =
                     search(table)
                             .withOption("scan.snapshot-id", String.valueOf(snapshot))
                             .withFilter(filter)
                             .withLimit(3)
-                            .newPrimaryKeyVectorRangeRead(atMost(4));
-            PrimaryKeyVectorResult result = read.searchTopK(ORIGIN).get(0);
-            assertThat(result.snapshotId()).isEqualTo(snapshot);
-            assertThat(rows(table, read, result)).containsOnlyKeys(1, 2);
+                            .newVectorRangeRead(atMost(4));
+            VectorRangeRead.TopKResult result = read.searchTopK(ORIGIN);
+            assertThat(matches(result, 0).snapshotId()).isEqualTo(snapshot);
+            assertThat(rows(table, read, result, 0)).containsOnlyKeys(1, 2);
         }
     }
 
@@ -242,13 +330,13 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
         FileStoreTable tagged = (FileStoreTable) table.copy(tag);
         for (VectorSearchBuilder builder :
                 Arrays.asList(search(table).withOptions(tag), search(tagged))) {
-            PrimaryKeyVectorRangeRead read =
+            VectorRangeRead read =
                     builder.withOption("vector-index.search-mode", "fast")
                             .withLimit(2)
-                            .newPrimaryKeyVectorRangeRead(atMost(4));
-            PrimaryKeyVectorResult result = read.searchTopK(ORIGIN).get(0);
-            assertThat(result.snapshotId()).isEqualTo(snapshot);
-            assertThat(rows(table, read, result)).containsOnlyKeys(1, 2).containsEntry(1, 0.5F);
+                            .newVectorRangeRead(atMost(4));
+            VectorRangeRead.TopKResult result = read.searchTopK(ORIGIN);
+            assertThat(matches(result, 0).snapshotId()).isEqualTo(snapshot);
+            assertThat(rows(table, read, result, 0)).containsOnlyKeys(1, 2).containsEntry(1, 0.5F);
         }
     }
 
@@ -260,13 +348,15 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
         BucketVectorSearchSplit split = buckets(table).get(0);
         assertThat(split.payloadFiles()).hasSize(1);
         String payload = split.payloadFiles().get(0).fileName();
-        PrimaryKeyVectorRangeRead read =
+        VectorRangeRead read =
                 search(table)
                         .withOption("vector-index.search-mode", "fast")
-                        .newPrimaryKeyVectorRangeRead(atMost(100));
+                        .newVectorRangeRead(atMost(100));
+        VectorRangeRead.Task task = InstantiationUtil.clone(read.plan().get(0));
         List<SeekableInputStream> streams = new ArrayList<>();
         int[] counts = new int[2];
         read.searchBatch(
+                task,
                 new float[][] {{0, 0}, {1, 0}},
                 (query, hits) -> {
                     // A raw fallback cannot pass this assertion. Both queries must share the open
@@ -276,13 +366,15 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
                                     path -> path.getName().equals(payload));
                     assertThat(open).hasSize(1);
                     streams.add(open.get(0));
-                    counts[query] += rows(table, read, hits).size();
+                    counts[query] +=
+                            rows(read.createBatchReader(task, hits, projection(table))).size();
                 });
         assertThat(counts).containsExactly(4, 4);
         assertThat(streams).containsOnly(streams.get(0));
         assertThatThrownBy(
                         () ->
                                 read.searchBatch(
+                                        task,
                                         ORIGIN,
                                         (q, hits) -> {
                                             throw new IOException("stop");
@@ -297,9 +389,8 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
     void smallerDistanceWinsWhenScoresRoundToOne() throws Exception {
         FileStoreTable table = create(schema("ivf-flat", "l2", 2).build());
         write(table, ioManager, row(0, 0.0002F, 0), row(1, 0.0001F, 0), row(2, 0.0001F, 0));
-        PrimaryKeyVectorRangeRead read =
-                search(table).withLimit(1).newPrimaryKeyVectorRangeRead(atMost(1));
-        assertThat(rows(table, read, read.searchTopK(ORIGIN).get(0)))
+        VectorRangeRead read = search(table).withLimit(1).newVectorRangeRead(atMost(1));
+        assertThat(rows(table, read, read.searchTopK(ORIGIN), 0))
                 .containsOnlyKeys(1)
                 .containsEntry(1, 1F);
         assertThat(top(table, atMost(2E-8), ORIGIN).positions())
@@ -349,35 +440,43 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
 
         float[][] queries = {{0, 0}, {5, 0}};
         for (String mode : new String[] {"fast", "detail", "full"}) {
-            PrimaryKeyVectorRangeRead read =
+            VectorRangeRead read =
                     search(table)
                             .withOption("vector-index.search-mode", mode)
                             .withLimit(2)
-                            .newPrimaryKeyVectorRangeRead(closed(1, 25));
-            List<PrimaryKeyVectorResult> results = read.searchTopK(queries);
-            assertThat(rows(table, read, results.get(0)))
+                            .newVectorRangeRead(closed(1, 25));
+            VectorRangeRead.TopKResult results = read.searchTopK(queries);
+            assertThat(rows(table, read, results, 0))
                     .containsOnlyKeys("fast".equals(mode) ? 2 : 1, "fast".equals(mode) ? 3 : 2);
-            assertThat(rows(table, read, results.get(1)))
+            assertThat(rows(table, read, results, 1))
                     .containsOnlyKeys("fast".equals(mode) ? 2 : 4, 3);
         }
-        PrimaryKeyVectorRangeRead all = search(table).newPrimaryKeyVectorRangeRead(atLeast(0));
+        VectorRangeRead all = search(table).newVectorRangeRead(atLeast(0));
         List<Integer> ids = new ArrayList<>();
-        all.searchBatch(ORIGIN, (q, chunk) -> ids.addAll(rows(table, all, chunk).keySet()));
+        List<VectorRangeRead.Task> tasks = all.plan();
+        assertThat(tasks).hasSameSizeAs(splits);
+        for (VectorRangeRead.Task task : tasks) {
+            all.searchBatch(
+                    task,
+                    ORIGIN,
+                    (q, chunk) ->
+                            ids.addAll(
+                                    rows(all.createBatchReader(task, chunk, projection(table)))
+                                            .keySet()));
+        }
         assertThat(ids).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
         // Equal distances across partitions prefer the smaller partition before file order.
-        PrimaryKeyVectorRangeRead tie =
-                search(table).withLimit(1).newPrimaryKeyVectorRangeRead(closed(0.25, 0.25));
-        assertThat(rows(table, tie, tie.searchTopK(new float[][] {{1.5F, 0}}).get(0)))
+        VectorRangeRead tie = search(table).withLimit(1).newVectorRangeRead(closed(0.25, 0.25));
+        assertThat(rows(table, tie, tie.searchTopK(new float[][] {{1.5F, 0}}), 0))
                 .containsOnlyKeys(1);
         PredicateBuilder predicates = new PredicateBuilder(table.rowType());
-        PrimaryKeyVectorRangeRead filtered =
+        VectorRangeRead filtered =
                 search(table)
                         .withFilter(predicates.equal(2, 1))
                         .withFilter(predicates.greaterThan(0, 0))
                         .withLimit(2)
-                        .newPrimaryKeyVectorRangeRead(atLeast(0));
-        assertThat(rows(table, filtered, filtered.searchTopK(ORIGIN).get(0)))
-                .containsOnlyKeys(2, 3);
+                        .newVectorRangeRead(atLeast(0));
+        assertThat(rows(table, filtered, filtered.searchTopK(ORIGIN), 0)).containsOnlyKeys(2, 3);
     }
 
     @Test
@@ -405,13 +504,13 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
                 GenericRow.of(1002, vector(3000, 0), 1));
         assertThat(buckets(table).get(0).dataSplit().deletionFiles()).isPresent();
         PredicateBuilder predicates = new PredicateBuilder(table.rowType());
-        PrimaryKeyVectorRangeRead read =
+        VectorRangeRead read =
                 search(table)
                         .withFilter(predicates.equal(2, 1))
                         .withOption("vector-index.search-mode", "fast")
                         .withLimit(1)
-                        .newPrimaryKeyVectorRangeRead(atMost(2000000));
-        assertThat(rows(table, read, read.searchTopK(ORIGIN).get(0))).containsOnlyKeys(1003);
+                        .newVectorRangeRead(atMost(2000000));
+        assertThat(rows(table, read, read.searchTopK(ORIGIN), 0)).containsOnlyKeys(1003);
     }
 
     @Test
@@ -427,20 +526,26 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
         write(original, ioManager, row(data.length, 1, 0));
         compact(original, BinaryRow.EMPTY_ROW, 0, ioManager, true);
         FileStoreTable table = enableIndex();
-        PrimaryKeyVectorRangeRead read = search(table).newPrimaryKeyVectorRangeRead(closed(1, 1));
+        VectorRangeRead read = search(table).newVectorRangeRead(closed(1, 1));
         List<Integer> sizes = new ArrayList<>();
-        read.searchBatch(ORIGIN, (q, result) -> sizes.add(result.positions().size()));
+        read.searchBatch(
+                read.plan().get(0),
+                ORIGIN,
+                (q, result) -> sizes.add(((PrimaryKeyScoredResult) result).positions().size()));
         assertThat(sizes).containsExactly(BatchVectorRangeSearch.CHUNK_SIZE, 2);
         compact(table, BinaryRow.EMPTY_ROW, 0, ioManager, true);
         long snapshot = table.latestSnapshot().get().id();
         AtomicInteger chunks = new AtomicInteger();
         List<Integer> ids = new ArrayList<>();
+        VectorRangeRead.Task task = read.plan().get(0);
         read.searchBatch(
+                task,
                 ORIGIN,
                 (q, chunk) -> {
-                    assertThat(chunk.positions())
+                    PrimaryKeyScoredResult result = (PrimaryKeyScoredResult) chunk;
+                    assertThat(result.positions())
                             .hasSizeLessThanOrEqualTo(BatchVectorRangeSearch.CHUNK_SIZE);
-                    assertThat(chunk.snapshotId()).isEqualTo(snapshot);
+                    assertThat(result.snapshotId()).isEqualTo(snapshot);
                     if (chunks.getAndIncrement() == 0) {
                         CompletableFuture.runAsync(
                                         () -> {
@@ -456,7 +561,8 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
                                         })
                                 .join();
                     }
-                    ids.addAll(rows(table, read, chunk).keySet());
+                    ids.addAll(
+                            rows(read.createBatchReader(task, chunk, projection(table))).keySet());
                 });
         assertThat(chunks.get()).isGreaterThan(1);
         assertThat(ids).hasSize(data.length + 1).doesNotHaveDuplicates();
@@ -464,53 +570,86 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
     }
 
     @Test
+    void batchReadsRequirePositionsFromThePlannedSnapshot() throws Exception {
+        FileStoreTable table = create(schema("ivf-flat", "l2", 2).build());
+        write(table, ioManager, row(1, 1, 0));
+        VectorRangeRead read = search(table).newVectorRangeRead(atMost(1));
+        VectorRangeRead.Task original = read.plan().get(0);
+        write(table, ioManager, row(1, 3, 0));
+        VectorRangeRead.Task current = read.plan().get(0);
+        List<Integer> ids = new ArrayList<>();
+        read.searchBatch(
+                original,
+                ORIGIN,
+                (q, chunk) -> {
+                    assertThatThrownBy(
+                                    () -> read.createBatchReader(current, chunk, projection(table)))
+                            .isInstanceOf(IllegalArgumentException.class)
+                            .hasMessageContaining("same snapshot");
+                    ids.addAll(
+                            rows(read.createBatchReader(original, chunk, projection(table)))
+                                    .keySet());
+                });
+        assertThat(ids).containsExactly(1);
+    }
+
+    @Test
     void invalidQueriesAndUnsupportedOptionsFailEvenOnEmptyInput() throws Exception {
         FileStoreTable table = create(schema("ivf-flat", "l2", 2).build());
-        assertThatThrownBy(() -> search(table).withLimit(0).newPrimaryKeyVectorRangeRead(atMost(1)))
+        assertThatThrownBy(() -> search(table).withLimit(0).newVectorRangeRead(atMost(1)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("positive");
-        assertThatThrownBy(
-                        () ->
-                                search(table)
-                                        .withVector(ORIGIN[0])
-                                        .newPrimaryKeyVectorRangeRead(atMost(1)))
+        assertThatThrownBy(() -> search(table).withVector(ORIGIN[0]).newVectorRangeRead(atMost(1)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("searchBatch");
         assertThatThrownBy(
                         () ->
                                 search(table)
                                         .withOption("incremental-between", "1,2")
-                                        .newPrimaryKeyVectorRangeRead(atMost(1)))
+                                        .newVectorRangeRead(atMost(1)))
                 .isInstanceOf(IllegalArgumentException.class);
-        PrimaryKeyVectorRangeRead read =
-                search(table).withLimit(1).newPrimaryKeyVectorRangeRead(atMost(1));
+        VectorRangeRead read = search(table).withLimit(1).newVectorRangeRead(atMost(1));
         assertThatThrownBy(() -> read.searchTopK(new float[][] {}))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> read.searchTopK(new float[][] {{0, 0}, {0}}))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> read.searchTopK(new float[][] {{Float.NaN, 0}}))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> read.searchBatch(ORIGIN, (q, chunk) -> {}))
-                .isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(
-                        () ->
-                                search(table)
-                                        .newPrimaryKeyVectorRangeRead(atMost(1))
-                                        .searchTopK(ORIGIN))
+        assertThatThrownBy(() -> search(table).newVectorRangeRead(atMost(1)).searchTopK(ORIGIN))
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(
                         () ->
                                 search(table)
                                         .withOption("ivf.refine_factor", "2")
                                         .withLimit(1)
-                                        .newPrimaryKeyVectorRangeRead(atMost(1))
+                                        .newVectorRangeRead(atMost(1))
                                         .searchTopK(ORIGIN))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("reranking");
-        assertThat(read.searchTopK(ORIGIN).get(0).positions()).isEmpty();
+        VectorRangeRead.TopKResult empty = read.searchTopK(new float[][] {{0, 0}, {1, 0}});
+        assertThat(empty.snapshot()).isNull();
+        assertThat(empty.results()).hasSize(2);
+        assertThat(matches(empty, 0).positions()).isEmpty();
+        assertThat(rows(table, read, empty, 1)).isEmpty();
+        VectorRangeRead uncapped = search(table).newVectorRangeRead(atMost(1));
+        assertThat(uncapped.plan()).isEmpty();
+        write(table, ioManager, row(1, 1, 0));
+        VectorRangeRead.Task task = uncapped.plan().get(0);
+        assertThatThrownBy(() -> read.searchBatch(task, ORIGIN, (q, chunk) -> {}))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> uncapped.searchBatch(task, ORIGIN, (q, ids, scores) -> {}))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("global row IDs");
+    }
+
+    @Test
+    void requiresConfiguredPrimaryKeyVectorColumn() throws Exception {
+        Schema schema = schema("ivf-flat", "l2", 2).build();
+        schema.options().remove(INDEX);
+        FileStoreTable table = create(schema);
         assertThatThrownBy(() -> search(table).newVectorRangeRead(atMost(1)))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Data Evolution");
+                .hasMessageContaining("configured vector index");
     }
 
     private FileStoreTable enableIndex() throws Exception {
@@ -548,13 +687,12 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
         float[][] query = {{1, 0}};
         VectorSearchBuilder builder =
                 search(table).withOption("vector-index.search-mode", mode).withLimit(2);
-        PrimaryKeyVectorRangeRead exact = builder.newPrimaryKeyVectorRangeRead(closed(1, 1));
-        assertThat(rows(table, exact, exact.searchTopK(query).get(0)))
+        VectorRangeRead exact = builder.newVectorRangeRead(closed(1, 1));
+        assertThat(rows(table, exact, exact.searchTopK(query), 0))
                 .containsOnlyKeys(1)
                 .containsEntry(1, 0F);
-        PrimaryKeyVectorRangeRead below =
-                builder.newPrimaryKeyVectorRangeRead(atMost(Math.nextDown(1.0)));
-        assertThat(rows(table, below, below.searchTopK(query).get(0)))
+        VectorRangeRead below = builder.newVectorRangeRead(atMost(Math.nextDown(1.0)));
+        assertThat(rows(table, below, below.searchTopK(query), 0))
                 .containsOnlyKeys(2)
                 .containsEntry(2, 1F);
         assertThatThrownBy(() -> exact.searchTopK(new float[][] {{1E20F, 0}}))
@@ -587,15 +725,12 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
                 .allMatch(PrimaryKeyIndexSourcePolicy::shouldRead);
         float[][] queries = {query};
         assertThat(top(table, atLeast(-100), queries).positions()).hasSize(2);
-        assertThat(
-                        search(table)
-                                .withOption("vector-index.search-mode", "fast")
-                                .withLimit(2)
-                                .newPrimaryKeyVectorRangeRead(atLeast(-100))
-                                .searchTopK(queries)
-                                .get(0)
-                                .positions())
-                .isEmpty();
+        VectorRangeRead fast =
+                search(table)
+                        .withOption("vector-index.search-mode", "fast")
+                        .withLimit(2)
+                        .newVectorRangeRead(atLeast(-100));
+        assertThat(matches(fast.searchTopK(queries), 0).positions()).isEmpty();
         if ("cosine".equals(metric)) {
             assertThat(top(table, closed(bound, bound), queries).positions()).hasSize(1);
         } else if ("inner_product".equals(metric)) {
