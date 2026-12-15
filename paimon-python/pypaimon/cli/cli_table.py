@@ -153,6 +153,11 @@ def cmd_table_read(args):
     
         read = read_builder.new_read()
 
+        if getattr(args, 'format', 'table') == 'json':
+            rows = _read_json_rows(read, splits, limit, extra_where_columns)
+            print(json.dumps(_manifest_json_value(rows), ensure_ascii=False, allow_nan=False))
+            return
+
         # Read splits incrementally, stopping early when limit is reached
         if limit:
             import pandas as pd
@@ -174,17 +179,30 @@ def cmd_table_read(args):
         if extra_where_columns:
             df = df.drop(columns=extra_where_columns, errors='ignore')
 
-        output_format = getattr(args, 'format', 'table')
-        if output_format == 'json':
-            import json
-            print(json.dumps(df.to_dict(orient='records'), ensure_ascii=False))
-        else:
-            print(df.to_string(index=False))
+        print(df.to_string(index=False))
     except Exception as e:
         if snapshot_id is None:
             raise
         print(f"Error: Failed to query {target}: {e}", file=sys.stderr)
         sys.exit(1)
+
+
+def _read_json_rows(read, splits, limit, extra_where_columns):
+    """Read Arrow values directly so pandas cannot coerce nullable integers to floats."""
+    rows = []
+    groups = ([split] for split in splits) if limit and splits else [splits]
+    for group in groups:
+        if limit and len(rows) >= limit:
+            break
+        table = read.to_arrow(group)
+        if limit:
+            table = table.slice(0, limit - len(rows))
+        # Convert each split separately. Format tables can infer different types per file.
+        # PyArrow 6 supports column.to_pylist() but not Table.to_pylist().
+        columns = {name: column.to_pylist() for name, column in zip(table.column_names, table.columns)
+                   if name not in extra_where_columns}
+        rows.extend(dict(zip(columns, values)) for values in zip(*columns.values()))
+    return rows
 
 
 def cmd_table_explain(args):

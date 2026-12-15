@@ -2761,6 +2761,25 @@ class CliTableTest(unittest.TestCase):
                     self.assertIn('age', r)
                     self.assertIn('city', r)
 
+    def test_cli_table_read_json_typed_values(self):
+        identifier = 'test_db.orders_json'
+        amount_type = pa.decimal128(20, 2)
+        schema = pa.schema([('id', pa.int64()), ('ordered_on', pa.date32()), ('amount', amount_type)])
+        self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema), False)
+        self._append_table_row(identifier, id=9007199254740993, ordered_on=pa.scalar(date(2024, 1, 2)),
+                               amount=pa.scalar(Decimal('1234567890123456.70'), amount_type))
+        self._append_table_row(identifier, id=pa.scalar(None, pa.int64()), ordered_on=pa.scalar(None, pa.date32()),
+                               amount=pa.scalar(None, amount_type))
+
+        def read(*args):
+            return json.loads(self._run_table_command_success('read', identifier, '--format', 'json', *args))
+
+        order = {'id': 9007199254740993, 'ordered_on': '2024-01-02', 'amount': '1234567890123456.70'}
+        self.assertEqual([order], read('--snapshot-id', '1'))
+        self.assertCountEqual([order, {'id': None, 'ordered_on': None, 'amount': None}], read())
+        self.assertEqual([{'amount': order['amount']}], read('-s', 'amount', '-w', 'id IS NOT NULL', '-l', '1'))
+        self.assertEqual([], read('-s', 'amount', '-w', 'id = 0'))
+
     def test_cli_table_read_format_json_with_select(self):
         """Test table read with --format json and --select."""
         import json
