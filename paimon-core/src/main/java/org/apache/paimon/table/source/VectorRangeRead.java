@@ -31,6 +31,7 @@ import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.VectorSearchMetric;
 import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.Predicate;
@@ -76,8 +77,8 @@ import static org.apache.paimon.utils.Preconditions.checkState;
  * Plans snapshot-scoped range searches into independent tasks for batch search and chunked row
  * reads. Engines can distribute the tasks before any index results have been produced.
  *
- * <p>Scalar predicates use a compatible centroid bitmap when available. Other predicates are
- * evaluated from table data at the task's snapshot.
+ * <p>Primary-key tasks search a bucket and retain physical file positions. Data Evolution tasks
+ * search row-ID ranges. Both support reading the matching rows and scores at the task's snapshot.
  */
 public final class VectorRangeRead implements Serializable {
 
@@ -107,6 +108,11 @@ public final class VectorRangeRead implements Serializable {
         Options effective = new Options(table.options(), options);
         validateScanOptions(effective, snapshot);
         this.table = table;
+        if (!table.primaryKeys().isEmpty()) {
+            checkArgument(
+                    vectorColumn.type() instanceof VectorType,
+                    "Vector field must use VECTOR type.");
+        }
         this.vectorColumn = vectorColumn;
         this.distanceRange = distanceRange;
         this.limit = limit;
@@ -185,15 +191,42 @@ public final class VectorRangeRead implements Serializable {
         }
     }
 
-    /** Plans independent tasks from table metadata. Index files are opened during execution. */
+    @Nullable
+    private Snapshot resolveSnapshot() {
+        return snapshot != null
+                ? snapshot
+                : TimeTravelUtil.tryTravelToSnapshot(
+                                new Options(table.options(), options),
+                                table.snapshotManager(),
+                                table.tagManager())
+                        .orElseGet(() -> table.latestSnapshot().orElse(null));
+    }
+
+    private PrimaryKeyVectorScan.Plan primaryKeyPlan(@Nullable Snapshot selected) {
+        return selected == null
+                ? new PrimaryKeyVectorScan.Plan(0, Collections.emptyList())
+                : new PrimaryKeyVectorScan(
+                                table, vectorColumn.id(), partitionFilter, filter, selected)
+                        .scan();
+    }
+
+    private PrimaryKeyVectorRangeRead primaryKeyRead(VectorIndexOptions index, float[][] queries) {
+        return new PrimaryKeyVectorRangeRead(
+                table, vectorColumn, distanceRange, limit, options, filter, index, queries);
+    }
+
+    /** Plans one task per primary-key bucket or independent Data Evolution row-ID range. */
     public List<Task> plan() {
-        Options effective = new Options(table.options(), options);
-        Snapshot plannedSnapshot =
-                snapshot != null
-                        ? snapshot
-                        : TimeTravelUtil.tryTravelToSnapshot(
-                                        effective, table.snapshotManager(), table.tagManager())
-                                .orElseGet(() -> table.latestSnapshot().orElse(null));
+        Snapshot plannedSnapshot = resolveSnapshot();
+        if (!table.primaryKeys().isEmpty()) {
+            List<BucketVectorSearchSplit> buckets = primaryKeyPlan(plannedSnapshot).bucketSplits();
+            VectorIndexOptions index =
+                    PrimaryKeyVectorRangeRead.resolveIndex(
+                            table, vectorColumn, filter, options, buckets);
+            return buckets.stream()
+                    .map(bucket -> new Task(plannedSnapshot, bucket, index))
+                    .collect(Collectors.toList());
+        }
         if (plannedSnapshot == null) {
             return Collections.emptyList();
         }
@@ -298,22 +331,61 @@ public final class VectorRangeRead implements Serializable {
     }
 
     /**
-     * Searches one task for the uncapped query batch. The query index identifies the input vector,
-     * and each callback contains at most one chunk of that query's scored row IDs. Use {@link
-     * #searchTopK} when the builder sets a limit.
+     * Receives a chunk of matches for one input query, in unspecified order. Data Evolution uses
+     * scored row IDs. Primary-key tables use {@link PrimaryKeyScoredResult} with file positions.
+     */
+    @FunctionalInterface
+    public interface ResultConsumer extends BatchVectorRangeSearch.Consumer {
+        void accept(int queryIndex, ScoredGlobalIndexResult matches) throws IOException;
+
+        @Override
+        default void accept(int queryIndex, long[] rowIds, float[] scores) throws IOException {
+            accept(queryIndex, result(rowIds, scores));
+        }
+    }
+
+    /**
+     * Searches one task without a limit. Each callback receives up to {@link
+     * BatchVectorRangeSearch#CHUNK_SIZE} matches. Pass them to {@link #createBatchReader(Task,
+     * ScoredGlobalIndexResult, RowType)} to read rows and scores on either table type.
+     */
+    public void searchBatch(Task task, float[][] queries, ResultConsumer consumer)
+            throws IOException {
+        searchBatchInternal(task, queries, consumer);
+    }
+
+    /**
+     * Searches a Data Evolution task with a callback receiving global row IDs and scores. A {@link
+     * ResultConsumer} passed through this overload also supports primary-key tasks.
      */
     public void searchBatch(Task task, float[][] queries, BatchVectorRangeSearch.Consumer consumer)
+            throws IOException {
+        searchBatchInternal(task, queries, consumer);
+    }
+
+    private void searchBatchInternal(
+            Task task, float[][] queries, BatchVectorRangeSearch.Consumer consumer)
             throws IOException {
         checkNotNull(task, "Vector range task must not be null.");
         checkState(limit == 0, "Use searchTopK() when withLimit() is set.");
         checkNotNull(consumer, "Vector range consumer must not be null.");
         validateQueries(queries);
-        new EvolutionRead(task).searchBatch(queries, consumer);
+        if (task.primaryKeyIndex == null) {
+            new EvolutionRead(task).searchBatch(queries, consumer);
+            return;
+        }
+
+        checkArgument(
+                consumer instanceof ResultConsumer,
+                "Primary-key tasks require a (queryIndex, result) callback instead of global row IDs.");
+        primaryKeyRead(task.primaryKeyIndex, queries)
+                .searchBatch((BucketVectorSearchSplit) task.split, (ResultConsumer) consumer);
     }
 
     /**
      * Searches all tasks from one snapshot locally, retaining up to the configured number of
-     * matches per query. Higher scores rank first, with smaller row IDs winning ties.
+     * matches per query. Data Evolution ranks by decreasing score then row ID. Primary-key tables
+     * rank by increasing distance then physical position, even when scores round to the same float.
      */
     public TopKResult searchTopK(float[][] queries) throws IOException {
         checkState(limit > 0, "Set withLimit() before calling searchTopK().");
@@ -322,13 +394,16 @@ public final class VectorRangeRead implements Serializable {
     }
 
     /**
-     * Searches pre-planned tasks locally, retaining up to the configured number of matches per
-     * query. Higher scores rank first, with smaller row IDs winning ties.
+     * Searches the supplied tasks from one plan, using the same ordering as {@link
+     * #searchTopK(float[][])}. A subset searches only its original buckets or row-ID ranges.
      */
     public TopKResult searchTopK(List<Task> tasks, float[][] queries) throws IOException {
         checkNotNull(tasks, "Vector range tasks must not be null.");
         checkState(limit > 0, "Set withLimit() before calling searchTopK().");
         validateQueries(queries);
+        if (!table.primaryKeys().isEmpty()) {
+            return searchPrimaryKeyTopK(tasks, queries);
+        }
         List<PriorityQueue<long[]>> heaps = new ArrayList<>(queries.length);
         for (int i = 0; i < queries.length; i++) {
             heaps.add(new PriorityQueue<>(WEAKEST_SCORE_FIRST));
@@ -343,6 +418,7 @@ public final class VectorRangeRead implements Serializable {
                 };
         for (Task task : tasks) {
             checkNotNull(task, "Vector range task must not be null.");
+            checkArgument(task.primaryKeyIndex == null, "Expected a Data Evolution range task.");
             new EvolutionRead(task).searchBatch(queries, collect);
         }
         List<ScoredGlobalIndexResult> results =
@@ -350,6 +426,31 @@ public final class VectorRangeRead implements Serializable {
                         .map(AbstractDataEvolutionVectorRead::scoredResult)
                         .collect(Collectors.toList());
         return new TopKResult(tasks.isEmpty() ? null : tasks.get(0).snapshot, results);
+    }
+
+    private TopKResult searchPrimaryKeyTopK(List<Task> tasks, float[][] queries)
+            throws IOException {
+        if (tasks.isEmpty()) {
+            PrimaryKeyScoredResult empty =
+                    new PrimaryKeyScoredResult(0, Collections.emptyList(), Collections.emptyList());
+            return new TopKResult(null, Collections.nCopies(queries.length, empty));
+        }
+
+        Task first = checkNotNull(tasks.get(0), "Vector range task must not be null.");
+        List<BucketVectorSearchSplit> buckets = new ArrayList<>(tasks.size());
+        for (Task task : tasks) {
+            checkNotNull(task, "Vector range task must not be null.");
+            checkArgument(task.primaryKeyIndex != null, "Expected a primary-key range task.");
+            checkArgument(
+                    task.snapshot.id() == first.snapshot.id(),
+                    "Primary-key range tasks must have the same snapshot.");
+            buckets.add((BucketVectorSearchSplit) task.split);
+        }
+        // Keep the index options resolved across the entire plan, even for an unindexed bucket.
+        PrimaryKeyVectorScan.Plan plan =
+                new PrimaryKeyVectorScan.Plan(first.snapshot.id(), buckets);
+        return new TopKResult(
+                first.snapshot, primaryKeyRead(first.primaryKeyIndex, queries).searchTopK(plan));
     }
 
     /**
@@ -361,6 +462,9 @@ public final class VectorRangeRead implements Serializable {
         checkNotNull(result, "Vector range result must not be null.");
         checkNotNull(readType, "Read type must not be null.");
         ScoredGlobalIndexResult matches = result.results.get(queryIndex);
+        if (matches instanceof GlobalIndexSplitResult) {
+            return readPositions((GlobalIndexSplitResult) matches, readType);
+        }
         if (matches.results().isEmpty()) {
             return new EmptyRecordReader<>();
         }
@@ -381,22 +485,44 @@ public final class VectorRangeRead implements Serializable {
     }
 
     /**
-     * Reads the live rows selected by one batch range result chunk at the task's snapshot. Batches
-     * expose the corresponding vector search score through {@link ScoreRecordIterator}. Result
-     * order is unspecified.
+     * Reads the live rows selected by a Data Evolution result chunk at the task's snapshot. Batches
+     * expose scores through {@link ScoreRecordIterator}. Row order is unspecified.
      */
     public RecordReader<InternalRow> createBatchReader(
             Task task, long[] ids, float[] scores, RowType readType) throws IOException {
-        checkNotNull(task, "Vector range task must not be null.");
         checkNotNull(ids, "Vector range IDs must not be null.");
         checkNotNull(scores, "Vector range scores must not be null.");
-        checkNotNull(readType, "Read type must not be null.");
         checkArgument(ids.length == scores.length, "Vector range IDs and scores must align.");
-        ScoredGlobalIndexResult result = result(ids, scores);
+        return createBatchReader(task, result(ids, scores), readType);
+    }
+
+    /** Reads a result chunk from either table type, including its scores. */
+    public RecordReader<InternalRow> createBatchReader(
+            Task task, ScoredGlobalIndexResult matches, RowType readType) throws IOException {
+        checkNotNull(task, "Vector range task must not be null.");
+        checkNotNull(matches, "Vector range result must not be null.");
+        checkNotNull(readType, "Read type must not be null.");
+        if (matches instanceof GlobalIndexSplitResult) {
+            GlobalIndexSplitResult positions = (GlobalIndexSplitResult) matches;
+            checkArgument(
+                    task.primaryKeyIndex != null && task.snapshot.id() == positions.snapshotId(),
+                    "Primary-key matches require a task from the same snapshot.");
+            return readPositions(positions, readType);
+        }
+        checkArgument(
+                task.primaryKeyIndex == null, "Global row IDs require a Data Evolution task.");
         return table.newReadBuilder()
                 .withReadType(readType)
                 .newRead()
-                .createReader(task.selectRows(table, partitionFilter, result));
+                .createReader(task.selectRows(table, partitionFilter, matches));
+    }
+
+    private RecordReader<InternalRow> readPositions(
+            GlobalIndexSplitResult positions, RowType readType) throws IOException {
+        return table.newReadBuilder()
+                .withReadType(readType)
+                .newRead()
+                .createReader(new ArrayList<>(positions.splits()));
     }
 
     private void validateQueries(float[][] queries) {
@@ -448,7 +574,11 @@ public final class VectorRangeRead implements Serializable {
             return snapshot;
         }
 
-        /** Scored row IDs in input query order. Within each result, row order is unspecified. */
+        /**
+         * Matches in input query order. Data Evolution exposes scored global row IDs. Primary-key
+         * tables return {@link PrimaryKeyScoredResult} with physical positions. Use {@link
+         * VectorRangeRead#createTopKReader} to read rows and scores for either table type.
+         */
         public List<ScoredGlobalIndexResult> results() {
             return results;
         }
@@ -461,12 +591,21 @@ public final class VectorRangeRead implements Serializable {
 
         private final Snapshot snapshot;
         private final VectorSearchSplit split;
+        @Nullable private final VectorIndexOptions primaryKeyIndex;
         @Nullable private transient List<FileGroup> fileGroups;
         @Nullable private transient IndexCandidates indexCandidates;
 
         private Task(Snapshot snapshot, VectorSearchSplit split) {
+            this(snapshot, split, null);
+        }
+
+        private Task(
+                Snapshot snapshot,
+                VectorSearchSplit split,
+                @Nullable VectorIndexOptions primaryKeyIndex) {
             this.snapshot = snapshot;
             this.split = split;
+            this.primaryKeyIndex = primaryKeyIndex;
         }
 
         /** Snapshot captured when planning this task. Tasks from one plan share it. */
