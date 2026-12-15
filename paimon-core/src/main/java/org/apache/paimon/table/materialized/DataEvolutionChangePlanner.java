@@ -256,8 +256,7 @@ final class DataEvolutionChangePlanner {
         changedFiles.addAll(current.keySet());
         changedFiles.removeIf(name -> Objects.equals(previous.get(name), current.get(name)));
         if (changedFiles.isEmpty()) {
-            deletionFilesCache.advanceVectors(
-                    current, Collections.emptyMap(), retainVectorsForNextStep);
+            deletionFilesCache.finishStep(activeFiles(current), retainVectorsForNextStep);
             return true;
         }
 
@@ -275,9 +274,7 @@ final class DataEvolutionChangePlanner {
         List<BinaryRow> partitionFilter = new ArrayList<>(partitions);
         Map<String, DataFileMeta> previousAnchors = anchors(before, changedFiles, partitionFilter);
         Map<String, DataFileMeta> currentAnchors = anchors(after, changedFiles, partitionFilter);
-        LinkedHashMap<DeletionFile, DeletionVector> nextVectors =
-                retainVectorsForNextStep ? new LinkedHashMap<>(16, 0.75f, true) : null;
-        long[] nextVectorBytes = retainVectorsForNextStep ? new long[1] : null;
+        Set<DeletionFile> activeNextFiles = activeFiles(current);
         for (String name : changedFiles) {
             DataFileMeta oldAnchor = previousAnchors.get(name);
             DataFileMeta newAnchor = currentAnchors.get(name);
@@ -288,6 +285,7 @@ final class DataEvolutionChangePlanner {
             if (oldAnchor == null
                     || newAnchor == null
                     || !oldAnchor.nonNullRowIdRange().equals(newAnchor.nonNullRowIdRange())) {
+                deletionFilesCache.retireIfSuperseded(previous.get(name), activeNextFiles);
                 if (oldAnchor != null) {
                     ranges.add(oldAnchor.nonNullRowIdRange());
                 }
@@ -297,18 +295,28 @@ final class DataEvolutionChangePlanner {
                 continue;
             }
 
-            DeletionVector oldVector = deletionFilesCache.readPrevious(previous.get(name));
+            DeletionVector oldVector =
+                    deletionFilesCache.readPrevious(previous.get(name), activeNextFiles);
             DeletionVector newVector =
-                    deletionFilesCache.readNext(current.get(name), nextVectors, nextVectorBytes);
+                    deletionFilesCache.readNext(current.get(name), retainVectorsForNextStep);
             Range anchorRange = oldAnchor.nonNullRowIdRange();
             collectChangedPositions(anchorRange, oldVector, newVector, ranges);
             collectChangedPositions(anchorRange, newVector, oldVector, ranges);
         }
-        deletionFilesCache.advanceVectors(
-                current,
-                nextVectors == null ? Collections.emptyMap() : nextVectors,
-                retainVectorsForNextStep);
+        deletionFilesCache.finishStep(activeNextFiles, retainVectorsForNextStep);
         return true;
+    }
+
+    private static Set<DeletionFile> activeFiles(
+            Map<String, Pair<BinaryRow, DeletionFile>> deletionFiles) {
+        if (deletionFiles.isEmpty()) {
+            return Collections.emptySet();
+        }
+        Set<DeletionFile> active = new HashSet<>(deletionFiles.size());
+        for (Pair<BinaryRow, DeletionFile> pair : deletionFiles.values()) {
+            active.add(pair.getRight());
+        }
+        return active;
     }
 
     private Map<String, Pair<BinaryRow, DeletionFile>> deletionFiles(Snapshot snapshot) {
@@ -399,14 +407,27 @@ final class DataEvolutionChangePlanner {
         }
     }
 
+    private static final class CachedVector {
+        private final DeletionVector vector;
+        private final long bytes;
+
+        private CachedVector(DeletionVector vector, long bytes) {
+            this.vector = vector;
+            this.bytes = bytes;
+        }
+    }
+
     final class DeletionFilesCache {
+
+        static final long CACHE_ENTRY_OVERHEAD_BYTES = 128L;
 
         @Nullable private String cachedIndexManifest;
         private Map<String, Pair<BinaryRow, DeletionFile>> cachedDeletionFiles =
                 Collections.emptyMap();
-        private final LinkedHashMap<DeletionFile, DeletionVector> cachedVectors =
+        private final LinkedHashMap<DeletionFile, CachedVector> cachedVectors =
                 new LinkedHashMap<>(16, 0.75f, true);
         private long cachedVectorBytes;
+        private long peakCachedVectorBytes;
 
         int cachedVectorCount() {
             return cachedVectors.size();
@@ -414,6 +435,10 @@ final class DataEvolutionChangePlanner {
 
         long cachedVectorBytes() {
             return cachedVectorBytes;
+        }
+
+        long peakCachedVectorBytes() {
+            return peakCachedVectorBytes;
         }
 
         private Map<String, Pair<BinaryRow, DeletionFile>> get(Snapshot snapshot) {
@@ -431,71 +456,73 @@ final class DataEvolutionChangePlanner {
         }
 
         @Nullable
-        private DeletionVector readPrevious(@Nullable Pair<BinaryRow, DeletionFile> file)
+        private DeletionVector readPrevious(
+                @Nullable Pair<BinaryRow, DeletionFile> file, Set<DeletionFile> activeNextFiles)
                 throws IOException {
             if (file == null) {
                 return null;
             }
-            DeletionVector cached = cachedVectors.get(file.getRight());
+            DeletionFile key = file.getRight();
+            CachedVector cached = cachedVectors.get(key);
             if (cached != null) {
-                return cached;
+                if (!activeNextFiles.contains(key)) {
+                    cachedVectors.remove(key);
+                    cachedVectorBytes -= cached.bytes;
+                }
+                return cached.vector;
             }
             return DataEvolutionChangePlanner.this.readDeletionVector(file);
         }
 
         @Nullable
         private DeletionVector readNext(
-                @Nullable Pair<BinaryRow, DeletionFile> file,
-                @Nullable LinkedHashMap<DeletionFile, DeletionVector> nextVectors,
-                @Nullable long[] nextVectorBytes)
+                @Nullable Pair<BinaryRow, DeletionFile> file, boolean retainVectorsForNextStep)
                 throws IOException {
             if (file == null) {
                 return null;
             }
-            if (nextVectors == null) {
-                return DataEvolutionChangePlanner.this.readDeletionVector(file);
-            }
             DeletionFile key = file.getRight();
-            DeletionVector cached = nextVectors.get(key);
+            CachedVector cached = cachedVectors.get(key);
             if (cached != null) {
-                return cached;
+                return cached.vector;
             }
             DeletionVector loaded = DataEvolutionChangePlanner.this.readDeletionVector(file);
-            if (loaded != null) {
-                putBounded(nextVectors, nextVectorBytes, key, loaded);
+            if (loaded != null && retainVectorsForNextStep) {
+                putBounded(key, loaded);
             }
             return loaded;
         }
 
-        private void advanceVectors(
-                Map<String, Pair<BinaryRow, DeletionFile>> current,
-                Map<DeletionFile, DeletionVector> nextVectors,
-                boolean retainVectorsForNextStep) {
+        private void retireIfSuperseded(
+                @Nullable Pair<BinaryRow, DeletionFile> file, Set<DeletionFile> activeNextFiles) {
+            if (file == null) {
+                return;
+            }
+            DeletionFile key = file.getRight();
+            if (!activeNextFiles.contains(key)) {
+                CachedVector removed = cachedVectors.remove(key);
+                if (removed != null) {
+                    cachedVectorBytes -= removed.bytes;
+                }
+            }
+        }
+
+        private void finishStep(
+                Set<DeletionFile> activeNextFiles, boolean retainVectorsForNextStep) {
             if (!retainVectorsForNextStep) {
                 clearVectors();
                 return;
             }
             if (!cachedVectors.isEmpty()) {
-                Set<DeletionFile> activeFiles = new HashSet<>(current.size());
-                for (Pair<BinaryRow, DeletionFile> pair : current.values()) {
-                    activeFiles.add(pair.getRight());
-                }
-                Iterator<Map.Entry<DeletionFile, DeletionVector>> iterator =
+                Iterator<Map.Entry<DeletionFile, CachedVector>> iterator =
                         cachedVectors.entrySet().iterator();
                 while (iterator.hasNext()) {
-                    Map.Entry<DeletionFile, DeletionVector> entry = iterator.next();
-                    if (!activeFiles.contains(entry.getKey())) {
+                    Map.Entry<DeletionFile, CachedVector> entry = iterator.next();
+                    if (!activeNextFiles.contains(entry.getKey())) {
                         iterator.remove();
-                        cachedVectorBytes -= vectorBytes(entry.getKey());
+                        cachedVectorBytes -= entry.getValue().bytes;
                     }
                 }
-            }
-            if (!nextVectors.isEmpty()) {
-                long[] bytesHolder = new long[] {cachedVectorBytes};
-                for (Map.Entry<DeletionFile, DeletionVector> entry : nextVectors.entrySet()) {
-                    putBounded(cachedVectors, bytesHolder, entry.getKey(), entry.getValue());
-                }
-                cachedVectorBytes = bytesHolder[0];
             }
         }
 
@@ -504,31 +531,31 @@ final class DataEvolutionChangePlanner {
             cachedVectorBytes = 0L;
         }
 
-        private void putBounded(
-                LinkedHashMap<DeletionFile, DeletionVector> target,
-                long[] targetBytes,
-                DeletionFile key,
-                DeletionVector vector) {
-            long size = vectorBytes(key);
+        private void putBounded(DeletionFile key, DeletionVector vector) {
+            long size = vectorBytes(key, vector);
             if (size > maxCachedDeletionVectorBytes) {
                 return;
             }
-            if (target.containsKey(key)) {
+            if (cachedVectors.containsKey(key)) {
                 return;
             }
-            while (!target.isEmpty() && targetBytes[0] + size > maxCachedDeletionVectorBytes) {
-                Iterator<Map.Entry<DeletionFile, DeletionVector>> iterator =
-                        target.entrySet().iterator();
-                Map.Entry<DeletionFile, DeletionVector> eldest = iterator.next();
+            while (!cachedVectors.isEmpty()
+                    && cachedVectorBytes + size > maxCachedDeletionVectorBytes) {
+                Iterator<Map.Entry<DeletionFile, CachedVector>> iterator =
+                        cachedVectors.entrySet().iterator();
+                Map.Entry<DeletionFile, CachedVector> eldest = iterator.next();
                 iterator.remove();
-                targetBytes[0] -= vectorBytes(eldest.getKey());
+                cachedVectorBytes -= eldest.getValue().bytes;
             }
-            target.put(key, vector);
-            targetBytes[0] += size;
+            cachedVectors.put(key, new CachedVector(vector, size));
+            cachedVectorBytes += size;
+            peakCachedVectorBytes = Math.max(peakCachedVectorBytes, cachedVectorBytes);
         }
 
-        private long vectorBytes(DeletionFile file) {
-            return Math.max(1L, file.length());
+        private long vectorBytes(DeletionFile file, DeletionVector vector) {
+            return Math.max(
+                    Math.max(1L, file.length()),
+                    vector.estimatedMemoryBytes() + CACHE_ENTRY_OVERHEAD_BYTES);
         }
     }
 }

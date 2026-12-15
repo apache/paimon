@@ -96,6 +96,11 @@ public class Bitmap64DeletionVector implements DeletionVector {
     }
 
     @Override
+    public long estimatedMemoryBytes() {
+        return roaringBitmap.estimatedMemoryBytes();
+    }
+
+    @Override
     public void forEachDeletedPosition(LongConsumer consumer) {
         roaringBitmap.forEach(consumer);
     }
