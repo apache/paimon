@@ -188,48 +188,45 @@ For symptom-based checks, start with [Troubleshooting](./troubleshooting).
 
 ### Hadoop read and write options
 
-For a Paimon file store table backed by Hadoop FileIO, prefix a Hadoop key with
-`hadoop.` to configure the Flink SQL source or sink. Paimon removes
-the first `hadoop.` and preserves the case of the remaining key. For example,
-`hadoop.dfs.replication` sets `dfs.replication` on HDFS.
+Use `hadoop.<key>` in the Flink job configuration to override Hadoop client
+settings for Paimon sources and sinks that use Hadoop FileIO. Both sides of the
+job use the same settings. Paimon does not change Hadoop's global configuration.
 
-Use an `OPTIONS` hint on each table reference to tune the source and sink independently.
-In this example, the source uses a 60-second socket timeout. The sink uses a 120-second
-timeout, including for reads that it performs during compaction.
+For example, set a 60-second socket timeout for reads and writes, and request
+two replicas for new HDFS files:
 
 ```sql
-SET 'table.dynamic-table-options.enabled' = 'true';
+SET 'hadoop.dfs.client.socket-timeout' = '60000';
+SET 'hadoop.dfs.replication' = '2';
 
-INSERT INTO orders /*+ OPTIONS(
-    'hadoop.dfs.replication' = '2',
-    'hadoop.dfs.client.block.write.retries' = '9',
-    'hadoop.dfs.client.socket-timeout' = '120000'
-) */
-SELECT * FROM incoming_orders /*+ OPTIONS(
-    'hadoop.dfs.client.socket-timeout' = '60000',
-    'hadoop.dfs.client.max.block.acquire.failures' = '6'
-) */;
+INSERT INTO orders SELECT * FROM incoming_orders;
+
+RESET 'hadoop.dfs.client.socket-timeout';
+RESET 'hadoop.dfs.replication';
 ```
 
-To set a persistent default, use the same keys in the table's `WITH` clause.
-For subsequent queries on one table in the current session, use a table-scoped setting.
+SQL settings apply to subsequent jobs in the session until reset. They override
+the underlying Hadoop settings when Paimon plans a job. A table hint cannot
+select separate source or sink settings. Existing files keep their replication.
 
-```sql
-SET 'paimon.mycatalog.default.orders.hadoop.dfs.replication' = '2';
-INSERT INTO mycatalog.default.orders SELECT * FROM incoming_orders;
-RESET 'paimon.mycatalog.default.orders.hadoop.dfs.replication';
-```
+Tables in the same catalog can share a FileIO during planning. A later plan can
+replace the settings of an earlier plan before serialization. Setting
+`filesystem.job-level-settings.enabled` to `false` skips the update, so the
+FileIO can retain earlier overrides even after a session reset. Use separate
+catalog instances when plans need independent filesystem settings.
 
-For the same key, table-scoped session settings take precedence over global session
-settings, followed by the table hint, table properties and the underlying
-Hadoop configuration. Changes apply when planning a new job. They leave running
-jobs and the replication of existing files unchanged.
+Paimon strips the first `hadoop.` and preserves the remaining key, including
+its case. For example, `hadoop.dfs.client.block.write.retries` sets
+`dfs.client.block.write.retries`. Hadoop determines which keys take effect.
 
-The Hadoop client determines which keys it supports. With overrides, each Hadoop
-FileIO instance reuses its own client for the same file system scheme and authority.
-This isolates the settings from the shared Hadoop client. Keep credentials and security settings in the cluster configuration.
-Paimon rejects sensitive keys, keys starting with `hadoop.security.` and keys
-ending in `.impl` or `.class` after removing the prefix.
+Hadoop's shared filesystem cache does not distinguish client settings. With
+overrides, each Paimon Hadoop FileIO uses a private client per filesystem and
+reuses it for subsequent operations.
+
+Use these settings for client tuning only. Switching clusters with a job setting
+such as `hadoop.fs.defaultFS` is unsupported. Catalog metadata and Paimon's local
+file cache may still refer to the original cluster. Keep routing, implementation
+classes and credentials in the cluster or catalog configuration.
 
 ## Related Tuning
 

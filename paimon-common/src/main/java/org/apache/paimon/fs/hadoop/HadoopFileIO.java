@@ -22,13 +22,14 @@ import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileStatus;
+import org.apache.paimon.fs.HadoopJobOptions;
 import org.apache.paimon.fs.HadoopOptionsProvider;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.RemoteIterator;
 import org.apache.paimon.fs.SeekableInputStream;
-import org.apache.paimon.fs.SupportsHadoopOptions;
 import org.apache.paimon.hadoop.SerializableConfiguration;
+import org.apache.paimon.options.OptionsUtils;
 import org.apache.paimon.utils.FileIOUtils;
 import org.apache.paimon.utils.FunctionWithException;
 import org.apache.paimon.utils.Pair;
@@ -55,7 +56,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Hadoop {@link FileIO}. */
-public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHadoopOptions {
+public class HadoopFileIO implements FileIO, HadoopOptionsProvider {
 
     private static final long serialVersionUID = 1L;
 
@@ -66,7 +67,7 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHado
     protected transient volatile Map<Pair<String, String>, FileSystem> fsMap;
 
     private final Path path;
-    private Map<String, String> overrides;
+    private volatile Map<String, String> overrides;
     private transient ClientCleanup cleanup;
 
     public HadoopFileIO(Path path) {
@@ -91,23 +92,25 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHado
     }
 
     @Override
-    public FileIO withHadoopOptions(Map<String, String> overrides) {
-        if (this.overrides == null ? overrides.isEmpty() : this.overrides.equals(overrides)) {
-            return this;
+    public synchronized void setRuntimeContext(Map<String, String> context) {
+        Map<String, String> settings =
+                OptionsUtils.convertToPropertiesPrefixKey(context, HadoopJobOptions.PREFIX);
+        if (settings.isEmpty() ? overrides == null : settings.equals(overrides)) {
+            return;
         }
-        HadoopFileIO copy = new HadoopFileIO(path);
-        copy.hadoopConf = hadoopConf;
-        copy.options = options;
-        copy.overrides = overrides.isEmpty() ? null : overrides;
-        return copy;
+        close();
+        // An empty context after RESET restores the original catalog configuration.
+        overrides = settings.isEmpty() ? null : settings;
+        fsMap = null;
     }
 
     public Configuration hadoopConf() {
-        if (overrides == null) {
+        Map<String, String> settings = overrides;
+        if (settings == null) {
             return hadoopConf.get();
         }
         Configuration conf = new Configuration(hadoopConf.get());
-        overrides.forEach(conf::set);
+        settings.forEach(conf::set);
         return conf;
     }
 
@@ -220,27 +223,21 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHado
             org.apache.hadoop.fs.Path path,
             FunctionWithException<org.apache.hadoop.fs.Path, FileSystem, IOException> creator)
             throws IOException {
-        if (fsMap == null) {
-            synchronized (this) {
-                if (fsMap == null) {
-                    fsMap = new ConcurrentHashMap<>();
-                }
-            }
-        }
-
         Map<Pair<String, String>, FileSystem> map = fsMap;
-
         URI uri = path.toUri();
         String scheme = uri.getScheme();
         String authority = uri.getAuthority();
         Pair<String, String> key = Pair.of(scheme, authority);
-        FileSystem fs = map.get(key);
+        FileSystem fs = map == null ? null : map.get(key);
         if (fs == null) {
             synchronized (this) {
-                fs = map.get(key);
+                if (fsMap == null) {
+                    fsMap = new ConcurrentHashMap<>();
+                }
+                fs = fsMap.get(key);
                 if (fs == null) {
                     fs = creator.apply(path);
-                    map.put(key, fs);
+                    fsMap.put(key, fs);
                 }
             }
         }
@@ -249,8 +246,10 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider, SupportsHado
 
     protected FileSystem createFileSystem(org.apache.hadoop.fs.Path path) throws IOException {
         Configuration conf = hadoopConf.get();
-        if (overrides != null) {
-            // Hadoop's shared cache key does not include the configuration.
+        if (overrides != null || options.getBoolean(HadoopJobOptions.ISOLATE_CLIENT, false)) {
+            // Hadoop's FileSystem.get cache is keyed by scheme, authority and user, not by
+            // Configuration. A shared client could silently use another job's retry or
+            // replication settings. Create a private client and reuse it in this FileIO's fsMap.
             if (cleanup == null) {
                 cleanup = new ClientCleanup(this);
             }

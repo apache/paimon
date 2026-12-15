@@ -26,7 +26,6 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.RemoteIterator;
 import org.apache.paimon.fs.SeekableInputStream;
-import org.apache.paimon.fs.SupportsHadoopOptions;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
@@ -54,7 +53,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>After deserialization, copies of the same catalog-created wrapper lazily reuse a JVM-local
  * cache manager.
  */
-public class CachingFileIO implements FileIO, SupportsHadoopOptions {
+public class CachingFileIO implements FileIO {
 
     private static final long serialVersionUID = 1L;
 
@@ -230,17 +229,6 @@ public class CachingFileIO implements FileIO, SupportsHadoopOptions {
     @Override
     public void configure(CatalogContext context) {
         delegate.configure(context);
-    }
-
-    @Override
-    public FileIO withHadoopOptions(Map<String, String> overrides) {
-        if (!(delegate instanceof SupportsHadoopOptions)) {
-            return this;
-        }
-        FileIO updated = ((SupportsHadoopOptions) delegate).withHadoopOptions(overrides);
-        return updated == delegate
-                ? this
-                : new CachingFileIO(updated, cache, whitelist, cacheConfiguration, cacheNamespace);
     }
 
     @Override

@@ -23,13 +23,9 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.ResolvingFileIO;
-import org.apache.paimon.fs.SupportsHadoopOptions;
 import org.apache.paimon.fs.cache.CachingFileIO;
 import org.apache.paimon.fs.hadoop.HadoopFileIO;
 import org.apache.paimon.options.Options;
-import org.apache.paimon.schema.TableSchema;
-import org.apache.paimon.types.DataField;
-import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.FileType;
 import org.apache.paimon.utils.InstantiationUtil;
 
@@ -39,7 +35,6 @@ import org.apache.hadoop.fs.FSDataOutputStream;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.apache.hadoop.util.Progressable;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -49,38 +44,19 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Map;
 
-import static java.util.Collections.emptyList;
-import static java.util.Collections.singletonList;
 import static java.util.Collections.singletonMap;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
-/** Checks the open and create calls made by a table and its dynamic copies. */
+/** Checks the open and create calls made by job-scoped clients. */
 class HdfsOptionsTest {
     private static final Path PATH = new Path("hdfs://write-options-test/table");
     private static final String RETRIES = "dfs.client.block.write.retries";
 
-    @Test
-    void testRejectImplementationAndCredentialOverrides() {
-        FileIO io = new HadoopFileIO(PATH);
-        for (String key :
-                new String[] {
-                    "fs.hdfs.impl", "fs.s3a.secret.key", "hadoop.security.authentication"
-                }) {
-            assertThatThrownBy(
-                            () ->
-                                    SupportsHadoopOptions.apply(
-                                            io, singletonMap("hadoop." + key, "sensitiveValue")))
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining(key)
-                    .hasMessageNotContaining("sensitiveValue");
-        }
-    }
-
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testTableAndDynamicOptions(boolean wrapped) throws Exception {
+    void testJobOptions(boolean wrapped) throws Exception {
         Configuration conf = new Configuration(false);
         conf.setClass("fs.hdfs.impl", RecordingFileSystem.class, FileSystem.class);
         conf.setInt(RETRIES, 4);
@@ -89,19 +65,9 @@ class HdfsOptionsTest {
                         ? new CachingFileIO(new ResolvingFileIO(), null, EnumSet.of(FileType.DATA))
                         : new HadoopFileIO(PATH);
         io.configure(CatalogContext.create(new Options(), conf));
-        TableSchema schema =
-                new TableSchema(
-                        1,
-                        singletonList(new DataField(0, "id", DataTypes.INT())),
-                        0,
-                        emptyList(),
-                        emptyList(),
-                        singletonMap("hadoop.dfs.replication", "2"),
-                        "");
-        FileStoreTable table =
-                new AppendOnlyFileStoreTable(io, PATH, schema).copyWithHadoopOptions();
+        io.setRuntimeContext(singletonMap("hadoop.dfs.replication", "2"));
         try (FileSystem shared = FileSystem.get(PATH.toUri(), conf)) {
-            table.fileIO().newOutputStream(PATH, false).close();
+            io.newOutputStream(PATH, false).close();
             RecordingFileSystem original = RecordingFileSystem.last;
             assertThat(original).isNotSameAs(shared);
             assertThat(RecordingFileSystem.last.replication).isEqualTo((short) 2);
@@ -110,52 +76,46 @@ class HdfsOptionsTest {
             overrides.put("hadoop.dfs.replication", "3");
             overrides.put("hadoop." + RETRIES, "9");
             overrides.put("hadoop.io.file.buffer.size", "65536");
-            overrides.put("hadoop.fs.test.mixedCase", "custom");
+            overrides.put("hadoop.fs.test.mixedCase", "8");
             overrides.put("hadoop.dfs.client.socket-timeout", "29000");
-            FileStoreTable copy =
-                    InstantiationUtil.clone(
-                            table.copyWithoutTimeTravel(overrides).copyWithHadoopOptions());
-            copy.fileIO().newInputStream(PATH).close();
+            FileIO copy = InstantiationUtil.clone(io);
+            copy.setRuntimeContext(overrides);
+            copy.newInputStream(PATH).close();
             RecordingFileSystem scoped = RecordingFileSystem.last;
             assertThat(scoped).isNotSameAs(original).isNotSameAs(shared);
             assertThat(scoped.getConf().getInt("dfs.client.socket-timeout", -1)).isEqualTo(29000);
             assertThat(scoped.bufferSize).isEqualTo(65536);
-            try (PositionOutputStream out = copy.fileIO().newOutputStream(PATH, false)) {
+            try (PositionOutputStream out = copy.newOutputStream(PATH, false)) {
                 out.write(1);
                 assertThat(RecordingFileSystem.last).isSameAs(scoped);
                 assertThat(RecordingFileSystem.last.replication).isEqualTo((short) 3);
                 assertThat(RecordingFileSystem.last.getConf().getInt(RETRIES, -1)).isEqualTo(9);
                 assertThat(RecordingFileSystem.last.bufferSize).isEqualTo(65536);
                 assertThat(RecordingFileSystem.last.getConf().get("fs.test.mixedCase"))
-                        .isEqualTo("custom");
+                        .isEqualTo("8");
                 assertThat(RecordingFileSystem.last.getConf().get("dfs.client.socket-timeout"))
                         .isEqualTo("29000");
                 assertThat(RecordingFileSystem.last.closed).isFalse();
             }
             assertThat(scoped.closed).isFalse();
-            assertThatThrownBy(() -> copy.fileIO().newOutputStream(new Path(PATH, "fail"), false))
+            assertThatThrownBy(() -> copy.newOutputStream(new Path(PATH, "fail"), false))
                     .isInstanceOf(IOException.class)
                     .hasMessage("create failed");
             assertThat(scoped.closed).isFalse();
 
-            table.fileIO().newOutputStream(PATH, false).close();
+            io.newOutputStream(PATH, false).close();
             assertThat(RecordingFileSystem.last).isSameAs(original);
             assertThat(RecordingFileSystem.last.replication).isEqualTo((short) 2);
             assertThat(RecordingFileSystem.last.closed).isFalse();
             assertThat(conf.getInt(RETRIES, -1)).isEqualTo(4);
             assertThat(conf.get("fs.test.mixedCase")).isNull();
-            overrides.replaceAll((key, value) -> null);
-            copy.copyWithoutTimeTravel(overrides)
-                    .copyWithHadoopOptions()
-                    .fileIO()
-                    .newOutputStream(PATH, false)
-                    .close();
-            assertThat(RecordingFileSystem.last).isSameAs(shared);
-            assertThat(RecordingFileSystem.last.replication).isEqualTo((short) 1);
-            copy.fileIO().close();
+            copy.setRuntimeContext(java.util.Collections.emptyMap());
             assertThat(scoped.closed).isTrue();
+            copy.newOutputStream(PATH, false).close();
+            assertThat(RecordingFileSystem.last).isSameAs(shared);
+            copy.close();
             assertThat(original.closed).isFalse();
-            table.fileIO().close();
+            io.close();
             assertThat(original.closed).isTrue();
             assertThat(((RecordingFileSystem) shared).closed).isFalse();
         }

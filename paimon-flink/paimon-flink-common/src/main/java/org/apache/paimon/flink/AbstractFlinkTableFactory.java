@@ -30,6 +30,7 @@ import org.apache.paimon.flink.sink.FlinkTableSink;
 import org.apache.paimon.flink.source.DataEvolutionDataTableSource;
 import org.apache.paimon.flink.source.DataTableSource;
 import org.apache.paimon.flink.source.SystemTableSource;
+import org.apache.paimon.fs.HadoopJobOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.options.OptionsUtils;
 import org.apache.paimon.schema.Schema;
@@ -174,8 +175,14 @@ public abstract class AbstractFlinkTableFactory
     // ~ Tools ------------------------------------------------------------------
 
     static CatalogContext createCatalogContext(DynamicTableFactory.Context context) {
-        return CatalogContext.create(
-                Options.fromMap(context.getCatalogTable().getOptions()), new FlinkFileIOLoader());
+        Map<String, String> properties = context.getCatalogTable().getOptions();
+        Options options = Options.fromMap(properties);
+        // Standalone connectors may already have Hadoop properties. Isolate their first
+        // filesystem probe and schema access, including auto-create, from other tables.
+        if (HadoopJobOptions.isPresent(properties)) {
+            options.setString(HadoopJobOptions.ISOLATE_CLIENT, "true");
+        }
+        return CatalogContext.create(options, new FlinkFileIOLoader());
     }
 
     Table getPaimonTable(CatalogTable origin, DynamicTableFactory.Context context) {
@@ -247,7 +254,7 @@ public abstract class AbstractFlinkTableFactory
                     throw new RuntimeException(e);
                 }
             }
-            table = fileStoreTable.copyWithoutTimeTravel(newOptions).copyWithHadoopOptions();
+            table = fileStoreTable.copyWithoutTimeTravel(newOptions);
         }
         if (Options.fromMap(table.options()).get(FILESYSTEM_JOB_LEVEL_SETTINGS_ENABLED)) {
             Map<String, String> runtimeContext = getAllOptions(context);
@@ -317,6 +324,7 @@ public abstract class AbstractFlinkTableFactory
      */
     static Map<String, String> getDynamicConfigOptions(DynamicTableFactory.Context context) {
         Map<String, String> conf = getAllOptions(context);
+        conf.keySet().removeIf(key -> key.startsWith(HadoopJobOptions.PREFIX));
         ObjectIdentifier identifier = context.getObjectIdentifier();
         String tableName =
                 new Identifier(identifier.getDatabaseName(), identifier.getObjectName())

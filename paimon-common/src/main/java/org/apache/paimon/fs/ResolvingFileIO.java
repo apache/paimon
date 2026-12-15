@@ -26,6 +26,7 @@ import org.apache.paimon.options.Options;
 import java.io.IOException;
 import java.io.Serializable;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -36,7 +37,7 @@ import static org.apache.paimon.options.CatalogOptions.RESOLVING_FILE_IO_ENABLED
  * An implementation of {@link FileIO} that supports multiple file system schemas. It dynamically
  * selects the appropriate {@link FileIO} based on the URI scheme of the given path.
  */
-public class ResolvingFileIO implements FileIO, SupportsHadoopOptions {
+public class ResolvingFileIO implements FileIO {
 
     private static final long serialVersionUID = 1L;
 
@@ -46,19 +47,27 @@ public class ResolvingFileIO implements FileIO, SupportsHadoopOptions {
     private Map<String, String> overrides;
 
     @Override
-    public FileIO withHadoopOptions(Map<String, String> overrides) {
-        if (this.overrides == null ? overrides.isEmpty() : this.overrides.equals(overrides)) {
-            return this;
+    public synchronized void setRuntimeContext(Map<String, String> context) {
+        Map<String, String> settings = new HashMap<>();
+        context.forEach(
+                (key, value) -> {
+                    if (key.startsWith(HadoopJobOptions.PREFIX)) {
+                        settings.put(key, value);
+                    }
+                });
+        if (settings.isEmpty() ? overrides == null : settings.equals(overrides)) {
+            return;
         }
-        ResolvingFileIO copy = new ResolvingFileIO();
-        copy.context = context;
-        copy.overrides = overrides.isEmpty() ? null : overrides;
-        return copy;
+        close();
+        // An empty context after RESET restores the original catalog configuration.
+        overrides = settings.isEmpty() ? null : settings;
+        fileIOMap.values().forEach(io -> io.setRuntimeContext(settings));
     }
 
     @Override
     public void close() {
-        if (overrides != null) {
+        if (overrides != null
+                || context.options().getBoolean(HadoopJobOptions.ISOLATE_CLIENT, false)) {
             org.apache.paimon.utils.IOUtils.closeAllQuietly(fileIOMap.values());
             fileIOMap.clear();
         }
@@ -191,8 +200,8 @@ public class ResolvingFileIO implements FileIO, SupportsHadoopOptions {
                 k -> {
                     try {
                         FileIO io = FileIO.get(path, context);
-                        if (io instanceof SupportsHadoopOptions && overrides != null) {
-                            return ((SupportsHadoopOptions) io).withHadoopOptions(overrides);
+                        if (overrides != null) {
+                            io.setRuntimeContext(overrides);
                         }
                         return io;
                     } catch (IOException e) {
