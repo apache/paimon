@@ -534,13 +534,19 @@ public class DataEvolutionRowIdReassigner {
                     "Unsupported snapshot kind %s while advancing row-id assignment.",
                     snapshot.commitKind());
 
+            if (replan && snapshot.commitKind() == Snapshot.CommitKind.COMPACT) {
+                // A later compaction may delete the file that triggered replanning. The new
+                // plan will use the live files in the latest snapshot.
+                continue;
+            }
+
             for (ManifestFileMeta manifestMeta : manifestList.readDeltaManifests(snapshot)) {
                 DeltaAction action =
                         deltaManifestAction(assignmentPlan, manifestFile, manifestMeta, snapshot);
                 if (action == DeltaAction.REPLAN) {
-                    // Still validate subsequent snapshots, especially concurrent overwrites.
+                    // Still check later snapshots for overwrites and conflicting appends.
                     replan = true;
-                    continue;
+                    break;
                 }
                 boolean needsReassign = action == DeltaAction.REWRITE;
                 newManifestNeedsReassign.put(manifestMeta.fileName(), needsReassign);
