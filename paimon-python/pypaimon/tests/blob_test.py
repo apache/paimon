@@ -2884,8 +2884,8 @@ class BlobTest(unittest.TestCase):
                 raise AssertionError(
                     "HTTP descriptors must not use the table FileIO")
 
-        table_key = "db.source"
-        view_struct = BlobViewStruct(Identifier.from_string(table_key), 1, 0)
+        table_key = Identifier("db", "source")
+        view_struct = BlobViewStruct(table_key, 1, 0)
         http_uri = "https://example.com/blob.bin"
         descriptor = BlobDescriptor(http_uri, 0, 4)
         lookup = BlobViewLookup(MagicMock())
@@ -2995,8 +2995,8 @@ class BlobTest(unittest.TestCase):
         data_a = b"AAAA"
         data_b = b"BBBB"
         descriptor = BlobDescriptor(shared_uri, 0, len(data_a))
-        view_a = BlobViewStruct(Identifier.from_string("db.src_a"), 1, 0)
-        view_b = BlobViewStruct(Identifier.from_string("db.src_b"), 1, 0)
+        view_a = BlobViewStruct(Identifier("db.cn", "src"), 1, 0)
+        view_b = BlobViewStruct(Identifier("db", "cn.src"), 1, 0)
 
         class TokenFileIO:
             def __init__(self, payload):
@@ -3010,11 +3010,11 @@ class BlobTest(unittest.TestCase):
         file_io_a = TokenFileIO(data_a)
         file_io_b = TokenFileIO(data_b)
         lookup = BlobViewLookup(object())
-        lookup._uri_reader_cache["db.src_a"] = FileUriReader(file_io_a)
-        lookup._uri_reader_cache["db.src_b"] = FileUriReader(file_io_b)
-        lookup._uri_reader_factory_cache["db.src_a"] = (
+        lookup._uri_reader_cache[view_a.identifier] = FileUriReader(file_io_a)
+        lookup._uri_reader_cache[view_b.identifier] = FileUriReader(file_io_b)
+        lookup._uri_reader_factory_cache[view_a.identifier] = (
             UriReaderFactory.from_file_io(file_io_a))
-        lookup._uri_reader_factory_cache["db.src_b"] = (
+        lookup._uri_reader_factory_cache[view_b.identifier] = (
             UriReaderFactory.from_file_io(file_io_b))
         lookup._store_chunk_results(
             {view_a: descriptor, view_b: descriptor}, set())
