@@ -15,13 +15,15 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List
 
 
 @dataclass
 class FormatTableCommitMessage:
     written_paths: List[str]
+    # The data files that an overwrite replaces, which the commit deletes, so that a write that fails keeps them.
+    replaced_paths: List[str] = field(default_factory=list)
 
     def is_empty(self) -> bool:
-        return not self.written_paths
+        return not self.written_paths and not self.replaced_paths

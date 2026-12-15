@@ -17,51 +17,59 @@
 
 from typing import List
 
-import pyarrow.fs as pafs
-
 from pypaimon.table.format.format_table import FormatTable
-from pypaimon.execution.python.read.format_table_scan import _is_data_file_name
 from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
 
 
-def _delete_data_files_in_path(file_io, path: str) -> None:
-    try:
-        infos = file_io.list_status(path)
-    except Exception:
-        return
-    for info in infos:
-        if info.type == pafs.FileType.Directory:
-            _delete_data_files_in_path(file_io, info.path)
-        elif info.type == pafs.FileType.File:
-            name = info.path.split("/")[-1] if "/" in info.path else info.path
-            if _is_data_file_name(name):
-                try:
-                    file_io.delete(info.path, False)
-                except Exception:
-                    pass
-
-
 class PythonFormatTableCommit:
-    """Commit for format table. Overwrite is applied in FormatTableWrite at write time."""
+    """Commit for format table: the files are written by FormatTableWrite, and the files that an overwrite
+    replaces are deleted here, once every file of the write is written."""
 
     def __init__(self, table: FormatTable):
         self.table = table
         self._committed = False
+        self._deleting = False
 
     def commit(self, commit_messages: List[FormatTableCommitMessage]) -> None:
         if self._committed:
             raise RuntimeError("FormatTableCommit supports only one commit.")
+        # A commit that fails to delete a file is retried with the same messages, by this commit or another, and
+        # deletes the files that remain; it is not aborted, as the new files replace the deleted ones.
+        self._deleting = True
+        file_io = self.table.file_io
+        # A directory listed by one writer can hold the new files of another, or of a partition below it, which
+        # the commit keeps.
+        written = {path for msg in commit_messages for path in msg.written_paths}
+        replaced = dict.fromkeys(path for msg in commit_messages for path in msg.replaced_paths if path not in written)
+        for path in replaced:
+            # A file left in place would read next to the rows that replace it, so the commit fails instead.
+            try:
+                deleted = file_io.delete(path, False)
+            except FileNotFoundError:
+                continue
+            if not deleted and file_io.exists(path):
+                raise RuntimeError(f"Failed to delete {path}, which the overwrite of {self.table.identifier} replaces")
         self._committed = True
-        return
 
     def abort(self, commit_messages: List[FormatTableCommitMessage]) -> None:
+        if self._deleting:
+            # The commit may have deleted the files that the new ones replace, so the new ones are kept.
+            return
+        # Every file is tried; one that stays would read as rows of the table, so the abort fails then.
+        stayed = []
         for msg in commit_messages:
             for path in msg.written_paths:
                 try:
                     if self.table.file_io.exists(path):
                         self.table.file_io.delete(path, False)
+                    if not self.table.file_io.exists(path):
+                        continue
                 except Exception:
                     pass
+                stayed.append(path)
+        if stayed:
+            raise RuntimeError(f"Failed to delete {len(stayed)} new files of {self.table.identifier}, such as "
+                               f"{stayed[0]}; abort again with the same messages")
 
     def close(self) -> None:
         pass

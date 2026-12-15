@@ -49,7 +49,7 @@ class FormatTableWrite:
     def write_arrow(self, data: pyarrow.Table) -> None:
         from pypaimon.execution.python.write.format_table_write import _write_arrow
 
-        return _write_arrow(self, data)
+        return _write_arrow(self, data, self._execution)
 
     def write_arrow_batch(self, data: pyarrow.RecordBatch) -> None:
         return self._execution.write_arrow_batch(data)
@@ -57,7 +57,7 @@ class FormatTableWrite:
     def write_pandas(self, df) -> None:
         from pypaimon.execution.python.write.format_table_write import _write_pandas
 
-        return _write_pandas(self, df)
+        return _write_pandas(self, df, self._execution)
 
     def prepare_commit(self) -> List[FormatTableCommitMessage]:
         return self._execution.prepare_commit()
