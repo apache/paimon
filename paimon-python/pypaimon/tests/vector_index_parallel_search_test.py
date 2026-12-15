@@ -209,12 +209,13 @@ def test_schedule_only_splits_with_candidates(batch, filters, expected, workers)
         return _completed_future([row_id] * len(query) if batch else row_id)
 
     with mock.patch.object(read, "_pre_filters", return_value=filters), \
-            mock.patch.object(read, method, side_effect=evaluate), \
+            mock.patch.object(read, method, side_effect=evaluate) as eval_mock, \
             mock.patch(MODULE + ".ThreadPoolExecutor") as executor:
         submit = executor.return_value.__enter__.return_value.submit
         submit.side_effect = lambda fn, i: _completed_future(fn(i))
         results = list(read._search_index_splits(splits, query, 2, None, batch=batch))
 
+    assert eval_mock.call_count == len(expected)
     if workers:
         executor.assert_called_once_with(max_workers=workers)
         assert submit.call_count == len(expected)
