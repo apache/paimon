@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.catalyst.analysis
 
 import org.apache.paimon.options.Options
-import org.apache.paimon.spark.{PaimonSparkTableBase, SparkSource, SparkTable}
+import org.apache.paimon.spark.{PaimonSparkTableBase, SparkCatalog, SparkSource, SparkTable}
 import org.apache.paimon.spark.catalyst.Compatibility
 import org.apache.paimon.spark.catalyst.analysis.PaimonRelation.isPaimonTable
 import org.apache.paimon.spark.catalyst.plans.logical.{PaimonDropPartitions, PaimonHiveDynamicPartitionQuery}
@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.TableCapability
+import org.apache.spark.sql.execution.PaimonCreateNamespaceCommand
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Implicits, DataSourceV2Relation}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 
@@ -386,6 +387,30 @@ case class PaimonPostHocResolutionRules(session: SparkSession) extends Rule[Logi
     }
 
     withoutHiveDynamicPartitionMarkers match {
+      // Spark checks namespaceExists before CREATE. A prefix visible to USE and SHOW
+      // may not have a physical database yet.
+      case create: CreateNamespace =>
+        SparkShimLoader.shim.createNamespaceTarget(create) match {
+          case Some((catalog: SparkCatalog, namespace)) if catalog.supportsNestedNamespaces() =>
+            PaimonCreateNamespaceCommand(catalog, namespace, create.ifNotExists, create.properties)
+          case _ => create
+        }
+
+      // Only here can we distinguish a qualified target from an in-place rename.
+      // RenameTableExec fills in the source namespace and uses the target to reload caches.
+      case rename @ RenameTable(ResolvedTable(catalog: SparkCatalog, _, _, _), target, false)
+          if catalog.supportsNestedNamespaces() && target.length > 2 =>
+        if (target.head == catalog.name()) {
+          rename.copy(newName = target.tail)
+        } else {
+          require(
+            !session.sessionState.catalogManager.isCatalogRegistered(target.head),
+            "Only supports operations within the same catalog, target catalog name: " +
+              target.head + ", current catalog name: " + catalog.name()
+          )
+          rename
+        }
+
       // Spark rejects ANALYZE TABLE for every v2 table, so intercept before it does. Unlike a
       // Paimon table, a Format Table has no snapshot to carry statistics and no column statistics
       // to compute: analyzing it measures its partitions, for which PARTITION(...) and NOSCAN both

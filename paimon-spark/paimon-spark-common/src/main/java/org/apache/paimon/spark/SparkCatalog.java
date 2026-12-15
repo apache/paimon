@@ -103,6 +103,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.CoreOptions.FILE_FORMAT;
 import static org.apache.paimon.CoreOptions.MATERIALIZED_TABLE_DEFINITION_QUERY;
@@ -117,13 +118,12 @@ import static org.apache.paimon.spark.SparkTypeUtils.GENERATION_EXPRESSION_METAD
 import static org.apache.paimon.spark.SparkTypeUtils.toPaimonType;
 import static org.apache.paimon.spark.util.OptionUtils.checkRequiredConfigurations;
 import static org.apache.paimon.spark.util.OptionUtils.getMergedOptions;
+import static org.apache.paimon.spark.util.OptionUtils.paimonExtensionEnabled;
 import static org.apache.paimon.spark.util.OptionUtils.usePaimonFormatTableImplementation;
 import static org.apache.paimon.spark.util.OptionUtils.withBranch;
-import static org.apache.paimon.spark.utils.CatalogUtils.checkNamespace;
 import static org.apache.paimon.spark.utils.CatalogUtils.checkNoDefaultValue;
 import static org.apache.paimon.spark.utils.CatalogUtils.isUpdateColumnDefaultValue;
 import static org.apache.paimon.spark.utils.CatalogUtils.removeCatalogName;
-import static org.apache.paimon.spark.utils.CatalogUtils.toIdentifier;
 import static org.apache.paimon.spark.utils.CatalogUtils.toUpdateColumnDefaultValue;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -151,6 +151,7 @@ public class SparkCatalog extends SparkBaseCatalog
     private Catalog catalog;
     private String defaultDatabase;
     private boolean isRestCatalog;
+    private boolean hasPaimonExtensions;
     private boolean disableCreateTableInDefaultDatabase;
     private boolean v1FunctionEnabled;
     @Nullable private PaimonV1FunctionRegistry v1FunctionRegistry;
@@ -159,6 +160,7 @@ public class SparkCatalog extends SparkBaseCatalog
     public void initialize(String name, CaseInsensitiveStringMap options) {
         SparkSession sparkSession = PaimonSparkSession$.MODULE$.active();
         checkRequiredConfigurations(sparkSession);
+        this.hasPaimonExtensions = paimonExtensionEnabled(sparkSession);
         this.catalogName = name;
         CatalogContext catalogContext =
                 CatalogContext.create(
@@ -213,17 +215,47 @@ public class SparkCatalog extends SparkBaseCatalog
         return catalogName;
     }
 
+    public boolean supportsNestedNamespaces() {
+        return isRestCatalog;
+    }
+
+    @Override
+    public org.apache.paimon.catalog.Identifier parseIdentifier(String fullName) {
+        return org.apache.paimon.catalog.Identifier.fromString(fullName, isRestCatalog);
+    }
+
     // ======================= database methods ===============================
 
     @Override
     public String[] defaultNamespace() {
-        return new String[] {defaultDatabase};
+        return toNamespace(defaultDatabase);
+    }
+
+    @Override
+    public String getDatabaseNameFromNamespace(String[] namespace) {
+        if (!isRestCatalog) {
+            return super.getDatabaseNameFromNamespace(namespace);
+        }
+        checkArgument(
+                namespace.length > 0 && Arrays.stream(namespace).noneMatch(String::isEmpty),
+                "Invalid namespace: %s",
+                Arrays.toString(namespace));
+        return String.join(".", namespace);
+    }
+
+    private String[] toNamespace(String database) {
+        if (isRestCatalog && database.contains(".")) {
+            String[] parts = database.split("\\.", -1);
+            if (Arrays.stream(parts).noneMatch(String::isEmpty)) {
+                return parts;
+            }
+        }
+        return new String[] {database};
     }
 
     @Override
     public void createNamespace(String[] namespace, Map<String, String> metadata)
             throws NamespaceAlreadyExistsException {
-        checkNamespace(namespace, catalogName);
         try {
             String databaseName = getDatabaseNameFromNamespace(namespace);
             catalog.createDatabase(databaseName, false, metadata);
@@ -234,12 +266,51 @@ public class SparkCatalog extends SparkBaseCatalog
 
     @Override
     public String[][] listNamespaces() {
-        List<String> databases = catalog.listDatabases();
-        String[][] namespaces = new String[databases.size()][];
-        for (int i = 0; i < databases.size(); i++) {
-            namespaces[i] = new String[] {databases.get(i)};
+        if (!isRestCatalog) {
+            return catalog.listDatabases().stream()
+                    .map(database -> new String[] {database})
+                    .toArray(String[][]::new);
         }
-        return namespaces;
+        return listChildren(new String[0]);
+    }
+
+    // Prefixes need not have a physical database. Spark expects the full path of each
+    // immediate child, with shared prefixes listed only once.
+    private Stream<List<String>> childNamespaces(String[] namespace) {
+        List<String> parent =
+                namespace.length == 0
+                        ? Collections.emptyList()
+                        : Arrays.asList(toNamespace(getDatabaseNameFromNamespace(namespace)));
+        return catalog.listDatabases().stream()
+                .map(this::toNamespace)
+                .map(Arrays::asList)
+                .filter(
+                        parts ->
+                                parts.size() > parent.size()
+                                        && parts.subList(0, parent.size()).equals(parent))
+                .map(parts -> parts.subList(0, parent.size() + 1));
+    }
+
+    private String[][] listChildren(String[] namespace) {
+        return childNamespaces(namespace)
+                .distinct()
+                .map(parts -> parts.toArray(new String[0]))
+                .toArray(String[][]::new);
+    }
+
+    /** Unlike namespaceExists, this only checks for a stored database. */
+    public boolean physicalNamespaceExists(String[] namespace) {
+        try {
+            catalog.getDatabase(getDatabaseNameFromNamespace(namespace));
+            return true;
+        } catch (Catalog.DatabaseNotExistException e) {
+            return false;
+        }
+    }
+
+    @Override
+    public boolean hasChildNamespaces(String[] namespace) {
+        return isRestCatalog && childNamespaces(namespace).findAny().isPresent();
     }
 
     @Override
@@ -247,9 +318,14 @@ public class SparkCatalog extends SparkBaseCatalog
         if (namespace.length == 0) {
             return listNamespaces();
         }
-        checkNamespace(namespace, catalogName);
+        String databaseName = getDatabaseNameFromNamespace(namespace);
+        if (isRestCatalog) {
+            String[][] children = listChildren(namespace);
+            if (children.length > 0) {
+                return children;
+            }
+        }
         try {
-            String databaseName = getDatabaseNameFromNamespace(namespace);
             catalog.getDatabase(databaseName);
             return new String[0][];
         } catch (Catalog.DatabaseNotExistException e) {
@@ -260,11 +336,13 @@ public class SparkCatalog extends SparkBaseCatalog
     @Override
     public Map<String, String> loadNamespaceMetadata(String[] namespace)
             throws NoSuchNamespaceException {
-        checkNamespace(namespace, catalogName);
         try {
             String databaseName = getDatabaseNameFromNamespace(namespace);
             return catalog.getDatabase(databaseName).options();
         } catch (Catalog.DatabaseNotExistException e) {
+            if (hasChildNamespaces(namespace)) {
+                return Collections.emptyMap();
+            }
             throw new NoSuchNamespaceException(namespace);
         }
     }
@@ -298,9 +376,12 @@ public class SparkCatalog extends SparkBaseCatalog
      */
     public boolean dropNamespace(String[] namespace, boolean cascade)
             throws NoSuchNamespaceException {
-        checkNamespace(namespace, catalogName);
+        String databaseName = getDatabaseNameFromNamespace(namespace);
+        if (hasChildNamespaces(namespace)) {
+            throw new UnsupportedOperationException(
+                    "Drop child namespaces first: " + Arrays.toString(namespace));
+        }
         try {
-            String databaseName = getDatabaseNameFromNamespace(namespace);
             catalog.dropDatabase(databaseName, false, cascade);
             return true;
         } catch (Catalog.DatabaseNotExistException e) {
@@ -314,7 +395,6 @@ public class SparkCatalog extends SparkBaseCatalog
     @Override
     public void alterNamespace(String[] namespace, NamespaceChange... changes)
             throws NoSuchNamespaceException {
-        checkNamespace(namespace, catalogName);
         try {
             String databaseName = getDatabaseNameFromNamespace(namespace);
             List<PropertyChange> propertyChanges =
@@ -329,20 +409,22 @@ public class SparkCatalog extends SparkBaseCatalog
 
     @Override
     public Identifier[] listTables(String[] namespace) throws NoSuchNamespaceException {
-        checkNamespace(namespace, catalogName);
         try {
             String databaseName = getDatabaseNameFromNamespace(namespace);
             return catalog.listTables(databaseName).stream()
                     .map(table -> Identifier.of(namespace, table))
                     .toArray(Identifier[]::new);
         } catch (Catalog.DatabaseNotExistException e) {
+            if (hasChildNamespaces(namespace)) {
+                return new Identifier[0];
+            }
             throw new NoSuchNamespaceException(namespace);
         }
     }
 
     @Override
     public void invalidateTable(Identifier ident) {
-        catalog.invalidateTable(toIdentifier(ident, catalogName));
+        catalog.invalidateTable(toPaimonIdentifier(ident));
     }
 
     @Override
@@ -397,7 +479,7 @@ public class SparkCatalog extends SparkBaseCatalog
                         .map(change -> toSchemaChange(ident, change))
                         .collect(Collectors.toList());
         try {
-            catalog.alterTable(toIdentifier(ident, catalogName), schemaChanges, false);
+            catalog.alterTable(toPaimonIdentifier(ident), schemaChanges, false);
             return loadTable(ident);
         } catch (Catalog.TableNotExistException e) {
             throw new NoSuchTableException(ident);
@@ -444,17 +526,14 @@ public class SparkCatalog extends SparkBaseCatalog
             Transform[] partitions,
             Map<String, String> properties)
             throws TableAlreadyExistsException, NoSuchNamespaceException {
+        org.apache.paimon.catalog.Identifier tableIdent = toPaimonIdentifier(ident);
         if (disableCreateTableInDefaultDatabase
-                && ident.namespace().length == 1
-                && ident.namespace()[0].equals(defaultDatabase)) {
+                && tableIdent.getDatabaseName().equals(defaultDatabase)) {
             throw new UnsupportedOperationException(
                     "Creating table in default database is disabled, please specify a database name.");
         }
         try {
-            catalog.createTable(
-                    toIdentifier(ident, catalogName),
-                    toInitialSchema(schema, partitions, properties),
-                    false);
+            catalog.createTable(tableIdent, toInitialSchema(schema, partitions, properties), false);
             return loadTable(ident);
         } catch (Catalog.TableAlreadyExistException e) {
             throw new TableAlreadyExistsException(ident);
@@ -468,7 +547,7 @@ public class SparkCatalog extends SparkBaseCatalog
     @Override
     public boolean dropTable(Identifier ident) {
         try {
-            catalog.dropTable(toIdentifier(ident, catalogName), false);
+            catalog.dropTable(toPaimonIdentifier(ident), false);
             return true;
         } catch (Catalog.TableNotExistException e) {
             return false;
@@ -484,7 +563,7 @@ public class SparkCatalog extends SparkBaseCatalog
                 && isFormatTable(provider)
                 && !usePaimonFormatTableImplementation(
                         catalogName,
-                        toIdentifier(ident, catalogName),
+                        toPaimonIdentifier(ident),
                         catalog.options(),
                         properties,
                         isRestCatalog)) {
@@ -568,7 +647,7 @@ public class SparkCatalog extends SparkBaseCatalog
             Transform[] partitions,
             Map<String, String> properties)
             throws NoSuchNamespaceException, NoSuchTableException {
-        org.apache.paimon.catalog.Identifier tableIdent = toIdentifier(ident, catalogName);
+        org.apache.paimon.catalog.Identifier tableIdent = toPaimonIdentifier(ident);
         Map<String, String> loadOptions =
                 getMergedOptions(catalogName, tableIdent, Collections.emptyMap(), isRestCatalog);
         org.apache.paimon.catalog.CatalogUtils.checkNotBranch(
@@ -882,7 +961,7 @@ public class SparkCatalog extends SparkBaseCatalog
             return Collections.emptyList();
         }
         try {
-            return catalog.getTable(toIdentifier(ident, catalogName)).rowType().getFieldNames();
+            return catalog.getTable(toPaimonIdentifier(ident)).rowType().getFieldNames();
         } catch (Catalog.TableNotExistException e) {
             return Collections.emptyList();
         }
@@ -928,11 +1007,34 @@ public class SparkCatalog extends SparkBaseCatalog
     @Override
     public void renameTable(Identifier oldIdent, Identifier newIdent)
             throws NoSuchTableException, TableAlreadyExistsException {
+        // Without the analyzer rule, Spark can pass a catalog-qualified target as
+        // a namespace. Never silently move the table to a database with that name.
+        String[] namespace = newIdent.namespace();
+        if (isRestCatalog && !hasPaimonExtensions && namespace.length > 1) {
+            checkArgument(
+                    !namespace[0].equals(catalogName)
+                            && !PaimonSparkSession$.MODULE$
+                                    .active()
+                                    .sessionState()
+                                    .catalogManager()
+                                    .isCatalogRegistered(namespace[0]),
+                    "Ambiguous RENAME target %s. Enable PaimonSparkSessionExtensions "
+                            + "or quote the entire database name.",
+                    newIdent);
+        }
+        org.apache.paimon.catalog.Identifier source = toPaimonIdentifier(oldIdent);
+        org.apache.paimon.catalog.Identifier target =
+                toPaimonIdentifier(
+                        isRestCatalog ? newIdent : removeCatalogName(newIdent, catalogName));
         try {
-            catalog.renameTable(
-                    toIdentifier(oldIdent, catalogName),
-                    toIdentifier(removeCatalogName(newIdent, catalogName), catalogName),
-                    false);
+            // Report a missing destination namespace before sending the rename request.
+            if (isRestCatalog && !source.getDatabaseName().equals(target.getDatabaseName())) {
+                catalog.getDatabase(target.getDatabaseName());
+            }
+            catalog.renameTable(source, target, false);
+        } catch (Catalog.DatabaseNotExistException e) {
+            throw new IllegalArgumentException(
+                    "Target namespace does not exist: " + Arrays.toString(newIdent.namespace()), e);
         } catch (Catalog.TableNotExistException e) {
             throw new NoSuchTableException(oldIdent);
         } catch (Catalog.TableAlreadyExistException e) {
@@ -955,7 +1057,9 @@ public class SparkCatalog extends SparkBaseCatalog
                 catalog.listFunctions(databaseName)
                         .forEach(name -> result.add(Identifier.of(namespace, name)));
             } catch (Catalog.DatabaseNotExistException e) {
-                throw new NoSuchNamespaceException(namespace);
+                if (!hasChildNamespaces(namespace)) {
+                    throw new NoSuchNamespaceException(namespace);
+                }
             }
             return result.toArray(new Identifier[0]);
         }
@@ -972,7 +1076,7 @@ public class SparkCatalog extends SparkBaseCatalog
             }
         } else if (isDatabaseFunctionNamespace(namespace)) {
             try {
-                Function paimonFunction = catalog.getFunction(toIdentifier(ident, catalogName));
+                Function paimonFunction = catalog.getFunction(toPaimonIdentifier(ident));
                 FunctionDefinition functionDefinition =
                         paimonFunction.definition(FUNCTION_DEFINITION_NAME);
                 if (functionDefinition instanceof FunctionDefinition.LambdaFunctionDefinition) {
@@ -1008,7 +1112,7 @@ public class SparkCatalog extends SparkBaseCatalog
     }
 
     private boolean isDatabaseFunctionNamespace(String[] namespace) {
-        return namespace.length == 1 && namespaceExists(namespace);
+        return (namespace.length == 1 || isRestCatalog) && namespaceExists(namespace);
     }
 
     private PaimonV1FunctionRegistry v1FunctionRegistry() {
@@ -1055,7 +1159,7 @@ public class SparkCatalog extends SparkBaseCatalog
     protected org.apache.spark.sql.connector.catalog.Table loadSparkTable(
             Identifier ident, Map<String, String> extraOptions) throws NoSuchTableException {
         try {
-            org.apache.paimon.catalog.Identifier tblIdent = toIdentifier(ident, catalogName);
+            org.apache.paimon.catalog.Identifier tblIdent = toPaimonIdentifier(ident);
             Map<String, String> options =
                     getMergedOptions(catalogName, tblIdent, extraOptions, isRestCatalog);
             // Resolve the branch before loading the table so its schema and data agree.
@@ -1101,7 +1205,7 @@ public class SparkCatalog extends SparkBaseCatalog
     }
 
     /** Check if the identifier's namespace refers to a Spark FileFormat data source. */
-    private static boolean isFileFormatNamespace(Identifier ident) {
+    public static boolean isFileFormatNamespace(Identifier ident) {
         if (ident.namespace().length != 1) {
             return false;
         }

@@ -687,7 +687,9 @@ class OssieSemanticViewTest extends QueryTest with SharedSparkSession {
       model.replace("sql: SUM(amount)", "sql: MEDIAN(amount)") -> "Unsupported OSSIE_SQL_2026",
       model.replace("sql: SUM(amount)", "sql: SUM(amount) OVER ()") -> "Unsupported OSSIE_SQL_2026",
       model.replace("sql: region_code", "sql: |-\n            r'raw'") -> "ANSI string literals",
-      model.replace("source: orders", "source: other.sales.orders") -> "same Paimon catalog",
+      model.replace(
+        "source: orders",
+        "source: spark_catalog.sales.orders") -> "same Paimon catalog",
       model.replace("source: orders", "source: order_metrics") -> "order_metrics"
     ).foreach {
       case (yaml, message) =>
@@ -715,6 +717,31 @@ class OssieSemanticViewTest extends QueryTest with SharedSparkSession {
     intercept[Exception] {
       spark.readStream.table("paimon.sales.order_metrics")
     }
+  }
+
+  test("nested semantic views bind their definition and source to the full namespace") {
+    register()
+    spark.sql("CREATE DATABASE paimon.sales.cn")
+    spark.sql(
+      "CREATE TABLE paimon.sales.cn.orders (region_code STRING, amount DECIMAL(12, 2), " +
+        "discount DECIMAL(12, 2)) TBLPROPERTIES ('bucket'='-1', 'file.format'='avro')")
+    spark.sql("INSERT INTO paimon.sales.cn.orders VALUES ('CN', 17, 5)")
+    val nested = Identifier.create("sales.cn", "order_metrics")
+    Seq("orders", "sales.cn.orders", "paimon.sales.cn.orders").foreach {
+      name =>
+        val yaml = model.replace("source: orders", s"source: $name")
+        models.upsertSemanticView(nested, new SemanticViewDefinition("ossie-yaml", yaml))
+        val query = "SELECT MEASURE(revenue) FROM paimon.sales.cn.order_metrics"
+        checkAnswer(spark.sql(query), Seq(Row(BigDecimal(12))))
+        withSQLConf(
+          "spark.sql.catalog.sales" -> classOf[SparkCatalog].getName,
+          "spark.sql.catalog.sales.warehouse" -> (directory.getCanonicalPath + "/shadow")) {
+          checkAnswer(spark.sql(query), Seq(Row(BigDecimal(12))))
+        }
+    }
+    checkAnswer(
+      spark.sql("SELECT MEASURE(revenue) FROM paimon.sales.order_metrics"),
+      Seq(Row(BigDecimal(230))))
   }
 
   test(
@@ -823,7 +850,7 @@ private class SemanticServer(path: String)
             semanticWrites += 1
             val value =
               RESTApi.fromJson(request.getBody.readUtf8(), classOf[UpsertSemanticViewRequest])
-            definitions.put(name, value.getDefinition)
+            definitions.put(route, value.getDefinition)
           } else {
             if (semanticStatus != 200) {
               return response(semanticStatus, "{\"message\":\"semantic access failed\"}")
@@ -832,7 +859,7 @@ private class SemanticServer(path: String)
               authorizedSemanticReads += 1
             }
           }
-          val definition = definitions.get(name)
+          val definition = definitions.get(route)
           if (definition == null) response(404, "{\"message\":\"missing semantic view\"}")
           else response(200, RESTApi.toJson(new GetSemanticViewResponse(name, definition)))
         } else if (denySource && route.endsWith("/tables/orders")) {

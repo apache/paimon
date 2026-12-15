@@ -19,10 +19,10 @@
 package org.apache.spark.sql.catalyst.parser.extensions
 
 import org.apache.paimon.spark.catalog.SupportView
-import org.apache.paimon.spark.catalyst.plans.logical.{CreatePaimonView, DropPaimonView, ResolvedIdentifier, ShowPaimonViews}
+import org.apache.paimon.spark.catalyst.plans.logical.{CreatePaimonView, DropPaimonView, ResolvedIdentifier}
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, ResolvedNamespace, UnresolvedDBObjectName, UnresolvedView}
+import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, UnresolvedDBObjectName, UnresolvedView}
 import org.apache.spark.sql.catalyst.analysis.SimpleAnalyzer.ResolveNamespace
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -60,13 +60,8 @@ case class RewritePaimonViewCommands(spark: SparkSession)
     case DropView(ResolvedIdent(resolved), ifExists: Boolean) =>
       DropPaimonView(resolved, ifExists)
 
-    case ShowViews(namespace, pattern, output)
-        if catalogManager.currentCatalog.isInstanceOf[SupportView] =>
-      val resolvedNamespace = ResolveNamespace(catalogManager)(namespace).transform {
-        case r: ResolvedNamespace if r.namespace.isEmpty =>
-          r.copy(namespace = catalogManager.currentNamespace)
-      }
-      ShowPaimonViews(resolvedNamespace, pattern, output)
+    case show: ShowViews =>
+      RewriteShowViews(show, catalogManager, ResolveNamespace(catalogManager)(show.namespace))
   }
 
   private def isTempView(nameParts: Seq[String]): Boolean = {
