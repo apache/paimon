@@ -36,7 +36,10 @@ import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Arrays;
@@ -140,23 +143,120 @@ public class WatermarkPartitionMarkDoneTest extends TableTestBase {
         committer.close();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testWaterMarkPartitionMarkDoneWithDatePartition(boolean legacyPartitionName)
+            throws Exception {
+        Identifier identifier = identifier("T_DATE_" + legacyPartitionName);
+        Schema schema =
+                Schema.newBuilder()
+                        .column("dt", DataTypes.DATE())
+                        .column("b", DataTypes.INT())
+                        .column("c", DataTypes.INT())
+                        .partitionKeys("dt")
+                        .primaryKey("dt", "b")
+                        .option(PARTITION_MARK_DONE_ACTION.key(), "success-file")
+                        .option(FILE_FORMAT.key(), CoreOptions.FILE_FORMAT_AVRO)
+                        .option(FlinkConnectorOptions.PARTITION_MARK_DONE_MODE.key(), "watermark")
+                        .option(FlinkConnectorOptions.PARTITION_TIME_INTERVAL.key(), "1 d")
+                        .option(FlinkConnectorOptions.PARTITION_IDLE_TIME_TO_DONE.key(), "15 min")
+                        .option(CoreOptions.PARTITION_TIMESTAMP_FORMATTER.key(), "yyyy-MM-dd")
+                        .option(
+                                CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key(),
+                                String.valueOf(legacyPartitionName))
+                        .option(BUCKET.key(), "1")
+                        .build();
+        catalog.createTable(identifier, schema, true);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+
+        TableWriteImpl<?> write = table.newWrite("user1");
+        TableCommitImpl commit = table.newCommit("user1");
+        StoreCommitter committer =
+                new StoreCommitter(table, commit, createMockContext(true, false));
+
+        int day1 = (int) LocalDate.of(2025, 3, 1).toEpochDay();
+        int day2 = (int) LocalDate.of(2025, 3, 2).toEpochDay();
+        String day1Dir = legacyPartitionName ? "20148" : "2025-03-01";
+        String day2Dir = legacyPartitionName ? "20149" : "2025-03-02";
+
+        write.write(GenericRow.of(day1, 1, 1));
+        ManifestCommittable committable1 =
+                new ManifestCommittable(
+                        1L,
+                        LocalDateTime.parse("2025-03-01T12:00:00.00")
+                                .atZone(ZoneId.of("UTC"))
+                                .toInstant()
+                                .toEpochMilli());
+        write.prepareCommit(true, 1L).forEach(committable1::addFileCommittable);
+        committer.commit(Collections.singletonList(committable1));
+        validatePartitions(table, "dt", emptyList(), Collections.singletonList(day1Dir));
+
+        write.write(GenericRow.of(day2, 1, 1));
+        ManifestCommittable committable2 =
+                new ManifestCommittable(
+                        2L,
+                        LocalDateTime.parse("2025-03-02T00:10:00.00")
+                                .atZone(ZoneId.of("UTC"))
+                                .toInstant()
+                                .toEpochMilli());
+        write.prepareCommit(true, 2L).forEach(committable2::addFileCommittable);
+        committer.commit(Collections.singletonList(committable2));
+
+        // Watermark has not passed day1 + 1d + 15min yet.
+        validatePartitions(table, "dt", emptyList(), Arrays.asList(day1Dir, day2Dir));
+
+        write.write(GenericRow.of(day2, 2, 1));
+        ManifestCommittable committable3 =
+                new ManifestCommittable(
+                        3L,
+                        LocalDateTime.parse("2025-03-02T00:16:00.00")
+                                .atZone(ZoneId.of("UTC"))
+                                .toInstant()
+                                .toEpochMilli());
+        write.prepareCommit(true, 3L).forEach(committable3::addFileCommittable);
+        committer.commit(Collections.singletonList(committable3));
+
+        // Watermark passed day1 + 1d + 15min; day1 is marked done, day2 remains pending.
+        validatePartitions(
+                table,
+                "dt",
+                Collections.singletonList(day1Dir),
+                Collections.singletonList(day2Dir));
+
+        write.close();
+        committer.close();
+    }
+
     private void validatePartitions(
             FileStoreTable table, List<String> donePartitions, List<String> pendingPartitions)
+            throws Exception {
+        validatePartitions(table, "a", donePartitions, pendingPartitions);
+    }
+
+    private void validatePartitions(
+            FileStoreTable table,
+            String partitionKey,
+            List<String> donePartitions,
+            List<String> pendingPartitions)
             throws Exception {
         for (String partition : donePartitions) {
             LocalFileIO fileIO = new LocalFileIO();
             Path successPath =
-                    new Path(table.location(), String.format("a=%s/_SUCCESS", partition));
+                    new Path(
+                            table.location(),
+                            String.format("%s=%s/_SUCCESS", partitionKey, partition));
             SuccessFile successFile = SuccessFile.safelyFromPath(fileIO, successPath);
             assertThat(successFile).isNotNull();
         }
 
         for (String partition : pendingPartitions) {
             LocalFileIO fileIO = new LocalFileIO();
-            Path dir = new Path(table.location(), String.format("a=%s", partition));
+            Path dir = new Path(table.location(), String.format("%s=%s", partitionKey, partition));
             assertThat(fileIO.exists(dir)).isTrue();
             Path successPath =
-                    new Path(table.location(), String.format("a=%s/_SUCCESS", partition));
+                    new Path(
+                            table.location(),
+                            String.format("%s=%s/_SUCCESS", partitionKey, partition));
             SuccessFile successFile = SuccessFile.safelyFromPath(fileIO, successPath);
             assertThat(successFile).isNull();
         }

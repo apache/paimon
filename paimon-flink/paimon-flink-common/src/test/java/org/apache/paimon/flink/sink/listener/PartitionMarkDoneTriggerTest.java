@@ -19,6 +19,9 @@
 package org.apache.paimon.flink.sink.listener;
 
 import org.apache.paimon.partition.PartitionTimeExtractor;
+import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -157,6 +160,63 @@ class PartitionMarkDoneTriggerTest {
         trigger.notifyPartition("dt=__DEFAULT_PARTITION__", toEpochMillis("2024-02-01"));
         List<String> partitions = trigger.donePartitions(false, toEpochMillis("2024-02-03"));
         assertThat(partitions).isEmpty();
+    }
+
+    @Test
+    public void testDatePartition() throws Exception {
+        RowType partitionType = RowType.of(new DataType[] {DataTypes.DATE()}, new String[] {"dt"});
+        PartitionMarkDoneTrigger trigger =
+                new PartitionMarkDoneTrigger(
+                        state,
+                        extractor,
+                        partitionType,
+                        timeInterval,
+                        idleTime,
+                        toEpochMillis("2025-03-01"),
+                        false);
+
+        assertThat(trigger.extractDateTime("dt=20148/"))
+                .contains(LocalDate.of(2025, 3, 1).atStartOfDay());
+        assertThat(trigger.extractDateTime("dt=-1/"))
+                .contains(LocalDate.of(1969, 12, 31).atStartOfDay());
+        assertThat(trigger.extractDateTime("dt=2025-03-01/"))
+                .contains(LocalDate.of(2025, 3, 1).atStartOfDay());
+        assertThat(trigger.extractDateTime("dt=__DEFAULT_PARTITION__/")).isEmpty();
+
+        trigger.notifyPartition("dt=20148/", toEpochMillis("2025-03-01"));
+        assertThat(trigger.donePartitions(false, toEpochMillis("2025-03-02") + idleTime.toMillis()))
+                .isEmpty();
+        assertThat(
+                        trigger.donePartitions(
+                                false, toEpochMillis("2025-03-02") + idleTime.toMillis() + 1))
+                .containsOnly("dt=20148/");
+
+        RowType compositePartitionType =
+                RowType.of(
+                        new DataType[] {DataTypes.DATE(), DataTypes.STRING()},
+                        new String[] {"dt", "hr"});
+        PartitionMarkDoneTrigger compositeTrigger =
+                new PartitionMarkDoneTrigger(
+                        state,
+                        new PartitionTimeExtractor("$dt $hr", "yyyy-MM-dd HH"),
+                        compositePartitionType,
+                        Duration.ofHours(1),
+                        idleTime,
+                        toEpochMillis("2025-03-01"),
+                        false);
+
+        assertThat(compositeTrigger.extractDateTime("dt=20148/hr=12/"))
+                .contains(LocalDateTime.of(2025, 3, 1, 12, 0));
+        compositeTrigger.notifyPartition("dt=20148/hr=12/", toEpochMillis("2025-03-01"));
+        long compositeTriggerTime =
+                LocalDateTime.of(2025, 3, 1, 13, 0)
+                                .atZone(ZoneId.systemDefault())
+                                .toInstant()
+                                .toEpochMilli()
+                        + idleTime.toMillis()
+                        + 1;
+        assertThat(compositeTrigger.donePartitions(false, compositeTriggerTime))
+                .containsOnly("dt=20148/hr=12/");
     }
 
     private long toEpochMillis(String dt) {
