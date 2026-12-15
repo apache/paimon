@@ -25,6 +25,7 @@ import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -67,6 +68,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -130,18 +133,15 @@ public class LazyFilteredBitmapIndexReaderTest {
                         PredicateBuilder.and(builder.equal(0, str("red")), builder.isNull(1)),
                         builder.isNotNull(1));
         AtomicInteger opens = new AtomicInteger();
+        GlobalIndexFileReader countingReader =
+                file -> {
+                    opens.incrementAndGet();
+                    return fileReader.getInputStream(file);
+                };
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
         IOFunction<Integer, RoaringNavigableMap64> filter =
                 CentroidBitmapIndex.filter(
-                        file -> {
-                            opens.incrementAndGet();
-                            return fileReader.getInputStream(file);
-                        },
-                        bitmaps,
-                        fields,
-                        fields,
-                        predicate,
-                        rangeSize,
-                        3);
+                        countingReader, bitmaps, fields, fields, predicate, rangeSize, 3, cache);
         assertThat(opens).hasValue(0);
         RoaringNavigableMap64 matched = filter.apply(2);
         assertThat(matched).containsExactly(0L, 90_000L);
@@ -149,6 +149,12 @@ public class LazyFilteredBitmapIndexReaderTest {
         assertThat(filter.apply(1)).isEmpty();
         matched.clear();
         assertThat(filter.apply(2)).containsExactly(0L, 90_000L);
+        assertThat(opens).hasValue(2);
+
+        IOFunction<Integer, RoaringNavigableMap64> nextScan =
+                CentroidBitmapIndex.filter(
+                        countingReader, bitmaps, fields, fields, predicate, rangeSize, 3, cache);
+        assertThat(nextScan.apply(2)).containsExactly(0L, 90_000L);
         assertThat(opens).hasValue(2);
     }
 
@@ -172,6 +178,85 @@ public class LazyFilteredBitmapIndexReaderTest {
                 };
         fileReader = meta -> fileIO.newInputStream(meta.filePath());
         globalIndexer = new BitmapGlobalIndexer(dataField, new Options());
+    }
+
+    @Test
+    void testCacheAcrossScansDoesNotExposeMutableBitmaps() throws Exception {
+        disableFallbackScan();
+        GlobalIndexIOMeta meta =
+                writeData(
+                        Arrays.asList(
+                                Pair.of(str("A"), 0L), Pair.of(null, 1L), Pair.of(str("B"), 2L)));
+        CountingGlobalIndexFileReader files = new CountingGlobalIndexFileReader();
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
+        for (int scan = 0; scan < 2; scan++) {
+            try (GlobalIndexReader reader =
+                    globalIndexer.createReader(
+                            files,
+                            Collections.singletonList(meta),
+                            3,
+                            null,
+                            newDirectExecutorService(),
+                            cache)) {
+                Optional<GlobalIndexResult> result = reader.visitEqual(fieldRef, str("A")).join();
+                assertRows(result, 0L);
+                result.get().results().clear();
+                assertRows(reader.visitIsNull(fieldRef).join(), 1L);
+                assertRows(reader.visitNotEqual(fieldRef, str("A")).join(), 2L);
+            }
+        }
+        assertThat(files.openCount()).isOne();
+        assertThat(cache.metadata().retainedBytes()).isPositive();
+        assertThat(cache.content().retainedBytes()).isPositive();
+    }
+
+    @Test
+    void testShardedCacheKeepsRowIdsRelativeToEachFile() throws Exception {
+        GlobalIndexIOMeta meta = writeData(Collections.singletonList(Pair.of(str("A"), 0L)));
+        CountingGlobalIndexFileReader files = new CountingGlobalIndexFileReader();
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
+        for (long offset : new long[] {10L, 20L}) {
+            try (GlobalIndexReader reader =
+                    globalIndexer.createShardedReader(
+                            files,
+                            Collections.singletonMap(
+                                    new Range(offset, offset), Collections.singletonList(meta)),
+                            newDirectExecutorService(),
+                            cache)) {
+                assertRows(reader.visitEqual(fieldRef, str("A")).join(), offset);
+            }
+        }
+        assertThat(files.openCount()).isOne();
+    }
+
+    @Test
+    void testCacheAccountsForSparseBitmapContainers() throws Exception {
+        List<Pair<BinaryString, Long>> rows = new ArrayList<>();
+        for (long i = 0; i < 256; i++) {
+            rows.add(Pair.of(str("dense"), i + 1));
+            // One array container per value, despite having the same number of hits.
+            rows.add(Pair.of(str("sparse"), i << 16));
+        }
+        GlobalIndexIOMeta meta = writeData(rows);
+        GlobalIndexCache cache = new GlobalIndexCache(4096, 8192);
+        AtomicInteger reads = new AtomicInteger();
+        for (int scan = 0; scan < 2; scan++) {
+            try (GlobalIndexReader reader =
+                    globalIndexer.createReader(
+                            countingReader(reads),
+                            Collections.singletonList(meta),
+                            1L << 24,
+                            null,
+                            newDirectExecutorService(),
+                            cache)) {
+                for (String tag : Arrays.asList("dense", "sparse")) {
+                    assertThat(reader.visitEqual(fieldRef, str(tag)).join().get().results())
+                            .hasSize(256);
+                }
+            }
+            // Only the sparse posting exceeds the budget and needs a second read.
+            assertThat(reads.getAndSet(0)).isEqualTo(scan == 0 ? 5 : 1);
+        }
     }
 
     @Test
@@ -706,7 +791,8 @@ public class LazyFilteredBitmapIndexReaderTest {
                         shards,
                         KeySerializer.create(dataType),
                         Long.MAX_VALUE,
-                        newDirectExecutorService()) {
+                        newDirectExecutorService(),
+                        null) {
                     @Override
                     protected BitmapIndexReader openReader(GlobalIndexIOMeta meta) {
                         return meta.filePath().equals(second.filePath())
@@ -796,6 +882,159 @@ public class LazyFilteredBitmapIndexReaderTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testShortInUsesOneDictionaryWithoutAdmission(boolean negated) throws Exception {
+        GlobalIndexIOMeta meta =
+                writeData(
+                        Arrays.asList(
+                                Pair.of(str("a"), 0L),
+                                Pair.of(str("b"), 1L),
+                                Pair.of(str("c"), 2L),
+                                Pair.of(str("d"), 3L),
+                                Pair.of(null, 4L)));
+        RowType rowType = RowType.of(dataField);
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        // PredicateBuilder expands short IN lists into individual comparisons.
+        List<Object> keys = Arrays.asList(str("c"), str("a"), str("b"));
+        Predicate predicate = negated ? builder.notIn(0, keys) : builder.in(0, keys);
+        AtomicInteger reads = new AtomicInteger();
+        GlobalIndexReader reader =
+                globalIndexer.createReader(
+                        countingReader(reads),
+                        Collections.singletonList(meta),
+                        5,
+                        null,
+                        newDirectExecutorService(),
+                        new GlobalIndexCache(4096, 0));
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(rowType, ignored -> Collections.singletonList(reader))) {
+            assertRows(
+                    evaluator.evaluate(predicate),
+                    negated ? new Long[] {3L} : new Long[] {0L, 1L, 2L});
+            // Footer, directory, dictionary, three postings and optionally the null bitmap.
+            assertThat(reads.getAndSet(0)).isEqualTo(negated ? 7 : 6);
+
+            // Flattening a surrounding AND or OR must not split the lookup back into singletons.
+            Predicate mixed =
+                    negated
+                            ? PredicateBuilder.and(predicate, builder.equal(0, str("d")))
+                            : PredicateBuilder.or(predicate, builder.isNull(0));
+            assertRows(
+                    evaluator.evaluate(mixed),
+                    negated ? new Long[] {3L} : new Long[] {0L, 1L, 2L, 4L});
+            assertThat(reads.get()).isEqualTo(negated ? 7 : 5);
+        }
+    }
+
+    @Test
+    void testContainsAllWithOnlySpanningKeys() throws Exception {
+        GlobalIndexIOMeta left =
+                writeData(Arrays.asList(Pair.of(str("a"), 0L), Pair.of(str("b"), 1L)));
+        GlobalIndexIOMeta right =
+                writeData(Arrays.asList(Pair.of(str("a"), 1L), Pair.of(str("b"), 0L)));
+        AtomicInteger reads = new AtomicInteger();
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (GlobalIndexReader reader =
+                new MultiValueBitmapIndexReader(
+                        countingReader(reads),
+                        Arrays.asList(left, right),
+                        KeySerializer.create(dataType),
+                        2,
+                        executor,
+                        null)) {
+            assertRows(
+                    reader.visitArrayContainsAll(
+                                    fieldRef, Arrays.asList(str("a"), str("b"), str("a")))
+                            .join(),
+                    0L,
+                    1L);
+            assertThat(reads.get()).isEqualTo(10);
+            // Both files cover "aa" in their key range, but neither contains a posting for it.
+            assertRows(
+                    reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("a"), str("aa")))
+                            .join());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void testContainsAllUnionsPostingsForAKeySpanningFiles() throws Exception {
+        GlobalIndexIOMeta left =
+                writeData(Arrays.asList(Pair.of(str("a"), 0L), Pair.of(str("b"), 1L)));
+        GlobalIndexIOMeta right =
+                writeData(Arrays.asList(Pair.of(str("b"), 0L), Pair.of(str("c"), 1L)));
+        AtomicInteger reads = new AtomicInteger();
+        try (GlobalIndexReader reader =
+                new MultiValueBitmapIndexReader(
+                        countingReader(reads),
+                        Arrays.asList(left, right),
+                        KeySerializer.create(dataType),
+                        2,
+                        newDirectExecutorService(),
+                        new GlobalIndexCache(4096, 0))) {
+            assertRows(
+                    reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("a"), str("b")))
+                            .join(),
+                    0L);
+            // Two footers, two directories, two dictionaries and three postings.
+            assertThat(reads.getAndSet(0)).isEqualTo(9);
+            assertRows(
+                    reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("b"), str("c")))
+                            .join(),
+                    1L);
+            assertThat(reads.getAndSet(0)).isEqualTo(5);
+            assertRows(
+                    reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("a"), str("c")))
+                            .join());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, 1})
+    void testMultiKeyPredicatesReadOneDictionaryOnceWithoutAdmission(long contentBytes)
+            throws Exception {
+        GlobalIndexIOMeta meta =
+                writeData(
+                        Arrays.asList(
+                                Pair.of(str("a"), 0L),
+                                Pair.of(str("b"), 1L),
+                                Pair.of(str("c"), 2L)));
+        AtomicInteger reads = new AtomicInteger();
+        GlobalIndexFileReader counting = countingReader(reads);
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, contentBytes);
+        List<Object> keys = Arrays.asList(str("c"), str("a"), str("a"), str("b"));
+        List<GlobalIndexIOMeta> files = Collections.singletonList(meta);
+        try (GlobalIndexReader reader =
+                globalIndexer.createReader(
+                        counting, files, 3, null, newDirectExecutorService(), cache)) {
+            assertRows(reader.visitIn(fieldRef, keys).join(), 0L, 1L, 2L);
+            // Footer, directory, one dictionary and three distinct postings.
+            assertThat(reads.getAndSet(0)).isEqualTo(6);
+            assertRows(reader.visitNotIn(fieldRef, keys).join());
+            assertThat(reads.getAndSet(0)).isEqualTo(4);
+        }
+
+        // Multivalue uses the same dictionary and posting format.
+        try (GlobalIndexReader reader =
+                new MultiValueBitmapIndexReader(
+                        counting,
+                        files,
+                        KeySerializer.create(dataType),
+                        3,
+                        newDirectExecutorService(),
+                        cache)) {
+            assertRows(reader.visitArraysOverlap(fieldRef, keys).join(), 0L, 1L, 2L);
+            assertThat(reads.getAndSet(0)).isEqualTo(4);
+            assertRows(
+                    reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("a"), str("b")))
+                            .join());
+            assertThat(reads.get()).isEqualTo(3);
+        }
+        assertThat(cache.content().retainedBytes()).isZero();
+    }
+
     @Test
     public void testStartsWithReadsOnlyMatchingDictionaryBlocks() throws Exception {
         Options options = new Options();
@@ -883,6 +1122,17 @@ public class LazyFilteredBitmapIndexReaderTest {
                     .as("footer and null bitmap")
                     .isLessThanOrEqualTo(2);
         }
+    }
+
+    private GlobalIndexFileReader countingReader(AtomicInteger reads) {
+        return file ->
+                new SeekableInputStreamWrapper(fileReader.getInputStream(file)) {
+                    @Override
+                    public void seek(long position) throws IOException {
+                        reads.incrementAndGet();
+                        super.seek(position);
+                    }
+                };
     }
 
     private GlobalIndexIOMeta writeData(List<Pair<BinaryString, Long>> data) throws IOException {

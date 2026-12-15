@@ -30,6 +30,7 @@ import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
@@ -44,10 +45,8 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
-import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.ConcatTransform;
 import org.apache.paimon.predicate.FieldRef;
@@ -264,7 +263,7 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
         write(100);
         createIndex("btree", "f1");
         FileStoreTable table = getTableDefault();
-        CacheManager cache = new CacheManager(MemorySize.ofMebiBytes(8), 0.1);
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 8 << 20);
         table.setGlobalIndexCache(cache);
 
         Predicate predicate = new PredicateBuilder(table.rowType()).equal(1, str("a50"));
@@ -272,7 +271,8 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
         List<Split> splits = read.newScan().plan().splits();
         assertThat(splits).isNotEmpty().allMatch(IndexedSplit.class::isInstance);
         // the readers are closed after planning; their blocks stay for the next scan
-        assertThat(cache.indexCache().asMap()).isNotEmpty();
+        assertThat(cache.metadata().retainedBytes()).isPositive();
+        assertThat(cache.content().retainedBytes()).isPositive();
         assertThat(read(read, splits)).containsExactly(50);
     }
 

@@ -415,63 +415,62 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
   }
 
   test("create multivalue global index on array row fields") {
-    withTable("T_CLIP_TAGS") {
+    withTable("T_ROW_ARRAY") {
       spark.sql("""
-                  |CREATE TABLE T_CLIP_TAGS (
-                  |  clip_id STRING,
-                  |  data_revision BIGINT,
-                  |  tags ARRAY<STRUCT<
-                  |    tag_id: BIGINT,
-                  |    tag_key: STRING,
-                  |    tag_value: STRING,
-                  |    ignored: ARRAY<INT>>>
+                  |CREATE TABLE T_ROW_ARRAY (
+                  |  id STRING,
+                  |  seq BIGINT,
+                  |  items ARRAY<STRUCT<
+                  |    f_id: BIGINT,
+                  |    f_key: STRING,
+                  |    f_val: STRING,
+                  |    extra: ARRAY<INT>>>
                   |)
                   |TBLPROPERTIES (
                   |  'bucket' = '-1',
                   |  'global-index.enabled' = 'true',
                   |  'row-tracking.enabled' = 'true',
                   |  'data-evolution.enabled' = 'true',
-                  |  'fields.tags.index-options' = '{"fields":"tag_id,tag_key,tag_value"}'
+                  |  'fields.items.index-options' = '{"fields":"f_id,f_key,f_val"}'
                   |)
                   |""".stripMargin)
 
       val structType =
-        "STRUCT<tag_id: BIGINT, tag_key: STRING, tag_value: STRING, ignored: ARRAY<INT>>"
+        "STRUCT<f_id: BIGINT, f_key: STRING, f_val: STRING, extra: ARRAY<INT>>"
       val arrayType = s"ARRAY<$structType>"
-      spark.sql(
-        s"""
-           |INSERT INTO T_CLIP_TAGS VALUES
-           |  ('clip-a', 1, array(
-           |    named_struct('tag_id', 10L, 'tag_key', 'room', 'tag_value', 'kitchen', 'ignored', array(1)),
-           |    named_struct('tag_id', 20L, 'tag_key', 'scene', 'tag_value', 'office', 'ignored', array(2)))),
-           |  ('clip-b', 1, array(
-           |    named_struct('tag_id', 20L, 'tag_key', 'room', 'tag_value', 'kitchen', 'ignored', array(3)))),
-           |  ('clip-b', 2, CAST(NULL AS $arrayType)),
-           |  ('clip-c', 1, array(CAST(NULL AS $structType))),
-           |  ('clip-d', 1, CAST(array() AS $arrayType))
-           |""".stripMargin)
+      spark.sql(s"""
+                   |INSERT INTO T_ROW_ARRAY VALUES
+                   |  ('r1', 1, array(
+                   |    named_struct('f_id', 10L, 'f_key', 'k1', 'f_val', 'v1', 'extra', array(1)),
+                   |    named_struct('f_id', 20L, 'f_key', 'k2', 'f_val', 'v2', 'extra', array(2)))),
+                   |  ('r2', 1, array(
+                   |    named_struct('f_id', 20L, 'f_key', 'k1', 'f_val', 'v1', 'extra', array(3)))),
+                   |  ('r2', 2, CAST(NULL AS $arrayType)),
+                   |  ('r3', 1, array(CAST(NULL AS $structType))),
+                   |  ('r4', 1, CAST(array() AS $arrayType))
+                   |""".stripMargin)
 
       val output = spark
         .sql(
-          "CALL sys.create_global_index(table => 'test.T_CLIP_TAGS', " +
-            "index_column => 'tags', index_type => 'multivalue', " +
+          "CALL sys.create_global_index(table => 'test.T_ROW_ARRAY', " +
+            "index_column => 'items', index_type => 'multivalue', " +
             "options => 'sorted-index.records-per-file=2')")
         .collect()
         .head
       assert(output.getBoolean(0))
 
-      val table = loadTable("T_CLIP_TAGS")
+      val table = loadTable("T_ROW_ARRAY")
       val children = table
         .rowType()
-        .getField("tags")
+        .getField("items")
         .`type`()
         .asInstanceOf[org.apache.paimon.types.ArrayType]
         .getElementType
         .asInstanceOf[org.apache.paimon.types.RowType]
       val expectedIds = Array(
-        children.getField("tag_id").id(),
-        children.getField("tag_key").id(),
-        children.getField("tag_value").id()
+        children.getField("f_id").id(),
+        children.getField("f_key").id(),
+        children.getField("f_val").id()
       ).sorted
 
       val files = table
@@ -494,20 +493,20 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
       val read = table
         .newReadBuilder()
         .withFilter(new org.apache.paimon.predicate.PredicateBuilder(table.rowType())
-          .arrayContains("tags.tag_id", 10L))
-      val clips = scala.collection.mutable.ArrayBuffer[String]()
+          .arrayContains("items.f_id", 10L))
+      val matched = scala.collection.mutable.ArrayBuffer[String]()
       read
         .newRead()
         .executeFilter()
         .createReader(read.newScan().plan())
-        .forEachRemaining(row => clips += row.getString(0).toString)
-      assert(clips == Seq("clip-a"))
+        .forEachRemaining(row => matched += row.getString(0).toString)
+      assert(matched == Seq("r1"))
 
       // Removing the selector after building the index must not break ordinary scans.
-      spark.sql("ALTER TABLE T_CLIP_TAGS UNSET TBLPROPERTIES ('fields.tags.index-options')")
+      spark.sql("ALTER TABLE T_ROW_ARRAY UNSET TBLPROPERTIES ('fields.items.index-options')")
       checkAnswer(
-        spark.sql("SELECT clip_id, data_revision FROM T_CLIP_TAGS WHERE tags IS NULL"),
-        Seq(org.apache.spark.sql.Row("clip-b", 2L)))
+        spark.sql("SELECT id, seq FROM T_ROW_ARRAY WHERE items IS NULL"),
+        Seq(org.apache.spark.sql.Row("r2", 2L)))
     }
   }
 

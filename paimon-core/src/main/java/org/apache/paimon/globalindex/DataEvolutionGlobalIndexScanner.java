@@ -500,7 +500,8 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                                     .map(file -> file.globalIndexMeta().rowRange())
                                     .collect(Collectors.toList()),
                             true),
-                    eligibleRows);
+                    eligibleRows,
+                    table.globalIndexCache());
         } catch (IOException e) {
             throw new RuntimeException("Failed to evaluate global index query", e);
         }
@@ -629,7 +630,11 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                 }
                 GlobalIndexReader reader =
                         ((BitmapGlobalIndexer) globalIndexer)
-                                .createShardedReader(indexFileReadWrite, shards, executor);
+                                .createShardedReader(
+                                        indexFileReadWrite,
+                                        shards,
+                                        executor,
+                                        table.globalIndexCache());
                 readers.add(logLookup(Collections.singletonList(reader), indexType, group));
                 continue;
             }

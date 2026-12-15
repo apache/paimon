@@ -175,8 +175,7 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
     public CompletableFuture<Optional<GlobalIndexResult>> visitEqual(
             FieldRef fieldRef, Object literal) {
         return visitParallel(
-                () -> fileSelector.visitEqual(fieldRef, literal),
-                reader -> visitEqual(reader, literal));
+                () -> selectEqualFiles(fieldRef, literal), reader -> visitEqual(reader, literal));
     }
 
     @Override
@@ -349,17 +348,25 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
                 new ArrayList<>(selected.size());
         for (GlobalIndexIOMeta meta : selected) {
-            futures.add(
-                    CompletableFuture.supplyAsync(
-                            () -> visitor.apply(getOrCreateReader(meta)), executor));
+            futures.add(visitFile(meta, visitor));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
                 .thenApply(v -> unionResults(selected, futures));
     }
 
+    protected <T> CompletableFuture<T> visitFile(GlobalIndexIOMeta meta, Function<R, T> visitor) {
+        return CompletableFuture.supplyAsync(
+                () -> visitor.apply(getOrCreateReader(meta)), executor);
+    }
+
     protected CompletableFuture<Optional<GlobalIndexResult>> visitAllFiles(
             Function<R, Optional<GlobalIndexResult>> visitor) {
         return visitSelectedFiles(Optional.of(files), visitor);
+    }
+
+    protected Optional<List<GlobalIndexIOMeta>> selectEqualFiles(
+            FieldRef fieldRef, Object literal) {
+        return fileSelector.visitEqual(fieldRef, literal);
     }
 
     protected Optional<List<GlobalIndexIOMeta>> selectContainsFiles(

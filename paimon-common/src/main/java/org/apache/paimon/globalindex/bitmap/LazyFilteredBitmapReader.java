@@ -19,6 +19,7 @@
 package org.apache.paimon.globalindex.bitmap;
 
 import org.apache.paimon.globalindex.ContainsRefiningGlobalIndexReader;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -37,9 +38,13 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
@@ -52,6 +57,7 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
     private final KeySerializer keySerializer;
     @Nullable private final List<Range> coverage;
     @Nullable private final GlobalIndexReader overlappingComplements;
+    @Nullable private final GlobalIndexCache cache;
 
     LazyFilteredBitmapReader(
             GlobalIndexFileReader fileReader,
@@ -59,10 +65,12 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
             KeySerializer keySerializer,
             long fallbackScanMaxSize,
             long totalRowCount,
-            ExecutorService executor) {
+            ExecutorService executor,
+            @Nullable GlobalIndexCache sharedCache) {
         super(files, keySerializer, fallbackScanMaxSize, totalRowCount, executor);
         this.fileReader = fileReader;
         this.keySerializer = keySerializer;
+        this.cache = sharedCache;
         this.coverage = null;
         this.overlappingComplements = null;
     }
@@ -72,10 +80,12 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
             Map<Range, List<GlobalIndexIOMeta>> shards,
             KeySerializer keySerializer,
             long fallbackScanMaxSize,
-            ExecutorService executor) {
+            ExecutorService executor,
+            @Nullable GlobalIndexCache sharedCache) {
         super(shardedFiles(shards), keySerializer, fallbackScanMaxSize, 0, executor);
         this.fileReader = fileReader;
         this.keySerializer = keySerializer;
+        this.cache = sharedCache;
         List<Range> ranges = new ArrayList<>(shards.keySet());
         List<Range> disjointRanges = Range.sortAndMergeOverlap(ranges);
         this.coverage = Range.mergeSortedAsPossible(disjointRanges);
@@ -93,7 +103,8 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
                                                     keySerializer,
                                                     fallbackScanMaxSize,
                                                     range.count(),
-                                                    executor),
+                                                    executor,
+                                                    sharedCache),
                                             range.from,
                                             range.to)));
             this.overlappingComplements = new UnionGlobalIndexReader(readers);
@@ -232,6 +243,51 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
         }
     }
 
+    CompletableFuture<Optional<GlobalIndexResult>> visitAllKeys(
+            FieldRef field, List<Object> literals) {
+        Set<Object> keys = new TreeSet<>(keySerializer.createComparator());
+        keys.addAll(literals);
+        Map<GlobalIndexIOMeta, List<Object>> byFile = new LinkedHashMap<>();
+        Map<Object, RoaringNavigableMap64> spanningKeys =
+                new TreeMap<>(keySerializer.createComparator());
+        for (Object key : keys) {
+            Optional<List<GlobalIndexIOMeta>> selected = selectEqualFiles(field, key);
+            if (!selected.isPresent()) {
+                return CompletableFuture.completedFuture(Optional.empty());
+            }
+            if (selected.get().isEmpty()) {
+                return CompletableFuture.completedFuture(
+                        Optional.of(GlobalIndexResult.createEmpty()));
+            }
+            if (selected.get().size() > 1) {
+                spanningKeys.put(key, new RoaringNavigableMap64());
+            }
+            for (GlobalIndexIOMeta file : selected.get()) {
+                byFile.computeIfAbsent(file, ignored -> new ArrayList<>()).add(key);
+            }
+        }
+
+        // Scan each file once. Intersect file-local keys immediately, but wait for every file
+        // to contribute to a spanning key's union before intersecting it.
+        List<CompletableFuture<Optional<RoaringNavigableMap64>>> results = new ArrayList<>();
+        for (Map.Entry<GlobalIndexIOMeta, List<Object>> entry : byFile.entrySet()) {
+            List<Object> fileKeys = entry.getValue();
+            results.add(visitFile(entry.getKey(), r -> r.visitAllKeys(fileKeys, spanningKeys)));
+        }
+        return CompletableFuture.allOf(results.toArray(new CompletableFuture[0]))
+                .thenApply(
+                        ignored -> {
+                            List<RoaringNavigableMap64> matches =
+                                    new ArrayList<>(spanningKeys.values());
+                            results.forEach(future -> future.join().ifPresent(matches::add));
+                            RoaringNavigableMap64 result = matches.get(0);
+                            for (int i = 1; i < matches.size() && !result.isEmpty(); i++) {
+                                result.and(matches.get(i));
+                            }
+                            return Optional.of(GlobalIndexResult.create(result));
+                        });
+    }
+
     @Override
     protected Optional<GlobalIndexResult> visitIsNull(BitmapIndexReader reader) {
         return reader.visitIsNull();
@@ -323,7 +379,7 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
     protected BitmapIndexReader openReader(GlobalIndexIOMeta meta) {
         try {
             GlobalIndexIOMeta file = meta instanceof ShardFile ? ((ShardFile) meta).original : meta;
-            return new BitmapIndexReader(keySerializer, fileReader, file);
+            return new BitmapIndexReader(keySerializer, fileReader, file, cache);
         } catch (IOException e) {
             throw new RuntimeException(
                     "Can't create bitmap index reader for " + meta.filePath(), e);

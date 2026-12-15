@@ -88,6 +88,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -321,7 +322,7 @@ class GlobalIndexQueryTest {
                         CompletableFuture.completedFuture(
                                 Optional.of(GlobalIndexResult.fromRange(new Range(0, 99)))));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any()))
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
                 .thenReturn(reader);
         GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
         when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
@@ -415,7 +416,7 @@ class GlobalIndexQueryTest {
         when(reader.visitIsNotNull(any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any()))
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
                 .thenAnswer(
                         invocation -> {
                             List<GlobalIndexIOMeta> selected = invocation.getArgument(1);
@@ -559,7 +560,8 @@ class GlobalIndexQueryTest {
                                                         lowerInclusive ? 5 : 6,
                                                         upperInclusive ? 9 : 8)))));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), eq(100L), anyList(), any())).thenReturn(reader);
+        when(indexer.createReader(any(), anyList(), eq(100L), anyList(), any(), any()))
+                .thenReturn(reader);
         GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
         when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
         try (MockedStatic<GlobalIndexerFactoryUtils> factories =
@@ -577,6 +579,7 @@ class GlobalIndexQueryTest {
                             argThat(selected -> selected.size() == 3),
                             eq(100L),
                             anyList(),
+                            any(),
                             any());
             verify(reader).visitRange(any(), eq(5), eq(9), eq(lowerInclusive), eq(upperInclusive));
 
@@ -717,6 +720,23 @@ class GlobalIndexQueryTest {
         }
         assertThat(files).hasSize(2);
         PredicateBuilder b = new PredicateBuilder(rowType);
+        if ("bitmap".equals(indexType)) {
+            List<Object> keys = Arrays.asList(1, 2);
+            List<Range> rows = Collections.singletonList(new Range(100, 102));
+            for (boolean negated : new boolean[] {false, true}) {
+                Predicate filter = negated ? b.notIn(0, keys) : b.in(0, keys);
+                GlobalIndexQuery query =
+                        GlobalIndexQuery.create(rowType, filter, files, paths, new Options());
+                FileIO counting = spy(fileIO);
+                assertThat(query.evaluate(counting, new Options(), rows).results().toRangeList())
+                        .isEqualTo(
+                                negated
+                                        ? Collections.emptyList()
+                                        : Collections.singletonList(new Range(101, 102)));
+                // Open the value file once, plus the null-only file for NOT IN.
+                verify(counting, times(negated ? 2 : 1)).newInputStream(any(Path.class));
+            }
+        }
         List<Predicate> predicates =
                 Arrays.asList(b.isNotNull(0), b.notEqual(0, 1), b.notIn(0, Arrays.asList(1, 3)));
         for (int i = 0; i < predicates.size(); i++) {
@@ -859,7 +879,7 @@ class GlobalIndexQueryTest {
                         CompletableFuture.completedFuture(
                                 Optional.of(GlobalIndexResult.fromRange(new Range(0, 0)))));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any()))
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
                 .thenReturn(reader);
         GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
         when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
@@ -969,7 +989,7 @@ class GlobalIndexQueryTest {
         when(reader.visitIsNaN(any()))
                 .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any()))
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
                 .thenReturn(reader);
         GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
         when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
@@ -1034,7 +1054,7 @@ class GlobalIndexQueryTest {
                         CompletableFuture.completedFuture(
                                 Optional.of(GlobalIndexResult.fromRange(new Range(0, count - 1)))));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any()))
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
                 .thenReturn(reader);
         GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
         when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
@@ -1069,6 +1089,7 @@ class GlobalIndexQueryTest {
                             anyList(),
                             eq(count),
                             eq(Collections.singletonList(new Range(0, count - 1))),
+                            any(),
                             any());
         }
     }
@@ -1099,7 +1120,7 @@ class GlobalIndexQueryTest {
                         CompletableFuture.completedFuture(
                                 Optional.of(GlobalIndexResult.create(rows))));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any()))
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
                 .thenReturn(reader);
         GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
         when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
@@ -1157,7 +1178,7 @@ class GlobalIndexQueryTest {
                                     .isEmpty())
                     .isTrue();
             verify(indexer, times(3))
-                    .createReader(any(), anyList(), eq(lastRow + 1), anyList(), any());
+                    .createReader(any(), anyList(), eq(lastRow + 1), anyList(), any(), any());
             verify(reader, times(3)).close();
             assertThat(rows.getLongCardinality()).isEqualTo(lastRow);
         }
@@ -1175,7 +1196,8 @@ class GlobalIndexQueryTest {
                         CompletableFuture.completedFuture(
                                 Optional.of(GlobalIndexResult.fromRange(new Range(0, 99)))));
         GlobalIndexer indexer = mock(GlobalIndexer.class);
-        when(indexer.createReader(any(), anyList(), eq(100L), anyList(), any())).thenReturn(reader);
+        when(indexer.createReader(any(), anyList(), eq(100L), anyList(), any(), any()))
+                .thenReturn(reader);
         GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
         when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
         FileIO fileIO = mock(FileIO.class);
@@ -1203,6 +1225,7 @@ class GlobalIndexQueryTest {
                             anyList(),
                             eq(100L),
                             eq(Collections.singletonList(new Range(10, 19))),
+                            any(),
                             any());
             verify(indexer)
                     .createReader(
@@ -1210,8 +1233,10 @@ class GlobalIndexQueryTest {
                             anyList(),
                             eq(100L),
                             eq(Collections.singletonList(new Range(30, 39))),
+                            any(),
                             any());
-            verify(indexer, times(2)).createReader(any(), anyList(), eq(100L), anyList(), any());
+            verify(indexer, times(2))
+                    .createReader(any(), anyList(), eq(100L), anyList(), any(), any());
         }
     }
 
