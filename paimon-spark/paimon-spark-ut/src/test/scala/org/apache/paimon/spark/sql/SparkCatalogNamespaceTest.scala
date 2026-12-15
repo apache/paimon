@@ -544,6 +544,70 @@ class SparkCatalogNamespaceTest extends RestViewCompatibilityTestBase {
     sql("USE paimon.default")
   }
 
+  test("a newly registered catalog cannot redirect a view or materialized view source") {
+    sql("CREATE NAMESPACE paimon.dept.eu")
+    sql(
+      "CREATE TABLE paimon.dept.eu.orders (id INT) USING paimon TBLPROPERTIES (" +
+        "'row-tracking.enabled'='true','data-evolution.enabled'='true','bucket'='-1')")
+    sql("INSERT INTO paimon.dept.eu.orders VALUES (11)")
+    sql("USE paimon.dept.eu")
+    sql("CREATE VIEW regular AS SELECT * FROM dept.eu.orders")
+    sql("CREATE MATERIALIZED VIEW stored AS SELECT * FROM dept.eu.orders")
+    sql("CREATE VIEW amended AS SELECT 0 AS id")
+    sql("CALL sys.alter_view_dialect('amended', 'update', 'spark', 'SELECT * FROM dept.eu.orders')")
+    withSparkSQLConf(
+      "spark.sql.catalog.dept" -> classOf[SparkCatalog].getName,
+      "spark.sql.catalog.dept.warehouse" -> (tempDBDir.getCanonicalPath + "/dept")) {
+      sql("CREATE NAMESPACE dept.eu")
+      sql("CREATE TABLE dept.eu.orders (id INT) USING paimon")
+      sql("INSERT INTO dept.eu.orders VALUES (42)")
+      checkAnswer(sql("SELECT * FROM dept.eu.orders"), Row(42))
+      checkAnswer(sql("SELECT * FROM regular"), Row(11))
+      checkAnswer(sql("SELECT * FROM amended"), Row(11))
+      sql("INSERT INTO paimon.dept.eu.orders VALUES (12)")
+      sql("REFRESH MATERIALIZED VIEW stored")
+      checkAnswer(sql("SELECT * FROM stored"), Seq(Row(11), Row(12)))
+    }
+    sql("USE paimon.default")
+  }
+
+  test("an absent catalog alias cannot redirect local views or materialized refreshes") {
+    sql("CREATE NAMESPACE paimon.aliases.cn")
+    sql("CREATE NAMESPACE paimon.source_alias.aliases.cn")
+    val options =
+      "TBLPROPERTIES ('row-tracking.enabled'='true','data-evolution.enabled'='true','bucket'='-1')"
+    sql(s"CREATE TABLE paimon.aliases.cn.orders (id INT) USING paimon $options")
+    sql(s"CREATE TABLE paimon.source_alias.aliases.cn.orders (id INT) USING paimon $options")
+    sql("INSERT INTO paimon.aliases.cn.orders VALUES (31)")
+    sql("INSERT INTO paimon.source_alias.aliases.cn.orders VALUES (91), (92)")
+    val alias = spark.sparkContext.getConf.getAllWithPrefix("spark.sql.catalog.paimon.").map {
+      case (key, value) => s"spark.sql.catalog.source_alias.$key" -> value
+    }
+    withSparkSQLConf(
+      (alias :+ ("spark.sql.catalog.source_alias" -> classOf[SparkCatalog].getName)): _*) {
+      sql("USE source_alias.aliases.cn")
+      sql("CREATE VIEW local_view AS SELECT * FROM orders")
+      sql("CREATE VIEW changes AS SELECT * FROM paimon_incremental_query('orders', '0', '1')")
+      sql("CREATE MATERIALIZED VIEW stored AS SELECT id FROM orders")
+      sql("USE paimon.aliases.cn")
+      Seq("local_view", "changes", "stored").foreach {
+        name => checkAnswer(sql(s"SELECT * FROM $name"), Row(31))
+      }
+    }
+    val reader = spark.newSession()
+    reader.sql("USE paimon.aliases.cn")
+    reader.sql("INSERT INTO paimon.source_alias.aliases.cn.orders VALUES (93)")
+    Seq("SELECT * FROM local_view", "SELECT * FROM changes", "REFRESH MATERIALIZED VIEW stored")
+      .foreach {
+        statement =>
+          assert(intercept[Exception] {
+            reader.sql(statement).collect()
+          }.getMessage.contains("source_alias"))
+      }
+    checkAnswer(reader.sql("SELECT * FROM stored"), Row(31))
+    sql("USE paimon.default")
+  }
+
   test("recursive references through REST catalog aliases cannot replace an existing view") {
     sql("CREATE NAMESPACE paimon.recursive_alias.cn")
     sql("USE paimon.recursive_alias.cn")
@@ -560,6 +624,18 @@ class SparkCatalogNamespaceTest extends RestViewCompatibilityTestBase {
         }.getMessage.contains("Recursive Paimon view"))
         checkAnswer(sql("SELECT * FROM saved"), Row(11))
     }
+    sql("USE paimon.default")
+  }
+
+  test("materialized views accept a nested source without the catalog prefix") {
+    sql("CREATE NAMESPACE paimon.mv.eu")
+    sql(
+      "CREATE TABLE paimon.mv.eu.orders (id INT) USING paimon TBLPROPERTIES (" +
+        "'row-tracking.enabled'='true','data-evolution.enabled'='true','bucket'='-1')")
+    sql("INSERT INTO paimon.mv.eu.orders VALUES (11)")
+    sql("USE paimon.mv.eu")
+    sql("CREATE MATERIALIZED VIEW recent AS SELECT id FROM mv.eu.orders")
+    checkAnswer(sql("SELECT * FROM recent"), Row(11))
     sql("USE paimon.default")
   }
 

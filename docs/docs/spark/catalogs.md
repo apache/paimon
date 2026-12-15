@@ -222,6 +222,39 @@ If that catalog fails to load, the operation fails. To select a local database
 whose first component matches a catalog, quote the full database name or include
 the catalog explicitly.
 
+Spark uses the current catalog and namespace when you create or replace a REST
+catalog view, or add or update its Spark query with `sys.alter_view_dialect`.
+Spark records the source tables, persistent Paimon functions and their table
+arguments, including functions in `LATERAL VIEW`, time travel queries and
+constant table and function names in `IDENTIFIER(...)`. For example, after
+`USE paimon.sales.cn`, a view using `IDENTIFIER('sys.max_pt')('orders')`
+keeps reading `paimon.sales.cn.orders` when the reader switches databases.
+File references such as
+`` parquet.`/data/orders` `` keep their original paths. A persistent view cannot
+depend on a temporary function, a session temporary view or a global temporary view.
+This also applies when a temporary function overrides a Spark built-in. Queries
+against an existing view keep using the original built-in.
+
+`SHOW CREATE TABLE` includes the qualified view name, query and any properties
+needed to replay the DDL after switching catalogs. Spark quotes generated
+identifiers so namespace components such as `order` also work when ANSI
+reserved keywords are enforced. Keep these properties when
+recreating the view. New views and materialized views keep their source tables
+even if a catalog with the same name as a namespace is registered later.
+Register each source catalog under its original name in the reading or refreshing
+session. This includes the view's own catalog when the query references a local
+table, even if you access the view through another alias for the same REST
+warehouse. A missing source catalog causes the query or refresh to fail.
+Older definitions without recorded dependencies still
+use the catalogs registered in the reader's session. For views with no recorded
+creation context, Spark resolves unqualified tables relative to the view.
+
+Materialized views and Spark 4.2 semantic views resolve unqualified sources
+relative to the view itself. Ossie semantic views only accept sources in their
+own catalog. In a model in `paimon.sales.cn`, the source names `orders`,
+`sales.cn.orders` and `paimon.sales.cn.orders` all refer to the same table,
+even if the reader has registered another catalog named `sales`.
+
 `SHOW NAMESPACES` lists immediate children. A parent such as `sales` is visible even
 if only `sales.cn` exists. You can use `USE` and `SHOW NAMESPACES` on this implicit
 parent. The parent has no tables, views or functions of its own.

@@ -172,4 +172,55 @@ abstract class RestViewCompatibilityTestBase extends PaimonSparkTestWithRestCata
       assert(intercept[IllegalArgumentException](sql(ddl)).getMessage.contains("Spark 3.4"))
     }
   }
+
+  test("missing catalog cannot redirect a view, TVF or materialized refresh to a local table") {
+    sql("CREATE NAMESPACE paimon.regional.sales")
+    sql("CREATE NAMESPACE paimon.reports.cn")
+    sql("USE paimon.reports.cn")
+    val options =
+      "TBLPROPERTIES ('row-tracking.enabled'='true','data-evolution.enabled'='true','bucket'='-1')"
+    sql(s"CREATE TABLE paimon.regional.sales.orders (id INT) USING paimon $options")
+    sql("INSERT INTO paimon.regional.sales.orders VALUES (91), (92)")
+    withSparkSQLConf(
+      "spark.sql.catalog.regional" -> classOf[SparkCatalog].getName,
+      "spark.sql.catalog.regional.warehouse" -> (tempDBDir.getCanonicalPath + "/regional")) {
+      sql("CREATE NAMESPACE regional.sales")
+      sql(s"CREATE TABLE regional.sales.orders (id INT) USING paimon $options")
+      sql("INSERT INTO regional.sales.orders VALUES (31)")
+      sql("CREATE VIEW regular AS SELECT * FROM regional.sales.orders")
+      sql(
+        "CREATE VIEW changes AS SELECT * FROM " +
+          "paimon_incremental_query('regional.sales.orders', '0', '1')")
+      sql("CREATE VIEW amended AS SELECT 0 AS id")
+      sql(
+        "CALL sys.alter_view_dialect('amended', 'update', 'spark', " +
+          "'SELECT * FROM regional.sales.orders')")
+      sql("CREATE MATERIALIZED VIEW stored AS SELECT id FROM regional.sales.orders")
+      Seq("regular", "changes", "amended", "stored").foreach {
+        name => checkAnswer(sql(s"SELECT * FROM $name"), Row(31))
+      }
+    }
+    val reader = spark.newSession()
+    reader.sql("USE paimon.reports.cn")
+    reader.sql("INSERT INTO paimon.regional.sales.orders VALUES (93)")
+    Seq(
+      "SELECT * FROM regular",
+      "SELECT * FROM changes",
+      "SELECT * FROM amended",
+      "REFRESH MATERIALIZED VIEW stored").foreach {
+      statement =>
+        assert(intercept[Exception] {
+          reader.sql(statement).collect()
+        }.getMessage.contains("regional"))
+    }
+    checkAnswer(reader.sql("SELECT * FROM stored"), Row(31))
+    val ddl = reader.sql("SHOW CREATE TABLE regular").head().getString(0)
+    reader.sql("DROP VIEW regular")
+    assert(intercept[Exception](reader.sql(ddl)).getMessage.contains("regional"))
+    reader.sql("CALL sys.alter_view_dialect('amended', 'update', 'spark', 'SELECT 7 AS id')")
+    checkAnswer(reader.sql("SELECT * FROM amended"), Row(7))
+    reader.sql("CALL sys.alter_view_dialect('amended', 'drop', 'spark')")
+    checkAnswer(reader.sql("SELECT * FROM amended"), Row(0))
+    sql("USE paimon.default")
+  }
 }
