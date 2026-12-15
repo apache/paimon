@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.source;
 
+import org.apache.paimon.CoreOptions.GlobalIndexSearchMode;
 import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
@@ -81,7 +82,7 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
 
     private static final long serialVersionUID = 1L;
 
-    private static final Comparator<Candidate> BEST_FIRST =
+    static final Comparator<Candidate> BEST_FIRST =
             (left, right) -> {
                 int distance = Float.compare(left.distance, right.distance);
                 if (distance != 0) {
@@ -172,14 +173,26 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
     }
 
     protected List<BucketVectorSearchSplit> bucketSplits(PrimaryKeyVectorScan.Plan plan) {
-        List<BucketVectorSearchSplit> splits = new ArrayList<>(plan.splits().size());
-        for (VectorSearchSplit split : plan.splits()) {
-            splits.add((BucketVectorSearchSplit) split);
-        }
-        return splits;
+        return plan.bucketSplits();
     }
 
     protected SearchParameters searchParameters(List<BucketVectorSearchSplit> splits) {
+        VectorIndexOptions resolved = vectorOptions(table, vectorField, filter, splits);
+        int refineFactor =
+                VectorSearchRefineOptions.resolve(
+                        searchOptions,
+                        resolved.options().toMap(),
+                        vectorField.name(),
+                        resolved.type());
+        return new SearchParameters(
+                resolved, refineFactor, VectorSearchRefineOptions.searchLimit(limit, refineFactor));
+    }
+
+    static VectorIndexOptions vectorOptions(
+            FileStoreTable table,
+            DataField vectorField,
+            @Nullable Predicate filter,
+            List<BucketVectorSearchSplit> splits) {
         String indexType = null;
         for (BucketVectorSearchSplit split : splits) {
             Set<String> payloadTypes = new HashSet<>();
@@ -206,16 +219,7 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
             }
         }
         Options tableOptions = table.coreOptions().toConfiguration();
-        VectorIndexOptions resolved =
-                VectorIndexOptions.resolve(tableOptions, indexType, vectorField.name());
-        int refineFactor =
-                VectorSearchRefineOptions.resolve(
-                        searchOptions,
-                        resolved.options().toMap(),
-                        vectorField.name(),
-                        resolved.type());
-        return new SearchParameters(
-                resolved, refineFactor, VectorSearchRefineOptions.searchLimit(limit, refineFactor));
+        return VectorIndexOptions.resolve(tableOptions, indexType, vectorField.name());
     }
 
     protected SearchResult searchBuckets(
@@ -277,7 +281,13 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
     }
 
     SearchContext createSearchContext(SearchParameters parameters) {
-        return new SearchContext(table, parameters);
+        return new SearchContext(
+                table,
+                parameters,
+                vectorField,
+                filter,
+                searchOptions,
+                table.coreOptions().vectorIndexSearchMode());
     }
 
     protected GlobalIndexResult createResult(
@@ -320,6 +330,35 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
             throws IOException {
         DataSplit dataSplit = split.dataSplit();
         SearchParameters parameters = context.parameters;
+        Bucket bucket = prepareBucket(split, context);
+        return bucket.search
+                .searchBatchAsync(
+                        bucket.state,
+                        bucket.files,
+                        bucket.deletionVectors,
+                        bucket.rowRanges,
+                        queries,
+                        parameters.indexedLimit,
+                        limit,
+                        context.executor)
+                .thenApply(
+                        bucketResults -> {
+                            List<SearchResult> results = new ArrayList<>(bucketResults.size());
+                            for (PrimaryKeyVectorBucketSearch.Result result : bucketResults) {
+                                results.add(
+                                        new SearchResult(
+                                                candidates(dataSplit, result.indexedCandidates()),
+                                                candidates(dataSplit, result.exactCandidates())));
+                            }
+                            return Collections.unmodifiableList(results);
+                        });
+    }
+
+    static Bucket prepareBucket(BucketVectorSearchSplit split, SearchContext context)
+            throws IOException {
+        DataSplit dataSplit = split.dataSplit();
+        DataField vectorField = context.vectorField;
+        SearchParameters parameters = context.parameters;
         List<DataFileMeta> activeFiles =
                 dataSplit.dataFiles().stream()
                         .filter(PrimaryKeyIndexSourcePolicy::shouldRead)
@@ -330,7 +369,7 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
                         parameters.vectorOptions.type(),
                         dataSplit.dataFiles(),
                         split.payloadFiles(),
-                        filter != null || !split.rowRangesByFile().isEmpty());
+                        context.filter != null || !split.rowRangesByFile().isEmpty());
         Map<String, DeletionVector> deletionVectors = deletionVectors(dataSplit, context.fileIO);
         PkVectorDataFileReader.Factory readerFactory =
                 new PkVectorDataFileReader.Factory(
@@ -352,33 +391,40 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
                 new PrimaryKeyVectorBucketSearch(
                         readerFactory,
                         annSearcher,
-                        searchOptions,
+                        context.searchOptions,
                         parameters.vectorOptions.metric(),
-                        table.coreOptions().vectorIndexSearchMode());
-        return bucketSearch
-                .searchBatchAsync(
-                        state,
-                        activeFiles,
-                        deletionVectors,
-                        rowRangesByFile(split),
-                        queries,
-                        parameters.indexedLimit,
-                        limit,
-                        context.executor)
-                .thenApply(
-                        bucketResults -> {
-                            List<SearchResult> results = new ArrayList<>(bucketResults.size());
-                            for (PrimaryKeyVectorBucketSearch.Result result : bucketResults) {
-                                results.add(
-                                        new SearchResult(
-                                                candidates(dataSplit, result.indexedCandidates()),
-                                                candidates(dataSplit, result.exactCandidates())));
-                            }
-                            return Collections.unmodifiableList(results);
-                        });
+                        context.searchMode);
+        return new Bucket(
+                bucketSearch,
+                state,
+                activeFiles,
+                deletionVectors,
+                rowRangesByFile(split, context.table, context.filter));
     }
 
-    private Map<String, List<Range>> rowRangesByFile(BucketVectorSearchSplit split)
+    static final class Bucket {
+        final PrimaryKeyVectorBucketSearch search;
+        final PkVectorBucketIndexState state;
+        final List<DataFileMeta> files;
+        final Map<String, DeletionVector> deletionVectors;
+        final Map<String, List<Range>> rowRanges;
+
+        private Bucket(
+                PrimaryKeyVectorBucketSearch search,
+                PkVectorBucketIndexState state,
+                List<DataFileMeta> files,
+                Map<String, DeletionVector> deletionVectors,
+                Map<String, List<Range>> rowRanges) {
+            this.search = search;
+            this.state = state;
+            this.files = files;
+            this.deletionVectors = deletionVectors;
+            this.rowRanges = rowRanges;
+        }
+    }
+
+    private static Map<String, List<Range>> rowRangesByFile(
+            BucketVectorSearchSplit split, FileStoreTable table, @Nullable Predicate filter)
             throws IOException {
         Map<String, List<Range>> result = new LinkedHashMap<>(split.rowRangesByFile());
         if (filter == null) {
@@ -390,13 +436,18 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
             DataFileMeta dataFile = dataSplit.dataFiles().get(i);
             result.put(
                     dataFile.fileName(),
-                    residualRowRanges(dataSplit, i, result.get(dataFile.fileName())));
+                    residualRowRanges(
+                            table, filter, dataSplit, i, result.get(dataFile.fileName())));
         }
         return result;
     }
 
-    private List<Range> residualRowRanges(
-            DataSplit source, int fileIndex, @Nullable List<Range> candidateRanges)
+    private static List<Range> residualRowRanges(
+            FileStoreTable table,
+            Predicate filter,
+            DataSplit source,
+            int fileIndex,
+            @Nullable List<Range> candidateRanges)
             throws IOException {
         DataFileMeta dataFile = source.dataFiles().get(fileIndex);
         if (dataFile.rowCount() == 0) {
@@ -428,7 +479,9 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
                                 : candidateRanges,
                         null);
         ReadBuilder readBuilder =
-                table.newReadBuilder().withReadType(filterReadType()).withFilter(filter);
+                table.newReadBuilder()
+                        .withReadType(filterReadType(table, filter))
+                        .withFilter(filter);
         RoaringNavigableMap64 positions = new RoaringNavigableMap64();
         try (RecordReader<InternalRow> reader =
                 readBuilder.newRead().executeFilter().createReader(allRows)) {
@@ -451,7 +504,7 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
         return positions.toRangeList();
     }
 
-    private RowType filterReadType() {
+    private static RowType filterReadType(FileStoreTable table, Predicate filter) {
         Set<String> filterFields = PredicateVisitor.collectFieldNames(filter);
         List<String> readFields = new ArrayList<>();
         for (String field : table.rowType().getFieldNames()) {
@@ -462,17 +515,10 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
         return table.rowType().project(readFields);
     }
 
-    private static List<Candidate> candidates(
-            DataSplit split, List<PkVectorSearchResult> searchResults) {
+    static List<Candidate> candidates(DataSplit split, List<PkVectorSearchResult> searchResults) {
         List<Candidate> candidates = new ArrayList<>(searchResults.size());
         for (PkVectorSearchResult result : searchResults) {
-            candidates.add(
-                    new Candidate(
-                            split.partition(),
-                            split.bucket(),
-                            result.dataFileName(),
-                            result.rowPosition(),
-                            result.distance()));
+            candidates.add(new Candidate(split, result));
         }
         return candidates;
     }
@@ -566,7 +612,7 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
         }
     }
 
-    private Map<String, DeletionVector> deletionVectors(DataSplit split, FileIO fileIO)
+    private static Map<String, DeletionVector> deletionVectors(DataSplit split, FileIO fileIO)
             throws IOException {
         DeletionVector.Factory factory =
                 DeletionVector.factory(
@@ -585,16 +631,20 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
         checkArgument(limit > 0, "Vector search limit must be positive: %s.", limit);
         PriorityQueue<Candidate> nearest = new PriorityQueue<>(limit, BEST_FIRST.reversed());
         for (Candidate candidate : candidates) {
-            if (nearest.size() < limit) {
-                nearest.add(candidate);
-            } else if (BEST_FIRST.compare(candidate, nearest.peek()) < 0) {
-                nearest.poll();
-                nearest.add(candidate);
-            }
+            offer(nearest, candidate, limit);
         }
         List<Candidate> result = new ArrayList<>(nearest);
         Collections.sort(result, BEST_FIRST);
         return Collections.unmodifiableList(result);
+    }
+
+    static void offer(PriorityQueue<Candidate> nearest, Candidate candidate, int limit) {
+        if (nearest.size() < limit) {
+            nearest.add(candidate);
+        } else if (BEST_FIRST.compare(candidate, nearest.peek()) < 0) {
+            nearest.poll();
+            nearest.add(candidate);
+        }
     }
 
     private static int compareBytes(byte[] left, byte[] right) {
@@ -618,6 +668,15 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
         private final String dataFileName;
         private final long rowPosition;
         private final float distance;
+
+        Candidate(DataSplit split, PkVectorSearchResult result) {
+            this(
+                    split.partition(),
+                    split.bucket(),
+                    result.dataFileName(),
+                    result.rowPosition(),
+                    result.distance());
+        }
 
         Candidate(
                 BinaryRow partition,
@@ -734,8 +793,7 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
         private final int refineFactor;
         private final int indexedLimit;
 
-        private SearchParameters(
-                VectorIndexOptions vectorOptions, int refineFactor, int indexedLimit) {
+        SearchParameters(VectorIndexOptions vectorOptions, int refineFactor, int indexedLimit) {
             this.vectorOptions = vectorOptions;
             this.refineFactor = refineFactor;
             this.indexedLimit = indexedLimit;
@@ -747,10 +805,26 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
         private final FileIO fileIO;
         private final IndexFileHandler indexFileHandler;
         private final KeyValueFileReaderFactory.Builder readerFactoryBuilder;
-        private final ExecutorService executor;
+        final ExecutorService executor;
+        private final FileStoreTable table;
+        private final DataField vectorField;
+        @Nullable private final Predicate filter;
+        private final Map<String, String> searchOptions;
+        private final GlobalIndexSearchMode searchMode;
         private final SearchParameters parameters;
 
-        private SearchContext(FileStoreTable table, SearchParameters parameters) {
+        SearchContext(
+                FileStoreTable table,
+                SearchParameters parameters,
+                DataField vectorField,
+                @Nullable Predicate filter,
+                Map<String, String> searchOptions,
+                GlobalIndexSearchMode searchMode) {
+            this.table = table;
+            this.vectorField = vectorField;
+            this.filter = filter;
+            this.searchOptions = searchOptions;
+            this.searchMode = searchMode;
             this.parameters = parameters;
             this.fileIO = table.fileIO();
             this.indexFileHandler = table.store().newIndexFileHandler();

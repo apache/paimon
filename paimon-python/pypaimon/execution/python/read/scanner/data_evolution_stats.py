@@ -257,6 +257,10 @@ class DataEvolutionGroupStatsFilter:
                 for child in predicate.literals
             )
 
+        constant = predicate.constant_value()
+        if constant is not None:
+            return constant
+
         index = predicate.index
         if index is None or index < 0 or index >= len(states):
             return True

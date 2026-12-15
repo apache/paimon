@@ -249,23 +249,6 @@ public final class BitmapGlobalIndexFormat {
         return bitmap;
     }
 
-    static RoaringNavigableMap64 readBitmapUnchecked(SeekableReader reader, BlockInfo block) {
-        try {
-            return readBitmap(reader, block);
-        } catch (IOException e) {
-            throw new RuntimeException("Failed to read bitmap global index block.", e);
-        }
-    }
-
-    static List<DictionaryBlockMeta> readIndexBlockUnchecked(
-            SeekableReader reader, BlockInfo block) {
-        try {
-            return readIndexBlock(reader, block);
-        } catch (IOException e) {
-            throw new RuntimeException("Failed to read bitmap dictionary block index.", e);
-        }
-    }
-
     private static BlockInfo writeCompressibleBlock(
             PositionOutputStream outputStream,
             DataOutputStream out,
@@ -489,6 +472,15 @@ public final class BitmapGlobalIndexFormat {
 
         DictionaryBlock(List<DictionaryEntry> entries) {
             this.entries = entries;
+        }
+
+        long retainedSizeInBytes() {
+            long size = 48;
+            for (DictionaryEntry entry : entries) {
+                // Entry, serialized key, byte array, block reference and list slot.
+                size += 96L + entry.key.bytes().length;
+            }
+            return size;
         }
 
         public List<DictionaryEntry> entries() {

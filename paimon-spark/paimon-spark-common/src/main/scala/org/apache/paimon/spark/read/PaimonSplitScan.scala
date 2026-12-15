@@ -29,6 +29,10 @@ import org.apache.spark.sql.types.StructType
 
 class PaimonSplitScanBuilder(val table: KnownSplitsTable) extends PaimonBaseScanBuilder {
 
+  // Partition filters are applied during split planning. These splits are already selected,
+  // so Spark must evaluate partition predicates on the rows it reads.
+  override protected def supportsPartitionFilterPushDown: Boolean = false
+
   override def build(): Scan = {
     PaimonSplitScan(
       table,
