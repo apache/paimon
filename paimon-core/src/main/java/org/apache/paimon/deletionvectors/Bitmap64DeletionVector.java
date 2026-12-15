@@ -145,30 +145,6 @@ public class Bitmap64DeletionVector implements DeletionVector {
         return bitmapData;
     }
 
-    // checks the size is equal to the bitmap data length + extra bytes for length and CRC
-    private static int readBitmapDataLength(ByteBuffer buffer, int size) {
-        int length = buffer.getInt();
-        int expectedLength = size - LENGTH_SIZE_BYTES - CRC_SIZE_BYTES;
-        Preconditions.checkArgument(
-                length == expectedLength,
-                "Invalid bitmap data length: %s, expected %s",
-                length,
-                expectedLength);
-        return length;
-    }
-
-    // validates magic bytes and deserializes the bitmap
-    private static OptimizedRoaringBitmap64 deserializeBitmap(byte[] bytes, int bitmapDataLength) {
-        ByteBuffer bitmapData = pointToBitmapData(bytes, bitmapDataLength);
-        int magicNumber = bitmapData.getInt();
-        Preconditions.checkArgument(
-                magicNumber == MAGIC_NUMBER,
-                "Invalid magic number: %s, expected %s",
-                magicNumber,
-                MAGIC_NUMBER);
-        return OptimizedRoaringBitmap64.deserialize(bitmapData);
-    }
-
     // generates a 32-bit unsigned checksum for the magic bytes and serialized bitmap
     private static int computeChecksum(byte[] bytes, int bitmapDataLength) {
         CRC32 crc = new CRC32();
