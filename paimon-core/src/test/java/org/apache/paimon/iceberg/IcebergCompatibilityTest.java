@@ -1127,6 +1127,62 @@ public class IcebergCompatibilityTest {
     }
 
     @Test
+    public void testIcebergOnlyRetainsLatestSnapshot() throws Exception {
+        RowType rowType = RowType.of(new DataType[] {DataTypes.INT()}, new String[] {"k"});
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN.key(), "1");
+        options.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MAX.key(), "1");
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType, Collections.emptyList(), Collections.emptyList(), -1, options);
+
+        String user = UUID.randomUUID().toString();
+        try (TableWriteImpl<?> write = table.newWrite(user);
+                TableCommitImpl commit = table.newCommit(user)) {
+            write.write(GenericRow.of(1));
+            commit.commit(1, write.prepareCommit(false, 1));
+            table.createTag("first", 1);
+            IcebergMetadata first =
+                    IcebergMetadata.fromPath(
+                            table.fileIO(),
+                            new Path(table.location(), "metadata/v1.metadata.json"));
+            write.write(GenericRow.of(2));
+            commit.commit(2, write.prepareCommit(false, 2));
+
+            IcebergMetadata second =
+                    IcebergMetadata.fromPath(
+                            table.fileIO(),
+                            new Path(table.location(), "metadata/v2.metadata.json"));
+            assertThat(second.snapshots())
+                    .extracting(IcebergSnapshot::snapshotId)
+                    .containsExactly(2L);
+            assertThat(second.refs()).doesNotContainKey("first");
+            assertThat(table.fileIO().exists(new Path(first.currentSnapshot().manifestList())))
+                    .isFalse();
+            assertThat(getIcebergResult()).containsExactlyInAnyOrder("Record(1)", "Record(2)");
+
+            write.write(GenericRow.of(3));
+            commit.commit(3, write.prepareCommit(false, 3));
+
+            IcebergMetadata third =
+                    IcebergMetadata.fromPath(
+                            table.fileIO(),
+                            new Path(table.location(), "metadata/v3.metadata.json"));
+            assertThat(third.snapshots())
+                    .extracting(IcebergSnapshot::snapshotId)
+                    .containsExactly(3L);
+            assertThat(third.refs()).doesNotContainKey("first");
+            assertThat(table.fileIO().exists(new Path(first.currentSnapshot().manifestList())))
+                    .isFalse();
+            assertThat(table.fileIO().exists(new Path(second.currentSnapshot().manifestList())))
+                    .isFalse();
+            assertThat(getIcebergTable().snapshot(1L)).isNull();
+            assertThat(getIcebergResult())
+                    .containsExactlyInAnyOrder("Record(1)", "Record(2)", "Record(3)");
+        }
+    }
+
+    @Test
     public void testIcebergSnapshotExpire() throws Exception {
         RowType rowType =
                 RowType.of(
