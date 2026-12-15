@@ -30,6 +30,7 @@ import org.apache.paimon.table.source.Split
 import org.apache.paimon.types.DataTypes
 import org.apache.paimon.utils.{CompressUtils, PartitionPathUtils}
 
+import org.apache.hadoop.io.compress.ZStandardCodec
 import org.apache.spark.sql.{AnalysisException, PaimonUtils, Row}
 import org.apache.spark.sql.catalyst.analysis.NoSuchPartitionException
 import org.apache.spark.sql.catalyst.plans.logical.AppendData
@@ -217,6 +218,152 @@ abstract class FormatTableTestBase extends PaimonHiveTestBase with AdaptiveSpark
                     Option(e.getMessage).exists(_.toLowerCase(Locale.ROOT).contains("overflow"))))
           }
         }
+      }
+    }
+  }
+
+  private def formatTable(name: String): FormatTable =
+    paimonCatalog.getTable(Identifier.create(hiveDbName, name)).asInstanceOf[FormatTable]
+
+  private def dataFiles(name: String): Seq[String] = {
+    val table = formatTable(name)
+    table
+      .fileIO()
+      .listStatus(new Path(table.location()))
+      .map(_.getPath.getName)
+      .filterNot(n => n.startsWith("_") || n.startsWith("."))
+      .toSeq
+  }
+
+  test("Format table: engine writes with the format options of the table") {
+    withSparkSQLConf("spark.paimon.format-table.implementation" -> "engine") {
+      withTable("t") {
+        sql("CREATE TABLE t (v STRING) USING text TBLPROPERTIES ('file.compression' = 'gzip')")
+        sql("INSERT INTO t VALUES ('a')")
+        checkAnswer(sql("SELECT * FROM t"), Row("a"))
+        val files = dataFiles("t")
+        assert(files.nonEmpty && files.forall(_.endsWith(".txt.gz")), files)
+      }
+
+      withTable("t") {
+        sql("""
+              |CREATE TABLE t (id INT, data STRING) USING csv
+              |TBLPROPERTIES ('csv.field-delimiter' = ';', 'file.compression' = 'gzip')
+              |""".stripMargin)
+        sql("INSERT INTO t VALUES (1, 'x,y')")
+        checkAnswer(sql("SELECT * FROM t"), Row(1, "x,y"))
+        val files = dataFiles("t")
+        assert(files.nonEmpty && files.forall(_.endsWith(".csv.gz")), files)
+      }
+
+      // zstd is no short codec name in Spark, which resolves the codec of a CSV or TEXT table
+      // whenever it reads or writes one
+      for (
+        (format, file, content, row) <- Seq(
+          ("csv", "part-00000-0-c000.csv", "1,a", Row(1, "a")),
+          ("text", "part-00000-0-c000.txt", "1", Row("1")))
+      ) {
+        withTable("t") {
+          val columns = if (format == "csv") "id INT, data STRING" else "v STRING"
+          sql(
+            s"CREATE TABLE t ($columns) USING $format TBLPROPERTIES ('file.compression' = 'zstd')")
+          val table = formatTable("t")
+          table.fileIO().writeFile(new Path(table.location(), file), content, false)
+          checkAnswer(sql("SELECT * FROM t"), row)
+        }
+      }
+    }
+  }
+
+  test("Format table: engine round trips zstd-compressed CSV and TEXT") {
+    assume(ZStandardCodec.isNativeCodeLoaded(), "Hadoop native zstd codec is not available")
+    withSparkSQLConf("spark.paimon.format-table.implementation" -> "engine") {
+      for (
+        (format, columns, values, row) <- Seq(
+          ("csv", "id INT, data STRING", "1, 'a'", Row(1, "a")),
+          ("text", "v STRING", "'a'", Row("a")))
+      ) {
+        withTable("t") {
+          sql(
+            s"CREATE TABLE t ($columns) USING $format TBLPROPERTIES ('file.compression' = 'zstd')")
+          sql(s"INSERT INTO t VALUES ($values)")
+          val extension = if (format == "csv") ".csv.zst" else ".txt.zst"
+          val files = dataFiles("t")
+          assert(files.nonEmpty && files.forall(_.endsWith(extension)), files)
+          checkAnswer(sql("SELECT * FROM t"), row)
+        }
+      }
+    }
+  }
+
+  test("Format table: engine writes a table with a streaming sink log with its format options") {
+    withSparkSQLConf("spark.paimon.format-table.implementation" -> "engine") {
+      withTable("t") {
+        sql("CREATE TABLE t (v STRING) USING text TBLPROPERTIES ('file.compression' = 'gzip')")
+        // with this directory the table's file index is the metadata log index of the shim
+        val table = formatTable("t")
+        assert(table.fileIO().mkdirs(new Path(table.location(), "_spark_metadata")))
+        sql("INSERT INTO t VALUES ('a')")
+        val files = dataFiles("t")
+        assert(files.nonEmpty && files.forall(_.endsWith(".txt.gz")), files)
+        // the empty log lists no files, so an empty read shows the metadata log index was used
+        checkAnswer(sql("SELECT * FROM t"), Seq.empty)
+      }
+    }
+  }
+
+  test("Format table: engine INSERT options override the format options of the table") {
+    // INSERT ... WITH (options) comes with Spark 4.0
+    assume(gteqSpark4_0)
+    withSparkSQLConf("spark.paimon.format-table.implementation" -> "engine") {
+      withTable("t") {
+        sql("""
+              |CREATE TABLE t (id INT, data STRING) USING csv
+              |TBLPROPERTIES ('csv.field-delimiter' = ';', 'file.compression' = 'gzip')
+              |""".stripMargin)
+        sql("INSERT INTO t WITH ('compression' = 'none') VALUES (1, 'x,y')")
+        // the delimiter of the table still applies
+        checkAnswer(sql("SELECT * FROM t"), Row(1, "x,y"))
+        val files = dataFiles("t")
+        assert(files.nonEmpty && files.forall(_.endsWith(".csv")), files)
+      }
+
+      // the table spells lineSep in camel case, and the statement's key still replaces it
+      withTable("t") {
+        sql("CREATE TABLE t (v STRING) USING text TBLPROPERTIES ('file.compression' = 'gzip')")
+        val insert = sql("INSERT INTO t WITH ('lineSep' = '|', 'codec' = 'none') VALUES ('a')")
+        val options = insert.queryExecution.analyzed
+          .collectFirst { case command: InsertIntoHadoopFsRelationCommand => command.options }
+          .getOrElse(fail("INSERT is not a V1 write"))
+        assert(options.filter(_._1.equalsIgnoreCase("lineSep")).values.toSeq == Seq("|"), options)
+        // TEXT only looks at the compression key.
+        val files = dataFiles("t")
+        assert(files.nonEmpty && files.forall(_.endsWith(".txt.gz")), files)
+      }
+    }
+  }
+
+  test("Format table: engine CSV INSERT options override table option aliases") {
+    assume(gteqSpark4_0)
+    withSparkSQLConf("spark.paimon.format-table.implementation" -> "engine") {
+      withTable("t") {
+        sql("""
+              |CREATE TABLE t (id INT, data STRING) USING csv
+              |TBLPROPERTIES (
+              |  'csv.field-delimiter' = ';', 'file.compression' = 'gzip', 'encoding' = 'UTF-8')
+              |""".stripMargin)
+        val value = "\u00e9,x"
+        sql(s"""INSERT INTO t
+               |WITH ('CoDeC' = 'none', 'DeLiMiTeR' = '|', 'ChArSeT' = 'ISO-8859-1')
+               |VALUES (1, '$value')""".stripMargin)
+        val files = dataFiles("t")
+        assert(files.nonEmpty && files.forall(_.endsWith(".csv")), files)
+        val written = spark.read
+          .schema("id INT, data STRING")
+          .option("sep", "|")
+          .option("encoding", "ISO-8859-1")
+          .csv(formatTable("t").location())
+        checkAnswer(written, Row(1, value))
       }
     }
   }
