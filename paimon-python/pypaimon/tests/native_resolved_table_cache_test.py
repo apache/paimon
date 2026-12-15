@@ -66,9 +66,11 @@ def source(tmp_path):
     return table
 
 
-def _read(table, descriptors=False):
+def _read(table, descriptors=False, predicate=None):
     copied = table.copy({'blob-as-descriptor': str(descriptors).lower()})
     builder = copied.new_read_builder()
+    if predicate is not None:
+        builder.with_filter(predicate)
     with patch('pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                side_effect=AssertionError('native planning fell back')), \
             patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -79,12 +81,13 @@ def _read(table, descriptors=False):
 
 
 @native_required
-def test_ordinary_read_copies_reuse_one_resolved_native_table(source):
+@pytest.mark.parametrize('predicate', [None, 'id = 1'])
+def test_ordinary_read_copies_reuse_one_resolved_native_table(source, predicate):
     from pypaimon_rust.datafusion import Table
     create = Mock(wraps=Table.from_resolved_schema)
     with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
         for _ in range(2):
-            assert _read(source) == (1, [{'id': 1, 'payload': b'image-1'}])
+            assert _read(source, predicate=predicate) == (1, [{'id': 1, 'payload': b'image-1'}])
     assert create.call_count == 1
 
 
@@ -106,6 +109,16 @@ def test_explicit_storage_binding_reuses_and_rotates_credentials(path, impl):
             assert _native_table(table) is changed
             first = changed
     assert create.call_count == 4
+
+
+@native_required
+def test_filtered_scan_preserves_captured_views(source):
+    fixed = source._copy_with_snapshot(source.snapshot_manager().get_latest_snapshot())
+    empty = source._copy_with_snapshot(None)
+    _append(source, 2)
+    assert _read(source, predicate='id = 2') == (2, [{'id': 2, 'payload': b'image-2'}])
+    assert _read(fixed, predicate='id = 1') == (1, [{'id': 1, 'payload': b'image-1'}])
+    assert _read(empty, predicate='id = 1') == (None, [])
 
 
 @native_required
