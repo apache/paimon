@@ -360,6 +360,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     currentDeleteRow = true;
                     row = new GenericRow(getters.length);
                     initRow(row, kv.value());
+                    // the row is removed, so later records aggregate from scratch
+                    fieldAggregators.forEach(w -> w.getValue().reset());
                     return;
                 }
             }

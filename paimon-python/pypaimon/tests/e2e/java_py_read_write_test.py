@@ -25,9 +25,11 @@ from decimal import Decimal
 
 import pandas as pd
 import pyarrow as pa
+import pytest
 from parameterized import parameterized
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.data.generic_variant import GenericVariant
+from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
 from pypaimon.schema.data_types import PyarrowFieldParser, VectorType
 from pypaimon.schema.schema import Schema
@@ -510,6 +512,18 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # Note: Normal read filters out system fields, so we verify through Java read
         # which explicitly reads KeyValue objects and checks valueKind
         print(f"Format: {file_format}, Python read completed. ValueKind verification should be done in Java test.")
+
+    @pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
+    def test_read_first_non_null_value_late_null(self):
+        """Native merges the snapshot Java reads in testJavaWriteReadFirstNonNullValueLateNull."""
+        table = self.catalog.get_table('default.first_non_null_value_late_null').copy(
+            {'read.native.enabled': 'true'})
+        read_builder = table.new_read_builder()
+        rows = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits()).to_pylist()
+        # Remove this check when the minimum pypaimon-rust version includes the fix.
+        if rows == [{'id': 1, 'seq': 10, 'metric': None, 'other': 100}]:
+            pytest.xfail('pypaimon-rust 0.5.0 replaces the stored value with the late null')
+        self.assertEqual([{'id': 1, 'seq': 10, 'metric': 70, 'other': 100}], rows)
 
     def test_py_write_row_append_table(self):
         """Python writes a ROW-format append-only table for Java to read."""
