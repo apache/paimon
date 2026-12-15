@@ -92,7 +92,6 @@ import org.apache.paimon.rest.responses.DropPartitionsResponse;
 import org.apache.paimon.rest.responses.ErrorResponse;
 import org.apache.paimon.rest.responses.GetDatabaseResponse;
 import org.apache.paimon.rest.responses.GetFunctionResponse;
-import org.apache.paimon.rest.responses.GetResourceResponse;
 import org.apache.paimon.rest.responses.GetTableResponse;
 import org.apache.paimon.rest.responses.GetTableSnapshotResponse;
 import org.apache.paimon.rest.responses.GetTableTokenResponse;
@@ -199,6 +198,8 @@ import static org.apache.paimon.rest.RESTCatalogServerUtils.buildManagementPage;
 import static org.apache.paimon.rest.RESTCatalogServerUtils.canonicalizePolicy;
 import static org.apache.paimon.rest.RESTCatalogServerUtils.errorMessage;
 import static org.apache.paimon.rest.RESTCatalogServerUtils.findCause;
+import static org.apache.paimon.rest.RESTCatalogServerUtils.getNextPageTokenForEntities;
+import static org.apache.paimon.rest.RESTCatalogServerUtils.getPagedKey;
 import static org.apache.paimon.rest.RESTCatalogServerUtils.getParameters;
 import static org.apache.paimon.rest.RESTCatalogServerUtils.getPermissionMaxResults;
 import static org.apache.paimon.rest.RESTCatalogServerUtils.matchesPolicy;
@@ -1622,7 +1623,7 @@ public class RESTCatalogServer {
 
     private <T> PagedList<T> buildPagedEntities(
             List<T> entities, int maxResults, String pageToken, boolean desc) {
-        Comparator<Object> comparator = this::compareTo;
+        Comparator<Object> comparator = RESTCatalogServerUtils::compareTo;
         if (desc) {
             comparator = comparator.reversed();
         }
@@ -1644,20 +1645,6 @@ public class RESTCatalogServer {
         } else {
             String nextPageToken = getNextPageTokenForEntities(pagedEntities, maxResults);
             return new PagedList<>(pagedEntities, nextPageToken);
-        }
-    }
-
-    private int compareTo(Object o1, Object o2) {
-        String pagedKey1 = getPagedKey(o1);
-        String pagedKey2 = getPagedKey(o2);
-        if (Objects.isNull(pagedKey1) && Objects.nonNull(pagedKey2)) {
-            return 0;
-        } else if (Objects.isNull(pagedKey1)) {
-            return -1;
-        } else if (Objects.isNull(pagedKey2)) {
-            return 1;
-        } else {
-            return pagedKey1.compareTo(pagedKey2);
         }
     }
 
@@ -3915,41 +3902,6 @@ public class RESTCatalogServer {
     private void removePolicies(@Nullable String tableUuid) {
         if (tableUuid != null) {
             policyStore.keySet().removeIf(key -> key.tableUuid.equals(tableUuid));
-        }
-    }
-
-    private <T> String getNextPageTokenForEntities(List<T> entities, Integer maxResults) {
-        if (entities == null
-                || entities.isEmpty()
-                || Objects.isNull(maxResults)
-                || entities.size() < maxResults) {
-            return null;
-        }
-        // return the last entity name
-        return getPagedKey(entities.get(entities.size() - 1));
-    }
-
-    private <T> String getPagedKey(T entity) {
-        if (Objects.isNull(entity)) {
-            return null;
-        } else if (entity instanceof String) {
-            return (String) entity;
-        } else if (entity instanceof GetTableResponse) {
-            return ((GetTableResponse) entity).getName();
-        } else if (entity instanceof GetViewResponse) {
-            return ((GetViewResponse) entity).getName();
-        } else if (entity instanceof Partition) {
-            return PartitionUtils.buildPartitionName(((Partition) entity).spec());
-        } else if (entity instanceof GetFunctionResponse) {
-            GetFunctionResponse functionResponse = (GetFunctionResponse) entity;
-            return functionResponse.name();
-        } else if (entity instanceof GetResourceResponse) {
-            return ((GetResourceResponse) entity).name();
-        } else if (entity instanceof Identifier) {
-            Identifier identifier = (Identifier) entity;
-            return identifier.getFullName();
-        } else {
-            return entity.toString();
         }
     }
 
