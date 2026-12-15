@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.catalog.Identifier
-import org.apache.paimon.data.{GenericArray, GenericRow, Timestamp}
+import org.apache.paimon.data.{BlobDescriptor, GenericArray, GenericRow, Timestamp}
 import org.apache.paimon.predicate.VectorDistanceRange
 import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestBase
@@ -568,6 +568,54 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
     }
   }
 
+  test("distance-bounded searches read BLOBs in the same format as a table scan") {
+    withTable("range_blob") {
+      spark.sql("""
+                  |CREATE TABLE range_blob (v ARRAY<FLOAT>, payload BINARY)
+                  |TBLPROPERTIES ('bucket' = '-1', 'row-tracking.enabled' = 'true',
+                  |               'data-evolution.enabled' = 'true', 'blob-field' = 'payload')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO range_blob VALUES (array(0.0F, 0.0F), X'5945')")
+
+      def payload(query: String): Array[Byte] = {
+        val Array(row) = spark.sql(query).collect()
+        row.getAs[Array[Byte]](0)
+      }
+
+      Seq(true, false).foreach {
+        asDescriptor =>
+          spark.sql(
+            s"ALTER TABLE range_blob SET TBLPROPERTIES ('blob-as-descriptor' = '$asDescriptor')")
+          val expected = payload("SELECT payload FROM range_blob")
+          if (asDescriptor) {
+            assert(BlobDescriptor.deserialize(expected).length() == 2)
+          } else {
+            assert(expected.sameElements(Array[Byte](0x59, 0x45)))
+          }
+
+          // Search options must not change the format used by the table reader.
+          for {
+            k <- Seq(0, 1)
+            options <- Seq(
+              "max_distance=1.0",
+              s"max_distance=1.0;blob-as-descriptor=${!asDescriptor}")
+          } {
+            def search(vector: String): String =
+              s"SELECT payload FROM vector_search('range_blob', 'v', $vector, $k, '$options')"
+            val standalone = search("array(0.0F, 0.0F)")
+            val lateral =
+              s"""
+                 |SELECT r.payload FROM VALUES (array(0.0F, 0.0F)) AS q(v),
+                 |LATERAL (${search("q.v")}) r
+                 |""".stripMargin
+            Seq(standalone, lateral).foreach {
+              query => assert(payload(query).sameElements(expected), query)
+            }
+          }
+      }
+    }
+  }
+
   test("distance-bounded searches apply Spark's microsecond timestamp filters before ranking") {
     withTable("range_ts") {
       val schema = Schema
@@ -687,7 +735,7 @@ class VectorRangeSearchTest extends PaimonSparkTestBase {
         .sql("""
                |SELECT _ROW_ID, __paimon_search_score
                |FROM vector_search(
-               |  'range_topk', 'v', array(0.0F, 0.0F), 1,
+               |  'range_topk', 'v', CAST(array(0.0D, 0.0D) AS ARRAY<FLOAT>), 1,
                |  map('min_distance', '1.0', 'max_distance', '1.0'))
                |""".stripMargin)
         .collect()

@@ -527,8 +527,10 @@ case class LateralVectorSearchExec(
     val rangeRead = builder.newVectorRangeRead(range)
     val tasks = rangeRead.plan().asScala.toVector
     val spark = SparkSession.active
-    val batchSize =
-      Math.max(1, new CoreOptions(innerTable.options()).vectorSearchLateralJoinBatchSize())
+    val tableOptions = CoreOptions.fromMap(innerTable.options())
+    val batchSize = Math.max(1, tableOptions.vectorSearchLateralJoinBatchSize())
+    // Match the table options used by VectorRangeRead.createBatchReader for BLOB columns.
+    val blobAsDescriptor = tableOptions.blobAsDescriptor()
     val dataOutput = vectorSearchOutput.filterNot(
       attr => PaimonMetadataColumn.VECTOR_SEARCH_META_COLUMN_NAMES.contains(attr.name))
     val metadataColumns = PaimonMetadataColumn.VECTOR_SEARCH_META_COLUMNS
@@ -559,7 +561,7 @@ case class LateralVectorSearchExec(
         val partitionId = TaskContext.getPartitionId()
         queryProjection.initialize(partitionId)
         outputProjection.initialize(partitionId)
-        val sparkRow = SparkInternalRow.create(resultType)
+        val sparkRow = SparkInternalRow.create(resultType, blobAsDescriptor)
         val metaRow = new GenericInternalRow(metadataColumns.size)
         val joined = new JoinedRow
 
@@ -691,7 +693,6 @@ case class LateralVectorSearchExec(
           (readRowTypeWithRowId.getFields.asScala ++ scoreMetadataColumns.map(
             _.toPaimonDataField)).asJava)
       }
-    val sparkRow = SparkInternalRow.create(resultRowType)
     val (vectorSearchBuilder, vectorPlan, rangeTopK) = plannedRangeTopK match {
       case Some((rangeRead, encodedTasks)) =>
         applyPredicates(
@@ -715,6 +716,7 @@ case class LateralVectorSearchExec(
         (builder, builder.newVectorScan().scan(), None)
     }
     val coreOptions = CoreOptions.fromMap(innerTable.options())
+    val sparkRow = SparkInternalRow.create(resultRowType, coreOptions.blobAsDescriptor())
     val batchSize = Math.max(1, coreOptions.vectorSearchLateralJoinBatchSize())
 
     LateralVectorSearchContext(
