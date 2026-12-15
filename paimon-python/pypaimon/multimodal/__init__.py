@@ -54,6 +54,7 @@ from pypaimon.multimodal.temporal import (
     join_window,
 )
 from pypaimon.multimodal.video import VideoFrameCollator, VideoMetadataCache
+from pypaimon.multimodal.video_clip import VideoClip, VideoClipError, VideoStore
 from pypaimon.table.row.blob import Blob, BlobDescriptor, VideoFrameDescriptor
 from pypaimon.table.data_evolution_merge_into import (
     lit,
@@ -84,9 +85,12 @@ __all__ = [
     "TextRoute",
     "TemporalAlignment",
     "VectorRoute",
+    "VideoClip",
+    "VideoClipError",
     "VideoFrameCollator",
-    "VideoMetadataCache",
     "VideoFrameDescriptor",
+    "VideoMetadataCache",
+    "VideoStore",
     "connect",
     "interpolate",
     "join_asof",

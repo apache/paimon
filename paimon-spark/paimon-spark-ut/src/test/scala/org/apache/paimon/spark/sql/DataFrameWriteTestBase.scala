@@ -138,6 +138,107 @@ abstract class DataFrameWriteTestBase extends PaimonSparkTestBase {
     }
   }
 
+  for (ansi <- Seq("false", "true")) {
+    test(s"numeric assignments use the store assignment policy with ansi.enabled=$ansi") {
+      withTable("t") {
+        sql("CREATE TABLE t (qty INT, amount DECIMAL(7,2)) USING paimon")
+        def insert(column: String, value: String): String = {
+          if (column == "qty") {
+            s"INSERT INTO t SELECT $value, CAST(NULL AS DECIMAL(7,2)) FROM range(1)"
+          } else {
+            s"INSERT INTO t SELECT CAST(NULL AS INT), $value FROM range(1)"
+          }
+        }
+        val overflows = Seq(
+          "qty" -> "3000000000 + id",
+          "qty" -> "1e10 + id",
+          "amount" -> "100000 + CAST(id AS INT)",
+          "amount" -> "3000000000 + id",
+          "amount" -> "1e10 + id")
+        withSparkSQLConf("spark.sql.ansi.enabled" -> ansi) {
+          withSparkSQLConf("spark.sql.storeAssignmentPolicy" -> "ANSI") {
+            for ((column, value) <- overflows) {
+              val error = intercept[Exception](sql(insert(column, value)))
+              val overflowError =
+                ExceptionUtils.findThrowable(error, classOf[ArithmeticException]).get()
+              if (gteqSpark3_3) {
+                assert(
+                  overflowError
+                    .asInstanceOf[SparkThrowable]
+                    .getErrorClass == "CAST_OVERFLOW_IN_TABLE_INSERT")
+                assert(overflowError.getMessage.contains(column))
+              }
+            }
+            checkAnswer(sql("SELECT * FROM t"), Seq.empty[Row])
+            sql("INSERT INTO t VALUES (CAST(1 AS BIGINT), 99999)")
+          }
+
+          withSparkSQLConf("spark.sql.storeAssignmentPolicy" -> "LEGACY") {
+            for ((column, value) <- overflows) {
+              sql(insert(column, value))
+            }
+          }
+
+          withSparkSQLConf("spark.sql.storeAssignmentPolicy" -> "STRICT") {
+            for ((column, value) <- Seq("qty" -> "CAST(1 AS BIGINT)", "amount" -> "1")) {
+              val error = intercept[AnalysisException](sql(insert(column, value)))
+              if (gteqSpark3_5) {
+                assert(error.getErrorClass == "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST")
+              }
+              assert(error.getMessage.contains(column))
+            }
+            sql("INSERT INTO t VALUES (CAST(-1 AS TINYINT), CAST(1 AS SMALLINT))")
+          }
+          checkAnswer(
+            sql("SELECT qty, CAST(amount AS STRING) FROM t"),
+            Seq(
+              Row(1, "99999.00"),
+              Row(3000000000L.toInt, null),
+              Row(1e10.toInt, null),
+              Row(null, null),
+              Row(null, null),
+              Row(null, null),
+              Row(-1, "1.00"))
+          )
+        }
+      }
+    }
+  }
+
+  test("numeric assignments in UPDATE and MERGE fail on overflow under the ANSI policy") {
+    withTable("numeric_target") {
+      sql(
+        "CREATE TABLE numeric_target (id INT, qty INT, amount DECIMAL(7,2)) USING paimon " +
+          "TBLPROPERTIES ('primary-key'='id', 'bucket'='1')")
+      sql("INSERT INTO numeric_target VALUES (1, 1, 1.00)")
+      val merge = "MERGE INTO numeric_target USING (SELECT 1 AS id, 100000 AS amount) AS s " +
+        "ON numeric_target.id = s.id WHEN MATCHED THEN UPDATE SET amount = s.amount"
+      withSparkSQLConf(
+        "spark.sql.storeAssignmentPolicy" -> "ANSI",
+        "spark.sql.ansi.enabled" -> "false") {
+        for (
+          (column, statement) <- Seq(
+            "qty" -> "UPDATE numeric_target SET qty = 3000000000 + id",
+            "amount" -> merge)
+        ) {
+          val error = intercept[Exception](sql(statement))
+          val overflowError =
+            ExceptionUtils.findThrowable(error, classOf[ArithmeticException]).get()
+          if (gteqSpark3_3) {
+            assert(
+              overflowError
+                .asInstanceOf[SparkThrowable]
+                .getErrorClass == "CAST_OVERFLOW_IN_TABLE_INSERT")
+            assert(overflowError.getMessage.contains(column))
+          }
+        }
+        checkAnswer(
+          sql("SELECT id, qty, CAST(amount AS STRING) FROM numeric_target"),
+          Seq(Row(1, 1, "1.00")))
+      }
+    }
+  }
+
   test("Paimon dataframe: insert into partitioned table") {
     for (useV2Write <- Seq("true", "false")) {
       withSparkSQLConf("spark.paimon.write.use-v2-write" -> useV2Write) {

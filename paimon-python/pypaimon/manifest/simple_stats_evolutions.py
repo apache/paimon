@@ -64,6 +64,8 @@ class SimpleStatsEvolutions:
         def safe(part):
             if part.method in ('and', 'or'):
                 return all(safe(child) for child in part.literals)
+            if part.constant_value() is not None:
+                return True
             if part.index is None or not 0 <= part.index < len(self.table_fields):
                 return False
             target = self.table_fields[part.index]

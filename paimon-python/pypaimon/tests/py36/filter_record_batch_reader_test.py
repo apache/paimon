@@ -499,14 +499,39 @@ def test_row_filter_reuses_timestamp_literals_across_batches():
     reader.close()
 
 
+@pytest.mark.parametrize('method,literals,expected', [
+    ('greaterOrEqual', [pa.scalar(1000, type=pa.time32('ms'))], [2, 3]),
+    ('greaterOrEqual', [pa.scalar(1, type=pa.time64('us'))], [2, 3]),
+    ('greaterOrEqual', [pa.scalar(1, type=pa.time64('ns'))], [2, 3]),
+    ('in', [pa.scalar(1, type=pa.time64('ns')), pa.scalar(1000, type=pa.time32('ms'))], [2]),
+    ('notIn', [pa.scalar(1, type=pa.time64('ns')), None], []),
+])
+def test_time_scalar_filter_on_millisecond_column(method, literals, expected):
+    from pypaimon.read.read_builder import _normalize_filter
+
+    batch = pa.RecordBatch.from_arrays([
+        pa.array([1, 2, 3, 4]), pa.array([0, 1000, 2000, None], type=pa.time32('ms')),
+    ], ['id', 'tm'])
+    predicate = _normalize_filter(Predicate(method, 1, 'tm', literals), [])
+    reader = FilterRecordBatchReader(_Batches([batch]), predicate)
+    result = reader.read_arrow_batch()
+    assert ([] if result is None else result.column('id').to_pylist()) == expected
+    reader.close()
+
+
 @pytest.mark.parametrize('method,has_null,expected', [
     ('in', True, [1]), ('notIn', False, [-1, 0]), ('notIn', True, []),
 ])
-def test_row_filter_skips_subunit_membership_literals(monkeypatch, method, has_null, expected):
+@pytest.mark.parametrize('arrow_literal', [False, True])
+def test_row_filter_skips_subunit_membership_literals(monkeypatch, method, has_null, expected, arrow_literal):
+    from pypaimon.read.read_builder import _normalize_filter
+
     batch = pa.RecordBatch.from_arrays([
         pa.array(['keep'] * 4), pa.array([-1, 0, 1, None], type=pa.timestamp('us')),
     ], ['name', 'ts'])
     values = [pd.Timestamp(-1, unit='ns'), pd.Timestamp(1, unit='ns'), pd.Timestamp(1000, unit='ns')]
+    if arrow_literal:
+        values = [pa.scalar(value.value, type=pa.timestamp('ns')) for value in values]
     if has_null:
         values.append(None)
     predicate = Predicate('and', None, None, [
@@ -520,7 +545,7 @@ def test_row_filter_skips_subunit_membership_literals(monkeypatch, method, has_n
         return compare(value, literals)
 
     monkeypatch.setattr(tester, 'test_by_value', check_candidates)
-    reader = FilterRecordBatchReader(_Batches([batch]), predicate)
+    reader = FilterRecordBatchReader(_Batches([batch]), _normalize_filter(predicate, []))
     result = reader.read_arrow_batch()
     assert ([] if result is None else result.column('ts').cast(pa.int64()).to_pylist()) == expected
     reader.close()

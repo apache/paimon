@@ -186,8 +186,8 @@ estimated memory size. Set any limit to `0` to disable that cache independently.
 | Catalog option | Default | Cached data |
 |---|---|---|
 | `cache.file-format-metadata.max-size` | 64 MiB | Parquet footers, ROW footers and block indexes, and decoded BLOB offsets and lengths |
-| `cache.global-index-metadata.max-size` | 32 MiB | BTree, bitmap and multivalue footers and directories, and FM container and partition metadata |
-| `cache.global-index-content.max-size` | 128 MiB | BTree and FM data blocks, bitmap and multivalue dictionary blocks and decoded Roaring bitmaps |
+| `cache.global-index-metadata.max-size` | 32 MiB | BTree, bitmap and multivalue footers and directories, FM container and partition metadata, and R-tree footers and branch pages |
+| `cache.global-index-content.max-size` | 128 MiB | BTree and FM data blocks, bitmap and multivalue dictionary blocks and decoded Roaring bitmaps, and R-tree leaf pages and row-ID bitmaps |
 
 The two global index limits keep frequently read directories in memory even when a scan
 reads many data blocks. With the content cache disabled, FM queries that need suffix
