@@ -30,6 +30,7 @@ import org.apache.paimon.io.KeyValueFileReaderFactory;
 import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
 import org.apache.paimon.operation.AbstractFileStoreWrite;
 import org.apache.paimon.operation.BucketSelectConverter;
+import org.apache.paimon.operation.ChainRawFileSplitRead;
 import org.apache.paimon.operation.KeyValueFileStoreScan;
 import org.apache.paimon.operation.KeyValueFileStoreWrite;
 import org.apache.paimon.operation.MergeFileSplitRead;
@@ -41,6 +42,7 @@ import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.KeyComparatorSupplier;
 import org.apache.paimon.utils.UserDefinedSeqComparator;
@@ -50,6 +52,7 @@ import javax.annotation.Nullable;
 
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** {@link FileStore} for querying and updating {@link KeyValue}s. */
@@ -123,19 +126,32 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
     }
 
     public RawFileSplitRead newBatchRawFileRead() {
-        return new RawFileSplitRead(
-                        fileIO,
-                        schemaManager,
-                        schema,
-                        valueType,
-                        dataSchema ->
-                                KeyValue.createKeyValueFields(
-                                        keyValueFieldsExtractor.keyFields(dataSchema),
-                                        keyValueFieldsExtractor.valueFields(dataSchema)),
-                        FileFormatDiscover.of(options),
-                        pathFactory(),
-                        options)
-                .withFileFormatMetadataCache(fileFormatMetadataCache);
+        Function<TableSchema, List<DataField>> fieldsExtractor =
+                dataSchema ->
+                        KeyValue.createKeyValueFields(
+                                keyValueFieldsExtractor.keyFields(dataSchema),
+                                keyValueFieldsExtractor.valueFields(dataSchema));
+        RawFileSplitRead splitRead =
+                options.isChainTable()
+                        ? new ChainRawFileSplitRead(
+                                fileIO,
+                                schemaManager,
+                                schema,
+                                valueType,
+                                fieldsExtractor,
+                                FileFormatDiscover.of(options),
+                                pathFactory(),
+                                options)
+                        : new RawFileSplitRead(
+                                fileIO,
+                                schemaManager,
+                                schema,
+                                valueType,
+                                fieldsExtractor,
+                                FileFormatDiscover.of(options),
+                                pathFactory(),
+                                options);
+        return splitRead.withFileFormatMetadataCache(fileFormatMetadataCache);
     }
 
     public KeyValueFileReaderFactory.Builder newReaderFactoryBuilder() {
