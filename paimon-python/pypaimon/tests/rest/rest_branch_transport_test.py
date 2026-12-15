@@ -109,6 +109,8 @@ def transport_catalog(server, **extra):
         'metastore': 'rest', 'uri': 'http://localhost:%d' % server.server_port, 'warehouse': 'w',
         'token.provider': 'bear', 'token': 'test-token',
         'read.native.enabled': 'true', 'write.native.enabled': 'true',
+        # These transport tests deliberately exercise the Python HTTP client.
+        'catalog.native.enabled': 'false',
     }
     options.update(extra)
     return RESTCatalog(CatalogContext.create_from_options(options))

@@ -58,6 +58,22 @@ class FileStoreTable(Table):
         self.schema_manager = SchemaManager(
             file_io, table_path, branch=self.current_branch())
 
+    def _native_table(self, *, for_write=False):
+        """Return this view's process-local Rust table, including resolved read options."""
+        from pypaimon.execution.native.table import _native_table
+        return _native_table(self, for_write=for_write)
+
+    def _native_metadata_table(self, *, filesystem_only=False):
+        """Use the same native table for metadata operations and reads."""
+        from pypaimon.execution.native.table import _catalog_metastore, _table_catalog
+
+        loader = self.catalog_environment.catalog_loader
+        if filesystem_only and _catalog_metastore(loader) != 'filesystem':
+            return None
+        if _table_catalog(self, None) is None:
+            return None
+        return self._native_table()
+
     @classmethod
     def from_path(cls, table_path: str, file_io_options: Optional[dict] = None) -> 'FileStoreTable':
         """
@@ -150,6 +166,10 @@ class FileStoreTable(Table):
             ValueError: If from_branch or to_branch is blank, from_branch doesn't exist,
                        or to_branch already exists
         """
+        native = self._native_metadata_table(filesystem_only=True)
+        if native is not None:
+            from pypaimon.execution.native.catalog import table_call
+            return table_call(native.rename_branch, from_branch, to_branch)
         branch_mgr = self.branch_manager()
         branch_mgr.rename_branch(from_branch, to_branch)
 
@@ -174,6 +194,11 @@ class FileStoreTable(Table):
             ValueError: If no snapshot exists or tag already exists (when ignore_if_exists=False)
         """
 
+        native = self._native_metadata_table()
+        if native is not None:
+            from pypaimon.execution.native.catalog import table_call, validate_tag_retention
+            validate_tag_retention(time_retained)
+            return table_call(native.create_tag, tag_name, snapshot_id, ignore_if_exists, time_retained)
         snapshot_mgr = self.snapshot_manager()
 
         if snapshot_id is not None:
@@ -198,6 +223,10 @@ class FileStoreTable(Table):
         Returns:
             True if tag was deleted, False if tag didn't exist
         """
+        native = self._native_metadata_table()
+        if native is not None:
+            from pypaimon.execution.native.catalog import table_call
+            return table_call(native.delete_tag, tag_name)
         tag_mgr = self.tag_manager()
         return tag_mgr.delete_tag(tag_name)
 
@@ -208,6 +237,9 @@ class FileStoreTable(Table):
         Returns:
             List of name of tag
         """
+        native = self._native_metadata_table()
+        if native is not None:
+            return native.list_tag_names()
         tag_mgr = self.tag_manager()
         return tag_mgr.list_tags()
 
@@ -300,6 +332,10 @@ class FileStoreTable(Table):
             ValueError: If old_name or new_name is blank, old_name doesn't exist,
                        or new_name already exists
         """
+        native = self._native_metadata_table()
+        if native is not None:
+            from pypaimon.execution.native.catalog import table_call
+            return table_call(native.rename_tag, old_name, new_name)
         tag_mgr = self.tag_manager()
         tag_mgr.rename_tag(old_name, new_name)
 
@@ -322,6 +358,11 @@ class FileStoreTable(Table):
         Raises:
             ValueError: If tag doesn't exist, or snapshot doesn't exist
         """
+        native = self._native_metadata_table()
+        if native is not None:
+            from pypaimon.execution.native.catalog import table_call, validate_tag_retention
+            validate_tag_retention(time_retained)
+            return table_call(native.replace_tag, tag_name, snapshot_id, time_retained)
         if snapshot_id is None:
             snapshot = self.snapshot_manager().get_latest_snapshot()
             if snapshot is None:

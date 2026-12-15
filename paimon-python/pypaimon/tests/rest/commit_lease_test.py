@@ -108,7 +108,8 @@ def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
         return handle(server, method, path_parts, identifier, data, parameters)
 
     monkeypatch.setattr(RESTCatalogServer, '_handle_table_resource', handle_request)
-    original = RESTApi.commit_snapshot
+    transport = type(catalog._api)
+    original = transport.commit_snapshot
 
     def write(target, value):
         builder = target.new_batch_write_builder()
@@ -128,7 +129,7 @@ def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
             events.append(('publish', snapshot.id))
         return original(api, identifier, uuid, base, snapshot, statistics)
 
-    monkeypatch.setattr(RESTApi, 'commit_snapshot', race)
+    monkeypatch.setattr(transport, 'commit_snapshot', race)
     write(retrying, 1)
     latest = table.snapshot_manager().get_latest_snapshot()
     assert latest.id == 2

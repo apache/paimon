@@ -121,11 +121,14 @@ def _rest_source_uuid(table):
 
 def _native_rest_table(table, schema_json):
     from pypaimon_rust.datafusion import PaimonCatalog as NativeCatalog
-    from pypaimon.execution.native.table import _native_table, _validate_native_fuse_binding
+    from pypaimon.execution.native.table import _native_table, _table_catalog, _validate_native_fuse_binding
 
     identifier = _validate_native_fuse_binding(table) or table.identifier
     catalog_options = _native_write_options(table, _catalog_options(table))
-    native_table = NativeCatalog(catalog_options, config_required=False).get_table((
+    catalog = _table_catalog(table, catalog_options)
+    if catalog is None:
+        catalog = NativeCatalog(catalog_options, config_required=False)
+    native_table = catalog.get_table((
         identifier.get_database_name(), identifier.get_object_name()))
     if (native_table.location() != table.table_path
             or native_table.rest_table_uuid() != _rest_source_uuid(table)):
@@ -188,6 +191,11 @@ def create_native_write_table(table):
     file_io_options = _resolved_schema_file_io_options(table)
     if file_io_options is None:
         return None
+    from pypaimon.execution.native.table import _retain_filesystem_table, _table_catalog
+    catalog = _table_catalog(table, _native_write_options(table, file_io_options))
+    if catalog is not None:
+        return _retain_filesystem_table(table, catalog).copy_with_resolved_schema(
+            schema_json, branch=table.current_branch())
     return NativeTable.from_resolved_schema(
         table.table_path, schema_json,
         database=table.identifier.get_database_name(),

@@ -33,12 +33,17 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
 from pypaimon.catalog.database import Database
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
+from pypaimon.common.json_util import JSON
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.common.time_utils import (duration_to_iso8601,
                                         local_datetime_to_system_zone_millis)
+from pypaimon.execution.native.catalog import (
+    filesystem_call, filesystem_catalog, identifier_pair, json_array, native_changes,
+    schema_json, validate_tag_retention,
+)
 from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
@@ -67,8 +72,13 @@ class FileSystemCatalog(Catalog):
         self.file_io = CachingFileIO.wrap_with_caching_if_needed(
             FileIO.get(self.warehouse, self.catalog_options), self.catalog_options,
             self._cache_manager)
+        if type(self.file_io) is CachingFileIO:
+            self.file_io.catalog_context = self.catalog_context
 
     def list_databases(self) -> List[str]:
+        native = self._native_catalog()
+        if native is not None:
+            return sorted(native.list_databases())
         statuses = self.file_io.list_status(self.warehouse)
         database_names = []
         for status in statuses:
@@ -80,6 +90,9 @@ class FileSystemCatalog(Catalog):
         return sorted(database_names)
 
     def get_database(self, name: str) -> Database:
+        native = self._native_catalog()
+        if native is not None:
+            return Database(name, filesystem_call(native.get_database, name))
         if self.file_io.exists(self.get_database_path(name)):
             return Database(name, {})
         else:
@@ -88,6 +101,9 @@ class FileSystemCatalog(Catalog):
     def create_database(self, name: str, ignore_if_exists: bool,
                         properties: Optional[Dict[str, str]] = None) -> None:
         check_not_system_database(name)
+        native = self._native_catalog()
+        if native is not None:
+            return filesystem_call(native.create_database, name, ignore_if_exists, properties)
         try:
             self.get_database(name)
             if not ignore_if_exists:
@@ -100,6 +116,9 @@ class FileSystemCatalog(Catalog):
 
     def drop_database(self, name: str, ignore_if_not_exists: bool = False, cascade: bool = False) -> None:
         check_not_system_database(name)
+        native = self._native_catalog()
+        if native is not None:
+            return filesystem_call(native.drop_database, name, ignore_if_not_exists, cascade)
         try:
             self.get_database(name)
         except DatabaseNotExistException:
@@ -128,6 +147,10 @@ class FileSystemCatalog(Catalog):
         self.file_io.delete(db_path, True)
 
     def list_tables(self, database_name: str) -> List[str]:
+        native = self._native_catalog()
+        if native is not None:
+            return sorted(name for name in filesystem_call(native.list_tables, database_name)
+                          if not name.startswith('.'))
         try:
             self.get_database(database_name)
         except DatabaseNotExistException:
@@ -144,6 +167,15 @@ class FileSystemCatalog(Catalog):
                 table_names.append(name)
         return sorted(table_names)
 
+    def catalog_loader(self):
+        from pypaimon.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
+        return FileSystemCatalogLoader(self.catalog_context)
+
+    def _native_catalog(self):
+        if type(self) is not FileSystemCatalog:
+            return None
+        return filesystem_catalog(self.catalog_context, self.file_io)
+
     def get_table(self, identifier: Union[str, Identifier]) -> Table:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
@@ -155,19 +187,25 @@ class FileSystemCatalog(Catalog):
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
             raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
         table_path = self.get_table_path(identifier)
-        table_schema = self.get_table_schema(identifier)
+        native = self._native_catalog()
+        if native is not None:
+            from pypaimon.execution.native.table import _retain_filesystem_table
+            native_table = filesystem_call(native.get_table, identifier=identifier)
+            table_schema = TableSchema.from_json(native_table.schema_json())
+        else:
+            table_schema = self.get_table_schema(identifier)
 
-        # Create catalog environment for filesystem catalog
-        from pypaimon.catalog.filesystem_catalog_loader import \
-            FileSystemCatalogLoader
         catalog_environment = CatalogEnvironment(
             identifier=identifier,
             uuid=None,
-            catalog_loader=FileSystemCatalogLoader(self.catalog_context),
+            catalog_loader=self.catalog_loader(),
             supports_version_management=False
         )
 
-        return FileStoreTable(self.file_io, identifier, table_path, table_schema, catalog_environment)
+        table = FileStoreTable(self.file_io, identifier, table_path, table_schema, catalog_environment)
+        if native is not None:
+            _retain_filesystem_table(table, native, native_table)
+        return table
 
     def _load_system_table(self, identifier: Identifier) -> Table:
         from pypaimon.table.system import system_table_loader
@@ -194,6 +232,10 @@ class FileSystemCatalog(Catalog):
             identifier = Identifier.from_string(identifier)
         check_not_branch(identifier, "create_table")
         check_not_system_table(identifier, "create_table")
+        native = self._native_catalog()
+        if native is not None:
+            return filesystem_call(native.create_table, schema_json(schema), ignore_if_exists,
+                                   identifier=identifier)
         self.get_database(identifier.get_database_name())
         try:
             self.get_table(identifier)
@@ -208,6 +250,8 @@ class FileSystemCatalog(Catalog):
             schema_manager.create_table(schema)
 
     def get_table_schema(self, identifier: Identifier) -> TableSchema:
+        if self._native_catalog() is not None:
+            return self.get_table(identifier).table_schema
         table_path = self.get_table_path(identifier)
         table_schema = SchemaManager(
             self.file_io,
@@ -235,6 +279,18 @@ class FileSystemCatalog(Catalog):
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         check_not_system_table(identifier, "alter_table")
+        native = self._native_catalog()
+        if native is not None:
+            try:
+                if native_changes(changes, load_schema=lambda: self.get_table_schema(identifier)):
+                    return filesystem_call(native.alter_table, json_array(changes), ignore_if_not_exists,
+                                           identifier=identifier)
+            except TableNotExistException:
+                if not ignore_if_not_exists:
+                    raise
+                return
+            except ValueError as e:
+                raise RuntimeError(f"Failed to alter table {identifier.get_full_name()}: {e}") from e
         try:
             self.get_table(identifier)
         except TableNotExistException:
@@ -263,6 +319,11 @@ class FileSystemCatalog(Catalog):
         check_not_branch(target_identifier, "rename_table")
         check_not_system_table(source_identifier, "rename_table")
         check_not_system_table(target_identifier, "rename_table")
+        native = self._native_catalog()
+        if native is not None:
+            self.get_database(target_identifier.get_database_name())
+            return filesystem_call(native.rename_table, identifier_pair(target_identifier),
+                                   identifier=source_identifier, target=target_identifier)
 
         # Verify source table exists
         try:
@@ -292,6 +353,9 @@ class FileSystemCatalog(Catalog):
             identifier = Identifier.from_string(identifier)
         check_not_branch(identifier, "drop_table")
         check_not_system_table(identifier, "drop_table")
+        native = self._native_catalog()
+        if native is not None:
+            return filesystem_call(native.drop_table, ignore_if_not_exists, identifier=identifier)
 
         # Check if table exists
         try:
@@ -351,10 +415,6 @@ class FileSystemCatalog(Catalog):
             commit.close()
 
     # ===================== Tag CRUD =====================
-    # Thin wrappers that delegate to FileStoreTable's existing tag helpers
-    # (which in turn use the Python-side TagManager). The catalog layer is
-    # responsible for translating ValueError messages from TagManager into
-    # the typed Catalog exceptions used by the rest of the API.
 
     def create_tag(
             self,
@@ -366,6 +426,11 @@ class FileSystemCatalog(Catalog):
     ) -> None:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+        native = self._native_catalog()
+        if native is not None:
+            validate_tag_retention(time_retained)
+            return filesystem_call(native.create_tag, tag_name, snapshot_id, time_retained,
+                                   ignore_if_exists, identifier=identifier)
         table = self.get_table(identifier)
         try:
             # Keyword args: FileStoreTable.create_tag orders time_retained after
@@ -391,6 +456,9 @@ class FileSystemCatalog(Catalog):
     ) -> None:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+        native = self._native_catalog()
+        if native is not None:
+            return filesystem_call(native.delete_tag, tag_name, identifier=identifier)
         table = self.get_table(identifier)
         # ``table.delete_tag`` returns False (no exception) when the tag is
         # missing — surface that as a typed catalog exception to match the
@@ -405,6 +473,10 @@ class FileSystemCatalog(Catalog):
     ) -> GetTagResponse:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+        native = self._native_catalog()
+        if native is not None:
+            response = filesystem_call(native.get_tag, tag_name, identifier=identifier)
+            return JSON.from_json(response.to_json(), GetTagResponse)
         table = self.get_table(identifier)
         tag = table.tag_manager().get(tag_name)
         if tag is None:
@@ -441,6 +513,10 @@ class FileSystemCatalog(Catalog):
     ) -> PagedList:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+        native = self._native_catalog()
+        if native is not None:
+            return PagedList(*filesystem_call(native.list_tags_paged, max_results, page_token, tag_name_prefix,
+                                              identifier=identifier))
         table = self.get_table(identifier)
 
         # TagManager.list_tags() returns the full list with no built-in
@@ -495,12 +571,6 @@ class FileSystemCatalog(Catalog):
             _reraise_tag_value_error(e, missing_tag=tag_name)
 
     # ===================== Branch CRUD =====================
-    # Thin wrappers that delegate to FileSystemBranchManager (returned by
-    # FileStoreTable.branch_manager() in the local-catalog case). Mirrors
-    # the RESTCatalog branch overrides added in #7747; the only difference
-    # is that the manager raises ValueError / RuntimeError instead of REST
-    # exceptions, so the catalog layer translates the messages back into
-    # the typed Catalog exception hierarchy.
 
     def create_branch(
             self,
@@ -510,6 +580,9 @@ class FileSystemCatalog(Catalog):
     ) -> None:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+        native = self._native_catalog()
+        if native is not None and identifier.get_branch_name() is None:
+            return filesystem_call(native.create_branch, branch_name, tag_name, identifier=identifier)
         table = self.get_table(identifier)
         try:
             table.branch_manager().create_branch(branch_name, tag_name)
@@ -530,6 +603,9 @@ class FileSystemCatalog(Catalog):
     ) -> None:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+        native = self._native_catalog()
+        if native is not None:
+            return filesystem_call(native.drop_branch, branch_name, identifier=identifier)
         table = self.get_table(identifier)
         try:
             table.branch_manager().drop_branch(branch_name)
@@ -550,12 +626,12 @@ class FileSystemCatalog(Catalog):
             identifier = Identifier.from_string(identifier)
         table = self.get_table(identifier)
         try:
-            table.branch_manager().rename_branch(from_branch, to_branch)
+            table.rename_branch(from_branch, to_branch)
         except ValueError as e:
             msg = str(e)
-            if "Source branch" in msg and "doesn't exist" in msg:
+            if "doesn't exist" in msg:
                 raise BranchNotExistException(from_branch) from e
-            if "Target branch" in msg and "already exists" in msg:
+            if "already exists" in msg:
                 raise BranchAlreadyExistException(to_branch) from e
             # Other ValueErrors (rename-main rejection, blank/invalid names)
             # propagate as-is — they are user-facing argument errors that
@@ -603,6 +679,9 @@ class FileSystemCatalog(Catalog):
     ) -> List[str]:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+        native = self._native_catalog()
+        if native is not None:
+            return filesystem_call(native.list_branches, identifier=identifier)
         table = self.get_table(identifier)
         return table.branch_manager().branches()
 
@@ -615,7 +694,7 @@ def _reraise_tag_value_error(exc, missing_tag, conflict_tag=None):
     snapshot error such as ``Snapshot id '999' doesn't exist.`` as ValueError.
     """
     message = str(exc)
-    if message.startswith("Tag ") and "doesn't exist" in message:
+    if message.lower().startswith("tag ") and ("doesn't exist" in message or "does not exist" in message):
         raise TagNotExistException(missing_tag) from exc
     if conflict_tag is not None and "already exists" in message:
         raise TagAlreadyExistException(conflict_tag) from exc

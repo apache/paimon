@@ -1,0 +1,177 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+
+"""Catalog lifetime, metadata freshness and Table bindings on real files."""
+
+import pickle
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+import pyarrow as pa
+import pytest
+
+from pypaimon import CatalogFactory, Schema
+from pypaimon.common.options.config import CatalogOptions
+from pypaimon.schema.schema_change import SchemaChange
+from pypaimon.tests.native_plan_resolved_schema_test import _write
+from pypaimon.tests.native_plan_rest_test import rest_catalog  # noqa: F401
+
+
+pytestmark = pytest.mark.native_plan
+
+
+@pytest.fixture(params=['filesystem', 'rest'])
+def catalog(request, tmp_path):
+    native = pytest.importorskip('pypaimon_rust.datafusion')
+    if not hasattr(native.PaimonCatalog, 'table_from_rest_response'):
+        pytest.skip('requires catalog bindings')
+    if request.param == 'rest':
+        return request.getfixturevalue('rest_catalog')[0]
+    cat = CatalogFactory.create({'warehouse': str(tmp_path)})
+    cat.create_database('default', True)
+    return cat
+
+
+def _create(cat):
+    cat.create_table('default.t', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64())]), options={
+            'bucket': '-1', 'file.format': 'parquet',
+            'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'}), False)
+
+
+def _read(table):
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    splits = plan.splits()
+    assert splits and all(getattr(s, '_native_split', None) is not None for s in splits)
+    with patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
+               side_effect=AssertionError('unexpected Python read')):
+        return sorted(builder.new_read().to_arrow(splits)['id'].to_pylist())
+
+
+def test_table_and_loader_reuse_catalog_without_pinning_latest(catalog):
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    loader = table.catalog_environment.catalog_loader
+    context = loader.context()
+    kind = context.options.get(CatalogOptions.METASTORE) or 'filesystem'
+    native = context.native_catalog(kind)
+    assert native is not None
+    assert loader.load().catalog_loader().context().native_catalog(kind) is native
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        handles = list(pool.map(lambda _: table._native_table(), range(8)))
+    assert all(t is handles[0] for t in handles)
+    _write(table, [{'id': 1}])
+    assert _read(table) == [1]
+    frozen = table._copy_with_snapshot(table.snapshot_manager().get_latest_snapshot())
+    _write(catalog.get_table('default.t'), [{'id': 2}])
+    assert _read(table) == [1, 2]
+    assert _read(frozen) == [1]
+    assert _read(table.copy({'read.batch-size': '2'})) == [1, 2]
+    assert table._native_table() is handles[0]
+
+
+def test_serialized_table_keeps_its_schema_and_rebuilds_local_resources(catalog):
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    original = table._native_table()
+    serialized = pickle.dumps(table)
+    catalog.alter_table('default.t', [SchemaChange.rename_column('id', 'renamed')])
+    restored = pickle.loads(serialized)
+    assert restored._native_table() is not original
+    assert restored._native_table() is restored._native_table()
+    assert restored.field_names == ['id']
+    assert catalog.get_table('default.t').field_names == ['renamed']
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_format_metadata_cache_spans_get_table_only_within_catalog(catalog, tmp_path, enabled):
+    context = catalog.catalog_loader().context()
+    options = dict(context.options.to_map())
+    options['cache.file-format-metadata.max-size'] = '67108864' if enabled else '0'
+    options['local-cache.enabled'] = 'false'
+    cat = CatalogFactory.create(options)
+    _create(cat)
+    table = cat.get_table('default.t')
+    _write(table, [{'id': 1}])
+    assert _read(table) == [1]
+
+    # A stale footer on a disposable file distinguishes a metadata cache hit
+    # from a fresh object-store read. Restore it even on assertion failure.
+    [parquet] = tmp_path.rglob('*.parquet')
+    with parquet.open('r+b') as stream:
+        stream.seek(-4, 2)
+        magic = stream.read(4)
+        assert magic == b'PAR1'
+        try:
+            stream.seek(-4, 2)
+            stream.write(b'test')
+            stream.flush()
+            if enabled:
+                assert _read(cat.get_table('default.t')) == [1]
+            else:
+                with pytest.raises((ValueError, RuntimeError), match='(?i)parquet'):
+                    _read(cat.get_table('default.t'))
+            with pytest.raises((ValueError, RuntimeError), match='(?i)parquet'):
+                _read(CatalogFactory.create(options).get_table('default.t'))
+        finally:
+            stream.seek(-4, 2)
+            stream.write(magic)
+
+
+def test_rest_table_uses_one_metadata_response(rest_catalog):  # noqa: F811
+    cat, server = rest_catalog
+    if cat.context.native_catalog('rest') is None:
+        pytest.skip('requires catalog bindings')
+    _create(cat)
+    assert cat._rest_api is None
+    with patch.object(server, '_table_handle', wraps=server._table_handle) as calls:
+        table = cat.get_table('default.t')
+        assert table._native_table().rest_table_uuid() == table.catalog_environment.uuid
+        assert table.copy({'read.batch-size': '2'})._native_table().location() == table.table_path
+        assert calls.call_count == 1
+        assert cat._rest_api is None
+
+
+def test_filesystem_rejects_partition_only_primary_key(tmp_path):
+    cat = CatalogFactory.create({'warehouse': str(tmp_path)})
+    if cat.catalog_context.native_catalog('filesystem') is None:
+        pytest.skip('requires catalog bindings')
+    cat.create_database('default', True)
+    schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64()), ('v', pa.string())]),
+                                        partition_keys=['id'], primary_keys=['id'], options={'bucket': '1'})
+    with pytest.raises(ValueError, match='Primary key constraint'):
+        cat.create_table('default.t', schema, False)
+    assert cat.list_tables('default') == []
+
+
+def test_table_tag_operations_share_the_read_handle(catalog):
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    _write(table, [{'id': 1}])
+    handle = table._native_table()
+    with patch.object(table, 'tag_manager', side_effect=AssertionError('unexpected Python tag manager')):
+        table.create_tag('first')
+        table.rename_tag('first', 'saved')
+        assert table.list_tags() == ['saved']
+        assert catalog.get_tag('default.t', 'saved').snapshot.id == 1
+        table.replace_tag('saved', 1, '1d')
+        assert table.delete_tag('saved')
+        assert not table.delete_tag('saved')
+        assert table.list_tags() == []
+    assert table._native_table() is handle

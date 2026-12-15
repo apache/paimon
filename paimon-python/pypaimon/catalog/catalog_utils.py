@@ -77,6 +77,21 @@ def list_partitions_from_file_system(
     back to it when the server does not implement the partition-listing
     endpoint.
     """
+    from pypaimon.table.file_store_table import FileStoreTable
+
+    native = table._native_metadata_table() if type(table) is FileStoreTable else None
+    if native is not None:
+        import json
+        from pypaimon.common.json_util import JSON
+        partitions = [JSON.from_json(json.dumps(row), Partition)
+                      for row in json.loads(native.filesystem_partitions_json())]
+        # Rust aggregates by sorted binary partition key. Keep that ordering
+        # for entries that have the same display name.
+        for part in partitions:
+            part.spec = {key: part.spec[key] for key in table.partition_keys}
+        partitions.sort(key=lambda part: ','.join(f'{k}={v}' for k, v in sorted(part.spec.items())))
+        return _page_partitions(partitions, max_results, page_token, partition_name_pattern)
+
     from pypaimon.manifest.manifest_file_manager import ManifestFileManager
     from pypaimon.manifest.manifest_list_manager import ManifestListManager
     from pypaimon.table.row.generic_row import GenericRowSerializer
@@ -132,6 +147,10 @@ def list_partitions_from_file_system(
         for _, stats in sorted_partitions
     ]
 
+    return _page_partitions(partitions, max_results, page_token, partition_name_pattern)
+
+
+def _page_partitions(partitions, max_results, page_token, partition_name_pattern):
     # Apply pattern filter with proper regex escaping.
     if partition_name_pattern:
         # Escape special regex chars except '*', then replace '*' with '.*'.

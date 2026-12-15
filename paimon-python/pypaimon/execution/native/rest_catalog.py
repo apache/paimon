@@ -1,0 +1,222 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Adapt a retained Rust PaimonCatalog to PyPaimon's REST response types."""
+
+import json
+
+from pypaimon.api.api_request import CreateFunctionRequest
+from pypaimon.api.api_response import (
+    AuthTableQueryResponse, GetDatabaseResponse, GetFunctionResponse,
+    GetTableResponse, GetTableTokenResponse, GetTagResponse, ListPermissionsResponse, ListPoliciesResponse,
+    PagedList, Partition,
+)
+from pypaimon.api.rest_api import RESTApi
+from pypaimon.api.rest_exception import (
+    AlreadyExistsException, BadRequestException, ForbiddenException, NoSuchResourceException,
+    NotAuthorizedException, NotImplementedException, RESTException, ServiceFailureException,
+    ServiceUnavailableException,
+)
+from pypaimon.common.json_util import JSON
+from pypaimon.execution.native.catalog import identifier_pair, json_array, native_changes, schema_json
+from pypaimon.snapshot.table_snapshot import TableSnapshot
+from pypaimon.table.instant import SnapshotInstant, TagInstant
+
+
+_HTTP_ERRORS = {
+    400: BadRequestException, 401: NotAuthorizedException, 403: ForbiddenException,
+    500: ServiceFailureException, 501: NotImplementedException, 503: ServiceUnavailableException,
+}
+
+
+class NativeRESTApi:
+    """Select Python-only requests before sending any mutation to the catalog."""
+
+    def __init__(self, catalog, owner):
+        self.catalog = catalog
+        self.owner = owner
+
+    @staticmethod
+    def _call(method, *args, **kwargs):
+        from pypaimon_rust.datafusion import CatalogError
+        try:
+            return method(*args, **kwargs)
+        except CatalogError as error:
+            if error.code in (404, 409):
+                exception = NoSuchResourceException if error.code == 404 else AlreadyExistsException
+                kind = error.resource_type.upper() if error.resource_type else None
+                raise exception(kind, error.resource_name, error.message) from error
+            raise _HTTP_ERRORS.get(error.code, RESTException)(error.message) from error
+
+    def list_databases(self):
+        return self._call(self.catalog.list_databases)
+
+    def list_databases_paged(self, *args):
+        return PagedList(*self._call(self.catalog.list_databases_paged, *args))
+
+    def create_database(self, name, properties):
+        return self._call(self.catalog.create_database, name, False, properties)
+
+    def get_database(self, name):
+        options = self._call(self.catalog.get_database, name)
+        return GetDatabaseResponse(name=name, location=options.get('location'), options=options)
+
+    def drop_database(self, name):
+        # The public catalog has already performed its non-cascade check.
+        return self._call(self.catalog.drop_database, name, False, True)
+
+    def alter_database(self, *args):
+        return self._call(self.catalog.alter_database, *args)
+
+    def list_tables(self, database):
+        return self._call(self.catalog.list_tables, database)
+
+    def list_tables_paged(self, *args):
+        return PagedList(*self._call(self.catalog.list_tables_paged, *args))
+
+    def get_table(self, identifier):
+        response = self._call(self.catalog.get_table_response, identifier_pair(identifier))
+        return JSON.from_json(response, GetTableResponse)
+
+    def get_table_by_id(self, table_id):
+        return JSON.from_json(self._call(self.catalog.get_table_by_id, table_id), GetTableResponse)
+
+    def create_table(self, identifier, schema):
+        if schema is None:
+            raise ValueError("Schema cannot be None")
+        return self._call(self.catalog.create_table, identifier_pair(identifier), schema_json(schema))
+
+    def drop_table(self, identifier):
+        return self._call(self.catalog.drop_table, identifier_pair(identifier))
+
+    def rename_table(self, source, target):
+        return self._call(self.catalog.rename_table, identifier_pair(source), identifier_pair(target))
+
+    def alter_table(self, identifier, changes):
+        if not native_changes(changes):
+            return self.owner.rest_api.alter_table(identifier, changes)
+        return self._call(self.catalog.alter_table, identifier_pair(identifier), json_array(changes))
+
+    def load_table_token(self, identifier):
+        return JSON.from_json(self._call(self.catalog.load_table_token, identifier_pair(identifier)),
+                              GetTableTokenResponse)
+
+    def load_snapshot(self, identifier):
+        result = self._call(self.catalog.load_snapshot, identifier_pair(identifier))
+        return JSON.from_json(result.to_json(), TableSnapshot) if result is not None else None
+
+    def commit_snapshot(self, identifier, table_uuid, base_snapshot_uuid, snapshot, statistics):
+        if table_uuid is None or snapshot is None or statistics is None:
+            return self.owner.rest_api.commit_snapshot(identifier, table_uuid, base_snapshot_uuid, snapshot, statistics)
+        return self._call(self.catalog.commit_snapshot, identifier_pair(identifier), table_uuid,
+                          base_snapshot_uuid, JSON.to_json(snapshot), json_array(statistics))
+
+    def rollback_to(self, identifier, instant, from_snapshot=None, *, table_uuid=None):
+        from pypaimon_rust.datafusion import Instant
+        if isinstance(instant, SnapshotInstant):
+            target = Instant.snapshot(instant.snapshot_id)
+        elif isinstance(instant, TagInstant):
+            target = Instant.tag(instant.tag_name)
+        else:
+            return self.owner.rest_api.rollback_to(identifier, instant, from_snapshot, table_uuid=table_uuid)
+        return self._call(self.catalog.rollback_to, identifier_pair(identifier), target,
+                          from_snapshot, table_uuid=table_uuid)
+
+    def create_partitions(self, identifier, partitions, ignore_if_exists):
+        return self._call(self.catalog.create_partitions, identifier_pair(identifier), partitions, ignore_if_exists)
+
+    def list_partitions_paged(self, identifier, *args):
+        rows, token = self._call(self.catalog.list_partitions_paged, identifier_pair(identifier), *args)
+        return PagedList([JSON.from_json(json.dumps(row), Partition) for row in json.loads(rows)], token)
+
+    def create_branch(self, identifier, branch, tag):
+        return self._call(self.catalog.create_branch, identifier_pair(identifier), branch, tag)
+
+    def drop_branch(self, identifier, branch):
+        return self._call(self.catalog.drop_branch, identifier_pair(identifier), branch)
+
+    def fast_forward(self, identifier, branch):
+        return self._call(self.catalog.fast_forward, identifier_pair(identifier), branch)
+
+    def list_branches(self, identifier):
+        return self._call(self.catalog.list_branches, identifier_pair(identifier))
+
+    def create_tag(self, identifier, name, snapshot_id, retention):
+        return self._call(self.catalog.create_tag, identifier_pair(identifier), name, snapshot_id, retention)
+
+    def get_tag(self, identifier, name):
+        result = self._call(self.catalog.get_tag, identifier_pair(identifier), name)
+        return JSON.from_json(result.to_json(), GetTagResponse)
+
+    def list_tags_paged(self, identifier, *args):
+        return PagedList(*self._call(self.catalog.list_tags_paged, identifier_pair(identifier), *args))
+
+    def delete_tag(self, identifier, name):
+        return self._call(self.catalog.delete_tag, identifier_pair(identifier), name)
+
+    def auth_table_query(self, identifier, select):
+        payload = self._call(self.catalog.auth_table_query, identifier_pair(identifier), select)
+        return JSON.from_json(payload, AuthTableQueryResponse)
+
+    def list_functions(self, database):
+        return self._call(self.catalog.list_functions, database)
+
+    def list_functions_paged(self, *args):
+        return PagedList(*self._call(self.catalog.list_functions_paged, *args))
+
+    def get_function(self, identifier):
+        if not RESTApi.is_valid_function_name(identifier.get_object_name()):
+            raise NoSuchResourceException("FUNCTION", identifier.get_object_name(), "Invalid function name")
+        return JSON.from_json(self._call(self.catalog.get_function, identifier_pair(identifier)), GetFunctionResponse)
+
+    def create_function(self, identifier, function):
+        RESTApi.check_function_name(identifier.get_object_name())
+        request = CreateFunctionRequest(
+            name=function.name(), input_params=function.input_params(), return_params=function.return_params(),
+            deterministic=function.is_deterministic(), definitions=function.definitions(),
+            comment=function.comment(), options=function.options())
+        return self._call(self.catalog.create_function, identifier_pair(identifier), JSON.to_json(request))
+
+    def drop_function(self, identifier):
+        RESTApi.check_function_name(identifier.get_object_name())
+        return self._call(self.catalog.drop_function, identifier_pair(identifier))
+
+    def list_permissions(self, request):
+        rows, token = self._call(
+            self.catalog.list_permissions, JSON.to_json(request.resource()), request.get_principal(),
+            request.get_access(), request.get_max_results(), request.get_page_token())
+        return ListPermissionsResponse.from_dict({'permissions': json.loads(rows), 'nextPageToken': token})
+
+    def grant_permission(self, assignment):
+        return self._call(self.catalog.grant_permission, JSON.to_json(assignment))
+
+    def revoke_permission(self, resource, access, principal):
+        return self._call(self.catalog.revoke_permission, JSON.to_json(resource), access, principal)
+
+    def list_policies(self, request):
+        kind = request.get_type()
+        rows, token = self._call(
+            self.catalog.list_policies, JSON.to_json(request.get_resource()), kind.name if kind else None,
+            request.get_principal(), request.get_column(), request.get_max_results(), request.get_page_token())
+        return ListPoliciesResponse.from_dict({'policies': json.loads(rows), 'nextPageToken': token})
+
+    def create_policy(self, policy):
+        return self._call(self.catalog.create_policy, JSON.to_json(policy))
+
+    def drop_policy(self, resource, policy_type, principal, column, ignore_if_not_exists):
+        return self._call(self.catalog.drop_policy, JSON.to_json(resource), policy_type.name,
+                          principal, column, ignore_if_not_exists)

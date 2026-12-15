@@ -66,7 +66,9 @@ def test_native_write_is_default_and_can_be_disabled():
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('sequence', ['missing', 'id,id', 'id,,pt'])
 def test_sequence_validation_precedes_native_selection(tmp_path, streaming, sequence):
-    table = _table(tmp_path, primary_key=True, table_options={'sequence.field': sequence})
+    # Invalid sequence fields are rejected at CREATE by the native catalog.
+    # A dynamic override still needs to be checked before selecting a writer.
+    table = _table(tmp_path, primary_key=True).copy({'sequence.field': sequence})
     builder = (table.new_stream_write_builder() if streaming
                else table.new_batch_write_builder())
     # A usable native backend must not bypass validation. This also runs when

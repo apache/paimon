@@ -88,7 +88,9 @@ def test_ordinary_read_copies_reuse_one_resolved_native_table(source, predicate)
     with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
         for _ in range(2):
             assert _read(source, predicate=predicate) == (1, [{'id': 1, 'payload': b'image-1'}])
-    assert create.call_count == 1
+    # A catalog-bound table already owns its Rust table before the first read.
+    context = source.catalog_environment.catalog_context()
+    assert create.call_count == (1 if context.native_catalog('filesystem') is None else 0)
 
 
 @pytest.mark.parametrize('path', ['file:///tmp/native-cache-table', 'oss://bucket/native-cache-table'])

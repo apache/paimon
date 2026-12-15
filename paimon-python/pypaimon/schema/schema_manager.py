@@ -1276,9 +1276,8 @@ class SchemaManager:
 
         for change in changes:
             if isinstance(change, SetOption):
-                # compare against the accumulated options so repeated changes to
-                # the same key in one batch apply in order
-                old_value = new_options.get(change.key)
+                # SchemaManagerUtils compares every SET with the pre-alter schema.
+                old_value = old_options.get(change.key)
                 unchanged = (_option_text(old_value) == _option_text(change.value)
                              or _is_unchanged_normalized_key(
                                  change.key, old_value, change.value, old_table_schema))

@@ -896,8 +896,9 @@ class TestAlterTableOptions(unittest.TestCase):
                          {key: "true"})
         self.assertEqual(self._alter({}, [SetOption("ignore-delete", "true"), SetOption("ignore-delete", "false")]),
                          {"ignore-delete": "false"})
+        # SchemaManagerUtils ignores a SET that matches the original value.
         self.assertEqual(self._alter({"bucket": "4"}, [SetOption("bucket", "8"), SetOption("bucket", "4")]),
-                         {"bucket": "4"})
+                         {"bucket": "8"})
 
     def test_normalized_unchanged_options(self):
         for options in [{}, {"type": "table"}, {"type": "TABLE"}]:

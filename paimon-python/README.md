@@ -17,6 +17,21 @@ Python execution. To select Python execution explicitly, set
 `scan.native-plan.enabled`, `read.native.enabled`, `write.native.enabled` and
 `commit.native.enabled` to `false` in the table options.
 
+# Catalog and table execution
+
+Filesystem and REST catalogs use Rust by default when the installed
+`pypaimon-rust` provides the catalog bindings. Reuse the catalog across calls
+to `get_table` to share its FileIO caches, including Parquet metadata.
+A loaded table keeps its schema and read options. New reads can see new
+snapshots unless the read was pinned to a particular snapshot. Pickled
+tables rebuild native resources in the receiving process.
+
+Set `catalog.native.enabled` to `false` in `CatalogFactory.create` to use the
+Python catalog. The table execution options above are independent. Older
+wheels, custom Python clients and operations without a Rust implementation
+continue to use the Python paths. A failed native mutation is never replayed
+through another client.
+
 # Build
 
 Run from `paimon-python/` with pip supporting dependency groups.

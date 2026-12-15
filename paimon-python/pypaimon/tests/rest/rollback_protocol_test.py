@@ -76,6 +76,7 @@ def catalog(transport):
         # This suite spies on requests.Session.send. Native wire behavior is
         # covered by the real HTTP Native version-management tests.
         'read.native.enabled': 'false', 'write.native.enabled': 'false',
+        'catalog.native.enabled': 'false',
     })), config_required=False)
 
 

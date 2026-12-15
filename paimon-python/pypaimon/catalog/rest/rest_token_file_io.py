@@ -66,7 +66,8 @@ class RESTTokenFileIO(FileIO):
     _SHORT_TOKEN_STATS = {"count": 0, "next_log": 0.0}
 
     def __init__(self, identifier: Identifier, path: str,
-                 catalog_options: Optional[Union[dict, Options]] = None):
+                 catalog_options: Optional[Union[dict, Options]] = None, *, catalog_context=None):
+        self.catalog_context = catalog_context
         self.identifier = identifier
         self.path = path
         if catalog_options is None:
@@ -407,9 +408,6 @@ class RESTTokenFileIO(FileIO):
 
     def refresh_token(self):
         self.log.info(f"begin refresh data token for identifier [{self.identifier}]")
-        if self.api_instance is None:
-            self.api_instance = RESTApi(self.properties, False)
-
         table_identifier = self.identifier
         if self.identifier.is_system_table():
             # Strip the system-table suffix; preserve the branch so the token
@@ -420,7 +418,16 @@ class RESTTokenFileIO(FileIO):
                 branch=self.identifier.get_branch_name(),
             )
 
-        response = self.api_instance.load_table_token(table_identifier)
+        api = self.api_instance
+        context = getattr(self, 'catalog_context', None)
+        if api is None and context is not None:
+            catalog = context.native_catalog('rest')
+            if catalog is not None:
+                from pypaimon.execution.native.rest_catalog import NativeRESTApi
+                api = NativeRESTApi(catalog, None)
+        if api is None:
+            self.api_instance = api = RESTApi(self.properties, False)
+        response = api.load_table_token(table_identifier)
         self.log.info(
             f"end refresh data token for identifier [{self.identifier}] expiresAtMillis [{response.expires_at_millis}]"
         )

@@ -187,7 +187,9 @@ class TestTimeTravelSchemaEvolution:
     def test_fast_forward_preserves_file_schema_of_retained_snapshot(self):
         main, dev = self._write_divergent_branches()
         # Give both branches identical schema 2, including its creation time.
-        with patch('time.time', return_value=main.table_schema.time_millis / 1000):
+        # Only the Python schema writer observes the patched Python clock.
+        with patch.object(self.catalog, '_native_catalog', return_value=None), \
+                patch('time.time', return_value=main.table_schema.time_millis / 1000):
             for table, column in ((main, 'main_col'), (dev, 'branch_col')):
                 self.catalog.alter_table(table.identifier, [
                     SchemaChange.rename_column(column, 'shared_col')])

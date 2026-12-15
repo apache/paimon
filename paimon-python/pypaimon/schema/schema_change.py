@@ -258,7 +258,7 @@ class UpdateColumnPosition(SchemaChange):
             self.action = Actions.UPDATE_COLUMN_POSITION_ACTION
 
 
-class MoveType(Enum):
+class MoveType(str, Enum):
     FIRST = "FIRST"
     AFTER = "AFTER"
     BEFORE = "BEFORE"

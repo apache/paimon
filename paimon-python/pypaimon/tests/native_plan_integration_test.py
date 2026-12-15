@@ -154,7 +154,10 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self._assert_matches('pk_t')
 
     def test_pk_equal_to_partition_key_falls_back(self):
-        # Rust rejects empty trimmed PK schemas; Python must retain its supported behavior.
+        # Legacy Python catalogs allowed schemas for which Java's
+        # TableSchema.trimmedPrimaryKeys() rejects the empty trimmed key.
+        from pypaimon.common.options.config import CatalogOptions
+        self.cat.catalog_context.options.set(CatalogOptions.NATIVE_ENABLED, False)
         self.cat.create_table('default.pkpart_t', Schema.from_pyarrow_schema(
             self.schema, partition_keys=['k'], primary_keys=['k'], options={'bucket': '1'}), False)
         self._write('pkpart_t', [{'k': 1, 'v': 'a1'}, {'k': 2, 'v': 'b1'}])

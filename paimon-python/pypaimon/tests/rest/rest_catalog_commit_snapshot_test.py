@@ -49,7 +49,8 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
         self.test_options = {
             "warehouse": "s3://test-bucket/warehouse",
             "uri": "http://localhost:8080",
-            "authentication.type": "none"
+            "authentication.type": "none",
+            "catalog.native.enabled": "false",  # Inject a Python RESTApi in these protocol tests.
         }
 
         # Create mock CatalogContext

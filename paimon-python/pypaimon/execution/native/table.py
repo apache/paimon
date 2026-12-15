@@ -235,11 +235,15 @@ class _NativeRestTableCache:
                 state.entry = (key, create())
             return state.entry[1]
 
-    def get(self, response, database, table, options, token_loader=None):
+    def get(self, response, database, table, options, token_loader=None, catalog=None):
         from pypaimon_rust.datafusion import Table
 
         def create():
             token = token_loader() if token_loader else None
+            if catalog is not None:
+                initial = None if token is None else (dict(token.token), token.expire_at_millis)
+                return catalog.table_from_rest_response(
+                    (database, table), response, initial_data_token=initial)
             if token is None:
                 return Table.from_rest_response(
                     response, database=database, table=table, rest_options=options)
@@ -247,7 +251,7 @@ class _NativeRestTableCache:
                 response, database=database, table=table, rest_options=options,
                 data_token=dict(token.token), expires_at_millis=token.expire_at_millis)
 
-        key = (response, database, table, tuple(sorted(options.items())))
+        key = (response, database, table, tuple(sorted(options.items())), catalog)
         return self.get_or_create(key, create)
 
 
@@ -319,8 +323,11 @@ def _native_table(table, *, for_write=False):
     if for_write:
         options = _native_write_options(table, options)
 
+    catalog = _table_catalog(table, options)
+
     def load():
-        return _load_native_table(table, identifier, options, use_catalog=file_io_options is None)
+        return _load_native_table(table, identifier, options, use_catalog=file_io_options is None,
+                                  catalog=catalog)
 
     if ('_read_snapshot' in vars(table)
             and _catalog_metastore(table.catalog_environment.catalog_loader) == 'rest'):
@@ -336,7 +343,23 @@ def _native_table(table, *, for_write=False):
         # ordinary read-option copies. Pickling/forking starts a fresh cache.
         native = cache.get_or_create(key, load)
         return _with_native_read_snapshot(table, _with_native_resolved_schema(table, native))
+    if catalog is not None:
+        # Each FileStoreTable owns its view. Copies share only the unpinned base
+        # through the environment and retain their own resolved options/schema.
+        return _table_handle(table, catalog, identifier, load)
     return load()
+
+
+def _table_handle(table, catalog, identifier, create):
+    from pypaimon.common.json_util import JSON
+
+    environment = table.catalog_environment
+    key = (catalog, identifier.get_full_name(), table.identifier.get_full_name(),
+           table.table_path, table.file_io, environment.uuid, environment.rest_table_response,
+           _resolved_schema_json(table), '_read_snapshot' in vars(table),
+           JSON.to_json(table._read_snapshot) if vars(table).get('_read_snapshot') is not None else None)
+    handle = vars(table).setdefault('_native_handle', _NativeRestTableCache())
+    return handle.get_or_create(key, create)
 
 
 def _resolved_table_cache_binding(path, options):
@@ -362,7 +385,42 @@ def _resolved_table_cache_binding(path, options):
             if impl == 'jindo' else ())
 
 
-def _load_native_table(table, identifier, options, *, use_catalog):
+def _table_catalog(table, options):
+    from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    from pypaimon.catalog.catalog_context import CatalogContext
+    environment = table.catalog_environment
+    if type(environment) is not CatalogEnvironment:
+        return None
+    metastore = _catalog_metastore(environment.catalog_loader)
+    if metastore is None:
+        return None
+    context = environment.catalog_context()
+    if type(context) is not CatalogContext:
+        return None
+    if metastore == 'filesystem':
+        from pypaimon.execution.native.catalog import filesystem_catalog
+        return filesystem_catalog(context, table.file_io, options)
+    return context.native_catalog(metastore, options)
+
+
+def _retain_filesystem_table(table, catalog, native=None):
+    """Restore serialized views from their original schema, never the latest one."""
+    cache = vars(table.catalog_environment).setdefault('_native_filesystem_table', _NativeRestTableCache())
+    key = (catalog, table.table_path, table.identifier.get_full_name(), table.file_io)
+
+    def create():
+        if native is not None:
+            return native
+        return catalog.table_from_resolved_schema(
+            (table.identifier.get_database_name(), table.identifier.get_table_name()),
+            table.table_path, _resolved_schema_json(table), branch=table.current_branch())
+    base = cache.get_or_create(key, create)
+    if native is not None and 'query-auth.enabled' not in table.table_schema.options:
+        _table_handle(table, catalog, table.identifier, lambda: base)
+    return base
+
+
+def _load_native_table(table, identifier, options, *, use_catalog, catalog=None):
     rest_response = _resolved_rest_table_response(table, identifier)
     if rest_response is not None:
         cache = table.catalog_environment.__dict__.setdefault(
@@ -372,9 +430,15 @@ def _load_native_table(table, identifier, options, *, use_catalog):
             database=identifier.get_database_name(),
             table=identifier.get_object_name(),
             options=options,
-            token_loader=lambda: _rest_data_token(table))
+            token_loader=lambda: _rest_data_token(table), catalog=catalog)
+    elif not use_catalog and catalog is not None:
+        rt = _with_native_resolved_schema(table, _retain_filesystem_table(table, catalog))
     elif not use_catalog:
         from pypaimon_rust.datafusion import Table
+        # A standalone FileIO has no catalog hook for invalidating files replaced
+        # by a filesystem fast-forward. Keep its block cache process-local.
+        if _catalog_metastore(table.catalog_environment.catalog_loader) == 'filesystem':
+            options.pop('local-cache.dir', None)
         resolved = _resolved_schema_json(table)
 
         def create():
@@ -399,7 +463,8 @@ def _load_native_table(table, identifier, options, *, use_catalog):
         from pypaimon_rust.datafusion import PaimonCatalog
         # The Python loader has already resolved /config, including typed
         # FUSE options. Match RESTCatalogLoader.load() and reuse that context.
-        catalog = PaimonCatalog(options, config_required=False)
+        if catalog is None:
+            catalog = PaimonCatalog(options, config_required=False)
         # REST may keep branch schemas in the catalog only. Load the base
         # environment, then attach the schema/branch already resolved here.
         rt = catalog.get_table((

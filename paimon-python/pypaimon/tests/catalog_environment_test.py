@@ -209,6 +209,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
         context = CatalogContext.create_from_options(Options({
             CatalogOptions.WAREHOUSE.key(): "/tmp/warehouse",
             CatalogOptions.METASTORE.key(): "rest",
+            CatalogOptions.NATIVE_ENABLED.key(): "false",  # This test injects a Python REST client.
         }))
         with mock.patch(
                 "pypaimon.catalog.rest.rest_catalog.RESTApi") as rest_api:

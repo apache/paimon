@@ -413,12 +413,13 @@ class FileSystemCatalogTest(unittest.TestCase):
         catalog.alter_table(
             identifier, [SchemaChange.set_option("target-file-size", "10mb")], False)
 
-        # repeated changes to the same option in one batch apply in order
+        # Like Java SchemaManagerUtils, a SET equal to the pre-alter value
+        # is ignored even when an earlier change in the batch wrote the key.
         catalog.alter_table(identifier, [
             SchemaChange.set_option("target-file-size", "20mb"),
             SchemaChange.set_option("target-file-size", "10mb")], False)
         table = catalog.get_table(identifier)
-        self.assertEqual(table.table_schema.options.get("target-file-size"), "10mb")
+        self.assertEqual(table.table_schema.options.get("target-file-size"), "20mb")
         catalog.alter_table(identifier, [
             SchemaChange.remove_option("target-file-size"),
             SchemaChange.set_option("target-file-size", "10mb")], False)
