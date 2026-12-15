@@ -369,14 +369,18 @@ def test_repeated_plans_reuse_remote_file_sizes(rest_source, tmp_path):
 
 
 @pytest.fixture
-def rest_blob_views(rest_catalog):
+def rest_blob_views(rest_catalog, request):
     catalog, server = rest_catalog
+    database = getattr(request, 'param', 'default')
+    if database != 'default':
+        catalog.create_database(database, False)
+    from pypaimon.common.identifier import Identifier
+    upstream_name = Identifier(database, "upstream")
     schema = pa.schema([('id', pa.int32()), ('payload', pa.large_binary())])
     common = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
-    for name in ['upstream', 'middle', 'root']:
-        extra = {} if name == 'upstream' else {'blob-view-field': 'payload'}
-        catalog.create_table('default.' + name, Schema.from_pyarrow_schema(
-            schema, options=dict(common, **extra)), False)
+    for name in [upstream_name, 'default.middle', 'default.root']:
+        extra = {} if name == upstream_name else {'blob-view-field': 'payload'}
+        catalog.create_table(name, Schema.from_pyarrow_schema(schema, options=dict(common, **extra)), False)
 
     def write(table, rows):
         builder = table.new_batch_write_builder()
@@ -387,11 +391,11 @@ def rest_blob_views(rest_catalog):
         finally:
             writer.close()
 
-    upstream = catalog.get_table('default.upstream')
+    upstream = catalog.get_table(upstream_name)
     write(upstream, [{'id': 1, 'payload': b'actual'}, {'id': 2, 'payload': None}])
     middle = catalog.get_table('default.middle')
     write(middle, [dict(id=i, payload=BlobViewStruct(
-        'default.upstream', upstream.field_dict['payload'].id, i).serialize()) for i in [0, 1]])
+        upstream.identifier, upstream.field_dict['payload'].id, i).serialize()) for i in [0, 1]])
     root = catalog.get_table('default.root')
     write(root, [dict(id=i, payload=BlobViewStruct(
         middle.identifier, middle.field_dict['payload'].id, i).serialize()) for i in [0, 1]])
@@ -426,6 +430,7 @@ def _require_blob_view_read_via(server, expected):
 @pytest.mark.python_read
 @pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('nested', [False, True])
+@pytest.mark.parametrize('rest_blob_views', ['default', 'media.cn'], indirect=True)
 def test_rest_blob_view_dependency_read_via(rest_blob_views, native, nested):
     from contextlib import ExitStack
     from pypaimon.table.row.blob import BlobDescriptor
@@ -452,6 +457,7 @@ def test_rest_blob_view_dependency_read_via(rest_blob_views, native, nested):
 @pytest.mark.python_plan
 @pytest.mark.python_read
 @pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('rest_blob_views', ['default', 'media.cn'], indirect=True)
 def test_rest_blob_view_merge_source_keeps_dependency_context(rest_blob_views, native):
     from contextlib import ExitStack
     from pypaimon.table.data_evolution_merge_into import WhenNotMatched
@@ -482,7 +488,9 @@ def test_rest_blob_view_merge_source_keeps_dependency_context(rest_blob_views, n
 @pytest.mark.python_plan
 @pytest.mark.python_read
 @pytest.mark.parametrize('native', [False, True])
-def test_rest_blob_view_payload_uses_upstream_token(rest_blob_views, native):
+@pytest.mark.parametrize('nested', [False, True])
+@pytest.mark.parametrize('rest_blob_views', ['default', 'media.cn'], indirect=True)
+def test_rest_blob_view_payload_uses_upstream_token(rest_blob_views, native, nested):
     import json
     import time
     from contextlib import ExitStack
@@ -495,11 +503,11 @@ def test_rest_blob_view_payload_uses_upstream_token(rest_blob_views, native):
     from pypaimon.api.api_response import GetTableTokenResponse
     from pypaimon.catalog.rest.rest_token import RESTToken
     from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
-    from pypaimon.common.identifier import Identifier
 
-    catalog, rest_server, upstream, middle, _ = rest_blob_views
+    catalog, rest_server, upstream, middle, root = rest_blob_views
+    tables = [upstream, middle, root] if nested else [upstream, middle]
     roots = {table.identifier.get_table_name(): Path(urlparse(table.table_path).path)
-             for table in [upstream, middle]}
+             for table in tables}
     requests = []
 
     class ObjectStore(BaseHTTPRequestHandler):
@@ -573,14 +581,15 @@ def test_rest_blob_view_payload_uses_upstream_token(rest_blob_views, native):
             's3.endpoint': 'http://127.0.0.1:%s' % store.server_port,
             's3.region': 'us-east-1', 's3.path.style.access': 'true',
             'data-token.enabled': 'true'})
-        for name in roots:
-            rest_server.set_table_token(Identifier('default', name), RESTToken({
+        for table in tables:
+            name = table.identifier.get_table_name()
+            rest_server.set_table_token(table.identifier, RESTToken({
                 's3.access-key': name + '-key', 's3.secret-key': 'test-secret'},
                 int(time.time() * 1000) + 7_200_000))
         with patch.object(rest_server, '_table_handle', side_effect=remote_table), \
                 patch.object(rest_server, '_table_token_handle', side_effect=token), \
                 patch.object(RESTTokenFileIO, '_TOKEN_CACHE', {}):
-            view = CatalogFactory.create(options).get_table('default.middle').copy({
+            view = CatalogFactory.create(options).get_table(tables[-1].identifier).copy({
                 'scan.native-plan.enabled': str(native).lower(),
                 'read.native.enabled': str(native).lower()})
             guard, dependency_requests = _require_blob_view_read_via(rest_server, view.identifier)

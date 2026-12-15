@@ -21,11 +21,12 @@ import pyarrow as pa
 from pypaimon.common.options.core_options import ChangelogProducer
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.table import _native_variant_write_supported
+from pypaimon.execution.native.table import _native_variant_write_supported, _rest_blob_view_fields
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.write.commit_identifier import validate_commit_identifier
+from pypaimon.execution.native.write.native_blob_rows import inline_view_batch
 from pypaimon.execution.native.write.native_commit import (
     create_native_write_table, from_native_commit_messages,
 )
@@ -58,7 +59,9 @@ def create_native_write(table, commit_user, static_partition=None, stream=False,
         return None
     if not _native_variant_write_supported(table):
         return None
-    native_table = create_native_write_table(table)
+    inline_views = _rest_blob_view_fields(table)
+    native_table = (create_native_write_table(table, inline_views=inline_views)
+                    if inline_views else create_native_write_table(table))
     if native_table is None:
         return None
     if fixed_bucket:
@@ -174,6 +177,7 @@ class NativeTableWrite:
         self._write_native_batch(data, bucket)
 
     def _write_native_batch(self, data, bucket=None):
+        data = inline_view_batch(self.table, data)
         if data.num_rows:
             # A failed native write may already have produced files. Never
             # retry that batch through Python after this point.
