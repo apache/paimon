@@ -154,7 +154,29 @@ public class FieldProductAgg extends FieldAggregator {
     }
 
     @Override
-    public void validateRetract(Object accumulator, Object retractField) {}
+    public void validateRetract(Object accumulator, Object retractField) {
+        // retract divides by retractField, which fails for zero whatever the accumulator is
+        if (accumulator != null && isIntegralZero(retractField)) {
+            retract(accumulator, retractField);
+        }
+    }
+
+    private boolean isIntegralZero(Object value) {
+        if (value == null) {
+            return false;
+        }
+        switch (fieldType.getTypeRoot()) {
+            case DECIMAL:
+                return ((Decimal) value).toBigDecimal().signum() == 0;
+            case TINYINT:
+            case SMALLINT:
+            case INTEGER:
+            case BIGINT:
+                return ((Number) value).longValue() == 0;
+            default:
+                return false;
+        }
+    }
 
     @Override
     public Object retract(Object accumulator, Object inputField) {

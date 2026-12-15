@@ -226,7 +226,8 @@ class PartialUpdateFirstRetractTableTest {
         String[][] cases = {
             // each flush merges its records separately, the second one from an empty sum
             {"-40", "-U:-80,-U:-20,-U:-20,F,-U:60,-U:40,-U:10", "-30"},
-            // the exact sum 130 does not fit, so the merge keeps the result it had before
+            // the exact sum 130 does not fit, so the merge keeps the result it had before, which
+            // is wrong: 50 is expected, see https://github.com/apache/paimon/issues/11636
             {"-80", "-U:-80,+U:40,+I:10", "-30"}
         };
         List<Arguments> arguments = new ArrayList<>();
@@ -459,6 +460,24 @@ class PartialUpdateFirstRetractTableTest {
                         "Aggregate function 'max' does not support retraction, If you allow this"
                                 + " function to ignore retraction messages, you can configure"
                                 + " 'fields.${field_name}.ignore-retract'='true'.");
+    }
+
+    @Test
+    void testPostponeWriterRejectsRetractionOfZeroProduct() throws Exception {
+        Options options = new Options();
+        options.set("bucket", "-2");
+        FileStoreTable table =
+                createTable("none", "product", DataTypes.BIGINT().notNull(), options);
+        writeStream(table, 0, GenericRow.of(1L, 3L, 1L, BinaryString.fromString("+I")));
+        // a merge divides by the retracted value
+        assertThatThrownBy(
+                        () ->
+                                writeStream(
+                                        table,
+                                        1,
+                                        GenericRow.of(1L, 0L, 2L, BinaryString.fromString("-U"))))
+                .isInstanceOf(ArithmeticException.class)
+                .hasMessage("/ by zero");
     }
 
     @Test

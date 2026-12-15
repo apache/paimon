@@ -509,14 +509,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         }
     }
 
-    private void checkNotNullFields(InternalRow value) {
-        for (int i = 0; i < getters.length; i++) {
-            if (!nullables[i] && getters[i].getFieldOrNull(value) == null) {
-                throw new IllegalArgumentException("Field " + i + " can not be null");
-            }
-        }
-    }
-
     @Override
     public KeyValue getResult() {
         if (reused == null) {
@@ -551,8 +543,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     @Override
     public void validateRetract(KeyValue kv) {
         // Mirrors the retract branches of add() for a single retraction, without computing a
-        // merged result. Like initRow, reject null values of non-nullable fields first.
-        checkNotNullFields(kv.value());
+        // merged result. Like add(), reject null values of non-nullable fields first.
+        initRow(new GenericRow(getters.length), kv.value());
         if (ignoreDelete) {
             return;
         }

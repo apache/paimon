@@ -48,7 +48,8 @@ public abstract class FieldAggregator implements Serializable {
 
     /**
      * Returns the accumulator before any input is aggregated, or null if the aggregator does not
-     * define one. It is used when a non-nullable field must be initialized from a retraction.
+     * define one. If it is defined, a merge that starts with a retraction starts this field from
+     * it, or from null for a nullable field, instead of from the retracted value.
      */
     @Nullable
     public Object emptyAccumulator() {

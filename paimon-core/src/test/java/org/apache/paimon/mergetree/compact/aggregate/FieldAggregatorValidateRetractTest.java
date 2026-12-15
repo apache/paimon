@@ -19,6 +19,7 @@
 package org.apache.paimon.mergetree.compact.aggregate;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.factories.FactoryUtil;
@@ -28,6 +29,7 @@ import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -139,6 +141,33 @@ class FieldAggregatorValidateRetractTest {
         assertThatThrownBy(() -> sum.retract(null, Long.MIN_VALUE))
                 .isInstanceOf(ArithmeticException.class);
         assertThatCode(() -> sum.validateRetract(null, Long.MIN_VALUE)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void testProductRejectsRetractionOfZero() {
+        // dividing by zero fails whatever the accumulator is, unlike an overflow
+        FieldAggregator product =
+                FieldAggregatorFactory.create(
+                        DataTypes.INT(),
+                        "f",
+                        "product",
+                        CoreOptions.fromMap(
+                                Collections.singletonMap(
+                                        "fields.f.product.fail-on-overflow", "true")));
+        assertThatThrownBy(() -> product.validateRetract(5, 0))
+                .isInstanceOf(ArithmeticException.class)
+                .hasMessage("/ by zero");
+        assertThatCode(() -> product.validateRetract(null, 0)).doesNotThrowAnyException();
+        assertThatCode(() -> product.validateRetract(Integer.MIN_VALUE, -1))
+                .doesNotThrowAnyException();
+
+        FieldAggregator decimal =
+                FieldAggregatorFactory.create(DataTypes.DECIMAL(2, 0), "f", "product", OPTIONS);
+        Decimal zero = Decimal.fromBigDecimal(BigDecimal.ZERO, 2, 0);
+        Decimal five = Decimal.fromBigDecimal(BigDecimal.valueOf(5), 2, 0);
+        assertThatThrownBy(() -> decimal.validateRetract(five, zero))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatCode(() -> decimal.validateRetract(five, five)).doesNotThrowAnyException();
     }
 
     @Test

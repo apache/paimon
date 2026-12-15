@@ -41,8 +41,9 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Checks that {@link MergeFunction#validateRetract} accepts exactly the retractions that merging
- * the retraction alone accepts, for every merge engine, configuration and retraction shape.
+ * Checks that {@link MergeFunction#validateRetract} accepts the retractions that merging the
+ * retraction alone accepts, and rejects the others with the same error, for every merge engine,
+ * configuration and retraction shape. Where the merge fails on an overflow, the check may accept.
  *
  * <p>The table has two value groups. They are f1 ordered by f2 and f3 ordered by f4, or, with the
  * sequence fields first, f2 ordered by f1 and f4 ordered by f3. A retraction can set either group,
@@ -176,10 +177,13 @@ class ValidateRetractTest {
         if (merge == null) {
             assertThatCode(() -> checked.validateRetract(retraction)).doesNotThrowAnyException();
         } else if (merge instanceof ArithmeticException) {
-            // The check does not compute, so it does not fail on an overflow or a division by
-            // zero. The merge stopped there, so the check may still reject a later field.
+            // The check does not compute, so it does not fail on an overflow. It does reject a
+            // division by zero, which fails for every accumulator. The merge stopped there, so the
+            // check may still reject a later field.
             try {
                 checked.validateRetract(retraction);
+            } catch (ArithmeticException e) {
+                assertThat(e).hasMessage(merge.getMessage());
             } catch (UnsupportedOperationException | IllegalArgumentException e) {
                 // rejected by a later field, as master rejects it
             }
