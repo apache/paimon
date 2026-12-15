@@ -695,7 +695,16 @@ class MultimodalTable:
         else:
             columns = list(columns)
 
-        batch = query.select(columns).with_row_id().to_arrow()
+        # The final select restores repeated top-level columns. Nested aliases
+        # depend on earlier duplicates in the projection.
+        read_columns = columns
+        unique_columns = list(dict.fromkeys(columns))
+        if len(unique_columns) < len(columns):
+            paths = query._table.new_read_builder()._resolve_projection_paths(unique_columns)
+            if len(paths) == len(unique_columns) and all(len(path) == 1 for path in paths):
+                read_columns = unique_columns
+
+        batch = query.select(read_columns).with_row_id().to_arrow()
         requested = pa.array(row_ids, type=pa.int64())
         positions = pc.index_in(
             requested, value_set=batch.column(SpecialFields.ROW_ID.name))

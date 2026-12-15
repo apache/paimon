@@ -2224,6 +2224,46 @@ class MultimodalTableTest(unittest.TestCase):
             docs.take_batch(pa.chunked_array([[2], [0, 2]]), columns="id").to_pylist(),
         )
 
+    def test_take_batch_preserves_repeated_columns(self):
+        docs = self.conn.create_table(
+            "docs", data=[{"id": 7}, {"id": 8}],
+            schema=_schema({"id": pa.int32()}), options=_PARQUET_OPTIONS,
+        )
+        row_ids = [1, 0, 1]
+        values = [8, 7, 8]
+        for columns, expected in (
+            (["id", "id"], [values, values]),
+            (["_ROW_ID", "id", "_ROW_ID"], [row_ids, values, row_ids]),
+        ):
+            with self.subTest(columns=columns):
+                batch = docs.take_batch(row_ids, columns=columns)
+                self.assertEqual(columns, batch.column_names)
+                self.assertEqual(expected, [column.to_pylist() for column in batch.columns])
+
+    def test_take_batch_preserves_repeated_dotted_top_level_column(self):
+        docs = self.conn.create_table(
+            "docs", data=[{"meta.x": 23, "meta": {"x": 7}}],
+            schema=_schema({"meta.x": pa.int32(), "meta": pa.struct([("x", pa.int32())])}),
+            options=_PARQUET_OPTIONS,
+        )
+        columns = ["meta.x", "meta.x"]
+        batch = docs.take_batch([0], columns=columns)
+        self.assertEqual(columns, batch.column_names)
+        self.assertEqual([[23], [23]], [column.to_pylist() for column in batch.columns])
+
+    def test_take_batch_preserves_mixed_projection_on_empty_input(self):
+        docs = self.conn.create_table(
+            "docs",
+            schema=_schema({"meta.x": pa.int32(), "meta": pa.struct([("x__0", pa.int32())])}),
+            options=_PARQUET_OPTIONS,
+        )
+        # The second literal "meta.x" gets the alias "meta.x__0" when a nested
+        # path is present. Removing it would break the final selection by name.
+        columns = ["meta.x", "meta.x", "meta.x__0"]
+        empty = docs.take_batch([], columns=columns)
+        self.assertEqual(0, empty.num_rows)
+        self.assertEqual(columns, empty.column_names)
+
     def test_take_batch_empty_and_missing_rows(self):
         docs = self.conn.create_table(
             "docs", data=[{"id": i} for i in range(3)],
