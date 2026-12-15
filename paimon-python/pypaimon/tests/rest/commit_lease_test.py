@@ -432,6 +432,10 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
     releasing = threading.Event()
     returned = threading.Event()
     resume = threading.Event()
+    acquire_done = threading.Event()
+    stream_done = threading.Event()
+    release_done = threading.Event()
+    signer_done = threading.Event()
 
     signers = []
 
@@ -440,6 +444,7 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
         if slow == 'sign-' + operation:
             signers.append(threading.current_thread())
             resume.wait(1.5)
+            signer_done.set()
         return {}
 
     class Handler(BaseHTTPRequestHandler):
@@ -449,6 +454,7 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
                 if self.path.endswith('/release'):
                     releasing.set()
                     resume.wait(1.5)
+                    release_done.set()
                     self.send_response(204)
                     self.end_headers()
                     return
@@ -456,6 +462,7 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
                 requested.set()
                 if slow == 'acquire':
                     resume.wait(1.5)
+                    acquire_done.set()
                 self.send_response(200)
                 self.end_headers()
                 if slow == 'stream':
@@ -464,8 +471,9 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
                     for _ in range(25):
                         self.wfile.write(b' ')
                         self.wfile.flush()
-                        if returned.wait(0.03):
+                        if returned.wait(0.1):
                             return
+                    stream_done.set()
                 if slow != 'acquire':
                     self.wfile.write(json.dumps({
                         'acquired': True, 'commitUser': body['commitUser'], 'leaseMillis': 60000,
@@ -486,7 +494,7 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
         catalog = Mock(rest_api=api)
         catalog.commit_snapshot.side_effect = [False, True]
         try:
-            target = table.copy({'commit.timeout': '100 ms'})
+            target = table.copy({'commit.timeout': '1 s'})
             if slow in ('release', 'sign-release'):
                 callback = Mock()
                 publish(target, catalog, callback)
@@ -494,10 +502,17 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
             else:
                 with pytest.raises(TimeoutError, match='Timed out acquiring'):
                     publish(target, catalog)
+            # Before releasing the slow path, it must not have completed: the
+            # client returned without waiting for the whole RPC.
+            if slow == 'acquire':
+                assert not acquire_done.is_set()
+            elif slow == 'stream':
+                assert not stream_done.is_set()
+            elif slow == 'release':
+                assert not release_done.is_set()
+            if slow.startswith('sign-'):
+                assert not signer_done.is_set()
             returned.set()
-            # The slow handler/signer is still blocked: the client gave up
-            # without waiting for it to finish.
-            assert not resume.is_set()
             if slow.startswith('sign-'):
                 assert len(signers) == 1
                 resume.set()
