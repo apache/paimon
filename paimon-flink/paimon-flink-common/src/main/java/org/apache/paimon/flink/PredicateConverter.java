@@ -77,10 +77,9 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
     @Nullable private final org.apache.paimon.types.RowType tableType;
 
     /**
-     * False once a FLOAT/DOUBLE zero literal is converted. The signed-zero bounds below never drop
-     * a row Flink would match, but can keep one it would not (Flink's {@code IN} and some casts
-     * treat {@code -0.0} and {@code 0.0} as distinct), so such a predicate is only safe for pruning
-     * and Flink must still evaluate the original filter.
+     * False once a FLOAT/DOUBLE zero literal is converted. Such a predicate keeps every row Flink
+     * could match, but may keep more, so it is only safe for pruning and Flink must still evaluate
+     * the original filter.
      */
     private boolean exact = true;
 
@@ -135,16 +134,16 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
                     negated,
                     op(builder::equal, builder::equal),
                     op(builder::equal, builder::equal),
-                    op(builder::notEqual, builder::notEqual),
-                    op(builder::notEqual, builder::notEqual));
+                    inexactOnZero(op(builder::notEqual, builder::notEqual)),
+                    inexactOnZero(op(builder::notEqual, builder::notEqual)));
         } else if (func == BuiltInFunctionDefinitions.GREATER_THAN) {
             return visitComparison(
                     children,
                     negated,
                     op(builder::lessOrEqual, builder::lessOrEqual),
                     op(builder::greaterOrEqual, builder::greaterOrEqual),
-                    withZero(false, op(builder::greaterThan, builder::greaterThan)),
-                    withZero(true, op(builder::lessThan, builder::lessThan)));
+                    withZero(true, op(builder::greaterThan, builder::greaterThan)),
+                    withZero(false, op(builder::lessThan, builder::lessThan)));
         } else if (func == BuiltInFunctionDefinitions.GREATER_THAN_OR_EQUAL) {
             return visitComparison(
                     children,
@@ -159,8 +158,8 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
                     negated,
                     op(builder::greaterOrEqual, builder::greaterOrEqual),
                     op(builder::lessOrEqual, builder::lessOrEqual),
-                    withZero(true, op(builder::lessThan, builder::lessThan)),
-                    withZero(false, op(builder::greaterThan, builder::greaterThan)));
+                    withZero(false, op(builder::lessThan, builder::lessThan)),
+                    withZero(true, op(builder::greaterThan, builder::greaterThan)));
         } else if (func == BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL) {
             return visitComparison(
                     children,
@@ -422,12 +421,12 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
     }
 
     /**
-     * Flink compares FLOAT/DOUBLE with Java operators, where {@code -0.0 == 0.0}; Paimon uses
-     * {@code compareTo}, where {@code -0.0 < 0.0}. Pushing a zero bound as written could prune a
-     * file whose statistics hold only the other zero. Picking the zero that makes {@code compareTo}
-     * agree with Flink keeps the pushdown exact: an inclusive lower bound ({@code >=}) or exclusive
-     * upper bound ({@code <}) takes {@code -0.0}, the other two take {@code 0.0}, and {@code = 0}
-     * becomes the range {@code [-0.0, 0.0]}.
+     * Paimon compares FLOAT/DOUBLE with {@code compareTo}, where {@code -0.0 < 0.0}. Flink's answer
+     * depends on the literal: a DOUBLE literal compares with Java operators ({@code -0.0 == 0.0}),
+     * a DECIMAL one like {@code compareTo}, so {@code d < 0.0} matches {@code -0.0}. No single zero
+     * fits both, so a zero bound takes the outer zero: a lower bound ({@code >}, {@code >=}) takes
+     * {@code -0.0} and an upper bound ({@code <}, {@code <=}) takes {@code 0.0}, and {@code = 0}
+     * becomes the range {@code [-0.0, 0.0]}. The result never prunes a row Flink would match.
      */
     private Object signedZero(Object literal, boolean negative) {
         if (!isFloatingPointZero(literal)) {
@@ -447,6 +446,19 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
 
     private LeafFunction withZero(boolean negative, LeafFunction op) {
         return (field, literal) -> op.apply(field, signedZero(literal, negative));
+    }
+
+    /**
+     * {@code d <> 0}: under {@code compareTo} the other zero is unequal, so the predicate keeps a
+     * row Flink may reject. Safe for pruning, but Flink must still evaluate it.
+     */
+    private LeafFunction inexactOnZero(LeafFunction op) {
+        return (field, literal) -> {
+            if (isFloatingPointZero(literal)) {
+                exact = false;
+            }
+            return op.apply(field, literal);
+        };
     }
 
     private Predicate equalOrZeroRange(ResolvedField field, Object literal) {

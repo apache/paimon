@@ -53,6 +53,7 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -77,6 +78,7 @@ public class NestedFieldFilterPushDownITCase extends CatalogITCaseBase {
                 "CREATE TABLE NT (pk INT, s ROW<a INT, b STRING>, d DOUBLE)",
                 "CREATE TABLE FT (pk INT, s ROW<d DOUBLE, f FLOAT>, d DOUBLE)",
                 "CREATE TABLE ZPT (pk INT, d DOUBLE) PARTITIONED BY (d)",
+                "CREATE TABLE ZT (pk INT, d DOUBLE)",
                 "CREATE TABLE PPT (dt STRING, pk INT, s ROW<a INT>,"
                         + " PRIMARY KEY (dt, pk) NOT ENFORCED) PARTITIONED BY (dt)"
                         + " WITH ('bucket' = '1')");
@@ -209,6 +211,64 @@ public class NestedFieldFilterPushDownITCase extends CatalogITCaseBase {
         assertThat(batchSql("SELECT pk FROM ZPT WHERE d IN (0.0E0, 1.0E0)")).isEmpty();
         assertThat(batchSql("SELECT pk FROM ZPT WHERE d >= 0.0")).isEmpty();
         assertThat(batchSql("SELECT pk FROM ZPT WHERE d = 0.0E0")).containsExactly(Row.of(1));
+    }
+
+    /**
+     * Whatever Flink decides for a zero comparison, the pushed-down filter must not change it.
+     * Flink's answer depends on the literal: a DOUBLE literal compares with Java operators ({@code
+     * -0.0 = 0.0}), a DECIMAL one like {@code compareTo} ({@code -0.0 < 0.0}). So every filter is
+     * checked against the same condition evaluated as a projection, which nothing pushes down, on a
+     * table with one file per value and on a table partitioned by the value.
+     */
+    @Test
+    public void testSignedZeroFilterMatchesProjection() throws Exception {
+        List<String> mismatches = new ArrayList<>();
+        for (String tableName : new String[] {"ZT", "ZPT"}) {
+            FileStoreTable table = paimonTable(tableName);
+            double[] values = {-0.0d, 0.0d, -5.0d, 5.0d};
+            for (int i = 0; i < values.length; i++) {
+                BatchWriteBuilder builder = table.newBatchWriteBuilder();
+                try (BatchTableWrite write = builder.newWrite();
+                        BatchTableCommit commit = builder.newCommit()) {
+                    write.write(GenericRow.of(i + 1, values[i]));
+                    commit.commit(write.prepareCommit());
+                }
+            }
+
+            for (String zero : new String[] {"0.0", "0.0E0", "-0.0E0"}) {
+                List<String> conditions = new ArrayList<>();
+                for (String op : new String[] {"=", "<>", "<", "<=", ">", ">="}) {
+                    conditions.add("d " + op + " " + zero);
+                    conditions.add(zero + " " + op + " d");
+                }
+                conditions.add("d BETWEEN " + zero + " AND 1.0E0");
+                conditions.add("d BETWEEN -1.0E0 AND " + zero);
+                conditions.add("d IN (" + zero + ", 1.0E0)");
+
+                for (String condition : conditions) {
+                    List<Row> expected = new ArrayList<>();
+                    for (Row row : batchSql("SELECT pk, " + condition + " FROM " + tableName)) {
+                        if (Boolean.TRUE.equals(row.getField(1))) {
+                            expected.add(Row.of(row.getField(0)));
+                        }
+                    }
+                    List<Row> actual =
+                            batchSql("SELECT pk FROM " + tableName + " WHERE " + condition);
+                    if (!new HashSet<>(actual).equals(new HashSet<>(expected))
+                            || actual.size() != expected.size()) {
+                        mismatches.add(
+                                tableName
+                                        + ": "
+                                        + condition
+                                        + " returned "
+                                        + actual
+                                        + ", expected "
+                                        + expected);
+                    }
+                }
+            }
+        }
+        assertThat(mismatches).isEmpty();
     }
 
     /**

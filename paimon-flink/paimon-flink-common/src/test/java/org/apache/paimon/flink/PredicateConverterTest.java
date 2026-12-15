@@ -618,9 +618,9 @@ public class PredicateConverterTest {
             Object negativeZero,
             Object positiveZero,
             Object oneValue) {
-        // Flink: -0.0 == 0.0. Paimon: compareTo, where -0.0 < 0.0. The converter picks the
-        // zero that makes compareTo agree with Flink, so either zero literal gives the same
-        // predicate and file pruning never drops a row Flink would keep.
+        // Paimon compares with compareTo, where -0.0 < 0.0. Flink uses Java operators for a
+        // DOUBLE literal (-0.0 == 0.0) but compareTo-like order for a DECIMAL one. A lower bound
+        // takes -0.0 and an upper bound 0.0, so pruning never drops a row either would keep.
         RowType rowType = RowType.of(fieldType);
         PredicateBuilder builder = predicateBuilder(rowType);
         PredicateConverter converter = new PredicateConverter(rowType);
@@ -640,21 +640,34 @@ public class PredicateConverterTest {
                                 .accept(converter))
                 .isEqualTo(builder.greaterOrEqual(0, negativeZero));
         assertThat(call(BuiltInFunctionDefinitions.GREATER_THAN, field, zero).accept(converter))
-                .isEqualTo(builder.greaterThan(0, positiveZero));
+                .isEqualTo(builder.greaterThan(0, negativeZero));
         assertThat(call(BuiltInFunctionDefinitions.LESS_THAN, zero, field).accept(converter))
-                .isEqualTo(builder.greaterThan(0, positiveZero));
+                .isEqualTo(builder.greaterThan(0, negativeZero));
         assertThat(
                         call(BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL, field, zero)
                                 .accept(converter))
                 .isEqualTo(builder.lessOrEqual(0, positiveZero));
         assertThat(call(BuiltInFunctionDefinitions.LESS_THAN, field, zero).accept(converter))
-                .isEqualTo(builder.lessThan(0, negativeZero));
+                .isEqualTo(builder.lessThan(0, positiveZero));
+        assertThat(call(BuiltInFunctionDefinitions.GREATER_THAN, zero, field).accept(converter))
+                .isEqualTo(builder.lessThan(0, positiveZero));
         assertThat(call(BuiltInFunctionDefinitions.BETWEEN, field, zero, zero).accept(converter))
                 .isEqualTo(zeroRange);
         assertThat(call(BuiltInFunctionDefinitions.IN, field, one, zero).accept(converter))
                 .isEqualTo(builder.in(0, Arrays.asList(oneValue, negativeZero, positiveZero)));
 
-        // Row by row the converted predicates now agree with Java operators on both zeros.
+        // Both zeros pass every non-strict bound. A strict bound keeps the zero that some
+        // Flink semantics may still match: d < 0 keeps -0.0 (DECIMAL literal), d > 0 keeps 0.0.
+        GenericRow negativeRow = GenericRow.of(negativeZero);
+        GenericRow positiveRow = GenericRow.of(positiveZero);
+        Predicate lessThanZero =
+                call(BuiltInFunctionDefinitions.LESS_THAN, field, zero).accept(converter);
+        Predicate greaterThanZero =
+                call(BuiltInFunctionDefinitions.GREATER_THAN, field, zero).accept(converter);
+        assertThat(lessThanZero.test(negativeRow)).isTrue();
+        assertThat(lessThanZero.test(positiveRow)).isFalse();
+        assertThat(greaterThanZero.test(negativeRow)).isFalse();
+        assertThat(greaterThanZero.test(positiveRow)).isTrue();
         for (Object value : new Object[] {negativeZero, positiveZero}) {
             GenericRow row = GenericRow.of(value);
             assertThat(call(BuiltInFunctionDefinitions.EQUALS, field, zero).accept(converter))
@@ -667,10 +680,6 @@ public class PredicateConverterTest {
                             call(BuiltInFunctionDefinitions.LESS_THAN_OR_EQUAL, field, zero)
                                     .accept(converter))
                     .returns(true, p -> p.test(row));
-            assertThat(call(BuiltInFunctionDefinitions.GREATER_THAN, field, zero).accept(converter))
-                    .returns(false, p -> p.test(row));
-            assertThat(call(BuiltInFunctionDefinitions.LESS_THAN, field, zero).accept(converter))
-                    .returns(false, p -> p.test(row));
             assertThat(call(BuiltInFunctionDefinitions.IN, field, one, zero).accept(converter))
                     .returns(true, p -> p.test(row));
         }
@@ -690,6 +699,20 @@ public class PredicateConverterTest {
                         PredicateConverter.convertExact(
                                 tableType, call(BuiltInFunctionDefinitions.IN, field, one, zero)))
                 .isEmpty();
+        assertThat(
+                        PredicateConverter.convertExact(
+                                tableType, call(BuiltInFunctionDefinitions.LESS_THAN, field, zero)))
+                .isEmpty();
+        // d <> 0 keeps the other zero under compareTo, which Flink may reject
+        assertThat(
+                        PredicateConverter.convertExact(
+                                tableType,
+                                call(BuiltInFunctionDefinitions.NOT_EQUALS, field, zero)))
+                .isEmpty();
+        assertThat(
+                        PredicateConverter.convertExact(
+                                tableType, call(BuiltInFunctionDefinitions.NOT_EQUALS, field, one)))
+                .contains(builder.notEqual(0, oneValue));
         assertThat(
                         PredicateConverter.convertExact(
                                 tableType, call(BuiltInFunctionDefinitions.EQUALS, field, one)))
