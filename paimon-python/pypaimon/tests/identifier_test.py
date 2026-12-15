@@ -39,6 +39,33 @@ class IdentifierTest(unittest.TestCase):
         self.assertEqual(identifier.database, "mydb")
         self.assertEqual(identifier.object, "my.table.name")
 
+    def test_multi_level_namespace_is_opt_in(self):
+        self.assertEqual(Identifier.from_string("sales.cn.orders"), Identifier("sales", "cn.orders"))
+        self.assertEqual(Identifier.from_string("sales.cn.orders", True), Identifier("sales.cn", "orders"))
+        self.assertEqual(Identifier.from_string("sales.eu.fr.orders$branch_dev$snapshots", True),
+                         Identifier("sales.eu.fr", "orders", "dev", "snapshots"))
+        self.assertEqual(Identifier.from_string("sales.`cn`.`orders.v1`", True),
+                         Identifier("sales.cn", "orders.v1"))
+        for name in ("sales.cn.orders$branch_release.v1$snapshots",
+                     "`sales.cn`.orders$branch_release.v1$snapshots"):
+            self.assertEqual(Identifier.from_string(name, True),
+                             Identifier("sales.cn", "orders", "release.v1", "snapshots"))
+        for name in ("orders", ".orders", "sales..orders", "sales.cn.", "sales.`cn.orders"):
+            with self.assertRaises(ValueError):
+                Identifier.from_string(name, True)
+
+    def test_quoted_database_with_branch_marker(self):
+        for db in ("region$branch_uk", "sales.region$branch_uk", "sales.we`ird$branch_uk"):
+            ident = Identifier(db, "orders")
+            self.assertEqual(Identifier.from_string(ident.quoted_name(), True), ident)
+        self.assertEqual(Identifier.from_string("sales.`region$branch_uk`.orders$branch_release.v1", True),
+                         Identifier("sales.region$branch_uk", "orders", "release.v1"))
+
+    def test_doubled_backticks(self):
+        name = "`we``ird.cn`.`orders``.v1`"
+        for nested in (False, True):
+            self.assertEqual(Identifier.from_string(name, nested), Identifier("we`ird.cn", "orders`.v1"))
+
     def test_backtick_quoted_database_name_with_period(self):
         """Backtick-quoted database name containing a period."""
         identifier = Identifier.from_string("`db.name`.table_name")
