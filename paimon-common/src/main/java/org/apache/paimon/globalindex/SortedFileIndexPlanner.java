@@ -89,6 +89,10 @@ class SortedFileIndexPlanner extends SortedFileMetaSelector {
 
     @Override
     public Optional<List<GlobalIndexIOMeta>> visitContains(FieldRef fieldRef, Object literal) {
+        // An unsupported literal can be skipped in a conjunction. A null literal rules it out.
+        if (literal == null) {
+            return Optional.of(Collections.emptyList());
+        }
         return isString(fieldRef, literal)
                 ? fallback(() -> super.visitContains(fieldRef, literal), literal)
                 : Optional.empty();

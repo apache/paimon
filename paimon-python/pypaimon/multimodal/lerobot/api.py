@@ -18,7 +18,7 @@
 
 import numbers
 import sys
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Union
 
 from pypaimon.catalog.catalog_exception import TableAlreadyExistException
 from pypaimon.multimodal.lerobot.metadata import (
@@ -48,23 +48,33 @@ def load_from_lerobot(
         options: Optional[Mapping[str, object]] = None,
         source_options: Optional[Mapping[str, object]] = None,
         tag_name: Optional[str] = None,
-        parallelism: int = 1,
+        parallelism: Union[int, str] = 1,
         dataset_name=None,
         extra_dataset_fields: Optional[Mapping[str, str]] = None,
         schema_evolution: bool = True,
         append: bool = False,
-) -> None:
+        max_parallelism: Optional[int] = None,
+        dry_run: bool = False,
+) -> Optional[dict]:
     """Import one or more LeRobot v3 sources into a new Paimon table group.
 
     ``table_name`` is the group prefix; frames are stored in ``<table_name>_frames``.
-    Schema evolution adds new columns by default; missing values become null.
-    Common fields must keep their types and feature definitions. Differing
-    source FPS is handled automatically. ``dataset_name`` is a label or an ordered
-    list of labels. ``extra_dataset_fields`` maps columns to relative UTF-8
+    Schema evolution adds new columns by default and fills missing values with null.
+    It also widens compatible frame numbers and one-dimensional array elements
+    from float32 to float64 or int32 to int64. Shared columns must have
+    compatible storage types and agree on video storage. Each Dataset retains
+    its own feature definitions and statistics. ``dataset_name`` is a
+    label or an ordered list of labels. ``extra_dataset_fields`` maps columns to relative UTF-8
     text file paths or globs in each source. Globs produce maps keyed by paths
     relative to their static directory prefix, without the final suffix.
     ``_datasets`` retains source metadata. ``tag_name`` pins component snapshots.
-    FileIO credentials come from ``source_options``; ``parallelism > 1`` uses Ray.
+    FileIO credentials come from ``source_options``. Use ``append=True`` to
+    append to an existing group. ``options`` applies when creating a group.
+    An integer parallelism above one or ``parallelism="auto"`` uses Ray.
+    In auto mode, ``max_parallelism`` limits how many Ray tasks are outstanding.
+    With ``dry_run=True``, return source counts and the proposed table changes.
+    The preflight reads source and catalog metadata without creating or altering
+    tables. Frame and video payload validation runs during the actual import.
     """
     if sys.version_info < (3, 10):
         raise RuntimeError(
@@ -74,11 +84,18 @@ def load_from_lerobot(
             or batch_size <= 0:
         raise ValueError("batch_size must be a positive integer.")
 
-    if isinstance(parallelism, bool) or not isinstance(parallelism, int) \
-            or parallelism <= 0:
-        raise ValueError("parallelism must be a positive integer.")
+    if parallelism != "auto" and (
+            isinstance(parallelism, bool) or not isinstance(parallelism, int) or parallelism <= 0):
+        raise ValueError('parallelism must be a positive integer or "auto".')
+    if max_parallelism is not None:
+        if isinstance(max_parallelism, bool) or not isinstance(max_parallelism, int) or max_parallelism <= 0:
+            raise ValueError("max_parallelism must be a positive integer.")
+        if parallelism != "auto":
+            raise ValueError('max_parallelism requires parallelism="auto".')
     if not isinstance(schema_evolution, bool):
         raise ValueError("schema_evolution must be a boolean.")
+    if not isinstance(dry_run, bool):
+        raise ValueError("dry_run must be a boolean.")
     if dataset_name is not None:
         if isinstance(dataset_name, str):
             dataset_name = [dataset_name]
@@ -101,7 +118,8 @@ def load_from_lerobot(
     return _import_sources(
         connection, table_name, source, batch_size, options,
         _validated_source_options(source_options), tag_name, parallelism,
-        dataset_name, extra_dataset_fields, schema_evolution, append)
+        dataset_name, extra_dataset_fields, schema_evolution, append, max_parallelism,
+        dry_run=dry_run)
 
 
 def _validated_counts(info, source):
@@ -133,9 +151,12 @@ def _required_count(info, name, source):
     return int(value)
 
 
-def _create_target_table(
-        connection, table_name, source_schema, options, metadata,
-        video_fields=()):
+def _plan_target_table(connection, table_name, source_schema, options, video_fields):
+    from pypaimon.multimodal.connection import _to_paimon_schema, _validate_multimodal_schema
+    from pypaimon.schema.schema_manager import _validate_blob_fields, _validate_options, _validate_row_tracking
+
+    identifier = connection._identifier(table_name)
+    frames_name = _companion_identifier(identifier, "_frames")
     create_options = dict(options or {})
     configured = create_options.get("video-frame-field")
     if configured is not None:
@@ -153,7 +174,7 @@ def _create_target_table(
         if str(create_options.get("bucket", "-1")).strip() != "-1":
             raise ValueError(_VIDEO_LAYOUT_ERROR)
         create_options["video-frame-field"] = ",".join(video_fields)
-    managed_options = _managed_table_options(connection._identifier(table_name))
+    managed_options = _managed_table_options(identifier)
     reserved_options = set(_COMPANION_OPTION_KEYS.values()).intersection(
         create_options)
     if reserved_options:
@@ -161,16 +182,21 @@ def _create_target_table(
             "%s are managed by load_from_lerobot."
             % sorted(reserved_options))
     create_options.update(managed_options)
-    frames_name = _companion_identifier(connection._identifier(table_name), "_frames")
+    schema = _to_paimon_schema(source_schema, None, create_options, None)
+    _validate_multimodal_schema(schema, frames_name)
+    _validate_options(schema.options)
+    _validate_blob_fields(schema.fields, schema.options, schema.primary_keys, schema.partition_keys)
+    _validate_row_tracking(schema.options, schema.primary_keys)
+    return frames_name, schema
+
+
+def _create_target_table(connection, frames_name, schema):
+    connection._create_database_for(frames_name)
     try:
-        table = connection.create_table(
-            frames_name,
-            schema=source_schema,
-            options=create_options,
-        )
+        connection.catalog.create_table(frames_name, schema, False)
     except TableAlreadyExistException as error:
         raise ValueError(
             "LeRobot target %s already exists; use a new target table."
             % frames_name
         ) from error
-    return table
+    return connection.get_table(frames_name)

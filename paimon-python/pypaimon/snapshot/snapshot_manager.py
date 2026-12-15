@@ -107,36 +107,45 @@ class SnapshotManager:
         Returns:
             The latest snapshot, or None if the table genuinely has none
         """
-        if not self.file_io.exists(self.snapshot_dir):
-            return None
-
         hint_id = None
         hint_indicates_data = False
         hint_read_error = None
-        if self.file_io.exists(self.latest_file):
-            try:
-                content = self.file_io.read_file_utf8(self.latest_file)
-                if content and content.strip():
-                    hint_indicates_data = True
-                    hint_id = int(content.strip())
-            except IOError as e:
-                # A present-but-unreadable hint most likely guards existing
-                # snapshots; remember the failure so we fail closed below.
+        try:
+            # Reading the hint already checks its existence; avoid probing the
+            # directory and hint separately on every latest-snapshot lookup.
+            content = self.file_io.read_file_utf8(self.latest_file)
+            if content and content.strip():
                 hint_indicates_data = True
-                hint_read_error = e
-            except ValueError:
-                # Non-empty but corrupt hint; reconcile with a listing.
-                hint_indicates_data = True
+                hint_id = int(content.strip())
+        except FileNotFoundError:
+            # Retain the empty-table path for backends without directory
+            # listing support, including legacy OSS on PyArrow < 16.
+            if not self.file_io.exists(self.snapshot_dir):
+                return None
+        except IOError as e:
+            # An unreadable hint may guard existing snapshots. Do not let an
+            # empty listing turn a read failure into an apparently empty table.
+            hint_indicates_data = True
+            hint_read_error = e
+        except ValueError:
+            # Non-empty but corrupt hint; reconcile with a listing.
+            hint_indicates_data = True
 
         # Trust the hint only when it points to an existing snapshot and no
         # newer snapshot exists -- a lagging _commit_latest_hint leaves the
         # hint stale. Otherwise reconcile with a directory listing (mirrors
-        # Java SnapshotManager.findLatest).
+        # Java SnapshotManager.findLatest). A cached snapshot body does not
+        # prove that the snapshot still exists after expiration.
         latest_snapshot_id = hint_id
         if (latest_snapshot_id is None
                 or not self.file_io.exists(self.get_snapshot_path(latest_snapshot_id))
                 or self.file_io.exists(self.get_snapshot_path(latest_snapshot_id + 1))):
-            latest_snapshot_id = self._max_snapshot_id_from_listing()
+            try:
+                latest_snapshot_id = self._max_snapshot_id_from_listing()
+            except FileNotFoundError:
+                # A missing directory is empty only if the hint supplied no
+                # evidence of snapshots; the check below still fails closed.
+                latest_snapshot_id = None
 
         if latest_snapshot_id is None:
             if hint_indicates_data:
@@ -288,6 +297,67 @@ class SnapshotManager:
                 break
 
         return final_snapshot
+
+    def earlier_than_time_mills(self, timestamp: int) -> Optional[int]:
+        """Find the latest snapshot whose commit time is strictly earlier.
+
+        Mirrors Java ``TimeTravelUtil.earlierThanTimeMills`` for batch reads:
+        returns ``None`` when every retained snapshot is newer than the given
+        timestamp, and the id just before the earliest snapshot when that
+        snapshot is exactly at the timestamp (so ``id + 1`` is the first
+        snapshot at or after it).
+
+        Args:
+            timestamp: The timestamp to compare against
+
+        Returns:
+            The id of the latest snapshot with ``time_millis < timestamp``,
+            or ``None`` if no retained snapshot is earlier
+        """
+        latest_snap = self.get_latest_snapshot()
+
+        if latest_snap is None:
+            return None
+
+        earliest_snap = self.try_get_earliest_snapshot(latest_snap.id)
+        if earliest_snap is None:
+            return latest_snap.id - 1
+
+        if earliest_snap.time_millis > timestamp:
+            return None
+        if earliest_snap.time_millis == timestamp:
+            return earliest_snap.id - 1
+
+        earliest = earliest_snap.id
+        latest = latest_snap.id
+        final_snapshot_id = None
+
+        while earliest <= latest:
+            mid = earliest + (latest - earliest) // 2
+            snapshot = self.get_snapshot_by_id(mid)
+
+            # Handle gaps in snapshot sequence (expired snapshots)
+            if snapshot is None:
+                # Search forward to find next existing snapshot
+                found = False
+                for i in range(mid + 1, latest + 1):
+                    snapshot = self.get_snapshot_by_id(i)
+                    if snapshot is not None:
+                        mid = i
+                        found = True
+                        break
+                if not found:
+                    # No snapshots from mid to latest, search lower half
+                    latest = mid - 1
+                    continue
+
+            if snapshot.time_millis < timestamp:
+                final_snapshot_id = mid
+                earliest = mid + 1
+            else:
+                latest = mid - 1
+
+        return final_snapshot_id
 
     def list_snapshots(self) -> List[Snapshot]:
         """Return every persisted snapshot in ascending ID order.

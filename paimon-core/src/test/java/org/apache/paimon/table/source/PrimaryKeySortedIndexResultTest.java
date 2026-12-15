@@ -62,8 +62,8 @@ class PrimaryKeySortedIndexResultTest {
     void testIndexedEmptyRawAndInvalidFiles() {
         DataFileMeta indexed = dataFile("indexed", 5, 1);
         DataFileMeta empty = dataFile("empty", 5, 2);
-        DataFileMeta raw = dataFile("raw", 5, 3);
-        DataFileMeta invalid = dataFile("invalid", 5, 4);
+        DataFileMeta raw = dataFile("raw.parquet", 5, 3);
+        DataFileMeta invalid = dataFile("invalid.parquet", 5, 4);
         List<DeletionFile> deletionFiles =
                 Arrays.asList(
                         new DeletionFile("dv-indexed", 0, 1, 1L),
@@ -86,7 +86,7 @@ class PrimaryKeySortedIndexResultTest {
                         Arrays.asList(
                                 payloadEntry(payload("btree-indexed", "indexed", 5, 1)),
                                 payloadEntry(payload("btree-empty", "empty", 5, 2)),
-                                payloadEntry(payload("btree-invalid", "invalid", 5, 4))));
+                                payloadEntry(payload("btree-invalid", "invalid.parquet", 5, 4))));
         RowType rowType = RowType.of(new DataField(7, "f7", DataTypes.INT()));
         Predicate predicate = new PredicateBuilder(rowType).equal(0, 42);
         PrimaryKeySortedIndexScan.EvaluatedPlan evaluated =
@@ -114,6 +114,7 @@ class PrimaryKeySortedIndexResultTest {
         assertThat(indexedSplit.dataSplit().dataFiles()).containsExactly(indexed);
         assertThat(indexedSplit.dataSplit().deletionFiles().get())
                 .containsExactly(deletionFiles.get(0));
+        assertThat(indexedSplit.dataSplit().rawConvertible()).isFalse();
         assertThat(indexedSplit.rowRanges()).containsExactly(new Range(1, 2), new Range(4, 4));
 
         assertRawSplit(result.splits().get(1), raw, deletionFiles.get(2));
@@ -162,7 +163,7 @@ class PrimaryKeySortedIndexResultTest {
 
     @Test
     void testFragmentedIndexResultFallsBackToRawSplit() {
-        DataFileMeta file = dataFile("fragmented", 8193);
+        DataFileMeta file = dataFile("fragmented.parquet", 8193);
         DeletionFile deletionFile = new DeletionFile("dv-fragmented", 0, 1, 1L);
         DataSplit split =
                 dataSplit(
@@ -182,7 +183,8 @@ class PrimaryKeySortedIndexResultTest {
                         Collections.singletonList(split),
                         Collections.singletonList(definition),
                         Collections.singletonList(
-                                payloadEntry(payload("btree-fragmented", "fragmented", 8193))));
+                                payloadEntry(
+                                        payload("btree-fragmented", "fragmented.parquet", 8193))));
         RowType rowType = RowType.of(new DataField(7, "f7", DataTypes.INT()));
         Predicate predicate = new PredicateBuilder(rowType).equal(0, 42);
         long[] positions = new long[4097];
@@ -211,7 +213,8 @@ class PrimaryKeySortedIndexResultTest {
         assertThat(rawSplit.snapshotId()).isEqualTo(11);
         assertThat(rawSplit.dataFiles()).containsExactly(expectedFile);
         assertThat(rawSplit.deletionFiles().get()).containsExactly(expectedDeletionFile);
-        assertThat(rawSplit.rawConvertible()).isFalse();
+        assertThat(rawSplit.rawConvertible()).isTrue();
+        assertThat(rawSplit.convertToRawFiles()).isPresent();
     }
 
     private static GlobalIndexReader reader(long... rowPositions) {

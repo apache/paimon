@@ -28,7 +28,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** Source snapshot IDs applied by a materialized table refresh. */
+/** Source progress published by a materialized table refresh. */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public final class RefreshState implements Serializable {
 
@@ -48,8 +48,11 @@ public final class RefreshState implements Serializable {
 
     @Override
     public boolean equals(Object other) {
-        return other instanceof RefreshState
-                && sourceSnapshots.equals(((RefreshState) other).sourceSnapshots);
+        if (!(other instanceof RefreshState)) {
+            return false;
+        }
+        RefreshState that = (RefreshState) other;
+        return sourceSnapshots.equals(that.sourceSnapshots);
     }
 
     @Override

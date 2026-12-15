@@ -109,6 +109,8 @@ public class SortLookupStoreFactoryTest {
         assertThat(reader.lookup(toBytes(VALUE_COUNT + 1000))).isNull();
 
         reader.close();
+        assertThat(cacheManager.dataCache().asMap()).isNotEmpty();
+        cacheManager.close();
         assertThat(cacheManager.dataCache().asMap()).isEmpty();
         assertThat(cacheManager.indexCache().asMap()).isEmpty();
     }
@@ -127,6 +129,8 @@ public class SortLookupStoreFactoryTest {
         byte[] bytes = toBytes(rnd.nextInt(VALUE_COUNT));
         assertThat(reader.lookup(bytes)).isNull();
         reader.close();
+        assertThat(cacheManager.dataCache().asMap()).isNotEmpty();
+        cacheManager.close();
         assertThat(cacheManager.dataCache().asMap()).isEmpty();
         assertThat(cacheManager.indexCache().asMap()).isEmpty();
     }

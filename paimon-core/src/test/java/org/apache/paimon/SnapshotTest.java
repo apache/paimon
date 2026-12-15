@@ -98,7 +98,6 @@ public class SnapshotTest {
         assertThat(json).contains("\"refreshState\"", "\"sourceSnapshots\"");
         Snapshot restored = Snapshot.fromJson(json);
         assertThat(restored).isEqualTo(snapshot).hasSameHashCodeAs(snapshot);
-
         ObjectNode legacyJson = JsonSerdeUtil.fromJson(json, ObjectNode.class);
         legacyJson.remove("refreshState");
         Snapshot legacy = Snapshot.fromJson(legacyJson.toString());

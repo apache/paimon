@@ -83,6 +83,7 @@ import java.util.function.Function;
 
 import static org.apache.paimon.KeyValue.UNKNOWN_SEQUENCE;
 import static org.apache.paimon.io.DataFileTestUtils.row;
+import static org.apache.paimon.mergetree.lookup.PersistValueAndPosProcessor.sequenceFactory;
 import static org.apache.paimon.options.MemorySize.VALUE_128_MB;
 import static org.apache.paimon.utils.FileStorePathFactoryTest.createNonPartFactory;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -507,6 +508,20 @@ public class LookupLevelsTest {
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("reader runtime failed");
         assertThat(localFile).doesNotExist();
+    }
+
+    @Test
+    public void testSequenceLookupIdentifier() {
+        DataField seq = new DataField(1, "seq", DataTypes.INT());
+        DataField tie = new DataField(2, "tie", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3));
+        String id = sequenceFactory(DataTypes.ROW(seq, tie)).identifier();
+        assertThat(sequenceFactory(DataTypes.ROW(tie, seq)).identifier()).isNotEqualTo(id);
+        DataField renamed = seq.newName("renamed");
+        assertThat(sequenceFactory(DataTypes.ROW(renamed, tie)).identifier()).isEqualTo(id);
+        DataField replaced = new DataField(3, "seq", DataTypes.INT());
+        assertThat(sequenceFactory(DataTypes.ROW(replaced, tie)).identifier()).isNotEqualTo(id);
+        DataField widened = tie.newType(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6));
+        assertThat(sequenceFactory(DataTypes.ROW(seq, widened)).identifier()).isNotEqualTo(id);
     }
 
     private LookupLevels<KeyValue> createLookupLevels(Levels levels, MemorySize maxDiskSize) {

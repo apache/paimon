@@ -43,5 +43,11 @@ public class MultiValueGlobalIndexOptions {
                     .defaultValue(1)
                     .withDescription("The compression level for multivalue dictionary blocks.");
 
+    public static final ConfigOption<String> FIELDS =
+            ConfigOptions.key("multivalue-index.fields")
+                    .stringType()
+                    .defaultValue("")
+                    .withDescription("Direct ROW fields to index; required for ARRAY<ROW>.");
+
     private MultiValueGlobalIndexOptions() {}
 }

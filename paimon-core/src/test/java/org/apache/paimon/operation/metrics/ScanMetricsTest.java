@@ -18,6 +18,7 @@
 
 package org.apache.paimon.operation.metrics;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.metrics.Gauge;
 import org.apache.paimon.metrics.Histogram;
 import org.apache.paimon.metrics.Metric;
@@ -33,7 +34,7 @@ import static org.assertj.core.api.Assertions.offset;
 
 /** Tests for {@link ScanMetrics}. */
 public class ScanMetricsTest {
-    private static final String TABLE_NAME = "myTable";
+    private static final Identifier TABLE_IDENTIFIER = Identifier.create("myDatabase", "myTable");
 
     /** Tests the registration of the commit metrics. */
     @Test
@@ -134,6 +135,6 @@ public class ScanMetricsTest {
     }
 
     private ScanMetrics getScanMetrics() {
-        return new ScanMetrics(new TestMetricRegistry(), TABLE_NAME);
+        return new ScanMetrics(new TestMetricRegistry(), TABLE_IDENTIFIER);
     }
 }

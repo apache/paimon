@@ -18,6 +18,7 @@
 """Preparation selection for reading and planning; execution is never replayed."""
 
 import logging
+import os
 from contextlib import contextmanager
 from threading import local
 from typing import Iterator, List, Optional, Tuple
@@ -113,6 +114,14 @@ def to_iterator(self, splits: List[Split]) -> Iterator:
     return _record_generator()
 
 
+def _native_arrow_parallelism(read, runtime, effective):
+    # A scan split can contain several independent file groups. Core validates
+    # and counts those groups, so its automatic budget must not stop at len(splits).
+    if runtime is None and read._read_parallelism is None:
+        return os.cpu_count() or 1
+    return effective
+
+
 def _new_arrow_batch_reader(
         self,
         splits: List[Split],
@@ -127,7 +136,7 @@ def _new_arrow_batch_reader(
     native_batches = None if native is None else native.read_batches(
         splits,
         schema,
-        parallelism=effective,
+        parallelism=_native_arrow_parallelism(self, parallelism, effective),
         blob_parallelism=blob_parallelism,
         ordered=False,
     )
@@ -155,7 +164,9 @@ def to_arrow(
         parallelism: optional runtime override of the
             ``read.parallelism`` table option. ``None`` (default) falls
             back to the table option; when that is also unset the read
-            auto-scales to ``min(number of splits, CPU count)``. ``1``
+            uses the CPU count as the native budget; Core caps actual workers
+            by independent file groups. Python reads use
+            ``min(number of splits, CPU count)``. ``1``
             keeps reads serial; ``>= 2`` caps the thread pool that reads
             byte-balanced contiguous split groups concurrently and
             assembles the final table in input order. An unfiltered row
@@ -186,7 +197,7 @@ def to_arrow(
     native_batches = None if native is None else native.read_batches(
         splits,
         schema,
-        parallelism=effective,
+        parallelism=_native_arrow_parallelism(self, parallelism, effective),
         blob_parallelism=blob_parallelism,
         ordered=True,
     )

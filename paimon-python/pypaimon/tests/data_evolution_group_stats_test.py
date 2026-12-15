@@ -116,6 +116,9 @@ class DataEvolutionGroupStatsFilterTest(unittest.TestCase):
             builder.equal('right_value', 500),
             {0: fields}, 0).may_match([base, delta]))
 
+        for predicate, expected in [(builder.always_true(), True), (builder.always_false(), False)]:
+            self.assertEqual(self._filter(predicate, {0: fields}, 0).may_match([base, delta]), expected)
+
     def test_missing_or_corrupt_stats_fail_open(self):
         fields = [DataField(0, 'value', AtomicType('INT'))]
         builder = PredicateBuilder(fields)

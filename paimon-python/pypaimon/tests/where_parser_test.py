@@ -164,6 +164,15 @@ class WhereParserParseTest(unittest.TestCase):
         result = parse_where_clause('   ', self.fields)
         self.assertIsNone(result)
 
+    def test_boolean_constants(self):
+        self.assertIs(parse_where_clause('(TrUe OR FALSE) AND FALSE', []).constant_value(), False)
+        self.assertEqual(parse_where_clause('FALSE OR id = 2', self.fields), Predicate('equal', 0, 'id', [2]))
+        fields = self.fields + [DataField(6, 'TRUE', AtomicType('INT'))]
+        self.assertEqual(parse_where_clause('TRUE = 1', fields).field, 'TRUE')
+        for clause in ('FALSE AND missing = 1', 'TRUE OR age >', 'TRUE FALSE', 'FALSE OR', "TRUE '", 'FALSE !'):
+            with self.subTest(clause=clause), self.assertRaises(ValueError):
+                parse_where_clause(clause, self.fields)
+
     def test_equal_int(self):
         predicate = parse_where_clause("id = 1", self.fields)
         self.assertIsNotNone(predicate)
@@ -303,11 +312,25 @@ class WhereParserParseTest(unittest.TestCase):
             parse_where_clause("age NOT BETWEEN 20 30", self.fields)
 
     def test_like(self):
-        predicate = parse_where_clause("name LIKE 'A%'", self.fields)
-        self.assertIsNotNone(predicate)
-        self.assertEqual(predicate.method, 'like')
-        self.assertEqual(predicate.field, 'name')
-        self.assertEqual(predicate.literals, ['A%'])
+        for pattern, method, literal in [
+            ('A', 'equal', 'A'), ('A%', 'startsWith', 'A'),
+            ('%A', 'endsWith', 'A'), ('%文件%', 'contains', '文件'),
+        ]:
+            with self.subTest(pattern=pattern):
+                predicate = parse_where_clause(f"name LIKE '{pattern}'", self.fields)
+                self.assertEqual(predicate, Predicate(method, 1, 'name', [literal]))
+
+        for pattern in ('', '%', '%%', 'A%%', '%A%%', 'A%B', 'A_B', r'A\%', r'A\q'):
+            with self.subTest(pattern=pattern):
+                predicate = parse_where_clause(f"name LIKE '{pattern}'", self.fields)
+                self.assertEqual(predicate, Predicate('like', 1, 'name', [pattern]))
+
+    def test_not_like(self):
+        predicate = parse_where_clause("name not LiKe 'pro-%' AND age > 0", self.fields)
+        self.assertEqual(predicate.literals[0].method, 'notLike')
+        self.assertEqual(predicate.literals[0].literals, ['pro-%'])
+        with self.assertRaisesRegex(ValueError, 'literal'):
+            parse_where_clause('name NOT LIKE', self.fields)
 
     def test_and_connector(self):
         predicate = parse_where_clause("age > 18 AND name = 'Alice'", self.fields)
@@ -598,6 +621,10 @@ class ReadBuilderStringFilterTest(unittest.TestCase):
         self.assertEqual(self._scan_ids("age BETWEEN 10 AND 40"), [1, 2])
         self.assertEqual(self._scan_ids("city LIKE 'Bei%'"), [1, 3])
         self.assertEqual(self._scan_ids("name IS NULL"), [3])
+
+    def test_not_like_null_pattern(self):
+        self.assertEqual(self._scan_ids("name NOT LIKE nUlL"), [])
+        self.assertEqual(self._scan_ids("name NOT LIKE 'NULL'"), [1, 2, 4])
 
     def test_filter_on_unprojected_column(self):
         # Like PyIceberg's row_filter, the string binds to the table schema,

@@ -163,7 +163,7 @@ To replace an existing tag with new tag info. Arguments:
 
 - `tag`: name of the existed tag. Cannot be empty.
 
-- snapshot(Long):  id of the snapshot which the tag is based on, it is optional.
+- `snapshot_id` (Long):  id of the snapshot which the tag is based on, it is optional.
 
 - `time_retained`: The maximum time retained for the existing tag, it is optional.
 
@@ -175,11 +175,11 @@ To replace an existing tag with new tag info. Arguments:
 CALL [catalog.]sys.replace_tag(`table` => 'identifier', tag => 'tagName', time_retained => 'timeRetained');
 
 -- replace tag with new snapshot id and time retained
-CALL [catalog.]sys.replace_tag(`table` => 'identifier', snapshot_id => 'snapshotId');
+CALL [catalog.]sys.replace_tag(`table` => 'identifier', tag => 'tagName', snapshot_id => snapshotId, time_retained => 'timeRetained');
 
 -- Use indexed argument
 -- replace tag with new snapshot id and time retained
-CALL [catalog.]sys.replace_tag('identifier', 'tagName', 'snapshotId', 'timeRetained');
+CALL [catalog.]sys.replace_tag('identifier', 'tagName', snapshotId, 'timeRetained');
 ```
 
 **Example**

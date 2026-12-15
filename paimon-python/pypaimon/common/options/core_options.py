@@ -57,6 +57,7 @@ class MergeEngine(str, Enum):
     """
     DEDUPLICATE = "deduplicate"
     PARTIAL_UPDATE = "partial-update"
+    SPARSE_UPDATE = "sparse-update"
     AGGREGATE = "aggregation"
     FIRST_ROW = "first-row"
 
@@ -128,7 +129,6 @@ class CoreOptions:
         "merge-engine",
         "sequence.snapshot-ordering",
         "aggregation.remove-record-on-delete",
-        "partial-update.remove-record-on-delete",
         "partial-update.remove-record-on-sequence-group",
         "rowkind.field",
         "primary-key",
@@ -539,7 +539,7 @@ class CoreOptions:
     BLOB_COPY_BUFFER_SIZE: ConfigOption[MemorySize] = (
         ConfigOptions.key("blob.copy-buffer-size")
         .memory_type()
-        .default_value(MemorySize.of_kibi_bytes(4))
+        .default_value(MemorySize.of_kibi_bytes(256))
         .with_description("Buffer size used when copying BLOB payloads into BLOB files.")
     )
 
@@ -799,7 +799,7 @@ class CoreOptions:
         .enum_type(MergeEngine)
         .default_value(MergeEngine.DEDUPLICATE)
         .with_description("Specify the merge engine for table with primary key. "
-                          "Options: deduplicate, partial-update, aggregation, first-row.")
+                          "Options: deduplicate, partial-update, sparse-update, aggregation, first-row.")
     )
 
     IGNORE_DELETE: ConfigOption[bool] = (
@@ -841,6 +841,21 @@ class CoreOptions:
             "Whether to skip append commits without changes. "
             "PyPaimon defaults to true; false allows tagging an empty table."
         )
+    )
+
+    REST_COMMIT_LOCK_ENABLED: ConfigOption[bool] = (
+        ConfigOptions.key("rest.commit.lock-enabled")
+        .boolean_type()
+        .default_value(False)
+        .with_description("Whether the REST catalog supports commit leases for this table.")
+    )
+
+    REST_COMMIT_RETRY_ACQUIRE_LOCK: ConfigOption[bool] = (
+        ConfigOptions.key("rest.commit.retry-acquire-lock")
+        .boolean_type()
+        .default_value(False)
+        .with_description("Acquire a REST commit lease on publication retries. Requires "
+                          "rest.commit.lock-enabled on the table. The first attempt is optimistic.")
     )
 
     COMMIT_MAX_RETRIES: ConfigOption[int] = (
@@ -1214,8 +1229,8 @@ class CoreOptions:
         .boolean_type()
         .default_value(False)
         .with_description(
-            "Copy each LeRobot Episode's video packets into a separate MP4 "
-            "payload without re-encoding. Requires PyAV.")
+            "Remux each LeRobot Episode without re-encoding. When false, "
+            "Ray copies task-exclusive MP4s and remuxes shared files by task.")
     )
 
     READ_VIDEO_MAX_OPEN_DECODERS: ConfigOption[int] = (
@@ -1673,6 +1688,12 @@ class CoreOptions:
     def scan_watermark(self, default=None):
         return self.options.get(CoreOptions.SCAN_WATERMARK, default)
 
+    def scan_file_creation_time_millis(self, default=None):
+        return self.options.get(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS, default)
+
+    def scan_creation_time_millis(self, default=None):
+        return self.options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS, default)
+
     def source_split_target_size(self, default=None):
         return self.options.get(CoreOptions.SOURCE_SPLIT_TARGET_SIZE, default).get_bytes()
 
@@ -1831,6 +1852,12 @@ class CoreOptions:
 
     def snapshot_ignore_empty_commit(self) -> bool:
         return self.options.get(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
+
+    def rest_commit_retry_acquire_lock(self) -> bool:
+        return self.options.get(CoreOptions.REST_COMMIT_RETRY_ACQUIRE_LOCK)
+
+    def rest_commit_lock_enabled(self) -> bool:
+        return self.options.get(CoreOptions.REST_COMMIT_LOCK_ENABLED)
 
     def commit_max_retries(self) -> int:
         return self.options.get(CoreOptions.COMMIT_MAX_RETRIES)

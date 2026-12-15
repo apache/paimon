@@ -278,6 +278,8 @@ public class RESTCatalogServer {
     private volatile boolean partitionListingByNamesSupported = true;
     private volatile boolean partitionOptionsCreateSupported = true;
     private volatile boolean schemaEndpointsSupported = true;
+    private volatile MockResponse nextBranchDropResponse;
+    private boolean applyNextBranchDrop;
 
     public RESTCatalogServer(
             String dataPath, AuthProvider authProvider, ConfigResponse config, String warehouse) {
@@ -364,6 +366,11 @@ public class RESTCatalogServer {
 
     public void setSchemaEndpointsSupported(boolean schemaEndpointsSupported) {
         this.schemaEndpointsSupported = schemaEndpointsSupported;
+    }
+
+    public void setNextBranchDropResponse(MockResponse response, boolean applyDrop) {
+        applyNextBranchDrop = applyDrop;
+        nextBranchDropResponse = response;
     }
 
     public void clearReceivedListPartitionsByFilterRequests() {
@@ -2558,9 +2565,15 @@ public class RESTCatalogServer {
                                     identifier.getDatabaseName(),
                                     identifier.getTableName(),
                                     branch);
-                    table.deleteBranch(branch);
-                    tableMetadataStore.remove(branchIdentifier.getFullName());
-                    return new MockResponse().setResponseCode(200);
+                    MockResponse dropResponse = nextBranchDropResponse;
+                    nextBranchDropResponse = null;
+                    if (dropResponse == null || applyNextBranchDrop) {
+                        table.deleteBranch(branch);
+                        tableMetadataStore.remove(branchIdentifier.getFullName());
+                    }
+                    return dropResponse == null
+                            ? new MockResponse().setResponseCode(200)
+                            : dropResponse;
                 case "GET":
                     List<String> branches = branchManager.branches();
                     response = new ListBranchesResponse(branches.isEmpty() ? null : branches);

@@ -582,4 +582,30 @@ public class DeletionVectorITCase extends CatalogITCaseBase {
                         Row.of(4, "44", "dt"),
                         Row.of(5, "55", "dt"));
     }
+
+    @Test
+    public void testAggregationAfterDelete() throws Exception {
+        String schema = "(id INT PRIMARY KEY NOT ENFORCED, amount INT)";
+        sql(
+                "CREATE TABLE changes %s WITH ('bucket'='1', 'changelog-producer'='input', "
+                        + "'write-only'='true', 'continuous.discovery-interval'='100 ms')",
+                schema);
+        sql(
+                "CREATE TABLE totals %s WITH ('bucket'='1', 'deletion-vectors.enabled'='true', "
+                        + "'merge-engine'='aggregation', 'aggregation.remove-record-on-delete'='true', "
+                        + "'fields.amount.aggregate-function'='sum')",
+                schema);
+        sql("INSERT INTO changes VALUES (1, 10), (2, 20)");
+        sql("DELETE FROM changes WHERE id = 1");
+        sql("INSERT INTO changes VALUES (1, 7)");
+
+        try (AutoCloseable ignored =
+                streamSqlIter(
+                        "INSERT INTO totals SELECT * FROM changes "
+                                + "/*+ OPTIONS('scan.snapshot-id'='1', 'source.checkpoint-align.enabled'='true') */")) {
+            String amount = "SELECT amount FROM totals WHERE id = 1";
+            sqlAssertWithRetry(amount, rows -> rows.hasSize(1).doesNotContain(Row.of(10)));
+            assertThat(sql(amount)).containsExactly(Row.of(7));
+        }
+    }
 }

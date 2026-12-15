@@ -69,6 +69,20 @@ def _read_row_file(path, fields, read_field_names=None, row_indices=None):
 
 class TestFormatRowReaderWriter:
 
+    @pytest.mark.parametrize('row_indices, expected_rows', [(None, 5), ([1, 3], 2), ([], 0)])
+    def test_zero_column_projection(self, tmp_path, row_indices, expected_rows):
+        fields = [DataField(0, 'id', AtomicType('INT'))]
+        path = str(tmp_path / 'empty_projection.row')
+        _write_row_file(path, fields, pa.table({'id': pa.array([101, 102, 103, 104, 105], type=pa.int32())}))
+        reader = FormatRowReader(SimpleFileIO(), path, [], fields, None, row_indices=row_indices)
+        try:
+            batches = list(iter(reader.read_arrow_batch, None))
+            assert sum(batch.num_rows for batch in batches) == expected_rows
+            assert all(batch.num_columns == 0 for batch in batches)
+            assert reader.read_arrow_batch() is None
+        finally:
+            reader.close()
+
     def test_basic_int_string(self):
         fields = [
             DataField(0, "id", AtomicType("INT")),
@@ -520,6 +534,11 @@ class TestFormatRowReaderWriter:
             _write_row_file(path, fields, data)
             result = _read_row_file(path, fields)
             assert result.num_rows == 0
+            reader = FormatRowReader(SimpleFileIO(), path, [], fields, None)
+            try:
+                assert reader.read_arrow_batch() is None
+            finally:
+                reader.close()
         finally:
             os.unlink(path)
 
@@ -659,6 +678,10 @@ class TestFormatRowReaderWriter:
             result = _read_row_file(path, fields, row_indices=indices)
             assert result.num_rows == 5
             assert result.column("id").to_pylist() == indices
+            for selected, expected_rows in [(None, n_rows), (indices, 5)]:
+                result = _read_row_file(path, fields, read_field_names=[], row_indices=selected)
+                assert result.num_rows == expected_rows
+                assert result.num_columns == 0
         finally:
             os.unlink(path)
 
