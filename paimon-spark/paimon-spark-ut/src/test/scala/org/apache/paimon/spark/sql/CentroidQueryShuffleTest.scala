@@ -20,6 +20,7 @@ package org.apache.paimon.spark.sql
 
 import org.apache.paimon.data.GenericArray
 import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.spark.execution.LateralVectorSearchExec
 
 import org.apache.spark.SparkConf
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
@@ -95,6 +96,27 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
 
       val options = "map('centroid.nprobe','2','ivf.nprobe','1')"
       val hits = "r._ROW_ID, r.__paimon_search_score"
+      val orderById = "ORDER BY q.qid, r._ROW_ID"
+
+      def checkProjection(select: String, tail: String, expected: Seq[String]): Unit = {
+        assert(
+          readLateralRows(
+            true,
+            options,
+            expectShuffle = true,
+            select = select,
+            tail = tail,
+            expectedOuterColumns = Some(expected)) ==
+            readLateralRows(false, options, expectShuffle = false, select = select, tail = tail))
+      }
+
+      checkProjection(s"q.qid, q.v, $hits", orderById, Seq("qid", "v"))
+      checkProjection(s"q.qid, $hits", "ORDER BY q.v[0], q.qid, r._ROW_ID", Seq("qid", "v"))
+      checkProjection(
+        s"q.qid, $hits",
+        s"WHERE q.v[0] + r.__paimon_search_score < 2.0f $orderById",
+        Seq("qid", "v"))
+      checkProjection(hits, "ORDER BY r._ROW_ID, r.__paimon_search_score", Seq.empty)
 
       def checkRejected(
           message: String,
@@ -203,6 +225,7 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
       filter: String = "",
       select: String = "q.qid, r._ROW_ID, r.__paimon_search_score",
       tail: String = "ORDER BY q.qid, r._ROW_ID",
+      expectedOuterColumns: Option[Seq[String]] = None,
       searchColumns: String = "_ROW_ID, __paimon_search_score"): Seq[Row] = {
     var result = Seq.empty[Row]
     withSQLConf(
@@ -220,6 +243,14 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
       val usedShuffle =
         df.queryExecution.toRdd.toDebugString.contains("Paimon centroid query shuffle")
       assert(usedShuffle == expectShuffle)
+      expectedOuterColumns.orElse(if (expectShuffle) Some(Seq("qid")) else None).foreach {
+        expected =>
+          val search = df.queryExecution.executedPlan.collect {
+            case exec: LateralVectorSearchExec => exec
+          }.head
+          assert(search.child.output.exists(_.name == "v"))
+          assert(search.output.dropRight(search.projectOutput.size).map(_.name) == expected)
+      }
       result = df.collect().toSeq
     }
     result

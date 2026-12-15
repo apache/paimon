@@ -150,6 +150,7 @@ case class PaimonStrategy(spark: SparkSession)
         projectOutput = if (postFilters.isEmpty) projects.map(_.toAttribute) else readOutput,
         searchFilters = Nil,
         child = planLater(OneRowRelation()),
+        outerOutput = Nil,
         distanceRange = Some(search.distanceRange),
         rangePredicates = pushedPredicates,
         distributeConstantQuery = search.queryVectorExpr.foldable
@@ -165,7 +166,7 @@ case class PaimonStrategy(spark: SparkSession)
         }
       }
 
-    case lvs: LateralVectorSearch =>
+    case PhysicalOperation(projects, filters, lvs: LateralVectorSearch) =>
       PaimonBaseScan.requireSingleSnapshotForIndexSearch(
         CoreOptions.fromMap(lvs.innerTable.options()))
       val centroidShuffleEnabled = OptionUtils
@@ -174,7 +175,7 @@ case class PaimonStrategy(spark: SparkSession)
       require(
         !centroidShuffleEnabled || lvs.distanceRange.isEmpty,
         "Centroid shuffle does not support distance bounds.")
-      if (centroidShuffleEnabled) {
+      val outerOutput = if (centroidShuffleEnabled) {
         require(
           lvs.searchFilters.isEmpty,
           "Centroid shuffle does not support searched-table filters.")
@@ -182,8 +183,14 @@ case class PaimonStrategy(spark: SparkSession)
           VectorSearchResultUtils.isVectorSearchMetaOnly(lvs.vectorSearchOutput.map(_.name)),
           "Centroid shuffle only supports searched-table row ID and score projections."
         )
+        // The query vector still binds against the full child output.
+        val required =
+          AttributeSet.fromAttributeSets((projects ++ filters ++ lvs.projectList).map(_.references))
+        lvs.left.output.filter(required.contains)
+      } else {
+        lvs.left.output
       }
-      LateralVectorSearchExec(
+      val search = LateralVectorSearchExec(
         lvs.innerTable,
         lvs.columnName,
         lvs.queryVectorExpr,
@@ -194,10 +201,13 @@ case class PaimonStrategy(spark: SparkSession)
         lvs.projectOutput,
         lvs.searchFilters,
         planLater(lvs.left),
+        outerOutput,
         centroidShuffleEnabled,
         lvs.distanceRange,
         rangePredicates = lvs.rangePredicates
-      ) :: Nil
+      )
+      val filtered = filters.reduceLeftOption(And).map(FilterExec(_, search)).getOrElse(search)
+      (if (projects == filtered.output) filtered else ProjectExec(projects, filtered)) :: Nil
 
     case t @ ShowTagsCommand(PaimonCatalogAndIdentifier(catalog, ident)) =>
       ShowTagsExec(catalog, ident, t.output) :: Nil
@@ -422,6 +432,7 @@ case class LateralVectorSearchExec(
     projectOutput: Seq[Attribute],
     searchFilters: Seq[Expression],
     child: SparkPlan,
+    outerOutput: Seq[Attribute],
     centroidShuffleEnabled: Boolean = false,
     distanceRange: Option[VectorDistanceRange] = None,
     rangePredicates: Seq[Predicate] = Nil,
@@ -431,7 +442,7 @@ case class LateralVectorSearchExec(
 
   override def children: Seq[SparkPlan] = Seq(child)
 
-  override def output: Seq[Attribute] = child.output ++ projectOutput
+  override def output: Seq[Attribute] = outerOutput ++ projectOutput
 
   // Statistics-based broadcast selection is only known after physical planning. Request a
   // distribution here so EnsureRequirements can restore the streamed LIMIT side's parallelism.
@@ -514,6 +525,8 @@ case class LateralVectorSearchExec(
         val queryVectorProjection = UnsafeProjection.create(Seq(queryVectorExpr), child.output)
         val rightProjection =
           UnsafeProjection.create(projectList, child.output ++ vectorSearchOutput)
+        val resultProjection =
+          UnsafeProjection.create(output, child.output ++ projectOutput)
         val joinedRow = new JoinedRow
         val readerTracker = new LateralVectorSearchReaderTracker
         Option(TaskContext.get())
@@ -537,8 +550,7 @@ case class LateralVectorSearchExec(
             } else {
               search(searchBatch.toVector, searchContext).map {
                 case (outerRow, rightRow) =>
-                  joinedRow(outerRow, rightRow)
-                  joinedRow.copy()
+                  resultProjection(joinedRow(outerRow, rightRow)).copy()
               }
             }
         }
@@ -552,7 +564,7 @@ case class LateralVectorSearchExec(
     val queries = child.execute().mapPartitions {
       input =>
         val vectorProjection = UnsafeProjection.create(Seq(queryVectorExpr), child.output)
-        val outerProjection = UnsafeProjection.create(child.output, child.output)
+        val outerProjection = UnsafeProjection.create(outerOutput, child.output)
         input.flatMap {
           row =>
             toFloatArray(vectorProjection(row).get(0, queryVectorExpr.dataType)).iterator.map {
@@ -563,7 +575,7 @@ case class LateralVectorSearchExec(
 
     CentroidQueryShuffle.execute(queries, plan, partitions, batchSize, limit).mapPartitions {
       matches =>
-        val project = UnsafeProjection.create(projectList, child.output ++ vectorSearchOutput)
+        val project = UnsafeProjection.create(projectList, outerOutput ++ vectorSearchOutput)
         val projection = UnsafeProjection.create(output, output)
         val joined = new JoinedRow
         val right = new GenericInternalRow(vectorSearchOutput.size)
