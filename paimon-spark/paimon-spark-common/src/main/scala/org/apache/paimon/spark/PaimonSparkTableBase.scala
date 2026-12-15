@@ -119,10 +119,14 @@ abstract class PaimonSparkTableBase(val table: Table)
       capabilities.add(TableCapability.V1_BATCH_WRITE)
       capabilities.add(TableCapability.OVERWRITE_BY_FILTER)
     }
-    PaimonScanMerging.capabilities(table).foreach(capabilities.add)
+    if (supportsScanMerging) {
+      PaimonScanMerging.capabilities(table).foreach(capabilities.add)
+    }
 
     capabilities
   }
+
+  protected def supportsScanMerging: Boolean = true
 
   // Masks can return NULL even for partition keys declared NOT NULL. Expose this on the
   // relation as well as the metadata struct so Spark retains null checks and IS NULL filters.

@@ -37,6 +37,7 @@ import org.apache.spark.sql.internal.SQLConf
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
+import java.nio.file.attribute.FileTime
 import java.util.Collections
 
 /** On Spark 4.3, scalar subqueries over Paimon tables are merged by Spark's `MergeSubplans`. */
@@ -270,6 +271,11 @@ class Spark43ScanMergingTest extends PaimonSparkTestBase {
           "SELECT (SELECT sum(id) FROM bucket_opts), (SELECT sum(x) FROM uppercase_opts)"
         checkAnswer(sql(query), Row(bucketSum, allRowsSum))
         assert(scanCount(query) == 2)
+
+        val reversed =
+          "SELECT (SELECT sum(x) FROM uppercase_opts), (SELECT sum(id) FROM bucket_opts)"
+        checkAnswer(sql(reversed), Row(allRowsSum, bucketSum))
+        assert(scanCount(reversed) == 2)
 
         val sameOptions =
           "SELECT (SELECT sum(id) FROM uppercase_opts), (SELECT sum(x) FROM uppercase_opts)"
@@ -530,16 +536,18 @@ class Spark43ScanMergingTest extends PaimonSparkTestBase {
       val table = newInstance()
       val schema0 = Paths.get(new Path(table.location(), "schema/schema-0").toUri.getPath)
       val content = Files.readAllBytes(schema0)
-      val time = Files.getLastModifiedTime(schema0)
+      // Age schema-0 past the racy-mtime window so the cache stores the positive check.
+      val time = FileTime.fromMillis(Files.getLastModifiedTime(schema0).toMillis - 5000L)
+      Files.setLastModifiedTime(schema0, time)
       // A broken schema file left behind aborts the suite, so each step restores it.
       def restore(): Unit = {
         Files.write(schema0, content)
         Files.setLastModifiedTime(schema0, time)
       }
-      // Unreadable content of the same length and time, which keeps the key.
-      def garble(): Unit = {
+      // Unreadable content of the same length and given mtime.
+      def garble(mtime: FileTime = time): Unit = {
         Files.write(schema0, Array.fill(content.length)(' '.toByte))
-        Files.setLastModifiedTime(schema0, time)
+        Files.setLastModifiedTime(schema0, mtime)
       }
       garble()
       try assert(!declares(table))
@@ -549,10 +557,23 @@ class Spark43ScanMergingTest extends PaimonSparkTestBase {
       garble()
       try assert(declares(newInstance()))
       finally restore()
-      // Rewriting the earlier schema changes the key.
+      // Changing the earlier schema's length (with the same aged mtime) invalidates the cache key.
       Files.write(schema0, "{".getBytes(StandardCharsets.UTF_8))
+      Files.setLastModifiedTime(schema0, time)
       try assert(!declares(table))
       finally restore()
+      // Changing the earlier schema's aged mtime (with the same length) also invalidates the key.
+      garble(FileTime.fromMillis(time.toMillis - 1000L))
+      try assert(!declares(table))
+      finally restore()
+      // A fresh schema-0 mtime inside the racy window is not cached even for the same table.
+      val fresh = FileTime.fromMillis(System.currentTimeMillis())
+      Files.setLastModifiedTime(schema0, fresh)
+      try {
+        assert(declares(table))
+        garble(fresh)
+        assert(!declares(newInstance()))
+      } finally restore()
     }
   }
 
@@ -568,6 +589,117 @@ class Spark43ScanMergingTest extends PaimonSparkTestBase {
     withTable("T") {
       createWithTypeChange("STRING")
       assert(!declares(loadTable("T")))
+    }
+  }
+
+  Seq(("same-second live mtimes", 0L), ("pinned aged mtimes", 5000L)).foreach {
+    case (label, backdateMs) =>
+      test(s"recreating a table with same-length schemas and $label does not reuse stale cache") {
+        def schemaPaths(table: FileStoreTable): Seq[java.nio.file.Path] =
+          Seq(0, 1).map(
+            i => Paths.get(new Path(table.location(), s"schema/schema-$i").toUri.getPath))
+
+        val roundedSecondMs = (System.currentTimeMillis() / 1000L) * 1000L - backdateMs
+        val sharedMtime = FileTime.fromMillis(roundedSecondMs)
+
+        var gen1Sizes: Seq[Long] = Seq.empty
+        withTable("T") {
+          sql("CREATE TABLE T (a BIGINT, b BIGINT)")
+          updateColumnType("T", Array("b"), DataTypes.DOUBLE())
+          val paths = schemaPaths(loadTable("T"))
+          paths.foreach(Files.setLastModifiedTime(_, sharedMtime))
+          gen1Sizes = paths.map(Files.size)
+          assert(declares(loadTable("T")))
+        }
+
+        // Wait 2ms so Gen 2's persisted schema creation timeMillis differs on aged-mtime mode.
+        if (backdateMs > 0L) {
+          Thread.sleep(2L)
+        }
+
+        withTable("T") {
+          sql("CREATE TABLE T (a BIGINT, b STRING)")
+          sql("INSERT INTO T VALUES (0, 'x')")
+          sql("INSERT INTO T VALUES (10, '100')")
+          updateColumnType("T", Array("b"), DataTypes.DOUBLE())
+          val paths = schemaPaths(loadTable("T"))
+          paths.foreach(Files.setLastModifiedTime(_, sharedMtime))
+          assert(paths.map(Files.size) == gen1Sizes)
+          sql("REFRESH TABLE T")
+
+          assert(!declares(loadTable("T")))
+          val query = "SELECT (SELECT sum(a) FROM T), (SELECT sum(b) FROM T WHERE a = 10)"
+          assert(scanCount(query) == 2)
+          checkAnswer(sql(query), Row(10L, 100.0))
+        }
+      }
+  }
+
+  test("do not merge scans when a fallback branch has a nullable column for NOT NULL main column") {
+    withTable("T") {
+      sql("CREATE TABLE T (id INT, b BIGINT NOT NULL, p INT) PARTITIONED BY (p)")
+      sql("CALL sys.create_branch('test.T', 'fallback')")
+      sql("ALTER TABLE `T$branch_fallback` ALTER COLUMN b DROP NOT NULL")
+      sql("INSERT INTO `T$branch_fallback` VALUES (0, NULL, 0)")
+      sql("INSERT INTO T VALUES (10, 100, 1)")
+      sql("ALTER TABLE T SET TBLPROPERTIES ('scan.fallback-branch' = 'fallback')")
+
+      assert(!capabilities("T").contains(TableCapability.SCAN_MERGING))
+      val query = "SELECT (SELECT sum(id) FROM T), (SELECT sum(b) FROM T WHERE id = 10)"
+      assert(scanCount(query) == 2)
+      checkAnswer(sql(query), Row(10L, 100L))
+    }
+  }
+
+  test("do not merge scans with statement-level time travel to a schema with NOT NULL addition") {
+    withTable("T") {
+      sql(
+        "CREATE TABLE T (a BIGINT) " +
+          "TBLPROPERTIES ('alter-column-null-to-not-null.disabled' = 'false')")
+      sql("INSERT INTO T VALUES (0)")
+      val manager = loadTable("T").schemaManager()
+      manager.commitChanges(
+        SchemaChange.addColumn("b", DataTypes.BIGINT()),
+        SchemaChange.updateColumnNullability("b", false))
+      sql("REFRESH TABLE T")
+      sql("INSERT INTO T VALUES (10, 1)")
+      paimonCatalog.alterTable(
+        PaimonIdentifier.create(dbName0, "T"),
+        SchemaChange.updateColumnNullability("b", true),
+        false)
+      sql("REFRESH TABLE T")
+      assert(capabilities("T").contains(TableCapability.SCAN_MERGING))
+
+      val query =
+        "SELECT (SELECT sum(a) FROM T WITH ('scan.snapshot-id' = '2')), " +
+          "(SELECT sum(b) FROM T WITH ('scan.snapshot-id' = '2') WHERE a = 10)"
+      assert(scanCount(query) == 2)
+      checkAnswer(sql(query), Row(10L, 1L))
+    }
+  }
+
+  test("do not merge scans with a statement-level branch option") {
+    withTable("T") {
+      sql("CREATE TABLE T (a BIGINT, b BIGINT)")
+      sql("CALL sys.create_branch('test.T', 'b1')")
+      val branchId = new PaimonIdentifier(dbName0, "T", "b1")
+      paimonCatalog.alterTable(
+        branchId,
+        SchemaChange.updateColumnType("b", DataTypes.STRING()),
+        false)
+      sql("INSERT INTO `T$branch_b1` VALUES (0, 'x')")
+      sql("INSERT INTO `T$branch_b1` VALUES (10, '100')")
+      paimonCatalog.alterTable(
+        branchId,
+        SchemaChange.updateColumnType("b", DataTypes.BIGINT()),
+        false)
+      assert(capabilities("T").contains(TableCapability.SCAN_MERGING))
+
+      val query =
+        "SELECT (SELECT sum(a) FROM T WITH ('branch' = 'b1')), " +
+          "(SELECT sum(b) FROM T WITH ('branch' = 'b1') WHERE a = 10)"
+      assert(scanCount(query) == 2)
+      checkAnswer(sql(query), Row(10L, 100L))
     }
   }
 

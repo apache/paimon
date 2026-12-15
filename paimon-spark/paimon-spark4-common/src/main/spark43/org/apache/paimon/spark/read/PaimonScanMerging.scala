@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark.read
 
+import org.apache.paimon.CoreOptions
 import org.apache.paimon.format.csv.CsvOptions
 import org.apache.paimon.fs.{FileIO, Path}
 import org.apache.paimon.schema.{SchemaManager, TableSchema}
@@ -60,7 +61,7 @@ object PaimonScanMerging extends Rule[LogicalPlan] {
     case _ => Seq.empty
   }
 
-  // A catalog table sees the statement's options only after `apply` copies them.
+  // A catalog table reflects statement-level options only when `apply` runs.
   private def appliesStatementOptions: Boolean = {
     val conf = SQLConf.get
     OptionUtils.paimonExtensionEnabled(conf) &&
@@ -79,15 +80,20 @@ object PaimonScanMerging extends Rule[LogicalPlan] {
 
   private val CastCheckCacheSize = 1000L
 
+  // Do not cache historical schema files whose mtime may still share the current coarse tick.
+  private val RacyMtimeWindowMs = 2000L
+
   /** Id, length and modification time of a schema file. */
   private type SchemaFile = (Long, Long, Long)
 
-  private type CastCheckKey = (String, Long, JList[DataField], Seq[SchemaFile])
+  private type CastCheckKey =
+    (String, Option[String], Long, Long, JList[DataField], Seq[SchemaFile])
 
   /**
-   * Results of the schema check, keyed by the schema directory, the id and fields of the current
-   * schema, and the schema files listed. Copies of a table share a result; committing, rewriting or
-   * deleting a schema file, or recreating the table, changes the key.
+   * Results of the schema check, keyed by the schema directory, catalog UUID (when present),
+   * current schema id and creation time, target fields, and historical schema file statuses. Copies
+   * of a table share a result; committing, rewriting or deleting a schema file, or recreating the
+   * table, changes the key, and freshly written historical schema files are not cached.
    */
   private val castCheckCache: Cache[CastCheckKey, java.lang.Boolean] =
     Caffeine
@@ -96,30 +102,55 @@ object PaimonScanMerging extends Rule[LogicalPlan] {
       .build[CastCheckKey, java.lang.Boolean]()
 
   /**
-   * Whether the values in files of other schemas cast to the current types without failing. A read
-   * casts only the columns it reads, so a cast that fails can fail the merged scan alone. A table
-   * loaded earlier also reads files of schemas committed since. Schemas that cannot be listed or
-   * read withhold the capability, and that is not cached.
+   * Whether the values in files of other schemas (and other branches of a fallback/chain table)
+   * cast to the current types without failing. A read casts only the columns it reads, so a cast
+   * that fails can fail the merged scan alone. A table loaded earlier also reads files of schemas
+   * committed since. Schemas that cannot be listed or read withhold the capability, and that is not
+   * cached.
    */
   private def otherSchemasCastSafely(table: FileStoreTable): Boolean =
-    ownOtherSchemasCastSafely(table) && (table match {
-      case f: FallbackReadFileStoreTable => otherSchemasCastSafely(f.other())
-      case _ => true
-    })
+    otherSchemasCastSafely(table, table.schema())
 
-  private def ownOtherSchemasCastSafely(table: FileStoreTable): Boolean =
+  private def otherSchemasCastSafely(table: FileStoreTable, target: TableSchema): Boolean =
+    ((table.schema() eq target) ||
+      castCannotFail(table.schema().logicalRowType(), target.logicalRowType())) &&
+      ownOtherSchemasCastSafely(table, target) && (table match {
+        case f: FallbackReadFileStoreTable => otherSchemasCastSafely(f.other(), target)
+        case _ => true
+      })
+
+  private def ownOtherSchemasCastSafely(table: FileStoreTable, target: TableSchema): Boolean =
     try {
+      val now = System.currentTimeMillis()
       val current = table.schema()
       val manager = table.schemaManager()
-      val files = schemaFiles(table.fileIO(), manager.schemaDirectory())
-      val key: CastCheckKey =
-        (manager.schemaDirectory().toString, current.id(), current.fields(), files)
-      Option(castCheckCache.getIfPresent(key)) match {
-        case Some(cached) => cached.booleanValue()
-        case None =>
-          val result = castsCannotFail(current, manager, files.map(_._1))
-          castCheckCache.put(key, result)
-          result
+      val otherFiles = schemaFiles(table.fileIO(), manager.schemaDirectory())
+        .filter(_._1 != current.id())
+      if (otherFiles.isEmpty) {
+        true
+      } else {
+        val canCache = otherFiles.forall {
+          case (_, _, mtime) => mtime > 0L && now - mtime >= RacyMtimeWindowMs
+        }
+        if (!canCache) {
+          castsCannotFail(target, manager, otherFiles.map(_._1))
+        } else {
+          val catalogUuid = Option(table.catalogEnvironment()).flatMap(env => Option(env.uuid()))
+          val key: CastCheckKey = (
+            manager.schemaDirectory().toString,
+            catalogUuid,
+            current.id(),
+            current.timeMillis(),
+            target.fields(),
+            otherFiles)
+          Option(castCheckCache.getIfPresent(key)) match {
+            case Some(cached) => cached.booleanValue()
+            case None =>
+              val result = castsCannotFail(target, manager, otherFiles.map(_._1))
+              castCheckCache.put(key, result)
+              result
+          }
+        }
       }
     } catch {
       case NonFatal(_) => false
@@ -142,12 +173,10 @@ object PaimonScanMerging extends Rule[LogicalPlan] {
   }
 
   private def castsCannotFail(
-      current: TableSchema,
+      target: TableSchema,
       manager: SchemaManager,
       ids: Seq[Long]): Boolean =
-    ids.filter(_ != current.id()).forall {
-      id => castCannotFail(manager.schema(id).logicalRowType(), current.logicalRowType())
-    }
+    ids.forall(id => castCannotFail(manager.schema(id).logicalRowType(), target.logicalRowType()))
 
   // Digits left of the decimal point that a value of each integer type can need.
   private val integerDigits: Map[DataTypeRoot, Int] = Map(
@@ -189,10 +218,22 @@ object PaimonScanMerging extends Rule[LogicalPlan] {
     case _ => integerDigits.get(from.getTypeRoot).exists(_ <= to.getPrecision - to.getScale)
   }
 
+  // Statement options that switch the scanned branch or snapshot schema in `newScanBuilder`.
+  private val schemaOrBranchOptionKeys: Set[String] =
+    Seq(
+      CoreOptions.BRANCH,
+      CoreOptions.SCAN_VERSION,
+      CoreOptions.SCAN_SNAPSHOT_ID,
+      CoreOptions.SCAN_TAG_NAME,
+      CoreOptions.SCAN_TIMESTAMP,
+      CoreOptions.SCAN_TIMESTAMP_MILLIS,
+      CoreOptions.SCAN_WATERMARK
+    ).flatMap(option => option.key() +: option.fallbackKeys().asScala.map(_.getKey).toSeq).toSet
+
   /**
-   * The catalog loads a table without the statement's options, which only reach the scan. When they
-   * withhold `SCAN_MERGING`, copies those of `ScanOptionChecks.keys` to the table of each relation
-   * read.
+   * The catalog loads a table without the statement's options, which only reach the scan. When
+   * statement options withhold `SCAN_MERGING` (via `ScanOptionChecks` or by switching branch or
+   * time-travel schema), wraps each read relation's table so `MergeSubplans` keeps scans separate.
    */
   override def apply(plan: LogicalPlan): LogicalPlan = {
     val writeTargets = plan
@@ -210,7 +251,7 @@ object PaimonScanMerging extends Rule[LogicalPlan] {
 
   private def withScanOptions(relation: DataSourceV2Relation): DataSourceV2Relation =
     relation.table match {
-      case SparkTable(table: FileStoreTable) if !relation.options.isEmpty =>
+      case sparkTable @ SparkTable(table: FileStoreTable) if !relation.options.isEmpty =>
         val originalOptions = relation.options.asCaseSensitiveMap()
         val readRelation =
           if (
@@ -221,21 +262,39 @@ object PaimonScanMerging extends Rule[LogicalPlan] {
           } else {
             relation
           }
-        val options =
-          originalOptions.asScala.filter {
-            case (key, _) => ScanOptionChecks.keys.contains(key)
-          }.asJava
-        if (
-          !options.isEmpty && capabilities(table).nonEmpty &&
-          !readsSameRowsForAnyColumns(table, options)
-        ) {
-          // These keys do not change which class `SparkTable.of` returns.
-          readRelation.copy(table = SparkTable.of(table.copyWithoutTimeTravel(options)))
-        } else {
+        if (sparkTable.isInstanceOf[NoScanMergingSparkTable]) {
           readRelation
+        } else {
+          val switchesSchemaOrBranch =
+            originalOptions.keySet().asScala.exists(schemaOrBranchOptionKeys.contains)
+          val options =
+            originalOptions.asScala.filter {
+              case (key, _) => ScanOptionChecks.keys.contains(key)
+            }.asJava
+          if (
+            switchesSchemaOrBranch ||
+            (!options.isEmpty && !readsSameRowsForAnyColumns(table, options))
+          ) {
+            readRelation.copy(table = new NoScanMergingSparkTable(table))
+          } else {
+            readRelation
+          }
         }
       case _ => relation
     }
+
+  final private class NoScanMergingSparkTable(tableArg: Table) extends SparkTable(tableArg) {
+    override protected def supportsScanMerging: Boolean = false
+
+    override def equals(other: Any): Boolean = other match {
+      case that: NoScanMergingSparkTable => table == that.table
+      case _ => false
+    }
+
+    override def hashCode(): Int = 31 * table.hashCode() + 1
+
+    override def canEqual(that: Any): Boolean = that.isInstanceOf[NoScanMergingSparkTable]
+  }
 
   // Spark compares relation options when merging scans. Paimon's reader uses the original keys.
   final private class CaseSensitiveScanOptions(source: CaseInsensitiveStringMap)
