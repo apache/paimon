@@ -41,6 +41,11 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
 import static org.apache.paimon.CoreOptions.FIELDS_DEFAULT_AGG_FUNC;
 import static org.apache.paimon.testutils.assertj.PaimonAssertions.anyCauseMatches;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -1824,6 +1829,105 @@ public class PartialUpdateMergeFunctionTest {
         fn.add(secondHalf);
         assertThat(readPartialNestedItems(fn.getResult())).containsExactly("20:A");
 
+        // 4. Five-record case where a later unrelated item raises the summary sequence above the
+        // older record: item 20 must still keep the winner relative to sequence 4 (20:v2), not
+        // the summary's forward value (20:v3).
+        List<KeyValue> fiveRecordsSeq4 =
+                Arrays.asList(
+                        nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "v0")),
+                        nestedSeqKv(RowKind.UPDATE_BEFORE, 1, nestedItem(20, "v1")),
+                        nestedSeqKv(RowKind.INSERT, 2, nestedItem(20, "v2")),
+                        nestedSeqKv(RowKind.INSERT, 3, nestedItem(20, "v3")),
+                        nestedSeqKv(RowKind.INSERT, 5, nestedItem(30, "v4")));
+
+        fn.reset();
+        fiveRecordsSeq4.forEach(fn::add);
+        assertThat(readPartialNestedItems(fn.getResult())).containsExactly("20:v2", "30:v4");
+
+        fn.reset();
+        fiveRecordsSeq4.subList(1, 5).forEach(fn::add);
+        KeyValue lastFourSummary = copyNestedSeqKv(fn.getResult(), rowType);
+        assertThat(readPartialNestedItems(lastFourSummary)).containsExactly("20:v3", "30:v4");
+
+        fn.reset();
+        fn.add(fiveRecordsSeq4.get(0));
+        fn.add(lastFourSummary);
+        assertThat(readPartialNestedItems(fn.getResult())).containsExactly("20:v2", "30:v4");
+        assertAllSplitMergesMatchSinglePass(
+                factory, rowType, fiveRecordsSeq4, 1, 2, Arrays.asList("20:v2", "30:v4"));
+
+        // When the older record has sequence 3 instead of 4, +I(3, 20:v3) reaches the group
+        // sequence and overwrites 20:v2 across both single-pass and split merges.
+        List<KeyValue> fiveRecordsSeq3 =
+                Arrays.asList(
+                        nestedSeqKv(RowKind.INSERT, 3, nestedItem(20, "v0")),
+                        fiveRecordsSeq4.get(1),
+                        fiveRecordsSeq4.get(2),
+                        fiveRecordsSeq4.get(3),
+                        fiveRecordsSeq4.get(4));
+        assertAllSplitMergesMatchSinglePass(
+                factory, rowType, fiveRecordsSeq3, 1, 2, Arrays.asList("20:v3", "30:v4"));
+
+        // Without any retraction, an unrelated item raising the summary sequence must not cause a
+        // lower-sequence item in the summary to overwrite a higher-sequence older item.
+        List<KeyValue> nonDeleteRaisedSeq =
+                Arrays.asList(
+                        nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "v0")),
+                        nestedSeqKv(RowKind.INSERT, 2, nestedItem(20, "v2")),
+                        nestedSeqKv(RowKind.INSERT, 5, nestedItem(30, "v4")));
+        assertAllSplitMergesMatchSinglePass(
+                factory, rowType, nonDeleteRaisedSeq, 1, 2, Arrays.asList("20:v0", "30:v4"));
+
+        // Advancing the group sequence with NULL items (on insert or retract) also preserves the
+        // earlier per-item sequence across split merges.
+        assertAllSplitMergesMatchSinglePass(
+                factory,
+                rowType,
+                Arrays.asList(
+                        nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "v0")),
+                        nestedSeqKv(RowKind.INSERT, 2, nestedItem(20, "v2")),
+                        nestedSeqNullItemsKv(RowKind.INSERT, 5)),
+                1,
+                2,
+                Collections.singletonList("20:v0"));
+        assertAllSplitMergesMatchSinglePass(
+                factory,
+                rowType,
+                Arrays.asList(
+                        nestedSeqKv(RowKind.INSERT, 4, nestedItem(20, "v0")),
+                        nestedSeqKv(RowKind.INSERT, 2, nestedItem(20, "v2")),
+                        nestedSeqNullItemsKv(RowKind.UPDATE_BEFORE, 5)),
+                1,
+                2,
+                Collections.singletonList("20:v0"));
+
+        // Descending sequence-group sort order and items-before-seq schema layout.
+        RowType itemsFirstRowType =
+                RowType.builder()
+                        .field("pk", DataTypes.INT().notNull())
+                        .field("items", DataTypes.ARRAY(itemType))
+                        .field("seq", DataTypes.INT())
+                        .build();
+        Options descOptions = new Options(options.toMap());
+        descOptions.set("fields.seq.sequence-group.sort-order", "descending");
+        MergeFunctionFactory<KeyValue> descFactory =
+                PartialUpdateMergeFunction.factory(
+                        descOptions, itemsFirstRowType, ImmutableList.of("pk"));
+        List<KeyValue> descFiveRecords =
+                Arrays.asList(
+                        nestedItemsFirstSeqKv(RowKind.INSERT, 2, nestedItem(20, "v0")),
+                        nestedItemsFirstSeqKv(RowKind.UPDATE_BEFORE, 5, nestedItem(20, "v1")),
+                        nestedItemsFirstSeqKv(RowKind.INSERT, 4, nestedItem(20, "v2")),
+                        nestedItemsFirstSeqKv(RowKind.INSERT, 3, nestedItem(20, "v3")),
+                        nestedItemsFirstSeqKv(RowKind.INSERT, 1, nestedItem(30, "v4")));
+        assertAllSplitMergesMatchSinglePass(
+                descFactory,
+                itemsFirstRowType,
+                descFiveRecords,
+                2,
+                1,
+                Arrays.asList("20:v2", "30:v4"));
+
         // Nonempty lower-sequence retraction on NULL items keeps NULL while preserving pending
         // delete.
         KeyValue nullSeq4 = nestedSeqNullItemsKv(RowKind.INSERT, 4);
@@ -1865,6 +1969,61 @@ public class PartialUpdateMergeFunctionTest {
                 .replace(GenericRow.of(1), sequence++, kind, GenericRow.of(1, seq, null));
     }
 
+    private KeyValue nestedItemsFirstSeqKv(RowKind kind, int seq, InternalRow... items) {
+        return new KeyValue()
+                .replace(
+                        GenericRow.of(1),
+                        sequence++,
+                        kind,
+                        GenericRow.of(1, new GenericArray(items), seq));
+    }
+
+    private void assertAllSplitMergesMatchSinglePass(
+            MergeFunctionFactory<KeyValue> factory,
+            RowType rowType,
+            List<KeyValue> records,
+            int seqFieldIndex,
+            int itemsFieldIndex,
+            List<String> expectedItems) {
+        MergeFunction<KeyValue> singlePass = factory.create();
+        singlePass.reset();
+        records.forEach(singlePass::add);
+        KeyValue expected = copyNestedSeqKv(singlePass.getResult(), rowType);
+        assertThat(readPartialNestedItemsAt(expected, itemsFieldIndex)).isEqualTo(expectedItems);
+        int expectedSeq = expected.value().getInt(seqFieldIndex);
+
+        for (KeyValue splitMerged : allBinarySplitResults(factory, rowType, records)) {
+            assertThat(splitMerged.valueKind()).isEqualTo(expected.valueKind());
+            assertThat(splitMerged.value().getInt(seqFieldIndex)).isEqualTo(expectedSeq);
+            assertThat(readPartialNestedItemsAt(splitMerged, itemsFieldIndex))
+                    .isEqualTo(expectedItems);
+        }
+    }
+
+    private List<KeyValue> allBinarySplitResults(
+            MergeFunctionFactory<KeyValue> factory, RowType rowType, List<KeyValue> records) {
+        if (records.size() == 1) {
+            return Collections.singletonList(records.get(0));
+        }
+        List<KeyValue> results = new ArrayList<>();
+        MergeFunction<KeyValue> fn = factory.create();
+        for (int split = 1; split < records.size(); split++) {
+            List<KeyValue> leftCandidates =
+                    allBinarySplitResults(factory, rowType, records.subList(0, split));
+            List<KeyValue> rightCandidates =
+                    allBinarySplitResults(factory, rowType, records.subList(split, records.size()));
+            for (KeyValue left : leftCandidates) {
+                for (KeyValue right : rightCandidates) {
+                    fn.reset();
+                    fn.add(left);
+                    fn.add(right);
+                    results.add(copyNestedSeqKv(fn.getResult(), rowType));
+                }
+            }
+        }
+        return results;
+    }
+
     private InternalRow nestedItem(int id, String tag) {
         return GenericRow.of(id, BinaryString.fromString(tag));
     }
@@ -1880,7 +2039,11 @@ public class PartialUpdateMergeFunctionTest {
     }
 
     private java.util.List<String> readPartialNestedItems(KeyValue kv) {
-        InternalArray items = kv.value().getArray(2);
+        return readPartialNestedItemsAt(kv, 2);
+    }
+
+    private java.util.List<String> readPartialNestedItemsAt(KeyValue kv, int itemsFieldIndex) {
+        InternalArray items = kv.value().getArray(itemsFieldIndex);
         java.util.List<String> result = new java.util.ArrayList<>(items.size());
         for (int i = 0; i < items.size(); i++) {
             InternalRow item = items.getRow(i, 2);

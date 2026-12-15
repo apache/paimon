@@ -43,11 +43,14 @@ import javax.annotation.Nullable;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 
 import static org.apache.paimon.codegen.CodeGenUtils.newProjection;
@@ -77,6 +80,9 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
 
     private final CoreOptions.NestedKeyNullStrategy nestedKeyNullStrategy;
     private final int countLimit;
+
+    @Nullable private Projection outerSequenceProjection;
+    @Nullable private RecordComparator outerSequenceComparator;
 
     @Nullable private transient TombstoneLog activeTombstones;
 
@@ -126,6 +132,27 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         this.countLimit = countLimit;
     }
 
+    public void configureOuterSequenceGroup(
+            RowType rowType, int[] sequenceFields, boolean isAscendingOrder) {
+        if (keyProjection == null || sequenceFields.length == 0) {
+            return;
+        }
+        this.outerSequenceProjection = newProjection(rowType, sequenceFields);
+        List<DataType> seqTypes = new ArrayList<>(sequenceFields.length);
+        int[] sortFields = new int[sequenceFields.length];
+        boolean[] ascendingOrders = new boolean[sequenceFields.length];
+        for (int i = 0; i < sequenceFields.length; i++) {
+            seqTypes.add(rowType.getTypeAt(sequenceFields[i]));
+            sortFields[i] = i;
+            ascendingOrders[i] = isAscendingOrder;
+        }
+        this.outerSequenceComparator = newRecordComparator(seqTypes, sortFields, ascendingOrders);
+    }
+
+    public boolean hasOuterSequenceGroup() {
+        return outerSequenceProjection != null;
+    }
+
     @Override
     public Object agg(Object accumulator, Object inputField) {
         if (inputField == null) {
@@ -154,65 +181,10 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             return new GenericArray(rows.toArray());
         }
 
-        boolean accIsKeyed = accumulator instanceof KeyedNestedUpdateArray;
-        boolean inputIsKeyed = input instanceof KeyedNestedUpdateArray;
-
-        if (!accIsKeyed && !inputIsKeyed) {
-            releaseActiveTombstones();
-            ArrayPair arrays = computeAggArrays(accumulator, input, null, 0);
-            return wrapResult(arrays, null, 0, false);
-        }
-
-        if (accIsKeyed && !inputIsKeyed) {
-            KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) accumulator;
-            if (canReuseTombstonesDirectly(accArray)) {
-                ArrayPair arrays = computeAggArrays(accArray, input, null, 0);
-                return shareTombstones(arrays, accArray);
-            }
-        }
-
-        if (!accIsKeyed) {
-            KeyedNestedUpdateArray inputArray = (KeyedNestedUpdateArray) input;
-            if (canReuseTombstonesDirectly(inputArray)) {
-                ArrayPair arrays =
-                        computeAggArrays(
-                                accumulator,
-                                inputArray,
-                                inputArray.tombstones(),
-                                inputArray.tombstoneLimit());
-                return shareTombstones(arrays, inputArray);
-            }
-        }
-
-        if (accIsKeyed && inputIsKeyed) {
-            KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) accumulator;
-            KeyedNestedUpdateArray inputArray = (KeyedNestedUpdateArray) input;
-            if (canReuseTombstonesDirectly(accArray) && canReuseTombstonesDirectly(inputArray)) {
-                ArrayPair arrays =
-                        computeAggArrays(
-                                accArray,
-                                inputArray,
-                                inputArray.tombstones(),
-                                inputArray.tombstoneLimit());
-                return unionTombstones(arrays, accArray, inputArray);
-            }
-        }
-
-        TombstoneLog retractedKeys = newActiveTombstones();
-        TombstoneLog inputTombstones = new TombstoneLog(null);
-        boolean hasNullKey = false;
-        if (accumulator != null) {
-            hasNullKey |=
-                    addValidatedRetractedKeys(
-                            (InternalArray) accumulator, retractedKeys, null, null);
-        }
-        hasNullKey |= addValidatedRetractedKeys(input, inputTombstones, null, null);
-        for (int i = 0; i < inputTombstones.size(); i++) {
-            retractedKeys.add(inputTombstones.get(i));
-        }
-        ArrayPair arrays =
-                computeAggArrays(accumulator, input, inputTombstones, inputTombstones.size());
-        return wrapResult(arrays, retractedKeys, retractedKeys.size(), hasNullKey);
+        return mergeWithTombstones(
+                accumulator,
+                input,
+                (tombstones, limit) -> computeAggArrays(accumulator, input, tombstones, limit));
     }
 
     @Override
@@ -225,19 +197,72 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         }
 
         InternalArray input = (InternalArray) inputField;
+        return mergeWithTombstones(
+                accumulator,
+                input,
+                (tombstones, limit) ->
+                        computeAggReversedArrays(accumulator, input, tombstones, limit));
+    }
+
+    public Object aggWithSequenceGroup(
+            @Nullable Object accumulator,
+            @Nullable Object inputField,
+            @Nullable InternalRow previousSeqRow,
+            InternalRow inputSeqRow) {
+        if (outerSequenceProjection == null || keyProjection == null) {
+            return agg(accumulator, inputField);
+        }
+        BinaryRow accGroupSeq = projectOuterSequence(previousSeqRow);
+        BinaryRow inGroupSeq = projectOuterSequence(inputSeqRow);
+        if (inGroupSeq == null) {
+            return agg(accumulator, inputField);
+        }
+        if (inputField == null) {
+            return preserveKeyGroupSequences(accumulator, accGroupSeq, inGroupSeq);
+        }
+
+        InternalArray input = (InternalArray) inputField;
+        return mergeWithTombstones(
+                accumulator,
+                input,
+                (tombstones, limit) ->
+                        computeSeqGroupAggArrays(
+                                accumulator, input, tombstones, limit, accGroupSeq, inGroupSeq));
+    }
+
+    public Object aggReversedWithSequenceGroup(
+            @Nullable Object accumulator,
+            @Nullable Object inputField,
+            @Nullable InternalRow currentSeqRow) {
+        if (outerSequenceProjection == null || keyProjection == null || inputField == null) {
+            return aggReversed(accumulator, inputField);
+        }
+        BinaryRow accGroupSeq = projectOuterSequence(currentSeqRow);
+        InternalArray input = (InternalArray) inputField;
+        return mergeWithTombstones(
+                accumulator,
+                input,
+                (tombstones, limit) ->
+                        computeSeqGroupAggReversedArrays(
+                                accumulator, input, tombstones, limit, accGroupSeq));
+    }
+
+    @Nullable
+    private InternalArray mergeWithTombstones(
+            @Nullable Object accumulator, InternalArray input, TombstoneArrayBuilder builder) {
         boolean accIsKeyed = accumulator instanceof KeyedNestedUpdateArray;
         boolean inputIsKeyed = input instanceof KeyedNestedUpdateArray;
 
         if (!accIsKeyed && !inputIsKeyed) {
             releaseActiveTombstones();
-            ArrayPair arrays = computeAggReversedArrays(accumulator, input, null, 0);
+            ArrayPair arrays = builder.build(null, 0);
             return wrapResult(arrays, null, 0, false);
         }
 
         if (accIsKeyed && !inputIsKeyed) {
             KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) accumulator;
             if (canReuseTombstonesDirectly(accArray)) {
-                ArrayPair arrays = computeAggReversedArrays(accArray, input, null, 0);
+                ArrayPair arrays = builder.build(null, 0);
                 return shareTombstones(arrays, accArray);
             }
         }
@@ -246,11 +271,7 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             KeyedNestedUpdateArray inputArray = (KeyedNestedUpdateArray) input;
             if (canReuseTombstonesDirectly(inputArray)) {
                 ArrayPair arrays =
-                        computeAggReversedArrays(
-                                accumulator,
-                                inputArray,
-                                inputArray.tombstones(),
-                                inputArray.tombstoneLimit());
+                        builder.build(inputArray.tombstones(), inputArray.tombstoneLimit());
                 return shareTombstones(arrays, inputArray);
             }
         }
@@ -260,11 +281,7 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             KeyedNestedUpdateArray inputArray = (KeyedNestedUpdateArray) input;
             if (canReuseTombstonesDirectly(accArray) && canReuseTombstonesDirectly(inputArray)) {
                 ArrayPair arrays =
-                        computeAggReversedArrays(
-                                accArray,
-                                inputArray,
-                                inputArray.tombstones(),
-                                inputArray.tombstoneLimit());
+                        builder.build(inputArray.tombstones(), inputArray.tombstoneLimit());
                 return unionTombstones(arrays, accArray, inputArray);
             }
         }
@@ -281,9 +298,7 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         for (int i = 0; i < inputTombstones.size(); i++) {
             retractedKeys.add(inputTombstones.get(i));
         }
-        ArrayPair arrays =
-                computeAggReversedArrays(
-                        accumulator, input, inputTombstones, inputTombstones.size());
+        ArrayPair arrays = builder.build(inputTombstones, inputTombstones.size());
         return wrapResult(arrays, retractedKeys, retractedKeys.size(), hasNullKey);
     }
 
@@ -323,127 +338,171 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             }
             return new GenericArray(rows.toArray());
         } else {
-            InternalArray retract = (InternalArray) retractField;
-            InternalArray accLive = liveArrayOf(accumulator);
-            InternalArray accRev =
-                    hasDistinctReverseRows(accumulator) ? reverseArrayOf(accumulator) : null;
-            InternalArray retractLive = liveArrayOf(retract);
+            return retractKeyed(accumulator, (InternalArray) retractField, false, null, null);
+        }
+    }
 
-            Map<BinaryRow, InternalRow> liveMap = accLive == null ? null : new HashMap<>();
-            Map<BinaryRow, InternalRow> revMap = accRev == null ? null : new HashMap<>();
-            if (accLive != null) {
-                addNestedRows(accLive, liveMap, false);
+    public Object retractWithSequenceGroup(
+            @Nullable Object accumulator,
+            @Nullable Object retractField,
+            @Nullable InternalRow previousSeqRow,
+            @Nullable InternalRow resultingSeqRow) {
+        if (outerSequenceProjection == null || keyProjection == null) {
+            return retract(accumulator, retractField);
+        }
+        BinaryRow accGroupSeq = projectOuterSequence(previousSeqRow);
+        BinaryRow nextGroupSeq = projectOuterSequence(resultingSeqRow);
+        if (retractField == null) {
+            return preserveKeyGroupSequences(accumulator, accGroupSeq, nextGroupSeq);
+        }
+        return retractKeyed(
+                accumulator, (InternalArray) retractField, true, accGroupSeq, nextGroupSeq);
+    }
+
+    @Nullable
+    private InternalArray retractKeyed(
+            @Nullable Object accumulator,
+            InternalArray retract,
+            boolean trackSeqGroup,
+            @Nullable BinaryRow accGroupSeq,
+            @Nullable BinaryRow resultingGroupSeq) {
+        checkNotNull(keyProjection);
+        InternalArray accLive = liveArrayOf(accumulator);
+        InternalArray accRev =
+                hasDistinctReverseRows(accumulator) ? reverseArrayOf(accumulator) : null;
+        InternalArray retractLive = liveArrayOf(retract);
+
+        Map<BinaryRow, InternalRow> liveMap = accLive == null ? null : new HashMap<>();
+        Map<BinaryRow, InternalRow> revMap = accRev == null ? null : new HashMap<>();
+        if (accLive != null) {
+            addNestedRows(accLive, liveMap, false);
+        }
+        if (accRev != null) {
+            addNestedRows(accRev, revMap, false);
+        }
+
+        Map<BinaryRow, BinaryRow> seqMap = null;
+        boolean hasExplicitAccSeqs =
+                accumulator instanceof KeyedNestedUpdateArray
+                        && ((KeyedNestedUpdateArray) accumulator).keyGroupSequences() != null;
+        if (liveMap != null && (trackSeqGroup || hasExplicitAccSeqs)) {
+            seqMap = new HashMap<>(liveMap.size());
+            for (BinaryRow key : liveMap.keySet()) {
+                BinaryRow keySeq = keyGroupSeqOf(accumulator, key, accGroupSeq);
+                if (keySeq != null) {
+                    seqMap.put(key, keySeq);
+                }
             }
-            if (accRev != null) {
-                addNestedRows(accRev, revMap, false);
-            }
+        }
 
-            TombstoneLog retractedKeys = null;
-            boolean hasNullKey = false;
-            boolean accIsKeyed = accumulator instanceof KeyedNestedUpdateArray;
-            boolean retractIsKeyed = retract instanceof KeyedNestedUpdateArray;
+        TombstoneLog retractedKeys = null;
+        boolean hasNullKey = false;
+        boolean accIsKeyed = accumulator instanceof KeyedNestedUpdateArray;
+        boolean retractIsKeyed = retract instanceof KeyedNestedUpdateArray;
 
-            if (!retractIsKeyed) {
-                if (accIsKeyed) {
-                    KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) accumulator;
-                    if (canReuseTombstonesDirectly(accArray)) {
-                        if (accArray.tombstoneLimit() > 0) {
-                            retractedKeys = acquireForAppend(accArray);
-                            hasNullKey = accArray.hasNullKey();
-                        } else {
-                            releaseActiveTombstones();
-                        }
+        if (!retractIsKeyed) {
+            if (accIsKeyed) {
+                KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) accumulator;
+                if (canReuseTombstonesDirectly(accArray)) {
+                    if (accArray.tombstoneLimit() > 0) {
+                        retractedKeys = acquireForAppend(accArray);
+                        hasNullKey = accArray.hasNullKey();
                     } else {
-                        retractedKeys = newActiveTombstones();
-                        hasNullKey = addValidatedRetractedKeys(accArray, retractedKeys, null, null);
+                        releaseActiveTombstones();
                     }
                 } else {
-                    releaseActiveTombstones();
+                    retractedKeys = newActiveTombstones();
+                    hasNullKey = addValidatedRetractedKeys(accArray, retractedKeys, null, null);
                 }
             } else {
-                KeyedNestedUpdateArray retractArray = (KeyedNestedUpdateArray) retract;
-                if (accIsKeyed) {
-                    KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) accumulator;
-                    if (canReuseTombstonesDirectly(accArray)
-                            && canReuseTombstonesDirectly(retractArray)) {
-                        removeRetractedRows(
-                                liveMap, retractArray.tombstones(), retractArray.tombstoneLimit());
-                        removeRetractedRows(
-                                revMap, retractArray.tombstones(), retractArray.tombstoneLimit());
-                        if (retractLive == null || retractLive.size() == 0) {
-                            return unionTombstones(
-                                    toArrayPair(liveMap, revMap), accArray, retractArray);
+                releaseActiveTombstones();
+            }
+        } else {
+            KeyedNestedUpdateArray retractArray = (KeyedNestedUpdateArray) retract;
+            if (accIsKeyed) {
+                KeyedNestedUpdateArray accArray = (KeyedNestedUpdateArray) accumulator;
+                if (canReuseTombstonesDirectly(accArray)
+                        && canReuseTombstonesDirectly(retractArray)) {
+                    removeRetractedRows(
+                            liveMap, retractArray.tombstones(), retractArray.tombstoneLimit());
+                    removeRetractedRows(
+                            revMap, retractArray.tombstones(), retractArray.tombstoneLimit());
+                    if (retractLive == null || retractLive.size() == 0) {
+                        return unionTombstones(
+                                toArrayPair(
+                                        liveMap, revMap, seqMap, trackSeqGroup, resultingGroupSeq),
+                                accArray,
+                                retractArray);
+                    }
+                    InternalArray unioned =
+                            unionTombstones(ArrayPair.NULL_PAIR, accArray, retractArray);
+                    if (unioned instanceof KeyedNestedUpdateArray) {
+                        KeyedNestedUpdateArray unionedKeyed = (KeyedNestedUpdateArray) unioned;
+                        if (unionedKeyed.tombstoneLimit() > 0) {
+                            retractedKeys = acquireForAppend(unionedKeyed);
+                            hasNullKey = unionedKeyed.hasNullKey();
                         }
-                        InternalArray unioned =
-                                unionTombstones(ArrayPair.NULL_PAIR, accArray, retractArray);
-                        if (unioned instanceof KeyedNestedUpdateArray) {
-                            KeyedNestedUpdateArray unionedKeyed = (KeyedNestedUpdateArray) unioned;
-                            if (unionedKeyed.tombstoneLimit() > 0) {
-                                retractedKeys = acquireForAppend(unionedKeyed);
-                                hasNullKey = unionedKeyed.hasNullKey();
-                            }
-                        }
-                    } else {
-                        retractedKeys = newActiveTombstones();
-                        hasNullKey |=
-                                addValidatedRetractedKeys(accArray, retractedKeys, null, null);
-                        hasNullKey |=
-                                addValidatedRetractedKeys(
-                                        retractArray, retractedKeys, liveMap, revMap);
                     }
                 } else {
-                    if (canReuseTombstonesDirectly(retractArray)) {
-                        removeRetractedRows(
-                                liveMap, retractArray.tombstones(), retractArray.tombstoneLimit());
-                        removeRetractedRows(
-                                revMap, retractArray.tombstones(), retractArray.tombstoneLimit());
-                        if (retractLive == null || retractLive.size() == 0) {
-                            return shareTombstones(toArrayPair(liveMap, revMap), retractArray);
-                        }
-                        if (retractArray.tombstoneLimit() > 0) {
-                            retractedKeys = acquireForAppend(retractArray);
-                            hasNullKey = retractArray.hasNullKey();
-                        } else {
-                            releaseActiveTombstones();
-                        }
+                    retractedKeys = newActiveTombstones();
+                    hasNullKey |= addValidatedRetractedKeys(accArray, retractedKeys, null, null);
+                    hasNullKey |=
+                            addValidatedRetractedKeys(retractArray, retractedKeys, liveMap, revMap);
+                }
+            } else {
+                if (canReuseTombstonesDirectly(retractArray)) {
+                    removeRetractedRows(
+                            liveMap, retractArray.tombstones(), retractArray.tombstoneLimit());
+                    removeRetractedRows(
+                            revMap, retractArray.tombstones(), retractArray.tombstoneLimit());
+                    if (retractLive == null || retractLive.size() == 0) {
+                        return shareTombstones(
+                                toArrayPair(
+                                        liveMap, revMap, seqMap, trackSeqGroup, resultingGroupSeq),
+                                retractArray);
+                    }
+                    if (retractArray.tombstoneLimit() > 0) {
+                        retractedKeys = acquireForAppend(retractArray);
+                        hasNullKey = retractArray.hasNullKey();
                     } else {
-                        retractedKeys = newActiveTombstones();
-                        hasNullKey |=
-                                addValidatedRetractedKeys(
-                                        retractArray, retractedKeys, liveMap, revMap);
+                        releaseActiveTombstones();
                     }
+                } else {
+                    retractedKeys = newActiveTombstones();
+                    hasNullKey |=
+                            addValidatedRetractedKeys(retractArray, retractedKeys, liveMap, revMap);
                 }
             }
-
-            if (retractLive != null) {
-                for (int i = 0; i < retractLive.size(); i++) {
-                    if (retractLive.isNullAt(i)) {
-                        continue;
-                    }
-                    BinaryRow key = keyProjection.apply(retractLive.getRow(i, nestedFields)).copy();
-                    if (!applyNestedKeyNullStrategy(key)) {
-                        continue;
-                    }
-                    if (retractedKeys == null) {
-                        retractedKeys = newActiveTombstones();
-                    }
-                    hasNullKey |= key.anyNull();
-                    if (liveMap != null) {
-                        liveMap.remove(key);
-                    }
-                    if (revMap != null) {
-                        revMap.remove(key);
-                    }
-                    retractedKeys.add(key);
-                }
-            }
-
-            return wrapResult(
-                    toArrayPair(liveMap, revMap),
-                    retractedKeys,
-                    retractedKeys == null ? 0 : retractedKeys.size(),
-                    hasNullKey);
         }
+
+        if (retractLive != null) {
+            for (int i = 0; i < retractLive.size(); i++) {
+                if (retractLive.isNullAt(i)) {
+                    continue;
+                }
+                BinaryRow key = keyProjection.apply(retractLive.getRow(i, nestedFields)).copy();
+                if (!applyNestedKeyNullStrategy(key)) {
+                    continue;
+                }
+                if (retractedKeys == null) {
+                    retractedKeys = newActiveTombstones();
+                }
+                hasNullKey |= key.anyNull();
+                if (liveMap != null) {
+                    liveMap.remove(key);
+                }
+                if (revMap != null) {
+                    revMap.remove(key);
+                }
+                retractedKeys.add(key);
+            }
+        }
+
+        return wrapResult(
+                toArrayPair(liveMap, revMap, seqMap, trackSeqGroup, resultingGroupSeq),
+                retractedKeys,
+                retractedKeys == null ? 0 : retractedKeys.size(),
+                hasNullKey);
     }
 
     private int compareSequence(InternalRow newRow, InternalRow oldRow) {
@@ -593,9 +652,19 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
                         || (hadAccRows && inLive != null && reverseDiffers)
                         || liveMap.size() > countLimit;
         if (!needsDistinctReverse) {
-            return new ArrayPair(liveArray, liveArray);
+            return new ArrayPair(liveArray, liveArray, null);
         }
 
+        GenericArray reverseArray =
+                buildAggReverseArray(accumulator, input, inputTombstones, inputTombstoneLimit);
+        return new ArrayPair(liveArray, reverseArray, null);
+    }
+
+    private GenericArray buildAggReverseArray(
+            @Nullable Object accumulator,
+            InternalArray input,
+            @Nullable TombstoneLog inputTombstones,
+            int inputTombstoneLimit) {
         InternalArray accRev = reverseArrayOf(accumulator);
         InternalArray inRev = reverseArrayOf(input);
         Map<BinaryRow, InternalRow> reverseMap = new HashMap<>();
@@ -610,7 +679,7 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
                 addNestedRows(accRev, reverseMap, true, inputTombstones, inputTombstoneLimit);
             }
         }
-        return new ArrayPair(liveArray, new GenericArray(reverseMap.values().toArray()));
+        return new GenericArray(reverseMap.values().toArray());
     }
 
     private ArrayPair computeAggReversedArrays(
@@ -639,9 +708,20 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         GenericArray liveArray = new GenericArray(liveMap.values().toArray());
 
         if (!hasDistinctReverseRows(accumulator)) {
-            return new ArrayPair(liveArray, liveArray);
+            return new ArrayPair(liveArray, liveArray, null);
         }
 
+        GenericArray reverseArray =
+                buildAggReversedReverseArray(
+                        accumulator, inRev, inputTombstones, inputTombstoneLimit);
+        return new ArrayPair(liveArray, reverseArray, null);
+    }
+
+    private GenericArray buildAggReversedReverseArray(
+            @Nullable Object accumulator,
+            @Nullable InternalArray inRev,
+            @Nullable TombstoneLog inputTombstones,
+            int inputTombstoneLimit) {
         InternalArray accRev = checkNotNull(reverseArrayOf(accumulator));
         Map<BinaryRow, InternalRow> reverseMap = new HashMap<>();
         if (inRev != null) {
@@ -651,19 +731,401 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             addNestedRows(accRev, reverseMap, false);
             removeRetractedRows(reverseMap, inputTombstones, inputTombstoneLimit);
         }
-        return new ArrayPair(liveArray, new GenericArray(reverseMap.values().toArray()));
+        return new GenericArray(reverseMap.values().toArray());
+    }
+
+    private ArrayPair computeSeqGroupAggArrays(
+            @Nullable Object accumulator,
+            InternalArray input,
+            @Nullable TombstoneLog inputTombstones,
+            int inputTombstoneLimit,
+            @Nullable BinaryRow accGroupSeq,
+            BinaryRow inGroupSeq) {
+        InternalArray accLive = liveArrayOf(accumulator);
+        InternalArray inLive = liveArrayOf(input);
+        InternalArray inRev = reverseArrayOf(input);
+        if (accLive == null && inLive == null && inRev == null) {
+            return ArrayPair.NULL_PAIR;
+        }
+
+        Map<BinaryRow, InternalRow> liveMap = new HashMap<>();
+        Map<BinaryRow, BinaryRow> liveSeqMap = new HashMap<>();
+        if (accLive != null) {
+            addNestedRowsWithSeq(
+                    accLive,
+                    accumulator,
+                    accGroupSeq,
+                    liveMap,
+                    liveSeqMap,
+                    false,
+                    inputTombstones,
+                    inputTombstoneLimit);
+        }
+        boolean hadAccRows = !liveMap.isEmpty();
+
+        Map<BinaryRow, BinaryRow> explicitInSeqMap =
+                input instanceof KeyedNestedUpdateArray
+                        ? ((KeyedNestedUpdateArray) input).keyGroupSequences()
+                        : null;
+
+        boolean reverseDiffers;
+        if (accGroupSeq == null || explicitInSeqMap == null) {
+            reverseDiffers =
+                    inLive != null
+                            && addNestedRowsWithSeq(
+                                    inLive, input, inGroupSeq, liveMap, liveSeqMap, true, null, 0);
+        } else {
+            reverseDiffers =
+                    mergeMixedSeqGroupInput(
+                            inLive,
+                            inRev,
+                            explicitInSeqMap,
+                            accGroupSeq,
+                            liveMap,
+                            liveSeqMap,
+                            hadAccRows);
+        }
+
+        GenericArray liveArray = new GenericArray(liveMap.values().toArray());
+        Map<BinaryRow, BinaryRow> normalizedSeqs =
+                normalizeKeyGroupSequences(liveMap, liveSeqMap, inGroupSeq);
+
+        boolean needsDistinctReverse =
+                hasDistinctReverseRows(accumulator)
+                        || hasDistinctReverseRows(input)
+                        || (hadAccRows && reverseDiffers)
+                        || liveMap.size() > countLimit;
+        if (!needsDistinctReverse) {
+            return new ArrayPair(liveArray, liveArray, normalizedSeqs);
+        }
+
+        GenericArray reverseArray =
+                buildAggReverseArray(accumulator, input, inputTombstones, inputTombstoneLimit);
+        return new ArrayPair(liveArray, reverseArray, normalizedSeqs);
+    }
+
+    private ArrayPair computeSeqGroupAggReversedArrays(
+            @Nullable Object accumulator,
+            InternalArray input,
+            @Nullable TombstoneLog inputTombstones,
+            int inputTombstoneLimit,
+            @Nullable BinaryRow accGroupSeq) {
+        InternalArray accLive = liveArrayOf(accumulator);
+        InternalArray inRev = reverseArrayOf(input);
+        if (accLive == null && inRev == null) {
+            return ArrayPair.NULL_PAIR;
+        }
+
+        Map<BinaryRow, InternalRow> liveMap = new HashMap<>();
+        Map<BinaryRow, BinaryRow> liveSeqMap = new HashMap<>();
+        if (inRev != null) {
+            addNestedRows(inRev, liveMap, accLive == null);
+        }
+        if (accLive != null) {
+            addNestedRowsWithSeq(
+                    accLive,
+                    accumulator,
+                    accGroupSeq,
+                    liveMap,
+                    liveSeqMap,
+                    inRev != null,
+                    inputTombstones,
+                    inputTombstoneLimit);
+        }
+
+        GenericArray liveArray = new GenericArray(liveMap.values().toArray());
+        Map<BinaryRow, BinaryRow> normalizedSeqs =
+                normalizeKeyGroupSequences(liveMap, liveSeqMap, accGroupSeq);
+
+        if (!hasDistinctReverseRows(accumulator)) {
+            return new ArrayPair(liveArray, liveArray, normalizedSeqs);
+        }
+
+        GenericArray reverseArray =
+                buildAggReversedReverseArray(
+                        accumulator, inRev, inputTombstones, inputTombstoneLimit);
+        return new ArrayPair(liveArray, reverseArray, normalizedSeqs);
+    }
+
+    private boolean addNestedRowsWithSeq(
+            InternalArray array,
+            @Nullable Object arrayOwner,
+            @Nullable BinaryRow defaultGroupSeq,
+            Map<BinaryRow, InternalRow> rows,
+            Map<BinaryRow, BinaryRow> seqMap,
+            boolean limitNewKeys,
+            @Nullable TombstoneLog excludedTombstones,
+            int excludedLimit) {
+        checkNotNull(keyProjection);
+        boolean reverseOrderDiffers = false;
+
+        for (int i = 0; i < array.size(); i++) {
+            if (array.isNullAt(i)) {
+                continue;
+            }
+
+            InternalRow row = array.getRow(i, nestedFields);
+            BinaryRow key = keyProjection.apply(row).copy();
+
+            if (!applyNestedKeyNullStrategy(key)) {
+                continue;
+            }
+            if (excludedTombstones != null && excludedTombstones.contains(key, excludedLimit)) {
+                continue;
+            }
+
+            BinaryRow rowGroupSeq = keyGroupSeqOf(arrayOwner, key, defaultGroupSeq);
+            InternalRow existing = rows.get(key);
+            if (existing != null) {
+                if (!hasSequenceField) {
+                    rows.put(key, row);
+                    putOrRemoveGroupSeq(seqMap, key, rowGroupSeq);
+                    reverseOrderDiffers = true;
+                } else {
+                    int cmp = compareSequence(row, existing);
+                    if (cmp >= 0) {
+                        rows.put(key, row);
+                        putOrRemoveGroupSeq(seqMap, key, rowGroupSeq);
+                        if (cmp == 0) {
+                            reverseOrderDiffers = true;
+                        }
+                    }
+                }
+            } else if (!limitNewKeys || rows.size() < countLimit) {
+                rows.put(key, row);
+                putOrRemoveGroupSeq(seqMap, key, rowGroupSeq);
+            } else {
+                reverseOrderDiffers = true;
+            }
+        }
+        return reverseOrderDiffers;
+    }
+
+    private boolean mergeMixedSeqGroupInput(
+            @Nullable InternalArray inLive,
+            @Nullable InternalArray inRev,
+            Map<BinaryRow, BinaryRow> explicitInSeqMap,
+            BinaryRow accGroupSeq,
+            Map<BinaryRow, InternalRow> liveMap,
+            Map<BinaryRow, BinaryRow> liveSeqMap,
+            boolean hadAccRows) {
+        checkNotNull(keyProjection);
+        Set<BinaryRow> accSurvivingKeys =
+                hadAccRows ? new HashSet<>(liveMap.keySet()) : Collections.emptySet();
+
+        if (inRev != null) {
+            for (int i = 0; i < inRev.size(); i++) {
+                if (inRev.isNullAt(i)) {
+                    continue;
+                }
+                InternalRow row = inRev.getRow(i, nestedFields);
+                BinaryRow key = keyProjection.apply(row).copy();
+                if (!applyNestedKeyNullStrategy(key)) {
+                    continue;
+                }
+                BinaryRow inKeySeq = explicitInSeqMap.get(key);
+                if (inKeySeq != null && compareOuterSequence(inKeySeq, accGroupSeq) >= 0) {
+                    continue;
+                }
+
+                InternalRow existing = liveMap.get(key);
+                if (existing == null) {
+                    if (!hadAccRows || liveMap.size() < countLimit) {
+                        liveMap.put(key, row);
+                        liveSeqMap.remove(key);
+                    }
+                } else if (accSurvivingKeys.contains(key)) {
+                    if (hasSequenceField && compareSequence(row, existing) > 0) {
+                        liveMap.put(key, row);
+                        liveSeqMap.remove(key);
+                    }
+                } else if (!hasSequenceField || compareSequence(row, existing) >= 0) {
+                    liveMap.put(key, row);
+                    liveSeqMap.remove(key);
+                }
+            }
+        }
+
+        boolean reverseDiffers = false;
+        if (inLive != null) {
+            for (int i = 0; i < inLive.size(); i++) {
+                if (inLive.isNullAt(i)) {
+                    continue;
+                }
+                InternalRow row = inLive.getRow(i, nestedFields);
+                BinaryRow key = keyProjection.apply(row).copy();
+                if (!applyNestedKeyNullStrategy(key)) {
+                    continue;
+                }
+                BinaryRow inKeySeq = explicitInSeqMap.get(key);
+                if (inKeySeq == null || compareOuterSequence(inKeySeq, accGroupSeq) < 0) {
+                    continue;
+                }
+
+                InternalRow existing = liveMap.get(key);
+                if (existing != null) {
+                    if (!hasSequenceField) {
+                        liveMap.put(key, row);
+                        liveSeqMap.put(key, inKeySeq);
+                        reverseDiffers = true;
+                    } else {
+                        int cmp = compareSequence(row, existing);
+                        if (cmp >= 0) {
+                            liveMap.put(key, row);
+                            liveSeqMap.put(key, inKeySeq);
+                            if (cmp == 0) {
+                                reverseDiffers = true;
+                            }
+                        }
+                    }
+                } else if (!hadAccRows || liveMap.size() < countLimit) {
+                    liveMap.put(key, row);
+                    liveSeqMap.put(key, inKeySeq);
+                } else {
+                    reverseDiffers = true;
+                }
+            }
+        }
+        return reverseDiffers;
+    }
+
+    @Nullable
+    private Object preserveKeyGroupSequences(
+            @Nullable Object accumulator,
+            @Nullable BinaryRow accGroupSeq,
+            @Nullable BinaryRow resultingGroupSeq) {
+        if (accumulator == null || Objects.equals(accGroupSeq, resultingGroupSeq)) {
+            return accumulator;
+        }
+        InternalArray accLive = liveArrayOf(accumulator);
+        if (accLive == null || accLive.size() == 0) {
+            return accumulator;
+        }
+        Map<BinaryRow, InternalRow> liveMap = new HashMap<>();
+        addNestedRows(accLive, liveMap, false);
+        if (liveMap.isEmpty()) {
+            return accumulator;
+        }
+
+        if (accumulator instanceof KeyedNestedUpdateArray
+                && ((KeyedNestedUpdateArray) accumulator).keyGroupSequences() != null) {
+            KeyedNestedUpdateArray keyed = (KeyedNestedUpdateArray) accumulator;
+            Map<BinaryRow, BinaryRow> normalized =
+                    normalizeKeyGroupSequences(
+                            liveMap,
+                            new HashMap<>(checkNotNull(keyed.keyGroupSequences())),
+                            resultingGroupSeq);
+            return shareTombstones(
+                    new ArrayPair(keyed.wrappedArray(), keyed.reverseArray(), normalized), keyed);
+        }
+
+        if (accGroupSeq == null) {
+            return accumulator;
+        }
+        Map<BinaryRow, BinaryRow> seqMap = new HashMap<>(liveMap.size());
+        for (BinaryRow key : liveMap.keySet()) {
+            seqMap.put(key, accGroupSeq);
+        }
+        Map<BinaryRow, BinaryRow> normalized =
+                normalizeKeyGroupSequences(liveMap, seqMap, resultingGroupSeq);
+        if (accumulator instanceof KeyedNestedUpdateArray) {
+            KeyedNestedUpdateArray keyed = (KeyedNestedUpdateArray) accumulator;
+            return shareTombstones(
+                    new ArrayPair(keyed.wrappedArray(), keyed.reverseArray(), normalized), keyed);
+        }
+        GenericArray liveArray =
+                accLive instanceof GenericArray
+                        ? (GenericArray) accLive
+                        : new GenericArray(liveMap.values().toArray());
+        return wrapResult(new ArrayPair(liveArray, liveArray, normalized), null, 0, false);
+    }
+
+    @Nullable
+    private BinaryRow projectOuterSequence(@Nullable InternalRow row) {
+        if (row == null || outerSequenceProjection == null) {
+            return null;
+        }
+        BinaryRow projected = outerSequenceProjection.apply(row);
+        for (int i = 0; i < projected.getFieldCount(); i++) {
+            if (!projected.isNullAt(i)) {
+                return projected.copy();
+            }
+        }
+        return null;
+    }
+
+    private int compareOuterSequence(BinaryRow first, BinaryRow second) {
+        return checkNotNull(outerSequenceComparator).compare(first, second);
+    }
+
+    @Nullable
+    private static BinaryRow keyGroupSeqOf(
+            @Nullable Object arrayOwner, BinaryRow key, @Nullable BinaryRow defaultGroupSeq) {
+        if (arrayOwner instanceof KeyedNestedUpdateArray) {
+            Map<BinaryRow, BinaryRow> map =
+                    ((KeyedNestedUpdateArray) arrayOwner).keyGroupSequences();
+            if (map != null) {
+                return map.get(key);
+            }
+        }
+        return defaultGroupSeq;
+    }
+
+    private static void putOrRemoveGroupSeq(
+            Map<BinaryRow, BinaryRow> seqMap, BinaryRow key, @Nullable BinaryRow groupSeq) {
+        if (groupSeq != null) {
+            seqMap.put(key, groupSeq);
+        } else {
+            seqMap.remove(key);
+        }
+    }
+
+    @Nullable
+    private static Map<BinaryRow, BinaryRow> normalizeKeyGroupSequences(
+            Map<BinaryRow, InternalRow> liveMap,
+            Map<BinaryRow, BinaryRow> seqMap,
+            @Nullable BinaryRow resultingGroupSeq) {
+        if (liveMap.isEmpty()) {
+            return null;
+        }
+        seqMap.keySet().retainAll(liveMap.keySet());
+        if (resultingGroupSeq != null && seqMap.size() == liveMap.size()) {
+            boolean allEqual = true;
+            for (BinaryRow seq : seqMap.values()) {
+                if (!resultingGroupSeq.equals(seq)) {
+                    allEqual = false;
+                    break;
+                }
+            }
+            if (allEqual) {
+                return null;
+            }
+        }
+        return seqMap;
     }
 
     private static ArrayPair toArrayPair(
             @Nullable Map<BinaryRow, InternalRow> liveMap,
-            @Nullable Map<BinaryRow, InternalRow> revMap) {
+            @Nullable Map<BinaryRow, InternalRow> revMap,
+            @Nullable Map<BinaryRow, BinaryRow> seqMap,
+            boolean trackSeqGroup,
+            @Nullable BinaryRow resultingGroupSeq) {
         if (liveMap == null) {
             return ArrayPair.NULL_PAIR;
         }
         GenericArray liveArray = new GenericArray(liveMap.values().toArray());
         GenericArray revArray =
                 revMap == null ? liveArray : new GenericArray(revMap.values().toArray());
-        return new ArrayPair(liveArray, revArray);
+        Map<BinaryRow, BinaryRow> normalizedSeqs = null;
+        if (seqMap != null) {
+            if (trackSeqGroup) {
+                normalizedSeqs = normalizeKeyGroupSequences(liveMap, seqMap, resultingGroupSeq);
+            } else if (!liveMap.isEmpty()) {
+                seqMap.keySet().retainAll(liveMap.keySet());
+                normalizedSeqs = seqMap;
+            }
+        }
+        return new ArrayPair(liveArray, revArray, normalizedSeqs);
     }
 
     private boolean applyNestedKeyNullStrategy(BinaryRow key) {
@@ -823,26 +1285,46 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             if (arrays.live == null) {
                 return null;
             }
-            if (arrays.reverse == arrays.live) {
+            if (arrays.reverse == arrays.live && arrays.keyGroupSequences == null) {
                 return arrays.live;
             }
             return new KeyedNestedUpdateArray(
-                    arrays.live, arrays.reverse, EMPTY_TOMBSTONES, 0, false);
+                    arrays.live,
+                    arrays.reverse,
+                    EMPTY_TOMBSTONES,
+                    0,
+                    false,
+                    arrays.keyGroupSequences);
         }
         return new KeyedNestedUpdateArray(
-                arrays.live, arrays.reverse, tombstones, tombstoneLimit, hasNullKey);
+                arrays.live,
+                arrays.reverse,
+                tombstones,
+                tombstoneLimit,
+                hasNullKey,
+                arrays.keyGroupSequences);
+    }
+
+    @FunctionalInterface
+    private interface TombstoneArrayBuilder {
+        ArrayPair build(@Nullable TombstoneLog inputTombstones, int inputTombstoneLimit);
     }
 
     private static final class ArrayPair {
 
-        private static final ArrayPair NULL_PAIR = new ArrayPair(null, null);
+        private static final ArrayPair NULL_PAIR = new ArrayPair(null, null, null);
 
         @Nullable private final GenericArray live;
         @Nullable private final GenericArray reverse;
+        @Nullable private final Map<BinaryRow, BinaryRow> keyGroupSequences;
 
-        private ArrayPair(@Nullable GenericArray live, @Nullable GenericArray reverse) {
+        private ArrayPair(
+                @Nullable GenericArray live,
+                @Nullable GenericArray reverse,
+                @Nullable Map<BinaryRow, BinaryRow> keyGroupSequences) {
             this.live = live;
             this.reverse = reverse;
+            this.keyGroupSequences = keyGroupSequences;
         }
     }
 
@@ -927,13 +1409,15 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
         private final TombstoneLog tombstones;
         private final int tombstoneLimit;
         private final boolean hasNullKey;
+        @Nullable private final Map<BinaryRow, BinaryRow> keyGroupSequences;
 
         private KeyedNestedUpdateArray(
                 @Nullable GenericArray liveValues,
                 @Nullable GenericArray reverseValues,
                 TombstoneLog tombstones,
                 int tombstoneLimit,
-                boolean hasNullKey) {
+                boolean hasNullKey,
+                @Nullable Map<BinaryRow, BinaryRow> keyGroupSequences) {
             checkArgument(
                     (liveValues == null) == (reverseValues == null),
                     "liveValues and reverseValues must have matching nullness.");
@@ -942,6 +1426,7 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
             this.tombstones = checkNotNull(tombstones);
             this.tombstoneLimit = tombstoneLimit;
             this.hasNullKey = hasNullKey;
+            this.keyGroupSequences = keyGroupSequences;
         }
 
         @Nullable
@@ -951,6 +1436,11 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
 
         private boolean hasDistinctReverseRows() {
             return reverseValues != liveValues;
+        }
+
+        @Nullable
+        private Map<BinaryRow, BinaryRow> keyGroupSequences() {
+            return keyGroupSequences;
         }
 
         private TombstoneLog tombstones() {
@@ -989,12 +1479,15 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
                             : (reverseValues == liveValues
                                     ? copiedLive
                                     : arrayCopier.apply(reverseValues));
+            Map<BinaryRow, BinaryRow> copiedSeqs =
+                    keyGroupSequences == null ? null : new HashMap<>(keyGroupSequences);
             return new KeyedNestedUpdateArray(
                     copiedLive,
                     copiedReverse,
                     tombstones.fork(tombstoneLimit, null),
                     tombstoneLimit,
-                    hasNullKey);
+                    hasNullKey,
+                    copiedSeqs);
         }
 
         @Override
