@@ -108,8 +108,12 @@ class MultimodalTable:
     def copy(self, options: dict) -> 'MultimodalTable':
         """Return a table view with dynamic Paimon options."""
         raw_table = self.raw_table.copy(options)
-        return MultimodalTable(
-            self.catalog, raw_table.identifier.get_full_name(), raw_table)
+        # A branch override changes the object. Preserve the caller's original
+        # spelling on an ordinary copy, including any quoted table name.
+        name = self.identifier
+        if raw_table.identifier != self.raw_table.identifier:
+            name = raw_table.identifier.quoted_name()
+        return MultimodalTable(self.catalog, name, raw_table)
 
     def add(self, data):
         arrow_table = _to_arrow_table(data, _target_schema(self.raw_table))

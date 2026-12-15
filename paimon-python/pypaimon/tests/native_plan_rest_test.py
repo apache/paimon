@@ -374,8 +374,7 @@ def rest_blob_views(rest_catalog, request):
     database = getattr(request, 'param', 'default')
     if database != 'default':
         catalog.create_database(database, False)
-    from pypaimon.common.identifier import Identifier
-    upstream_name = Identifier(database, "upstream")
+    upstream_name = database + '.upstream'
     schema = pa.schema([('id', pa.int32()), ('payload', pa.large_binary())])
     common = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
     for name in [upstream_name, 'default.middle', 'default.root']:

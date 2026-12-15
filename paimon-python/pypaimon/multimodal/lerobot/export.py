@@ -99,7 +99,7 @@ def export_to_lerobot(connection, table_name, *, output_table,
         raw_frames = connection.get_table(table_name).raw_table
     else:
         frames_name = _companion_identifier(
-            connection._identifier(table_name), "_frames")
+            connection._table_identifier(table_name), "_frames")
         raw_frames = connection.get_table(frames_name).raw_table
     identifiers = _companion_table_identifiers(raw_frames)
     read_frames = _component_table(catalog, raw_frames, tag_name)

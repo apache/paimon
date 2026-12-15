@@ -145,6 +145,7 @@ class RESTFunctionTest(unittest.TestCase):
 
         get_function = self.catalog.get_function(identifier)
         self.assertEqual(get_function.name(), function.name())
+        self.assertEqual(self.catalog.get_function(identifier.get_full_name()).name(), function.name())
         for dialect in function.definitions().keys():
             self.assertEqual(get_function.definition(dialect), function.definition(dialect))
 
