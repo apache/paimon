@@ -137,6 +137,31 @@ public class DataEvolutionDeleteSqlITCase extends CatalogITCaseBase {
     }
 
     @Test
+    public void testDeleteFromEmptySnapshotAfterTruncateAndPartitionDrop() throws Exception {
+        createTable();
+        sql("INSERT INTO T VALUES (1, 'one', 'A')");
+        sql("DELETE FROM T");
+
+        FileStoreTable table = paimonTable("T");
+        assertThat(table.latestSnapshot()).isPresent();
+        assertThat(plannedFiles(table)).isEmpty();
+        long truncatedSnapshotId = table.latestSnapshot().get().id();
+
+        sql("DELETE FROM T WHERE id = 1");
+        assertThat(sql("SELECT * FROM T")).isEmpty();
+        assertThat(table.latestSnapshot().get().id()).isEqualTo(truncatedSnapshotId);
+
+        sql("INSERT INTO T VALUES (2, 'two', 'A')");
+        sql("DELETE FROM T WHERE dt = 'A'");
+        assertThat(plannedFiles(table)).isEmpty();
+        long droppedPartitionSnapshotId = table.latestSnapshot().get().id();
+
+        sql("DELETE FROM T WHERE id = 2");
+        assertThat(sql("SELECT * FROM T")).isEmpty();
+        assertThat(table.latestSnapshot().get().id()).isEqualTo(droppedPartitionSnapshotId);
+    }
+
+    @Test
     public void testDeleteRequiresDeletionVectors() {
         createTable();
         sql("ALTER TABLE T RESET ('deletion-vectors.enabled')");
