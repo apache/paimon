@@ -298,6 +298,51 @@ class CompositeBTreeTableTest extends DataEvolutionTestBase {
     }
 
     @Test
+    void testFastKeepsOverBudgetBitmapShardsAfterMetadataPruning() throws Exception {
+        createTableDefault();
+        FileStoreTable table =
+                table().copy(Collections.singletonMap("source.split.target-size", "1 b"));
+        for (int i = 0; i < 6; i += 2) {
+            append(table, i, i + 2);
+        }
+        List<CommitMessage> messages = new ArrayList<>();
+        for (Split split : table.newScan().plan().splits()) {
+            messages.addAll(
+                    SortedGlobalIndexTestUtils.buildIndex(
+                            table,
+                            "bitmap",
+                            "f0",
+                            (DataSplit) split,
+                            table.latestSnapshot().get().id()));
+        }
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(messages);
+        }
+        List<IndexFileMeta> shards =
+                table.store().newIndexFileHandler().scanEntries().stream()
+                        .map(IndexManifestEntry::indexFile)
+                        .collect(Collectors.toList());
+        assertThat(shards).hasSize(3);
+        long budget = shards.stream().mapToLong(IndexFileMeta::fileSize).max().getAsLong();
+        build(table, "f1", "f0");
+        append(table, 6, 8);
+
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate missing = b.equal(1, BinaryString.fromString("missing"));
+        // Metadata proves [0, 1] empty. Only [2, 5] needs a residual scan, not the unindexed tail.
+        Predicate filter = PredicateBuilder.or(missing, b.greaterOrEqual(0, 2));
+        FileStoreTable budgeted =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size", budget + " b"));
+        for (boolean inReader : Arrays.asList(false, true)) {
+            assertThat(read(configured(budgeted, "fast", inReader), filter))
+                    .as("inReader=%s", inReader)
+                    .containsExactlyInAnyOrder("p2", "p3", "p4", "p5");
+        }
+    }
+
+    @Test
     void testOneOverBudgetShardFallsBackForTheWholeDefinition() throws Exception {
         createTableDefault();
         FileStoreTable table = table();

@@ -102,6 +102,10 @@ class SortedFileIndexPlanner extends SortedFileMetaSelector {
 
     Optional<List<GlobalIndexIOMeta>> selectContainsFiles(
             FieldRef fieldRef, List<Object> literals, Predicate<GlobalIndexIOMeta> inScope) {
+        // Like visitContains, a null literal rules out the entire conjunction without a scan.
+        if (literals.contains(null)) {
+            return Optional.of(Collections.emptyList());
+        }
         if (literals.isEmpty()
                 || !literals.stream().allMatch(literal -> isString(fieldRef, literal))) {
             return Optional.empty();

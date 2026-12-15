@@ -61,8 +61,10 @@ public class RoaringNavigableMap64Test {
         assertThat(boundary).containsExactly(Long.MAX_VALUE - 1, Long.MAX_VALUE);
     }
 
-    @Test
-    void testOrWithOffsetDoesNotUseRepeatedSelectOnSparseTail() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"100000,100000,16", "60000,100000,256", "60000,100000000,256"})
+    void testOrWithOffsetBoundsSelectsInSparseRegions(
+            int sparseEnd, int endExclusive, int selectLimit) throws Exception {
         AtomicInteger selects = new AtomicInteger();
         Roaring64NavigableMap source =
                 new Roaring64NavigableMap() {
@@ -76,16 +78,20 @@ public class RoaringNavigableMap64Test {
         RoaringNavigableMap64 expected = new RoaringNavigableMap64();
         long offset = 100_000;
         expected.addRange(new Range(offset, offset + 4_999));
-        for (long rowId = 5_001; rowId < 100_000; rowId += 2) {
+        for (long rowId = 5_001; rowId < sparseEnd; rowId += 2) {
             source.add(rowId);
             expected.add(rowId + offset);
+        }
+        if (sparseEnd < endExclusive) {
+            // A dense suffix makes the initial middle and tail samples miss the sparse region.
+            source.addRange(sparseEnd, endExclusive);
+            expected.addRange(new Range(offset + sparseEnd, offset + endExclusive - 1));
         }
 
         RoaringNavigableMap64 shifted = new RoaringNavigableMap64();
         shifted.orWithOffset(wrap(source), offset);
         assertThat(shifted).isEqualTo(expected);
-        // The initial density sample may call select, but visiting the sparse tail must not.
-        assertThat(selects.get()).isLessThan(16);
+        assertThat(selects.get()).isLessThan(selectLimit);
     }
 
     @Test

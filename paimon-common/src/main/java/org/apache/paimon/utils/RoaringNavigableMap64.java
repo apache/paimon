@@ -50,6 +50,8 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
 
     private static final int RANGE_LIST_SELECT_SAMPLE_SIZE = 64;
 
+    private static final int MAX_CONSECUTIVE_SHORT_RUNS = 8;
+
     private static final long ROARING_CONTAINER_SPAN = 1L << 16;
 
     private static final long SCOPE_BATCH_SPAN = 256 * ROARING_CONTAINER_SPAN;
@@ -723,11 +725,25 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
             long rangeStartIndex, long endIndex, long lastRow, RangeVisitor visitor) {
         boolean wideBitmap =
                 lastRow >= 0 && lastRow - roaring64NavigableMap.first() >= SCOPE_BATCH_SPAN;
+        int shortRuns = 0;
         while (rangeStartIndex < endIndex) {
             if (!visitor.canStartRange()) {
                 return false;
             }
             long rangeStart = roaring64NavigableMap.select(rangeStartIndex);
+            // The initial density sample can miss a fragmented middle. For a full traversal,
+            // iterate the remaining rows in bounded windows without replaying the dense prefix.
+            if (lastRow < 0 && shortRuns == MAX_CONSECUTIVE_SHORT_RUNS && rangeStart >= 0) {
+                long end = last();
+                if (end >= rangeStart) {
+                    Range remaining = new Range(rangeStart, end);
+                    return canClipScope(remaining)
+                            ? intersectScope(remaining)
+                                    .visitRangesByIterator(
+                                            endIndex - rangeStartIndex, true, visitor)
+                            : visitWideScope(remaining, visitor);
+                }
+            }
             if (wideBitmap) {
                 long end = batchWindowEnd(rangeStartIndex, endIndex, rangeStart, lastRow);
                 if (end >= rangeStart) {
@@ -742,6 +758,7 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
             long rangeEndIndex = findRangeEndIndex(rangeStartIndex, endIndex, rangeStart);
             long rangeOffset = rangeEndIndex - rangeStartIndex;
             visitor.visit(rangeStart, rangeStart + rangeOffset);
+            shortRuns = rangeOffset < RANGE_LIST_SELECT_SAMPLE_SIZE ? shortRuns + 1 : 0;
             rangeStartIndex = rangeEndIndex + 1;
         }
 

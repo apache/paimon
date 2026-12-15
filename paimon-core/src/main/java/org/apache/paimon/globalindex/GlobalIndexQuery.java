@@ -90,6 +90,12 @@ class GlobalIndexQuery {
     private static final int AND = 1;
     private static final int OR = 2;
 
+    private enum EvaluationMode {
+        STRICT,
+        WITH_COVERAGE,
+        FAST_BATCH
+    }
+
     /** A leaf, paired range or composite lookup; null for an AND/OR node. */
     @Nullable private final Predicate predicate;
 
@@ -614,9 +620,18 @@ class GlobalIndexQuery {
             throws IOException {
         ExecutorService executor =
                 GlobalIndexReadThreadPool.getExecutorService(options.get(GLOBAL_INDEX_THREAD_NUM));
-        return evaluateWithExecutor(fileIO, options, ranges, executor, false, null, null)
+        return evaluateWithExecutor(
+                        fileIO, options, ranges, executor, EvaluationMode.STRICT, null, null)
                 .get()
                 .result();
+    }
+
+    Optional<Evaluation> evaluateFastBatch(
+            FileIO fileIO, Options options, @Nullable GlobalIndexCache cache) throws IOException {
+        ExecutorService executor =
+                GlobalIndexReadThreadPool.getExecutorService(options.get(GLOBAL_INDEX_THREAD_NUM));
+        return evaluateWithExecutor(
+                fileIO, options, indexedRanges(), executor, EvaluationMode.FAST_BATCH, null, cache);
     }
 
     /** Retain candidates wherever a child predicate cannot be evaluated by an index. */
@@ -695,7 +710,14 @@ class GlobalIndexQuery {
             throws IOException {
         ExecutorService executor =
                 GlobalIndexReadThreadPool.getExecutorService(options.get(GLOBAL_INDEX_THREAD_NUM));
-        return evaluateWithExecutor(fileIO, options, ranges, executor, true, eligibleRows, cache);
+        return evaluateWithExecutor(
+                fileIO,
+                options,
+                ranges,
+                executor,
+                EvaluationMode.WITH_COVERAGE,
+                eligibleRows,
+                cache);
     }
 
     private Optional<Evaluation> evaluateWithExecutor(
@@ -703,7 +725,7 @@ class GlobalIndexQuery {
             Options options,
             List<Range> ranges,
             ExecutorService executor,
-            boolean allowUnsupported,
+            EvaluationMode mode,
             @Nullable RoaringNavigableMap64 eligibleRows,
             @Nullable GlobalIndexCache cache)
             throws IOException {
@@ -716,13 +738,7 @@ class GlobalIndexQuery {
             for (GlobalIndexQuery child : children) {
                 Optional<Evaluation> evaluation =
                         child.evaluateWithExecutor(
-                                fileIO,
-                                options,
-                                ranges,
-                                executor,
-                                allowUnsupported,
-                                eligibleRows,
-                                cache);
+                                fileIO, options, ranges, executor, mode, eligibleRows, cache);
                 if (!evaluation.isPresent()) {
                     if (union) {
                         return Optional.empty();
@@ -770,6 +786,7 @@ class GlobalIndexQuery {
         boolean evaluated = false;
         boolean declined = false;
         boolean bitmapBudgetDeclined = false;
+        RoaringNavigableMap64 skippedRows = null;
         boolean complete = this.complete;
         for (IndexGroup group : groups) {
             GlobalIndexResult splitRows = localSplitRows(ranges, group.range);
@@ -793,10 +810,16 @@ class GlobalIndexQuery {
                 continue;
             }
             if (bitmapBudgetExceeded && BitmapGlobalIndexerFactory.IDENTIFIER.equals(group.type)) {
-                if (!allowUnsupported) {
+                if (mode == EvaluationMode.STRICT) {
                     throw new IOException("Bitmap dictionary scan budget exceeded: " + predicate);
                 }
                 bitmapBudgetDeclined = true;
+                if (mode == EvaluationMode.FAST_BATCH) {
+                    if (skippedRows == null) {
+                        skippedRows = new RoaringNavigableMap64();
+                    }
+                    skippedRows.addRange(group.range);
+                }
                 continue;
             }
             Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>> query =
@@ -827,7 +850,7 @@ class GlobalIndexQuery {
                     }
                 }
                 if (!matches.isPresent()) {
-                    if (allowUnsupported) {
+                    if (mode != EvaluationMode.STRICT) {
                         declined = true;
                         continue;
                     }
@@ -849,6 +872,15 @@ class GlobalIndexQuery {
                 Range.and(
                         Range.sortAndMergeOverlap(coverage, true),
                         Range.sortAndMergeOverlap(ranges, true));
+        if (skippedRows != null) {
+            // Keep only budget-declined rows not decided by another index. Restore them before
+            // combining children so an AND sibling can still prune these residual candidates.
+            skippedRows.andNot(GlobalIndexResult.fromRanges(evaluatedCoverage).results());
+            if (!skippedRows.isEmpty()) {
+                result.or(skippedRows);
+                complete = false;
+            }
+        }
         // An alternative can replace an over-budget Bitmap only if it evaluated every live row
         // requested by the ranked lookup. Otherwise the caller must use its normal fallback.
         if (eligibleRows != null
@@ -858,7 +890,7 @@ class GlobalIndexQuery {
                                 && !coversRows(evaluatedCoverage, eligibleRows)))) {
             return Optional.empty();
         }
-        return evaluated || (!declined && !bitmapBudgetDeclined)
+        return evaluated || skippedRows != null || (!declined && !bitmapBudgetDeclined)
                 ? Optional.of(
                         new Evaluation(
                                 GlobalIndexResult.create(result),

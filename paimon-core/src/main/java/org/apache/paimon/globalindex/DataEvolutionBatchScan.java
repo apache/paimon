@@ -677,7 +677,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
         try (DataEvolutionGlobalIndexScanner scanner = optionalScanner.get()) {
             long lookupStart = System.nanoTime();
             Optional<GlobalIndexEvaluator.Evaluation> result =
-                    scanner.scanWithCoverage(globalIndexFilter);
+                    scanner.scanForBatch(globalIndexFilter);
             long lookupDuration = System.nanoTime() - lookupStart;
             if (result.isPresent()) {
                 long coverageStart = System.nanoTime();

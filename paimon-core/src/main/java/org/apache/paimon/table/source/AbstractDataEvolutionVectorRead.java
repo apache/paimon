@@ -55,6 +55,7 @@ import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.source.DataEvolutionVectorScan.ScalarFilterScope;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
@@ -349,18 +350,9 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             return null;
         }
 
-        Set<IndexFileMeta> scalarIndexFiles =
-                new TreeSet<>(Comparator.comparing(IndexFileMeta::fileName));
-        RoaringNavigableMap64 splitRows = new RoaringNavigableMap64();
-        for (IndexVectorSearchSplit split : splits) {
-            scalarIndexFiles.addAll(split.scalarIndexFiles());
-            splitRows.addRange(new Range(split.rowRangeStart(), split.rowRangeEnd()));
-        }
-        if (liveRows != null) {
-            splitRows.and(liveRows);
-        }
-        if (splitRows.isEmpty()) {
-            return splitRows;
+        ScalarFilterScope scope = new ScalarFilterScope(splits, liveRows);
+        if (scope.rows.isEmpty()) {
+            return scope.rows;
         }
 
         DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(table);
@@ -369,7 +361,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                         table,
                         planSnapshot,
                         partitionFilter,
-                        scalarIndexFiles,
+                        scope.files,
                         scalarPrefilterMode,
                         schema);
         if (!optionalScanner.isPresent()) {
@@ -378,20 +370,20 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
 
         try (DataEvolutionGlobalIndexScanner scanner = optionalScanner.get()) {
             Optional<GlobalIndexEvaluator.Evaluation> evaluation =
-                    scanner.scanWithCoverage(filter, splitRows);
+                    scanner.scanWithCoverage(filter, scope.rows);
             if (!evaluation.isPresent()) {
                 return null;
             }
             RoaringNavigableMap64 matched = evaluation.get().result().results();
             if (FilteredRowIdReader.isExact(
-                    table.rowType(), filter, evaluation.get(), scalarIndexFiles, schema)) {
+                    table.rowType(), filter, evaluation.get(), scope.files, schema)) {
                 return matched;
             }
             if (!FilteredRowIdReader.shouldRefine(table, filter)) {
                 FilteredRowIdReader.warnCandidatesExcluded(LOG, table, filter);
                 return new RoaringNavigableMap64();
             }
-            RoaringNavigableMap64 candidates = RoaringNavigableMap64.and(matched, splitRows);
+            RoaringNavigableMap64 candidates = RoaringNavigableMap64.and(matched, scope.rows);
             return new FilteredRowIdReader(table, planSnapshot, partitionFilter, filter)
                     .matchingRowIds(candidates);
         } catch (IOException e) {

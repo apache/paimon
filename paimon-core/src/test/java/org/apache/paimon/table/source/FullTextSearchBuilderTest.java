@@ -196,6 +196,53 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         assertThat(result.results()).containsExactly(1L, 2L, 3L, 4L, 5L);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFastBitmapRetryRequiresCoverageOnlyWithinIndexedRows(boolean gap) throws Exception {
+        FileStoreTable table = createTable("fast_bitmap_retry", "fast", false);
+        String[] documents = {
+            "paimon lake", "paimon lake", "paimon lake", "paimon lake", "paimon lake", "paimon lake"
+        };
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        if (gap) {
+            buildAndCommitIdBTreeIndexRange(table, new Range(0, 1));
+            buildAndCommitIdBTreeIndexRange(table, new Range(3, 3));
+        } else {
+            buildAndCommitIdBTreeIndex(table, 4);
+        }
+        long first = buildAndCommitIdIndexRange(table, "bitmap", new Range(0, 1));
+        long second = buildAndCommitIdIndexRange(table, "bitmap", new Range(2, 3));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate filter = builder.greaterOrEqual(0, 1);
+        FileStoreTable withinBudget =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size", (first + second) + " b"));
+        assertThat(searchWithFilter(withinBudget, filter, 6).results()).containsExactly(1L, 2L, 3L);
+
+        FileStoreTable overBudget =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size",
+                                Math.max(first, second) + " b"));
+        if (gap) {
+            // Row 2 is indexed by Bitmap. A retry missing it cannot replace the declined lookup.
+            assertThat(searchWithFilter(overBudget, filter, 6).results()).isEmpty();
+        } else {
+            // Rows 4 and 5 are outside both scalar indexes and must not veto the retry.
+            assertThat(searchWithFilter(overBudget, filter, 6).results())
+                    .containsExactly(1L, 2L, 3L);
+            assertThat(
+                            searchWithFilter(
+                                            overBudget,
+                                            PredicateBuilder.and(filter, builder.notEqual(0, 2)),
+                                            6)
+                                    .results())
+                    .containsExactly(1L, 3L);
+        }
+    }
+
     @Test
     void testOverBudgetBitmapRetriesPartialRankedFilter() throws Exception {
         createTableDefault();
@@ -1148,6 +1195,30 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                         builder.contains(1, BinaryString.fromString("zet")),
                         builder.contains(1, null));
         assertThat(searchWithFilter(table, withNull, 1).results()).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full"})
+    void testNullBitmapContainsDoesNotInvalidateOtherOrBranch(String mode) throws Exception {
+        FileStoreTable table = createTable("null_bitmap_contains", mode, false);
+        String[] documents = {"paimon alpha", "paimon zeta"};
+        writeDocuments(table, documents);
+        buildAndCommitIndex(table, documents);
+        buildAndCommitTextColumnIndex(table, documents, BitmapGlobalIndexerFactory.IDENTIFIER);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate alpha = builder.equal(1, BinaryString.fromString(documents[0]));
+        Predicate zeta = builder.equal(1, BinaryString.fromString(documents[1]));
+        Predicate impossible = PredicateBuilder.and(zeta, builder.contains(1, null));
+        assertThat(searchWithFilter(table, PredicateBuilder.or(impossible, alpha), 2).results())
+                .containsExactly(0L);
+        FileStoreTable disabled =
+                table.copy(Collections.singletonMap("bitmap-index.fallback-scan-max-size", "0 b"));
+        Predicate grouped =
+                PredicateBuilder.and(
+                        builder.contains(1, BinaryString.fromString("zeta")),
+                        builder.contains(1, null));
+        assertThat(searchWithFilter(disabled, PredicateBuilder.or(alpha, grouped), 2).results())
+                .containsExactly(0L);
     }
 
     @Test

@@ -82,6 +82,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     private final GlobalIndexEvaluator globalIndexEvaluator;
     private final IndexPathFactory indexPathFactory;
     private final DataEvolutionGlobalIndexCoverage coverage;
+    private final GlobalIndexSearchMode searchMode;
     private final FileStoreTable table;
     private final List<IndexFileMeta> indexFiles;
     private final Map<Integer, List<IndexMetaFileGroup>> indexGroupsByField;
@@ -96,6 +97,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             Collection<IndexFileMeta> indexFiles,
             DataEvolutionIndexSchema schema) {
         this.table = table;
+        this.searchMode = searchMode;
         this.indexFiles = new ArrayList<>(indexFiles);
         this.fileIO = table.fileIO();
         this.options = table.coreOptions().toConfiguration();
@@ -436,6 +438,15 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
 
     public Optional<GlobalIndexEvaluator.Evaluation> scanWithCoverage(
             Predicate predicate, @Nullable RoaringNavigableMap64 eligibleRows) {
+        return scanWithCoverage(predicate, eligibleRows, false);
+    }
+
+    Optional<GlobalIndexEvaluator.Evaluation> scanForBatch(Predicate predicate) {
+        return scanWithCoverage(predicate, null, searchMode == GlobalIndexSearchMode.FAST);
+    }
+
+    private Optional<GlobalIndexEvaluator.Evaluation> scanWithCoverage(
+            Predicate predicate, @Nullable RoaringNavigableMap64 eligibleRows, boolean fastBatch) {
         GlobalIndexQuery query =
                 predicate == null
                                 || indexFiles.stream()
@@ -445,7 +456,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         : GlobalIndexQuery.create(
                                 rowType, predicate, indexFiles, indexPathFactory, options);
         if (query != null && query.hasCompositeQuery()) {
-            return evaluateQuery(query, eligibleRows);
+            return evaluateQuery(query, eligibleRows, fastBatch);
         }
         if (eligibleRows == null) {
             return globalIndexEvaluator.evaluateWithContributingFields(predicate);
@@ -458,14 +469,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             return evaluation;
         }
         // An AND can still supply candidates when a Bitmap reader declined one conjunct.
-        // The retry must cover the entire ranking scope, including the other conjuncts.
+        // Preserve those candidates unless the retry evaluates every conjunct in scope.
         Optional<GlobalIndexEvaluator.Evaluation> alternative =
-                bitmapBudgetFallback(predicate)
-                        .flatMap(queryPlan -> evaluateQuery(queryPlan, eligibleRows))
-                        .filter(
-                                result ->
-                                        GlobalIndexQuery.coversRows(
-                                                result.coveredRanges(), eligibleRows));
+                bitmapBudgetFallback(predicate, eligibleRows)
+                        .flatMap(plan -> evaluateBitmapAlternative(plan, eligibleRows));
         return !evaluation.isPresent()
                         || alternative
                                 .map(GlobalIndexEvaluator.Evaluation::allPredicatesEvaluated)
@@ -474,7 +481,29 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                 : evaluation;
     }
 
+    private Optional<GlobalIndexEvaluator.Evaluation> evaluateBitmapAlternative(
+            GlobalIndexQuery plan, RoaringNavigableMap64 eligibleRows) {
+        // FAST does not request a data scan for unindexed rows, so eligibleRows can include
+        // rows outside every scalar index. Use the original paths' union, before any refusal.
+        RoaringNavigableMap64 requiredRows;
+        if (searchMode == GlobalIndexSearchMode.FAST) {
+            requiredRows = GlobalIndexResult.fromRanges(plan.indexedRanges()).results();
+            requiredRows.and(eligibleRows);
+        } else {
+            requiredRows = eligibleRows;
+        }
+        return evaluateQuery(plan, requiredRows, false)
+                .filter(
+                        result ->
+                                GlobalIndexQuery.coversRows(result.coveredRanges(), requiredRows));
+    }
+
     Optional<GlobalIndexQuery> bitmapBudgetFallback(Predicate predicate) {
+        return bitmapBudgetFallback(predicate, null);
+    }
+
+    private Optional<GlobalIndexQuery> bitmapBudgetFallback(
+            Predicate predicate, @Nullable RoaringNavigableMap64 eligibleRows) {
         if (predicate == null
                 || indexFiles.stream()
                         .noneMatch(
@@ -483,15 +512,37 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                                                 file.indexType()))) {
             return Optional.empty();
         }
+        // Budget the same shards as the first lookup, including when a whole shard was deleted.
+        List<IndexFileMeta> files =
+                eligibleRows == null
+                        ? indexFiles
+                        : indexFiles.stream()
+                                .filter(
+                                        file ->
+                                                inScope(
+                                                        file.globalIndexMeta().rowRange(),
+                                                        eligibleRows))
+                                .collect(Collectors.toList());
         return Optional.ofNullable(
                         GlobalIndexQuery.create(
-                                rowType, predicate, indexFiles, indexPathFactory, options))
+                                rowType, predicate, files, indexPathFactory, options))
                 .filter(GlobalIndexQuery::hasBitmapBudgetFallback);
     }
 
+    private static boolean inScope(Range range, @Nullable RoaringNavigableMap64 eligibleRows) {
+        return eligibleRows == null
+                || eligibleRows.contains(range.to)
+                || eligibleRows.intersects(range.from, range.to);
+    }
+
     private Optional<GlobalIndexEvaluator.Evaluation> evaluateQuery(
-            GlobalIndexQuery query, @Nullable RoaringNavigableMap64 eligibleRows) {
+            GlobalIndexQuery query,
+            @Nullable RoaringNavigableMap64 eligibleRows,
+            boolean fastBatch) {
         try {
+            if (fastBatch && query.hasBitmapBudgetFallback()) {
+                return query.evaluateFastBatch(fileIO, options, table.globalIndexCache());
+            }
             return query.evaluateWithCoverage(
                     fileIO,
                     options,
@@ -606,12 +657,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             String indexType = entry.getKey();
             List<Map.Entry<Range, List<IndexFileMeta>>> metas =
                     entry.getValue().entrySet().stream()
-                            .filter(
-                                    meta ->
-                                            eligibleRows == null
-                                                    || eligibleRows.contains(meta.getKey().to)
-                                                    || eligibleRows.intersects(
-                                                            meta.getKey().from, meta.getKey().to))
+                            .filter(meta -> inScope(meta.getKey(), eligibleRows))
                             .collect(Collectors.toList());
             if (metas.isEmpty()) {
                 continue;
