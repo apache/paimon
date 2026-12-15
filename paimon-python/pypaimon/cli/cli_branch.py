@@ -42,9 +42,10 @@ def _open_catalog(args):
     from pypaimon.cli.cli import create_catalog, load_catalog_config
     from pypaimon.cli.cli_table import _parse_table_identifier
 
-    identifier = _parse_table_identifier(args.table)
     try:
-        catalog = create_catalog(load_catalog_config(args.config))
+        config = load_catalog_config(args.config)
+        identifier = _parse_table_identifier(args.table, config=config)
+        catalog = create_catalog(config)
     except Exception as e:
         print("Error: {}".format(e), file=sys.stderr)
         sys.exit(1)

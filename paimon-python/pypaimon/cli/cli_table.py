@@ -30,24 +30,26 @@ from datetime import datetime, timedelta, timezone
 from pypaimon.common.json_util import JSON
 
 
-def _parse_table_identifier(table_identifier: str, label: str = 'table identifier') -> str:
+def _parse_table_identifier(table_identifier: str, label: str = 'table identifier', *, config=None) -> str:
     """Validate a ``database.table`` identifier, including decoded components."""
     from pypaimon.common.identifier import Identifier
 
-    if '`' in table_identifier:
+    nested = config is not None and config.get('metastore') == 'rest'
+    if nested or '`' in table_identifier:
         is_well_formed = not table_identifier.endswith('.')
     else:
         is_well_formed = len(table_identifier.split('.')) == 2
 
     if is_well_formed:
         try:
-            identifier = Identifier.from_string(table_identifier)
+            identifier = Identifier.from_string(table_identifier, multi_level_namespace=nested)
             table_name = identifier.get_table_name()
             branch_name = identifier.get_branch_name()
             system_table_name = identifier.get_system_table_name()
             if (
                 identifier.database
                 and identifier.database.strip()
+                and (not nested or all(part.strip() for part in identifier.database.split(".")))
                 and identifier.object
                 and identifier.object.strip()
                 and table_name
@@ -83,7 +85,7 @@ def cmd_table_read(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = _parse_table_identifier(args.table)
+    table_identifier = _parse_table_identifier(args.table, config=config)
     
     # Get table
     snapshot_id = args.snapshot_id
@@ -221,7 +223,7 @@ def cmd_table_explain(args):
     config = load_catalog_config(args.config)
     catalog = create_catalog(config)
 
-    table_identifier = _parse_table_identifier(args.table)
+    table_identifier = _parse_table_identifier(args.table, config=config)
     snapshot_id = args.snapshot_id
     target = f"table '{table_identifier}'"
     try:
@@ -315,7 +317,7 @@ def cmd_table_full_text_search(args):
     config = load_catalog_config(config_path)
     catalog = create_catalog(config)
 
-    table_identifier = _parse_table_identifier(args.table)
+    table_identifier = _parse_table_identifier(args.table, config=config)
 
     try:
         table = catalog.get_table(table_identifier)
@@ -892,7 +894,7 @@ def cmd_table_rollback(args):
     config = load_catalog_config(args.config)
     catalog = create_catalog(config)
 
-    table_identifier = _parse_table_identifier(args.table)
+    table_identifier = _parse_table_identifier(args.table, config=config)
     try:
         table = catalog.get_table(table_identifier)
     except Exception as e:
@@ -942,7 +944,7 @@ def cmd_table_create(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = _parse_table_identifier(args.table)
+    table_identifier = _parse_table_identifier(args.table, config=config)
     
     # Load schema from JSON file
     schema_file = args.schema
@@ -997,7 +999,7 @@ def cmd_table_import(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = _parse_table_identifier(args.table)
+    table_identifier = _parse_table_identifier(args.table, config=config)
     
     # Get table
     try:
@@ -1089,7 +1091,7 @@ def cmd_table_drop(args):
     catalog = create_catalog(config)
     
     # Parse table identifier
-    table_identifier = _parse_table_identifier(args.table)
+    table_identifier = _parse_table_identifier(args.table, config=config)
     
     # Drop table
     try:
@@ -1121,8 +1123,8 @@ def cmd_table_rename(args):
     source_table = args.table
     target_table = args.target
 
-    _parse_table_identifier(source_table, label='source table identifier')
-    _parse_table_identifier(target_table, label='target table identifier')
+    _parse_table_identifier(source_table, label='source table identifier', config=config)
+    _parse_table_identifier(target_table, label='target table identifier', config=config)
 
     try:
         catalog.rename_table(source_table, target_table)
@@ -1156,7 +1158,7 @@ def cmd_table_alter(args):
     catalog = create_catalog(config)
 
     # Parse table identifier
-    table_identifier = _parse_table_identifier(args.table)
+    table_identifier = _parse_table_identifier(args.table, config=config)
 
     # Build schema change based on alter subcommand
     alter_command = args.alter_command
@@ -1235,7 +1237,7 @@ def cmd_table_list_partitions(args):
     catalog = create_catalog(config)
 
     # Parse table identifier
-    table_identifier = _parse_table_identifier(args.table)
+    table_identifier = _parse_table_identifier(args.table, config=config)
 
     # List partitions with pagination
     pattern = getattr(args, 'pattern', None)
@@ -1299,7 +1301,7 @@ def cmd_table_drop_partition(args):
     catalog = create_catalog(config)
 
     # Parse table identifier
-    table_identifier = _parse_table_identifier(args.table)
+    table_identifier = _parse_table_identifier(args.table, config=config)
 
     # Parse partition specs
     partition_strings = args.partition
@@ -1340,14 +1342,10 @@ def _open_schema_table(args):
     """Load a file-store table for the schema inspection commands."""
     from pypaimon.cli.cli import load_catalog_config, create_catalog
     
-    # Parse table identifier
-    table_identifier = _parse_table_identifier(args.table)
-    
     try:
-        # Load catalog configuration
-        config_path = args.config
-        config = load_catalog_config(config_path)
-        
+        config = load_catalog_config(args.config)
+        table_identifier = _parse_table_identifier(args.table, config=config)
+
         # Create catalog
         catalog = create_catalog(config)
         
@@ -1355,7 +1353,7 @@ def _open_schema_table(args):
         table = catalog.get_table(table_identifier)
         return table
     except Exception as e:
-        print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
+        print(f"Error: Failed to get table '{args.table}': {e}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -1409,13 +1407,10 @@ def _open_snapshot_manager(args):
     from pypaimon.cli.cli import load_catalog_config, create_catalog
     from pypaimon.table.file_store_table import FileStoreTable
     
-    # Parse table identifier
-    table_identifier = _parse_table_identifier(args.table)
-    
     try:
-        # Load catalog configuration
         config = load_catalog_config(args.config)
-        
+        table_identifier = _parse_table_identifier(args.table, config=config)
+
         # Create catalog
         catalog = create_catalog(config)
         
@@ -1428,7 +1423,7 @@ def _open_snapshot_manager(args):
                              'expected a FileStoreTable.')
         return table.snapshot_manager()
     except Exception as e:
-        print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
+        print(f"Error: Failed to get table '{args.table}': {e}", file=sys.stderr)
         sys.exit(1)
 
 

@@ -193,6 +193,16 @@ tables = catalog.list_tables('sales.cn')
 This also applies to `create_table`, `drop_table`, and both names in `rename_table`.
 `list_databases()` returns the full names of stored databases.
 
+With a REST catalog configured, the table, branch and tag CLI commands accept
+the same names. For example, use `paimon table get sales.cn.orders`.
+
+Daft lists each namespace component separately. All table operations use
+the full namespace relative to the catalog. In a catalog named `paimon`,
+`daft.catalog.Identifier("paimon", "sales", "orders")` targets the table
+`orders` in `paimon.sales`. If that database is absent, `has_table` returns
+`False` and an overwrite fails even if `sales.orders` exists. Use
+`daft.catalog.Identifier("sales", "cn.orders")` for a table with a literal dot.
+
 A multimodal connection with `database="sales.cn"` creates the database when
 needed and keeps LeRobot frames, episodes and datasets in that database.
 Pass the literal database name to `database`, without SQL quoting. For example,

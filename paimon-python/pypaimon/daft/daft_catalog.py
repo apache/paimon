@@ -27,6 +27,8 @@ from pypaimon.catalog.catalog_exception import (
     DatabaseNotExistException,
     TableNotExistException,
 )
+from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.common.identifier import Identifier as TableIdentifier
 from pypaimon.table.table import Table as InnerTable
 
 from daft.catalog import Catalog, Function, Identifier, NotFoundError, Properties, Schema, Table
@@ -64,6 +66,26 @@ class PaimonCatalog(Catalog):
     def name(self) -> str:
         return self._name
 
+    def _database_name(self, ident: Identifier) -> str:
+        if isinstance(self._inner, RESTCatalog) and isinstance(ident, Identifier):
+            return ".".join(ident)
+        return _to_paimon_ident(ident)
+
+    def _table_identifier(self, ident: Identifier) -> TableIdentifier | str | None:
+        if isinstance(self._inner, RESTCatalog) and isinstance(ident, Identifier):
+            parts = tuple(ident)
+            if len(parts) < 2:
+                return None
+            # Daft also uses get_table for writes. All operations are catalog-relative,
+            # even if the first namespace component matches the catalog name.
+            return TableIdentifier(".".join(parts[:-1]), parts[-1])
+        return _to_paimon_table_ident(ident)
+
+    def _namespace_identifier(self, database: str) -> Identifier:
+        if isinstance(self._inner, RESTCatalog):
+            return Identifier(*database.split("."))
+        return Identifier(database)
+
     ###
     # create_*
     ###
@@ -72,7 +94,7 @@ class PaimonCatalog(Catalog):
         raise NotImplementedError("Paimon does not support function registration.")
 
     def _create_namespace(self, ident: Identifier) -> None:
-        db_name = _to_paimon_ident(ident)
+        db_name = self._database_name(ident)
         self._inner.create_database(db_name, ignore_if_exists=False)
 
     def _create_table(
@@ -96,7 +118,9 @@ class PaimonCatalog(Catalog):
             options=options,
         )
 
-        paimon_ident = _to_paimon_ident(ident)
+        paimon_ident = self._table_identifier(ident)
+        if paimon_ident is None:
+            raise ValueError(f"Expected a database and table name, got {ident}")
         self._inner.create_table(paimon_ident, paimon_schema, ignore_if_exists=False)
 
         inner_table = self._inner.get_table(paimon_ident)
@@ -107,14 +131,14 @@ class PaimonCatalog(Catalog):
     ###
 
     def _drop_namespace(self, ident: Identifier) -> None:
-        db_name = _to_paimon_ident(ident)
+        db_name = self._database_name(ident)
         try:
             self._inner.drop_database(db_name, ignore_if_not_exists=False)
         except DatabaseNotExistException as ex:
             raise NotFoundError(f"Namespace '{db_name}' not found.") from ex
 
     def _drop_table(self, ident: Identifier) -> None:
-        paimon_ident = _to_paimon_table_ident(ident)
+        paimon_ident = self._table_identifier(ident)
         if paimon_ident is None:
             raise NotFoundError(f"Table '{ident}' not found.")
         try:
@@ -127,7 +151,7 @@ class PaimonCatalog(Catalog):
     ###
 
     def _has_namespace(self, ident: Identifier) -> bool:
-        db_name = _to_paimon_ident(ident)
+        db_name = self._database_name(ident)
         try:
             self._inner.get_database(db_name)
             return True
@@ -135,7 +159,7 @@ class PaimonCatalog(Catalog):
             return False
 
     def _has_table(self, ident: Identifier) -> bool:
-        paimon_ident = _to_paimon_table_ident(ident)
+        paimon_ident = self._table_identifier(ident)
         if paimon_ident is None:
             return False
         try:
@@ -152,13 +176,13 @@ class PaimonCatalog(Catalog):
         raise NotFoundError(f"Function '{ident}' not found in catalog '{self.name}'")
 
     def _get_table(self, ident: Identifier) -> PaimonTable:
-        paimon_ident = _to_paimon_table_ident(ident)
+        paimon_ident = self._table_identifier(ident)
         if paimon_ident is None:
             raise NotFoundError(f"Table '{ident}' not found.")
         try:
             inner = self._inner.get_table(paimon_ident)
             return PaimonTable(inner, catalog_options=self._catalog_options)
-        except TableNotExistException as ex:
+        except (TableNotExistException, DatabaseNotExistException) as ex:
             raise NotFoundError() from ex
 
     ###
@@ -167,13 +191,13 @@ class PaimonCatalog(Catalog):
 
     def _list_namespaces(self, pattern: str | None = None) -> list[Identifier]:
         databases: list[str] = self._inner.list_databases()
-        return [Identifier(db) for db in databases if pattern is None or db.startswith(pattern)]
+        return [self._namespace_identifier(db) for db in databases if pattern is None or db.startswith(pattern)]
 
     def _list_tables(self, pattern: str | None = None) -> list[Identifier]:
         result = []
         for db in self._inner.list_databases():
             for table_name in self._inner.list_tables(db):
-                ident = Identifier(db, table_name)
+                ident = Identifier(*self._namespace_identifier(db), table_name)
                 if pattern is None or str(ident).startswith(pattern):
                     result.append(ident)
         return result

@@ -64,6 +64,24 @@ class RESTCatalogTest(RESTBaseTest):
         for name in (identifier, identifier.quoted_name(), "sales.`region$branch_uk`.orders"):
             self.assertEqual(catalog.get_table(name).identifier, identifier)
 
+    def test_nested_table_cli_and_branch_commands(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        from pypaimon.cli import cli_branch, cli_table, cli_tag
+
+        catalog = self.rest_catalog
+        catalog.create_database("sales.cn", False)
+        catalog.create_table("sales.cn.orders", Schema.from_pyarrow_schema(self.pa_schema), False)
+        args = Namespace(config="unused", table="sales.cn.orders", target="sales.cn.recent")
+        with patch("pypaimon.cli.cli.load_catalog_config", return_value=self.options):
+            self.assertEqual(cli_table._open_schema_table(args).identifier, Identifier("sales.cn", "orders"))
+            for command in (cli_tag, cli_branch):
+                _, name = command._open_catalog(args)
+                self.assertEqual(name, args.table)
+            cli_table.cmd_table_rename(args)
+        self.assertEqual(catalog.list_tables("sales.cn"), ["recent"])
+
     def test_multimodal_copy_preserves_quoted_table_and_branch(self):
         from pypaimon.multimodal.connection import MultimodalConnection
 
