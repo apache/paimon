@@ -237,6 +237,24 @@ class PrimaryKeyVectorRangeReadTest extends TableTestBase {
     }
 
     @Test
+    void resultConsumerForwardedThroughOriginalOverload() throws Exception {
+        FileStoreTable table = create(schema("ivf-flat", "l2", 2).build());
+        write(table, ioManager, row(1, 1, 0));
+        VectorRangeRead read = search(table).newVectorRangeRead(atMost(1));
+        VectorRangeRead.Task task = read.plan().get(0);
+        List<Integer> ids = new ArrayList<>();
+        VectorRangeRead.ResultConsumer consumer =
+                (query, chunk) -> {
+                    RecordReader<InternalRow> reader =
+                            read.createBatchReader(task, chunk, projection(table));
+                    ids.addAll(rows(reader).keySet());
+                };
+        BatchVectorRangeSearch.Consumer forwarded = consumer;
+        read.searchBatch(task, ORIGIN, forwarded);
+        assertThat(ids).containsExactly(1);
+    }
+
+    @Test
     void rangeBeforeTopKAndReadAtSearchSnapshot() throws Exception {
         FileStoreTable table = create(schema("ivf-flat", "l2", 2).build());
         write(

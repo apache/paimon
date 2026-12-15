@@ -351,31 +351,35 @@ public final class VectorRangeRead implements Serializable {
      */
     public void searchBatch(Task task, float[][] queries, ResultConsumer consumer)
             throws IOException {
-        validateBatch(task, queries, consumer);
-        if (task.primaryKeyIndex != null) {
-            primaryKeyRead(task.primaryKeyIndex, queries)
-                    .searchBatch((BucketVectorSearchSplit) task.split, consumer);
-        } else {
-            new EvolutionRead(task).searchBatch(queries, consumer);
-        }
+        searchBatchInternal(task, queries, consumer);
     }
 
-    /** Searches a Data Evolution task with a callback receiving global row IDs and scores. */
+    /**
+     * Searches a Data Evolution task with a callback receiving global row IDs and scores. A {@link
+     * ResultConsumer} passed through this overload also supports primary-key tasks.
+     */
     public void searchBatch(Task task, float[][] queries, BatchVectorRangeSearch.Consumer consumer)
             throws IOException {
-        validateBatch(task, queries, consumer);
-        checkArgument(
-                task.primaryKeyIndex == null,
-                "Primary-key tasks require a (queryIndex, result) callback instead of global row IDs.");
-        new EvolutionRead(task).searchBatch(queries, consumer);
+        searchBatchInternal(task, queries, consumer);
     }
 
-    private void validateBatch(
-            Task task, float[][] queries, BatchVectorRangeSearch.Consumer consumer) {
+    private void searchBatchInternal(
+            Task task, float[][] queries, BatchVectorRangeSearch.Consumer consumer)
+            throws IOException {
         checkNotNull(task, "Vector range task must not be null.");
         checkState(limit == 0, "Use searchTopK() when withLimit() is set.");
         checkNotNull(consumer, "Vector range consumer must not be null.");
         validateQueries(queries);
+        if (task.primaryKeyIndex == null) {
+            new EvolutionRead(task).searchBatch(queries, consumer);
+            return;
+        }
+
+        checkArgument(
+                consumer instanceof ResultConsumer,
+                "Primary-key tasks require a (queryIndex, result) callback instead of global row IDs.");
+        primaryKeyRead(task.primaryKeyIndex, queries)
+                .searchBatch((BucketVectorSearchSplit) task.split, (ResultConsumer) consumer);
     }
 
     /**
