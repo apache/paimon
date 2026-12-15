@@ -96,6 +96,23 @@ class Predicate:
 
     testers: ClassVar[Dict[str, Any]] = {}
 
+    def constant_value(self) -> Optional[bool]:
+        """Return the value of a constant leaf, or None for other predicates."""
+        tester = self._constant_tester()
+        return tester.test_by_value(None, self.literals) if tester is not None else None
+
+    def _compound_children(self) -> List['Predicate']:
+        if self.literals is None:
+            raise ValueError("Compound predicate requires a child list.")
+        return self.literals
+
+    def _constant_tester(self):
+        if self.method in ('and', 'or') and not self._compound_children():
+            return self.testers[AlwaysTrue.name if self.method == 'and' else AlwaysFalse.name]
+        if self.method in (AlwaysTrue.name, AlwaysFalse.name):
+            return self.testers[self.method]
+        return None
+
     def new_index(self, index: int):
         return Predicate(
             method=self.method,
@@ -115,6 +132,9 @@ class Predicate:
             field_path=self.field_path)
 
     def test(self, record: InternalRow) -> bool:
+        constant = self.constant_value()
+        if constant is not None:
+            return constant
         if self.method == 'and':
             return all(p.test(record) for p in self.literals)
         if self.method == 'or':
@@ -128,6 +148,9 @@ class Predicate:
 
     def test_by_simple_stats(self, stat: SimpleStats, row_count: int) -> bool:
         """Test predicate against BinaryRow stats with denseIndexMapping like Java implementation."""
+        tester = self._constant_tester()
+        if tester is not None:
+            return tester.test_by_stats(None, None, self.literals)
         if self.method == 'and':
             return all(p.test_by_simple_stats(stat, row_count) for p in self.literals)
         if self.method == 'or':
@@ -180,6 +203,9 @@ class Predicate:
 
     def to_arrow(self, schema: Optional[pyarrow.Schema] = None) -> Any:
         """Convert to Arrow, using the input schema for exact decimal comparisons."""
+        tester = self._constant_tester()
+        if tester is not None:
+            return tester.test_by_arrow(None, self.literals)
         if self.method == 'and':
             return _combine_arrow_expressions(
                 [
@@ -355,6 +381,32 @@ def _is_nan(value) -> bool:
 def _has_nan(min_v, max_v, literals, arity) -> bool:
     # NaN stats cannot safely prune with IEEE row comparisons.
     return _is_nan(min_v) or _is_nan(max_v) or any(_is_nan(v) for v in (literals or [])[:arity])
+
+
+class AlwaysTrue(Tester):
+    name = "alwaysTrue"
+
+    def test_by_value(self, val, literals) -> bool:
+        return True
+
+    def test_by_stats(self, min_v, max_v, literals) -> bool:
+        return True
+
+    def test_by_arrow(self, val, literals):
+        return pyarrow_dataset.scalar(True)
+
+
+class AlwaysFalse(Tester):
+    name = "alwaysFalse"
+
+    def test_by_value(self, val, literals) -> bool:
+        return False
+
+    def test_by_stats(self, min_v, max_v, literals) -> bool:
+        return False
+
+    def test_by_arrow(self, val, literals):
+        return pyarrow_dataset.scalar(False)
 
 
 class Equal(Tester):

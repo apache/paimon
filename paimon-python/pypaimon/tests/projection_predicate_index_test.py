@@ -365,6 +365,13 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
         self.assertEqual((eq_b.field, eq_b.index), ('b', 1))
         self.assertEqual((eq_c.field, eq_c.index), ('c', 0))
 
+    def test_preserves_constant_predicates(self):
+        from pypaimon.common.predicate_builder import PredicateBuilder
+        from pypaimon.read.push_down_utils import rewrite_predicate_indices
+
+        for predicate in (PredicateBuilder.always_true(), PredicateBuilder.always_false()):
+            self.assertIs(rewrite_predicate_indices(predicate, []), predicate)
+
     def test_returns_none_for_none_input(self):
         from pypaimon.read.push_down_utils import rewrite_predicate_indices
 

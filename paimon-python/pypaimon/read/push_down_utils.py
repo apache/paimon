@@ -55,6 +55,8 @@ def extract_partition_spec_from_predicate(
 
 
 def trim_and_transform_predicate(input_predicate: Predicate, all_fields: List[str], trimmed_keys: List[str]):
+    if not trimmed_keys:
+        return None
     new_predicate = trim_predicate_by_fields(input_predicate, trimmed_keys)
     part_to_index = {element: idx for idx, element in enumerate(trimmed_keys)}
     mapping: Dict[int, int] = {
@@ -65,7 +67,7 @@ def trim_and_transform_predicate(input_predicate: Predicate, all_fields: List[st
 
 
 def trim_predicate_by_fields(input_predicate: Predicate, trimmed_keys: List[str]):
-    if not input_predicate or not trimmed_keys:
+    if not input_predicate or trimmed_keys is None:
         return None
 
     predicates: list[Predicate] = _split_and(input_predicate)
@@ -110,7 +112,9 @@ def rewrite_predicate_indices(
         if predicate.method in ('and', 'or'):
             children = []
             siblings.append(predicate.new_literals(children))
-            pending.extend((child, children) for child in reversed(predicate.literals or []))
+            pending.extend((child, children) for child in reversed(predicate._compound_children()))
+        elif predicate.constant_value() is not None:
+            siblings.append(predicate)
         elif predicate.field is not None and predicate.field in name_to_pos:
             siblings.append(predicate.new_index(name_to_pos[predicate.field]))
         else:
@@ -123,8 +127,8 @@ def rewrite_predicate_indices(
 
 
 def _change_index(input_predicate: Predicate, mapping: Dict[int, int]):
-    if not input_predicate:
-        return None
+    if input_predicate is None or input_predicate.constant_value() is not None:
+        return input_predicate
 
     if input_predicate.method == 'and' or input_predicate.method == 'or':
         predicates: list[Predicate] = input_predicate.literals
