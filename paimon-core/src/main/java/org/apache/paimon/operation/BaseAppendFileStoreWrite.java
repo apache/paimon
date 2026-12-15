@@ -293,11 +293,10 @@ public abstract class BaseAppendFileStoreWrite extends MemoryFileStoreWrite<Inte
             return Collections.emptyList();
         }
         Exception collectedExceptions = null;
+        // Continue the input sequence across all files rolled by this compaction.
+        LongCounter seqNumCounter = new LongCounter(toCompact.get(0).minSequenceNumber());
         RowDataRollingFileWriter rewriter =
-                createRollingFileWriter(
-                        partition,
-                        bucket,
-                        () -> new LongCounter(toCompact.get(0).minSequenceNumber()));
+                createRollingFileWriter(partition, bucket, () -> seqNumCounter);
         Map<String, IOExceptionSupplier<DeletionVector>> dvFactories = null;
         if (dvFactory != null) {
             dvFactories = new HashMap<>();
