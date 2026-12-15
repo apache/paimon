@@ -21,7 +21,7 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.spark.{PaimonSparkTestWithRestCatalogBase, SparkCatalog}
 
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{Row, SparkSession}
 
 /** REST view behavior shared by all supported Spark versions, including Spark 3.2 and 3.3. */
 abstract class RestViewCompatibilityTestBase extends PaimonSparkTestWithRestCatalogBase {
@@ -90,7 +90,79 @@ abstract class RestViewCompatibilityTestBase extends PaimonSparkTestWithRestCata
     checkAnswer(sql(s"SELECT * FROM $name"), Row(11))
   }
 
-  if (org.apache.spark.SPARK_VERSION < "3.4") {
+  protected def preferSessionFunctions(reader: SparkSession, namespace: String): Unit = {
+    reader.sql(s"USE $namespace")
+    // Spark 4.2 searches system.builtin first by default. Exercise a real session override.
+    if (org.apache.spark.SPARK_VERSION >= "4.2") {
+      reader.conf.set("spark.sql.path.enabled", "true")
+      reader.sql(s"SET PATH = system.session, system.builtin, $namespace")
+    }
+  }
+
+  test("higher-order builtins keep their lambda bindings under temporary overrides") {
+    sql("CREATE NAMESPACE paimon.lambdas.cn")
+    sql("USE paimon.lambdas.cn")
+    sql("CREATE TABLE t (id INT) USING paimon")
+    sql("INSERT INTO t VALUES (11)")
+    sql(
+      """CREATE VIEW saved AS
+        |SELECT transform(filter(array(id, -1), x -> x > 0), x -> x + 1) AS v FROM t""".stripMargin)
+    val reader = spark.newSession()
+    preferSessionFunctions(reader, "paimon.lambdas.cn")
+    reader.udf.register("transform", (i: Int) => i + 100)
+    reader.udf.register("filter", (i: Int) => i + 100)
+    checkAnswer(reader.sql("SELECT transform(11), filter(11)"), Row(111, 111))
+    checkAnswer(reader.sql("SELECT * FROM paimon.lambdas.cn.saved"), Row(Seq(12)))
+    sql("USE paimon.default")
+  }
+
+  test("temporary overrides of builtins cannot change persistent views") {
+    sql("CREATE NAMESPACE paimon.builtins.cn")
+    sql("USE paimon.builtins.cn")
+    sql("CREATE TABLE t (id INT) USING paimon")
+    sql("INSERT INTO t VALUES (11)")
+    sql("CREATE VIEW saved AS SELECT abs(id) AS v FROM t")
+    sql("CREATE VIEW totals AS SELECT sum(DISTINCT id) FILTER (WHERE id > 0) AS v FROM t")
+    sql("CREATE VIEW expanded AS SELECT x FROM t LATERAL VIEW explode(array(id)) e AS x")
+    val reader = spark.newSession()
+    preferSessionFunctions(reader, "paimon.builtins.cn")
+    reader.udf.register("abs", (i: Int) => i + 100)
+    reader.udf.register("sum", (i: Int) => i + 100)
+    reader.udf.register("explode", (i: Int) => i + 100)
+    checkAnswer(reader.sql("SELECT abs(id) FROM t"), Row(111))
+    checkAnswer(reader.sql("SELECT * FROM saved"), Row(11))
+    checkAnswer(reader.sql("SELECT * FROM totals"), Row(11L))
+    checkAnswer(reader.sql("SELECT * FROM expanded"), Row(11))
+    Seq(
+      "CREATE VIEW bad AS SELECT abs(id) AS v FROM t",
+      "CREATE OR REPLACE VIEW saved AS SELECT ABS(id) AS v FROM t",
+      "CALL sys.alter_view_dialect('saved', 'update', 'spark', 'SELECT abs(id) AS v FROM t')"
+    ).foreach {
+      statement =>
+        assert(intercept[IllegalArgumentException] {
+          reader.sql(statement).collect()
+        }.getMessage.contains("temporary function"))
+    }
+    checkAnswer(reader.sql("SELECT abs(id) FROM t"), Row(111))
+    checkAnswer(sql("SELECT * FROM saved"), Row(11))
+    sql("USE paimon.default")
+  }
+
+  if (org.apache.spark.SPARK_VERSION >= "3.4") {
+    test("a persisted any_value keeps IGNORE NULLS under a temporary override") {
+      sql("CREATE NAMESPACE paimon.any_values.cn")
+      sql("USE paimon.any_values.cn")
+      // The unquoted keyword is parsed directly into an aggregate, bypassing function lookup.
+      sql("""CREATE VIEW saved AS SELECT `any_value`(id) IGNORE NULLS AS v
+            |FROM VALUES (NULL), (11) AS t(id)""".stripMargin)
+      val reader = spark.newSession()
+      preferSessionFunctions(reader, "paimon.any_values.cn")
+      reader.udf.register("any_value", (i: Int) => i + 100)
+      checkAnswer(reader.sql("SELECT `any_value`(11)"), Row(111))
+      checkAnswer(reader.sql("SELECT * FROM saved"), Row(11))
+      sql("USE paimon.default")
+    }
+  } else {
     test("reject a catalog generator binding that requires a newer Spark version") {
       sql("CREATE NAMESPACE paimon.generators_compat.cn")
       val ddl =

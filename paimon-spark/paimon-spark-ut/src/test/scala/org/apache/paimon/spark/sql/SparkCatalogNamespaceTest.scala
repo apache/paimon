@@ -381,6 +381,21 @@ class SparkCatalogNamespaceTest extends RestViewCompatibilityTestBase {
     checkAnswer(result, Row(11))
   }
 
+  test("dynamic builtins keep their original definition under temporary overrides") {
+    sql("CREATE NAMESPACE paimon.dynamic_builtins.cn")
+    sql("USE paimon.dynamic_builtins.cn")
+    sql("CREATE VIEW saved AS SELECT IDENTIFIER('abs')(-11) AS v")
+    val reader = spark.newSession()
+    preferSessionFunctions(reader, "paimon.dynamic_builtins.cn")
+    reader.udf.register("abs", (i: Int) => i + 100)
+    checkAnswer(reader.sql("SELECT abs(-11)"), Row(89))
+    checkAnswer(reader.sql("SELECT * FROM saved"), Row(11))
+    assert(intercept[IllegalArgumentException] {
+      reader.sql("CREATE VIEW dyn AS SELECT IDENTIFIER('abs')(-11) AS v").collect()
+    }.getMessage.contains("temporary function"))
+    sql("USE paimon.default")
+  }
+
   test("lateral view generators keep their catalog and namespace after USE and DDL replay") {
     sql("CREATE NAMESPACE paimon.generators")
     sql("CREATE NAMESPACE paimon.generators.cn")

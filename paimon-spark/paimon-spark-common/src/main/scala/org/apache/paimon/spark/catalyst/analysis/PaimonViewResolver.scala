@@ -56,7 +56,7 @@ case class PaimonViewResolver(spark: SparkSession)
           val definition = PaimonViewResolver.definitionOf(view)
           val context = PaimonViewResolver.contextOf(definition, catalog, ident)
           dependencyChecker.validate(catalog, ident, definition, context)
-          createViewRelation(parts, view, definition, context)
+          createViewRelation(parts, view, definition, context, catalog)
         } catch {
           case _: ViewNotExistException =>
             u
@@ -80,10 +80,18 @@ case class PaimonViewResolver(spark: SparkSession)
       nameParts: Seq[String],
       view: View,
       definition: Definition,
-      context: Seq[String]): LogicalPlan = {
+      context: Seq[String],
+      catalog: SupportView): LogicalPlan = {
     val parsedPlan = parseViewText(nameParts.mkString("."), definition)
 
-    val rewritten = PaimonViewResolver.qualify(spark, parsedPlan, context)
+    val qualified = PaimonViewResolver.qualify(spark, parsedPlan, context)
+    val rewritten = catalog match {
+      case c: SparkCatalog if c.supportsNestedNamespaces() =>
+        AnalysisHelper.allowInvokingTransformsInAnalyzer {
+          PaimonViewSql.restoreBuiltins(spark, qualified)
+        }
+      case _ => qualified
+    }
 
     // Spark internally replaces CharType/VarcharType with StringType during V2 table resolution,
     // so the view's schema must also use StringType to avoid UpCast failures

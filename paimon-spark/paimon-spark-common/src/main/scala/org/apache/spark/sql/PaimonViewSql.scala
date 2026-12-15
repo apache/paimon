@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, ExpressionWithUnresolvedIdentifier, FunctionRegistry, PlanWithUnresolvedIdentifier, RelationTimeTravel, ResolveIdentifierClause, UnresolvedFunction, UnresolvedGenerator, UnresolvedRelation, UnresolvedTableValuedFunction}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, Literal}
 import org.apache.spark.sql.catalyst.parser.{ParserInterface, SqlBaseLexer, SqlBaseParser}
-import org.apache.spark.sql.catalyst.parser.extensions.{AbstractPaimonSparkSqlExtensionsParser, PaimonFunctionLookup, UpperCaseCharStream}
+import org.apache.spark.sql.catalyst.parser.extensions.{AbstractPaimonSparkSqlExtensionsParser, PaimonFunctionLookup, UnResolvedPaimonV1Function, UnResolvedPaimonV1Generator, UpperCaseCharStream}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.trees.TreeNode
 import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_IDENTIFIER
@@ -169,6 +169,26 @@ object PaimonViewSql {
     }
     val project = Project(Seq(Alias(resolved, "identifier")()), OneRowRelation())
     new ResolveIdentifierClause(Nil).apply(project).expressions.head.asInstanceOf[Alias].child
+  }
+
+  /** Keep session overrides out of persisted queries without modifying the reader's registry. */
+  def restoreBuiltins(spark: SparkSession, plan: LogicalPlan): LogicalPlan = {
+    def restore: PartialFunction[Expression, Expression] = {
+      case fn: UnresolvedFunction if shadowsBuiltin(spark, fn.nameParts) =>
+        val id = FunctionIdentifier(fn.nameParts.head)
+        // Spark resolves the arguments first. An unqualified V1 reference here deliberately
+        // selects the built-in registry rather than a catalog or the session's temporary UDF.
+        require(
+          fn.children.size == fn.arguments.size + fn.filter.size,
+          s"Cannot resolve ordered built-in $id while a temporary function overrides it")
+        UnResolvedPaimonV1Function(id, fn, None)
+      case UnresolvedGenerator(id, args) if shadowsBuiltin(spark, generatorParts(id)) =>
+        UnResolvedPaimonV1Generator(id, args, None)
+      case expr
+          if SPARK_VERSION >= "3.5" && expr.isInstanceOf[ExpressionWithUnresolvedIdentifier] =>
+        resolveIdentifier(spark, expr).transformUp(restore)
+    }
+    plan.transformUpWithSubqueries { case node => node.transformExpressionsUp(restore) }
   }
 
   /** Use the same relations for stored SQL, expansion and recursive dependency checks. */
