@@ -25,6 +25,7 @@ import dev.vortex.jni.NativeSession;
  *
  * <p>A session is safe to share across threads. It is expensive to create, and its footer cache
  * is only useful when it is reused, so normally one session lives for the whole process.
+ * Close it only after all uses of the session and its native handles have ended.
  */
 public final class Session implements AutoCloseable {
 
@@ -36,7 +37,7 @@ public final class Session implements AutoCloseable {
 
     public static Session create() {
         long ptr = NativeSession.newSession();
-        if (ptr == 0) {
+        if (ptr == 0 || ptr == -1) {
             throw new RuntimeException("Failed to create Vortex session");
         }
         return new Session(ptr);
@@ -47,15 +48,18 @@ public final class Session implements AutoCloseable {
      * the same family. Reads are not affected: a session reads files of all known editions.
      */
     public void enableEdition(String edition) {
-        NativeSession.enableEdition(pointer, edition);
+        NativeSession.enableEdition(nativePointer(), edition);
     }
 
     public long nativePointer() {
+        if (pointer == 0) {
+            throw new IllegalStateException("session already closed");
+        }
         return pointer;
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         if (pointer != 0) {
             NativeSession.free(pointer);
             pointer = 0;

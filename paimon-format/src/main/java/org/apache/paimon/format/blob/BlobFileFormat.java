@@ -28,9 +28,11 @@ import org.apache.paimon.format.FormatWriter;
 import org.apache.paimon.format.FormatWriterFactory;
 import org.apache.paimon.format.SimpleStatsExtractor;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.LazySeekableInputStream;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
@@ -156,10 +158,24 @@ public class BlobFileFormat extends FileFormat {
         public FileRecordReader<InternalRow> createReader(Context context) throws IOException {
             FileIO fileIO = context.fileIO();
             Path filePath = context.filePath();
-            SeekableInputStream in = fileIO.newInputStream(filePath);
+            FileReadCache cache = context.metadataCache();
+            SeekableInputStream in =
+                    cache == null
+                            ? fileIO.newInputStream(filePath)
+                            : new LazySeekableInputStream(() -> fileIO.newInputStream(filePath));
             BlobFileMeta fileMeta;
             try {
-                fileMeta = new BlobFileMeta(in, context.fileSize(), context.selection());
+                BlobFileMeta.Index index =
+                        cache == null
+                                ? BlobFileMeta.readIndex(in, context.fileSize())
+                                : cache.getOrLoad(
+                                        new FileReadCache.Key<>(
+                                                filePath,
+                                                context.fileSize(),
+                                                BlobFileMeta.Index.class),
+                                        () -> BlobFileMeta.readIndex(in, context.fileSize()),
+                                        BlobFileMeta.Index::retainedSizeInBytes);
+                fileMeta = new BlobFileMeta(index, context.selection());
             } catch (Exception e) {
                 IOUtils.closeQuietly(in);
                 throw e;
