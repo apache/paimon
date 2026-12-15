@@ -18,6 +18,7 @@
 
 package org.apache.paimon.flink.action;
 
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
@@ -43,6 +44,8 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
 
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -412,6 +415,80 @@ public class SortCompactActionForAppendTableITCase extends ActionITCaseBase {
         Assertions.assertThat(getTable().latestSnapshot().get().id())
                 .isEqualTo(snapshotBeforeCompact);
         Assertions.assertThat(getData(tableName)).hasSize(2 * 10 * 10 + 2 * 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"snapshot-id", "snapshot-full", "tag", "timestamp"})
+    public void testTimeTravelToOlderSnapshotFailsInsteadOfLosingData(String selector)
+            throws Exception {
+        prepareData(10, 1);
+        Snapshot snapshot = getTable().latestSnapshot().get();
+        getTable().createTag("before-append", snapshot.id());
+        // Make sure the append gets a later commit time, so the timestamp resolves to the snapshot.
+        Thread.sleep(10);
+        // Rows appended after the snapshot the sort compact reads.
+        commit(writeOnce(getTable(), 0, 2));
+        long snapshotBeforeCompact = getTable().latestSnapshot().get().id();
+
+        List<String> timeTravel;
+        switch (selector) {
+            case "snapshot-id":
+                timeTravel = Lists.newArrayList("scan.snapshot-id=" + snapshot.id());
+                break;
+            case "snapshot-full":
+                timeTravel =
+                        Lists.newArrayList(
+                                "scan.mode=from-snapshot-full",
+                                "scan.snapshot-id=" + snapshot.id());
+                break;
+            case "tag":
+                timeTravel = Lists.newArrayList("scan.tag-name=before-append");
+                break;
+            default:
+                timeTravel = Lists.newArrayList("scan.timestamp-millis=" + snapshot.timeMillis());
+        }
+        List<String> extraConfigs = new ArrayList<>();
+        for (String conf : timeTravel) {
+            extraConfigs.add("--table_conf");
+            extraConfigs.add(conf);
+        }
+
+        Assertions.assertThatThrownBy(
+                        () ->
+                                createAction(
+                                                "order",
+                                                "size",
+                                                Collections.singletonList("f1"),
+                                                extraConfigs)
+                                        .run())
+                .satisfies(
+                        anyCauseMatches(
+                                RuntimeException.class,
+                                "Giving up committing as commit.strict-mode.enabled is true."));
+        Assertions.assertThat(getTable().latestSnapshot().get().id())
+                .isEqualTo(snapshotBeforeCompact);
+        Assertions.assertThat(getData(tableName)).hasSize(2 * 10 * 10 + 2 * 2);
+    }
+
+    @Test
+    public void testScanModeWithoutKnownSnapshotFails() throws Exception {
+        prepareData(10, 1);
+        long snapshotBeforeCompact = getTable().latestSnapshot().get().id();
+
+        Assertions.assertThatThrownBy(
+                        () ->
+                                createAction(
+                                                "order",
+                                                "size",
+                                                Collections.singletonList("f1"),
+                                                Lists.newArrayList(
+                                                        "--table_conf", "scan.mode=compacted-full"))
+                                        .run())
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("cannot determine the snapshot it reads");
+        Assertions.assertThat(getTable().latestSnapshot().get().id())
+                .isEqualTo(snapshotBeforeCompact);
+        Assertions.assertThat(getData(tableName)).hasSize(2 * 10 * 10);
     }
 
     private void zorder(List<String> columns) throws Exception {

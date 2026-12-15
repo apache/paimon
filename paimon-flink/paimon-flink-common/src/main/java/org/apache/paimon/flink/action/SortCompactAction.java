@@ -26,8 +26,10 @@ import org.apache.paimon.flink.sink.SortCompactSinkBuilder;
 import org.apache.paimon.flink.sorter.TableSortInfo;
 import org.apache.paimon.flink.sorter.TableSorter;
 import org.apache.paimon.flink.source.FlinkSourceBuilder;
+import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.configuration.ExecutionOptions;
@@ -41,14 +43,26 @@ import javax.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 /** Compact with sort action. */
 public class SortCompactAction extends CompactAction {
 
     private static final Logger LOG = LoggerFactory.getLogger(SortCompactAction.class);
+
+    /** Options selecting the snapshot to read, replaced by the resolved snapshot id. */
+    private static final List<ConfigOption<?>> TIME_TRAVEL_OPTIONS =
+            Arrays.asList(
+                    CoreOptions.SCAN_MODE,
+                    CoreOptions.SCAN_TAG_NAME,
+                    CoreOptions.SCAN_WATERMARK,
+                    CoreOptions.SCAN_TIMESTAMP,
+                    CoreOptions.SCAN_TIMESTAMP_MILLIS,
+                    CoreOptions.SCAN_VERSION);
 
     private String sortStrategy;
     private List<String> orderColumns;
@@ -94,21 +108,22 @@ public class SortCompactAction extends CompactAction {
         // The sink overwrites every file of the touched partitions in the snapshot it commits on.
         // If someone appends to these partitions while the job is running, the appended files are
         // not in the sorted data and would be silently dropped. So pin the read to one snapshot
-        // and use strict mode to fail the commit instead.
+        // and use strict mode to fail the commit instead. An empty table counts as snapshot 0.
+        Snapshot readSnapshot = readSnapshot(fileStoreTable);
         FileStoreTable sourceTable = fileStoreTable;
-        Long readSnapshotId = readSnapshotId(fileStoreTable);
-        if (readSnapshotId != null) {
-            sourceTable =
-                    fileStoreTable.copy(
-                            Collections.singletonMap(
-                                    CoreOptions.SCAN_SNAPSHOT_ID.key(),
-                                    String.valueOf(readSnapshotId)));
-            fileStoreTable =
-                    fileStoreTable.copy(
-                            Collections.singletonMap(
-                                    CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
-                                    String.valueOf(readSnapshotId)));
+        if (readSnapshot != null) {
+            Map<String, String> pinRead = new HashMap<>();
+            for (ConfigOption<?> option : TIME_TRAVEL_OPTIONS) {
+                pinRead.put(option.key(), null);
+            }
+            pinRead.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(readSnapshot.id()));
+            sourceTable = fileStoreTable.copy(pinRead);
         }
+        fileStoreTable =
+                fileStoreTable.copy(
+                        Collections.singletonMap(
+                                CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                                String.valueOf(readSnapshot == null ? 0 : readSnapshot.id())));
 
         Map<String, String> tableConfig = fileStoreTable.options();
         FlinkSourceBuilder sourceBuilder =
@@ -169,20 +184,36 @@ public class SortCompactAction extends CompactAction {
     }
 
     /**
-     * Returns the snapshot this sort compact reads, or null if it cannot be determined before the
-     * job runs, e.g. the table is empty or time travel other than a snapshot id is configured.
+     * Returns the snapshot this sort compact reads, or null if the table has no snapshot. Throws if
+     * the snapshot cannot be determined before the job runs, because the overwrite could then drop
+     * data written after it.
      */
     @Nullable
-    private static Long readSnapshotId(FileStoreTable table) {
-        CoreOptions options = table.coreOptions();
-        switch (options.startupMode()) {
+    private static Snapshot readSnapshot(FileStoreTable table) {
+        CoreOptions.StartupMode mode = table.coreOptions().startupMode();
+        switch (mode) {
             case LATEST_FULL:
-                return table.latestSnapshot().map(Snapshot::id).orElse(null);
+            case LATEST:
+                return table.latestSnapshot().orElse(null);
             case FROM_SNAPSHOT:
-                return options.scanSnapshotId();
+            case FROM_SNAPSHOT_FULL:
+            case FROM_TIMESTAMP:
+                Optional<Snapshot> snapshot = TimeTravelUtil.tryTravelToSnapshot(table);
+                if (snapshot.isPresent()) {
+                    return snapshot.get();
+                }
+                break;
             default:
-                return null;
+                break;
         }
+        throw new UnsupportedOperationException(
+                String.format(
+                        "Sort compact cannot determine the snapshot it reads with scan mode '%s', "
+                                + "so it cannot make sure that overwriting the sorted partitions "
+                                + "keeps data written after that snapshot. Read the latest "
+                                + "snapshot or time travel to a snapshot id, tag, watermark or "
+                                + "timestamp instead.",
+                        mode));
     }
 
     public SortCompactAction withOrderStrategy(String sortStrategy) {
