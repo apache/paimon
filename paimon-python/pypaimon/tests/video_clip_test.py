@@ -38,14 +38,16 @@ from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
 from pypaimon.multimodal import (
     NoSuchKey, VideoClip, VideoClipError, VideoFrameDescriptor, connect,
 )
-from pypaimon.multimodal._video_clip_mp4 import HEADER_FLOOR, VideoCopyPlan, build_plan
+from pypaimon.multimodal._video_clip_mp4 import (
+    HEADER_FLOOR, VideoCopyPlan, _check_av1_start, _check_mp4v_start, _descriptor_body, build_plan,
+)
 from pypaimon.table.row.blob import BlobDescriptor
 
 
-def sample_mp4(*, vfr=False, audio=False):
+def sample_mp4(*, vfr=False, audio=False, codec="libx264", b_frames=0):
     av = pytest.importorskip("av")
-    if "libx264" not in av.codecs_available:
-        pytest.skip("libx264 required for the test video")
+    if codec not in av.codecs_available:
+        pytest.skip("{} required for the test video".format(codec))
     buf = io.BytesIO()
     with av.open(buf, "w", format="mp4") as mux:
         if audio:
@@ -54,11 +56,16 @@ def sample_mp4(*, vfr=False, audio=False):
             # Put audio first to check that dimensions come from the video track.
             a = mux.add_stream("aac", rate=48000)
             a.layout = "mono"
-        s = mux.add_stream("libx264", rate=12)
+        s = mux.add_stream(codec, rate=12)
         s.width = 320
         s.height = 180
         s.pix_fmt = "yuv420p"
-        s.options = {"g": "24", "preset": "fast"}
+        if codec == "mpeg4":
+            s.options = {"g": "24", "bf": str(b_frames), "sc_threshold": "1000000000"}
+        elif codec == "libaom-av1":
+            s.options = {"g": "24", "cpu-used": "8", "usage": "realtime", "lag-in-frames": "0"}
+        else:
+            s.options = {"g": "24", "preset": "fast"}
         if audio:
             silence = av.AudioFrame.from_ndarray(np.zeros((1, 1024), dtype=np.float32), format="fltp", layout="mono")
             silence.sample_rate = 48000
@@ -179,9 +186,17 @@ def test_whole_payload_preserves_timing_and_tracks(error):
         build_plan(io.BytesIO(data), d, 97)
 
 
-@pytest.mark.parametrize("first,count", [(0, 24), (24, 24), (48, 48), (72, 24), (0, 96)])
-def test_exact_copy(first, count):
-    data = sample_mp4()
+@pytest.fixture(scope="module", params=["libx264", "libaom-av1", "mpeg4"])
+def encoded_mp4(request):
+    return sample_mp4(codec=request.param)
+
+
+@pytest.mark.parametrize("first,count", [(0, 24), (24, 24), (48, 1), (48, 48), (72, 24), (0, 96)])
+def test_exact_copy(encoded_mp4, first, count):
+    check_exact_copy(encoded_mp4, first, count)
+
+
+def check_exact_copy(data, first, count):
     source = b"x" * 57 + data + b"footer"
     d = descriptor(data, first)
     plan = build_plan(io.BytesIO(data), d, count)
@@ -193,6 +208,124 @@ def test_exact_copy(first, count):
         assert plan.offset >= 57 and plan.offset + plan.length <= 57 + len(data)
     original = frames(data)[first:first + count]
     assert frames(mp4) == [(pixel, t - original[0][1]) for pixel, t in original]
+
+
+@pytest.mark.parametrize("codec", ["libaom-av1", "mpeg4"])
+def test_partial_gop(codec):
+    # End between two sync samples on tracks without B-frame reordering.
+    check_exact_copy(sample_mp4(codec=codec), 48, 31)
+
+
+def test_reject_non_sync_start(encoded_mp4):
+    with pytest.raises(VideoClipError, match="not_keyframe"):
+        build_plan(io.BytesIO(encoded_mp4), descriptor(encoded_mp4, 49), 10)
+
+
+@pytest.mark.parametrize("prefix,code", [
+    (b"\x32\x01\x10", "missing_av1_sequence"),
+    (b"\x0a\x01\x00\x32\x01\x30", "not_av1_keyframe"),
+    (b"\x0a\x01\x00\x32\x01\x00", "not_av1_keyframe"),
+    (b"\x0a\x01\x00\x32\x01\x90", "not_av1_keyframe"),
+    (b"\x0a\x01\x08\x32\x01\x10", "unsupported_av1_reduced_header"),
+    (b"\x0a\x80", "invalid_av1_size"),
+    (b"\x0a" + b"\x80" * 8, "invalid_av1_size"),
+    (b"\x0a\x05\x00", "invalid_av1_size"),
+    (b"\x0a\x01\x00\x36\x20\x01\x10", "unsupported_av1_layer"),
+])
+def test_bad_av1_start(prefix, code):
+    with pytest.raises(VideoClipError, match=code):
+        _check_av1_start(io.BytesIO(prefix + b"\x32\x01\x10"), 0, len(prefix))
+
+
+def test_invalid_av1_config():
+    data = bytearray(sample_mp4(codec="libaom-av1"))
+    data[data.index(b"av1C") + 4] = 0
+    with pytest.raises(VideoClipError, match="invalid_av1_config"):
+        build_plan(io.BytesIO(data), descriptor(data), 24)
+
+
+def test_skip_av1_metadata_without_reading_frame_payload():
+    # Temporal delimiter, sequence header, metadata (128 bytes), unsized frame.
+    sample = b"\x12\x00\x0a\x01\x00\x2a\x80\x01" + bytes(128) + b"\x30\x10" + bytes(4096)
+    stream = io.BytesIO(sample)
+    _check_av1_start(stream, 0, len(sample))
+    assert stream.tell() < 160
+
+
+@pytest.mark.parametrize("encoded", [b"\x03\x01A", b"\x03\x80\x80\x80\x01A"])
+def test_es_descriptor_length(encoded):
+    assert _descriptor_body(encoded + b"B", 3) == b"A"
+
+
+@pytest.mark.parametrize("encoded", [
+    b"\x04\x01A", b"\x03", b"\x03\x80", b"\x03\x02A", b"\x03\x80\x80\x80\x80\x00",
+])
+def test_invalid_es_descriptor(encoded):
+    with pytest.raises(VideoClipError, match="invalid_esds"):
+        _descriptor_body(encoded, 3)
+
+
+def test_mp4v_start_and_configuration():
+    data = sample_mp4(codec="mpeg4")
+    desc = descriptor(data)
+    plan = build_plan(io.BytesIO(data), desc, 24)
+    start = plan.offset - desc.offset
+    vop = data.index(b"\x00\x00\x01\xb6", start, start + 16)
+
+    # A sync sample entry alone cannot prove the first VOP is independently decodable.
+    for flag in (0x40, 0x80, 0xC0):
+        damaged = bytearray(data)
+        damaged[vop + 4] |= flag
+        with pytest.raises(VideoClipError, match="not_mp4v_intra"):
+            build_plan(io.BytesIO(damaged), desc, 24)
+
+    damaged = bytearray(data)
+    damaged[vop + 3] = 0xB2  # user data, not a VOP start
+    with pytest.raises(VideoClipError, match="missing_mp4v_vop"):
+        build_plan(io.BytesIO(damaged), desc, 24)
+
+    # The mp4v sample entry is also used by codecs other than MPEG-4 Visual.
+    es_start = data.index(b"esds") + 8
+    es = _descriptor_body(memoryview(data)[es_start:], 3)
+    decoder = _descriptor_body(es[3:], 4)
+    damaged = bytearray(data)
+    damaged[data.index(decoder, es_start)] = 0x21
+    with pytest.raises(VideoClipError, match="unsupported_codec"):
+        build_plan(io.BytesIO(damaged), desc, 24)
+
+    damaged = bytearray(data)
+    damaged[es_start] = 0
+    with pytest.raises(VideoClipError, match="invalid_esds"):
+        build_plan(io.BytesIO(damaged), desc, 24)
+    # Complete payload copies need no codec-specific random access checks.
+    assert not build_plan(io.BytesIO(damaged), descriptor(data, 0), None).header
+
+
+def test_mp4v_first_vop_is_bounded_and_coded():
+    data = sample_mp4(codec="mpeg4")
+    pos = data.index(b"mp4v") - 4
+    entry = data[pos:pos + int.from_bytes(data[pos:pos + 4], "big")]
+    # An I-VOP can start directly, without a group header.
+    vop = data.index(b"\x00\x00\x01\xb6")
+    stream = io.BytesIO(data)
+    _check_mp4v_start(stream, entry, vop, len(data) - vop)
+    assert stream.tell() == vop + 32
+    with pytest.raises(VideoClipError, match="short_mp4v_header"):
+        _check_mp4v_start(stream, entry, vop, 4)
+    assert stream.tell() == vop + 4
+    # At 12 FPS the increment is four bits. Clear the vop_coded flag.
+    damaged = bytearray(data[vop:vop + 32])
+    damaged[5] &= ~0x40
+    with pytest.raises(VideoClipError, match="uncoded_mp4v_vop"):
+        _check_mp4v_start(io.BytesIO(damaged), entry, 0, len(damaged))
+
+
+def test_reject_reordered_mp4v():
+    data = sample_mp4(codec="mpeg4", b_frames=1)
+    # A one-sample selection avoids crossing a reordered boundary, so the
+    # MPEG-4-specific check must still reject composition offsets.
+    with pytest.raises(VideoClipError, match="unsupported_mp4v_reordering"):
+        build_plan(io.BytesIO(data), descriptor(data, 0), 1)
 
 
 def test_refuse_unsafe_copy():

@@ -259,9 +259,17 @@ The reader requires a non-fragmented MP4 with one video track and a readable
 sample index. For the full frame range, OSS copies the exact MP4 payload,
 preserving variable frame timing and any audio tracks. For a subrange, the
 reader uploads a small MP4 header and copies encoded packets with UploadPartCopy.
-Subranges require a single constant-rate AVC or HEVC track, no other tracks,
-a decodable IDR start and contiguous samples. A cut that would add or omit
-frames raises `VideoClipError`. No re-encoding or automatic resizing occurs.
+Subranges require a single constant-rate video track, no other tracks, and
+contiguous samples. The first sample must allow independent decoding.
+
+| MP4 video codec | Requirements for a subrange |
+| --- | --- |
+| AVC or HEVC | Start at an IDR frame. |
+| AV1 (`av01`) | Start with an in-band sequence header followed by a displayed key frame in the same sample. Only single-layer video is supported. |
+| MPEG-4 Part 2 (`mp4v`) | Use a single Simple Object Type video object layer in the decoder configuration, without composition offsets. Start at a coded I-VOP, optionally preceded by a group header. |
+
+A cut that would add or omit frames raises `VideoClipError`. No re-encoding
+or automatic resizing occurs.
 
 The default placement is a unique `_videourl_*.mp4` object beside the source.
 Use `staging_prefix="oss://my-bucket/tmp/video/"` to choose another private
