@@ -199,6 +199,43 @@ class SparkCatalogNamespaceTest extends RestViewCompatibilityTestBase {
     sql("USE paimon.default")
   }
 
+  test("table functions and views resolve the same nested table across USE") {
+    sql("CREATE NAMESPACE paimon.metrics")
+    sql("CREATE NAMESPACE paimon.metrics.eu")
+    Seq(("metrics", 77), ("metrics.eu", 11)).foreach {
+      case (db, id) =>
+        sql(s"CREATE TABLE paimon.$db.t (id INT) USING paimon TBLPROPERTIES ('bucket'='-1')")
+        sql(s"INSERT INTO paimon.$db.t VALUES ($id)")
+    }
+    sql("USE paimon.metrics.eu")
+    Seq("t", "metrics.eu.t", "paimon.metrics.eu.t").foreach {
+      name =>
+        checkAnswer(sql(s"SELECT * FROM paimon_incremental_query('$name', '0', '1')"), Row(11))
+    }
+    Seq("metrics.eu.t", "paimon.metrics.eu.t").foreach {
+      name =>
+        checkAnswer(
+          sql(
+            s"SELECT sys.try_descriptor_to_presigned_url('$name', CAST(NULL AS BINARY), INTERVAL '1' SECOND)"),
+          Row(null))
+    }
+    sql("CREATE VIEW daily AS SELECT * FROM t WHERE id IN (SELECT id FROM t)")
+    sql(
+      "CREATE VIEW changes AS SELECT * FROM paimon_incremental_query(concat('metrics.', 'eu.t'), '0', '1')")
+    sql(
+      "CREATE VIEW source_url AS SELECT sys.try_descriptor_to_presigned_url(" +
+        "'metrics.eu.t', CAST(NULL AS BINARY), INTERVAL '1' SECOND) AS url")
+    sql("CREATE VIEW paimon.metrics.saved AS SELECT * FROM daily")
+    sql("USE paimon.metrics")
+    checkAnswer(sql("SELECT * FROM paimon.metrics.eu.daily"), Row(11))
+    checkAnswer(sql("SELECT * FROM saved"), Row(11))
+    sql("USE spark_catalog.default")
+    checkAnswer(sql("SELECT * FROM paimon.metrics.saved"), Row(11))
+    checkAnswer(sql("SELECT * FROM paimon.metrics.eu.changes"), Row(11))
+    checkAnswer(sql("SELECT * FROM paimon.metrics.eu.source_url"), Row(null))
+    sql("USE paimon.default")
+  }
+
   test("a failed catalog load cannot redirect a table function or cleanup to a local database") {
     sql("CREATE NAMESPACE paimon.unavailable.sales")
     sql("CREATE TABLE paimon.unavailable.sales.t (id INT) USING paimon")
@@ -236,6 +273,160 @@ class SparkCatalogNamespaceTest extends RestViewCompatibilityTestBase {
     } finally {
       sql("USE paimon.default")
     }
+  }
+
+  test("stored view SQL binds table functions and UDFs and round-trips dotted view names") {
+    sql("CREATE NAMESPACE paimon.streams")
+    sql("CREATE NAMESPACE paimon.streams.eu")
+    Seq(("streams", 77), ("streams.eu", 11)).foreach {
+      case (db, id) =>
+        sql(s"CREATE TABLE paimon.$db.events (id INT) USING paimon TBLPROPERTIES ('bucket'='-1')")
+        sql(s"INSERT INTO paimon.$db.events VALUES ($id)")
+    }
+    val udf = "org.apache.hadoop.hive.ql.udf.generic.GenericUDF"
+    sql(s"CREATE FUNCTION paimon.streams.calc AS '${udf}OPNegative'")
+    sql(s"CREATE FUNCTION paimon.streams.eu.calc AS '${udf}Abs'")
+    sql("USE paimon.streams.eu")
+    val name = "paimon.streams.`eu.summary`"
+    sql(s"""CREATE VIEW $name AS
+           |WITH changed AS (
+           | SELECT * FROM paimon_incremental_query('events', '0', '1')
+           |)
+           |SELECT calc(id) AS value, 'FROM events' AS label FROM changed
+           |WHERE id IN (SELECT id FROM events)""".stripMargin)
+    sql("USE paimon.streams")
+    checkAnswer(sql(s"SELECT * FROM $name"), Row(11, "FROM events"))
+    val ddl = sql(s"SHOW CREATE TABLE $name").head().getString(0)
+    sql(s"DROP VIEW $name")
+    sql("USE spark_catalog.default")
+    sql(ddl)
+    checkAnswer(sql(s"SELECT * FROM $name"), Row(11, "FROM events"))
+    checkAnswer(sql("SHOW VIEWS IN paimon.streams"), Row("streams", "eu.summary", false))
+    assert(sql("SHOW VIEWS IN paimon.streams.eu").collect().isEmpty)
+    sql("USE paimon.default")
+  }
+
+  test("a persistent view cannot depend on temporary functions") {
+    sql("CREATE NAMESPACE paimon.temporary.cn")
+    sql("USE paimon.temporary.cn")
+    val udf = "org.apache.hadoop.hive.ql.udf.generic.GenericUDFAbs"
+    sql(s"CREATE FUNCTION my_calc AS '$udf'")
+    sql("CREATE VIEW saved AS SELECT 11 AS id")
+    spark.udf.register("my_calc", (i: Int) => i + 100)
+    try {
+      checkAnswer(sql("SELECT my_calc(11)"), Row(111))
+      val query = "SELECT my_calc(11) AS id"
+      Seq(
+        s"CREATE VIEW tmp_ref AS $query",
+        "CREATE VIEW dynamic_ref AS SELECT IDENTIFIER(concat('my_', 'calc'))(11) AS id",
+        s"CREATE OR REPLACE VIEW saved AS $query",
+        s"CALL sys.alter_view_dialect('saved', 'update', 'spark', '$query')"
+      ).foreach {
+        statement =>
+          assert(intercept[IllegalArgumentException] {
+            sql(statement).collect()
+          }.getMessage.contains("temporary function"))
+      }
+      sql("CREATE VIEW permanent AS SELECT paimon.temporary.cn.my_calc(-11) AS id")
+      sql("CREATE VIEW named_column AS SELECT IDENTIFIER('my_calc') FROM (SELECT 7 AS my_calc)")
+    } finally {
+      sql("DROP TEMPORARY FUNCTION my_calc")
+      sql("USE paimon.default")
+    }
+    checkAnswer(sql("SELECT * FROM paimon.temporary.cn.saved"), Row(11))
+    checkAnswer(sql("SELECT * FROM paimon.temporary.cn.permanent"), Row(11))
+    checkAnswer(sql("SELECT * FROM paimon.temporary.cn.named_column"), Row(7))
+  }
+
+  test("dynamic system functions keep the source table across USE and DDL replay") {
+    sql("CREATE NAMESPACE paimon.dynamicdb")
+    sql("CREATE NAMESPACE paimon.dynamicdb.cn")
+    Seq("dynamicdb" -> 77, "dynamicdb.cn" -> 11).foreach {
+      case (db, pt) =>
+        sql(s"CREATE TABLE paimon.$db.t (id INT, pt INT) USING paimon PARTITIONED BY (pt)")
+        sql(s"INSERT INTO paimon.$db.t VALUES (1, $pt)")
+    }
+    sql("USE paimon.dynamicdb.cn")
+    val name = "paimon.dynamicdb.cn.saved"
+    sql("CREATE VIEW saved AS SELECT IDENTIFIER(concat('sys.', 'max_pt'))('t') AS p")
+    sql("""CREATE VIEW wrapped AS
+          |SELECT IDENTIFIER('abs')(CAST(IDENTIFIER('sys.max_pt')('t') AS INT)) AS p,
+          |       IDENTIFIER('abs')((SELECT max(pt) FROM t)) AS q""".stripMargin)
+    sql("CREATE VIEW updated AS SELECT '9' AS p")
+    sql("""CALL sys.alter_view_dialect('updated','update','spark',
+          |'SELECT IDENTIFIER(\'paimon.sys.max_pt\')(\'t\') AS p')""".stripMargin)
+    checkAnswer(sql("SELECT * FROM saved"), Row("11"))
+    sql("USE paimon.dynamicdb")
+    checkAnswer(sql("SELECT sys.max_pt('t')"), Row("77"))
+    checkAnswer(sql(s"SELECT * FROM $name"), Row("11"))
+    checkAnswer(sql("SELECT * FROM paimon.dynamicdb.cn.updated"), Row("11"))
+    checkAnswer(sql("SELECT * FROM paimon.dynamicdb.cn.wrapped"), Row(11, 11))
+    val ddl = sql(s"SHOW CREATE TABLE $name").head().getString(0)
+    sql(s"DROP VIEW $name")
+    sql(ddl)
+    checkAnswer(sql(s"SELECT * FROM $name"), Row("11"))
+    sql("USE paimon.default")
+  }
+
+  test("dynamic functions resolve a CTE before analyzing and persisting the view") {
+    sql("CREATE NAMESPACE paimon.scopes.cn")
+    sql("USE paimon.scopes.cn")
+    sql("CREATE TABLE a (id STRING) USING paimon")
+    sql("INSERT INTO a VALUES ('99')")
+    sql("""CREATE VIEW saved AS WITH a AS (SELECT 11 AS id)
+          |SELECT IDENTIFIER('abs')((SELECT max(id) FROM a)) AS v""".stripMargin)
+    sql("USE paimon.default")
+    val result = sql("SELECT * FROM paimon.scopes.cn.saved")
+    assert(result.schema.head.dataType == org.apache.spark.sql.types.IntegerType)
+    checkAnswer(result, Row(11))
+  }
+
+  test("lateral view generators keep their catalog and namespace after USE and DDL replay") {
+    sql("CREATE NAMESPACE paimon.generators")
+    sql("CREATE NAMESPACE paimon.generators.cn")
+    sql("USE paimon.generators.cn")
+    val udf = "org.apache.hadoop.hive.ql.udf.generic.GenericUDTFPosExplode"
+    sql(s"CREATE FUNCTION udtf_pos AS '$udf'")
+    val view = "paimon.generators.cn.expanded"
+    sql(s"""CREATE VIEW $view AS
+           |WITH inputs AS (SELECT 11 AS id)
+           |SELECT pos, item FROM inputs
+           |LATERAL VIEW OUTER udtf_pos(array(id)) e AS pos, item
+           |LATERAL VIEW explode(array(item)) f AS other""".stripMargin)
+    sql("USE paimon.generators")
+    checkAnswer(sql(s"SELECT * FROM $view"), Row(0, 11))
+    val ddl = sql(s"SHOW CREATE TABLE $view").head().getString(0)
+    sql(s"DROP VIEW $view")
+    sql("USE spark_catalog.default")
+    sql(ddl)
+    checkAnswer(sql(s"SELECT * FROM $view"), Row(0, 11))
+    sql("USE paimon.generators")
+    sql("""CALL sys.alter_view_dialect('generators.cn.expanded', 'update', 'spark',
+          |'SELECT pos, item FROM (SELECT 19 AS id)
+          | LATERAL VIEW `generators.cn`.udtf_pos(array(id)) e AS pos, item')""".stripMargin)
+    sql("USE spark_catalog.default")
+    checkAnswer(sql(s"SELECT * FROM $view"), Row(0, 19))
+    sql("USE paimon.generators")
+    sql("CALL sys.alter_view_dialect('generators.cn.expanded', 'drop', 'spark')")
+    checkAnswer(sql(s"SELECT * FROM $view"), Row(0, 11))
+    sql("USE paimon.default")
+  }
+
+  test("SHOW CREATE preserves escaped generator bindings") {
+    sql("CREATE NAMESPACE paimon.quoted")
+    sql("""CREATE NAMESPACE paimon.quoted.`e"u`""")
+    sql("""USE paimon.quoted.`e"u`""")
+    sql("CREATE FUNCTION pos AS 'org.apache.hadoop.hive.ql.udf.generic.GenericUDTFPosExplode'")
+    val view = "paimon.quoted.bound"
+    sql(s"""CREATE VIEW $view AS SELECT x FROM (SELECT 7 AS id) t
+           |LATERAL VIEW pos(array(id)) e AS p, x""".stripMargin)
+    sql("USE spark_catalog.default")
+    checkAnswer(sql(s"SELECT * FROM $view"), Row(7))
+    val ddl = sql(s"SHOW CREATE TABLE $view").head().getString(0)
+    sql(s"DROP VIEW $view")
+    sql(ddl)
+    checkAnswer(sql(s"SELECT * FROM $view"), Row(7))
+    sql("USE paimon.default")
   }
 
   test("view time travel and IDENTIFIER keep the original table after USE and DDL replay") {
@@ -313,6 +504,28 @@ class SparkCatalogNamespaceTest extends RestViewCompatibilityTestBase {
     sql("USE spark_catalog.default")
     checkAnswer(sql("SELECT * FROM paimon.paths.cn.files"), Row(16L))
     checkAnswer(sql("SELECT * FROM paimon.paths.cn.normal"), Row(12))
+    sql("USE paimon.default")
+  }
+
+  test("altering a Spark dialect binds table arguments and validates the replacement") {
+    sql("CREATE NAMESPACE paimon.dialects.cn")
+    sql("USE paimon.dialects.cn")
+    sql("CREATE TABLE events (id INT) USING paimon TBLPROPERTIES ('bucket'='-1')")
+    sql("INSERT INTO events VALUES (11)")
+    sql("CREATE VIEW changed AS SELECT 0 AS id")
+    sql("""CALL sys.alter_view_dialect('dialects.cn.changed', 'update', 'spark',
+          |'SELECT * FROM paimon_incremental_query(\'events\', \'0\', \'1\')')""".stripMargin)
+    Seq("changed", "changed VERSION AS OF 1", """IDENTIFIER(\'changed\') VERSION AS OF 1""")
+      .foreach {
+        source =>
+          assert(intercept[IllegalArgumentException] {
+            sql(
+              "CALL sys.alter_view_dialect('dialects.cn.changed', 'update', 'spark', " +
+                s"'SELECT * FROM $source')")
+          }.getMessage.contains("Recursive Paimon view"))
+      }
+    sql("USE spark_catalog.default")
+    checkAnswer(sql("SELECT * FROM paimon.dialects.cn.changed"), Row(11))
     sql("USE paimon.default")
   }
 
@@ -433,6 +646,12 @@ class SparkCatalogNamespaceTest extends RestViewCompatibilityTestBase {
     val ref = BlobViewStruct.deserialize(result.head.getAs[Array[Byte]](0))
     assert(ref.identifier() == Identifier.create("media.cn", "images"))
     assert(ref.rowId() == 42L)
+    sql("USE paimon.media.cn")
+    sql("CREATE VIEW image_ref AS SELECT sys.blob_view('images', 'picture', 42L) AS ref")
+    sql("USE spark_catalog.default")
+    val stored = sql("SELECT ref FROM paimon.media.cn.image_ref").head().getAs[Array[Byte]](0)
+    assert(BlobViewStruct.deserialize(stored).identifier() == ref.identifier())
+    sql("USE paimon.default")
     sql("INSERT INTO paimon.media.cn.images VALUES (1, X'48656C6C6F')")
     sql(
       "CREATE TABLE paimon.media.cn.refs (id INT, ref BINARY) USING paimon " +

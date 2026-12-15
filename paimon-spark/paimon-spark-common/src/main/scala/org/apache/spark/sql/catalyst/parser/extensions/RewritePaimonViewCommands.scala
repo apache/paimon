@@ -22,7 +22,7 @@ import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.catalyst.plans.logical.{CreatePaimonView, DropPaimonView, ResolvedIdentifier, ShowPaimonViews}
 
 import org.apache.spark.sql.{PaimonViewSql, SparkSession}
-import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, ResolveCatalogs, ResolvedNamespace, UnresolvedIdentifier}
+import org.apache.spark.sql.catalyst.analysis.{ResolveCatalogs, ResolvedNamespace, UnresolvedIdentifier}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.catalog.{CatalogManager, LookupCatalog}
@@ -43,10 +43,12 @@ case class RewritePaimonViewCommands(spark: SparkSession)
         .map {
           resolved =>
             PaimonViewSql.checkCatalogs(spark, c.properties.get(PaimonViewSql.RequiredCatalogs))
+            val (text, query) =
+              PaimonViewSql.createQuery(spark, resolved.catalog, c.originalText.get, c.query)
             CreatePaimonView(
               child = resolved,
-              queryText = c.originalText.get,
-              query = CTESubstitution.apply(c.query),
+              queryText = text,
+              query = PaimonViewSql.restoreGenerators(query, c.properties),
               columnAliases = c.userSpecifiedColumns.map(_._1),
               columnComments = c.userSpecifiedColumns.map(_._2.orElse(None)),
               comment = c.comment,

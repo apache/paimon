@@ -121,7 +121,7 @@ object PaimonViewResolver {
   private[spark] val ViewContext = "spark.view.catalog-and-namespace"
   private val DialectBindings = "spark.view.dialect-bindings"
   private val BindingKeys =
-    Set(ViewContext, DialectBindings, PaimonViewSql.RequiredCatalogs)
+    Set(ViewContext, DialectBindings, PaimonViewSql.RequiredCatalogs, PaimonViewSql.Generators)
 
   def currentContext(spark: SparkSession): Seq[String] = {
     val manager = spark.sessionState.catalogManager
@@ -139,7 +139,7 @@ object PaimonViewResolver {
     val context = currentContext(spark)
     val definition = catalog match {
       case c: SparkCatalog if c.supportsNestedNamespaces() =>
-        PaimonViewSql.bind(spark, context, query)
+        PaimonViewSql.bind(spark, context, query, properties = properties)
       case _ => Definition(query)
     }
     if (validate) {

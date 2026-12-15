@@ -50,7 +50,7 @@ case class RewritePaimonViewCommands(spark: SparkSession)
       CreatePaimonView(
         child = resolved,
         queryText = originalText,
-        query = CTESubstitution.apply(child),
+        query = PaimonViewSql.restoreGenerators(CTESubstitution(child), properties),
         columnAliases = userSpecifiedColumns.map(_._1),
         columnComments = userSpecifiedColumns.map(_._2.orElse(Option.empty)),
         comment = comment,
