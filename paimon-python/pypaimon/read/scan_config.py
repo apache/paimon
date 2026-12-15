@@ -35,11 +35,15 @@ def _validate_scan_mode(table):
     mode = core_options.startup_mode()
     options = core_options.options
 
-    if (mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.FROM_CREATION_TIMESTAMP)
+    if (mode in (StartupMode.FROM_FILE_CREATION_TIME,
+                 StartupMode.FROM_CREATION_TIMESTAMP,
+                 StartupMode.LATEST_DELTA)
             and core_options.data_evolution_enabled()):
-        # A Data Evolution row may need column files written before the cutoff
-        # to reconstruct all its values, so dropping them by creation time
-        # would silently return NULL columns.
+        # A Data Evolution row may need column files from earlier snapshots
+        # to reconstruct all its values: creation-time modes can drop files
+        # written before the cutoff, and latest-delta reads only the latest
+        # commit's delta manifest, which has no anchor file for a
+        # partial-column update. Both would silently return NULL columns.
         raise ValueError(
             f"scan.mode '{mode.value}' is not supported for Data Evolution tables "
             "in pypaimon."
