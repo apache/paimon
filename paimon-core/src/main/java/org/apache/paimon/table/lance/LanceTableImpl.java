@@ -65,6 +65,11 @@ public class LanceTableImpl implements ReadonlyTable, LanceTable {
     }
 
     @Override
+    public Identifier identifier() {
+        return identifier;
+    }
+
+    @Override
     public String fullName() {
         return identifier.getFullName();
     }
