@@ -98,6 +98,12 @@ public class DataEvolutionVectorScan implements VectorScan {
                         : Collections.unmodifiableMap(new HashMap<>(options));
     }
 
+    /** Retain the partition scope for consumers that read live rows from the planned snapshot. */
+    interface PartitionedPlan extends Plan {
+        @Nullable
+        PartitionPredicate partitionFilter();
+    }
+
     @Override
     public Plan scan() {
         checkArgument(
@@ -248,7 +254,12 @@ public class DataEvolutionVectorScan implements VectorScan {
         }
 
         @Nullable Snapshot planSnapshot = snapshot;
-        return new Plan() {
+        return new PartitionedPlan() {
+            @Override
+            public PartitionPredicate partitionFilter() {
+                return partitionFilter;
+            }
+
             @Override
             public List<VectorSearchSplit> splits() {
                 return splits;

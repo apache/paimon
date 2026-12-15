@@ -274,15 +274,31 @@ Spark can batch queries for the same centroid across input partitions:
 SET spark.paimon.vector-search.lateral-join.centroid-shuffle.enabled = true;
 ```
 
-This opt-in path requires a `LATERAL vector_search` with explicit `centroid.nprobe`,
-only `_ROW_ID` and/or `__paimon_search_score` projected from the search, and
-non-overlapping centroid index ranges of one index type. The centroid ID determines
-the shuffle partition; each search still opens the correct shard for its indexed
-row-ID range. Deleted rows are filtered against the same snapshot as the index plan.
-When enabled, queries with searched-table filters, refinement, raw ranges, or
-missing explicit probe counts fail with an error. Keep the option disabled to use
-the existing search path. Spark's `spark.sql.shuffle.partitions`
-controls the new exchange; the existing lateral join parallelism option continues to
+This opt-in path requires a `LATERAL vector_search` with explicit `centroid.nprobe`
+and non-overlapping centroid index ranges of one index type. The centroid ID determines
+the shuffle partition. Each search opens the shard for its indexed row-ID range.
+
+For a table partitioned by `dt`, restrict the search to a partition inside the lateral subquery.
+
+```sql
+SELECT q.id, r._ROW_ID, r.__paimon_search_score
+FROM queries q,
+LATERAL (
+    SELECT _ROW_ID, __paimon_search_score
+    FROM vector_search('db.documents', 'embedding', q.embedding, 10,
+                       map('centroid.nprobe', '16'))
+    WHERE dt = '2026-12-01'
+) r;
+```
+
+Partition predicates prune index ranges before routing. The search projects only
+`_ROW_ID` and/or `__paimon_search_score`. Deleted rows are filtered against the
+same snapshot as the index plan.
+
+Predicates on non-partition columns of the searched table, refinement, unindexed rows
+requiring a raw scan and missing explicit probe counts cause an error. Keep the option
+disabled to use the existing search path. Spark's `spark.sql.shuffle.partitions`
+controls the exchanges. The existing lateral join parallelism option continues to
 apply to streamed `LIMIT` input only.
 
 Distance bounds (`min_distance` or `max_distance`) are not supported by centroid shuffle.

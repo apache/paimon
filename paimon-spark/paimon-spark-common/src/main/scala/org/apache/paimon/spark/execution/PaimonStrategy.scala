@@ -176,13 +176,6 @@ case class PaimonStrategy(spark: SparkSession)
         !centroidShuffleEnabled || lvs.distanceRange.isEmpty,
         "Centroid shuffle does not support distance bounds.")
       val outerOutput = if (centroidShuffleEnabled) {
-        require(
-          lvs.searchFilters.isEmpty,
-          "Centroid shuffle does not support searched-table filters.")
-        require(
-          VectorSearchResultUtils.isVectorSearchMetaOnly(lvs.vectorSearchOutput.map(_.name)),
-          "Centroid shuffle only supports searched-table row ID and score projections."
-        )
         // The query vector still binds against the full child output.
         val required =
           AttributeSet.fromAttributeSets((projects ++ filters ++ lvs.projectList).map(_.references))
@@ -488,14 +481,13 @@ case class LateralVectorSearchExec(
         case _ =>
           throw new IllegalArgumentException("Centroid shuffle requires a file store table.")
       }
-      val scan = table
-        .newBatchVectorSearchBuilder()
-        .withVectorColumn(columnName)
-        .withLimit(limit)
-        .withOptions(options.asJava)
-        .newVectorScan()
-        .scan()
+      val builder = newVectorSearchBuilder()
+      pushSearchFilters(Nil, builder)
+      val scan = builder.newVectorScan().scan()
       val plan = CentroidVectorSearchPlan.create(table, columnName, limit, options.asJava, scan)
+      if (plan.rangeCount() == 0) {
+        return sparkContext.emptyRDD[InternalRow]
+      }
       return executeCentroidShuffle(plan)
     }
 
@@ -557,10 +549,24 @@ case class LateralVectorSearchExec(
     }
   }
 
+  private def newVectorSearchBuilder(): BatchVectorSearchBuilder =
+    innerTable
+      .newBatchVectorSearchBuilder()
+      .withVectorColumn(columnName)
+      .withLimit(limit)
+      .withOptions(options.asJava)
+
   private def executeCentroidShuffle(plan: CentroidVectorSearchPlan): RDD[InternalRow] = {
     val partitions = SQLConf.get.numShufflePartitions
     val batchSize =
       math.max(1, new CoreOptions(innerTable.options()).vectorSearchLateralJoinBatchSize())
+    // Columns used only to prune partitions are not needed to project the hits.
+    val required = AttributeSet.fromAttributeSets(projectList.map(_.references))
+    val resultOutput = vectorSearchOutput.filter(required.contains)
+    require(
+      VectorSearchResultUtils.isVectorSearchMetaOnly(resultOutput.map(_.name)),
+      "Centroid shuffle only supports searched-table row ID and score projections."
+    )
     val queries = child.execute().mapPartitions {
       input =>
         val vectorProjection = UnsafeProjection.create(Seq(queryVectorExpr), child.output)
@@ -575,11 +581,11 @@ case class LateralVectorSearchExec(
 
     CentroidQueryShuffle.execute(queries, plan, partitions, batchSize, limit).mapPartitions {
       matches =>
-        val project = UnsafeProjection.create(projectList, outerOutput ++ vectorSearchOutput)
+        val project = UnsafeProjection.create(projectList, outerOutput ++ resultOutput)
         val projection = UnsafeProjection.create(output, output)
         val joined = new JoinedRow
-        val right = new GenericInternalRow(vectorSearchOutput.size)
-        val rowIdColumns = vectorSearchOutput.map(_.name == SpecialFields.ROW_ID.name())
+        val right = new GenericInternalRow(resultOutput.size)
+        val rowIdColumns = resultOutput.map(_.name == SpecialFields.ROW_ID.name())
         matches.map {
           case (outer, rowId, score) =>
             rowIdColumns.zipWithIndex.foreach {
@@ -779,11 +785,7 @@ case class LateralVectorSearchExec(
           .asJava
         (null, null, Some((rangeRead, decodedTasks)))
       case None =>
-        val builder = innerTable
-          .newBatchVectorSearchBuilder()
-          .withVectorColumn(columnName)
-          .withLimit(limit)
-          .withOptions(options.asJava)
+        val builder = newVectorSearchBuilder()
         pushSearchFilters(Seq(readBuilder, physicalReadBuilder), builder)
         (builder, builder.newVectorScan().scan(), None)
     }
@@ -840,6 +842,9 @@ case class LateralVectorSearchExec(
         predicates.asJava,
         innerTable.rowType(),
         innerTable.partitionKeys())
+      require(
+        !centroidShuffleEnabled || split.getRight.isEmpty,
+        "Centroid shuffle only supports partition predicates on the searched table.")
       if (split.getLeft.isPresent) {
         onPartitionFilter(split.getLeft.get())
       }

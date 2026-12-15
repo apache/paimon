@@ -32,14 +32,18 @@ import org.apache.paimon.globalindex.VectorIndexUtils;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
+import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.options.VectorIndexOptions;
+import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+
+import javax.annotation.Nullable;
 
 import java.io.Serializable;
 import java.util.ArrayList;
@@ -68,7 +72,7 @@ public final class CentroidVectorSearchPlan implements Serializable {
     private final int limit;
     private final int centroidNprobe;
     private final Map<String, String> options;
-    private final String indexType;
+    @Nullable private final String indexType;
     private final List<IndexVectorSearchSplit> splits;
     private final List<RoaringNavigableMap64> includeRowIds;
 
@@ -87,9 +91,27 @@ public final class CentroidVectorSearchPlan implements Serializable {
                 "Centroid shuffle requires a single-vector column, got '%s'.",
                 columnName);
         int centroidNprobe = requiredCentroidNprobe(options);
+        PartitionPredicate partitionFilter =
+                plan instanceof DataEvolutionVectorScan.PartitionedPlan
+                        ? ((DataEvolutionVectorScan.PartitionedPlan) plan).partitionFilter()
+                        : null;
         List<IndexVectorSearchSplit> splits = new ArrayList<>();
         String indexType = null;
         for (VectorSearchSplit source : plan.splits()) {
+            // FULL computes gaps over the table-wide row-ID space. A gap can be entirely
+            // outside the selected partitions. Never discard raw rows in a selected partition.
+            if (partitionFilter != null
+                    && source instanceof RawVectorSearchSplit
+                    && table.newSnapshotReader()
+                            .withSnapshot(snapshot)
+                            .withMode(ScanMode.ALL)
+                            .withPartitionFilter(partitionFilter)
+                            .withRowRanges(((RawVectorSearchSplit) source).rowRanges())
+                            .read()
+                            .splits()
+                            .isEmpty()) {
+                continue;
+            }
             checkArgument(
                     source instanceof IndexVectorSearchSplit,
                     "Centroid shuffle requires index-only search for column '%s', found %s.",
@@ -112,22 +134,12 @@ public final class CentroidVectorSearchPlan implements Serializable {
                     "Centroid shuffle requires centroid-sharded index files in row range [%s, %s].",
                     split.rowRangeStart(),
                     split.rowRangeEnd());
-            String type = files.get(0).indexType();
-            if (indexType == null) {
-                indexType = type;
-            } else {
-                checkArgument(
-                        indexType.equals(type),
-                        "Centroid shuffle requires one index type, found %s and %s.",
-                        indexType,
-                        type);
-            }
+            indexType = checkIndexType(indexType, files.get(0).indexType());
             splits.add(split);
         }
-        checkArgument(
-                indexType != null,
-                "Centroid shuffle found no searchable centroid index ranges for column '%s'.",
-                columnName);
+        if (splits.isEmpty()) {
+            indexType = emptyPlanIndexType(table, snapshot, field, partitionFilter);
+        }
         checkArgument(
                 !"diskann".equals(indexType) || !options.containsKey("ivf.nprobe"),
                 "Use centroid.nprobe for DiskANN outer routing and diskann.l_search for graph search.");
@@ -155,7 +167,10 @@ public final class CentroidVectorSearchPlan implements Serializable {
             ranges.add(range);
         }
         RoaringNavigableMap64 liveRows =
-                GlobalIndexLiveRowFilter.liveRows(table, snapshot, null, ranges);
+                ranges.isEmpty()
+                        ? null
+                        : GlobalIndexLiveRowFilter.liveRows(
+                                table, snapshot, partitionFilter, ranges);
         List<RoaringNavigableMap64> includeRows = new ArrayList<>(ranges.size());
         for (Range range : ranges) {
             RoaringNavigableMap64 include =
@@ -167,6 +182,46 @@ public final class CentroidVectorSearchPlan implements Serializable {
         }
         return new CentroidVectorSearchPlan(
                 table, columnName, limit, centroidNprobe, options, indexType, splits, includeRows);
+    }
+
+    private static String checkIndexType(@Nullable String current, String next) {
+        checkArgument(
+                current == null || current.equals(next),
+                "Centroid shuffle requires one index type, found %s and %s.",
+                current,
+                next);
+        return next;
+    }
+
+    // Pruned partitions and all-null ranges have no probes. Check the index exists at the
+    // planned snapshot, but never apply options from another partition to an empty selection.
+    @Nullable
+    private static String emptyPlanIndexType(
+            FileStoreTable table,
+            Snapshot snapshot,
+            DataField field,
+            @Nullable PartitionPredicate partitionFilter) {
+        List<IndexManifestEntry> routers =
+                table.store()
+                        .newIndexFileHandler()
+                        .scan(
+                                snapshot,
+                                entry -> {
+                                    IndexFileMeta file = entry.indexFile();
+                                    return CentroidIndexMeta.isRoutingModel(file)
+                                            && file.globalIndexMeta().indexFieldId() == field.id();
+                                });
+        checkArgument(
+                !routers.isEmpty(),
+                "Centroid shuffle found no searchable centroid index ranges for column '%s'.",
+                field.name());
+        String type = null;
+        for (IndexManifestEntry router : routers) {
+            if (partitionFilter == null || partitionFilter.test(router.partition())) {
+                type = checkIndexType(type, router.indexFile().indexType());
+            }
+        }
+        return type;
     }
 
     private static int requiredCentroidNprobe(Map<String, String> options) {
@@ -190,7 +245,7 @@ public final class CentroidVectorSearchPlan implements Serializable {
             int limit,
             int centroidNprobe,
             Map<String, String> options,
-            String indexType,
+            @Nullable String indexType,
             List<IndexVectorSearchSplit> splits,
             List<RoaringNavigableMap64> includeRowIds) {
         this.table = table;

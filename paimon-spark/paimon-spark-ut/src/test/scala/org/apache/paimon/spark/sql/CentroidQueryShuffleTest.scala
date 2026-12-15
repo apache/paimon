@@ -92,9 +92,18 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
         read(enabled = true, probes = 1, predicate = false) ==
           read(enabled = false, probes = 1, predicate = false))
       assert(read(enabled = false, probes = 0, predicate = false).nonEmpty)
-      assert(read(enabled = false, probes = 2, predicate = true).nonEmpty)
+      val filtered = read(enabled = true, probes = 2, predicate = true)
+      assert(filtered.nonEmpty)
+      assert(filtered == read(enabled = false, probes = 2, predicate = true))
+      val partitionIds =
+        spark.sql("SELECT _ROW_ID FROM T WHERE p = 1").collect().map(_.getLong(0)).toSet
+      assert(filtered.forall(row => partitionIds.contains(row.getLong(1))))
 
       val options = "map('centroid.nprobe','2','ivf.nprobe','1')"
+      val other = readLateralRows(true, options, expectShuffle = true, filter = "WHERE p = 0")
+      assert(other.size == filtered.size)
+      assert(other.forall(row => !partitionIds.contains(row.getLong(1))))
+      assert(!other.exists(_.getLong(1) == deletedRowId))
       val hits = "r._ROW_ID, r.__paimon_search_score"
       val orderById = "ORDER BY q.qid, r._ROW_ID"
 
@@ -149,7 +158,18 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
       Seq("", "0", "-1", "bad").foreach {
         value => checkRejected("to be a positive integer", s"map('centroid.nprobe','$value')")
       }
-      checkRejected("does not support searched-table filters", filter = "WHERE p = 1")
+      checkRejected("only supports partition predicates", filter = "WHERE id > 1")
+      checkRejected("only supports partition predicates", filter = "WHERE p = 1 AND id > 1")
+
+      Seq(2, 99).foreach {
+        partition =>
+          // A partition containing only null vectors and a missing partition both have no probes.
+          val filter = s"WHERE p = $partition"
+          assert(readLateralRows(true, options, expectShuffle = false, filter = filter).isEmpty)
+          assert(readLateralRows(false, options, expectShuffle = false, filter = filter).isEmpty)
+      }
+      checkRejected("to be a positive integer", "map('centroid.nprobe','0')", "WHERE p = 99")
+
       checkRejected(
         "only supports searched-table row ID and score projections",
         select = "q.qid, r.id",
@@ -161,7 +181,42 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
 
       spark.sql("INSERT INTO T VALUES (65, array(2.0f, 1.0f), 3)").collect()
       checkRejected("requires index-only search")
+      checkRejected("requires index-only search", filter = "WHERE p = 3")
       assert(readLateralRows(false, options, expectShuffle = false).nonEmpty)
+      // An unindexed partition outside the selection cannot enter the search.
+      assert(read(enabled = true, probes = 2, predicate = true) == filtered)
+      val full = "map('centroid.nprobe','2','ivf.nprobe','1','vector-index.search-mode','full')"
+      assert(readLateralRows(true, full, expectShuffle = true, filter = "WHERE p = 1") == filtered)
+      checkRejected("requires index-only search", full, "WHERE p = 3")
+      val fast = "map('centroid.nprobe','2','ivf.nprobe','1','vector-index.search-mode','fast')"
+      assert(readLateralRows(true, fast, expectShuffle = false, filter = "WHERE p = 3").isEmpty)
+    }
+  }
+
+  test("centroid shuffle distinguishes an empty index from a missing index") {
+    withTable("T", "Q") {
+      spark.sql("""CREATE TABLE T (v ARRAY<FLOAT>, p INT) PARTITIONED BY (p)
+                  |TBLPROPERTIES ('bucket'='-1', 'row-tracking.enabled'='true',
+                  |'data-evolution.enabled'='true', 'vector-index.search-mode'='fast')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO T VALUES (CAST(NULL AS ARRAY<FLOAT>), 0)").collect()
+      spark.sql("CREATE TABLE Q (qid BIGINT, v ARRAY<FLOAT>) TBLPROPERTIES ('bucket'='-1')")
+      spark.sql("INSERT INTO Q VALUES (0, array(0.0f, 1.0f))").collect()
+      val opts = "map('centroid.nprobe','1','ivf.nprobe','1')"
+      def search(filter: String): Seq[Row] =
+        readLateralRows(true, opts, expectShuffle = false, filter = filter)
+
+      val error = intercept[IllegalArgumentException](search("WHERE p = 99"))
+      assert(error.getMessage.contains("no searchable centroid index ranges"))
+      spark
+        .sql("""CALL sys.create_global_index(table=>'test.T',index_column=>'v',
+               |index_type=>'ivf-flat',
+               |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=2,ivf-flat.nlist=1')
+               |""".stripMargin)
+        .collect()
+      assert(search("").isEmpty)
+      assert(search("WHERE p = 0").isEmpty)
+      assert(search("WHERE p = 99").isEmpty)
     }
   }
 
