@@ -450,7 +450,8 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                         indexFiles.stream()
                                 .map(file -> file.globalIndexMeta().rowRange())
                                 .collect(Collectors.toList()),
-                        eligibleRows);
+                        eligibleRows,
+                        table.globalIndexCache());
             } catch (IOException e) {
                 throw new RuntimeException("Failed to evaluate composite global index query", e);
             }
