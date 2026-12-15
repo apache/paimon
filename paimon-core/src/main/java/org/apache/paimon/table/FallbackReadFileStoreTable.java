@@ -561,6 +561,8 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         protected final DataTableScan mainScan;
         protected final DataTableScan fallbackScan;
         @Nullable protected RowType readType;
+        @Nullable private Filter<Integer> levelFilter;
+        private boolean hasLevelFilter;
         private Set<String> userFilterFields = Collections.emptySet();
         private PartitionPredicate mainPartitionPredicate;
         private PartitionPredicate fallbackPartitionPredicate;
@@ -705,6 +707,8 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
 
         @Override
         public FallbackReadScan withLevelFilter(Filter<Integer> levelFilter) {
+            this.levelFilter = levelFilter;
+            this.hasLevelFilter = true;
             mainScan.withLevelFilter(levelFilter);
             fallbackScan.withLevelFilter(levelFilter);
             return this;
@@ -742,13 +746,13 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         public TableScan.Plan plan() {
             List<Split> splits = new ArrayList<>();
             Set<BinaryRow> completePartitions =
-                    new HashSet<>(newPartitionListingScan(true).listPartitions());
+                    new HashSet<>(newPartitionListingScan(true, false).listPartitions());
             for (Split split : mainScan.plan().splits()) {
                 splits.add(toFallbackSplit(split, false));
             }
 
             List<BinaryRow> remainingPartitions =
-                    newPartitionListingScan(false).listPartitions().stream()
+                    newPartitionListingScan(false, false).listPartitions().stream()
                             .filter(p -> !completePartitions.contains(p))
                             .collect(Collectors.toList());
             if (!remainingPartitions.isEmpty()) {
@@ -765,14 +769,16 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
 
         @Override
         public List<PartitionEntry> listPartitionEntries() {
-            DataTableScan mainListingScan = newPartitionListingScan(true);
-            DataTableScan fallbackListingScan = newPartitionListingScan(false);
+            DataTableScan mainListingScan = newPartitionListingScan(true, true);
+            DataTableScan fallbackListingScan = newPartitionListingScan(false, true);
             List<PartitionEntry> partitionEntries =
                     new ArrayList<>(mainListingScan.listPartitionEntries());
             Set<BinaryRow> partitions =
-                    partitionEntries.stream()
-                            .map(PartitionEntry::partition)
-                            .collect(Collectors.toSet());
+                    hasRestrictiveLevelFilter()
+                            ? new HashSet<>(newPartitionListingScan(true, false).listPartitions())
+                            : partitionEntries.stream()
+                                    .map(PartitionEntry::partition)
+                                    .collect(Collectors.toSet());
             List<PartitionEntry> fallBackPartitionEntries =
                     fallbackListingScan.listPartitionEntries();
             fallBackPartitionEntries.stream()
@@ -810,9 +816,15 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
             return fallbackPartitionPredicate;
         }
 
-        private DataTableScan newPartitionListingScan(boolean isMain) {
+        protected boolean hasRestrictiveLevelFilter() {
+            return hasLevelFilter
+                    && levelFilter != null
+                    && levelFilter != Filter.<Integer>alwaysTrue();
+        }
+
+        private DataTableScan newPartitionListingScan(boolean isMain, boolean applyLevelFilter) {
             DataTableScan scan = scanCreator.apply(isMain ? wrappedTable : fallbackTable);
-            configureBranchScan(scan, isMain);
+            configureBranchScan(scan, isMain, applyLevelFilter);
             return scan;
         }
 
@@ -829,7 +841,21 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
 
         /** Applies the shared read type and partition conditions to a newly created branch scan. */
         protected void configureBranchScan(DataTableScan scan, boolean isMain) {
+            configureBranchScan(scan, isMain, false);
+        }
+
+        /**
+         * Applies the shared read type, level filter, and partition conditions to a newly created
+         * branch scan. When a level filter has been set and {@code applyLevelFilter} is false, this
+         * clears the branch scan's default level filter without pushing a restrictive filter into
+         * partition-ownership or anchor discovery.
+         */
+        protected void configureBranchScan(
+                DataTableScan scan, boolean isMain, boolean applyLevelFilter) {
             scan.withReadType(branchReadType());
+            if (hasLevelFilter) {
+                scan.withLevelFilter(applyLevelFilter ? levelFilter : null);
+            }
             if (isMain && getMainPartitionPredicate() != null) {
                 scan.withPartitionFilter(getMainPartitionPredicate());
             } else if (!isMain && getFallbackPartitionPredicate() != null) {

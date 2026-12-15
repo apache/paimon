@@ -275,6 +275,7 @@ public class RESTCatalogServer {
             new ConcurrentHashMap<>();
 
     private volatile boolean partitionListingSupported = true;
+    private volatile boolean partitionListingByNamesSupported = true;
     private volatile boolean partitionOptionsCreateSupported = true;
     private volatile boolean schemaEndpointsSupported = true;
     private volatile MockResponse nextBranchDropResponse;
@@ -352,6 +353,10 @@ public class RESTCatalogServer {
 
     public void setPartitionListingSupported(boolean partitionListingSupported) {
         this.partitionListingSupported = partitionListingSupported;
+    }
+
+    public void setPartitionListingByNamesSupported(boolean partitionListingByNamesSupported) {
+        this.partitionListingByNamesSupported = partitionListingByNamesSupported;
     }
 
     public void setPartitionOptionsCreateSupported(boolean partitionOptionsCreateSupported) {
@@ -666,10 +671,12 @@ public class RESTCatalogServer {
                             catalog.markDonePartitions(
                                     identifier, markDonePartitionsRequest.getPartitionSpecs());
                             return new MockResponse().setResponseCode(200);
-                        } else if (!partitionListingSupported
-                                && ((isPartitions && "GET".equals(restAuthParameter.method()))
-                                        || isListPartitionsByNames
-                                        || isListPartitionsByFilter)) {
+                        } else if ((!partitionListingSupported
+                                        && ((isPartitions
+                                                        && "GET".equals(restAuthParameter.method()))
+                                                || isListPartitionsByNames
+                                                || isListPartitionsByFilter))
+                                || (!partitionListingByNamesSupported && isListPartitionsByNames)) {
                             return mockResponse(new ErrorResponse(null, null, "", 501), 501);
                         } else if (isDropPartitions) {
                             synchronized (tableLifecycleLocks.lock(identifier.getFullName())) {

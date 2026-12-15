@@ -525,14 +525,17 @@ public class ChainGroupReadTable extends FallbackReadFileStoreTable {
 
         @Override
         public List<PartitionEntry> listPartitionEntries() {
-            DataTableScan snapshotScan = newChainPartitionListingScan(true);
-            DataTableScan deltaScan = newChainPartitionListingScan(false);
+            DataTableScan snapshotScan = newChainPartitionListingScan(true, true);
+            DataTableScan deltaScan = newChainPartitionListingScan(false, true);
             List<PartitionEntry> partitionEntries =
                     new ArrayList<>(snapshotScan.listPartitionEntries());
             Set<BinaryRow> partitions =
-                    partitionEntries.stream()
-                            .map(PartitionEntry::partition)
-                            .collect(Collectors.toSet());
+                    hasRestrictiveLevelFilter()
+                            ? new HashSet<>(
+                                    newChainPartitionListingScan(true, false).listPartitions())
+                            : partitionEntries.stream()
+                                    .map(PartitionEntry::partition)
+                                    .collect(Collectors.toSet());
             List<PartitionEntry> fallBackPartitionEntries = deltaScan.listPartitionEntries();
             fallBackPartitionEntries.stream()
                     .filter(e -> !partitions.contains(e.partition()))
@@ -541,11 +544,16 @@ public class ChainGroupReadTable extends FallbackReadFileStoreTable {
         }
 
         private DataTableScan newChainPartitionListingScan(boolean snapshot) {
+            return newChainPartitionListingScan(snapshot, false);
+        }
+
+        private DataTableScan newChainPartitionListingScan(
+                boolean snapshot, boolean applyLevelFilter) {
             DataTableScan scan =
                     snapshot
                             ? chainGroupReadTable.newSnapshotScan(scanCreator)
                             : chainGroupReadTable.newDeltaScan(scanCreator);
-            configureBranchScan(scan, snapshot);
+            configureBranchScan(scan, snapshot, applyLevelFilter);
             return scan;
         }
 
@@ -572,7 +580,7 @@ public class ChainGroupReadTable extends FallbackReadFileStoreTable {
                                     ? chainGroupReadTable.newSnapshotScan(scanCreator)
                                     : chainGroupReadTable.newDeltaScan(scanCreator))
                             .withoutAuthPartitionPushdown();
-            configureBranchScan(scan, snapshot);
+            configureBranchScan(scan, snapshot, true);
             if (keyPredicate != null) {
                 scan.withFilter(keyPredicate);
             }
