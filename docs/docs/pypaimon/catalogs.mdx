@@ -183,7 +183,8 @@ before the `$branch_` suffix as the boundary between the database and table name
 Dots inside a branch name are preserved. Quote a database component containing
 a literal `$branch_`, as in `` catalog.get_table('sales.`region$branch_uk`.orders') ``.
 The following calls use
-the REST catalog created above and the database `sales.cn`.
+the REST catalog created above and the database `sales.cn`, as in
+[Spark](../spark/catalogs#nested-namespaces).
 
 ```python
 table = catalog.get_table('sales.cn.orders')
