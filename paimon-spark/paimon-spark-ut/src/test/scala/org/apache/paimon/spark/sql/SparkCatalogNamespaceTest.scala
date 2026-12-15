@@ -19,6 +19,7 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.data.BlobViewStruct
 import org.apache.paimon.fs.Path
 import org.apache.paimon.spark.{PaimonSparkTestWithRestCatalogBase, SparkCatalog}
 import org.apache.paimon.table.FileStoreTable
@@ -198,6 +199,27 @@ class SparkCatalogNamespaceTest extends PaimonSparkTestWithRestCatalogBase {
     sql("USE paimon.default")
   }
 
+  test("a failed catalog load cannot redirect a table function or cleanup to a local database") {
+    sql("CREATE NAMESPACE paimon.unavailable.sales")
+    sql("CREATE TABLE paimon.unavailable.sales.t (id INT) USING paimon")
+    sql("USE paimon.default")
+    withSparkSQLConf("spark.sql.catalog.unavailable" -> "missing.FailedCatalog") {
+      Seq(
+        "SELECT * FROM paimon_incremental_query('unavailable.sales.t', '0', '1')",
+        "CALL sys.remove_orphan_files(table => 'unavailable.sales.*', dry_run => true)",
+        "CALL sys.remove_orphan_blobs(table => 'unavailable.sales.*', dry_run => true)"
+      ).foreach {
+        statement =>
+          restCatalogServer.clearReceivedHeaders()
+          val failure = intercept[Exception](sql(statement).collect())
+          assert(failure.getMessage.contains("missing.FailedCatalog"))
+          val path = "/v1/paimon/databases/unavailable.sales/tables"
+          assert(restCatalogServer.getReceivedHeaders(path).isEmpty)
+          assert(restCatalogServer.getReceivedHeaders(path + "/t").isEmpty)
+      }
+    }
+  }
+
   test("two-part procedure and function arguments always include a database") {
     sql("CREATE NAMESPACE fs.paimon")
     sql("CREATE TABLE fs.paimon.orders (id INT) USING paimon TBLPROPERTIES ('bucket'='-1')")
@@ -214,6 +236,133 @@ class SparkCatalogNamespaceTest extends PaimonSparkTestWithRestCatalogBase {
     } finally {
       sql("USE paimon.default")
     }
+  }
+
+  test("orphan cleanup resolves database wildcards like single tables even with no branches") {
+    sql("CREATE DATABASE paimon.archive.eu")
+    sql("CREATE DATABASE paimon.paimon.archive.eu")
+    sql("CREATE TABLE paimon.archive.eu.orders (id INT) USING paimon")
+    sql("CREATE TABLE paimon.paimon.archive.eu.other (id INT) USING paimon")
+    sql("INSERT INTO paimon.archive.eu.orders VALUES (11)")
+    sql("USE paimon.default")
+    for {
+      proc <- Seq("remove_orphan_files", "remove_orphan_blobs")
+      mode <- Seq("local", "distributed")
+    } {
+      restCatalogServer.clearReceivedHeaders()
+      sql(s"CALL sys.$proc(table => 'paimon.archive.eu.*', dry_run => true, mode => '$mode')")
+        .collect()
+      assert(
+        !restCatalogServer.getReceivedHeaders("/v1/paimon/databases/archive.eu/tables").isEmpty)
+      assert(
+        restCatalogServer
+          .getReceivedHeaders("/v1/paimon/databases/paimon.archive.eu/tables")
+          .isEmpty)
+    }
+    intercept[IllegalArgumentException] {
+      sql("CALL sys.remove_orphan_files(table => 'nested.archive.eu.*', dry_run => true)").collect()
+    }
+  }
+
+  test("describe a partition in a nested database") {
+    sql("CREATE NAMESPACE nested.facts.daily")
+    sql("CREATE TABLE nested.facts.daily.t (id INT, dt INT) USING paimon PARTITIONED BY (dt)")
+    sql("INSERT INTO nested.facts.daily.t VALUES (1, 2)")
+    restCatalogServer.clearReceivedHeaders()
+    val rows = sql("DESCRIBE FORMATTED paimon.facts.daily.t PARTITION (dt=2)").collect()
+    assert(
+      !restCatalogServer.getReceivedHeaders("/v1/paimon/databases/facts.daily/tables/t").isEmpty)
+    if (gteqSpark4_2) {
+      // Spark's DescribePartition command reports partition values without a Database row.
+      assert(
+        rows.exists(row => row.getString(0) == "Partition Values" && row.getString(1) == "[dt=2]"))
+    } else {
+      assert(
+        rows.exists(row => row.getString(0) == "Database" && row.getString(1) == "facts.daily"))
+    }
+  }
+
+  test("session options distinguish dotted table names from nested databases") {
+    sql("CREATE NAMESPACE nested.opts")
+    sql("CREATE NAMESPACE nested.opts.cn")
+    val nested = "nested.opts.cn.orders"
+    val dotted = "nested.opts.`cn.orders`"
+    Seq(nested, dotted).foreach {
+      name =>
+        sql(s"CREATE TABLE $name (id INT) USING paimon TBLPROPERTIES ('bucket'='-1')")
+        sql(s"INSERT INTO $name VALUES (1)")
+        sql(s"INSERT INTO $name VALUES (2)")
+    }
+
+    withSparkSQLConf("spark.paimon.nested.opts.cn.orders.scan.snapshot-id" -> "1") {
+      checkAnswer(sql(s"SELECT * FROM $nested"), Row(1))
+      checkAnswer(sql(s"SELECT * FROM $dotted"), Seq(Row(1), Row(2)))
+    }
+    withSparkSQLConf("spark.paimon.nested.opts.`cn.orders`.scan.snapshot-id" -> "1") {
+      checkAnswer(sql(s"SELECT * FROM $dotted"), Row(1))
+      checkAnswer(sql(s"SELECT * FROM $nested"), Seq(Row(1), Row(2)))
+    }
+    withSparkSQLConf("spark.paimon.*.opts.*.scan.snapshot-id" -> "1") {
+      checkAnswer(sql(s"SELECT * FROM $dotted"), Row(1))
+      checkAnswer(sql(s"SELECT * FROM $nested"), Seq(Row(1), Row(2)))
+    }
+  }
+
+  test("dotted objects and nested databases keep independent snapshots and views") {
+    sql("USE paimon.default")
+    sql("CREATE NAMESPACE paimon.mix")
+    sql("CREATE NAMESPACE paimon.mix.cn")
+    sql("CREATE TABLE paimon.mix.cn.orders (id INT) USING paimon")
+    sql("CREATE TABLE paimon.mix.`cn.orders` (id INT) USING paimon")
+    sql("INSERT INTO paimon.mix.cn.orders VALUES (1)")
+    sql("INSERT INTO paimon.mix.`cn.orders` VALUES (2), (3)")
+    checkAnswer(sql("SELECT * FROM paimon.mix.cn.orders"), Row(1))
+    checkAnswer(sql("SELECT * FROM paimon.mix.`cn.orders`"), Seq(Row(2), Row(3)))
+    sql("CREATE VIEW paimon.mix.cn.daily AS SELECT * FROM paimon.mix.cn.orders")
+    checkAnswer(sql("SHOW VIEWS IN paimon.mix.cn"), Row("mix.cn", "daily", false))
+    assert(sql("SHOW VIEWS IN paimon.mix").collect().isEmpty)
+    sql("DROP TABLE paimon.mix.`cn.orders`")
+    checkAnswer(sql("SELECT * FROM paimon.mix.cn.orders"), Row(1))
+  }
+
+  test("blob_view retains the resolved nested table identifier") {
+    sql("USE paimon.default")
+    sql("CREATE NAMESPACE paimon.media.cn")
+    sql(
+      "CREATE TABLE paimon.media.cn.images (id INT, picture BINARY) USING paimon " +
+        "TBLPROPERTIES ('row-tracking.enabled'='true', 'data-evolution.enabled'='true', " +
+        "'blob-field'='picture', 'bucket'='-1')")
+    val result = sql("SELECT sys.blob_view('media.cn.images', 'picture', 42L)").collect()
+    val ref = BlobViewStruct.deserialize(result.head.getAs[Array[Byte]](0))
+    assert(ref.identifier() == Identifier.create("media.cn", "images"))
+    assert(ref.rowId() == 42L)
+    sql("INSERT INTO paimon.media.cn.images VALUES (1, X'48656C6C6F')")
+    sql(
+      "CREATE TABLE paimon.media.cn.refs (id INT, ref BINARY) USING paimon " +
+        "TBLPROPERTIES ('row-tracking.enabled'='true', 'data-evolution.enabled'='true', " +
+        "'blob-field'='ref', 'blob-view-field'='ref', 'bucket'='-1')")
+    sql(
+      "INSERT INTO paimon.media.cn.refs " +
+        "SELECT id, sys.blob_view('media.cn.images', 'picture', _ROW_ID) " +
+        "FROM paimon.media.cn.`images$row_tracking`")
+    checkAnswer(sql("SELECT id, hex(ref) FROM paimon.media.cn.refs"), Row(1, "48656C6C6F"))
+  }
+
+  test("blob-descriptor.source-table uses the REST database boundary") {
+    sql("CREATE NAMESPACE paimon.archive.cn")
+    val options = "'data-evolution.enabled'='true', 'row-tracking.enabled'='true', " +
+      "'bucket'='-1', 'blob-field'='picture'"
+    sql(
+      "CREATE TABLE paimon.archive.cn.images (id INT, picture BINARY) USING paimon " +
+        s"TBLPROPERTIES ($options)")
+    sql("INSERT INTO paimon.archive.cn.images VALUES (1, X'4869')")
+    sql("ALTER TABLE paimon.archive.cn.images SET TBLPROPERTIES ('blob-as-descriptor'='true')")
+    sql(
+      "CREATE TABLE paimon.archive.cn.backup (id INT, picture BINARY) USING paimon " +
+        s"TBLPROPERTIES ($options, 'blob-descriptor.source-table'='archive.cn.images')")
+    sql("INSERT INTO paimon.archive.cn.backup SELECT * FROM paimon.archive.cn.images")
+    sql("DROP TABLE paimon.archive.cn.images")
+    checkAnswer(sql("SELECT hex(picture) FROM paimon.archive.cn.backup"), Row("4869"))
   }
 
   test("a physical parent and its child can coexist without dropping the child") {

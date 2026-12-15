@@ -207,6 +207,10 @@ single-argument parser keeps the first dot as the boundary so that existing obje
 names containing dots still work. Use `table.identifier()` to retrieve the original
 identifier from a loaded table.
 
+The REST catalog uses the same boundary for `blob-descriptor.source-table`.
+For example, `media.cn.images` selects table `images` in `media.cn`, while
+`` media.`cn.images` `` selects table `cn.images` in `media`.
+
 Table-valued functions use the full current namespace for an unqualified table.
 After `USE paimon.sales.cn`, the arguments `'orders'`, `'sales.cn.orders'` and
 `'paimon.sales.cn.orders'` select the same table in `paimon_incremental_query`.
@@ -236,6 +240,10 @@ without a namespace keeps the table in its current database. Enable
 `PaimonSparkSessionExtensions` to resolve catalog-qualified rename targets.
 Without the extension, SparkCatalog rejects ambiguous targets. You can also
 quote an entire dotted database name, as in `` RENAME TO `sales.cn`.orders ``.
+
+Blob views that reference a dotted database use version 2 of `BlobViewStruct`.
+Upgrade readers before writing these references. References to single-level databases
+continue to use version 1, including when the table name contains dots.
 
 ## SparkGenericCatalog
 
