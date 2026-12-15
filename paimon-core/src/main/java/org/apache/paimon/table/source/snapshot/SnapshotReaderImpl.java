@@ -38,8 +38,6 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.PartitionEntry;
-import org.apache.paimon.mergetree.SortedRun;
-import org.apache.paimon.mergetree.compact.IntervalPartition;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.DataEvolutionFileStoreScan;
 import org.apache.paimon.operation.FileStoreScan;
@@ -935,8 +933,9 @@ public class SnapshotReaderImpl implements SnapshotReader {
     }
 
     /**
-     * Add the unchanged entries whose key range overlaps with a changed file back to both sides of
-     * the diff, because their records have to be merged with the records of that file.
+     * Add the unchanged entries whose key range overlaps with the key range of a changed file back
+     * to both sides of the diff. These are all the files which can hold a changed key, the other
+     * keys have the same files on both sides.
      */
     private void keepOverlappingUnchangedFiles(
             Set<ManifestEntry> unchangedEntries,
@@ -945,33 +944,43 @@ public class SnapshotReaderImpl implements SnapshotReader {
         if (unchangedEntries.isEmpty()) {
             return;
         }
-        Map<String, ManifestEntry> unchanged = new HashMap<>();
-        Map<String, DataFileMeta> files = new HashMap<>();
-        for (ManifestEntry entry : unchangedEntries) {
-            unchanged.put(entry.fileName(), entry);
-            files.put(entry.fileName(), entry.file());
+        RecordComparator comparator = keyComparator();
+        List<DataFileMeta> changedFiles = new ArrayList<>();
+        beforeEntries.forEach(entry -> changedFiles.add(entry.file()));
+        dataEntries.forEach(entry -> changedFiles.add(entry.file()));
+        changedFiles.sort((a, b) -> comparator.compare(a.minKey(), b.minKey()));
+
+        // merge the key ranges of the changed files
+        List<BinaryRow> minKeys = new ArrayList<>();
+        List<BinaryRow> maxKeys = new ArrayList<>();
+        for (DataFileMeta file : changedFiles) {
+            int last = maxKeys.size() - 1;
+            if (last >= 0 && comparator.compare(file.minKey(), maxKeys.get(last)) <= 0) {
+                if (comparator.compare(file.maxKey(), maxKeys.get(last)) > 0) {
+                    maxKeys.set(last, file.maxKey());
+                }
+            } else {
+                minKeys.add(file.minKey());
+                maxKeys.add(file.maxKey());
+            }
         }
-        beforeEntries.forEach(entry -> files.put(entry.fileName(), entry.file()));
-        dataEntries.forEach(entry -> files.put(entry.fileName(), entry.file()));
 
         List<ManifestEntry> overlapping = new ArrayList<>();
-        for (List<SortedRun> section :
-                new IntervalPartition(new ArrayList<>(files.values()), keyComparator())
-                        .partition()) {
-            List<ManifestEntry> unchangedInSection = new ArrayList<>();
-            boolean hasChangedFile = false;
-            for (SortedRun run : section) {
-                for (DataFileMeta file : run.files()) {
-                    ManifestEntry entry = unchanged.get(file.fileName());
-                    if (entry == null) {
-                        hasChangedFile = true;
-                    } else {
-                        unchangedInSection.add(entry);
-                    }
+        for (ManifestEntry entry : unchangedEntries) {
+            DataFileMeta file = entry.file();
+            // the first range which does not end before the file
+            int low = 0;
+            int high = maxKeys.size();
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                if (comparator.compare(maxKeys.get(mid), file.minKey()) < 0) {
+                    low = mid + 1;
+                } else {
+                    high = mid;
                 }
             }
-            if (hasChangedFile) {
-                overlapping.addAll(unchangedInSection);
+            if (low < maxKeys.size() && comparator.compare(minKeys.get(low), file.maxKey()) <= 0) {
+                overlapping.add(entry);
             }
         }
         if (!overlapping.isEmpty()) {
