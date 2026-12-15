@@ -17,8 +17,10 @@
 
 """Build a standalone MP4 header and one exact source byte range, with no media decoding."""
 
+import io
 import re
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -80,20 +82,72 @@ def _update_duration(kind, raw, scale, duration):
 
 
 def _read_at(view, pos, n):
-    view.seek(int(pos))
-    buf = view.read(int(n))
+    read_at = getattr(view, "video_read_at", None)
+    if read_at is None:
+        view.seek(int(pos))
+        buf = view.read(int(n))
+    else:
+        buf = read_at(int(pos), int(n))
     _require(len(buf) == n, "short_index_read")
     return buf
 
 
-def _check_av1_start(view, offset, size):
-    """AV1 ISOBMFF section 2.4 requires an in-band sequence header and a shown key frame."""
+def _check_headers(view, indices, check):
+    # Only position-based reads can safely share an OSS stream. Bound the
+    # number of queued requests and drain running reads before closing it.
+    if getattr(view, "video_read_at", None) is None or len(indices) < 2:
+        for i in indices:
+            check(i)
+        return
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for start in range(0, len(indices), 128):
+            list(pool.map(check, indices[start:start + 128]))
+
+
+def _bit_reader(data, error):
+    """Read the bounded prefix of a codec header, MSB first."""
+    value = int.from_bytes(data, "big")
+    left = len(data) * 8
+
+    def read(width):
+        nonlocal left
+        left -= width
+        _require(left >= 0, error)
+        return (value >> left) & ((1 << width) - 1)
+
+    return read
+
+
+def _check_av1_sequence(prefix):
+    # AV1 section 5.5.1. The key frame may belong to the base layer even
+    # when the sequence header advertises other temporal or spatial layers.
+    read = _bit_reader(prefix, "invalid_av1_sequence")
+    read(4)  # seq_profile, still_picture
+    _require(not read(1), "unsupported_av1_reduced_header")
+    if read(1):  # timing_info_present_flag
+        read(64)  # num_units_in_display_tick, time_scale
+        if read(1):  # equal_picture_interval
+            zeros = 0
+            while not read(1):  # num_ticks_per_picture_minus_1, coded as uvlc()
+                zeros += 1
+                _require(zeros < 32, "invalid_av1_sequence")
+            read(zeros)
+        if read(1):  # decoder_model_info_present_flag
+            read(5 + 32 + 5 + 5)
+    read(1)  # initial_display_delay_present_flag
+    _require(read(5) == 0, "unsupported_av1_layer")  # operating_points_cnt_minus_1
+    # No scalability information, or just temporal layer 0 and spatial layer 0.
+    _require(read(12) in (0, 0x101), "unsupported_av1_layer")
+
+
+def _av1_obus(view, offset, size):
+    """Yield OBU types and bounded payload prefixes without reading entire frames."""
     end = offset + size
-    sequence = False
     for _ in range(64):
-        _require(offset < end, "no_av1_frame")
-        # An OBU header, optional extension, eight-byte LEB128 and first payload byte.
-        buf = _read_at(view, offset, min(11, end - offset))
+        if offset == end:
+            return
+        # Up to 10 bytes of OBU framing and 25 through operating_point_idc.
+        buf = _read_at(view, offset, min(35, end - offset))
         tag = buf[0]
         _require(not (tag & 0x81), "invalid_av1_obu")
         kind = (tag >> 3) & 15
@@ -117,14 +171,22 @@ def _check_av1_start(view, offset, size):
             length = end - offset - pos
         offset += pos + length
         _require(offset <= end, "invalid_av1_size")
+        yield kind, buf[pos:pos + length]
+    _require(offset == end, "too_many_av1_obus")
+
+
+def _check_av1_start(view, offset, size):
+    """AV1 ISOBMFF section 2.4 requires an in-band sequence header and a shown key frame."""
+    sequence = False
+    for kind, prefix in _av1_obus(view, offset, size):
         if kind == 1:  # OBU_SEQUENCE_HEADER
-            _require(length > 0 and not sequence, "invalid_av1_sequence")
-            _require(not (buf[pos] & 8), "unsupported_av1_reduced_header")
+            _require(not sequence, "invalid_av1_sequence")
+            _check_av1_sequence(prefix)
             sequence = True
         elif kind in (3, 6):  # OBU_FRAME_HEADER or OBU_FRAME
             _require(sequence, "missing_av1_sequence")
             # show_existing_frame=0, frame_type=KEY_FRAME (00), show_frame=1.
-            _require(length > 0 and buf[pos] & 0xF0 == 0x10, "not_av1_keyframe")
+            _require(prefix and prefix[0] & 0xF0 == 0x10, "not_av1_keyframe")
             return
         else:
             _require(kind in (2, 5, 15), "invalid_av1_obu")
@@ -143,20 +205,6 @@ def _descriptor_body(data, tag):
     raise VideoClipError("invalid_esds")
 
 
-def _mp4v_bits(data):
-    """Read the bounded prefix of a Visual Object Layer or VOP header, MSB first."""
-    value = int.from_bytes(data, "big")
-    left = len(data) * 8
-
-    def read(width):
-        nonlocal left
-        left -= width
-        _require(left >= 0, "short_mp4v_header")
-        return (value >> left) & ((1 << width) - 1)
-
-    return read
-
-
 def _mp4v_time_resolution(entry):
     # mp4v can carry other object types. Require an MPEG-4 Visual stream with
     # self-contained decoder configuration in the sample description we copy.
@@ -173,7 +221,7 @@ def _mp4v_time_resolution(entry):
     _require(vol is not None and next(layers, None) is None, "invalid_mp4v_vol")
     # Stop at the next start code even if this header is truncated.
     prefix = bytes(config[vol.end():vol.end() + 20]).partition(b"\x00\x00\x01")[0]
-    read = _mp4v_bits(prefix)
+    read = _bit_reader(prefix, "short_mp4v_header")
     read(1)  # random_accessible_vol
     _require(read(8) == 1, "unsupported_mp4v_object")
     if read(1):  # is_object_layer_identifier
@@ -190,16 +238,18 @@ def _mp4v_time_resolution(entry):
     return resolution
 
 
-def _check_mp4v_start(view, entry, offset, size):
-    """Require a coded I-VOP, optionally preceded by a Group of VOPs header."""
-    resolution = _mp4v_time_resolution(entry)
+def _check_mp4v_sample(view, offset, size, resolution, *, require_intra):
+    """Check one I- or P-VOP, optionally preceded by a Group of VOPs header."""
     buf = _read_at(view, offset, min(size, 32))
     if buf.startswith(b"\x00\x00\x01\xb3"):
         _require(len(buf) >= 7 and buf[5] & 0x10, "invalid_mp4v_gov")
         buf = buf[7:]
     _require(buf.startswith(b"\x00\x00\x01\xb6"), "missing_mp4v_vop")
-    read = _mp4v_bits(buf[4:])
-    _require(read(2) == 0, "not_mp4v_intra")
+    read = _bit_reader(buf[4:], "short_mp4v_header")
+    coding_type = read(2)
+    if require_intra:
+        _require(coding_type == 0, "not_mp4v_intra")
+    _require(coding_type in (0, 1), "unsupported_mp4v_vop")
     while read(1):  # unary modulo_time_base
         pass
     _require(read(1) == 1, "invalid_mp4v_marker")
@@ -229,7 +279,7 @@ def _check_idr(view, entry, offset, size):
 
 
 def build_plan(view, descriptor, count, width=None, height=None):
-    """Read MP4 metadata and the first sample headers only. Preserve sample bytes and timing."""
+    """Read the MP4 index and codec headers. Preserve sample bytes and timing."""
     try:
         return _build(view, descriptor, count, width, height)
     except VideoClipError:
@@ -295,8 +345,11 @@ def _build(v, d, n, width, height):
     # Build both directions of the presentation-order to decode-order mapping.
     # Clip boundaries must enclose exactly one contiguous sequence of packets.
     order = np.arange(len(pts), dtype=np.int64)
+    codec = bytes(entry[4:8])
     ctts = _child(stbl, b"ctts", required=False)
     if ctts is not None:
+        _require(codec != b"av01", "unsupported_av1_reordering")
+        _require(codec != b"mp4v", "unsupported_mp4v_reordering")
         repeats, delta = _runs(ctts, composition=True)
         order = np.argsort(order * step + np.repeat(delta, repeats), kind="stable")
     chosen = order[first:first + n]
@@ -306,24 +359,40 @@ def _build(v, d, n, width, height):
     offsets = _sample_offsets(stbl, len(pts), d.length)
     size_table = _child(stbl, b"stsz")
     fixed = _uint(size_table, 4)
-    sizes = (
-        np.full(n, fixed, dtype=">u4")
+    sample_sizes = (
+        np.broadcast_to(np.array(fixed, dtype=">u4"), (hi,))
         if fixed
-        else np.frombuffer(size_table, dtype=">u4", count=n, offset=12 + 4 * lo)
+        else np.frombuffer(size_table, dtype=">u4", count=hi, offset=12)
     )
+    sizes = sample_sizes[lo:hi]
     _require(np.all(np.diff(offsets[lo:hi]) == sizes[:-1]), "non_contiguous_samples")
     start = int(offsets[lo])
     length = int(sizes.sum())
     _require(0 < length < 2**32 - 8 and 0 <= start < start + length <= d.length, "bad_byte_extent")
 
-    codec = bytes(entry[4:8])
     if codec == b"mp4v":
-        _require(ctts is None, "unsupported_mp4v_reordering")
-        _check_mp4v_start(v, entry, start, int(sizes[0]))
+        # An uncoded VOP occupies a sample but produces no decoded frame.
+        # Even one before the cut shifts every later frame ordinal.
+        resolution = _mp4v_time_resolution(entry)
+
+        def check_vop(i):
+            _check_mp4v_sample(v, offsets[i], int(sample_sizes[i]), resolution, require_intra=i in (0, lo))
+
+        _check_headers(v, range(hi), check_vop)
     elif codec == b"av01":
         config = _child(entry[86:], b"av1C")
         _require(len(config) >= 4 and config[0] == 0x81, "invalid_av1_config")
-        _check_av1_start(v, start, int(sizes[0]))
+        if len(config) > 4:
+            for kind, prefix in _av1_obus(io.BytesIO(config[4:]), 0, len(config) - 4):
+                if kind == 1:
+                    _check_av1_sequence(prefix)
+
+        # A clip can contain several coded video sequences.
+        def check_sequence(i):
+            _check_av1_start(v, int(offsets[i]), int(sample_sizes[i]))
+
+        sync_indices = keys[:, 0]
+        _check_headers(v, sync_indices[(lo <= sync_indices) & (sync_indices < hi)], check_sequence)
     else:
         _check_idr(v, entry, start, int(sizes[0]))
 

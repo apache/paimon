@@ -23,6 +23,7 @@ from datetime import timedelta
 from typing import Optional
 from urllib.parse import urlsplit
 
+from pypaimon.common.file_io import pread, supports_pread
 from pypaimon.filesystem.uri_utils import table_relative_path
 from pypaimon.multimodal._video_clip_mp4 import VideoClipError, build_plan
 from pypaimon.table.row.blob import BlobDescriptor, OffsetInputStream, VideoFrameDescriptor
@@ -134,6 +135,13 @@ class VideoClip:
         with self.file_io.new_input_stream(d.uri) as source:
             view = OffsetInputStream(source, d.offset, d.length)
             view.video_moov_range = (d.moov_offset, d.moov_length)
+            if d.uri.startswith("oss://") and supports_pread(source):
+                def read_at(pos, size):
+                    if pos < 0 or size < 0 or pos + size > d.length:
+                        raise VideoClipError("bad_byte_extent")
+                    return pread(source, size, d.offset + pos)
+
+                view.video_read_at = read_at
             return build_plan(view, d, self.frame_count, width, height)
 
     def to_presigned_url(self, validity=timedelta(minutes=15), *,

@@ -251,7 +251,7 @@ rows with a byte range. To select the underlying MP4 explicitly, pass
 `row.descriptor.payload_descriptor` for a frame row returned by `table.blobs()`.
 To select frames within a complete MP4 BLOB use
 `VideoClip.from_blob(table, blob, start_frame=0, frame_count=120)`.
-`clip.plan()` inspects the MP4 index and the initial sample headers without
+`clip.plan()` inspects the MP4 index and codec headers without
 writing objects or decoding frames. The plan reports the byte offset, byte
 length, output frame count and native dimensions.
 
@@ -265,8 +265,17 @@ contiguous samples. The first sample must allow independent decoding.
 | MP4 video codec | Requirements for a subrange |
 | --- | --- |
 | AVC or HEVC | Start at an IDR frame. |
-| AV1 (`av01`) | Start with an in-band sequence header followed by a displayed key frame in the same sample. Only single-layer video is supported. |
+| AV1 (`av01`) | Start with an in-band sequence header followed by a displayed key frame in the same sample. Only single-layer video without a `ctts` box is supported. |
 | MPEG-4 Part 2 (`mp4v`) | Use a single Simple Object Type video object layer in the decoder configuration, without composition offsets. Start at a coded I-VOP, optionally preceded by a group header. |
+
+For MPEG-4 Part 2, an uncoded VOP occupies a sample but produces no decoded
+frame. Even an uncoded VOP before the requested range would shift the frame
+numbers. For a subrange, the planner reads up to 32 bytes per sample from the
+start of the MP4 through the last requested frame. A late cut can require many
+range reads. The planner rejects uncoded VOPs in that prefix.
+
+For AV1, the planner checks the operating point in the configuration and at
+each selected sync sample. It rejects multiple operating points or layers.
 
 A cut that would add or omit frames raises `VideoClipError`. No re-encoding
 or automatic resizing occurs.

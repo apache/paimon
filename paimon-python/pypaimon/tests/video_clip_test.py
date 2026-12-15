@@ -19,6 +19,7 @@
 
 import hashlib
 import io
+import struct
 from datetime import timedelta
 from fractions import Fraction
 from types import SimpleNamespace
@@ -39,8 +40,10 @@ from pypaimon.multimodal import (
     NoSuchKey, VideoClip, VideoClipError, VideoFrameDescriptor, connect,
 )
 from pypaimon.multimodal._video_clip_mp4 import (
-    HEADER_FLOOR, VideoCopyPlan, _check_av1_start, _check_mp4v_start, _descriptor_body, build_plan,
+    HEADER_FLOOR, VideoCopyPlan, _box, _check_av1_sequence, _check_av1_start,
+    _check_mp4v_sample, _descriptor_body, _mp4v_time_resolution, build_plan,
 )
+from pypaimon.multimodal.mp4 import _boxes, _timeline
 from pypaimon.table.row.blob import BlobDescriptor
 
 
@@ -223,14 +226,14 @@ def test_reject_non_sync_start(encoded_mp4):
 
 @pytest.mark.parametrize("prefix,code", [
     (b"\x32\x01\x10", "missing_av1_sequence"),
-    (b"\x0a\x01\x00\x32\x01\x30", "not_av1_keyframe"),
-    (b"\x0a\x01\x00\x32\x01\x00", "not_av1_keyframe"),
-    (b"\x0a\x01\x00\x32\x01\x90", "not_av1_keyframe"),
+    (b"\x0a\x03\x00\x00\x00\x32\x01\x30", "not_av1_keyframe"),
+    (b"\x0a\x03\x00\x00\x00\x32\x01\x00", "not_av1_keyframe"),
+    (b"\x0a\x03\x00\x00\x00\x32\x01\x90", "not_av1_keyframe"),
     (b"\x0a\x01\x08\x32\x01\x10", "unsupported_av1_reduced_header"),
     (b"\x0a\x80", "invalid_av1_size"),
     (b"\x0a" + b"\x80" * 8, "invalid_av1_size"),
     (b"\x0a\x05\x00", "invalid_av1_size"),
-    (b"\x0a\x01\x00\x36\x20\x01\x10", "unsupported_av1_layer"),
+    (b"\x0a\x03\x00\x00\x00\x36\x20\x01\x10", "unsupported_av1_layer"),
 ])
 def test_bad_av1_start(prefix, code):
     with pytest.raises(VideoClipError, match=code):
@@ -246,10 +249,10 @@ def test_invalid_av1_config():
 
 def test_skip_av1_metadata_without_reading_frame_payload():
     # Temporal delimiter, sequence header, metadata (128 bytes), unsized frame.
-    sample = b"\x12\x00\x0a\x01\x00\x2a\x80\x01" + bytes(128) + b"\x30\x10" + bytes(4096)
+    sample = b"\x12\x00\x0a\x03\x00\x00\x00\x2a\x80\x01" + bytes(128) + b"\x30\x10" + bytes(4096)
     stream = io.BytesIO(sample)
     _check_av1_start(stream, 0, len(sample))
-    assert stream.tell() < 160
+    assert stream.tell() < 180
 
 
 @pytest.mark.parametrize("encoded", [b"\x03\x01A", b"\x03\x80\x80\x80\x01A"])
@@ -305,19 +308,20 @@ def test_mp4v_first_vop_is_bounded_and_coded():
     data = sample_mp4(codec="mpeg4")
     pos = data.index(b"mp4v") - 4
     entry = data[pos:pos + int.from_bytes(data[pos:pos + 4], "big")]
+    resolution = _mp4v_time_resolution(entry)
     # An I-VOP can start directly, without a group header.
     vop = data.index(b"\x00\x00\x01\xb6")
     stream = io.BytesIO(data)
-    _check_mp4v_start(stream, entry, vop, len(data) - vop)
+    _check_mp4v_sample(stream, vop, len(data) - vop, resolution, require_intra=True)
     assert stream.tell() == vop + 32
     with pytest.raises(VideoClipError, match="short_mp4v_header"):
-        _check_mp4v_start(stream, entry, vop, 4)
+        _check_mp4v_sample(stream, vop, 4, resolution, require_intra=True)
     assert stream.tell() == vop + 4
     # At 12 FPS the increment is four bits. Clear the vop_coded flag.
     damaged = bytearray(data[vop:vop + 32])
     damaged[5] &= ~0x40
     with pytest.raises(VideoClipError, match="uncoded_mp4v_vop"):
-        _check_mp4v_start(io.BytesIO(damaged), entry, 0, len(damaged))
+        _check_mp4v_sample(io.BytesIO(damaged), 0, len(damaged), resolution, require_intra=True)
 
 
 def test_reject_reordered_mp4v():
@@ -326,6 +330,82 @@ def test_reject_reordered_mp4v():
     # MPEG-4-specific check must still reject composition offsets.
     with pytest.raises(VideoClipError, match="unsupported_mp4v_reordering"):
         build_plan(io.BytesIO(data), descriptor(data, 0), 1)
+
+
+def test_uncoded_mp4v_shifts_later_ordinals():
+    av = pytest.importorskip("av")
+    data = bytearray(sample_mp4(codec="mpeg4"))
+    with av.open(io.BytesIO(data)) as source:
+        packet = next(p for i, p in enumerate(source.demux(video=0)) if i == 49)
+    vop = data.index(b"\x00\x00\x01\xb6", packet.pos, packet.pos + packet.size)
+    assert data[vop + 4] >> 6 == 1  # P-VOP
+    data[vop + 5] &= ~0x40  # vop_coded=0 at a 12 Hz time resolution
+    for first, count in ((48, 24), (72, 12)):
+        with pytest.raises(VideoClipError, match="uncoded_mp4v_vop"):
+            build_plan(io.BytesIO(data), descriptor(data, first), count)
+    # An unselected suffix does not affect existing display ordinals.
+    assert build_plan(io.BytesIO(data), descriptor(data, 48), 1).frames == 1
+    assert not build_plan(io.BytesIO(data), descriptor(data, 0), None).header
+
+
+@pytest.mark.parametrize("idc", [0x103, 0x301])
+def test_av1_operating_point_with_multiple_layers(idc):
+    # The first frame has no OBU extension and is a shown base-layer key frame.
+    seq = b"\x0a\x03\x00" + idc.to_bytes(2, "big")
+    sample = seq + b"\x32\x01\x10"
+    with pytest.raises(VideoClipError, match="unsupported_av1_layer"):
+        _check_av1_start(io.BytesIO(sample), 0, len(sample))
+
+
+def test_av1_later_sync_sample_with_scalability():
+    av = pytest.importorskip("av")
+    data = bytearray(sample_mp4(codec="libaom-av1"))
+    with av.open(io.BytesIO(data)) as reader:
+        sync = [p.pos for p in reader.demux(video=0) if p.is_keyframe]
+    # Keep the first sequence single-layer. The next advertises temporal
+    # layers 0 and 1 even though its first frame is in the base layer.
+    prefix = b"\x0a\x03\x00\x01\x03\x32\x01\x10"
+    data[sync[1]:sync[1] + len(prefix)] = prefix
+    assert build_plan(io.BytesIO(data), descriptor(data, 0), 24).frames == 24
+    with pytest.raises(VideoClipError, match="unsupported_av1_layer"):
+        build_plan(io.BytesIO(data), descriptor(data, 0), 48)
+
+
+def test_av1_operating_point_after_timing_info():
+    # equal_picture_interval=1, uvlc(2), decoder_model_info_present_flag=1
+    prefix = "000001" + "0" * 64 + "10111" + "0" * 47 + "0"
+    for count, idc in ((0, 0), (0, 0x101), (0, 0x103), (1, 0x101)):
+        bits = prefix + format(count, "05b") + format(idc, "012b") + "0000"
+        payload = int(bits, 2).to_bytes(len(bits) // 8, "big")
+        if count or idc == 0x103:
+            with pytest.raises(VideoClipError, match="unsupported_av1_layer"):
+                _check_av1_sequence(payload)
+        else:
+            _check_av1_sequence(payload)
+
+
+def test_av1_reject_composition_offsets():
+    data = sample_mp4(codec="libaom-av1")
+    # Swap presentation timestamps 1 and 2 without changing the frame count.
+    step = int(_timeline(io.BytesIO(data), len(data))[1][0])
+    entries = [(1, 0), (1, step), (1, -step), (93, 0)]
+    ctts = _box(b"ctts", struct.pack(">II", 1 << 24, len(entries)),
+                *(struct.pack(">Ii", n, shift) for n, shift in entries))
+
+    def insert_ctts(boxes):
+        result = []
+        for tag, body in _boxes(boxes):
+            if tag in (b"moov", b"trak", b"mdia", b"minf"):
+                body = insert_ctts(body)
+            if tag == b"stbl":
+                body = bytes(body) + ctts
+            result.append(_box(tag, body))
+        return b"".join(result)
+
+    changed = insert_ctts(data)
+    with pytest.raises(VideoClipError, match="unsupported_av1_reordering"):
+        build_plan(io.BytesIO(changed), descriptor(changed, 0), 24)
+    assert not build_plan(io.BytesIO(changed), descriptor(changed, 0), None).header
 
 
 def test_refuse_unsafe_copy():
@@ -340,6 +420,32 @@ def test_refuse_unsafe_copy():
         build_plan(io.BytesIO(b"bad mp4"), descriptor(data), 48)
     with pytest.raises(VideoClipError, match="multiple_or_discontinuous"):
         VideoClip.from_frames(None, [descriptor(data), descriptor(data)])
+
+
+def test_parallel_mp4v_prefix_reads():
+    av = pytest.importorskip("av")
+    mp4 = sample_mp4(codec="mpeg4")
+    d = descriptor(mp4, 48)
+    with av.open(io.BytesIO(mp4)) as reader:
+        packets = [(d.offset + p.pos, min(32, p.size)) for p in reader.demux(video=0) if p.size]
+    data = bytearray(b"x" * d.offset + mp4 + b"footer")
+    reads = []
+
+    class Positioned(io.BytesIO):
+        def read_at(self, size, offset):
+            assert d.offset <= offset < offset + size <= d.offset + d.length
+            reads.append((offset, size))
+            return bytes(data[offset:offset + size])
+
+    table = SimpleNamespace(table_path="oss://test/",
+                            file_io=SimpleNamespace(new_input_stream=lambda uri: Positioned(data)))
+    with VideoClip(table, d, 24) as clip:
+        assert clip.plan().frames == 24
+        assert sorted(r for r in reads if packets[0][0] <= r[0] < packets[-1][0]) == packets[:72]
+        # A failure in a worker must reach the caller.
+        data[packets[1][0] + 5] &= ~0x40
+        with pytest.raises(VideoClipError, match="uncoded_mp4v_vop"):
+            clip.plan()
 
 
 def test_copy_only_needs_metadata():
