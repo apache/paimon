@@ -496,6 +496,7 @@ public class FormatReaderMapping {
                 List<Predicate> filters, TableSchema tableSchema, TableSchema fileSchema) {
             List<Predicate> dataFilters =
                     tableSchema.id() == fileSchema.id()
+                                    && tableSchema.fields().equals(fileSchema.fields())
                             ? filters
                             : SchemaEvolutionUtil.devolveFilters(
                                     tableSchema.fields(), fileSchema.fields(), filters, false);
