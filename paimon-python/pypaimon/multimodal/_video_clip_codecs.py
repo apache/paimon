@@ -84,10 +84,11 @@ def _check_headers(view, indices, offsets, sizes, prefix_size, check):
 
     def check_span(span):
         _, start, length, members = span
-        data = _read_at(view, start, length)
-        for i, pos, size in members:
-            # A truncated sample must never borrow bytes from the next one.
-            check(i, data[pos - start:pos - start + size])
+        data = memoryview(_read_at(view, start, length))
+        for i, pos, _ in members:
+            # Reuse gap bytes already fetched, but never borrow from the next sample.
+            relative = pos - start
+            check(i, data[relative:relative + int(sizes[i])])
 
     batches = _header_spans(indices, offsets, sizes, prefix_size, max_gap, max_block)
     # Only position-based reads can safely share an OSS stream.
@@ -147,13 +148,18 @@ def _av1_obus(view, offset, size, initial=b""):
     for _ in range(64):
         if offset == end:
             return
-        # Up to 10 bytes of OBU framing and 25 through operating_point_idc.
-        need = min(35, end - offset)
-        buf = window[offset - base:offset - base + need]
+        # Up to 10 bytes of framing. Only a sequence header needs 25 payload
+        # bytes through operating_point_idc. A frame needs just the first byte.
+        start = offset - base
+        limit = 35
+        if start < len(window) and ((window[start] >> 3) & 15) != 1:
+            limit = 11
+        need = min(limit, end - offset)
+        buf = window[start:start + need]
         if len(buf) < need:
             # Reuse the bytes already fetched for the previous OBU. Skip
             # large payloads and only fetch the missing header bytes.
-            buf += _read_at(view, offset + len(buf), need - len(buf))
+            buf = bytes(buf) + _read_at(view, offset + len(buf), need - len(buf))
             base, window = offset, buf
         tag = buf[0]
         _require(not (tag & 0x81), "invalid_av1_obu")
@@ -292,8 +298,8 @@ def check_samples(view, entry, offsets, sizes, first, sync_indices):
         # Even one before the cut shifts every later frame ordinal.
         resolution = _mp4v_time_resolution(entry)
 
-        def check_vop(i, prefix):
-            _check_mp4v_sample(prefix, resolution, require_intra=i in (0, first))
+        def check_vop(i, window):
+            _check_mp4v_sample(bytes(window[:_MP4V_PREFIX]), resolution, require_intra=i in (0, first))
 
         _check_headers(view, range(len(sizes)), offsets, sizes, _MP4V_PREFIX, check_vop)
     elif codec == b"av01":

@@ -275,8 +275,9 @@ and rejects uncoded VOPs in that prefix.
 
 For AV1, the planner checks the operating point in the configuration and at
 each selected sync sample. It rejects multiple operating points or layers.
-It starts with up to 64 bytes per sync sample. If more header bytes are
-needed, it skips intervening payloads and reads the missing bytes.
+It requests up to 64 bytes per sync sample initially. If metadata pushes a
+frame header beyond this prefix, the planner reuses any bytes of the same
+sample already fetched by a merged read before requesting missing bytes.
 
 Both codecs group nearby headers in batches of 128. The planner honors the
 FileIO gap, block size and concurrency limits. To limit extra reads, it spends

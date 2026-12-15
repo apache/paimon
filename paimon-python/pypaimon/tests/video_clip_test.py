@@ -474,10 +474,16 @@ def test_equal_gaps_can_be_partially_merged():
         assert sum(len(span[3]) for span in batch) == 128
 
 
-def test_av1_prefix_reads_respect_file_io_limits():
+@pytest.mark.parametrize("metadata,reads_per_span", [
+    pytest.param(b"", 1, id="plain"),
+    pytest.param(b"\x2a\x1a\x02" + bytes(24) + b"\x80", 1, id="mdcv"),
+    pytest.param(b"\x2a\x80\x01\x04" + bytes(126) + b"\x80", 2, id="long-metadata"),
+])
+def test_av1_prefix_reads_respect_file_io_limits(metadata, reads_per_span):
     # A dense all-intra stream with one sequence header and one key frame per sample.
     entry = bytes(4) + b"av01" + bytes(78) + _box(b"av1C", b"\x81\x00\x00\x00")
-    sample = b"\x0a\x03\x00\x00\x00\x32\x4f\x10" + bytes(78)
+    sequence = bytes.fromhex("0a0b000000043cfeccdaf90040")
+    sample = sequence + metadata + b"\x32\x4f\x10" + bytes(78)
     sizes = np.full(240, len(sample))
     offsets = np.arange(len(sizes)) * len(sample)
     sync = np.arange(len(sizes))
@@ -493,12 +499,15 @@ def test_av1_prefix_reads_respect_file_io_limits():
 
     view = SimpleNamespace(video_read_at=read_at, video_coalesce_limits=lambda: (1024, 1 << 20, 1))
     check_samples(view, entry, offsets, sizes, 0, sync)
-    assert len(reads) == 2
+    # Only the final sample of each merged range can need a second read
+    # when metadata pushes the frame header beyond the 64-byte prefix.
+    assert len(reads) == 2 * reads_per_span
+    assert all(pos + size <= next_pos for (pos, size), (next_pos, _) in zip(reads, reads[1:]))
     reads.clear()
     view.video_coalesce_limits = lambda: (0, 1 << 20, 1)
     check_samples(view, entry, offsets, sizes, 0, sync)
-    assert len(reads) == len(sizes)
-    assert [pos for pos, _ in reads] == list(offsets)
+    assert len(reads) == len(sizes) * reads_per_span
+    assert [pos for pos, _ in reads[::reads_per_span]] == list(offsets)
 
 
 def test_av1_prefetch_stays_within_each_sample():
