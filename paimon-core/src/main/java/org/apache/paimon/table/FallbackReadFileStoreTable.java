@@ -88,9 +88,6 @@ import java.util.stream.Collectors;
  */
 public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
 
-    // Keep tables serialized before sourceTable was added readable.
-    private static final long serialVersionUID = -6661396361041121978L;
-
     private static final Logger LOG = LoggerFactory.getLogger(FallbackReadFileStoreTable.class);
 
     private static final long EMPTY_BRANCH_SNAPSHOT_ID = -1;
@@ -116,19 +113,6 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
 
     public FileStoreTable other() {
         return other;
-    }
-
-    /** Returns the branch that produced a split, accounting for the configured read priority. */
-    public FileStoreTable sourceTable(FallbackSplit split) {
-        return split.isFallback() ? fallbackTable() : primaryTable();
-    }
-
-    private FileStoreTable primaryTable() {
-        return wrappedFirst ? wrapped : other;
-    }
-
-    private FileStoreTable fallbackTable() {
-        return wrappedFirst ? other : wrapped;
     }
 
     @Override
@@ -315,8 +299,8 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         if (!otherIsEmpty) {
             validateSchema();
         }
-        FileStoreTable first = primaryTable();
-        FileStoreTable second = fallbackTable();
+        FileStoreTable first = wrappedFirst ? wrapped : other;
+        FileStoreTable second = wrappedFirst ? other : wrapped;
         if (coreOptions().isChainTable()) {
             return new FallbackReadScan(first, second, wrapped.schema(), scanCreator);
         }
@@ -873,8 +857,8 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         private final boolean fallbackReadFailFast;
 
         private Read() {
-            FileStoreTable first = primaryTable();
-            FileStoreTable second = fallbackTable();
+            FileStoreTable first = wrappedFirst ? wrapped : other;
+            FileStoreTable second = wrappedFirst ? other : wrapped;
             this.mainRead = first.newRead();
             this.fallbackRead = second.newRead();
             this.wrappedRead = wrappedFirst ? mainRead : fallbackRead;

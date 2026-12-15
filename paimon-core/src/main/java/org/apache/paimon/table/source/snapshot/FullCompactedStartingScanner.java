@@ -29,8 +29,6 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
-import static org.apache.paimon.utils.Preconditions.checkArgument;
-
 /**
  * {@link StartingScanner} for the {@link StartupMode#COMPACTED_FULL} startup mode with
  * 'full-compaction.delta-commits'.
@@ -53,14 +51,9 @@ public class FullCompactedStartingScanner extends ReadPlanStartingScanner {
     }
 
     private boolean picked(Snapshot snapshot) {
-        if (snapshot.commitKind() != CommitKind.COMPACT) {
-            return false;
-        }
-        // Without a COMPACT snapshot, pickOrLatest falls back to the latest snapshot.
-        checkArgument(
-                deltaCommits != 0,
-                "'full-compaction.delta-commits' must not be zero for 'compacted-full' scans.");
-        return isFullCompactedIdentifier(snapshot.commitIdentifier(), deltaCommits);
+        long identifier = snapshot.commitIdentifier();
+        return snapshot.commitKind() == CommitKind.COMPACT
+                && isFullCompactedIdentifier(identifier, deltaCommits);
     }
 
     @Override

@@ -19,9 +19,7 @@
 package org.apache.paimon.table.source.snapshot;
 
 import org.apache.paimon.CoreOptions;
-import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.table.source.ScanMode;
-import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.slf4j.Logger;
@@ -43,14 +41,6 @@ public class FileCreationTimeStartingScanner extends ReadPlanStartingScanner {
         this.startupMillis = startupMillis;
     }
 
-    public long startupMillis() {
-        return startupMillis;
-    }
-
-    public static Filter<ManifestEntry> fileFilter(long startupMillis) {
-        return entry -> entry.file().creationTimeEpochMillis() >= startupMillis;
-    }
-
     @Override
     public ScanMode startingScanMode() {
         return ScanMode.ALL;
@@ -66,6 +56,7 @@ public class FileCreationTimeStartingScanner extends ReadPlanStartingScanner {
         return snapshotReader
                 .withMode(ScanMode.ALL)
                 .withSnapshot(startingSnapshotId)
-                .withManifestEntryFilter(fileFilter(startupMillis));
+                .withManifestEntryFilter(
+                        entry -> entry.file().creationTimeEpochMillis() >= startupMillis);
     }
 }

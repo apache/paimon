@@ -28,7 +28,6 @@ import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
-import org.apache.paimon.table.source.snapshot.FileCreationTimeStartingScanner;
 import org.apache.paimon.table.source.snapshot.FullStartingScanner;
 import org.apache.paimon.table.source.snapshot.IncrementalDiffStartingScanner;
 import org.apache.paimon.table.source.snapshot.ReadPlanStartingScanner;
@@ -115,11 +114,6 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         return this;
     }
 
-    @Override
-    public AbstractBatchTableScan batchScan() {
-        return this;
-    }
-
     /** Selects the snapshot for a single-snapshot scan before planning its data splits. */
     @Nullable
     public Snapshot prepareSnapshot() {
@@ -135,14 +129,6 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
     /** Uses an already resolved snapshot for a full batch read. */
     public void withStartingSnapshot(Snapshot snapshot) {
         startingScanner = new FullStartingScanner(snapshotReader.snapshotManager(), snapshot);
-    }
-
-    /** A creation-time scan can resolve to either a snapshot or a filter on individual files. */
-    @Nullable
-    public Long fileCreationTimeMillis() {
-        return startingScanner instanceof FileCreationTimeStartingScanner
-                ? ((FileCreationTimeStartingScanner) startingScanner).startupMillis()
-                : null;
     }
 
     @Override

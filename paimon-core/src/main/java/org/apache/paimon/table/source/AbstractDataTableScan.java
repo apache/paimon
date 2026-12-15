@@ -550,9 +550,6 @@ abstract class AbstractDataTableScan implements DataTableScan {
                 return new FileCreationTimeStartingScanner(snapshotManager, fileCreationTimeMills);
             case FROM_CREATION_TIMESTAMP:
                 Long creationTimeMills = options.scanCreationTimeMills();
-                checkArgument(
-                        creationTimeMills != null,
-                        "'scan.creation-time-millis' must be set when 'scan.mode' is 'from-creation-timestamp'.");
                 return createCreationTimestampStartingScanner(
                         snapshotManager,
                         changelogManager,

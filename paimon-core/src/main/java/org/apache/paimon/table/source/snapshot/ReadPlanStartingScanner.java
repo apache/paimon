@@ -60,7 +60,7 @@ public abstract class ReadPlanStartingScanner extends AbstractStartingScanner {
 
     @Override
     public List<PartitionEntry> scanPartitions(SnapshotReader snapshotReader) {
-        SnapshotReader configured = prepared ? preparedReader : configure(snapshotReader);
+        SnapshotReader configured = configure(snapshotReader);
         if (configured == null) {
             return Collections.emptyList();
         }
