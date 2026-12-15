@@ -318,7 +318,17 @@ public final class VectorRangeRead implements Serializable {
     public TopKResult searchTopK(float[][] queries) throws IOException {
         checkState(limit > 0, "Set withLimit() before calling searchTopK().");
         validateQueries(queries);
-        List<Task> tasks = plan();
+        return searchTopK(plan(), queries);
+    }
+
+    /**
+     * Searches pre-planned tasks locally, retaining up to the configured number of matches per
+     * query. Higher scores rank first, with smaller row IDs winning ties.
+     */
+    public TopKResult searchTopK(List<Task> tasks, float[][] queries) throws IOException {
+        checkNotNull(tasks, "Vector range tasks must not be null.");
+        checkState(limit > 0, "Set withLimit() before calling searchTopK().");
+        validateQueries(queries);
         List<PriorityQueue<long[]>> heaps = new ArrayList<>(queries.length);
         for (int i = 0; i < queries.length; i++) {
             heaps.add(new PriorityQueue<>(WEAKEST_SCORE_FIRST));
@@ -332,6 +342,7 @@ public final class VectorRangeRead implements Serializable {
                     }
                 };
         for (Task task : tasks) {
+            checkNotNull(task, "Vector range task must not be null.");
             new EvolutionRead(task).searchBatch(queries, collect);
         }
         List<ScoredGlobalIndexResult> results =
@@ -431,6 +442,12 @@ public final class VectorRangeRead implements Serializable {
             this.results = Collections.unmodifiableList(results);
         }
 
+        /** Source snapshot captured when planning the tasks, or {@code null} when empty. */
+        @Nullable
+        public Snapshot snapshot() {
+            return snapshot;
+        }
+
         /** Scored row IDs in input query order. Within each result, row order is unspecified. */
         public List<ScoredGlobalIndexResult> results() {
             return results;
@@ -450,6 +467,11 @@ public final class VectorRangeRead implements Serializable {
         private Task(Snapshot snapshot, VectorSearchSplit split) {
             this.snapshot = snapshot;
             this.split = split;
+        }
+
+        /** Snapshot captured when planning this task. Tasks from one plan share it. */
+        public Snapshot snapshot() {
+            return snapshot;
         }
 
         private synchronized List<FileGroup> fileGroups(
