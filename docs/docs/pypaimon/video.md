@@ -269,16 +269,19 @@ contiguous samples. The first sample must allow independent decoding.
 | MPEG-4 Part 2 (`mp4v`) | Use a single Simple Object Type video object layer in the decoder configuration, without composition offsets. Start at a coded I-VOP, optionally preceded by a group header. |
 
 For MPEG-4 Part 2, an uncoded VOP occupies a sample but produces no decoded
-frame. Even an uncoded VOP before the requested range would shift the frame
-numbers. The planner checks up to 32 bytes of each sample through the last
-requested frame and rejects uncoded VOPs in that prefix. It groups nearby
-header reads in batches of 128 samples. This trades some extra bytes between
-headers for fewer requests. Gap bytes are limited to 2 KiB per sample on
-average and one FileIO coalescing block in total. Large or sparse samples
-can still require a separate read per header.
+frame. Even one before the requested range would shift the frame numbers.
+The planner checks up to 32 bytes per sample through the last requested frame
+and rejects uncoded VOPs in that prefix.
 
 For AV1, the planner checks the operating point in the configuration and at
 each selected sync sample. It rejects multiple operating points or layers.
+It starts with up to 64 bytes per sync sample. If more header bytes are
+needed, it skips intervening payloads and reads the missing bytes.
+
+Both codecs group nearby headers in batches of 128. The planner honors the
+FileIO gap, block size and concurrency limits. To limit extra reads, it spends
+at most 2 KiB per header on average and one coalescing block in total on gaps.
+Large or sparse samples can still require separate range reads.
 
 A cut that would add or omit frames raises `VideoClipError`. No re-encoding
 or automatic resizing occurs.

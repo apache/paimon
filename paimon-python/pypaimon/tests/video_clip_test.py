@@ -20,6 +20,7 @@
 import hashlib
 import io
 import struct
+import threading
 from datetime import timedelta
 from fractions import Fraction
 from types import SimpleNamespace
@@ -39,10 +40,10 @@ from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
 from pypaimon.multimodal import (
     NoSuchKey, VideoClip, VideoClipError, VideoFrameDescriptor, connect,
 )
-from pypaimon.multimodal._video_clip_mp4 import (
-    HEADER_FLOOR, VideoCopyPlan, _box, _check_av1_sequence, _check_av1_start,
-    _check_mp4v_samples, _descriptor_body, _mp4v_spans, build_plan,
+from pypaimon.multimodal._video_clip_codecs import (
+    _check_av1_sequence, _check_av1_start, _descriptor_body, _header_spans, check_samples,
 )
+from pypaimon.multimodal._video_clip_mp4 import HEADER_FLOOR, VideoCopyPlan, _box, build_plan
 from pypaimon.multimodal.mp4 import _boxes, _timeline
 from pypaimon.table.row.blob import BlobDescriptor
 
@@ -311,18 +312,18 @@ def test_mp4v_first_vop_is_bounded_and_coded():
     # An I-VOP can start directly, without a group header.
     vop = data.index(b"\x00\x00\x01\xb6")
     stream = io.BytesIO(data)
-    _check_mp4v_samples(stream, entry, [vop], [len(data) - vop], 0)
+    check_samples(stream, entry, [vop], [len(data) - vop], 0, [])
     assert stream.tell() == vop + 32
     # The first prefix is truncated. Even though the second range starts
     # with the missing bits, checking the merged bytes as one VOP would be unsafe.
     with pytest.raises(VideoClipError, match="short_mp4v_header"):
-        _check_mp4v_samples(stream, entry, [vop, vop + 4], [4, 32], 0)
+        check_samples(stream, entry, [vop, vop + 4], [4, 32], 0, [])
     assert stream.tell() == vop + 36
     # At 12 FPS the increment is four bits. Clear the vop_coded flag.
     damaged = bytearray(data[vop:vop + 32])
     damaged[5] &= ~0x40
     with pytest.raises(VideoClipError, match="uncoded_mp4v_vop"):
-        _check_mp4v_samples(io.BytesIO(damaged), entry, [0], [len(damaged)], 0)
+        check_samples(io.BytesIO(damaged), entry, [0], [len(damaged)], 0, [])
 
 
 def test_reject_reordered_mp4v():
@@ -427,7 +428,7 @@ def test_refuse_unsafe_copy():
 def test_dense_mp4v_prefixes(last, expected):
     sizes = np.full(last + 1, 64)
     offsets = 57 + np.arange(last + 1) * 64
-    batches = list(_mp4v_spans(offsets, sizes, 1 << 20, 8 << 20))
+    batches = list(_header_spans(range(len(sizes)), offsets, sizes, 32, 1 << 20, 8 << 20))
     assert sum(len(batch) for batch in batches) == expected
     assert sum(len(span[3]) for batch in batches for span in batch) == last + 1
     _, start, length, _ = batches[-1][-1]
@@ -439,7 +440,7 @@ def test_sparse_mp4v_prefixes_respect_read_limits():
     sizes = [64, 80, 96, 499760, 40]
 
     def spans(gap, block):
-        batch, = _mp4v_spans(offsets, sizes, gap, block)
+        batch, = _header_spans(range(len(sizes)), offsets, sizes, 32, gap, block)
         return [(start, size) for _, start, size, _ in batch]
 
     # Do not fetch the large gap even when it fits the general FileIO limits.
@@ -454,11 +455,60 @@ def test_mp4v_gap_budget_is_shared_across_batches():
     sizes = np.tile([64, 96, 128, 256], 96)
     offsets = np.cumsum(sizes) - sizes
     block = 32 * 1024
-    batches = list(_mp4v_spans(offsets, sizes, 1 << 20, block))
+    batches = list(_header_spans(range(len(sizes)), offsets, sizes, 32, 1 << 20, block))
     lengths = [span[2] for batch in batches for span in batch]
     assert len(batches) == 3
     assert 0 < sum(lengths) - 32 * len(sizes) <= block
     assert max(lengths) <= block
+
+
+def test_equal_gaps_can_be_partially_merged():
+    # Each batch can cover 122 of its 127 gaps. A threshold based on gap
+    # size alone would discard all 127 because their costs are identical.
+    sizes = np.full(256, 522)
+    offsets = np.arange(len(sizes)) * 522
+    batches = list(_header_spans(range(256), offsets, sizes, 32, 1 << 20, 120000))
+    assert [len(batch) for batch in batches] == [6, 6]
+    for batch in batches:
+        assert sum(span[2] for span in batch) == 128 * 32 + 122 * 490
+        assert sum(len(span[3]) for span in batch) == 128
+
+
+def test_av1_prefix_reads_respect_file_io_limits():
+    # A dense all-intra stream with one sequence header and one key frame per sample.
+    entry = bytes(4) + b"av01" + bytes(78) + _box(b"av1C", b"\x81\x00\x00\x00")
+    sample = b"\x0a\x03\x00\x00\x00\x32\x4f\x10" + bytes(78)
+    sizes = np.full(240, len(sample))
+    offsets = np.arange(len(sizes)) * len(sample)
+    sync = np.arange(len(sizes))
+    data = sample * len(sizes)
+    caller = threading.get_ident()
+    reads = []
+
+    def read_at(pos, size):
+        # A single lane must not submit calls to the thread pool.
+        assert threading.get_ident() == caller
+        reads.append((pos, size))
+        return data[pos:pos + size]
+
+    view = SimpleNamespace(video_read_at=read_at, video_coalesce_limits=lambda: (1024, 1 << 20, 1))
+    check_samples(view, entry, offsets, sizes, 0, sync)
+    assert len(reads) == 2
+    reads.clear()
+    view.video_coalesce_limits = lambda: (0, 1 << 20, 1)
+    check_samples(view, entry, offsets, sizes, 0, sync)
+    assert len(reads) == len(sizes)
+    assert [pos for pos, _ in reads] == list(offsets)
+
+
+def test_av1_prefetch_stays_within_each_sample():
+    # Truncate the key frame just before the show_frame bit. A later sample
+    # in the same read starts with exactly the byte needed to complete it.
+    entry = bytes(4) + b"av01" + bytes(78) + _box(b"av1C", b"\x81\x00\x00\x00")
+    bad = b"\x0a\x03\x00\x00\x00\x32\x01"
+    view = io.BytesIO(bad + b"\x10" + bytes(63))
+    with pytest.raises(VideoClipError, match="invalid_av1_size"):
+        check_samples(view, entry, [0, len(bad)], [len(bad), 64], 0, np.array([0, 1]))
 
 
 def test_parallel_mp4v_prefix_reads():
