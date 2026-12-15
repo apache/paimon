@@ -41,7 +41,6 @@ abstract class AbstractBlobElementReader implements BlobElementSerializer.Reader
     private final String filePath;
     private final @Nullable SeekableInputStream in;
     private final boolean blobAsDescriptor;
-    @Nullable private BlobViewStruct accessLogReference;
 
     AbstractBlobElementReader(
             FileIO fileIO,
@@ -62,16 +61,17 @@ abstract class AbstractBlobElementReader implements BlobElementSerializer.Reader
         return blobAsDescriptor;
     }
 
-    void setAccessLogReference(BlobViewStruct reference) {
-        accessLogReference = reference;
-    }
-
-    protected final Blob readBlob(long position, long length) {
+    protected final Blob readBlob(
+            long position, long length, @Nullable BlobViewStruct accessLogReference) {
         if (blobAsDescriptor) {
             return new BlobRef(
                     uriReader, new BlobDescriptor(filePath, position, length), accessLogReference);
         }
-        return Blob.fromData(readInlineBlob(position, length));
+        byte[] data = readInlineBlob(position, length);
+        if (accessLogReference != null) {
+            BlobAccessLogger.logContent(accessLogReference);
+        }
+        return Blob.fromData(data);
     }
 
     protected final byte[] readInlineBlob(long position, long length) {
@@ -88,9 +88,6 @@ abstract class AbstractBlobElementReader implements BlobElementSerializer.Reader
             IOUtils.readFully(in, blobData);
         } catch (IOException e) {
             throw new RuntimeException(e);
-        }
-        if (accessLogReference != null) {
-            BlobAccessLogger.logContent(accessLogReference);
         }
         return blobData;
     }

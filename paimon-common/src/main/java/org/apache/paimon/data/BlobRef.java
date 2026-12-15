@@ -100,7 +100,7 @@ public class BlobRef implements Blob {
         return stream;
     }
 
-    private void logContentAccess() {
+    void logContentAccess() {
         if (accessLogReference != null) {
             BlobAccessLogger.logContent(accessLogReference);
         }

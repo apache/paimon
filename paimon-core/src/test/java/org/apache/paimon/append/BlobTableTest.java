@@ -1197,6 +1197,14 @@ public class BlobTableTest extends TableTestBase {
                     .isEqualTo(descriptorEvent + contentEvent);
             output.reset();
 
+            // The writer opens a bounded stream per value, reusing the underlying file stream.
+            Identifier copyId = identifier("access_copy");
+            createTable(copyId);
+            write(getTable(copyId), GenericRow.of(1, null, ref), GenericRow.of(2, null, ref));
+            assertThat(output.toString(StandardCharsets.UTF_8.name()).replace(descriptorEvent, ""))
+                    .isEqualTo(contentEvent + contentEvent);
+            output.reset();
+
             Blob resolved = readBlobForAccessLog(view, 1, 0);
             assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(descriptorEvent);
             assertThat(resolved.toData()).isEqualTo(blobBytes);
