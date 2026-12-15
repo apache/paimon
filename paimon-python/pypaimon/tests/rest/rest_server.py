@@ -891,6 +891,21 @@ def _matches_policy(policy: DataPolicy, parameters: Dict[str, str]) -> bool:
         and _matches(parameters, "principal", policy.get_principal())
 
 
+# A flat string key is still accepted by fixtures for ordinary databases. A tuple
+# keeps a nested database distinct from a literal dot in an existing table name.
+_TableKey = Union[str, Tuple[str, str]]
+
+
+def _table_key(identifier: Identifier) -> _TableKey:
+    if "." in identifier.database:
+        return identifier.database, identifier.object
+    return identifier.get_full_name()
+
+
+def _table_identifier(key: _TableKey) -> Identifier:
+    return Identifier(*key) if isinstance(key, tuple) else Identifier.from_string(key)
+
+
 class RESTCatalogServer:
     """Mock REST server for testing"""
 
@@ -907,20 +922,18 @@ class RESTCatalogServer:
 
         # Initialize storage
         self.database_store: Dict[str, GetDatabaseResponse] = {}
-        self.table_metadata_store: Dict[str, TableMetadata] = {}
-        self.table_latest_snapshot_store: Dict[str, str] = {}
-        self.table_partitions_store: Dict[str, List] = {}
-        self.function_store: Dict[str, Dict] = {}  # key: "db.func_name", value: GetFunctionResponse-like dict
-        self.model_store: Dict[str, GetModelResponse] = {}
-        # Branch store: key = full table name, value = set of branch names.
-        self.branch_store: Dict[str, set] = {}
+        self.table_metadata_store: Dict[_TableKey, TableMetadata] = {}
+        self.table_latest_snapshot_store: Dict[_TableKey, str] = {}
+        self.table_partitions_store: Dict[_TableKey, List] = {}
+        self.function_store: Dict[Tuple[str, str], GetFunctionResponse] = {}
+        self.model_store: Dict[Tuple[str, str], GetModelResponse] = {}
+        self.branch_store: Dict[_TableKey, set] = {}
         self.no_permission_databases: List[str] = []
-        self.no_permission_tables: List[str] = []
-        self.table_token_store: Dict[str, "RESTToken"] = {}
+        self.no_permission_tables: List[_TableKey] = []
+        self.table_token_store: Dict[_TableKey, "RESTToken"] = {}
         self.table_query_auth_store = {}
         self.permission_store: Dict[str, PermissionAssignment] = {}
-        self.policy_store: Dict[str, Dict[str, DataPolicy]] = {}
-        self.table_identifiers: Dict[str, Identifier] = {}
+        self.policy_store: Dict[_TableKey, Dict[str, DataPolicy]] = {}
         self.query_principals: set = set()
         self.management_principals: set = set()
         self.no_management_permission_resources: set = set()
@@ -1080,8 +1093,8 @@ class RESTCatalogServer:
                 rename_request = JSON.from_json(data, RenameTableRequest)
                 source_table = rename_request.source
                 destination_table = rename_request.destination
-                source_name = source_table.get_full_name()
-                destination_name = destination_table.get_full_name()
+                source_name = _table_key(source_table)
+                destination_name = _table_key(destination_table)
                 if source_name not in self.table_metadata_store:
                     raise TableNotExistException(source_table)
                 if destination_name in self.table_metadata_store:
@@ -1096,7 +1109,8 @@ class RESTCatalogServer:
                     destination_table_dir.parent.mkdir(parents=True, exist_ok=True)
                     source_table_dir.rename(destination_table_dir)
                 for store in (self.table_metadata_store, self.branch_store,
-                              self.table_latest_snapshot_store, self.table_partitions_store):
+                              self.table_latest_snapshot_store, self.table_partitions_store,
+                              self.table_token_store, self.table_query_auth_store):
                     if source_name in store:
                         store[destination_name] = store.pop(source_name)
                 self._rename_table_access(source_table, destination_table)
@@ -1114,9 +1128,8 @@ class RESTCatalogServer:
             if method == "GET" and resource_path.startswith(self.resource_paths.table_by_id("")):
                 return self._table_by_id_handle(resource_path)
 
-            database = resource_path.split("/")[4]
             # Database-specific endpoints
-            if resource_path.startswith(self.resource_paths.database(database)):
+            if resource_path.startswith(self.database_uri + "/"):
                 """Handle database-specific resource requests"""
                 # Extract database name and resource path
                 path_parts = resource_path[len(self.database_uri) + 1:].split('/')
@@ -1285,7 +1298,7 @@ class RESTCatalogServer:
             lookup_identifier = identifier
 
         # Check table permissions using the base identifier
-        if lookup_identifier.get_full_name() in self.no_permission_tables:
+        if _table_key(lookup_identifier) in self.no_permission_tables:
             raise TableNoPermissionException(lookup_identifier)
 
         if len(path_parts) == 3:
@@ -1397,11 +1410,10 @@ class RESTCatalogServer:
             return None
         exists = database in self.database_store
         if resource_type in (ResourceType.TABLE, ResourceType.COLUMN):
-            exists = exists and Identifier.create(
-                database, resource.get_table()).get_full_name() in self.table_metadata_store
+            exists = exists and _table_key(Identifier.create(
+                database, resource.get_table())) in self.table_metadata_store
         elif resource_type == ResourceType.FUNCTION:
-            exists = exists and "{}.{}".format(
-                database, resource.get_function()) in self.function_store
+            exists = exists and (database, resource.get_function()) in self.function_store
         elif resource_type == ResourceType.VIEW:
             exists = False
         if exists:
@@ -1415,8 +1427,8 @@ class RESTCatalogServer:
         if resource.get_type() != ResourceType.COLUMN:
             return None
         identifier = Identifier.create(resource.get_database(), resource.get_table())
-        schema = self.table_metadata_store[identifier.get_full_name()].schema
-        if self.branch_store.get(identifier.get_full_name()):
+        schema = self.table_metadata_store[_table_key(identifier)].schema
+        if self.branch_store.get(_table_key(identifier)):
             return self._mock_response(ErrorResponse(
                 ErrorResponse.RESOURCE_TYPE_TABLE, _resource_name(resource),
                 "Column permissions are not supported on tables with branches.", 400), 400)
@@ -1433,7 +1445,7 @@ class RESTCatalogServer:
         return None
 
     def _restricted(self, identifier: Identifier, metadata: TableMetadata) -> bool:
-        return bool(self.policy_store.get(metadata.uuid or identifier.get_full_name())
+        return bool(self.policy_store.get(metadata.uuid or _table_key(identifier))
                     or self._column_grants(identifier))
 
     def _column_grants(self, identifier: Identifier) -> List[PermissionAssignment]:
@@ -1448,7 +1460,7 @@ class RESTCatalogServer:
         denied = self._denied_management(resource)
         if denied is not None:
             return denied
-        metadata = self.table_metadata_store.get(identifier.get_full_name())
+        metadata = self.table_metadata_store.get(_table_key(identifier))
         if metadata is None:
             return self._missing_permission_resource(resource)
         policies = self._table_policies(identifier, metadata)
@@ -1463,7 +1475,7 @@ class RESTCatalogServer:
                 *self._management_page({_policy_key(policy): policy for policy in matched}, parameters)), 200)
         if method == "POST" and not drop:
             policy = JSON.from_json(data, PolicyRequest).policy(resource)
-            if self.branch_store.get(identifier.get_full_name()):
+            if self.branch_store.get(_table_key(identifier)):
                 return self._mock_response(ErrorResponse(
                     ErrorResponse.RESOURCE_TYPE_TABLE, identifier.get_full_name(),
                     "Data policies are not supported on tables with branches.", 400), 400)
@@ -1512,22 +1524,18 @@ class RESTCatalogServer:
             del self.permission_store[key]
 
     def _drop_table_access(self, identifier: Identifier, metadata: TableMetadata) -> None:
-        for branch in self.branch_store.pop(identifier.get_full_name(), ()):
+        for branch in self.branch_store.pop(_table_key(identifier), ()):
             manager = self._schema_manager(identifier, branch)
             manager.file_io.delete(manager.branch_path, recursive=True)
         if not metadata.is_external:
             manager = self._schema_manager(identifier)
             manager.file_io.delete(manager.table_path, recursive=True)
-        self.policy_store.pop(metadata.uuid or identifier.get_full_name(), None)
-        self.table_identifiers.pop(identifier.get_full_name(), None)
+        self.policy_store.pop(metadata.uuid or _table_key(identifier), None)
+        self.table_token_store.pop(_table_key(identifier), None)
+        self.table_query_auth_store.pop(_table_key(identifier), None)
         self._remove_permissions(lambda resource: _on_table(resource, identifier))
 
-    def _table_identifier(self, name: str) -> Identifier:
-        return self.table_identifiers.get(name) or Identifier.from_string(name)
-
     def _rename_table_access(self, source: Identifier, destination: Identifier) -> None:
-        self.table_identifiers.pop(source.get_full_name(), None)
-        self.table_identifiers[destination.get_full_name()] = destination
         moved = [assignment for assignment in self.permission_store.values()
                  if _on_table(assignment.get_resource(), source)]
         self._remove_permissions(lambda resource: _on_table(resource, source))
@@ -1538,18 +1546,18 @@ class RESTCatalogServer:
                 assignment.get_access(), assignment.get_principal(),
                 assignment.get_columns(), assignment.get_expire_time())
             self.permission_store[_assignment_key(renamed)] = renamed
-        metadata = self.table_metadata_store[destination.get_full_name()]
-        source_key = metadata.uuid or source.get_full_name()
+        metadata = self.table_metadata_store[_table_key(destination)]
+        source_key = metadata.uuid or _table_key(source)
         if source_key in self.policy_store:
             policies = self.policy_store.pop(source_key)
             self._table_policies(destination, metadata).update(policies)
 
     def _table_policies(self, identifier: Identifier,
                         metadata: TableMetadata) -> Dict[str, DataPolicy]:
-        return self.policy_store.setdefault(metadata.uuid or identifier.get_full_name(), {})
+        return self.policy_store.setdefault(metadata.uuid or _table_key(identifier), {})
 
     def _check_column_grants(self, identifier: Identifier, select: Optional[List[str]]) -> None:
-        fields = [field.name for field in self.table_metadata_store[identifier.get_full_name()].schema.fields]
+        fields = [field.name for field in self.table_metadata_store[_table_key(identifier)].schema.fields]
         grants = [grant for grant in self._column_grants(identifier)
                   if grant.get_principal() in self.query_principals and not _expired(grant)]
         if grants:
@@ -1564,7 +1572,7 @@ class RESTCatalogServer:
                 raise TableNoPermissionException(identifier)
 
     def _policy_rules(self, identifier: Identifier) -> Tuple[Optional[List[str]], Optional[Dict[str, str]]]:
-        metadata = self.table_metadata_store[identifier.get_full_name()]
+        metadata = self.table_metadata_store[_table_key(identifier)]
         policies = self._table_policies(identifier, metadata)
         names = {field.name for field in metadata.schema.fields}
         applied, masked = [], set()
@@ -1594,17 +1602,16 @@ class RESTCatalogServer:
         if method == "GET":
             function_name_pattern = parameters.get(FUNCTION_NAME_PATTERN)
             functions = [
-                key.split(".", 1)[1]
-                for key in self.function_store.keys()
-                if key.startswith(database_name + ".")
-                and (not function_name_pattern or self._match_name_pattern(key.split(".", 1)[1], function_name_pattern))
+                name for db, name in self.function_store
+                if db == database_name
+                and (not function_name_pattern or self._match_name_pattern(name, function_name_pattern))
             ]
             return self._generate_final_list_functions_response(parameters, functions)
         elif method == "POST":
             import json as json_module
             request_dict = json_module.loads(data)
             func_name = request_dict.get("name")
-            key = f"{database_name}.{func_name}"
+            key = (database_name, func_name)
             if key in self.function_store:
                 identifier = Identifier.create(database_name, func_name)
                 raise FunctionAlreadyExistException(identifier)
@@ -1628,7 +1635,7 @@ class RESTCatalogServer:
 
     def _function_handle(self, method: str, data: str, identifier: Identifier) -> Tuple[str, int]:
         """Handle individual function operations (GET, POST alter, DELETE)."""
-        key = identifier.get_full_name()
+        key = (identifier.database, identifier.object)
         if method == "GET":
             if key not in self.function_store:
                 raise FunctionNotExistException(identifier)
@@ -1661,7 +1668,7 @@ class RESTCatalogServer:
         if method == "GET":
             models = [
                 response for key, response in self.model_store.items()
-                if Identifier.from_string(key).get_database_name() == database_name
+                if key[0] == database_name
             ]
             page = self._build_paged_entities(
                 models, self._get_max_results(parameters), parameters.get(PAGE_TOKEN))
@@ -1671,7 +1678,7 @@ class RESTCatalogServer:
         if method == "POST":
             request = CreateModelRequest.from_dict(json.loads(data))
             identifier = Identifier.create(database_name, request.name)
-            key = identifier.get_full_name()
+            key = (identifier.database, identifier.object)
             if key in self.model_store:
                 raise ModelAlreadyExistException(identifier)
             response = GetModelResponse(
@@ -1686,7 +1693,7 @@ class RESTCatalogServer:
 
     def _model_handle(self, method: str, identifier: Identifier) -> Tuple[str, int]:
         """Handle individual model get and drop operations."""
-        key = identifier.get_full_name()
+        key = (identifier.database, identifier.object)
         if key not in self.model_store:
             raise ModelNotExistException(identifier)
         if method == "GET":
@@ -1701,9 +1708,8 @@ class RESTCatalogServer:
         """Handle function details listing."""
         function_name_pattern = parameters.get(FUNCTION_NAME_PATTERN)
         details = []
-        for key, resp in self.function_store.items():
-            if key.startswith(database_name + "."):
-                func_name = key.split(".", 1)[1]
+        for (db_name, func_name), resp in self.function_store.items():
+            if db_name == database_name:
                 if not function_name_pattern or self._match_name_pattern(func_name, function_name_pattern):
                     details.append(resp)
         return self._generate_final_list_function_details_response(parameters, details)
@@ -1713,8 +1719,7 @@ class RESTCatalogServer:
         database_name_pattern = parameters.get(DATABASE_NAME_PATTERN)
         function_name_pattern = parameters.get(FUNCTION_NAME_PATTERN)
         identifiers = []
-        for key in self.function_store.keys():
-            db_name, func_name = key.split(".", 1)
+        for db_name, func_name in self.function_store:
             if database_name_pattern and not self._match_name_pattern(db_name, database_name_pattern):
                 continue
             if function_name_pattern and not self._match_name_pattern(func_name, function_name_pattern):
@@ -1725,7 +1730,7 @@ class RESTCatalogServer:
     def _apply_function_changes(self, identifier: Identifier, changes: List[Dict]) -> None:
         """Apply function changes to the function store, mirroring Java mock server logic."""
         from pypaimon.function.function_change import Actions
-        key = identifier.get_full_name()
+        key = (identifier.database, identifier.object)
         func_resp = self.function_store[key]
 
         # Work with mutable copies
@@ -1819,12 +1824,12 @@ class RESTCatalogServer:
             self, method: str, data: str, identifier: Identifier,
             parameters: Dict[str, str]) -> Tuple[str, int]:
         """Handle the table-scoped partitions collection (POST create / GET list-paged)."""
-        if identifier.get_full_name() not in self.table_metadata_store:
+        if _table_key(identifier) not in self.table_metadata_store:
             raise TableNotExistException(identifier)
 
         if method == "POST":
             request = JSON.from_json(data, CreatePartitionsRequest)
-            store = self.table_partitions_store.setdefault(identifier.get_full_name(), [])
+            store = self.table_partitions_store.setdefault(_table_key(identifier), [])
             existing = {self._partition_spec_key(p.spec) for p in store}
             seen, created, existed = set(existing), [], []
             for spec in request.partition_specs or []:
@@ -1932,17 +1937,17 @@ class RESTCatalogServer:
     def _branches_handle(self, method: str, data: str,
                          identifier: Identifier) -> Tuple[str, int]:
         """Handle the table-scoped branches collection (POST create / GET list)."""
-        if identifier.get_full_name() not in self.table_metadata_store:
+        if _table_key(identifier) not in self.table_metadata_store:
             raise TableNotExistException(identifier)
 
         if method == "POST":
             request = JSON.from_json(data, CreateBranchRequest)
             self._validate_branch_name(request.branch)
-            store = self.branch_store.setdefault(identifier.get_full_name(), set())
+            store = self.branch_store.setdefault(_table_key(identifier), set())
             if request.branch in store:
                 raise BranchAlreadyExistException(request.branch)
 
-            metadata = self.table_metadata_store[identifier.get_full_name()]
+            metadata = self.table_metadata_store[_table_key(identifier)]
             schema_id, snapshot = metadata.schema.id, None
             if request.from_tag is not None:
                 tag = self._get_file_table(identifier).tag_manager().get(request.from_tag)
@@ -1963,7 +1968,7 @@ class RESTCatalogServer:
             return self._mock_response("", 200)
 
         if method == "GET":
-            store = self.branch_store.get(identifier.get_full_name(), set())
+            store = self.branch_store.get(_table_key(identifier), set())
             response = ListBranchesResponse(branches=sorted(store))
             return self._mock_response(response, 200)
 
@@ -1972,9 +1977,9 @@ class RESTCatalogServer:
     def _branch_handle(self, method: str, identifier: Identifier,
                        branch_name: str) -> Tuple[str, int]:
         """Handle a single branch DELETE."""
-        if identifier.get_full_name() not in self.table_metadata_store:
+        if _table_key(identifier) not in self.table_metadata_store:
             raise TableNotExistException(identifier)
-        store = self.branch_store.get(identifier.get_full_name(), set())
+        store = self.branch_store.get(_table_key(identifier), set())
 
         if method == "DELETE":
             self._validate_branch_name(branch_name)
@@ -1990,10 +1995,10 @@ class RESTCatalogServer:
                                branch_name: str) -> Tuple[str, int]:
         if method != "POST":
             return self._mock_response(ErrorResponse(None, None, "Method Not Allowed", 405), 405)
-        if identifier.get_full_name() not in self.table_metadata_store:
+        if _table_key(identifier) not in self.table_metadata_store:
             raise TableNotExistException(identifier)
 
-        store = self.branch_store.get(identifier.get_full_name(), set())
+        store = self.branch_store.get(_table_key(identifier), set())
         if branch_name not in store:
             raise BranchNotExistException(branch_name)
         # Mock no-op: real Java fast-forward moves the main branch ref to the
@@ -2046,12 +2051,12 @@ class RESTCatalogServer:
         elif method == "DELETE":
             del self.database_store[database_name]
             for name in [name for name in self.table_metadata_store
-                         if self._table_identifier(name).get_database_name() == database_name]:
-                self._drop_table_access(self._table_identifier(name), self.table_metadata_store.pop(name))
+                         if _table_identifier(name).get_database_name() == database_name]:
+                self._drop_table_access(_table_identifier(name), self.table_metadata_store.pop(name))
                 self.table_latest_snapshot_store.pop(name, None)
                 self.table_partitions_store.pop(name, None)
             for name in [name for name in self.model_store
-                         if Identifier.from_string(name).get_database_name() == database_name]:
+                         if name[0] == database_name]:
                 del self.model_store[name]
             self._remove_permissions(lambda resource: resource.get_database() == database_name)
             return self._mock_response("", 200)
@@ -2070,7 +2075,7 @@ class RESTCatalogServer:
                 return self._generate_final_list_tables_response(parameters, tables)
             elif method == "POST":
                 create_table = JSON.from_json(data, CreateTableRequest)
-                if create_table.identifier.get_full_name() in self.table_metadata_store:
+                if _table_key(create_table.identifier) in self.table_metadata_store:
                     raise TableAlreadyExistException(create_table.identifier)
                 options = create_table.schema.options
                 external = PATH in options and options.get(TYPE, 'table').strip().lower() == 'table'
@@ -2082,8 +2087,7 @@ class RESTCatalogServer:
                 table_metadata = self._create_table_metadata(
                     create_table.identifier, schema_id, create_table.schema, str(uuid.uuid4()), external
                 )
-                self.table_metadata_store.update({create_table.identifier.get_full_name(): table_metadata})
-                self.table_identifiers[create_table.identifier.get_full_name()] = create_table.identifier
+                self.table_metadata_store.update({_table_key(create_table.identifier): table_metadata})
                 if external:
                     return self._mock_response("", 200)
                 table_dir = (
@@ -2101,7 +2105,7 @@ class RESTCatalogServer:
                       response_identifier: Identifier = None) -> Tuple[str, int]:
         """Handle individual table operations"""
         if method == "GET":
-            if identifier.get_full_name() not in self.table_metadata_store:
+            if _table_key(identifier) not in self.table_metadata_store:
                 raise TableNotExistException(identifier)
             table_metadata = self._branch_table_metadata(
                 identifier, (response_identifier or identifier).get_branch_name())
@@ -2120,16 +2124,16 @@ class RESTCatalogServer:
             return self._mock_response("", 200)
         elif method == "DELETE":
             # Drop table
-            if identifier.get_full_name() not in self.table_metadata_store \
+            if _table_key(identifier) not in self.table_metadata_store \
                     or (response_identifier or identifier).get_branch_name() is not None:
                 raise TableNotExistException(response_identifier or identifier)
             else:
                 self._drop_table_access(
-                    identifier, self.table_metadata_store.pop(identifier.get_full_name()))
-            if identifier.get_full_name() in self.table_latest_snapshot_store:
-                del self.table_latest_snapshot_store[identifier.get_full_name()]
-            if identifier.get_full_name() in self.table_partitions_store:
-                del self.table_partitions_store[identifier.get_full_name()]
+                    identifier, self.table_metadata_store.pop(_table_key(identifier)))
+            if _table_key(identifier) in self.table_latest_snapshot_store:
+                del self.table_latest_snapshot_store[_table_key(identifier)]
+            if _table_key(identifier) in self.table_partitions_store:
+                del self.table_partitions_store[_table_key(identifier)]
 
             return self._mock_response("", 200)
 
@@ -2139,7 +2143,7 @@ class RESTCatalogServer:
         table_id = RESTUtil.decode_string(resource_path.rsplit("/", 1)[-1])
         for full_name, table_metadata in self.table_metadata_store.items():
             if str(table_metadata.uuid) == table_id:
-                identifier = self._table_identifier(full_name)
+                identifier = _table_identifier(full_name)
                 if full_name in self.no_permission_tables:
                     raise TableNoPermissionException(identifier)
                 return self._table_handle("GET", "", identifier)
@@ -2149,12 +2153,12 @@ class RESTCatalogServer:
     def _table_query_auth_handle(self, method, data, identifier):
         if method != "POST":
             return self._mock_response(ErrorResponse(None, None, "Method Not Allowed", 405), 405)
-        if identifier.get_full_name() not in self.table_metadata_store:
+        if _table_key(identifier) not in self.table_metadata_store:
             raise TableNotExistException(identifier)
         select = json.loads(data).get('select')
         self._check_column_grants(identifier, select)
         from pypaimon.api.api_response import AuthTableQueryResponse
-        response = self.table_query_auth_store.get(identifier.get_full_name())
+        response = self.table_query_auth_store.get(_table_key(identifier))
         if response is None:
             response = AuthTableQueryResponse(*self._policy_rules(identifier))
         elif callable(response):
@@ -2165,12 +2169,12 @@ class RESTCatalogServer:
         if method != "GET":
             return self._mock_response(ErrorResponse(None, None, "Method Not Allowed", 405), 405)
 
-        if identifier.get_full_name() not in self.table_metadata_store:
+        if _table_key(identifier) not in self.table_metadata_store:
             raise TableNotExistException(identifier)
 
         from pypaimon.api.api_response import GetTableTokenResponse
 
-        token_key = identifier.get_full_name()
+        token_key = _table_key(identifier)
         if token_key in self.table_token_store:
             rest_token = self.table_token_store[token_key]
             response = GetTableTokenResponse(
@@ -2190,14 +2194,14 @@ class RESTCatalogServer:
         return self._mock_response(response, 200)
 
     def set_table_token(self, identifier: Identifier, token: "RESTToken") -> None:
-        self.table_token_store[identifier.get_full_name()] = token
+        self.table_token_store[_table_key(identifier)] = token
 
     def get_table_token(self, identifier: Identifier) -> Optional["RESTToken"]:
-        return self.table_token_store.get(identifier.get_full_name())
+        return self.table_token_store.get(_table_key(identifier))
 
     def reset_table_token(self, identifier: Identifier) -> None:
-        if identifier.get_full_name() in self.table_token_store:
-            del self.table_token_store[identifier.get_full_name()]
+        if _table_key(identifier) in self.table_token_store:
+            del self.table_token_store[_table_key(identifier)]
 
     def _table_commit_handle(self, method: str, data: str, identifier: Identifier,
                              branch: str = None) -> Tuple[str, int]:
@@ -2206,7 +2210,7 @@ class RESTCatalogServer:
             return self._mock_response(ErrorResponse(None, None, "Method Not Allowed", 405), 405)
 
         # Check if table exists
-        if identifier.get_full_name() not in self.table_metadata_store:
+        if _table_key(identifier) not in self.table_metadata_store:
             raise TableNotExistException(identifier)
 
         try:
@@ -2260,7 +2264,7 @@ class RESTCatalogServer:
         if method != "POST":
             return self._mock_response(ErrorResponse(None, None, "Method Not Allowed", 405), 405)
 
-        if identifier.get_full_name() not in self.table_metadata_store:
+        if _table_key(identifier) not in self.table_metadata_store:
             raise TableNotExistException(identifier)
 
         try:
@@ -2343,10 +2347,10 @@ class RESTCatalogServer:
         if method != "GET":
             return self._mock_response(ErrorResponse(None, None, "Method Not Allowed", 405), 405)
 
-        if identifier.get_full_name() not in self.table_metadata_store:
+        if _table_key(identifier) not in self.table_metadata_store:
             raise TableNotExistException(identifier)
 
-        table_metadata = self.table_metadata_store[identifier.get_full_name()]
+        table_metadata = self.table_metadata_store[_table_key(identifier)]
         if table_metadata.is_external:
             response = ErrorResponse(
                 ErrorResponse.RESOURCE_TYPE_TABLE,
@@ -2529,6 +2533,8 @@ class RESTCatalogServer:
             return "/".join(f"{k}={v}" for k, v in sorted(entity.spec.items()))
         elif hasattr(entity, 'get_name'):
             return entity.get_name()
+        elif isinstance(entity, Identifier) and '.' in entity.database:
+            return _cursor_key(entity.database, entity.object)
         elif hasattr(entity, 'get_full_name'):
             return entity.get_full_name()
         elif hasattr(entity, 'name'):
@@ -2570,12 +2576,12 @@ class RESTCatalogServer:
 
     def _branch_table_metadata(self, identifier: Identifier, branch: str = None):
         base = Identifier.create(identifier.get_database_name(), identifier.get_table_name())
-        metadata = self.table_metadata_store.get(base.get_full_name())
+        metadata = self.table_metadata_store.get(_table_key(base))
         if metadata is None:
             raise TableNotExistException(base)
         if branch is None or branch == 'main':
             return metadata
-        if branch not in self.branch_store.get(base.get_full_name(), set()):
+        if branch not in self.branch_store.get(_table_key(base), set()):
             raise BranchNotExistException(branch)
         schema = self._schema_manager(base, branch).latest()
         if schema is None:
@@ -2611,12 +2617,12 @@ class RESTCatalogServer:
         )
         if main:
             self._evolve_column_grants(base, table_metadata.schema, new_schema)
-            self.table_metadata_store[base.get_full_name()] = updated_metadata
+            self.table_metadata_store[_table_key(base)] = updated_metadata
 
     def _validate_access_for_schema(self, identifier: Identifier, metadata: TableMetadata,
                                     schema: TableSchema) -> None:
         name = identifier.get_full_name()
-        policies = self.policy_store.get(metadata.uuid or name, {})
+        policies = self.policy_store.get(metadata.uuid or _table_key(identifier), {})
         if policies and not _query_auth_enabled(schema):
             raise ValueError(
                 "Cannot disable query-auth.enabled while table {} has data policies.".format(name))
@@ -2704,7 +2710,7 @@ class RESTCatalogServer:
         tables = []
 
         for full_name, metadata in self.table_metadata_store.items():
-            identifier = self._table_identifier(full_name)
+            identifier = _table_identifier(full_name)
             metadata_table_type = (
                 metadata.schema.options.get(TYPE, "table")
                 if metadata and metadata.schema and metadata.schema.options
@@ -2725,7 +2731,7 @@ class RESTCatalogServer:
     def _list_partitions(self, identifier: Identifier, parameters: Dict[str, str]) -> List[Partition]:
         """List partitions for a table from the partitions store."""
         partition_name_pattern = parameters.get(PARTITION_NAME_PATTERN)
-        partitions = self.table_partitions_store.get(identifier.get_full_name(), [])
+        partitions = self.table_partitions_store.get(_table_key(identifier), [])
         if partition_name_pattern:
             partitions = [
                 p for p in partitions
@@ -2793,7 +2799,7 @@ class RESTCatalogServer:
 
     def add_no_permission_table(self, identifier: Identifier) -> None:
         """Add no permission table"""
-        self.no_permission_tables.append(identifier.get_full_name())
+        self.no_permission_tables.append(_table_key(identifier))
 
     def mock_database(self, name: str, options: Dict[str, str]) -> GetDatabaseResponse:
         return GetDatabaseResponse(
