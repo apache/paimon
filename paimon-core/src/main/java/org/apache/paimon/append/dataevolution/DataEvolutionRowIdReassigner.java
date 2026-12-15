@@ -44,6 +44,7 @@ import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.utils.CloseableIterator;
+import org.apache.paimon.utils.Either;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RetryWaiter;
@@ -155,9 +156,11 @@ public class DataEvolutionRowIdReassigner {
                     latest.id(), nextRowId, "no partition requires row-id reassignment");
         }
 
-        AssignmentAttempt committed =
-                commitAssignmentWithRetry(
-                        optionalPlan.get(), manifestFile, manifestList, commitUser);
+        return commitAssignmentWithRetry(
+                optionalPlan.get(), manifestFile, manifestList, commitUser);
+    }
+
+    private Result committedResult(AssignmentAttempt committed) {
         Assignment assignment = committed.assignment;
         LOG.info(
                 "Reassigned row IDs for table {} from {} to {}, partitions={}, files={}, rows={}.",
@@ -355,7 +358,7 @@ public class DataEvolutionRowIdReassigner {
         return partitionPredicate != null;
     }
 
-    private AssignmentAttempt commitAssignmentWithRetry(
+    private Result commitAssignmentWithRetry(
             AssignmentPlan initialAssignmentPlan,
             ManifestFile manifestFile,
             ManifestList manifestList,
@@ -369,10 +372,10 @@ public class DataEvolutionRowIdReassigner {
 
         while (true) {
             AssignmentPlan currentPlan = assignmentPlan;
-            AssignmentAttempt attempt;
+            Either<Snapshot, AssignmentAttempt> outcome;
             try (FileStoreCommitImpl commit =
                     (FileStoreCommitImpl) table.store().newCommit(commitUser, table)) {
-                attempt =
+                outcome =
                         commit.runWithLock(
                                 () ->
                                         commitAssignment(
@@ -381,10 +384,13 @@ public class DataEvolutionRowIdReassigner {
                                         ? AcquireMode.OPTIMISTIC_ALLOWED
                                         : AcquireMode.REQUIRED);
             }
-            if (attempt.success) {
-                return attempt;
+            if (outcome.isRight()) {
+                AssignmentAttempt attempt = outcome.getRight();
+                if (attempt.success) {
+                    return committedResult(attempt);
+                }
+                assignmentPlan = attempt.plan;
             }
-            assignmentPlan = attempt.plan;
 
             if (System.currentTimeMillis() - startMillis > options.commitTimeout()
                     || retryCount >= options.commitMaxRetries()) {
@@ -392,6 +398,24 @@ public class DataEvolutionRowIdReassigner {
                         String.format(
                                 "Failed to commit row-id reassignment after %s millis with %s retries.",
                                 System.currentTimeMillis() - startMillis, retryCount));
+            }
+
+            if (outcome.isLeft()) {
+                Snapshot replanSnapshot = outcome.getLeft();
+                // Scan the new layout outside the commit lock. The next attempt checks for
+                // intervening snapshots again before writing any manifests.
+                LOG.info(
+                        "Replanning row-id reassignment for table {} at snapshot {} after concurrent compaction.",
+                        table.name(),
+                        replanSnapshot.id());
+                Optional<AssignmentPlan> updated = planAssignment(replanSnapshot, manifestList);
+                if (!updated.isPresent()) {
+                    return Result.skipped(
+                            replanSnapshot.id(),
+                            replanSnapshot.nextRowId(),
+                            "no partition requires row-id reassignment");
+                }
+                assignmentPlan = updated.get();
             }
 
             LOG.info(
@@ -405,7 +429,8 @@ public class DataEvolutionRowIdReassigner {
         }
     }
 
-    private AssignmentAttempt commitAssignment(
+    /** Returns the snapshot to replan outside the lock, or the result of a commit attempt. */
+    private Either<Snapshot, AssignmentAttempt> commitAssignment(
             AssignmentPlan plan,
             ManifestFile manifestFile,
             ManifestList manifestList,
@@ -420,7 +445,12 @@ public class DataEvolutionRowIdReassigner {
                     plan.snapshot.uuid(),
                     latest.id(),
                     latest.uuid());
-            plan = advanceAssignmentPlan(plan, latest, manifestFile, manifestList);
+            Optional<AssignmentPlan> advanced =
+                    advanceAssignmentPlan(plan, latest, manifestFile, manifestList);
+            if (!advanced.isPresent()) {
+                return Either.left(latest);
+            }
+            plan = advanced.get();
         }
 
         Assignment assignment = plan.createAssignment();
@@ -452,15 +482,16 @@ public class DataEvolutionRowIdReassigner {
                         rewrittenIndexManifest.indexManifest,
                         assignment.nextRowId,
                         properties);
-        return new AssignmentAttempt(
-                plan,
-                assignment,
-                success,
-                rewrittenDataManifests.fileCount,
-                rewrittenIndexManifest.indexFileCount);
+        return Either.right(
+                new AssignmentAttempt(
+                        plan,
+                        assignment,
+                        success,
+                        rewrittenDataManifests.fileCount,
+                        rewrittenIndexManifest.indexFileCount));
     }
 
-    private AssignmentPlan advanceAssignmentPlan(
+    private Optional<AssignmentPlan> advanceAssignmentPlan(
             AssignmentPlan assignmentPlan,
             Snapshot latest,
             ManifestFile manifestFile,
@@ -475,6 +506,7 @@ public class DataEvolutionRowIdReassigner {
             manifestMetasToRewrite.put(manifestMeta.fileName(), manifestMeta);
         }
         Map<String, Boolean> newManifestNeedsReassign = new HashMap<>();
+        boolean replan = false;
         for (long id = previous.id() + 1; id <= latest.id(); id++) {
             Snapshot snapshot;
             try {
@@ -503,14 +535,23 @@ public class DataEvolutionRowIdReassigner {
                     snapshot.commitKind());
 
             for (ManifestFileMeta manifestMeta : manifestList.readDeltaManifests(snapshot)) {
-                boolean needsReassign =
-                        deltaManifestNeedsReassign(
-                                assignmentPlan, manifestFile, manifestMeta, snapshot);
+                DeltaAction action =
+                        deltaManifestAction(assignmentPlan, manifestFile, manifestMeta, snapshot);
+                if (action == DeltaAction.REPLAN) {
+                    // Still validate subsequent snapshots, especially concurrent overwrites.
+                    replan = true;
+                    continue;
+                }
+                boolean needsReassign = action == DeltaAction.REWRITE;
                 newManifestNeedsReassign.put(manifestMeta.fileName(), needsReassign);
                 if (needsReassign) {
                     manifestMetasToRewrite.put(manifestMeta.fileName(), manifestMeta);
                 }
             }
+        }
+
+        if (replan) {
+            return Optional.empty();
         }
 
         List<ManifestFileMeta> latestManifestMetas = manifestList.readDataManifests(latest);
@@ -533,10 +574,11 @@ public class DataEvolutionRowIdReassigner {
         checkState(
                 !reboundManifestMetasToRewrite.isEmpty(),
                 "Cannot advance row-id assignment because no current manifest contains the planned row-id ranges.");
-        return new AssignmentPlan(
-                latest,
-                new ArrayList<>(reboundManifestMetasToRewrite.values()),
-                assignmentPlan.relativeRowIdMappings);
+        return Optional.of(
+                new AssignmentPlan(
+                        latest,
+                        new ArrayList<>(reboundManifestMetasToRewrite.values()),
+                        assignmentPlan.relativeRowIdMappings));
     }
 
     private boolean manifestContainsMappedEntry(
@@ -563,12 +605,18 @@ public class DataEvolutionRowIdReassigner {
         }
     }
 
-    private boolean deltaManifestNeedsReassign(
+    private enum DeltaAction {
+        KEEP,
+        REWRITE,
+        REPLAN
+    }
+
+    private DeltaAction deltaManifestAction(
             AssignmentPlan assignmentPlan,
             ManifestFile manifestFile,
             ManifestFileMeta manifestMeta,
             Snapshot snapshot) {
-        boolean needsReassign = false;
+        DeltaAction action = DeltaAction.KEEP;
         try (CloseableIterator<ProjectedManifestEntry> entries =
                 manifestFile.scan(
                         manifestMeta.fileName(), ProjectedManifestEntry.ROW_RANGE_PROJECTION)) {
@@ -582,37 +630,31 @@ public class DataEvolutionRowIdReassigner {
                         "APPEND snapshot %s contains a non-ADD entry in manifest %s.",
                         snapshot.id(),
                         manifestMeta.fileName());
-                if (entryNeedsReassign(assignmentPlan, entry)) {
-                    needsReassign = true;
+                RowRangeMappingIndex mapping =
+                        assignmentPlan.relativeRowIdMappings.mappings.get(entry.partition());
+                if (mapping == null) {
+                    continue;
+                }
+                Range range = entry.file().nonNullRowIdRange();
+                if (mapping.map(range).isPresent()) {
+                    action = DeltaAction.REWRITE;
+                } else if (mapping.overlaps(range)) {
+                    // Compaction may merge planned rows with rows appended after planning.
+                    checkState(
+                            snapshot.commitKind() == Snapshot.CommitKind.COMPACT && entry.isAdd(),
+                            "Cannot advance row-id assignment because row-id range %s partially overlaps planned ranges in partition %s.",
+                            range,
+                            entry.partition());
+                    return DeltaAction.REPLAN;
                 }
             }
-            return needsReassign;
+            return action;
         } catch (RuntimeException e) {
             throw e;
         } catch (Exception e) {
             throw new RuntimeException(
                     "Failed to scan manifest file " + manifestMeta.fileName(), e);
         }
-    }
-
-    private boolean entryNeedsReassign(AssignmentPlan assignmentPlan, ManifestEntry appendedEntry) {
-        RowRangeMappingIndex mapping =
-                assignmentPlan.relativeRowIdMappings.mappings.get(appendedEntry.partition());
-        if (mapping == null) {
-            return false;
-        }
-
-        Range appendedRange = appendedEntry.file().nonNullRowIdRange();
-        if (mapping.map(appendedRange).isPresent()) {
-            return true;
-        }
-
-        checkState(
-                !mapping.overlaps(appendedRange),
-                "Cannot advance row-id assignment because row-id range %s partially overlaps planned ranges in partition %s.",
-                appendedRange,
-                appendedEntry.partition());
-        return false;
     }
 
     private Pair<String, Long> writeBaseManifestList(
