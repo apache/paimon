@@ -133,8 +133,7 @@ class MapSharedShreddingUtilsTest {
         assertThat(metricsPhysicalType.getFields())
                 .extracting(DataField::id)
                 .containsExactly(0, 1, 2, 3);
-        assertThat(metricsPhysicalType.getField("__col_0").type())
-                .isEqualTo(DataTypes.DOUBLE().notNull());
+        assertThat(metricsPhysicalType.getField("__col_0").type()).isEqualTo(DataTypes.DOUBLE());
         assertThat(metricsPhysicalType.getField("__overflow").type())
                 .isEqualTo(DataTypes.MAP(DataTypes.INT(), DataTypes.DOUBLE().notNull()));
     }
@@ -303,7 +302,7 @@ class MapSharedShreddingUtilsTest {
         assertThat(physicalType.getFieldNames())
                 .containsExactly("__field_mapping", "__col_1", "__col_3", "__overflow");
         assertThat(physicalType.getFields()).extracting(DataField::id).containsExactly(0, 1, 2, 3);
-        assertThat(physicalType.getField("__col_1").type()).isEqualTo(DataTypes.BIGINT().notNull());
+        assertThat(physicalType.getField("__col_1").type()).isEqualTo(DataTypes.BIGINT());
         assertThat(physicalType.getField("__overflow").type())
                 .isEqualTo(DataTypes.MAP(DataTypes.INT(), DataTypes.BIGINT().notNull()));
     }

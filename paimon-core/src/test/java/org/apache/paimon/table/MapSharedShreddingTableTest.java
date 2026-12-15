@@ -161,6 +161,61 @@ public class MapSharedShreddingTableTest extends TableTestBase {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc"})
+    public void testMissingDedicatedKeyWithNonNullValues(String format) throws Exception {
+        Schema schema =
+                nonNullMapSchema(format, 1)
+                        .option(
+                                "fields.metrics.map.shared-shredding.column-placement-policy",
+                                "dedicated")
+                        .option("fields.metrics.map.shared-shredding.required-keys", "hot")
+                        .build();
+        catalog.createTable(identifier(format), schema, false);
+        Table table = catalog.getTable(identifier(format));
+
+        write(table, GenericRow.of(1, mapOf("cold", 1L)));
+
+        assertThat(readMapsById(table.newReadBuilder()))
+                .containsOnlyKeys(1)
+                .containsEntry(1, javaMapOf("cold", 1L));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"parquet,plain", "parquet,sequential", "parquet,lru", "orc,lru"})
+    public void testUnusedSharedColumnWithNonNullValues(String format, String policy)
+            throws Exception {
+        Schema schema =
+                nonNullMapSchema(format, 2)
+                        .option(
+                                "fields.metrics.map.shared-shredding.column-placement-policy",
+                                policy)
+                        .build();
+        catalog.createTable(identifier(format), schema, false);
+        Table table = catalog.getTable(identifier(format));
+
+        write(table, GenericRow.of(1, mapOf("a", 1L)), GenericRow.of(2, mapOf()));
+
+        assertThat(readMapsById(table.newReadBuilder()))
+                .containsOnlyKeys(1, 2)
+                .containsEntry(1, javaMapOf("a", 1L))
+                .containsEntry(2, javaMapOf());
+    }
+
+    private Schema.Builder nonNullMapSchema(String format, int maxColumns) {
+        return Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column(
+                        "metrics",
+                        DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.BIGINT().notNull()))
+                .option("bucket", "-1")
+                .option("file.format", format)
+                .option("fields.metrics.map.storage-layout", "shared-shredding")
+                .option(
+                        "fields.metrics.map.shared-shredding.max-columns",
+                        String.valueOf(maxColumns));
+    }
+
+    @ParameterizedTest
     @CsvSource({"parquet,2,64mb", "orc,2,64mb", "parquet,0,64mb", "orc,10000,1b"})
     public void testDedicatedColumns(String format, int inferRows, String memory) throws Exception {
         createTable(format, 2, "metrics", "labels");
