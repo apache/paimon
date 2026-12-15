@@ -330,36 +330,25 @@ class ScanQuery:
 
         Unresolved blob-view columns are not supported and raise ``ValueError``.
         """
-        blob_cols = self._resolve_blob_columns(columns)
-        read_builder, file_io = self._blob_descriptor_read_builder(blob_cols)
+        read_builder, materialize = self._prepare_blob_read(columns, parallelism)
         arrow = read_builder.new_read().to_arrow(
             read_builder.new_scan().plan().splits())
-        map_blob_cols, array_blob_cols = self._nested_blob_columns()
-        bodies = self._fetch_bodies(
-            file_io, arrow.select(blob_cols).to_pydict(), blob_cols,
-            parallelism, map_blob_cols, array_blob_cols)
-        scalar = arrow.select(self._scalar_columns(arrow.column_names))
-        return scalar, bodies
+        return materialize(arrow)
 
     def stream_blobs(self, columns=None, *, parallelism: int = 64):
         """Memory-bounded streaming variant of :meth:`read_blobs`, with the same
         return shape per Arrow batch and one-batch peak memory.
         """
         # Validate eagerly so a bad column raises here, not on the first next().
-        blob_cols = self._resolve_blob_columns(columns)
-        read_builder, file_io = self._blob_descriptor_read_builder(blob_cols)
-        return self._iter_blobs(read_builder, file_io, blob_cols, parallelism)
+        read_builder, materialize = self._prepare_blob_read(columns, parallelism)
+        return self._iter_blobs(read_builder, materialize)
 
-    def _iter_blobs(self, read_builder, file_io, blob_cols, parallelism):
-        map_blob_cols, array_blob_cols = self._nested_blob_columns()
+    @staticmethod
+    def _iter_blobs(read_builder, materialize):
         with read_builder.new_read()._to_managed_arrow_batch_reader(
                 read_builder.new_scan().plan().splits()) as reader:
             for batch in reader:
-                bodies = self._fetch_bodies(
-                    file_io, batch.select(blob_cols).to_pydict(), blob_cols,
-                    parallelism, map_blob_cols, array_blob_cols)
-                scalar = batch.select(self._scalar_columns(batch.schema.names))
-                yield scalar, bodies
+                yield materialize(batch)
 
     def _blob_descriptor_query_read_builder(self):
         from pypaimon.common.options.core_options import CoreOptions
@@ -391,27 +380,30 @@ class ScanQuery:
         builder = table.new_read_builder().with_projection(projection)
         return [field.name for field in builder._output_fields()]
 
-    def _blob_descriptor_read_builder(self, blob_cols: List[str]):
-        """Blob-as-descriptor read builder with this query's filter/projection/limit;
-        returns ``(read_builder, file_io)``."""
+    def _prepare_blob_read(self, columns, parallelism):
+        """Plan the descriptor scan and bind its output positions once for all batches."""
         from pypaimon.common.options.core_options import CoreOptions
+        blob_cols = self._resolve_blob_columns(columns)
         read_table = self._table.copy({
             CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"
         })
         read_builder = read_table.new_read_builder()
         if self._predicate is not None:
             read_builder = read_builder.with_filter(self._predicate)
-        projection = self._blob_read_projection(blob_cols)
-        unique_projection = list(dict.fromkeys(projection))
-        # _scalar_columns restores repeated top-level selections. Nested
-        # aliases depend on earlier duplicates in the projection.
-        if len(unique_projection) < len(projection) and all(
-                len(path) == 1 for path in read_builder._resolve_projection_paths(unique_projection)):
-            projection = unique_projection
-        read_builder = read_builder.with_projection(projection)
+        # TableRead adds any filter-only fields to the scan and removes them from the output.
+        scalar_indices, blob_indices = self._project_blob_columns(read_builder, blob_cols)
         if self._limit is not None:
             read_builder = read_builder.with_limit(self._limit)
-        return read_builder, read_table.file_io
+
+        map_blob_cols, array_blob_cols = self._nested_blob_columns()
+
+        def materialize(batch):
+            data = {name: batch.column(blob_indices[name]).to_pylist() for name in blob_cols}
+            bodies = self._fetch_bodies(
+                read_table.file_io, data, blob_cols, parallelism, map_blob_cols, array_blob_cols)
+            return _select_arrow_columns(batch, scalar_indices), bodies
+
+        return read_builder, materialize
 
     @staticmethod
     def _fetch_bodies(
@@ -456,33 +448,33 @@ class ScanQuery:
                 raise ValueError(f"Column {name!r} is not a BLOB column.")
         return columns
 
-    def _blob_read_projection(self, blob_cols: List[str]) -> List[str]:
-        # Base on _effective_projection() (honours with_row_id), drop BLOB
-        # descriptors, then append the requested BLOB columns and every predicate
-        # column -- including predicate columns that are themselves BLOB (read as
-        # descriptor) -- so SplitRead keeps the row-level filter for where().
-        blob_set = set(self._readable_blob_columns())
-        effective = self._effective_projection()
-        if effective is None:
-            base = [f.name for f in self._table.fields if f.name not in blob_set]
+    def _project_blob_columns(self, read_builder, blob_cols):
+        projection = self._effective_projection()
+        if projection is None:
+            projection = [field.name for field in self._table.fields]
         else:
-            base = [name for name in effective if name not in blob_set]
-        for name in self._predicate_fields():
-            if name not in base and name not in blob_cols:
-                base.append(name)
-        return base + list(blob_cols)
+            selected = set(projection)
+            projection.extend(name for name in blob_cols if name not in selected)
 
-    def _scalar_columns(self, available) -> List[str]:
-        # Non-BLOB columns to expose, based on _effective_projection() so
-        # with_row_id() is honoured; drop BLOBs and predicate-only helpers, and
-        # skip unknown projected names to match to_arrow()'s silent drop.
-        blob_set = set(self._readable_blob_columns())
-        effective = self._effective_projection()
-        if effective is None:
-            return [name for name in available if name not in blob_set]
-        available = set(available)
-        return [name for name in effective
-                if name in available and name not in blob_set]
+        # Resolve aliases before pruning BLOBs: order and duplicates affect
+        # nested names, and a flattened field (meta.x) can mask a BLOB (meta_x).
+        all_blobs = set(self._readable_blob_columns())
+        requested = set(blob_cols)
+        columns = []
+        scalar_indices = []
+        blob_indices = {}
+        for alias, path in read_builder._resolve_projection_columns(projection):
+            name = path[0]
+            if name in all_blobs:
+                # A MAP BLOB key also yields a descriptor. Only fetch whole BLOB columns.
+                if len(path) != 1 or name not in requested or name in blob_indices:
+                    continue
+                blob_indices[name] = len(columns)
+            else:
+                scalar_indices.append(len(columns))
+            columns.append((alias, path))
+        read_builder._with_projection_columns(columns)
+        return scalar_indices, blob_indices
 
     def _predicate_fields(self):
         if self._predicate is None:

@@ -2535,6 +2535,45 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual([], blobs["image"])
         self.assertEqual([], list(empty.stream_blobs()))
 
+    def test_scan_blob_reads_preserve_nested_scalar_columns(self):
+        table = self.conn.create_table(
+            "nested_scalar_columns",
+            schema=_schema({
+                "meta": pa.struct([("x", pa.int32())]),
+                "tags": pa.map_(pa.string(), pa.int32()),
+                "image": pa.large_binary(),
+                "meta_x": pa.large_binary(),
+            }),
+            options=dict(_PARQUET_OPTIONS, **{"read.batch-size": "1"}),
+        )
+        table.add([
+            {"meta": {"x": 7}, "tags": [("k", 11)], "image": b"a", "meta_x": b"first"},
+            {"meta": {"x": 9}, "tags": [("k", 13)], "image": b"b", "meta_x": b"second"},
+        ])
+
+        # The flattened name of meta.x can also be the name of a real BLOB.
+        for columns, scalar_indices, blob, payloads in (
+                (["meta.x", "tags['k']", "image"], [0, 1], "image", [b"a", b"b"]),
+                (["meta.x", "meta.x", "tags['k']", "tags['k']", "image"],
+                 [0, 1, 2, 3], "image", [b"a", b"b"]),
+                (["meta.x"], [0], "meta_x", [b"first", b"second"]),
+                (["meta.x", "meta_x"], [0], "meta_x", [b"first", b"second"]),
+                (["meta.x", "meta_x", "meta.x", "meta_x"], [0, 2], "meta_x", [b"first", b"second"]),
+                (["meta_x", "meta.x"], [1], "meta_x", [b"first", b"second"]),
+                (["meta_x", "meta.x", "image"], [1], "image", [b"a", b"b"])):
+            query = table.scan().select(columns)
+            expected = query.to_arrow().select(scalar_indices)
+            for method in ("read_blobs", "stream_blobs"):
+                with self.subTest(columns=columns, method=method):
+                    batches = (query.read_blobs(blob),) if method == "read_blobs" else query.stream_blobs(blob)
+                    rows = []
+                    for scalars, blobs in batches:
+                        self.assertEqual({blob}, set(blobs))
+                        self.assertEqual(expected.column_names, scalars.schema.names)
+                        self.assertEqual(scalars.num_rows, len(blobs[blob]))
+                        rows.extend(zip(scalars.to_pylist(), blobs[blob]))
+                    self.assertEqual(list(zip(expected.to_pylist(), payloads)), rows)
+
     def test_scan_blob_reads_preserve_payload_with_nested_projection(self):
         table = self.conn.create_table(
             "nested_projection_blob",
@@ -2680,6 +2719,13 @@ class MultimodalTableTest(unittest.TestCase):
 
         _, selected = obs.scan().select(["id", "assets"]).read_blobs()
         self.assertEqual({"assets"}, set(selected))
+
+        for column in ("preview", "assets"):
+            query = obs.scan().select(["id", "assets['thumb']", column])
+            expected = dict(zip(ids, blobs[column]))
+            for scalars, bodies in [query.read_blobs(), *query.stream_blobs()]:
+                self.assertEqual(["id"], scalars.schema.names)
+                self.assertEqual({column: [expected[i] for i in scalars.column("id").to_pylist()]}, bodies)
 
     def test_scan_read_and_stream_array_blobs(self):
         schema = _schema({
@@ -2900,11 +2946,11 @@ class MultimodalTableTest(unittest.TestCase):
             stream.close()
             self.assertEqual([True], closed)
 
-            for method in ("_fetch_bodies", "_scalar_columns"):
+            for method in ("ScanQuery._fetch_bodies", "_select_arrow_columns"):
                 with self.subTest(method=method):
                     closed.clear()
                     query = table.scan()
-                    with patch.object(query, method, side_effect=ValueError("batch failed")):
+                    with patch(f"pypaimon.multimodal.query.{method}", side_effect=ValueError("batch failed")):
                         stream = query.stream_blobs("image")
                         try:
                             next(stream)
