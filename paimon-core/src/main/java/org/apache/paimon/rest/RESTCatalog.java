@@ -1644,8 +1644,12 @@ public class RESTCatalog implements Catalog {
 
     private ResourceVersion toResourceVersion(
             Identifier identifier, GetResourceVersionResponse response) {
+        Identifier canonicalId = canonicalResourceIdentifier(identifier, response);
         return new ResourceVersion(
-                identifier, response.version(), response.alias(), toResource(identifier, response));
+                canonicalId,
+                response.version(),
+                response.alias(),
+                buildResource(canonicalId, response));
     }
 
     private ResourceVersionNotExistException missingResourceVersion(
@@ -1658,6 +1662,11 @@ public class RESTCatalog implements Catalog {
     }
 
     private Resource toResource(Identifier identifier, GetResourceResponse response) {
+        return buildResource(canonicalResourceIdentifier(identifier, response), response);
+    }
+
+    private Identifier canonicalResourceIdentifier(
+            Identifier identifier, GetResourceResponse response) {
         String expectedName = identifier.getObjectName();
         boolean nameMatches =
                 caseSensitive()
@@ -1668,15 +1677,19 @@ public class RESTCatalog implements Catalog {
                 "Server returned resource '%s' for requested resource '%s'.",
                 response.name(),
                 expectedName);
+        return Identifier.create(identifier.getDatabaseName(), response.name());
+    }
+
+    private Resource buildResource(Identifier canonicalId, GetResourceResponse response) {
         String uri = response.uri();
         return Resource.toResource(
                 ResourceType.fromValue(response.resourceType()),
-                identifier,
+                canonicalId,
                 response.comment(),
                 uri,
                 response.size(),
                 response.lastModifiedTime(),
-                fileIOForData(ResourceImpl.toFileIOPath(uri), identifier, resourceFileIOScope));
+                fileIOForData(ResourceImpl.toFileIOPath(uri), canonicalId, resourceFileIOScope));
     }
 
     @Override

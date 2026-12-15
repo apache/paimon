@@ -20,6 +20,7 @@ package org.apache.paimon.rest.responses;
 
 import org.apache.paimon.resource.ResourceFileSpec;
 import org.apache.paimon.resource.ResourceType;
+import org.apache.paimon.rest.RESTUtil;
 
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
@@ -113,6 +114,7 @@ public class GetResourceResponse extends AuditRESTResponse {
             String name, String uri, long size, long modified, String resourceType) {
         new ResourceFileSpec(uri, size, modified);
         checkArgument(name != null && !name.trim().isEmpty(), "Resource response requires a name.");
+        RESTUtil.validateResourceName(name);
         ResourceType.fromValue(resourceType).validateName(name);
     }
 

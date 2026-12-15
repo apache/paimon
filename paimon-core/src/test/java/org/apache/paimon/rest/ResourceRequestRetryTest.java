@@ -27,6 +27,7 @@ import org.apache.paimon.resource.ResourceChange;
 import org.apache.paimon.resource.ResourceFileNotAvailableException;
 import org.apache.paimon.resource.ResourceFileSpec;
 import org.apache.paimon.resource.ResourceType;
+import org.apache.paimon.resource.ResourceVersion;
 import org.apache.paimon.rest.exceptions.RESTException;
 
 import okhttp3.mockwebserver.Dispatcher;
@@ -37,10 +38,13 @@ import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -687,6 +691,116 @@ class ResourceRequestRetryTest {
                 new RESTCatalog(CatalogContext.create(insensitiveOptions), false)) {
             server.enqueue(new MockResponse().setBody(upper));
             assertThat(insensitive.getResource(IDENTIFIER).uri()).isEqualTo("file:///weights.bin");
+        }
+    }
+
+    @Test
+    void caseInsensitiveLookupUsesCanonicalResponseNameForTypedResources(
+            @TempDir java.nio.file.Path tempDir) throws Exception {
+        Options insensitiveOptions = new Options(catalog.options());
+        insensitiveOptions.set("case-sensitive", "false");
+        insensitiveOptions.set("data-token.enabled", "true");
+        try (RESTCatalog insensitive =
+                new RESTCatalog(CatalogContext.create(insensitiveOptions), false)) {
+            for (String[] spec :
+                    new String[][] {
+                        {"jar", "sample.jar", "SAMPLE.JAR"},
+                        {"py", "script.py", "SCRIPT.PY"}
+                    }) {
+                ResourceType type = ResourceType.fromValue(spec[0]);
+                String canonicalName = spec[1];
+                String requestedName = spec[2];
+                Identifier requested = Identifier.create("db", requestedName);
+                Identifier canonical = Identifier.create("db", canonicalName);
+
+                int requestsBeforeCreate = server.getRequestCount();
+                assertThatThrownBy(() -> insensitive.createResource(requested, type, null, false))
+                        .isInstanceOf(IllegalArgumentException.class);
+                assertThat(server.getRequestCount()).isEqualTo(requestsBeforeCreate);
+
+                java.nio.file.Path localFile = tempDir.resolve(canonicalName);
+                byte[] content = ("bytes-" + canonicalName).getBytes(StandardCharsets.UTF_8);
+                Files.write(localFile, content);
+                String uri = localFile.toUri().toASCIIString();
+
+                String ordinaryBody =
+                        "{\"name\":\""
+                                + canonicalName
+                                + "\",\"resourceType\":\""
+                                + spec[0]
+                                + "\",\"uri\":\""
+                                + uri
+                                + "\",\"size\":"
+                                + content.length
+                                + ",\"lastModifiedTime\":1}";
+                String versionBody =
+                        "{\"name\":\""
+                                + canonicalName
+                                + "\",\"resourceType\":\""
+                                + spec[0]
+                                + "\",\"version\":0,\"alias\":\"stable\",\"uri\":\""
+                                + uri
+                                + "\",\"size\":"
+                                + content.length
+                                + ",\"lastModifiedTime\":1}";
+                String tokenBody =
+                        "{\"token\":{\"test-id\":\""
+                                + canonicalName
+                                + "\"},\"expiresAtMillis\":"
+                                + (System.currentTimeMillis() + 7_200_000)
+                                + "}";
+
+                server.enqueue(new MockResponse().setBody(ordinaryBody));
+                Resource resource = insensitive.getResource(requested);
+                assertThat(resource.name()).isEqualTo(canonicalName);
+                assertThat(resource.fullName()).isEqualTo(canonical.getFullName());
+                assertThat(server.takeRequest().getPath())
+                        .isEqualTo("/v1/test/databases/db/resources/" + requestedName);
+
+                server.enqueue(new MockResponse().setBody(versionBody));
+                ResourceVersion byVersion = insensitive.getResourceVersion(requested, 0);
+                assertThat(byVersion.identifier()).isEqualTo(canonical);
+                assertThat(byVersion.name()).isEqualTo(canonicalName);
+                assertThat(byVersion.version()).isZero();
+                assertThat(server.takeRequest().getPath())
+                        .isEqualTo(
+                                "/v1/test/databases/db/resources/" + requestedName + "/versions/0");
+
+                server.enqueue(new MockResponse().setBody(versionBody));
+                ResourceVersion byAlias =
+                        insensitive.getResourceVersionByAlias(requested, "stable");
+                assertThat(byAlias.identifier()).isEqualTo(canonical);
+                assertThat(byAlias.name()).isEqualTo(canonicalName);
+                assertThat(byAlias.alias()).contains("stable");
+                assertThat(server.takeRequest().getPath())
+                        .isEqualTo(
+                                "/v1/test/databases/db/resources/"
+                                        + requestedName
+                                        + "/aliases/stable");
+
+                server.enqueue(new MockResponse().setBody(tokenBody));
+                assertThat(byAlias.toBytes()).isEqualTo(content);
+                assertThat(server.takeRequest().getPath())
+                        .isEqualTo("/v1/test/databases/db/tables/" + canonicalName + "/token");
+            }
+            for (String[] unicodeMismatch :
+                    new String[][] {
+                        {"k.jar", "\u212a.jar"},
+                        {"sample.jar", "\u017fample.jar"}
+                    }) {
+                Identifier requested = Identifier.create("db", unicodeMismatch[0]);
+                server.enqueue(
+                        new MockResponse()
+                                .setBody(
+                                        "{\"name\":\""
+                                                + unicodeMismatch[1]
+                                                + "\",\"resourceType\":\"jar\",\"version\":0,"
+                                                + "\"alias\":\"stable\",\"uri\":\"file:///x.jar\","
+                                                + "\"size\":1,\"lastModifiedTime\":1}"));
+                assertThatThrownBy(() -> insensitive.getResourceVersionByAlias(requested, "stable"))
+                        .isInstanceOf(RESTException.class)
+                        .hasMessageContaining("GetResourceVersionResponse");
+            }
         }
     }
 

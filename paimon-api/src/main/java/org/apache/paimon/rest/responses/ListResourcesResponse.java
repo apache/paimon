@@ -18,6 +18,8 @@
 
 package org.apache.paimon.rest.responses;
 
+import org.apache.paimon.rest.RESTUtil;
+
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonIgnoreProperties;
@@ -48,6 +50,7 @@ public class ListResourcesResponse implements PagedResponse<String> {
                 checkArgument(
                         resource != null && !resource.trim().isEmpty(),
                         "Resource list elements must be non-empty strings.");
+                RESTUtil.validateResourceName(resource);
             }
         }
         this.resources = resources;

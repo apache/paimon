@@ -856,11 +856,14 @@ class RESTCatalog(Catalog):
             identifier, version, lambda: self.rest_api.delete_resource_version(identifier, version))
 
     def _to_resource_version(self, identifier, response):
-        return ResourceVersion(identifier, response.version, response.alias,
-                               self._to_resource(identifier, response))
+        canonical_id = self._canonical_resource_identifier(identifier, response)
+        return ResourceVersion(
+            canonical_id, response.version, response.alias, self._build_resource(canonical_id, response))
 
     def _to_resource(self, identifier: Identifier, response) -> 'Resource':
-        from pypaimon.resource.resource import Resource
+        return self._build_resource(self._canonical_resource_identifier(identifier, response), response)
+
+    def _canonical_resource_identifier(self, identifier: Identifier, response) -> Identifier:
         expected_name = identifier.get_object_name()
         options_map = self.context.options.to_map()
         case_sensitive_opt = options_map.get("case-sensitive")
@@ -872,15 +875,19 @@ class RESTCatalog(Catalog):
         if not name_matches:
             raise ValueError(
                 f"Server returned resource '{response.name}' for requested resource '{expected_name}'")
+        return Identifier.create(identifier.get_database_name(), response.name)
+
+    def _build_resource(self, canonical_id: Identifier, response) -> 'Resource':
+        from pypaimon.resource.resource import Resource
         uri = response.uri
         return Resource.to_resource(
             ResourceType.from_value(response.resource_type),
-            identifier,
+            canonical_id,
             response.comment,
             uri,
             response.size,
             response.last_modified_time,
-            self._file_io_for_resource(uri, identifier) if uri else None,
+            self._file_io_for_resource(uri, canonical_id) if uri else None,
         )
 
     def upsert_semantic_view(

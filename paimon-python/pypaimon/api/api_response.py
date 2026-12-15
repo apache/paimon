@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Dict, Generic, List, Optional
 
 from pypaimon.api.api_request import RESTRequest
+from pypaimon.api.rest_util import RESTUtil
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import T, json_field, optional_json_field
 from pypaimon.common.options import Options
@@ -690,6 +691,7 @@ class GetResourceResponse(AuditRESTResponse):
         name = data.get("name")
         if not isinstance(name, str) or not name.strip():
             raise ValueError("Resource response requires a name")
+        RESTUtil.validate_resource_name(name)
         ResourceType.from_value(data.get("resourceType")).validate_name(name)
         return cls(
             name=data.get("name"),
@@ -753,6 +755,7 @@ class ListResourcesResponse(PagedResponse[str]):
             for item in resources:
                 if not isinstance(item, str) or not item.strip():
                     raise ValueError("Resource list elements must be non-empty strings")
+                RESTUtil.validate_resource_name(item)
         return cls(
             resources=resources,
             next_page_token=data.get("nextPageToken"),
@@ -846,6 +849,7 @@ class ListResourcesGloballyResponse(PagedResponse[Identifier]):
                 if (not isinstance(database, str) or not database.strip()
                         or not isinstance(obj, str) or not obj.strip()):
                     raise ValueError("Global resource identifier requires non-empty database and object")
+                RESTUtil.validate_resource_name(obj)
                 identifiers.append(identifier)
             resources = identifiers
         return cls(
@@ -873,8 +877,6 @@ class GetResourceVersionResponse(GetResourceResponse):
 
     @classmethod
     def from_dict(cls, data):
-        from pypaimon.api.rest_util import RESTUtil
-
         if not isinstance(data, dict):
             raise ValueError("GetResourceVersionResponse must be a JSON object")
         version = data.get("version")

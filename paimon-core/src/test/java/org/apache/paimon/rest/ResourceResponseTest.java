@@ -320,4 +320,44 @@ class ResourceResponseTest {
         assertThat(emptyDetails.data()).isEmpty();
         assertThat(emptyDetails.getNextPageToken()).isEqualTo("0");
     }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {"123", "bad/name.jar", "x$partitions.jar", "\u212a.jar", "\u017fample.jar"})
+    void rejectsInvalidResourceNamesAcrossAllResourceResponses(String badName) {
+        String resourceJson =
+                "{\"name\":\""
+                        + badName
+                        + "\",\"resourceType\":\"file\",\"uri\":\"file:///x\","
+                        + "\"size\":1,\"lastModifiedTime\":1}";
+        String versionJson =
+                "{\"name\":\""
+                        + badName
+                        + "\",\"resourceType\":\"file\",\"version\":0,\"alias\":\"stable\","
+                        + "\"uri\":\"file:///x\",\"size\":1,\"lastModifiedTime\":1}";
+        assertThatThrownBy(() -> RESTApi.fromJson(resourceJson, GetResourceResponse.class))
+                .hasRootCauseInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> RESTApi.fromJson(versionJson, GetResourceVersionResponse.class))
+                .hasRootCauseInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(
+                        () ->
+                                RESTApi.fromJson(
+                                        "{\"resources\":[" + resourceJson + "]}",
+                                        ListResourceDetailsResponse.class))
+                .hasRootCauseInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(
+                        () ->
+                                RESTApi.fromJson(
+                                        "{\"resources\":[\"" + badName + "\"]}",
+                                        ListResourcesResponse.class))
+                .hasRootCauseInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(
+                        () ->
+                                RESTApi.fromJson(
+                                        "{\"resources\":[{\"database\":\"db\",\"object\":\""
+                                                + badName
+                                                + "\"}]}",
+                                        ListResourcesGloballyResponse.class))
+                .hasRootCauseInstanceOf(IllegalArgumentException.class);
+    }
 }

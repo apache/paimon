@@ -19,6 +19,7 @@
 package org.apache.paimon.rest.responses;
 
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.rest.RESTUtil;
 
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
@@ -54,6 +55,7 @@ public class ListResourcesGloballyResponse implements PagedResponse<Identifier> 
                                 && id.getObjectName() != null
                                 && !id.getObjectName().trim().isEmpty(),
                         "Global resource identifier requires non-empty database and object.");
+                RESTUtil.validateResourceName(id.getObjectName());
             }
         }
         this.resources = resources;

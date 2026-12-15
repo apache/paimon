@@ -30,8 +30,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from pypaimon.api.api_response import (
-    GetResourceResponse, GetResourceVersionResponse, ListResourceDetailsResponse,
-    ListResourcesGloballyResponse, ListResourcesResponse, ListResourceVersionsResponse, PagedList)
+    GetResourceResponse, GetResourceVersionResponse, GetTableTokenResponse,
+    ListResourceDetailsResponse, ListResourcesGloballyResponse, ListResourcesResponse,
+    ListResourceVersionsResponse, PagedList)
 from pypaimon.api.resource_paths import ResourcePaths
 from pypaimon.api.api_request import (
     CreateResourceVersionRequest, UpdateResourceVersionRequest, SetResourceVersionAliasRequest)
@@ -619,6 +620,100 @@ class ResourceRegressionTest(unittest.TestCase):
         for bad_versions in (False, '', [None]):
             with self.subTest(bad_versions=bad_versions), self.assertRaises(ValueError):
                 ListResourceVersionsResponse.from_dict({'versions': bad_versions})
+
+    def test_invalid_resource_names_are_rejected_across_all_responses(self):
+        for bad_name in ('123', 'bad/name.jar', 'x$partitions.jar', '\u212a.jar', '\u017fample.jar'):
+            resource_dict = {
+                'name': bad_name, 'resourceType': 'file', 'uri': 'file:///x',
+                'size': 1, 'lastModifiedTime': 1,
+            }
+            version_dict = {
+                'name': bad_name, 'resourceType': 'file', 'version': 0, 'alias': 'stable',
+                'uri': 'file:///x', 'size': 1, 'lastModifiedTime': 1,
+            }
+            with self.subTest(bad_name=bad_name):
+                with self.assertRaises(ValueError):
+                    GetResourceResponse.from_dict(resource_dict)
+                with self.assertRaises(ValueError):
+                    GetResourceVersionResponse.from_dict(version_dict)
+                with self.assertRaises(ValueError):
+                    ListResourceDetailsResponse.from_dict({'resources': [resource_dict]})
+                with self.assertRaises(ValueError):
+                    ListResourcesResponse.from_dict({'resources': [bad_name]})
+                with self.assertRaises(ValueError):
+                    ListResourcesGloballyResponse.from_dict(
+                        {'resources': [{'database': 'db', 'object': bad_name}]})
+                with self.assertRaises(ValueError):
+                    ListResourcesGloballyResponse.from_dict({'resources': [f'db.{bad_name}']})
+
+    def test_case_insensitive_typed_resource_lookup_uses_canonical_name_and_token_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for resource_type_str, canonical_name, requested_name in (
+                ('jar', 'sample.jar', 'SAMPLE.JAR'),
+                ('py', 'script.py', 'SCRIPT.PY'),
+            ):
+                target = Path(directory) / canonical_name
+                content = f'bytes-{canonical_name}'.encode('utf-8')
+                target.write_bytes(content)
+                uri = target.as_uri()
+                requested = Identifier.create('db', requested_name)
+                canonical = Identifier.create('db', canonical_name)
+                ordinary = GetResourceResponse.from_dict({
+                    'name': canonical_name, 'resourceType': resource_type_str,
+                    'uri': uri, 'size': len(content), 'lastModifiedTime': 1,
+                })
+                versioned = GetResourceVersionResponse.from_dict({
+                    'name': canonical_name, 'resourceType': resource_type_str, 'version': 0,
+                    'alias': 'stable', 'uri': uri, 'size': len(content), 'lastModifiedTime': 1,
+                })
+                token_path = f'/v1/test/databases/db/tables/{canonical_name}/token'
+                responses = {
+                    f'/v1/test/databases/db/resources/{requested_name}': ordinary,
+                    f'/v1/test/databases/db/resources/{requested_name}/versions/0': versioned,
+                    f'/v1/test/databases/db/resources/{requested_name}/aliases/stable': versioned,
+                    token_path: GetTableTokenResponse(
+                        token={}, expires_at_millis=int(time.time() * 1000) + 7_200_000),
+                }
+                for opt_key in ('case-sensitive', 'allow-upper-case'):
+                    with self.subTest(resource_type=resource_type_str, opt_key=opt_key):
+                        opts = Options({
+                            'uri': 'http://example.invalid', 'prefix': 'test',
+                            'token.provider': 'bear', 'token': 'test',
+                            'data-token.enabled': 'true', opt_key: 'false',
+                        })
+                        insensitive = RESTCatalog(
+                            CatalogContext.create_from_options(opts), config_required=False)
+                        self.addCleanup(insensitive.rest_api.client.session.close)
+                        seen_paths = []
+
+                        def fake_get(path, *_args, **_kwargs):
+                            seen_paths.append(path)
+                            if path not in responses:
+                                raise AssertionError(f'Unexpected GET path: {path}')
+                            return responses[path]
+
+                        insensitive.rest_api.client = Mock()
+                        insensitive.rest_api.client.get.side_effect = fake_get
+                        with self.assertRaises(ValueError):
+                            insensitive.create_resource(
+                                requested, ResourceType.from_value(resource_type_str))
+                        self.assertEqual([], seen_paths)
+                        res = insensitive.get_resource(requested)
+                        self.assertEqual(canonical_name, res.name())
+                        self.assertEqual(canonical.get_full_name(), res.full_name())
+                        by_ver = insensitive.get_resource_version(requested, 0)
+                        self.assertEqual(canonical, by_ver.identifier())
+                        self.assertEqual(canonical_name, by_ver.name())
+                        by_alias = insensitive.get_resource_version_by_alias(requested, 'stable')
+                        self.assertEqual(canonical, by_alias.identifier())
+                        self.assertEqual(canonical_name, by_alias.name())
+                        self.assertEqual('stable', by_alias.alias())
+                        file_io = by_alias._resource._file_io
+                        self.assertIsInstance(file_io, RESTTokenFileIO)
+                        self.assertEqual(canonical, file_io.identifier)
+                        file_io.api_instance = insensitive.rest_api
+                        self.assertEqual(content, by_alias.to_bytes())
+                        self.assertIn(token_path, seen_paths)
 
     def test_resource_file_spec_json_round_trip(self):
         spec = ResourceFileSpec('file:///tmp/weights.bin', 0, -1)
