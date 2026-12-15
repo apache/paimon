@@ -111,16 +111,15 @@ public class BlobFormatReader implements FileRecordReader<InternalRow> {
                 } else if (fileMeta.isPlaceHolder(currentPosition)) {
                     field = elementReader.placeholder();
                 } else {
+                    BlobViewStruct accessLogReference = null;
                     if (accessLogTable != null) {
                         long rowId = firstRowId + fileMeta.returnedPosition(currentPosition + 1);
-                        ((AbstractBlobElementReader) elementReader)
-                                .setAccessLogReference(
-                                        new BlobViewStruct(
-                                                accessLogTable, accessLogFieldId, rowId));
+                        accessLogReference =
+                                new BlobViewStruct(accessLogTable, accessLogFieldId, rowId);
                     }
                     long payloadPosition = fileMeta.blobOffset(currentPosition) + 4;
                     long payloadLength = fileMeta.blobLength(currentPosition) - 16;
-                    field = elementReader.read(payloadPosition, payloadLength);
+                    field = elementReader.read(payloadPosition, payloadLength, accessLogReference);
                 }
                 currentPosition++;
                 GenericRow row = new GenericRow(fieldCount);
