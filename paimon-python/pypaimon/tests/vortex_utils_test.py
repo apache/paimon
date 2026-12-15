@@ -64,6 +64,26 @@ class VortexUtilsTest(unittest.TestCase):
             result = second.to_arrow(schema=table.schema).read_all()
         self.assertEqual(result.to_pydict(), table.to_pydict())
 
+    def test_streams_arrow_batches(self):
+        path = os.path.join(self.temp_dir, 'batches.vortex')
+        table = pa.table({'id': [1, 2, 3], 'name': ['one', None, 'three']})
+        with table.to_reader(max_chunksize=1) as batches:
+            vortex_utils.write_vortex_file(self.file_io, path, batches)
+        with vortex_utils.open_vortex_file(self.file_io, path) as source:
+            self.assertTrue(source.to_arrow(schema=table.schema).read_all().equals(table))
+
+    def test_rejected_edition_preserves_input_and_destination(self):
+        path = os.path.join(self.temp_dir, 'existing.vortex')
+        with open(path, 'wb') as output:
+            output.write(b'original')
+        table = pa.table({'duration': pa.array([1, 2], type=pa.duration('us'))})
+        with table.to_reader() as batches:
+            with self.assertRaisesRegex(RuntimeError, 'vortex.duration'):
+                vortex_utils.write_vortex_file(self.file_io, path, batches, edition='core2025.10.0')
+            self.assertTrue(batches.read_all().equals(table))
+        with open(path, 'rb') as source:
+            self.assertEqual(source.read(), b'original')
+
     def test_viewfs_round_trip_uses_file_io_streams(self):
         path = 'viewfs://cluster/warehouse/vector.vortex'
         local_path = os.path.join(self.temp_dir, 'vector.vortex')
