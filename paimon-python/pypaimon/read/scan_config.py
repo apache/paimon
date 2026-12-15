@@ -134,7 +134,7 @@ def _validate_scan_mode(table):
         raise ValueError(
             f"scan.mode '{mode.value}' is not yet supported in pypaimon."
         )
-    elif mode in (StartupMode.LATEST_FULL, StartupMode.LATEST):
+    elif mode in (StartupMode.LATEST_FULL, StartupMode.LATEST, StartupMode.LATEST_DELTA):
         allowed = set()
     else:
         allowed = set()
