@@ -270,9 +270,12 @@ contiguous samples. The first sample must allow independent decoding.
 
 For MPEG-4 Part 2, an uncoded VOP occupies a sample but produces no decoded
 frame. Even an uncoded VOP before the requested range would shift the frame
-numbers. For a subrange, the planner reads up to 32 bytes per sample from the
-start of the MP4 through the last requested frame. A late cut can require many
-range reads. The planner rejects uncoded VOPs in that prefix.
+numbers. The planner checks up to 32 bytes of each sample through the last
+requested frame and rejects uncoded VOPs in that prefix. It groups nearby
+header reads in batches of 128 samples. This trades some extra bytes between
+headers for fewer requests. Gap bytes are limited to 2 KiB per sample on
+average and one FileIO coalescing block in total. Large or sparse samples
+can still require a separate read per header.
 
 For AV1, the planner checks the operating point in the configuration and at
 each selected sync sample. It rejects multiple operating points or layers.

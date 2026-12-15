@@ -41,7 +41,7 @@ from pypaimon.multimodal import (
 )
 from pypaimon.multimodal._video_clip_mp4 import (
     HEADER_FLOOR, VideoCopyPlan, _box, _check_av1_sequence, _check_av1_start,
-    _check_mp4v_sample, _descriptor_body, _mp4v_time_resolution, build_plan,
+    _check_mp4v_samples, _descriptor_body, _mp4v_spans, build_plan,
 )
 from pypaimon.multimodal.mp4 import _boxes, _timeline
 from pypaimon.table.row.blob import BlobDescriptor
@@ -308,20 +308,21 @@ def test_mp4v_first_vop_is_bounded_and_coded():
     data = sample_mp4(codec="mpeg4")
     pos = data.index(b"mp4v") - 4
     entry = data[pos:pos + int.from_bytes(data[pos:pos + 4], "big")]
-    resolution = _mp4v_time_resolution(entry)
     # An I-VOP can start directly, without a group header.
     vop = data.index(b"\x00\x00\x01\xb6")
     stream = io.BytesIO(data)
-    _check_mp4v_sample(stream, vop, len(data) - vop, resolution, require_intra=True)
+    _check_mp4v_samples(stream, entry, [vop], [len(data) - vop], 0)
     assert stream.tell() == vop + 32
+    # The first prefix is truncated. Even though the second range starts
+    # with the missing bits, checking the merged bytes as one VOP would be unsafe.
     with pytest.raises(VideoClipError, match="short_mp4v_header"):
-        _check_mp4v_sample(stream, vop, 4, resolution, require_intra=True)
-    assert stream.tell() == vop + 4
+        _check_mp4v_samples(stream, entry, [vop, vop + 4], [4, 32], 0)
+    assert stream.tell() == vop + 36
     # At 12 FPS the increment is four bits. Clear the vop_coded flag.
     damaged = bytearray(data[vop:vop + 32])
     damaged[5] &= ~0x40
     with pytest.raises(VideoClipError, match="uncoded_mp4v_vop"):
-        _check_mp4v_sample(io.BytesIO(damaged), 0, len(damaged), resolution, require_intra=True)
+        _check_mp4v_samples(io.BytesIO(damaged), entry, [0], [len(damaged)], 0)
 
 
 def test_reject_reordered_mp4v():
@@ -422,6 +423,44 @@ def test_refuse_unsafe_copy():
         VideoClip.from_frames(None, [descriptor(data), descriptor(data)])
 
 
+@pytest.mark.parametrize("last,expected", [(0, 1), (9000, 71), (17970, 141)])
+def test_dense_mp4v_prefixes(last, expected):
+    sizes = np.full(last + 1, 64)
+    offsets = 57 + np.arange(last + 1) * 64
+    batches = list(_mp4v_spans(offsets, sizes, 1 << 20, 8 << 20))
+    assert sum(len(batch) for batch in batches) == expected
+    assert sum(len(span[3]) for batch in batches for span in batch) == last + 1
+    _, start, length, _ = batches[-1][-1]
+    assert start + length == offsets[-1] + 32
+
+
+def test_sparse_mp4v_prefixes_respect_read_limits():
+    offsets = [0, 64, 144, 240, 500000]
+    sizes = [64, 80, 96, 499760, 40]
+
+    def spans(gap, block):
+        batch, = _mp4v_spans(offsets, sizes, gap, block)
+        return [(start, size) for _, start, size, _ in batch]
+
+    # Do not fetch the large gap even when it fits the general FileIO limits.
+    assert spans(1 << 20, 8 << 20) == [(0, 272), (500000, 32)]
+    assert spans(32, 512) == [(0, 96), (144, 32), (240, 32), (500000, 32)]
+    assert spans(128, 160) == [(0, 96), (144, 128), (500000, 32)]
+
+
+def test_mp4v_gap_budget_is_shared_across_batches():
+    # Each 128-sample batch would fit the block on its own. The total
+    # extra payload read must still fit one block for the entire prefix.
+    sizes = np.tile([64, 96, 128, 256], 96)
+    offsets = np.cumsum(sizes) - sizes
+    block = 32 * 1024
+    batches = list(_mp4v_spans(offsets, sizes, 1 << 20, block))
+    lengths = [span[2] for batch in batches for span in batch]
+    assert len(batches) == 3
+    assert 0 < sum(lengths) - 32 * len(sizes) <= block
+    assert max(lengths) <= block
+
+
 def test_parallel_mp4v_prefix_reads():
     av = pytest.importorskip("av")
     mp4 = sample_mp4(codec="mpeg4")
@@ -437,11 +476,24 @@ def test_parallel_mp4v_prefix_reads():
             reads.append((offset, size))
             return bytes(data[offset:offset + size])
 
-    table = SimpleNamespace(table_path="oss://test/",
-                            file_io=SimpleNamespace(new_input_stream=lambda uri: Positioned(data)))
+    file_io = OssFileIO.__new__(OssFileIO)
+    file_io.properties = Options({})
+    file_io.new_input_stream = lambda uri: Positioned(data)
+    table = SimpleNamespace(table_path="oss://test/", file_io=file_io)
+
+    def prefix_reads():
+        return sorted(r for r in reads if packets[0][0] <= r[0] < packets[-1][0])
+
     with VideoClip(table, d, 24) as clip:
-        assert clip.plan().frames == 24
-        assert sorted(r for r in reads if packets[0][0] <= r[0] < packets[-1][0]) == packets[:72]
+        plan = clip.plan()
+        assert plan.frames == 24
+        end = packets[71][0] + packets[71][1]
+        assert prefix_reads() == [(packets[0][0], end - packets[0][0])]
+        # With zero gap only contiguous headers can share an OSS request.
+        reads.clear()
+        file_io.properties = Options({"file-io.read-coalesce.max-gap": "0 b"})
+        assert clip.plan() == plan
+        assert sum(n for _, n in prefix_reads()) == sum(n for _, n in packets[:72])
         # A failure in a worker must reach the caller.
         data[packets[1][0] + 5] &= ~0x40
         with pytest.raises(VideoClipError, match="uncoded_mp4v_vop"):

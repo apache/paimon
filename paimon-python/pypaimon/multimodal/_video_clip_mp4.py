@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from pypaimon.common.file_io import _coalesce_ranges
 from pypaimon.multimodal.mp4 import (
     _boxes,
     _child,
@@ -36,6 +37,10 @@ from pypaimon.multimodal.mp4 import (
 
 # The first multipart part must be larger than the OSS minimum (100 KiB).
 HEADER_FLOOR = 128 * 1024
+_HEADER_BATCH = 128
+_MP4V_PREFIX = 32
+# Allow small coded samples to share a request without pulling large frame bodies.
+_MP4V_GAP_BUDGET = 2048
 
 
 class VideoClipError(ValueError):
@@ -92,16 +97,25 @@ def _read_at(view, pos, n):
     return buf
 
 
-def _check_headers(view, indices, check):
+def _batches(values):
+    for start in range(0, len(values), _HEADER_BATCH):
+        yield values[start:start + _HEADER_BATCH]
+
+
+def _check_headers(view, batches, check, workers=16):
     # Only position-based reads can safely share an OSS stream. Bound the
     # number of queued requests and drain running reads before closing it.
-    if getattr(view, "video_read_at", None) is None or len(indices) < 2:
-        for i in indices:
-            check(i)
+    if getattr(view, "video_read_at", None) is None or workers == 1:
+        for batch in batches:
+            for item in batch:
+                check(item)
         return
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        for start in range(0, len(indices), 128):
-            list(pool.map(check, indices[start:start + 128]))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for batch in batches:
+            if len(batch) == 1:
+                check(batch[0])
+            else:
+                list(pool.map(check, batch))
 
 
 def _bit_reader(data, error):
@@ -238,9 +252,8 @@ def _mp4v_time_resolution(entry):
     return resolution
 
 
-def _check_mp4v_sample(view, offset, size, resolution, *, require_intra):
+def _check_mp4v_sample(buf, resolution, *, require_intra):
     """Check one I- or P-VOP, optionally preceded by a Group of VOPs header."""
-    buf = _read_at(view, offset, min(size, 32))
     if buf.startswith(b"\x00\x00\x01\xb3"):
         _require(len(buf) >= 7 and buf[5] & 0x10, "invalid_mp4v_gov")
         buf = buf[7:]
@@ -255,6 +268,42 @@ def _check_mp4v_sample(view, offset, size, resolution, *, require_intra):
     _require(read(1) == 1, "invalid_mp4v_marker")
     _require(read(max(1, (resolution - 1).bit_length())) < resolution, "invalid_mp4v_time")
     _require(read(2) == 3, "uncoded_mp4v_vop")  # marker bit and vop_coded
+
+
+def _mp4v_spans(offsets, sizes, max_gap, max_block):
+    # Apply FileIO's limits to this one open payload. Also bound the extra
+    # bytes across the whole prefix to one block, prorated over the batches.
+    budget = min(max_block, len(sizes) * _MP4V_GAP_BUDGET)
+    for batch in _batches(range(len(sizes))):
+        items = [(i, None, int(offsets[i]), min(_MP4V_PREFIX, int(sizes[i]))) for i in batch]
+        items.sort(key=lambda item: item[2])
+        # Prefer closing the smallest gaps. Each closed gap saves one read.
+        gaps = sorted(b[2] - a[2] - a[3] for a, b in zip(items, items[1:]))
+        remaining = budget * len(items) // len(sizes)
+        limit = max_gap
+        for gap in gaps:
+            if gap > remaining:
+                limit = min(limit, gap - 1)
+                break
+            remaining -= max(0, gap)
+        yield _coalesce_ranges(items, limit, max_block)
+
+
+def _check_mp4v_samples(view, entry, offsets, sizes, first):
+    resolution = _mp4v_time_resolution(entry)
+    limits = getattr(view, "video_coalesce_limits", None)
+    max_gap, max_block, lanes = limits() if limits else (1 << 20, 8 << 20, 16)
+
+    def check_span(span):
+        _, start, length, members = span
+        data = _read_at(view, start, length)
+        for i, pos, size in members:
+            # Never let a truncated sample borrow bytes from the next one.
+            prefix = data[pos - start:pos - start + size]
+            _check_mp4v_sample(prefix, resolution, require_intra=i in (0, first))
+
+    batches = _mp4v_spans(offsets, sizes, max_gap, max_block)
+    _check_headers(view, batches, check_span, min(16, lanes))
 
 
 def _check_idr(view, entry, offset, size):
@@ -373,12 +422,7 @@ def _build(v, d, n, width, height):
     if codec == b"mp4v":
         # An uncoded VOP occupies a sample but produces no decoded frame.
         # Even one before the cut shifts every later frame ordinal.
-        resolution = _mp4v_time_resolution(entry)
-
-        def check_vop(i):
-            _check_mp4v_sample(v, offsets[i], int(sample_sizes[i]), resolution, require_intra=i in (0, lo))
-
-        _check_headers(v, range(hi), check_vop)
+        _check_mp4v_samples(v, entry, offsets, sample_sizes, lo)
     elif codec == b"av01":
         config = _child(entry[86:], b"av1C")
         _require(len(config) >= 4 and config[0] == 0x81, "invalid_av1_config")
@@ -392,7 +436,7 @@ def _build(v, d, n, width, height):
             _check_av1_start(v, int(offsets[i]), int(sample_sizes[i]))
 
         sync_indices = keys[:, 0]
-        _check_headers(v, sync_indices[(lo <= sync_indices) & (sync_indices < hi)], check_sequence)
+        _check_headers(v, _batches(sync_indices[(lo <= sync_indices) & (sync_indices < hi)]), check_sequence)
     else:
         _check_idr(v, entry, start, int(sizes[0]))
 
