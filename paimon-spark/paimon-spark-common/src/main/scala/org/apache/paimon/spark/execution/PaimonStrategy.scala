@@ -36,7 +36,7 @@ import org.apache.paimon.spark.format.PaimonFormatTable
 import org.apache.paimon.spark.read.{VectorRangeSearchStream, VectorSearchResultUtils}
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.table.{InnerTable, SpecialFields, Table}
-import org.apache.paimon.table.source.{BatchVectorSearchBuilder, DataSplit, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchPosition, PrimaryKeyVectorResult, ReadBuilder, VectorRangeRead, VectorScan}
+import org.apache.paimon.table.source.{BatchVectorSearchBuilder, DataSplit, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchPosition, ReadBuilder, VectorRangeRead, VectorScan}
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.{InstantiationUtil, RoaringNavigableMap64}
 
@@ -562,7 +562,7 @@ case class LateralVectorSearchExec(
         queryProjection.initialize(partitionId)
         outputProjection.initialize(partitionId)
         val sparkRow = SparkInternalRow.create(resultType, blobAsDescriptor)
-        val metaRow = new GenericInternalRow(metadataColumns.size)
+        val metadataNames = metadataColumns.map(_.name)
         val joined = new JoinedRow
 
         outerRows.map(_.copy()).grouped(batchSize).flatMap {
@@ -579,22 +579,11 @@ case class LateralVectorSearchExec(
                 chunk =>
                   val outerRow = queries(chunk.query).outerRow
                   if (dataOutput.isEmpty) {
-                    chunk.rowIds.indices.iterator.map {
-                      index =>
-                        var i = 0
-                        while (i < metadataColumns.size) {
-                          if (metadataColumns(i).name == PaimonMetadataColumn.ROW_ID_COLUMN) {
-                            metaRow.setLong(i, chunk.rowIds(index))
-                          } else {
-                            metaRow.setFloat(i, chunk.scores(index))
-                          }
-                          i += 1
-                        }
-                        outputProjection(joined(outerRow, metaRow)).copy()
+                    VectorSearchResultUtils.metadataRows(chunk.matches, metadataNames).map {
+                      metaRow => outputProjection(joined(outerRow, metaRow)).copy()
                     }
                   } else {
-                    val records =
-                      rangeRead.createBatchReader(chunk.task, chunk.rowIds, chunk.scores, readType)
+                    val records = rangeRead.createBatchReader(chunk.task, chunk.matches, readType)
                     val reader =
                       try {
                         PaimonRecordReaderIterator(
@@ -819,14 +808,17 @@ case class LateralVectorSearchExec(
       s"Batch vector search returned ${globalIndexResults.size} results for ${queries.size} " +
         "query vectors. The result count must match the query count."
     )
-    val primaryKeyResults = primaryKeyVectorResults(globalIndexResults)
     if (context.metaColumnsOnly) {
-      return primaryKeyResults match {
-        case Some(results) => searchPrimaryKeyMetaColumns(queries, results, context)
-        case None => searchMetaColumns(queries, globalIndexResults, context)
-      }
+      return searchMetaColumns(queries, globalIndexResults, context)
     }
-    primaryKeyResults.foreach(results => return searchPrimaryKeyRows(queries, results, context))
+    val primaryKeyResults = globalIndexResults.flatMap(VectorSearchResultUtils.primaryKeyResult)
+    if (primaryKeyResults.nonEmpty) {
+      require(
+        primaryKeyResults.size == globalIndexResults.size,
+        "Batch vector search cannot mix primary-key physical results with global row-ID results."
+      )
+      return searchPrimaryKeyRows(queries, primaryKeyResults, context)
+    }
     val rowIdToMatches = createRowIdToMatches(queries, globalIndexResults)
     val batchGlobalIndexResult = createBatchGlobalIndexResult(globalIndexResults)
     if (batchGlobalIndexResult.results().isEmpty) {
@@ -865,50 +857,13 @@ case class LateralVectorSearchExec(
     }
   }
 
-  private def searchPrimaryKeyMetaColumns(
-      queries: Seq[LateralVectorSearchQuery],
-      results: Seq[PrimaryKeyVectorResult],
-      context: LateralVectorSearchContext): Iterator[(InternalRow, InternalRow)] = {
-    queries.zip(results).iterator.flatMap {
-      case (query, result) =>
-        result.positions().iterator().asScala.map {
-          position =>
-            val values = vectorSearchOutput.map {
-              attr =>
-                attr.name match {
-                  case PaimonMetadataColumn.ROW_ID_COLUMN => position.rowPosition()
-                  case PaimonMetadataColumn.SEARCH_SCORE_COLUMN => position.score()
-                  case name =>
-                    throw new IllegalArgumentException(
-                      s"Unsupported primary-key vector search metadata column: $name")
-                }
-            }.toArray
-            val projectedRow = context.rightProjection(
-              new JoinedRow(
-                query.outerRow,
-                new GenericInternalRow(values.asInstanceOf[Array[Any]])))
-            (query.outerRow, projectedRow)
-        }
-    }
-  }
-
-  private def primaryKeyVectorResults(
-      globalIndexResults: Seq[GlobalIndexResult]): Option[Seq[PrimaryKeyVectorResult]] = {
-    val results = globalIndexResults.collect { case result: PrimaryKeyVectorResult => result }
-    require(
-      results.isEmpty || results.size == globalIndexResults.size,
-      "Batch vector search cannot mix primary-key physical results with global row-ID results."
-    )
-    if (results.isEmpty) None else Some(results)
-  }
-
   private def searchPrimaryKeyRows(
       queries: Seq[LateralVectorSearchQuery],
-      results: Seq[PrimaryKeyVectorResult],
+      results: Seq[VectorSearchResultUtils.PhysicalResult],
       context: LateralVectorSearchContext): Iterator[(InternalRow, InternalRow)] = {
-    val snapshotId = results.head.snapshotId()
+    val snapshotId = results.head.snapshotId
     require(
-      results.forall(_.snapshotId() == snapshotId),
+      results.forall(_.snapshotId == snapshotId),
       "Primary-key batch vector results must belong to the same snapshot."
     )
 
@@ -918,7 +873,7 @@ case class LateralVectorSearchExec(
       .LinkedHashMap[LateralVectorSearchPhysicalPosition, PrimaryKeySearchPosition]()
     queries.zip(results).foreach {
       case (query, result) =>
-        result.positions().asScala.foreach {
+        result.positions.asScala.foreach {
           position =>
             val key = LateralVectorSearchPhysicalPosition.from(position)
             positionToMatches.getOrElseUpdate(key, ArrayBuffer()) +=
@@ -931,9 +886,8 @@ case class LateralVectorSearchExec(
       scala.collection.mutable.LinkedHashMap[LateralVectorSearchPhysicalFile, DataSplit]()
     results.foreach {
       result =>
-        result.splits().asScala.foreach {
-          split =>
-            val dataSplit = split.dataSplit()
+        result.files.foreach {
+          dataSplit =>
             val key = LateralVectorSearchPhysicalFile.from(dataSplit)
             sourceSplits.getOrElseUpdate(key, dataSplit)
         }
@@ -989,22 +943,11 @@ case class LateralVectorSearchExec(
       queries: Seq[LateralVectorSearchQuery],
       globalIndexResults: Seq[GlobalIndexResult],
       context: LateralVectorSearchContext): Iterator[(InternalRow, InternalRow)] = {
+    val names = vectorSearchOutput.map(_.name)
     queries.zip(globalIndexResults).iterator.flatMap {
       case (query, result) =>
-        val scoreGetter = result match {
-          case scored: ScoredGlobalIndexResult => Some(scored.scoreGetter())
-          case _ => None
-        }
-        result.results().iterator().asScala.map {
-          rowId =>
-            val values = vectorSearchOutput
-              .map(attr => VectorSearchResultUtils.valueOf(attr.name, rowId, scoreGetter))
-              .toArray
-            val projectedRow = context.rightProjection(
-              new JoinedRow(
-                query.outerRow,
-                new GenericInternalRow(values.asInstanceOf[Array[Any]])))
-            (query.outerRow, projectedRow)
+        VectorSearchResultUtils.metadataRows(result, names).map {
+          row => (query.outerRow, context.rightProjection(new JoinedRow(query.outerRow, row)))
         }
     }
   }
