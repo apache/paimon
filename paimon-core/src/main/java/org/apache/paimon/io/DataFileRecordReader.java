@@ -129,36 +129,46 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
             boolean ignoreCorruptFiles,
             boolean ignoreLostFiles)
             throws IOException {
+        // Cached metadata can defer opening the file until readBatch or skip it entirely.
+        // Only the ignore options need to distinguish a lost file from a corrupt one up front.
+        if ((ignoreLostFiles || ignoreCorruptFiles)
+                && context.metadataCache() != null
+                && context.metadataCache().maxBytes() > 0
+                && skipIfLost(context, ignoreLostFiles)) {
+            return null;
+        }
+
         try {
             return readerFactory.createReader(context);
         } catch (Exception | InternalError e) {
             rethrowIfNotIgnorable(e, ignoreCorruptFiles);
-            Path actualPath =
-                    CompactedChangelogPathResolver.resolveCompactedChangelogPath(
-                            context.filePath());
-            boolean exists = context.fileIO().exists(actualPath);
-            if (!exists) {
-                if (ignoreLostFiles) {
-                    LOG.warn(
-                            "Failed to create FileRecordReader for file: {}, file lost",
-                            actualPath);
-                    return null;
-                } else {
-                    throw FileUtils.newFileNotFoundException(actualPath);
-                }
-            } else {
-                if (ignoreCorruptException(e, ignoreCorruptFiles)) {
-                    LOG.warn(
-                            "Failed to create FileRecordReader for file: {}, ignore exception",
-                            context.filePath(),
-                            e);
-                    return null;
-                } else {
-                    throw new IOException(
-                            "Failed to create FileRecordReader for file: " + context.filePath(), e);
-                }
+            if (skipIfLost(context, ignoreLostFiles)) {
+                return null;
             }
+            if (ignoreCorruptException(e, ignoreCorruptFiles)) {
+                LOG.warn(
+                        "Failed to create FileRecordReader for file: {}, ignore exception",
+                        context.filePath(),
+                        e);
+                return null;
+            }
+            throw new IOException(
+                    "Failed to create FileRecordReader for file: " + context.filePath(), e);
         }
+    }
+
+    private static boolean skipIfLost(FormatReaderFactory.Context context, boolean ignoreLostFiles)
+            throws IOException {
+        Path actualPath =
+                CompactedChangelogPathResolver.resolveCompactedChangelogPath(context.filePath());
+        if (context.fileIO().exists(actualPath)) {
+            return false;
+        }
+        if (!ignoreLostFiles) {
+            throw FileUtils.newFileNotFoundException(actualPath);
+        }
+        LOG.warn("Failed to create FileRecordReader for file: {}, file lost", actualPath);
+        return true;
     }
 
     @Nullable

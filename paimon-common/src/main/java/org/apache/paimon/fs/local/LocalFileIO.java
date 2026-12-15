@@ -214,7 +214,9 @@ public class LocalFileIO implements FileIO {
         File srcFile = toFile(src);
         File dstFile = toFile(dst);
         File dstParent = dstFile.getParentFile();
-        dstParent.mkdirs();
+        if (dstParent != null) {
+            dstParent.mkdirs();
+        }
         try {
             RENAME_LOCK.lock();
             if (dstFile.exists()) {
@@ -246,7 +248,10 @@ public class LocalFileIO implements FileIO {
         if (!overwrite && exists(targetPath)) {
             return;
         }
-        toPath(targetPath.getParent()).toFile().mkdirs();
+        Path targetParent = targetPath.getParent();
+        if (targetParent != null) {
+            toPath(targetParent).toFile().mkdirs();
+        }
         Files.copy(toPath(sourcePath), toPath(targetPath), StandardCopyOption.REPLACE_EXISTING);
     }
 

@@ -31,7 +31,7 @@ import pyarrow.dataset as ds
 from dateutil.tz import gettz
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate import AlwaysFalse, AlwaysTrue, Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
@@ -137,6 +137,38 @@ def _check_filtered_result(read_builder, expected_df):
 
 def _random_format():
     return random.choice(['parquet', 'avro', 'orc'])
+
+
+@pytest.mark.parametrize('value', [True, False])
+def test_constant_predicate(value):
+    from pypaimon.read.push_down_utils import predicate_field_names
+
+    pred = PredicateBuilder.always_true() if value else PredicateBuilder.always_false()
+    assert isinstance(Predicate.testers[pred.method], AlwaysTrue if value else AlwaysFalse)
+    assert predicate_field_names(pred) == set()
+    assert pred.test(GenericRow([], [])) is value
+    assert pred.test_by_simple_stats(SimpleStats.empty_stats(), 3) is value
+    data = pa.table({'id': [1, 2, None]})
+    for source in (data, data.slice(0, 0)):
+        result = ds.dataset(source).to_table(filter=pred.to_arrow())
+        assert result.equals(source if value else source.slice(0, 0))
+
+
+@pytest.mark.parametrize('combine,neutral,decisive', [
+    (PredicateBuilder.and_predicates, PredicateBuilder.always_true(), PredicateBuilder.always_false()),
+    (PredicateBuilder.or_predicates, PredicateBuilder.always_false(), PredicateBuilder.always_true()),
+])
+def test_combine_constant_predicates(combine, neutral, decisive):
+    pb = PredicateBuilder([DataField(0, 'id', AtomicType('INT'))])
+    first, second = pb.equal('id', 1), pb.equal('id', 2)
+    children = [first, neutral, second]
+    assert combine(children).literals == [first, second]
+    assert children == [first, neutral, second]
+    assert combine([neutral, first]) is first
+    assert combine([first, decisive]) == decisive
+    assert combine([decisive, first]) == decisive
+    assert combine([neutral, neutral]) == neutral
+    assert combine([]) is None
 
 
 @pytest.mark.parametrize('data_type', ['FLOAT', 'DOUBLE'])
@@ -402,6 +434,23 @@ class PredicateTest(unittest.TestCase):
         with self.assertRaises(ValueError) as e:
             predicate_builder.equal('f2', 'a')
         self.assertEqual(str(e.exception), "The field f2 is not in field list ['f0', 'f1'].")
+
+    def test_constant_reader_on_unfiltered_splits(self):
+        for name in ('default.test_append', 'default.test_pk'):
+            table = self.catalog.get_table(name)
+            for columns in (['f1'], []):
+                rb = table.new_read_builder().with_projection(columns)
+                splits = rb.new_scan().plan().splits()
+                self.assertTrue(splits)
+                expected = rb.new_read().to_arrow(splits)
+                expected_rows = sum(1 for _ in rb.new_read().to_iterator(splits))
+                for value in (True, False):
+                    predicate = PredicateBuilder.always_true() if value else PredicateBuilder.always_false()
+                    read = rb.with_filter(predicate).new_read()
+                    result = expected if value else expected.slice(0, 0)
+                    self.assertTrue(read.to_arrow(splits).equals(result))
+                    self.assertEqual(sum(1 for _ in read.to_iterator(splits)), expected_rows if value else 0)
+                    self.assertTrue(read.to_arrow_batch_reader(splits).read_all().equals(result))
 
     def test_exclude_predicate_with_fields(self):
         from pypaimon.read.push_down_utils import exclude_predicate_with_fields
