@@ -19,6 +19,7 @@
 package org.apache.paimon.table.system;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.data.BinaryRow;
@@ -33,7 +34,6 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.manifest.FileSource;
-import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.LeafPredicateExtractor;
 import org.apache.paimon.predicate.Predicate;
@@ -47,6 +47,7 @@ import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.ReadonlyTable;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.table.source.AbstractBatchTableScan;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.InnerTableScan;
@@ -208,50 +209,68 @@ public class FilesTable implements ReadonlyTable {
                 return Collections::emptyList;
             }
 
-            List<Split> splits =
-                    listPartitions(snapshotReader).stream()
-                            .map(p -> new FilesSplit(p, bucketPredicate, levelPredicate))
-                            .collect(Collectors.toList());
-            return () -> splits;
-        }
-
-        private List<BinaryRow> listPartitions(SnapshotReader latest) {
+            Snapshot resolvedSnapshot = null;
+            List<BinaryRow> partitions;
             if (fileStoreTable instanceof FallbackReadFileStoreTable) {
                 // A fallback scan can also list partitions from another branch.
-                return latest.partitions();
+                partitions = snapshotReader.partitions();
+            } else {
+                CoreOptions options = fileStoreTable.coreOptions();
+                try {
+                    boolean streamScan =
+                            options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE)
+                                    != CoreOptions.StreamScanMode.NONE;
+                    if (streamScan) {
+                        partitions = snapshotReader.partitions();
+                    } else if (usesHistoricalSnapshot(options)) {
+                        InnerTableScan scan = fileStoreTable.newScan();
+                        if (scan instanceof AbstractBatchTableScan) {
+                            resolvedSnapshot = ((AbstractBatchTableScan) scan).prepareSnapshot();
+                        }
+                        partitions =
+                                resolvedSnapshot != null
+                                        ? snapshotReader.withSnapshot(resolvedSnapshot).partitions()
+                                        : snapshotReader.partitions();
+                    } else {
+                        List<BinaryRow> latestPartitions = snapshotReader.partitions();
+                        if (latestPartitions.isEmpty()) {
+                            return Collections::emptyList;
+                        }
+                        InnerTableScan scan = fileStoreTable.newScan();
+                        if (scan instanceof AbstractBatchTableScan) {
+                            resolvedSnapshot = ((AbstractBatchTableScan) scan).prepareSnapshot();
+                        }
+                        partitions =
+                                resolvedSnapshot != null
+                                        ? snapshotReader.withSnapshot(resolvedSnapshot).partitions()
+                                        : latestPartitions;
+                    }
+                } catch (RuntimeException e) {
+                    boolean invalidScan =
+                            e instanceof IllegalArgumentException
+                                    || e instanceof DateTimeException
+                                    || (e.getClass() == RuntimeException.class
+                                            && e.getCause() == null
+                                            && options.scanWatermark() != null);
+                    if (invalidScan && snapshotReader.partitions().isEmpty()) {
+                        return Collections::emptyList;
+                    }
+                    throw e;
+                }
             }
 
-            CoreOptions options = fileStoreTable.coreOptions();
-            try {
-                // A dedicated stream scan overrides the startup mode (e.g. file monitoring
-                // always uses the latest snapshot).
-                if (usesHistoricalSnapshot(options)
-                        && options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE)
-                                == CoreOptions.StreamScanMode.NONE) {
-                    // Match FilesSplit's startup rules without planning all data splits.
-                    InnerTableScan scan = fileStoreTable.newScan();
-                    scan.withLevelFilter(level -> true);
-                    PartitionPredicate filter = latest.manifestsReader().partitionFilter();
-                    if (filter != null) {
-                        scan.withPartitionFilter(filter);
-                    }
-                    return scan.listPartitions();
-                }
-            } catch (RuntimeException e) {
-                // Previously scan options were validated only when reading a matching split.
-                // A missing watermark is reported as a plain RuntimeException.
-                boolean invalidScan =
-                        e instanceof IllegalArgumentException
-                                || e instanceof DateTimeException
-                                || (e.getClass() == RuntimeException.class
-                                        && e.getCause() == null
-                                        && options.scanWatermark() != null);
-                if (invalidScan && latest.partitions().isEmpty()) {
-                    return Collections.emptyList();
-                }
-                throw e;
-            }
-            return latest.partitions();
+            Snapshot splitSnapshot = resolvedSnapshot;
+            List<Split> splits =
+                    partitions.stream()
+                            .map(
+                                    p ->
+                                            new FilesSplit(
+                                                    p,
+                                                    bucketPredicate,
+                                                    levelPredicate,
+                                                    splitSnapshot))
+                            .collect(Collectors.toList());
+            return () -> splits;
         }
 
         private static boolean usesHistoricalSnapshot(CoreOptions options) {
@@ -277,14 +296,17 @@ public class FilesTable implements ReadonlyTable {
         @Nullable private final BinaryRow partition;
         @Nullable private final LeafPredicate bucketPredicate;
         @Nullable private final LeafPredicate levelPredicate;
+        @Nullable private final Snapshot snapshot;
 
         FilesSplit(
                 @Nullable BinaryRow partition,
                 @Nullable LeafPredicate bucketPredicate,
-                @Nullable LeafPredicate levelPredicate) {
+                @Nullable LeafPredicate levelPredicate,
+                @Nullable Snapshot snapshot) {
             this.partition = partition;
             this.bucketPredicate = bucketPredicate;
             this.levelPredicate = levelPredicate;
+            this.snapshot = snapshot;
         }
 
         @Override
@@ -298,12 +320,13 @@ public class FilesTable implements ReadonlyTable {
             FilesSplit that = (FilesSplit) o;
             return Objects.equals(partition, that.partition)
                     && Objects.equals(bucketPredicate, that.bucketPredicate)
-                    && Objects.equals(this.levelPredicate, that.levelPredicate);
+                    && Objects.equals(this.levelPredicate, that.levelPredicate)
+                    && Objects.equals(snapshot, that.snapshot);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(partition, bucketPredicate, levelPredicate);
+            return Objects.hash(partition, bucketPredicate, levelPredicate, snapshot);
         }
 
         public List<Split> splits(FileStoreTable storeTable) {
@@ -312,6 +335,9 @@ public class FilesTable implements ReadonlyTable {
 
         private TableScan.Plan tablePlan(FileStoreTable storeTable) {
             InnerTableScan scan = storeTable.newScan();
+            if (snapshot != null && scan instanceof AbstractBatchTableScan) {
+                ((AbstractBatchTableScan) scan).withStartingSnapshot(snapshot);
+            }
             if (partition != null) {
                 scan.withPartitionFilter(Collections.singletonList(partition));
             }
