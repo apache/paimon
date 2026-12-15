@@ -365,7 +365,8 @@ whatever the current catalog and database are when the view is read: `events` ab
 of the database that holds `event_view`. `CREATE VIEW` records this as the view property
 `'spark.view.resolve-in-view-namespace' = 'true'`, unless `TBLPROPERTIES` sets it. Spark
 resolves some names only later in analysis: the table argument of a Paimon table-valued
-function, an `IDENTIFIER(...)` clause (on Spark 4.2 and later, only one whose argument is not a
+function or late-resolving Paimon scalar function (`sys.max_pt`, `sys.blob_view`,
+`sys.descriptor_to_presigned_url`, `sys.try_descriptor_to_presigned_url`), an `IDENTIFIER(...)` clause (on Spark 4.2 and later, only one whose argument is not a
 string literal), a table in a `VERSION AS OF`, `TIMESTAMP AS OF`, or `CHANGES FROM` clause,
 a relation in Spark's configured global temporary namespace (default `global_temp`) or using
 `session.name` or `system.session.name` on Spark 4.2 and later, and a CTE in a subquery
@@ -381,7 +382,7 @@ read. A missing file or disabled SQL-on-file setting causes the read to fail. Sp
 setting captured by an enclosing native Spark view, while Spark 4 uses the current session
 setting. `CREATE VIEW` computes both records from the query.
 
-Spark's `sys.alter_view_dialect` records new bindings for changed Spark SQL. Flink clears the
+Spark's `sys.alter_view_dialect` validates and records new bindings for changed Spark SQL. Flink clears the
 active records for changed Spark SQL and Spark resolves those references using the reading
 session's catalog registrations. Both preserve the active records for identical SQL and restore
 the saved default records when the default SQL applies again. The dialect and its bindings are committed atomically. REST catalogs

@@ -324,4 +324,98 @@ class AlterViewDialectProcedureTest extends PaimonSparkTestWithRestCatalogBase {
       }
     }
   }
+
+  test("Spark dialect update validates bindings and cycles before committing") {
+    withView("v_ext", "v_file") {
+      withTempDir {
+        dir =>
+          val creator = spark.newSession()
+          creator.conf.set("spark.sql.catalog.extra", classOf[SparkCatalog].getName)
+          creator.conf.set("spark.sql.catalog.extra.warehouse", dir.getCanonicalPath)
+          creator.sql("CREATE TABLE extra.default.orders (id INT)")
+          creator.sql("INSERT INTO extra.default.orders VALUES (7)")
+          creator.sql("USE paimon.test")
+
+          val extDefault = "SELECT * FROM extra.default.orders"
+          val extFiltered = "SELECT * FROM extra.default.orders WHERE id > 0"
+          creator.sql(s"CREATE VIEW v_ext AS $extDefault")
+          val extIdent = Identifier.create(dbName0, "v_ext")
+
+          // A session without catalog `extra` cannot commit broken bindings.
+          intercept[Exception] {
+            spark.sql(s"CALL sys.alter_view_dialect('v_ext', 'update', 'spark', '$extFiltered')")
+          }
+          assert(paimonCatalog.getView(extIdent).query("spark") == extDefault)
+          assert(
+            paimonCatalog
+              .getView(extIdent)
+              .options()
+              .get("spark.view.referred-catalogs") == """["extra"]""")
+          checkAnswer(creator.sql("SELECT * FROM v_ext"), Row(7))
+
+          // The session with `extra` registered can commit and preserve the catalog binding.
+          checkAnswer(
+            creator.sql(s"CALL sys.alter_view_dialect('v_ext', 'update', 'spark', '$extFiltered')"),
+            Row(true))
+          checkAnswer(creator.sql("SELECT * FROM v_ext"), Row(7))
+
+          // A session with SQL-on-file disabled cannot overwrite a file view's bindings.
+          val filePath = s"${dir.getCanonicalPath}/payload"
+          spark.sql("SELECT 17 AS id").write.parquet(filePath)
+          val fileDefault = s"SELECT id FROM parquet.`$filePath`"
+          val fileFiltered = s"SELECT id FROM parquet.`$filePath` WHERE id > 0"
+          spark.sql(s"CREATE VIEW v_file AS $fileDefault")
+          val fileIdent = Identifier.create(dbName0, "v_file")
+          val savedFileBinding =
+            paimonCatalog.getView(fileIdent).options().get("spark.view.file-relations")
+
+          withSparkSQLConf("spark.sql.runSQLOnFiles" -> "false") {
+            intercept[Exception] {
+              spark.sql(
+                s"CALL sys.alter_view_dialect('v_file', 'update', 'spark', '$fileFiltered')")
+            }
+          }
+          assert(paimonCatalog.getView(fileIdent).query("spark") == fileDefault)
+          assert(
+            paimonCatalog
+              .getView(fileIdent)
+              .options()
+              .get("spark.view.file-relations") == savedFileBinding)
+          checkAnswer(spark.sql("SELECT * FROM v_file"), Row(17))
+
+          // Self-referencing dialect updates and non-query commands are rejected before commit.
+          val cycleError = intercept[RuntimeException] {
+            spark.sql(
+              "CALL sys.alter_view_dialect('v_file', 'update', 'spark', 'SELECT * FROM v_file')")
+          }
+          assert(cycleError.getCause.isInstanceOf[IllegalArgumentException])
+          assert(
+            cycleError.getCause.getMessage.contains("Recursive Paimon view reference detected"))
+          val cmdError = intercept[RuntimeException] {
+            spark.sql("CALL sys.alter_view_dialect('v_file', 'update', 'spark', 'DROP TABLE t')")
+          }
+          assert(cmdError.getCause.isInstanceOf[IllegalArgumentException])
+          assert(cmdError.getCause.getMessage.contains("requires a query, but got a command"))
+          // Multi-insert and CTE-wrapped DML statements are also rejected before commit.
+          withTable("dml_target") {
+            spark.sql("CREATE TABLE dml_target (id INT) USING paimon")
+            val multiInsertError = intercept[RuntimeException] {
+              spark.sql("CALL sys.alter_view_dialect('v_file', 'update', 'spark', " +
+                "'FROM dml_target INSERT INTO dml_target SELECT id INSERT INTO dml_target SELECT id')")
+            }
+            assert(multiInsertError.getCause.isInstanceOf[IllegalArgumentException])
+            assert(
+              multiInsertError.getCause.getMessage.contains("requires a query, but got a command"))
+            val cteInsertError = intercept[RuntimeException] {
+              spark.sql("CALL sys.alter_view_dialect('v_file', 'update', 'spark', " +
+                "'WITH c AS (SELECT 1 AS id) INSERT INTO dml_target SELECT id FROM c')")
+            }
+            assert(cteInsertError.getCause.isInstanceOf[IllegalArgumentException])
+            assert(
+              cteInsertError.getCause.getMessage.contains("requires a query, but got a command"))
+          }
+          assert(paimonCatalog.getView(fileIdent).query("spark") == fileDefault)
+      }
+    }
+  }
 }

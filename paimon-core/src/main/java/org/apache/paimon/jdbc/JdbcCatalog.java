@@ -1450,13 +1450,21 @@ public class JdbcCatalog extends AbstractCatalog {
                                         newComment,
                                         newOptions);
                         if (!updatedSchema.equals(existingView)
-                                && !JdbcUtils.updateViewIfUnchanged(
-                                        connections,
-                                        catalogKey,
-                                        identifier.getDatabaseName(),
-                                        identifier.getObjectName(),
+                                && !updateViewIfUnchanged(
+                                        identifier,
                                         previousSchemaJson,
                                         JsonSerdeUtil.toJson(updatedSchema))) {
+                            if (JdbcUtils.getViewSchema(
+                                            connections,
+                                            catalogKey,
+                                            identifier.getDatabaseName(),
+                                            identifier.getObjectName())
+                                    == null) {
+                                if (ignoreIfNotExists) {
+                                    return null;
+                                }
+                                throw new ViewNotExistException(identifier);
+                            }
                             throw new ViewChangedException(identifier);
                         }
                         return null;
@@ -1469,5 +1477,18 @@ public class JdbcCatalog extends AbstractCatalog {
         } catch (Exception e) {
             throw viewOperationException("alter", identifier, e);
         }
+    }
+
+    @VisibleForTesting
+    boolean updateViewIfUnchanged(
+            Identifier identifier, String expectedSchemaJson, String updatedSchemaJson)
+            throws SQLException, InterruptedException {
+        return JdbcUtils.updateViewIfUnchanged(
+                connections,
+                catalogKey,
+                identifier.getDatabaseName(),
+                identifier.getObjectName(),
+                expectedSchemaJson,
+                updatedSchemaJson);
     }
 }

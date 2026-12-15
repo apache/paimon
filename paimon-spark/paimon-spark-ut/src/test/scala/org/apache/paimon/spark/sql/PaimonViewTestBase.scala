@@ -1293,6 +1293,93 @@ abstract class PaimonViewTestBase extends PaimonHiveTestBase {
         }
     }
   }
+
+  test("Paimon View: sys.max_pt keeps table scan and function in the same namespace") {
+    // ReplacePaimonFunctions.replaceMaxPt uses Cast.apply with Spark 3.3+ default arguments.
+    assume(gteqSpark3_3)
+    sql(s"USE $paimonHiveCatalogName")
+    withDatabase("maxpt_a", "maxpt_b") {
+      sql("CREATE DATABASE maxpt_a")
+      sql("CREATE DATABASE maxpt_b")
+      sql("CREATE TABLE maxpt_a.orders (id INT, pt INT) USING paimon PARTITIONED BY (pt)")
+      sql("INSERT INTO maxpt_a.orders VALUES (11, 1), (12, 2)")
+      sql("CREATE TABLE maxpt_b.orders (id INT, pt INT) USING paimon PARTITIONED BY (pt)")
+      sql("INSERT INTO maxpt_b.orders VALUES (21, 1)")
+
+      sql("USE maxpt_a")
+      withView("maxpt_a.v_max_pt", "maxpt_a.v_cat_max_pt") {
+        sql(
+          "CREATE VIEW v_max_pt AS " +
+            "SELECT id FROM orders WHERE pt = sys.max_pt('orders')")
+        checkAnswer(sql("SELECT * FROM maxpt_a.v_max_pt"), Seq(Row(12)))
+        sql("USE maxpt_b")
+        // Both table scan and sys.max_pt resolve in the active namespace (never mixed to 11).
+        checkAnswer(sql("SELECT * FROM maxpt_a.v_max_pt"), Seq(Row(21)))
+
+        sql("USE maxpt_a")
+        sql(
+          s"CREATE VIEW v_cat_max_pt AS " +
+            s"SELECT id FROM orders WHERE pt = $paimonHiveCatalogName.max_pt('orders')")
+        checkAnswer(sql("SELECT * FROM maxpt_a.v_cat_max_pt"), Seq(Row(12)))
+        sql("USE maxpt_b")
+        checkAnswer(sql("SELECT * FROM maxpt_a.v_cat_max_pt"), Seq(Row(21)))
+
+        sql("USE maxpt_a")
+        val error = intercept[UnsupportedOperationException] {
+          sql(
+            "CREATE VIEW v_max_pt_strict " +
+              "TBLPROPERTIES ('spark.view.resolve-in-view-namespace' = 'true') AS " +
+              "SELECT id FROM orders WHERE pt = sys.max_pt('orders')")
+        }
+        assert(error.getMessage.contains("resolves some of its names later in analysis"))
+
+        if (gteqSpark3_5) {
+          withView("maxpt_a.v_ident_max_pt") {
+            sql(
+              "CREATE VIEW v_ident_max_pt AS " +
+                "SELECT id FROM orders WHERE pt = IDENTIFIER('sys.max_pt')('orders')")
+            checkAnswer(sql("SELECT * FROM maxpt_a.v_ident_max_pt"), Seq(Row(12)))
+            sql("USE maxpt_b")
+            checkAnswer(sql("SELECT * FROM maxpt_a.v_ident_max_pt"), Seq(Row(21)))
+
+            sql("USE maxpt_a")
+            val identError = intercept[UnsupportedOperationException] {
+              sql(
+                "CREATE VIEW v_ident_max_pt_strict " +
+                  "TBLPROPERTIES ('spark.view.resolve-in-view-namespace' = 'true') AS " +
+                  "SELECT id FROM orders WHERE pt = IDENTIFIER('sys.max_pt')('orders')")
+            }
+            assert(identError.getMessage.contains("resolves some of its names later in analysis"))
+          }
+        }
+      }
+    }
+  }
+
+  test("Paimon View: SQL-on-file paths containing multiple dollar signs") {
+    sql(s"USE $paimonHiveCatalogName")
+    withDatabase("dollar_db1", "dollar_db2") {
+      sql("CREATE DATABASE dollar_db1")
+      sql("CREATE DATABASE dollar_db2")
+      withTempDir {
+        dir =>
+          val twoDollars = s"${dir.getCanonicalPath}/part$$2026$$01"
+          val threeDollars = s"${dir.getCanonicalPath}/part$$2026$$01$$02"
+          sql("SELECT 17 AS id").write.parquet(twoDollars)
+          sql("SELECT 19 AS id").write.parquet(threeDollars)
+          sql("USE dollar_db1")
+          withView("dollar_db1.v_two", "dollar_db1.v_three") {
+            sql(s"CREATE VIEW v_two AS SELECT id FROM parquet.`$twoDollars`")
+            sql(s"CREATE VIEW v_three AS SELECT id FROM parquet.`$threeDollars`")
+            checkAnswer(sql("SELECT * FROM dollar_db1.v_two"), Seq(Row(17)))
+            checkAnswer(sql("SELECT * FROM dollar_db1.v_three"), Seq(Row(19)))
+            sql("USE dollar_db2")
+            checkAnswer(sql("SELECT * FROM dollar_db1.v_two"), Seq(Row(17)))
+            checkAnswer(sql("SELECT * FROM dollar_db1.v_three"), Seq(Row(19)))
+          }
+      }
+    }
+  }
 }
 
 private[sql] class CountingViewSparkCatalog extends SparkCatalog {

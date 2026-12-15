@@ -57,6 +57,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1606,6 +1607,108 @@ public class JdbcCatalogTest extends CatalogTestBase {
                                         ImmutableList.of(ViewChange.dropDialect("missing")),
                                         false))
                 .isInstanceOf(Catalog.DialectNotExistException.class);
+    }
+
+    @Test
+    public void testAlterViewConcurrentDropAndModify() throws Exception {
+        String uri =
+                "jdbc:sqlite:file:"
+                        + UUID.randomUUID().toString().replace("-", "")
+                        + "?mode=memory&cache=shared";
+        Map<String, String> properties = Maps.newHashMap();
+        properties.put(CatalogOptions.URI.key(), uri);
+        properties.put(JdbcCatalog.PROPERTY_PREFIX + "username", "user");
+        properties.put(JdbcCatalog.PROPERTY_PREFIX + "password", "password");
+        properties.put(CatalogOptions.WAREHOUSE.key(), warehouse);
+        properties.put(JdbcCatalogOptions.LOCK_ENABLED.key(), "false");
+
+        List<Runnable> onUpdate = new ArrayList<>();
+        try (JdbcCatalog concurrentCatalog =
+                new JdbcCatalog(
+                        fileIO,
+                        "test-jdbc-catalog",
+                        CatalogContext.create(Options.fromMap(properties)),
+                        warehouse) {
+                    @Override
+                    boolean updateViewIfUnchanged(
+                            Identifier identifier,
+                            String expectedSchemaJson,
+                            String updatedSchemaJson)
+                            throws SQLException, InterruptedException {
+                        if (!onUpdate.isEmpty()) {
+                            onUpdate.remove(0).run();
+                        }
+                        return super.updateViewIfUnchanged(
+                                identifier, expectedSchemaJson, updatedSchemaJson);
+                    }
+                }) {
+            // Concurrent DROP DATABASE ... CASCADE with ignoreIfNotExists = false -> ViewNotExist
+            String db1 = "concurrent_drop_db1";
+            Identifier id1 = Identifier.create(db1, "v");
+            concurrentCatalog.createDatabase(db1, false);
+            concurrentCatalog.createView(id1, createView(id1), false);
+            onUpdate.add(
+                    () -> {
+                        try {
+                            concurrentCatalog.dropDatabase(db1, false, true);
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    });
+            assertThatThrownBy(
+                            () ->
+                                    concurrentCatalog.alterView(
+                                            id1,
+                                            ImmutableList.of(
+                                                    ViewChange.updateComment("after drop")),
+                                            false))
+                    .isInstanceOf(Catalog.ViewNotExistException.class);
+
+            // Concurrent DROP DATABASE ... CASCADE with ignoreIfNotExists = true -> no-op
+            String db2 = "concurrent_drop_db2";
+            Identifier id2 = Identifier.create(db2, "v");
+            concurrentCatalog.createDatabase(db2, false);
+            concurrentCatalog.createView(id2, createView(id2), false);
+            onUpdate.add(
+                    () -> {
+                        try {
+                            concurrentCatalog.dropDatabase(db2, false, true);
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    });
+            assertDoesNotThrow(
+                    () ->
+                            concurrentCatalog.alterView(
+                                    id2,
+                                    ImmutableList.of(ViewChange.updateComment("after drop")),
+                                    true));
+
+            // Concurrent modification while view still exists -> ViewChangedException
+            String db3 = "concurrent_modify_db3";
+            Identifier id3 = Identifier.create(db3, "v");
+            concurrentCatalog.createDatabase(db3, false);
+            concurrentCatalog.createView(id3, createView(id3), false);
+            onUpdate.add(
+                    () -> {
+                        try {
+                            concurrentCatalog.alterView(
+                                    id3,
+                                    ImmutableList.of(ViewChange.updateComment("winner")),
+                                    false);
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    });
+            assertThatThrownBy(
+                            () ->
+                                    concurrentCatalog.alterView(
+                                            id3,
+                                            ImmutableList.of(ViewChange.updateComment("loser")),
+                                            false))
+                    .isInstanceOf(Catalog.ViewChangedException.class);
+            assertThat(concurrentCatalog.getView(id3).comment()).hasValue("winner");
+        }
     }
 
     @Test

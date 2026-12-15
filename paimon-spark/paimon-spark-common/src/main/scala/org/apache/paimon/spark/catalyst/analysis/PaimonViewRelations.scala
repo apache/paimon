@@ -18,10 +18,12 @@
 
 package org.apache.paimon.spark.catalyst.analysis
 
-import org.apache.paimon.catalog.Catalog
+import org.apache.paimon.catalog.{Catalog, Identifier => PaimonIdentifier}
 import org.apache.paimon.spark.catalog.{SupportView, WithPaimonCatalog}
+import org.apache.paimon.spark.catalog.functions.PaimonFunctions
 import org.apache.paimon.spark.catalyst.plans.logical.PaimonTableValuedFunctions
 import org.apache.paimon.spark.utils.CatalogUtils
+import org.apache.paimon.table.system.SystemTableLoader
 import org.apache.paimon.utils.JsonSerdeUtil
 import org.apache.paimon.view.SparkViewOptions
 import org.apache.paimon.view.SparkViewOptions.{BINDING_QUERY, DEFAULT_FILE_RELATIONS, DEFAULT_REFERRED_CATALOGS, FILE_RELATIONS, REFERRED_CATALOGS, RESOLVE_IN_VIEW_NAMESPACE}
@@ -29,13 +31,17 @@ import org.apache.paimon.view.View
 
 import org.apache.spark.sql.{AnalysisException, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedRelation, UnresolvedTableValuedFunction}
-import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, UnresolvedWith}
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedFunction, UnresolvedRelation, UnresolvedTableValuedFunction}
+import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.catalyst.plans.logical.{Command, InsertIntoDir, LocalRelation, LogicalPlan, ParsedStatement, UnresolvedWith}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.{DataSource, FileFormat, HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
+import org.apache.spark.unsafe.types.UTF8String
+
+import java.util.Locale
 
 import scala.collection.JavaConverters._
 import scala.util.Try
@@ -91,8 +97,52 @@ object PaimonViewRelations {
     PaimonTableValuedFunctions.supportedFnNames.exists(_.equalsIgnoreCase(name))
   }
 
+  // Paimon scalar functions whose string table argument is resolved later using the active session.
+  private val DEFERRED_SCALAR_FUNCTIONS: Set[String] = Set(
+    PaimonFunctions.MAX_PT,
+    PaimonFunctions.BLOB_VIEW,
+    PaimonFunctions.DESCRIPTOR_TO_PRESIGNED_URL,
+    PaimonFunctions.TRY_DESCRIPTOR_TO_PRESIGNED_URL)
+
+  private def isDeferredScalarFunction(nameParts: Seq[String], spark: SparkSession): Boolean =
+    nameParts.nonEmpty &&
+      DEFERRED_SCALAR_FUNCTIONS.contains(nameParts.last.toLowerCase(Locale.ROOT)) &&
+      (nameParts.length match {
+        case 1 => true
+        case 2 =>
+          nameParts.head.equalsIgnoreCase(Catalog.SYSTEM_DATABASE_NAME) ||
+          spark.sessionState.catalogManager.isCatalogRegistered(nameParts.head)
+        case 3 => nameParts(1).equalsIgnoreCase(Catalog.SYSTEM_DATABASE_NAME)
+        case _ => false
+      })
+
+  private def hasDeferredScalarFunction(plan: LogicalPlan, spark: SparkSession): Boolean =
+    plan.expressions.exists(_.find {
+      case f: UnresolvedFunction => isDeferredScalarFunction(f.nameParts, spark)
+      // Spark 3.5+: function IDENTIFIER(...) parses to ExpressionWithUnresolvedIdentifier.
+      // On Spark 3.5 (productArity == 2, UnaryExpression), function arguments live inside the
+      // exprBuilder closure and are not exposed in children, so treat it conservatively as
+      // deferred. On Spark 4.0+ (productArity == 3), children = identifierExpr +: otherExprs.
+      case e if e.nodeName == "ExpressionWithUnresolvedIdentifier" =>
+        if (e.productArity == 3 && e.children.size == 1) {
+          false
+        } else if (e.productArity == 2) {
+          true
+        } else {
+          e.children.headOption match {
+            case Some(Literal(name: UTF8String, _)) if name != null =>
+              Try(spark.sessionState.sqlParser.parseMultipartIdentifier(name.toString))
+                .map(isDeferredScalarFunction(_, spark))
+                .getOrElse(true)
+            case _ => true
+          }
+        }
+      case _ => false
+    }.isDefined)
+
   // Names that become relations later in analysis.
-  private def hasDeferredNames(plan: LogicalPlan, conf: SQLConf): Boolean = {
+  private def hasDeferredNames(plan: LogicalPlan, spark: SparkSession): Boolean = {
+    val conf = spark.sessionState.conf
     val globalTempNamespace = conf.getConfString("spark.sql.globalTempDatabase", "global_temp")
     val hasSessionNamespace = org.apache.spark.SPARK_VERSION >= "4.2"
 
@@ -115,6 +165,7 @@ object PaimonViewRelations {
       // Spark resolves these reserved aliases using the active native view context and config.
       case u: UnresolvedRelation if usesTemporaryNamespace(u.multipartIdentifier) => u
       case f: UnresolvedTableValuedFunction if isPaimonFunction(f) => f
+      case p if hasDeferredScalarFunction(p, spark) => p
     }.nonEmpty
   }
 
@@ -142,28 +193,50 @@ object PaimonViewRelations {
 
   // Any failed lookup in the view's catalog means that it has no such relation, as in
   // SparkCatalog.loadSparkTable for a file source namespace.
-  private def hasRelation(catalog: SupportView, relation: Identifier): Boolean =
+  private def hasRelation(catalog: WithPaimonCatalog, relation: Identifier): Boolean =
     (catalog match {
       case tables: TableCatalog => Try(tables.loadTable(relation)).isSuccess
       case _ => false
-    }) || Try(catalog.loadView(relation)).isSuccess
+    }) || (catalog match {
+      case views: SupportView => Try(views.loadView(relation)).isSuccess
+      case _ => false
+    })
 
   // Use the Paimon catalog directly: SparkCatalog also treats failed lookups as
   // missing for file source namespaces, but a temporary failure must not become a stored binding.
+  // File paths containing '$' (such as `/tmp/part$2026$01`) can fail Paimon's system-table
+  // identifier parsing and are treated as non-table candidates while still checking for a view.
   private def hasPaimonRelation(catalog: WithPaimonCatalog, nameParts: Seq[String]): Boolean = {
     val ident = Identifier.of(Array(nameParts.head), nameParts.last)
     val paimonIdent = CatalogUtils.toIdentifier(ident, catalog.paimonCatalogName())
-    try {
-      catalog.paimonCatalog().getTable(paimonIdent)
-      true
-    } catch {
-      case _: Catalog.TableNotExistException =>
-        try {
-          catalog.paimonCatalog().getView(paimonIdent)
-          true
-        } catch {
-          case _: Catalog.ViewNotExistException => false
-        }
+    val validTableIdent =
+      try {
+        !paimonIdent.isSystemTable ||
+        SystemTableLoader.SYSTEM_TABLE_LOADERS.containsKey(
+          paimonIdent.getSystemTableName.toLowerCase(Locale.ROOT))
+      } catch {
+        case _: IllegalArgumentException => false
+      }
+    val hasTable = validTableIdent && {
+      try {
+        catalog.paimonCatalog().getTable(paimonIdent)
+        true
+      } catch {
+        case _: Catalog.TableNotExistException => false
+        case _: UnsupportedOperationException
+            if paimonIdent.getBranchName != null &&
+              !PaimonIdentifier.DEFAULT_MAIN_BRANCH.equals(paimonIdent.getBranchName) =>
+          false
+      }
+    }
+    hasTable || {
+      try {
+        catalog.paimonCatalog().getView(paimonIdent)
+        true
+      } catch {
+        case _: Catalog.ViewNotExistException => false
+        case _: IllegalArgumentException if !validTableIdent => false
+      }
     }
   }
 
@@ -191,14 +264,14 @@ object PaimonViewRelations {
    * metadata without file bindings uses the previous lookup rule.
    *
    * A body with names that become relations later in analysis, a CTE left by the LEGACY CTE policy,
-   * an unfolded `IDENTIFIER(...)`, time travel, a change query, a reserved temporary namespace, or
-   * a Paimon TVF's string table name, fails to read, so that its names do not bind partly here and
-   * partly there.
+   * an unfolded `IDENTIFIER(...)`, time travel, a change query, a reserved temporary namespace, a
+   * Paimon TVF's string table name, or a late-resolving Paimon scalar function, fails to read, so
+   * that its names do not bind partly here and partly there.
    */
   def qualify(
       spark: SparkSession,
       plan: LogicalPlan,
-      catalog: SupportView,
+      catalog: WithPaimonCatalog,
       ident: Identifier,
       options: Map[String, String],
       readFiles: Boolean = false,
@@ -207,7 +280,7 @@ object PaimonViewRelations {
       return plan
     }
     val viewName = fullName(catalog, ident)
-    if (hasDeferredNames(plan, spark.sessionState.conf)) {
+    if (hasDeferredNames(plan, spark)) {
       // A body CREATE VIEW stored `true` for, read with another CTE policy or Spark version.
       throw new UnsupportedOperationException(
         s"View $viewName resolves its tables in its own namespace, but in this session Spark " +
@@ -238,7 +311,7 @@ object PaimonViewRelations {
     }
 
     def isLegacyFile(nameParts: Seq[String]): Boolean =
-      nameParts.length == 2 && conf.runSQLonFile && isFileSource(nameParts.head, conf) &&
+      nameParts.length == 2 && fileConf.runSQLonFile && isFileSource(nameParts.head, fileConf) &&
         !hasRelation(catalog, Identifier.of(Array(nameParts.head), nameParts.last))
 
     plan.transformUpWithSubqueries {
@@ -298,7 +371,7 @@ object PaimonViewRelations {
       properties: Map[String, String],
       allowTempViews: Boolean = false): (LogicalPlan, Map[String, String]) = {
     val viewName = fullName(catalog, ident)
-    val deferred = hasDeferredNames(query, spark.sessionState.conf)
+    val deferred = hasDeferredNames(query, spark)
     if (resolvesInViewNamespace(properties) && deferred) {
       throw new UnsupportedOperationException(
         s"View $viewName cannot resolve its tables in its own namespace, as Spark resolves some " +
@@ -340,7 +413,7 @@ object PaimonViewRelations {
       viewProperties)
   }
 
-  /** Records the bindings of a new Spark dialect query, as for CREATE VIEW. */
+  /** Records and validates the bindings of a new Spark dialect query, as for CREATE VIEW. */
   def bindingsOf(
       spark: SparkSession,
       catalog: WithPaimonCatalog,
@@ -348,14 +421,46 @@ object PaimonViewRelations {
       queryText: String): java.util.Map[String, String] = {
     val viewName = fullName(catalog, ident)
     val parsed = PaimonUtils.parseQueryCompat(spark.sessionState.sqlParser, queryText)
+    if (
+      parsed
+        .find(
+          p =>
+            p.isInstanceOf[Command] || p.isInstanceOf[ParsedStatement] ||
+              p.isInstanceOf[InsertIntoDir])
+        .isDefined
+    ) {
+      throw new IllegalArgumentException(s"View $viewName requires a query, but got a command.")
+    }
     val query = SparkShimLoader.shim.earlyBatchRules().foldLeft(parsed)((p, r) => r.apply(p))
-    if (hasDeferredNames(query, spark.sessionState.conf)) {
+    if (hasDeferredNames(query, spark)) {
       throw new UnsupportedOperationException(
         s"View $viewName resolves its tables in its own namespace, so its query cannot have " +
           "names Spark resolves later in analysis. To use such a query, recreate the view with " +
           s"'$RESOLVE_IN_VIEW_NAMESPACE' = 'false' in TBLPROPERTIES.")
     }
-    collectBindings(spark, query, catalog, viewName)._1.asJava
+    val (bindings, resolvedFiles) = collectBindings(spark, query, catalog, viewName)
+    val proposedOptions = bindings + (RESOLVE_IN_VIEW_NAMESPACE -> "true")
+    catalog match {
+      case viewCatalog: SupportView =>
+        new PaimonViewDependencyChecker(spark)
+          .validate(viewCatalog, ident, queryText, proposedOptions)
+      case _ =>
+    }
+    val qualified = qualify(
+      spark,
+      query,
+      catalog,
+      ident,
+      proposedOptions,
+      readFiles = true,
+      resolvedFiles = resolvedFiles)
+    val analyzer = spark.sessionState.analyzer
+    val resolved = analyzer.execute(qualified)
+    if (resolved.find(_.isInstanceOf[Command]).isDefined) {
+      throw new IllegalArgumentException(s"View $viewName requires a query, but got a command.")
+    }
+    analyzer.checkAnalysis(resolved)
+    bindings.asJava
   }
 
   private def collectBindings(
