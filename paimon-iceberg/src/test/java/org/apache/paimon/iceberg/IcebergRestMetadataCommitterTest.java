@@ -73,6 +73,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -85,6 +86,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -1909,6 +1911,51 @@ public class IcebergRestMetadataCommitterTest {
             commit.commit(1, write.prepareCommit(true, 1));
         }
         return localMetadata(localTable, 1);
+    }
+
+    @Test
+    public void testCloseClosesRestCatalog() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        1,
+                        "avro",
+                        Collections.emptyMap());
+
+        AtomicBoolean closed = new AtomicBoolean(false);
+        RESTCatalog trackingCatalog =
+                new RESTCatalog() {
+                    @Override
+                    public void close() throws IOException {
+                        closed.set(true);
+                        super.close();
+                    }
+                };
+
+        java.lang.reflect.Field catalogField =
+                IcebergRestMetadataCommitter.class.getDeclaredField("restCatalog");
+        catalogField.setAccessible(true);
+
+        try (IcebergCommitCallback callback =
+                new IcebergCommitCallback(table, UUID.randomUUID().toString())) {
+            java.lang.reflect.Field committerField =
+                    IcebergCommitCallback.class.getDeclaredField("metadataCommitter");
+            committerField.setAccessible(true);
+            IcebergRestMetadataCommitter committer =
+                    (IcebergRestMetadataCommitter) committerField.get(callback);
+            RESTCatalog originalCatalog = (RESTCatalog) catalogField.get(committer);
+            if (originalCatalog != null) {
+                originalCatalog.close();
+            }
+            catalogField.set(committer, trackingCatalog);
+        }
+
+        assertThat(closed).isTrue();
     }
 
     private static class TestingIcebergRestMetadataCommitter extends IcebergRestMetadataCommitter {

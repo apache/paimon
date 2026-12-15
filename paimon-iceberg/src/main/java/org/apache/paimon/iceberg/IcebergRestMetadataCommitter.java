@@ -147,6 +147,13 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
     }
 
     @Override
+    public void close() throws IOException {
+        if (restCatalog != null) {
+            restCatalog.close();
+        }
+    }
+
+    @Override
     public void commitMetadata(Path newMetadataPath, @Nullable Path baseMetadataPath) {
         throw new UnsupportedOperationException();
     }
