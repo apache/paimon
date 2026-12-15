@@ -20,6 +20,7 @@ package org.apache.paimon.spark
 
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.CoreOptions.BucketFunctionType
+import org.apache.paimon.fs.SupportsHadoopOptions
 import org.apache.paimon.options.CatalogOptions.TABLE_TYPE
 import org.apache.paimon.options.Options
 import org.apache.paimon.spark.catalog.functions.BucketFunction
@@ -190,6 +191,8 @@ abstract class PaimonSparkTableBase(val table: Table)
     table match {
       case t: KnownSplitsTable =>
         new PaimonSplitScanBuilder(t)
+      case t: FileStoreTable =>
+        new PaimonScanBuilder(t.copy(options.asCaseSensitiveMap()).copyWithHadoopOptions())
       case _: InnerTable =>
         new PaimonScanBuilder(table.copy(options.asCaseSensitiveMap).asInstanceOf[InnerTable])
       case _ =>
@@ -201,10 +204,21 @@ abstract class PaimonSparkTableBase(val table: Table)
     table match {
       case fileStoreTable: FileStoreTable =>
         val options = Options.fromMap(info.options)
-        if (useV2WriteWithOptions(info.options().asCaseSensitiveMap())) {
-          new PaimonV2WriteBuilder(fileStoreTable, info.schema(), options)
+        // Preserve Hadoop key case and keep unrelated writer options out of the table.
+        val writeOptions = info.options().asCaseSensitiveMap()
+        val overrides = new JHashMap[String, String]()
+        writeOptions.forEach {
+          (key, value) =>
+            if (key.startsWith(SupportsHadoopOptions.PREFIX) && value != null) {
+              overrides.put(key, value)
+            }
+        }
+        val target = if (overrides.isEmpty) fileStoreTable else fileStoreTable.copy(overrides)
+        val writeTable = target.copyWithHadoopOptions()
+        if (useV2WriteWithOptions(writeOptions)) {
+          new PaimonV2WriteBuilder(writeTable, info.schema(), options)
         } else {
-          new PaimonWriteBuilder(fileStoreTable, options)
+          new PaimonWriteBuilder(writeTable, options)
         }
       case _ =>
         throw new RuntimeException("Only FileStoreTable can be written.")

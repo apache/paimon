@@ -110,7 +110,7 @@ class SparkSource
 
     // Only if user specifies the catalog name, then use catalog to get table, otherwise
     // use FileStoreTableFactory to get table by path
-    val table = if (options.containsKey(CATALOG)) {
+    val loaded = if (options.containsKey(CATALOG)) {
       val catalogName = options.get(CATALOG)
       val sparkCatalog = sessionState.catalogManager.catalog(catalogName).asInstanceOf[TableCatalog]
       sparkCatalog
@@ -125,6 +125,7 @@ class SparkSource
       copyWithSQLConf(FileStoreTableFactory.create(catalogContext), extraOptions = options)
     }
 
+    val table = loaded.copyWithHadoopOptions()
     if (Options.fromMap(options).get(SparkConnectorOptions.READ_CHANGELOG)) {
       new AuditLogTable(table)
     } else {

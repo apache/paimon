@@ -75,6 +75,46 @@ SET spark.paimon.*.default.T1.scan.snapshot-id=2;
 SELECT * FROM default.T1 JOIN default.T2 ON xxxx;
 ```
 
+## Hadoop read and write options
+
+For Paimon file store tables backed by Hadoop FileIO, prefix a Hadoop key with
+`hadoop.`. Paimon removes this prefix and preserves the case of the remaining key.
+For example, `hadoop.dfs.replication` controls the replication of new HDFS files.
+
+Use table-scoped session settings to tune the source and target independently.
+Reset the settings after the statement to restore the previous table defaults.
+
+```sql
+SET `spark.paimon.lake.default.incoming.hadoop.dfs.client.socket-timeout`=43000;
+SET spark.paimon.lake.default.orders.hadoop.dfs.replication=2;
+
+INSERT INTO lake.default.orders SELECT * FROM lake.default.incoming;
+
+RESET `spark.paimon.lake.default.incoming.hadoop.dfs.client.socket-timeout`;
+RESET spark.paimon.lake.default.orders.hadoop.dfs.replication;
+```
+
+With the DataFrame API, pass options directly to a reader or writer for a single operation.
+
+```scala
+val incoming = spark.read
+  .option("hadoop.dfs.client.socket-timeout", "43000")
+  .table("lake.default.incoming")
+
+incoming.writeTo("lake.default.orders")
+  .option("hadoop.dfs.replication", "2")
+  .option("hadoop.dfs.client.block.write.retries", "9")
+  .append()
+```
+
+For a catalog table, operation options take precedence over table-scoped session
+settings, global `spark.paimon.hadoop.*` settings and persistent `TBLPROPERTIES`,
+in that order. Unset keys inherit the underlying Hadoop configuration. These
+overrides apply to newly planned operations and leave the shared Hadoop client
+unchanged. Keep credentials and security settings in the cluster configuration.
+Paimon rejects sensitive keys, keys starting with `hadoop.security.` and keys
+ending in `.impl` or `.class` after removing the prefix.
+
 ## Spark Catalog Options
 
 <ConfigTable html={sparkCatalogConfigurationHtml} />

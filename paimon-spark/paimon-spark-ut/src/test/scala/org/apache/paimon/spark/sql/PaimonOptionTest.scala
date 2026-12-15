@@ -18,19 +18,26 @@
 
 package org.apache.paimon.spark.sql
 
-import org.apache.paimon.spark.{PaimonSparkTestBase, SparkConnectorOptions, SparkTable}
+import org.apache.paimon.catalog.CatalogContext
+import org.apache.paimon.fs.hadoop.HadoopFileIO
+import org.apache.paimon.options.Options
+import org.apache.paimon.spark.{PaimonScanBuilder, PaimonSparkTestBase, SparkConnectorOptions, SparkTable}
 import org.apache.paimon.spark.util.OptionUtils
+import org.apache.paimon.spark.write.{PaimonV2WriteBuilder, PaimonWriteBuilder}
 import org.apache.paimon.table.FileStoreTableFactory
 
+import org.apache.hadoop.conf.Configuration
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.V2WriteCommand
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCapability, TableCatalog}
+import org.apache.spark.sql.connector.write.LogicalWriteInfo
 import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.paimon.Utils
-import org.apache.spark.sql.util.QueryExecutionListener
+import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.util.{CaseInsensitiveStringMap, QueryExecutionListener}
 import org.junit.jupiter.api.Assertions
 
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -163,6 +170,46 @@ class PaimonOptionTest extends PaimonSparkTestBase {
       assert(writes.isEmpty)
     }
     checkAnswer(sql("SELECT * FROM T"), Seq(Row(1), Row(2), Row(1), Row(2)))
+  }
+
+  test("Hadoop options are scoped to a single scan or write") {
+    val timeout = "hadoop.dfs.client.socket-timeout"
+    val custom = "hadoop.fs.test.mixedCase"
+    withTable("T") {
+      sql(s"CREATE TABLE T (id BIGINT) TBLPROPERTIES ('$timeout'='27000')")
+      val stored = loadTable("T")
+      val io = new HadoopFileIO(stored.location())
+      io.configure(CatalogContext.create(new Options(), new Configuration(false)))
+      val table = SparkTable(FileStoreTableFactory.create(io, stored.location(), stored.schema()))
+      val readOptions = new CaseInsensitiveStringMap(Map(timeout -> "43000").asJava)
+      val scan = table.newScanBuilder(readOptions).asInstanceOf[PaimonScanBuilder]
+      val readConf = scan.table.fileIO().asInstanceOf[HadoopFileIO].hadoopConf()
+      assert(readConf.get("dfs.client.socket-timeout") == "43000")
+      for (v2 <- Seq(true, false)) {
+        val info = new LogicalWriteInfo {
+          override def queryId(): String = "hadoop-options"
+          override def schema(): StructType = table.schema
+          override def options(): CaseInsensitiveStringMap =
+            new CaseInsensitiveStringMap(
+              Map(
+                SparkConnectorOptions.USE_V2_WRITE.key() -> v2.toString,
+                timeout -> "49000",
+                custom -> "custom",
+                "unrelated" -> "ignored").asJava)
+        }
+        val written = table.newWriteBuilder(info) match {
+          case builder: PaimonV2WriteBuilder => builder.build.originTable
+          case builder: PaimonWriteBuilder => builder.build.table
+        }
+        val writeConf = written.fileIO().asInstanceOf[HadoopFileIO].hadoopConf()
+        assert(writeConf.get("dfs.client.socket-timeout") == "49000")
+        assert(writeConf.get("fs.test.mixedCase") == "custom")
+        assert(!written.options().containsKey("unrelated"))
+      }
+      assert(table.getTable.options().get(timeout) == "27000")
+      assert(!table.getTable.options().containsKey(custom))
+      assert(io.hadoopConf().get("dfs.client.socket-timeout") == null)
+    }
   }
 
   test("Paimon Option: DataSource catalog writes bind the catalog for V2 distribution") {
