@@ -20,7 +20,7 @@ package org.apache.paimon.spark
 
 import org.apache.paimon.data.Timestamp
 import org.apache.paimon.predicate.{FieldTransform, NestedFieldTransform, Predicate, PredicateBuilder, Transform}
-import org.apache.paimon.spark.util.SparkExpressionConverter.{toPaimonArrayLiteral, toPaimonLiteral, toPaimonTransform}
+import org.apache.paimon.spark.util.SparkExpressionConverter.{toPaimonArrayLiteral, toPaimonArrayTransform, toPaimonLiteral, toPaimonTransform}
 import org.apache.paimon.types.{ArrayType, DataType, DataTypeChecks, DataTypeFamily, MapType, RowType, VariantType}
 
 import org.apache.spark.internal.Logging
@@ -197,12 +197,14 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
 
       case STRING_CONTAINS =>
         sparkPredicate match {
-          case ArrayLiteralPredicate(transform, literals) =>
+          case ArrayLiteralPredicate(transform, literals)
+              if !exceedsSparkArrayTimestampPrecision(transform) =>
             builder.arraysOverlap(transform, literals.asJava)
-          case BinaryPredicate(transform, literal)
-              if transform.outputType().isInstanceOf[ArrayType] =>
+          case ArrayElementPredicate(transform, literal)
+              if !exceedsSparkArrayTimestampPrecision(transform) =>
             builder.arrayContains(transform, literal)
-          case BinaryPredicate(transform, literal) =>
+          case BinaryPredicate(transform, literal)
+              if !transform.outputType().isInstanceOf[ArrayType] =>
             builder.contains(transform, literal)
           case _ =>
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
@@ -305,8 +307,25 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
     def unapply(sparkPredicate: SparkPredicate): Option[(Transform, Seq[Object])] = {
       sparkPredicate.children() match {
         case Array(e: Expression, literal: Literal[_])
-            if literal.dataType().isInstanceOf[SparkArrayType] =>
-          toPaimonTransform(e, rowType).map((_, toPaimonArrayLiteral(literal)))
+            if literal.value() != null && literal.dataType().isInstanceOf[SparkArrayType] =>
+          toPaimonArrayTransform(e, rowType).collect {
+            case transform if transform.outputType().isInstanceOf[ArrayType] =>
+              (transform, toPaimonArrayLiteral(literal))
+          }
+        case _ => None
+      }
+    }
+  }
+
+  private object ArrayElementPredicate {
+    def unapply(sparkPredicate: SparkPredicate): Option[(Transform, Object)] = {
+      sparkPredicate.children() match {
+        case Array(e: Expression, r: Literal[_])
+            if r.value() != null && !r.dataType().isInstanceOf[SparkArrayType] =>
+          toPaimonArrayTransform(e, rowType).collect {
+            case transform if transform.outputType().isInstanceOf[ArrayType] =>
+              (transform, toPaimonLiteral(r))
+          }
         case _ => None
       }
     }
@@ -338,6 +357,16 @@ object SparkV2FilterConverter extends Logging {
     val outputType = transform.outputType()
     outputType != null && outputType.is(DataTypeFamily.TIMESTAMP) &&
     DataTypeChecks.getPrecision(outputType) > SPARK_TIMESTAMP_PRECISION
+  }
+
+  private def exceedsSparkArrayTimestampPrecision(transform: Transform): Boolean = {
+    transform.outputType() match {
+      case arrayType: ArrayType =>
+        val elementType = arrayType.getElementType
+        elementType != null && elementType.is(DataTypeFamily.TIMESTAMP) &&
+        DataTypeChecks.getPrecision(elementType) > SPARK_TIMESTAMP_PRECISION
+      case _ => false
+    }
   }
 
   private val SPARK_TIMESTAMP_PRECISION = 6
