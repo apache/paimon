@@ -20,7 +20,8 @@ package org.apache.spark.sql.execution
 
 import org.apache.paimon.CoreOptions.StartupMode
 import org.apache.paimon.catalog.DelegateCatalog
-import org.apache.paimon.partition.{Partition, PartitionStatistics}
+import org.apache.paimon.partition.{Partition, PartitionPredicate, PartitionStatistics}
+import org.apache.paimon.predicate.PredicateRemapper
 import org.apache.paimon.rest.RESTCatalog
 import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalog.SparkBaseCatalog
@@ -112,15 +113,57 @@ case class PaimonDescribeTableExec(
         readsLatestSnapshot(fileStoreTable) &&
         table.catalogPartitionSpec(spec.ident).exists {
           partitionSpec =>
-            // The loaded table's identifier names the branch `spark.paimon.branch` selects.
-            val tableIdentifier = Option(fileStoreTable.catalogEnvironment().identifier())
-              .getOrElse(toIdentifier(identifier, catalog.name()))
-            restCatalog.listPartitions(tableIdentifier).asScala.exists {
-              partition => partition.spec() == partitionSpec && !reportsData(partition)
+            allowsRegisteredPartition(fileStoreTable, spec.ident) && {
+              // The loaded table's identifier names the branch `spark.paimon.branch` selects.
+              val tableIdentifier = Option(fileStoreTable.catalogEnvironment().identifier())
+                .getOrElse(toIdentifier(identifier, catalog.name()))
+              restCatalog.listPartitions(tableIdentifier).asScala.exists {
+                partition => partition.spec() == partitionSpec && !reportsData(partition)
+              }
             }
         }
       case _ => false
     }
+
+  /**
+   * Applies query-auth rules to a registered empty partition before consulting REST catalog
+   * listings, since `GET /partitions` does not evaluate client-side row filters.
+   */
+  private def allowsRegisteredPartition(
+      fileStoreTable: FileStoreTable,
+      ident: InternalRow): Boolean = {
+    val options = fileStoreTable.coreOptions()
+    if (!options.queryAuthEnabled()) {
+      return true
+    }
+    val partitionKeys = fileStoreTable.partitionKeys()
+    val authResult = fileStoreTable.catalogEnvironment().tableQueryAuth(options).auth(partitionKeys)
+    if (authResult == null || !authResult.hasRules) {
+      return true
+    }
+    val schemaRowType = fileStoreTable.schema().logicalRowType()
+    val latest = fileStoreTable.schemaManager().latest()
+    val latestSchema = if (latest.isPresent) latest.get().logicalRowType() else schemaRowType
+    authResult.validateAgainstSchema(latestSchema, partitionKeys)
+    authResult.validateReadableWithoutRename(latestSchema, schemaRowType)
+    val maskedFields = authResult.extractColumnMasking().keySet()
+    partitionKeys.asScala.find(maskedFields.contains).foreach {
+      partitionKey =>
+        throw new UnsupportedOperationException(
+          s"A partition filter cannot be enforced on masked partition key '$partitionKey': " +
+            "engines push partition predicates past the reader, so it would be matched against " +
+            "the raw partition value.")
+    }
+    Option(authResult.extractPredicate()) match {
+      case Some(authPredicate) =>
+        val remapped = PredicateRemapper.remap(authPredicate, schemaRowType)
+        val partitionFilter = PartitionPredicate
+          .splitPartitionPredicatesAndDataPredicates(remapped, schemaRowType, partitionKeys)
+          .getLeft
+        !partitionFilter.isPresent || partitionFilter.get().test(table.toPartitionBinaryRow(ident))
+      case None => true
+    }
+  }
 
   /**
    * Any positive statistic indicates data, even when the catalog does not report a file count. The

@@ -19,8 +19,10 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.data.BinaryString
 import org.apache.paimon.options.Options
 import org.apache.paimon.partition.PartitionStatistics
+import org.apache.paimon.predicate.PredicateBuilder
 import org.apache.paimon.rest.RESTApi
 import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestWithRestCatalogBase
@@ -276,6 +278,39 @@ class DescribeRegisteredPartitionTest extends PaimonSparkTestWithRestCatalogBase
         intercept[NoSuchPartitionException](sql(describe))
         register("dp_cached", "later")
         assert(sql(describe).collect().nonEmpty)
+      }
+    }
+  }
+
+  test("Paimon describe: query auth row filter hides forbidden registered empty partitions") {
+    withTable("dp_auth_registered") {
+      sql("""
+            |CREATE TABLE dp_auth_registered (id INT, p STRING) PARTITIONED BY (p)
+            |TBLPROPERTIES (
+            |  'metastore.partitioned-table' = 'true',
+            |  'query-auth.enabled' = 'true')
+            |""".stripMargin)
+      register("dp_auth_registered", "allowed")
+      register("dp_auth_registered", "forbidden")
+
+      val identifier = Identifier.create(dbName0, "dp_auth_registered")
+      val rowType = loadTable("dp_auth_registered").rowType()
+      val rowFilter =
+        new PredicateBuilder(rowType).equal(1, BinaryString.fromString("allowed"))
+      restCatalogServer.setRowFilterAuth(identifier, Collections.singletonList(rowFilter))
+      try {
+        val allowed =
+          partitionDetailsOf("DESCRIBE FORMATTED dp_auth_registered PARTITION (p = 'allowed')")
+        assert(allowed("Partition Values") == "[p=allowed]", allowed)
+        assert(allowed("Created Time") == "UNKNOWN", allowed)
+        intercept[NoSuchPartitionException] {
+          sql("DESCRIBE FORMATTED dp_auth_registered PARTITION (p = 'forbidden')")
+        }
+        intercept[NoSuchPartitionException] {
+          sql("DESCRIBE dp_auth_registered PARTITION (p = 'forbidden')")
+        }
+      } finally {
+        restCatalogServer.setRowFilterAuth(identifier, null)
       }
     }
   }

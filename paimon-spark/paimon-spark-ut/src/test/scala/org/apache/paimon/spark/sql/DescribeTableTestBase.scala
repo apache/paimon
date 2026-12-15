@@ -446,6 +446,30 @@ abstract class DescribeTableTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon describe: describe level-0 partitions on a table with a fallback branch") {
+    withTable("dp_level0_fb") {
+      sql("""
+            |CREATE TABLE dp_level0_fb (id INT, p STRING) PARTITIONED BY (p) TBLPROPERTIES (
+            |  'primary-key' = 'id, p', 'bucket' = '1',
+            |  'deletion-vectors.enabled' = 'true', 'write-only' = 'true')
+            |""".stripMargin)
+      sql(s"CALL sys.create_branch('$dbName0.dp_level0_fb', 'fb')")
+      sql("ALTER TABLE dp_level0_fb SET TBLPROPERTIES ('scan.fallback-branch' = 'fb')")
+      sql("INSERT INTO `dp_level0_fb$branch_fb` VALUES (1, 'only_fb'), (2, 'both'), (3, 'both')")
+      sql("INSERT INTO dp_level0_fb VALUES (4, 'only_main'), (5, 'only_main'), (6, 'both')")
+
+      val mainOnly =
+        partitionDetailsOf("DESCRIBE FORMATTED dp_level0_fb PARTITION (p = 'only_main')")
+      assert(recordCountOf(mainOnly) == 2, mainOnly)
+      val fallbackOnly =
+        partitionDetailsOf("DESCRIBE FORMATTED dp_level0_fb PARTITION (p = 'only_fb')")
+      assert(recordCountOf(fallbackOnly) == 1, fallbackOnly)
+      // Main branch level-0 files still take precedence over the fallback branch.
+      val both = partitionDetailsOf("DESCRIBE FORMATTED dp_level0_fb PARTITION (p = 'both')")
+      assert(recordCountOf(both) == 1, both)
+    }
+  }
+
   test("Paimon describe: describe a partition of a system table") {
     withTable("dp_sys") {
       sql("CREATE TABLE dp_sys (id INT, p STRING) PARTITIONED BY (p)")

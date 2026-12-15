@@ -19,7 +19,7 @@
 package org.apache.paimon.spark
 
 import org.apache.paimon.CoreOptions
-import org.apache.paimon.data.{GenericRow, InternalRow => PaimonInternalRow, Timestamp}
+import org.apache.paimon.data.{BinaryRow, GenericRow, InternalRow => PaimonInternalRow, Timestamp}
 import org.apache.paimon.data.serializer.InternalRowSerializer
 import org.apache.paimon.options.Options
 import org.apache.paimon.partition.{PartitionPredicate, PartitionStatistics}
@@ -27,7 +27,7 @@ import org.apache.paimon.predicate.PredicateBuilder
 import org.apache.paimon.table.{FileStoreTable, FormatTable, Table}
 import org.apache.paimon.table.source.ScanMode
 import org.apache.paimon.types.{DataTypeChecks, DataTypeRoot, RowType}
-import org.apache.paimon.utils.{DateTimeUtils, InternalRowPartitionComputer, TypeUtils}
+import org.apache.paimon.utils.{DateTimeUtils, Filter, InternalRowPartitionComputer, TypeUtils}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.Row
@@ -231,6 +231,12 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
       predicates.reduceOption(PredicateBuilder.and(_, _)).getOrElse(PredicateBuilder.alwaysTrue()))
   }
 
+  /** The Paimon BinaryRow holding the partition values of `ident` without truncating timestamps. */
+  def toPartitionBinaryRow(ident: InternalRow): BinaryRow = {
+    val values = toPaimonPartitionValues(Seq(ident), truncateTimestamps = false).head
+    new InternalRowSerializer(partitionRowType).toBinaryRow(GenericRow.of(values: _*)).copy()
+  }
+
   /** Whether the first partition values of `row` are those of `ident`. */
   private def holdsValues(row: InternalRow, ident: InternalRow): Boolean =
     partitionSchema.fields.take(ident.numFields).zipWithIndex.forall {
@@ -374,12 +380,11 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
       case fileStoreTable: FileStoreTable =>
         // The table's own scan, so a read's fallback branch, time travel and query auth apply.
         // Reading only the partition columns keeps query auth from asking for every column.
-        // Level 0 is listed as in CatalogUtils.listPartitionsFromFileSystem, except by the branch
-        // scans of a fallback table.
+        // Level 0 is listed as in CatalogUtils.listPartitionsFromFileSystem.
         val partitionEntry = fileStoreTable
           .newScan()
           .withReadType(partitionRowType)
-          .withLevelFilter(_ => true)
+          .withLevelFilter(Filter.alwaysTrue())
           .withPartitionFilter(toLookupPredicate(ident))
           .listPartitionEntries()
           .asScala

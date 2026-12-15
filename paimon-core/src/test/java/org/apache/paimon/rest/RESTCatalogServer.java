@@ -355,7 +355,6 @@ public class RESTCatalogServer {
         this.partitionListingSupported = partitionListingSupported;
     }
 
-    /** Answers list-by-names with 501, as a server older than that endpoint does. */
     public void setPartitionListingByNamesSupported(boolean partitionListingByNamesSupported) {
         this.partitionListingByNamesSupported = partitionListingByNamesSupported;
     }

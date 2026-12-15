@@ -49,6 +49,7 @@ import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
+import org.apache.paimon.table.system.FilesTable;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -80,6 +81,7 @@ import java.util.stream.Collectors;
 import static org.apache.paimon.table.SchemaEvolutionTableTestBase.rowData;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.entry;
 
 /** Tests for {@link FallbackReadFileStoreTable}. */
 public class FallbackReadFileStoreTableTest {
@@ -1162,6 +1164,120 @@ public class FallbackReadFileStoreTableTest {
                                                                         .getTagName())),
                         Mockito.isNull());
         assertThat(table.catalogEnvironment().uuid()).isEqualTo("main-uuid");
+    }
+
+    @Test
+    void testLevelFilterPropagatedToPartitionListing() throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.BUCKET, 1);
+        options.set(CoreOptions.DELETION_VECTORS_ENABLED, true);
+        options.set(CoreOptions.WRITE_ONLY, true);
+        TableSchema tableSchema =
+                SchemaUtils.forceCommit(
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
+                        new Schema(
+                                ROW_TYPE.getFields(),
+                                Collections.singletonList("pt"),
+                                Arrays.asList("pt", "a"),
+                                options.toMap(),
+                                ""));
+        FileStoreTable mainTable =
+                FileStoreTableFactory.createWithoutFallbackBranch(
+                        fileIO, tablePath, tableSchema, new Options(), CatalogEnvironment.empty());
+        mainTable.createBranch("fb");
+        FileStoreTable fallbackTable = mainTable.switchToBranch("fb");
+
+        // All files stay at level 0 because write-only is enabled.
+        writeDataIntoTable(fallbackTable, 0, rowData(1, 10), rowData(2, 20), rowData(2, 21));
+        writeDataIntoTable(mainTable, 0, rowData(2, 200), rowData(3, 300), rowData(3, 301));
+
+        FallbackReadFileStoreTable table =
+                new FallbackReadFileStoreTable(mainTable, fallbackTable, true);
+
+        // Default DV batch scan excludes level 0.
+        assertThat(table.newScan().listPartitionEntries()).isEmpty();
+        assertThat(table.newScan().plan().splits()).isEmpty();
+
+        // Explicit level filter is carried to both main and fallback partition listing scans.
+        Map<Integer, Long> allLevels =
+                table.newScan().withLevelFilter(level -> true).listPartitionEntries().stream()
+                        .collect(
+                                Collectors.toMap(
+                                        e -> e.partition().getInt(0), PartitionEntry::recordCount));
+        assertThat(allLevels).containsOnly(entry(1, 1L), entry(2, 1L), entry(3, 2L));
+
+        // Clearing the default level filter with null also propagates to branch listing scans.
+        Map<Integer, Long> clearedFilter =
+                table.newScan().withLevelFilter(null).listPartitionEntries().stream()
+                        .collect(
+                                Collectors.toMap(
+                                        e -> e.partition().getInt(0), PartitionEntry::recordCount));
+        assertThat(clearedFilter).containsOnly(entry(1, 1L), entry(2, 1L), entry(3, 2L));
+
+        // plan() also uses the propagated level filter when determining partition ownership.
+        assertThat(readAndCollect(table, scan -> scan.withLevelFilter(level -> true)))
+                .containsExactlyInAnyOrder(
+                        Pair.of(1, 10), Pair.of(2, 200), Pair.of(3, 300), Pair.of(3, 301));
+    }
+
+    @Test
+    void testRestrictiveLevelFilterPreservesPartitionOwnership() throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.BUCKET, 1);
+        options.set(CoreOptions.WRITE_ONLY, true);
+        TableSchema tableSchema =
+                SchemaUtils.forceCommit(
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
+                        new Schema(
+                                ROW_TYPE.getFields(),
+                                Collections.singletonList("pt"),
+                                Arrays.asList("pt", "a"),
+                                options.toMap(),
+                                ""));
+        FileStoreTable mainTable =
+                FileStoreTableFactory.createWithoutFallbackBranch(
+                        fileIO, tablePath, tableSchema, new Options(), CatalogEnvironment.empty());
+        mainTable.createBranch("fb");
+        FileStoreTable fallbackTable = mainTable.switchToBranch("fb");
+
+        // Fallback has level-0 files in pt=1 (shadowed by main) and pt=2 (fallback-only).
+        writeDataIntoTable(fallbackTable, 0, rowData(1, 10), rowData(2, 20));
+        // Main owns pt=1 and compacts it out of level 0.
+        writeDataIntoTable(mainTable, 0, rowData(1, 100));
+        FileStoreTable compactTable =
+                mainTable.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "false"));
+        StreamTableWrite compactWrite = compactTable.newWrite(commitUser);
+        StreamTableCommit compactCommit = compactTable.newCommit(commitUser);
+        compactWrite.compact(BinaryRow.singleColumn(1), 0, true);
+        compactCommit.commit(1, compactWrite.prepareCommit(true, 1));
+        compactWrite.close();
+        compactCommit.close();
+
+        FallbackReadFileStoreTable table =
+                new FallbackReadFileStoreTable(mainTable, fallbackTable, true);
+
+        // Restricting to level 0 must not leak fallback's shadowed pt=1 files or entries.
+        Map<Integer, Long> level0Entries =
+                table.newScan().withLevelFilter(level -> level == 0).listPartitionEntries().stream()
+                        .collect(
+                                Collectors.toMap(
+                                        e -> e.partition().getInt(0), PartitionEntry::recordCount));
+        assertThat(level0Entries).containsOnly(entry(2, 1L));
+        assertThat(readAndCollect(table, scan -> scan.withLevelFilter(level -> level == 0)))
+                .containsExactly(Pair.of(2, 20));
+
+        // FilesTable pushing `level = 0` must not leak fallback's shadowed level-0 file for pt=1.
+        FilesTable filesTable = new FilesTable(table);
+        Predicate levelZero = new PredicateBuilder(FilesTable.TABLE_TYPE).equal(5, 0);
+        ReadBuilder filesReadBuilder = filesTable.newReadBuilder().withFilter(levelZero);
+        List<String> level0Partitions = new ArrayList<>();
+        for (Split split : filesReadBuilder.newScan().plan().splits()) {
+            try (RecordReader<InternalRow> reader =
+                    filesReadBuilder.newRead().createReader(split)) {
+                reader.forEachRemaining(r -> level0Partitions.add(r.getString(0).toString()));
+            }
+        }
+        assertThat(level0Partitions).isEmpty();
     }
 
     private void writeDataIntoTable(
