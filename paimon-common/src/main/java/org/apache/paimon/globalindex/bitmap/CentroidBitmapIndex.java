@@ -18,6 +18,7 @@
 
 package org.apache.paimon.globalindex.bitmap;
 
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
@@ -38,6 +39,8 @@ import org.apache.paimon.utils.IOFunction;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -62,7 +65,7 @@ public final class CentroidBitmapIndex {
             GlobalIndexFileReader files, GlobalIndexIOMeta bitmap, DataField field)
             throws IOException {
         try (BitmapIndexReader reader =
-                new BitmapIndexReader(KeySerializer.create(field.type()), files, bitmap)) {
+                new BitmapIndexReader(KeySerializer.create(field.type()), files, bitmap, null)) {
             RoaringNavigableMap64 rows = reader.visitIsNull().get().results();
             rows.or(reader.visitIsNotNull().get().results());
             checkState(
@@ -80,6 +83,18 @@ public final class CentroidBitmapIndex {
             Predicate predicate,
             long rowRangeSize,
             int nlist) {
+        return filter(files, bitmaps, rowType, buildType, predicate, rowRangeSize, nlist, null);
+    }
+
+    public static IOFunction<Integer, RoaringNavigableMap64> filter(
+            GlobalIndexFileReader files,
+            Map<Integer, ? extends GlobalIndexIOMeta> bitmaps,
+            RowType rowType,
+            RowType buildType,
+            Predicate predicate,
+            long rowRangeSize,
+            int nlist,
+            @Nullable GlobalIndexCache cache) {
         checkArgument(rowRangeSize > 0 && nlist > 0, "Invalid centroid bitmap range.");
         return new IOFunction<Integer, RoaringNavigableMap64>() {
             private RoaringNavigableMap64 matches;
@@ -97,7 +112,7 @@ public final class CentroidBitmapIndex {
             private synchronized RoaringNavigableMap64 matches() throws IOException {
                 if (matches == null) {
                     RoaringNavigableMap64 rows =
-                            match(files, bitmaps, rowType, buildType, predicate);
+                            match(files, bitmaps, rowType, buildType, predicate, cache);
                     // Populate the rank cache before probe tasks share the encoded matches.
                     if (rows.getLongCardinality() > 0) {
                         long last = rows.last();
@@ -118,7 +133,8 @@ public final class CentroidBitmapIndex {
             Map<Integer, ? extends GlobalIndexIOMeta> bitmaps,
             RowType rowType,
             RowType buildType,
-            Predicate predicate)
+            Predicate predicate,
+            @Nullable GlobalIndexCache cache)
             throws IOException {
         Map<Integer, BitmapIndexReader> readers = new HashMap<>();
         try {
@@ -135,7 +151,7 @@ public final class CentroidBitmapIndex {
                                     fieldId);
                             KeySerializer serializer =
                                     KeySerializer.create(buildType.getField(fieldId).type());
-                            reader = new BitmapIndexReader(serializer, files, bitmap);
+                            reader = new BitmapIndexReader(serializer, files, bitmap, cache);
                             readers.put(fieldId, reader);
                         }
                         return reader;

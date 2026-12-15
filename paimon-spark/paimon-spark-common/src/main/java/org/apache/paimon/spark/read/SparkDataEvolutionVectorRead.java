@@ -110,7 +110,15 @@ public class SparkDataEvolutionVectorRead extends DataEvolutionVectorRead {
         List<List<SerializedSplit>> splitGroups = splitGroups(serializedSplits, parallelism);
         SerializableFunction<List<SerializedSplit>, byte[]> task =
                 group -> {
-                    GlobalIndexer taskGlobalIndexer = createGlobalIndexer(indexType);
+                    if (group.isEmpty()) {
+                        return null;
+                    }
+                    List<IndexVectorSearchSplit> groupSplits = new ArrayList<>(group.size());
+                    for (SerializedSplit serializedSplit : group) {
+                        groupSplits.add(deserializeSplit(serializedSplit.split));
+                    }
+
+                    GlobalIndexer taskGlobalIndexer = createGlobalIndexer(groupSplits);
                     IndexPathFactory indexPathFactory =
                             table.store().pathFactory().globalIndexFileFactory();
 
@@ -119,8 +127,8 @@ public class SparkDataEvolutionVectorRead extends DataEvolutionVectorRead {
                                     Math.min(parallelism, group.size()));
                     List<CompletableFuture<Optional<ScoredGlobalIndexResult>>> futures =
                             new ArrayList<>(group.size());
-                    for (SerializedSplit serializedSplit : group) {
-                        IndexVectorSearchSplit split = deserializeSplit(serializedSplit.split);
+                    for (int i = 0; i < groupSplits.size(); i++) {
+                        IndexVectorSearchSplit split = groupSplits.get(i);
                         futures.add(
                                 eval(
                                         taskGlobalIndexer,
@@ -130,7 +138,7 @@ public class SparkDataEvolutionVectorRead extends DataEvolutionVectorRead {
                                         split.vectorIndexFiles(),
                                         vector,
                                         searchLimit,
-                                        deserializePreFilter(serializedSplit.preFilter),
+                                        deserializePreFilter(group.get(i).preFilter),
                                         executor));
                     }
                     CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();

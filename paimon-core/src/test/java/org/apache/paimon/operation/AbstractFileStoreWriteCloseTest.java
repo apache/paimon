@@ -28,6 +28,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.cache.CacheKey;
 import org.apache.paimon.mergetree.compact.KvCompactionManagerFactory;
 import org.apache.paimon.metrics.MetricGroupImpl;
 import org.apache.paimon.metrics.MetricRegistry;
@@ -151,8 +152,27 @@ public class AbstractFileStoreWriteCloseTest {
     }
 
     @Test
+    public void testKeyValueCloseReleasesLookupPages() throws Exception {
+        KeyValueFileStoreWrite write = newKeyValueWrite();
+        Path file = new Path("lookup.sst");
+        CacheKey data = CacheKey.forPosition(file, 0, 8, false);
+        CacheKey index = CacheKey.forPosition(file, 8, 8, true);
+        write.cacheManager.getPage(data, ignored -> new byte[8]);
+        write.cacheManager.getPage(index, ignored -> new byte[8]);
+        assertThat(write.cacheManager.contains(data)).isTrue();
+        assertThat(write.cacheManager.contains(index)).isTrue();
+
+        write.close();
+
+        assertThat(write.cacheManager.contains(data)).isFalse();
+        assertThat(write.cacheManager.contains(index)).isFalse();
+    }
+
+    @Test
     public void testKeyValueCloseRunsOuterCleanupAfterWriterFailure() throws Exception {
         KeyValueFileStoreWrite write = newKeyValueWrite();
+        CacheKey page = CacheKey.forPosition(new Path("lookup.sst"), 0, 8, false);
+        write.cacheManager.getPage(page, ignored -> new byte[8]);
         AtomicBoolean metricClosed = new AtomicBoolean();
         MetricRegistry metricRegistry =
                 (groupName, variables) ->
@@ -203,6 +223,7 @@ public class AbstractFileStoreWriteCloseTest {
         factoryField.set(write, compactManagerFactory);
 
         assertThatThrownBy(write::close).hasMessage("writer close failed");
+        assertThat(write.cacheManager.contains(page)).isFalse();
         assertThat(metricClosed).isTrue();
         assertThat(factoryClosed).isTrue();
     }
