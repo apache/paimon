@@ -29,4 +29,11 @@ public class RESTCatalogInternalOptions {
                     .stringType()
                     .noDefaultValue()
                     .withDescription("REST Catalog uri's prefix.");
+
+    public static final ConfigOption<Boolean> STAGED_REPLACE_SUPPORTED =
+            ConfigOptions.key("staged-replace.supported")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether the REST Catalog server supports conditional staged replaceTable.");
 }

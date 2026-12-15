@@ -192,6 +192,44 @@ public abstract class DelegateCatalog implements Catalog {
     }
 
     @Override
+    public boolean supportsStagedReplace() {
+        return wrapped.supportsStagedReplace();
+    }
+
+    @Override
+    public boolean supportsCustomTablePath() {
+        return wrapped.supportsCustomTablePath();
+    }
+
+    @Override
+    public Optional<StagedTableReplace> prepareStagedReplace(
+            Identifier identifier, Schema newSchema) throws TableNotExistException {
+        if (!supportsStagedReplace()) {
+            return Optional.empty();
+        }
+        return wrapped.prepareStagedReplace(identifier, newSchema);
+    }
+
+    @Override
+    public void commitStagedReplace(Identifier identifier, StagedTableReplace staged)
+            throws TableNotExistException {
+        commitStagedReplace(identifier, staged, null);
+    }
+
+    @Override
+    public void commitStagedReplace(
+            Identifier identifier,
+            StagedTableReplace staged,
+            @Nullable StagedDataPublisher dataPublisher)
+            throws TableNotExistException {
+        if (!supportsStagedReplace()) {
+            throw new UnsupportedOperationException(
+                    getClass().getName() + " does not support staged replaceTable.");
+        }
+        wrapped.commitStagedReplace(identifier, staged, dataPublisher);
+    }
+
+    @Override
     public void registerTable(Identifier identifier, String path)
             throws TableAlreadyExistException {
         wrapped.registerTable(identifier, path);

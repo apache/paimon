@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.write
 
 import org.apache.paimon.options.Options
-import org.apache.paimon.spark.{InsertInto, Overwrite, SaveMode}
+import org.apache.paimon.spark.{InsertInto, Overwrite, SaveMode, StagedReplaceFileStoreTable}
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.types.RowType
 
@@ -30,7 +30,8 @@ class PaimonWriteBuilder(table: FileStoreTable, options: Options)
   extends BaseWriteBuilder(table)
   with SupportsOverwrite {
 
-  private var saveMode: SaveMode = InsertInto
+  private var saveMode: SaveMode =
+    if (table.isInstanceOf[StagedReplaceFileStoreTable]) Overwrite(None) else InsertInto
 
   override def build = new PaimonWrite(table, saveMode, options)
 

@@ -168,6 +168,20 @@ public class RequestJacksonCompatibilityTest {
                             request -> assertThat(request.getSchemaId()).isEqualTo(44L),
                             "schemaId"),
                     requestCase(
+                            RollbackStagedReplaceRequest.class,
+                            "{\"expectedTableUuid\":\"uuid-1\",\"previousSchemaId\":2,"
+                                    + "\"previousSnapshotId\":5,\"replacedSchemaId\":3}",
+                            request -> {
+                                assertThat(request.getExpectedTableUuid()).isEqualTo("uuid-1");
+                                assertThat(request.getPreviousSchemaId()).isEqualTo(2L);
+                                assertThat(request.getPreviousSnapshotId()).isEqualTo(5L);
+                                assertThat(request.getReplacedSchemaId()).isEqualTo(3L);
+                            },
+                            "expectedTableUuid",
+                            "previousSchemaId",
+                            "previousSnapshotId",
+                            "replacedSchemaId"),
+                    requestCase(
                             GetLabelRequest.class,
                             "{\"entityType\":\"COLUMN\",\"entityName\":\"db.t.`a.b`\","
                                     + "\"key\":\"pii\"}",

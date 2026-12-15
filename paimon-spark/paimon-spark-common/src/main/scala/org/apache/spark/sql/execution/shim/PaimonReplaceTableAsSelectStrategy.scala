@@ -74,7 +74,7 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession)
         writeOptions + (PaimonWriteOptions.OPERATION_OPTION -> operation.name())
       // Pin snapshot in query to prevent self-referencing RTAS from reading truncated data
       val pinnedQuery = pinSnapshotInQuery(catalog, ident, query)
-      if (canAtomicReplace(catalog, ident, qualifiedSpec, parts)) {
+      if (canAtomicReplace(spark, catalog, ident, qualifiedSpec, parts, query.output.map(_.name))) {
         SparkShimLoader.shim.createAtomicReplaceTableAsSelectExec(
           catalog.asInstanceOf[StagingTableCatalog],
           ident,
@@ -117,7 +117,9 @@ case class PaimonReplaceTableStrategy(spark: SparkSession)
           catalog,
           ident)
       val qualifiedSpec = qualifyTableSpec(tableSpec, Map.empty)
-      if (canAtomicReplace(catalog, ident, qualifiedSpec, parts)) {
+      if (
+        canAtomicReplace(spark, catalog, ident, qualifiedSpec, parts, columns.map(_.name()).toSeq)
+      ) {
         SparkShimLoader.shim.createAtomicReplaceTableExec(
           catalog.asInstanceOf[StagingTableCatalog],
           ident,

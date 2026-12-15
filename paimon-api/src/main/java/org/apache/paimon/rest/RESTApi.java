@@ -71,6 +71,7 @@ import org.apache.paimon.rest.requests.ReplaceTableRequest;
 import org.apache.paimon.rest.requests.ResetConsumerRequest;
 import org.apache.paimon.rest.requests.RevokePermissionRequest;
 import org.apache.paimon.rest.requests.RollbackSchemaRequest;
+import org.apache.paimon.rest.requests.RollbackStagedReplaceRequest;
 import org.apache.paimon.rest.requests.RollbackTableRequest;
 import org.apache.paimon.rest.requests.UpsertLabelRequest;
 import org.apache.paimon.rest.requests.UpsertSemanticViewRequest;
@@ -899,9 +900,28 @@ public class RESTApi {
      *     this table
      */
     public void replaceTable(Identifier identifier, Schema schema) {
-        ReplaceTableRequest request = new ReplaceTableRequest(schema);
+        replaceTable(new ReplaceTableRequest(schema), identifier);
+    }
+
+    public void replaceTable(ReplaceTableRequest request, Identifier identifier) {
         client.post(
                 resourcePaths.replaceTable(
+                        identifier.getDatabaseName(), identifier.getObjectName()),
+                request,
+                restAuthFunction);
+    }
+
+    public void commitStagedReplace(ReplaceTableRequest request, Identifier identifier) {
+        client.post(
+                resourcePaths.stagedReplaceTable(
+                        identifier.getDatabaseName(), identifier.getObjectName()),
+                request,
+                restAuthFunction);
+    }
+
+    public void rollbackStagedReplace(RollbackStagedReplaceRequest request, Identifier identifier) {
+        client.post(
+                resourcePaths.rollbackStagedReplaceTable(
                         identifier.getDatabaseName(), identifier.getObjectName()),
                 request,
                 restAuthFunction);

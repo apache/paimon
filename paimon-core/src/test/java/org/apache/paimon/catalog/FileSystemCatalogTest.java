@@ -33,6 +33,8 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.StreamTableCommit;
+import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TraceableFileIO;
@@ -576,6 +578,208 @@ public class FileSystemCatalogTest extends CatalogTestBase {
         catalog.dropTable(identifier, false);
 
         assertThat(externalPath).exists();
+    }
+
+    @Test
+    public void testReplaceTableSchemaCommitFailureRollsBackTruncate() throws Exception {
+        Catalog failingSchemaCommitCatalog =
+                new FileSystemCatalog(
+                        fileIO, new Path(warehouse), CatalogContext.create(new Options())) {
+                    @Override
+                    protected long commitExpectedSchema(
+                            Identifier identifier,
+                            FileStoreTable currentTable,
+                            StagedTableReplace staged) {
+                        throw new RuntimeException("simulated schema commit failure");
+                    }
+                };
+        failingSchemaCommitCatalog.createDatabase("rollback_db", true);
+        Identifier identifier = Identifier.create("rollback_db", "t");
+        failingSchemaCommitCatalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .build(),
+                false);
+        FileStoreTable initialTable =
+                (FileStoreTable) failingSchemaCommitCatalog.getTable(identifier);
+        BatchWriteBuilder writeBuilder = initialTable.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(42));
+            commit.commit(write.prepareCommit());
+        }
+
+        Schema newSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("extra", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option("bucket", "2")
+                        .build();
+        StagedTableReplace staged =
+                failingSchemaCommitCatalog.prepareStagedReplace(identifier, newSchema).get();
+        assertThatThrownBy(() -> failingSchemaCommitCatalog.commitStagedReplace(identifier, staged))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("simulated schema commit failure");
+
+        FileStoreTable afterFailure =
+                (FileStoreTable) failingSchemaCommitCatalog.getTable(identifier);
+        assertThat(afterFailure.schema().id()).isEqualTo(0L);
+        assertThat(afterFailure.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+        assertThat(read(afterFailure, null, null, null, null))
+                .extracting(row -> row.getInt(0))
+                .containsExactly(42);
+    }
+
+    @Test
+    public void testCommitStagedReplaceDataPublisherFailureRollsBackTruncateSchemaAndIceberg()
+            throws Exception {
+        catalog.createDatabase("pub_rollback_db", true);
+        Identifier identifier = Identifier.create("pub_rollback_db", "t");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option(
+                                IcebergOptions.METADATA_ICEBERG_STORAGE.key(),
+                                IcebergOptions.StorageType.TABLE_LOCATION.toString())
+                        .build(),
+                false);
+        FileStoreTable initialTable = (FileStoreTable) catalog.getTable(identifier);
+        BatchWriteBuilder writeBuilder = initialTable.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(42));
+            commit.commit(write.prepareCommit());
+        }
+
+        Path versionHint = new Path(initialTable.location(), "metadata/version-hint.text");
+        assertThat(fileIO.readFileUtf8(versionHint).trim()).isEqualTo("1");
+
+        Schema newSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("extra", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option("bucket", "2")
+                        .option(
+                                IcebergOptions.METADATA_ICEBERG_STORAGE.key(),
+                                IcebergOptions.StorageType.TABLE_LOCATION.toString())
+                        .build();
+        StagedTableReplace staged = catalog.prepareStagedReplace(identifier, newSchema).get();
+
+        assertThatThrownBy(
+                        () ->
+                                catalog.commitStagedReplace(
+                                        identifier,
+                                        staged,
+                                        (targetTable, expectedPreDataSnapshotId) -> {
+                                            assertThat(expectedPreDataSnapshotId).isEqualTo(2L);
+                                            assertThat(fileIO.readFileUtf8(versionHint).trim())
+                                                    .isEqualTo("2");
+                                            throw new RuntimeException(
+                                                    "simulated data publisher failure");
+                                        }))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("simulated data publisher failure");
+
+        FileStoreTable afterFailure = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(afterFailure.schema().id()).isEqualTo(0L);
+        assertThat(afterFailure.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+        assertThat(afterFailure.snapshotManager().snapshotExists(2L)).isFalse();
+        assertThat(fileIO.readFileUtf8(versionHint).trim()).isEqualTo("1");
+        assertThat(read(afterFailure, null, null, null, null))
+                .extracting(row -> row.getInt(0))
+                .containsExactly(42);
+    }
+
+    @Test
+    public void testHasPublishedDataSnapshotSafelyAndCatalogSyncRollback() throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean rollbackInvoked =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        Catalog failingSyncCatalog =
+                new FileSystemCatalog(
+                        fileIO, new Path(warehouse), CatalogContext.create(new Options())) {
+                    @Override
+                    protected void syncReplacedCatalogMetadataUnderLock(
+                            Identifier identifier,
+                            FileStoreTable currentTable,
+                            long newSchemaId,
+                            Object preReplaceCatalogState) {
+                        throw new RuntimeException("simulated remote catalog sync failure");
+                    }
+
+                    @Override
+                    protected void rollbackReplacedCatalogMetadataUnderLock(
+                            Identifier identifier,
+                            FileStoreTable currentTable,
+                            TableSchema preReplaceSchema,
+                            Object preReplaceCatalogState,
+                            Throwable primaryError) {
+                        rollbackInvoked.set(true);
+                    }
+                };
+        failingSyncCatalog.createDatabase("sync_rollback_db", true);
+        Identifier identifier = Identifier.create("sync_rollback_db", "t");
+        failingSyncCatalog.createTable(
+                identifier,
+                Schema.newBuilder().column("id", DataTypes.INT()).option("bucket", "-1").build(),
+                false);
+        FileStoreTable initialTable = (FileStoreTable) failingSyncCatalog.getTable(identifier);
+        try (StreamTableWrite write = initialTable.newWrite("writer-1");
+                StreamTableCommit commit = initialTable.newCommit("writer-1")) {
+            write.write(GenericRow.of(1));
+            commit.commit(1L, write.prepareCommit(true, 1L));
+        }
+
+        Schema newSchema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .option("bucket", "-1")
+                        .build();
+        StagedTableReplace staged =
+                failingSyncCatalog.prepareStagedReplace(identifier, newSchema).get();
+        assertThatThrownBy(() -> failingSyncCatalog.commitStagedReplace(identifier, staged))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("simulated remote catalog sync failure");
+        assertThat(rollbackInvoked.get()).isTrue();
+        FileStoreTable restored = (FileStoreTable) failingSyncCatalog.getTable(identifier);
+        assertThat(restored.schema().id()).isEqualTo(0L);
+        assertThat(restored.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+
+        // Append snapshots 2 ("staged-pub"), 3 ("other"), 4 ("other") and verify gap handling.
+        try (StreamTableWrite write = restored.newWrite("staged-pub");
+                StreamTableCommit commit = restored.newCommit("staged-pub")) {
+            write.write(GenericRow.of(2));
+            commit.commit(2L, write.prepareCommit(true, 2L));
+        }
+        for (int i = 3; i <= 4; i++) {
+            try (StreamTableWrite write = restored.newWrite("other-writer");
+                    StreamTableCommit commit = restored.newCommit("other-writer")) {
+                write.write(GenericRow.of(i));
+                commit.commit(i, write.prepareCommit(true, i));
+            }
+        }
+        assertThat(AbstractCatalog.hasPublishedDataSnapshotSafely(restored, 1L, "staged-pub"))
+                .isTrue();
+        assertThat(AbstractCatalog.hasPublishedDataSnapshotSafely(restored, 1L, "never-published"))
+                .isFalse();
+
+        // Simulate concurrent snapshot expiration deleting snapshot-3 (creating a gap before
+        // snapshot-2): scanning past the gap still finds "staged-pub" at snapshot-2, and for an
+        // unmatched user conservatively returns true rather than risking deletion of live files.
+        restored.snapshotManager().deleteSnapshot(3L);
+        restored.snapshotManager().invalidateCache();
+        assertThat(AbstractCatalog.hasPublishedDataSnapshotSafely(restored, 1L, "staged-pub"))
+                .isTrue();
+        assertThat(AbstractCatalog.hasPublishedDataSnapshotSafely(restored, 1L, "never-published"))
+                .isTrue();
     }
 
     private FileSystemSchemaManager createLegacyTable(Identifier identifier, boolean cacheEnabled)

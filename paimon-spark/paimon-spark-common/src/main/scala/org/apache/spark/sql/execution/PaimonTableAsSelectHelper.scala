@@ -18,26 +18,33 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.paimon.CoreOptions
+import org.apache.paimon.{CoreOptions, TableType}
 import org.apache.paimon.CoreOptions.TYPE
+import org.apache.paimon.catalog.StagedTableReplace
+import org.apache.paimon.fs.Path
 import org.apache.paimon.iceberg.IcebergOptions
 import org.apache.paimon.options.Options
-import org.apache.paimon.spark.{SparkCatalog, SparkGenericCatalog, SparkSource, SparkTable}
-import org.apache.paimon.spark.catalog.SparkBaseCatalog
-import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.spark.{PaimonScan, SparkCatalog, SparkGenericCatalog, SparkSource, SparkTable}
+import org.apache.paimon.spark.catalog.{SparkBaseCatalog, WithPaimonCatalog}
+import org.apache.paimon.table.{FileStoreTable, InnerTable}
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
-import org.apache.spark.sql.catalyst.catalog.CatalogUtils
-import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.catalyst.catalog.{CatalogUtils, HiveTableRelation}
+import org.apache.spark.sql.catalyst.expressions.{Literal, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, TableSpec}
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Identifier, TableCatalog}
-import org.apache.spark.sql.connector.expressions.Transform
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.connector.expressions.{IdentityTransform, Transform}
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.PartitionOverwriteMode
 import org.apache.spark.sql.internal.StaticSQLConf.WAREHOUSE_PATH
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
+
+import java.util.Locale
 
 import scala.collection.JavaConverters._
 
@@ -47,10 +54,7 @@ trait PaimonTableAsSelectHelper {
   def spark: SparkSession
 
   protected def makeQualifiedDBObjectPath(location: String): String = {
-    CatalogUtils.makeQualifiedDBObjectPath(
-      spark.sharedState.conf.get(WAREHOUSE_PATH),
-      location,
-      spark.sharedState.hadoopConf)
+    PaimonTableAsSelectHelper.makeQualifiedDBObjectPath(spark, location)
   }
 
   protected def qualifyTableSpec(
@@ -64,6 +68,13 @@ trait PaimonTableAsSelectHelper {
 }
 
 object PaimonTableAsSelectHelper {
+
+  def makeQualifiedDBObjectPath(spark: SparkSession, location: String): String = {
+    CatalogUtils.makeQualifiedDBObjectPath(
+      spark.sharedState.conf.get(WAREHOUSE_PATH),
+      location,
+      spark.sharedState.hadoopConf)
+  }
 
   private val tableOptionKeys: Set[String] =
     (CoreOptions.getOptions.asScala.map(_.key()) ++ IcebergOptions.getOptions.asScala.map(
@@ -104,8 +115,27 @@ object PaimonTableAsSelectHelper {
       }
     if (snapshotId == null) return query
 
-    query.transformDown {
-      case r: DataSourceV2Relation if r.catalog.contains(catalog) && r.identifier.contains(ident) =>
+    val caseSensitive: Option[Boolean] = catalog match {
+      case wp: WithPaimonCatalog => Some(wp.paimonCatalog().caseSensitive())
+      case _ => None
+    }
+    pinSnapshotInPlan(query, catalog, ident, caseSensitive, snapshotId.longValue())
+  }
+
+  private def pinSnapshotInPlan(
+      plan: LogicalPlan,
+      catalog: TableCatalog,
+      ident: Identifier,
+      caseSensitive: Option[Boolean],
+      snapshotId: Long): LogicalPlan = {
+    val withPinnedSubqueries = plan.transformAllExpressions {
+      case sub: SubqueryExpression =>
+        sub.withNewPlan(pinSnapshotInPlan(sub.plan, catalog, ident, caseSensitive, snapshotId))
+    }
+    withPinnedSubqueries.transformDown {
+      case r: DataSourceV2Relation
+          if r.catalog.contains(catalog) && r.identifier.exists(
+            sameIdentifier(caseSensitive, _, ident)) =>
         r.table match {
           case sparkTable: SparkTable
               if !TimeTravelUtil.hasTimeTravelOptions(
@@ -116,6 +146,22 @@ object PaimonTableAsSelectHelper {
             SparkShimLoader.shim.copyDataSourceV2Relation(r, SparkTable.of(pinnedTable), r.output)
           case _ => r
         }
+      case s: DataSourceV2ScanRelation
+          if s.relation.catalog.contains(catalog) && s.relation.identifier.exists(
+            sameIdentifier(caseSensitive, _, ident)) =>
+        s.scan match {
+          case paimonScan: PaimonScan
+              if !TimeTravelUtil.hasTimeTravelOptions(
+                Options.fromMap(paimonScan.table.options())) =>
+            val pinnedTable = paimonScan.table.copy(
+              java.util.Collections
+                .singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), snapshotId.toString))
+            SparkShimLoader.shim.createDataSourceV2ScanRelation(
+              s,
+              paimonScan.copy(table = pinnedTable.asInstanceOf[InnerTable]),
+              s.output)
+          case _ => s
+        }
     }
   }
 
@@ -123,18 +169,83 @@ object PaimonTableAsSelectHelper {
       catalog: TableCatalog,
       ident: Identifier,
       query: LogicalPlan): Unit = {
-    val referencesTarget = query.exists {
-      case r: DataSourceV2Relation =>
-        r.catalog.contains(catalog) && r.identifier.contains(ident)
-      case _ => false
-    }
-    if (referencesTarget) {
+    val caseSensitive = isTargetCatalogCaseSensitive(catalog, ident)
+    if (planReferencesTarget(query, catalog, ident, caseSensitive)) {
       throw new UnsupportedOperationException(
         s"Cannot replace table $ident because the replacement query reads from the same table " +
           "and the requested table definition requires a non-atomic drop-and-create. " +
           "Write the query result to a temporary table first, or keep the existing provider, " +
           "table type, and partitioning.")
     }
+  }
+
+  private def planReferencesTarget(
+      plan: LogicalPlan,
+      catalog: TableCatalog,
+      ident: Identifier,
+      caseSensitive: Option[Boolean]): Boolean = {
+    val isGenericCatalog = catalog.isInstanceOf[SparkGenericCatalog]
+    plan.find {
+      case r: DataSourceV2Relation =>
+        r.catalog.contains(catalog) && r.identifier.exists(sameIdentifier(caseSensitive, _, ident))
+      case s: DataSourceV2ScanRelation =>
+        s.relation.catalog.contains(catalog) && s.relation.identifier.exists(
+          sameIdentifier(caseSensitive, _, ident))
+      case lr: LogicalRelation if isGenericCatalog =>
+        lr.catalogTable.exists(ct => sameV1TableIdentifier(ct.identifier, ident))
+      case hr: HiveTableRelation if isGenericCatalog =>
+        sameV1TableIdentifier(hr.tableMeta.identifier, ident)
+      case other =>
+        other.expressions.exists(_.find {
+          case sub: SubqueryExpression =>
+            planReferencesTarget(sub.plan, catalog, ident, caseSensitive)
+          case _ => false
+        }.isDefined)
+    }.isDefined
+  }
+
+  private def isTargetCatalogCaseSensitive(
+      catalog: TableCatalog,
+      ident: Identifier): Option[Boolean] = {
+    catalog match {
+      case generic: SparkGenericCatalog =>
+        try {
+          if (generic.loadTable(ident).isInstanceOf[SparkTable]) {
+            Some(generic.paimonCatalog().caseSensitive())
+          } else {
+            None
+          }
+        } catch {
+          case _: Exception => None
+        }
+      case wp: WithPaimonCatalog =>
+        Some(wp.paimonCatalog().caseSensitive())
+      case _ =>
+        None
+    }
+  }
+
+  private def sameIdentifier(
+      caseSensitive: Option[Boolean],
+      left: Identifier,
+      right: Identifier): Boolean = {
+    if (left.namespace().length != right.namespace().length) {
+      return false
+    }
+    def samePart(a: String, b: String): Boolean = caseSensitive match {
+      case Some(true) => a == b
+      case Some(false) => a.toLowerCase(Locale.ROOT) == b.toLowerCase(Locale.ROOT)
+      case None => SQLConf.get.resolver(a, b)
+    }
+    samePart(left.name(), right.name()) &&
+    left.namespace().indices.forall(i => samePart(left.namespace()(i), right.namespace()(i)))
+  }
+
+  private def sameV1TableIdentifier(v1Ident: TableIdentifier, v2Ident: Identifier): Boolean = {
+    val resolver = SQLConf.get.resolver
+    v2Ident.namespace().length == 1 &&
+    v1Ident.database.exists(db => resolver(db, v2Ident.namespace()(0))) &&
+    resolver(v1Ident.table, v2Ident.name())
   }
 
   /**
@@ -172,26 +283,147 @@ object PaimonTableAsSelectHelper {
     case _ => false
   }
 
-  def canAtomicReplace(
+  // Keep TableSpec out of this signature so Spark 3.2 shims can call it directly.
+  def canStageReplace(
       catalog: SparkBaseCatalog,
       ident: Identifier,
-      tableSpec: TableSpec,
+      targetProviderOpt: Option[String],
+      targetProps: Map[String, String],
+      targetLocationOpt: Option[String],
       parts: Seq[Transform]): Boolean = {
+    canStageReplace(
+      SparkSession.active,
+      catalog,
+      ident,
+      targetProviderOpt,
+      targetProps,
+      targetLocationOpt,
+      parts,
+      Seq.empty)
+  }
+
+  def canStageReplace(
+      spark: SparkSession,
+      catalog: SparkBaseCatalog,
+      ident: Identifier,
+      targetProviderOpt: Option[String],
+      targetProps: Map[String, String],
+      targetLocationOpt: Option[String],
+      parts: Seq[Transform],
+      targetFieldNames: Seq[String] = Seq.empty): Boolean = {
+    if (!catalog.paimonCatalog().supportsStagedReplace()) {
+      return false
+    }
     try {
       val existing = catalog.loadTable(ident)
       if (!existing.isInstanceOf[SparkTable]) return false
+      val existingSparkTable = existing.asInstanceOf[SparkTable]
+      if (!existingSparkTable.getTable.isInstanceOf[FileStoreTable]) return false
+      val existingStoreTable = existingSparkTable.getTable.asInstanceOf[FileStoreTable]
+      if (existingStoreTable.coreOptions().branch() != CoreOptions.BRANCH.defaultValue()) {
+        return false
+      }
       val existingProvider =
         Option(existing.properties().get(TableCatalog.PROP_PROVIDER)).getOrElse(SparkSource.NAME)
-      val targetProvider = tableSpec.provider.getOrElse(SparkSource.NAME)
+      val targetProvider = targetProviderOpt.getOrElse(SparkSource.NAME)
+      if (!SparkBaseCatalog.usePaimon(targetProvider)) return false
       if (!existingProvider.equalsIgnoreCase(targetProvider)) return false
       val existingType = Options.fromMap(existing.properties()).get(TYPE)
-      val targetType = Options.fromMap(tableSpec.properties.asJava).get(TYPE)
-      if (existingType != targetType) return false
-      val existingParts = existing.partitioning().toSeq
-      existingParts.size == parts.size &&
-      existingParts.zip(parts).forall { case (a, b) => a.toString == b.toString }
+      val targetType = Options.fromMap(targetProps.asJava).get(TYPE)
+      if (existingType != targetType || targetType != TableType.TABLE) return false
+      if (catalog.paimonCatalog().supportsCustomTablePath()) {
+        // Match SparkCatalog.toInitialSchema precedence: SQL LOCATION / PROP_LOCATION overrides
+        // TBLPROPERTIES('path'=...).
+        val effectiveLocationOpt = targetLocationOpt
+          .orElse(targetProps.get(TableCatalog.PROP_LOCATION))
+          .orElse(targetProps.get(CoreOptions.PATH.key()))
+        if (
+          effectiveLocationOpt.exists {
+            loc =>
+              val qualifiedLoc =
+                if (new org.apache.hadoop.fs.Path(loc).isAbsolute) loc
+                else makeQualifiedDBObjectPath(spark, loc)
+              !StagedTableReplace.isSameLocation(
+                existingStoreTable.location(),
+                new Path(qualifiedLoc))
+          }
+        ) {
+          return false
+        }
+      }
+      val resolver = spark.sessionState.conf.resolver
+      val existingPartKeys = existingStoreTable.partitionKeys().asScala.toSeq
+
+      def matchesExistingPartitionKeys(rawPartCols: Seq[String]): Boolean = {
+        if (targetFieldNames.nonEmpty) {
+          val resolved = rawPartCols.map {
+            partCol =>
+              val matches = targetFieldNames.filter(f => resolver(f, partCol))
+              if (matches.size != 1) {
+                // Invalid or ambiguous partition column: return true so stageReplace fails fast
+                // during schema validation before running the query.
+                return true
+              }
+              matches.head
+          }
+          existingPartKeys == resolved
+        } else {
+          existingPartKeys.size == rawPartCols.size &&
+          existingPartKeys.zip(rawPartCols).forall { case (a, b) => resolver(a, b) }
+        }
+      }
+
+      targetProps.get(CoreOptions.PARTITION.key()) match {
+        case Some(partProp) if parts.isEmpty =>
+          val propParts = partProp.split(",").map(_.trim).filter(_.nonEmpty).toSeq
+          matchesExistingPartitionKeys(propParts)
+        case Some(_) =>
+          // Both PARTITIONED BY and TBLPROPERTIES('partition'=...) were specified; let Schema
+          // validation fail deterministically during stageReplace before query execution.
+          true
+        case None =>
+          val identityColsOpt: Option[Seq[String]] =
+            if (
+              parts.forall {
+                case t: IdentityTransform => t.ref.fieldNames().length == 1
+                case _ => false
+              }
+            ) {
+              Some(parts.map(_.asInstanceOf[IdentityTransform].ref.fieldNames()(0)))
+            } else {
+              None
+            }
+          identityColsOpt match {
+            case Some(rawPartCols) => matchesExistingPartitionKeys(rawPartCols)
+            case None =>
+              // Non-identity partition transform: let SparkCatalog.convertPartitionTransforms fail
+              // fast during stageReplace before running the query.
+              true
+          }
+      }
     } catch {
       case _: NoSuchTableException => true
     }
+  }
+
+  def canAtomicReplace(
+      spark: SparkSession,
+      catalog: SparkBaseCatalog,
+      ident: Identifier,
+      tableSpec: TableSpec,
+      parts: Seq[Transform],
+      targetFieldNames: Seq[String] = Seq.empty): Boolean = {
+    // SQL `OPTIONS (...)` populates `tableSpec.options`, which Spark's
+    // `CatalogV2Util.convertTableProperties` merges over `tableSpec.properties` before calling
+    // `SparkCatalog.stageReplace`.
+    canStageReplace(
+      spark,
+      catalog,
+      ident,
+      tableSpec.provider,
+      tableSpec.properties ++ tableSpec.options,
+      tableSpec.location,
+      parts,
+      targetFieldNames)
   }
 }

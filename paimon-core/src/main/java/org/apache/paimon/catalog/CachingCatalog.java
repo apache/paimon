@@ -274,6 +274,33 @@ public class CachingCatalog extends DelegateCatalog {
     }
 
     @Override
+    public Optional<StagedTableReplace> prepareStagedReplace(
+            Identifier identifier, Schema newSchema) throws TableNotExistException {
+        invalidateTable(identifier);
+        return super.prepareStagedReplace(identifier, newSchema);
+    }
+
+    @Override
+    public void commitStagedReplace(Identifier identifier, StagedTableReplace staged)
+            throws TableNotExistException {
+        commitStagedReplace(identifier, staged, null);
+    }
+
+    @Override
+    public void commitStagedReplace(
+            Identifier identifier,
+            StagedTableReplace staged,
+            @Nullable StagedDataPublisher dataPublisher)
+            throws TableNotExistException {
+        invalidateTable(identifier);
+        try {
+            super.commitStagedReplace(identifier, staged, dataPublisher);
+        } finally {
+            invalidateTable(identifier);
+        }
+    }
+
+    @Override
     public Table getTable(Identifier identifier) throws TableNotExistException {
         // For system table, do not cache it directly. Instead, cache the origin table and then wrap
         // it to generate the system table.
@@ -426,14 +453,29 @@ public class CachingCatalog extends DelegateCatalog {
         if (partitionCache != null) {
             partitionCache.invalidate(identifier);
         }
-        // clear all branches of this table
+        // clear all branches (and case-insensitive identifier variants) of this table
         for (Identifier i : tableCache.asMap().keySet()) {
-            if (identifier.getTableName().equals(i.getTableName())
-                    && identifier.getDatabaseName().equals(i.getDatabaseName())) {
+            if (sameTable(identifier, i)) {
                 tableCache.invalidate(i);
             }
         }
+        if (partitionCache != null) {
+            for (Identifier i : partitionCache.asMap().keySet()) {
+                if (sameTable(identifier, i)) {
+                    partitionCache.invalidate(i);
+                }
+            }
+        }
         super.invalidateTable(identifier);
+    }
+
+    private boolean sameTable(Identifier a, Identifier b) {
+        if (caseSensitive()) {
+            return a.getTableName().equals(b.getTableName())
+                    && a.getDatabaseName().equals(b.getDatabaseName());
+        }
+        return a.getTableName().equalsIgnoreCase(b.getTableName())
+                && a.getDatabaseName().equalsIgnoreCase(b.getDatabaseName());
     }
 
     // ================================== Cache Public API

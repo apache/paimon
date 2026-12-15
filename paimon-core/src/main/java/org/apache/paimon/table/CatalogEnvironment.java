@@ -303,6 +303,60 @@ public class CatalogEnvironment implements Serializable {
                 supportsPartitionModification);
     }
 
+    public CatalogEnvironment withHeldLock(Lock heldLock) {
+        Lock borrowedLock =
+                new Lock() {
+                    @Override
+                    public AutoCloseable acquire() {
+                        heldLock.ensureValid();
+                        return () -> {};
+                    }
+
+                    @Override
+                    public void ensureValid() {
+                        heldLock.ensureValid();
+                    }
+
+                    @Override
+                    public void close() {}
+                };
+        return new CatalogEnvironment(
+                identifier,
+                uuid,
+                catalogLoader,
+                lockFactory,
+                lockContext,
+                catalogContext,
+                supportsVersionManagement,
+                supportsPartitionModification) {
+            @Override
+            public SnapshotCommit snapshotCommit(
+                    SnapshotManager snapshotManager,
+                    CoreOptions options,
+                    @Nullable String commitUser) {
+                if (catalogLoader != null) {
+                    Catalog catalog = catalogLoader.load();
+                    try {
+                        if (supportsVersionManagement) {
+                            return new CatalogSnapshotCommit(
+                                    catalog, identifier, uuid, borrowedLock);
+                        }
+                        return new RenamingSnapshotCommit(snapshotManager, borrowedLock) {
+                            @Override
+                            protected void closeImpl() throws Exception {
+                                catalog.close();
+                            }
+                        };
+                    } catch (RuntimeException e) {
+                        IOUtils.closeQuietly(catalog);
+                        throw e;
+                    }
+                }
+                return new RenamingSnapshotCommit(snapshotManager, borrowedLock);
+            }
+        };
+    }
+
     public TableQueryAuth tableQueryAuth(CoreOptions options) {
         if (!options.queryAuthEnabled() || catalogLoader == null) {
             return select -> null;

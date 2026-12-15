@@ -423,6 +423,14 @@ public class CoreOptions implements Serializable {
                     .defaultValue("changelog-")
                     .withDescription("Specify the file name prefix of changelog files.");
 
+    @ExcludeFromDocumentation
+    public static final ConfigOption<String> PATH_FACTORY_UUID_PREFIX =
+            key("file.path-factory.uuid-prefix")
+                    .stringType()
+                    .defaultValue("")
+                    .withDescription(
+                            "Internal prefix prepended to FileStorePathFactory UUIDs for staged writes.");
+
     public static final ConfigOption<String> CHANGELOG_FILE_FORMAT =
             key("changelog-file.format")
                     .stringType()
@@ -3556,6 +3564,10 @@ public class CoreOptions implements Serializable {
 
     public String changelogFilePrefix() {
         return options.get(CHANGELOG_FILE_PREFIX);
+    }
+
+    public String pathFactoryUuidPrefix() {
+        return options.get(PATH_FACTORY_UUID_PREFIX);
     }
 
     @Nullable

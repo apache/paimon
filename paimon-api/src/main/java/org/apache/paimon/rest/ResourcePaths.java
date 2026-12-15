@@ -207,6 +207,28 @@ public class ResourcePaths {
                 "replace");
     }
 
+    public String stagedReplaceTable(String databaseName, String objectName) {
+        return SLASH.join(
+                V1,
+                prefix,
+                DATABASES,
+                encodeString(databaseName),
+                TABLES,
+                encodeString(objectName),
+                "staged-replace");
+    }
+
+    public String rollbackStagedReplaceTable(String databaseName, String objectName) {
+        return SLASH.join(
+                V1,
+                prefix,
+                DATABASES,
+                encodeString(databaseName),
+                TABLES,
+                encodeString(objectName),
+                "staged-replace-rollback");
+    }
+
     public String commitTable(String databaseName, String objectName) {
         return SLASH.join(
                 V1,

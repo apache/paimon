@@ -983,4 +983,101 @@ class CachingCatalogTest extends CatalogTestBase {
                     .isSameAs(caching.manifestSidecarCache);
         }
     }
+
+    @Test
+    public void testStagedReplaceInvalidatesCaseInsensitiveCachedIdentifiers() throws Exception {
+        Catalog caseInsensitiveWrapped =
+                new DelegateCatalog(catalog) {
+                    private Identifier normalize(Identifier id) {
+                        return new Identifier(
+                                id.getDatabaseName().toLowerCase(java.util.Locale.ROOT),
+                                id.getTableName().toLowerCase(java.util.Locale.ROOT),
+                                id.getBranchName(),
+                                id.getSystemTableName());
+                    }
+
+                    @Override
+                    public boolean caseSensitive() {
+                        return false;
+                    }
+
+                    @Override
+                    public Table getTable(Identifier identifier) throws TableNotExistException {
+                        return super.getTable(normalize(identifier));
+                    }
+
+                    @Override
+                    public void createTable(
+                            Identifier identifier, Schema schema, boolean ignoreIfExists)
+                            throws TableAlreadyExistException, DatabaseNotExistException {
+                        super.createTable(normalize(identifier), schema, ignoreIfExists);
+                    }
+
+                    @Override
+                    public java.util.Optional<StagedTableReplace> prepareStagedReplace(
+                            Identifier identifier, Schema newSchema) throws TableNotExistException {
+                        return super.prepareStagedReplace(normalize(identifier), newSchema);
+                    }
+
+                    @Override
+                    public void commitStagedReplace(
+                            Identifier identifier,
+                            StagedTableReplace staged,
+                            Catalog.StagedDataPublisher dataPublisher)
+                            throws TableNotExistException {
+                        super.commitStagedReplace(normalize(identifier), staged, dataPublisher);
+                    }
+
+                    @Override
+                    public void invalidateTable(Identifier identifier) {
+                        super.invalidateTable(normalize(identifier));
+                    }
+
+                    @Override
+                    public CatalogLoader catalogLoader() {
+                        return catalog.catalogLoader();
+                    }
+                };
+
+        Options options = new Options();
+        options.set(CACHE_MANIFEST_SOFT_VALUES, false);
+        CachingCatalog caching = new CachingCatalog(caseInsensitiveWrapped, options);
+
+        Identifier lowerIdent = Identifier.create("db", "ci_tbl");
+        Identifier mixedDbIdent = Identifier.create("DB", "ci_tbl");
+        Identifier mixedTblIdent = Identifier.create("db", "CI_TBL");
+        caching.createTable(lowerIdent, DEFAULT_TABLE_SCHEMA, false);
+
+        Table cachedLower = caching.getTable(lowerIdent);
+        Table cachedMixedDb = caching.getTable(mixedDbIdent);
+        assertThat(cachedLower.rowType().getFieldNames()).containsExactly("pk", "col1", "col2");
+        assertThat(cachedMixedDb.rowType().getFieldNames()).containsExactly("pk", "col1", "col2");
+        assertThat(caching.tableCache().asMap()).containsKeys(lowerIdent, mixedDbIdent);
+
+        Schema replacedSchema =
+                new Schema(
+                        Lists.newArrayList(
+                                new DataField(0, "pk", DataTypes.INT().notNull()),
+                                new DataField(1, "col1", DataTypes.STRING()),
+                                new DataField(2, "col2", DataTypes.STRING()),
+                                new DataField(3, "col3", DataTypes.STRING())),
+                        DEFAULT_TABLE_SCHEMA.partitionKeys(),
+                        DEFAULT_TABLE_SCHEMA.primaryKeys(),
+                        new HashMap<>(DEFAULT_TABLE_SCHEMA.options()),
+                        "replaced");
+        StagedTableReplace staged =
+                caching.prepareStagedReplace(mixedTblIdent, replacedSchema)
+                        .orElseThrow(AssertionError::new);
+        assertThat(caching.tableCache().asMap())
+                .doesNotContainKeys(lowerIdent, mixedDbIdent, mixedTblIdent);
+
+        // Re-populate lowercase cache entry during staging, then commit under mixed-case identifier
+        caching.getTable(lowerIdent);
+        assertThat(caching.tableCache().asMap()).containsKey(lowerIdent);
+        caching.commitStagedReplace(mixedTblIdent, staged);
+        assertThat(caching.tableCache().asMap())
+                .doesNotContainKeys(lowerIdent, mixedDbIdent, mixedTblIdent);
+        assertThat(caching.getTable(lowerIdent).rowType().getFieldNames())
+                .containsExactly("pk", "col1", "col2", "col3");
+    }
 }
