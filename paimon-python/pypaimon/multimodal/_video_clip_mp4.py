@@ -152,9 +152,9 @@ def _build(v, d, n, width, height):
     size_table = _child(stbl, b"stsz")
     fixed = _uint(size_table, 4)
     sample_sizes = (
-        np.broadcast_to(np.array(fixed, dtype=">u4"), (hi,))
+        np.broadcast_to(np.array(fixed, dtype=">u4"), (len(pts),))
         if fixed
-        else np.frombuffer(size_table, dtype=">u4", count=hi, offset=12)
+        else np.frombuffer(size_table, dtype=">u4", count=len(pts), offset=12)
     )
     sizes = sample_sizes[lo:hi]
     _require(np.all(np.diff(offsets[lo:hi]) == sizes[:-1]), "non_contiguous_samples")
@@ -162,7 +162,7 @@ def _build(v, d, n, width, height):
     length = int(sizes.sum())
     _require(0 < length < 2**32 - 8 and 0 <= start < start + length <= d.length, "bad_byte_extent")
 
-    check_samples(v, entry, offsets[:hi], sample_sizes, lo, keys[:, 0])
+    check_samples(v, entry, offsets, sample_sizes, lo, keys[:, 0], stop=hi)
 
     # Rebase the track to PTS=0, retaining B-frame display order via ctts and elst.
     presentation = np.argsort(chosen)

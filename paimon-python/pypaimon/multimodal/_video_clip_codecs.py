@@ -21,12 +21,15 @@ import io
 import re
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
+
 from pypaimon.common.file_io import _coalesce_ranges
 from pypaimon.multimodal.mp4 import _child
 
 _HEADER_BATCH = 128
 _MP4V_PREFIX = 32
 _AV1_PREFIX = 64
+_AV1_MAX_SEQUENCE = 4096
 _GAP_BUDGET_PER_HEADER = 2048
 
 
@@ -122,7 +125,7 @@ def _bit_reader(data, error):
 def _check_av1_sequence(prefix):
     # AV1 section 5.5.1. The key frame may belong to the base layer even
     # when the sequence header advertises other temporal or spatial layers.
-    read = _bit_reader(prefix, "invalid_av1_sequence")
+    read = _bit_reader(prefix[:25], "invalid_av1_sequence")
     read(4)  # seq_profile, still_picture
     _require(not read(1), "unsupported_av1_reduced_header")
     if read(1):  # timing_info_present_flag
@@ -142,37 +145,40 @@ def _check_av1_sequence(prefix):
 
 
 def _av1_obus(view, offset, size, initial=b""):
-    """Yield OBU types and bounded payload prefixes without reading entire frames."""
+    """Yield sequence headers and the first payload byte of frame OBUs."""
     end = offset + size
     base, window = offset, initial
+
+    def prefix(n, lookahead=0):
+        nonlocal base, window
+        _require(n <= end - offset, "invalid_av1_size")
+        start = offset - base
+        buf = window[start:start + n]
+        if len(buf) < n:
+            # Read ahead only when a required field is missing.
+            need = min(max(lookahead, n), end - offset)
+            window = bytes(buf) + _read_at(view, offset + len(buf), need - len(buf))
+            base = offset
+            buf = window[:n]
+        return buf
+
     for _ in range(64):
         if offset == end:
             return
-        # Up to 10 bytes of framing. Only a sequence header needs 25 payload
-        # bytes through operating_point_idc. A frame needs just the first byte.
-        start = offset - base
-        limit = 35
-        if start < len(window) and ((window[start] >> 3) & 15) != 1:
-            limit = 11
-        need = min(limit, end - offset)
-        buf = window[start:start + need]
-        if len(buf) < need:
-            # Reuse the bytes already fetched for the previous OBU. Skip
-            # large payloads and only fetch the missing header bytes.
-            buf = bytes(buf) + _read_at(view, offset + len(buf), need - len(buf))
-            base, window = offset, buf
-        tag = buf[0]
+        # Allow up to 10 bytes of framing plus 25 through operating_point_idc
+        # for a sequence header, or one payload byte for a frame.
+        tag = prefix(1, 35)[0]
         _require(not (tag & 0x81), "invalid_av1_obu")
         kind = (tag >> 3) & 15
+        lookahead = 35 if kind == 1 else 11
         pos = 1
         if tag & 4:
-            _require(len(buf) > 1 and buf[1] == 0, "unsupported_av1_layer")
+            _require(prefix(2, lookahead)[1] == 0, "unsupported_av1_layer")
             pos += 1
         if tag & 2:
             length = 0
             for shift in range(0, 56, 7):
-                _require(pos < len(buf), "invalid_av1_size")
-                b = buf[pos]
+                b = prefix(pos + 1, lookahead)[pos]
                 pos += 1
                 length |= (b & 127) << shift
                 if (b & 128) == 0:
@@ -182,28 +188,43 @@ def _av1_obus(view, offset, size, initial=b""):
         else:
             # Only the final OBU can omit its size.
             length = end - offset - pos
+        _require(pos + length <= end - offset, "invalid_av1_size")
+        if kind == 1:
+            # Compare repeated sequence headers in full, including bytes after
+            # the operating point. Never trust an unbounded declared size.
+            _require(length <= _AV1_MAX_SEQUENCE, "invalid_av1_sequence")
+            yield kind, prefix(pos + length)[pos:]
+        elif kind in (3, 6):
+            yield kind, prefix(pos + min(1, length))[pos:]
+        else:
+            yield kind, b""
         offset += pos + length
-        _require(offset <= end, "invalid_av1_size")
-        yield kind, buf[pos:pos + length]
     _require(offset == end, "too_many_av1_obus")
 
 
-def _check_av1_start(view, offset, size, initial=b""):
-    """AV1 ISOBMFF section 2.4 requires an in-band sequence header and a shown key frame."""
-    sequence = False
-    for kind, prefix in _av1_obus(view, offset, size, initial):
+def _check_av1_start(view, offset, size, initial=b"", *, sync=True, single_frame=False):
+    """Validate random access and, for a partial GOP, exclude hidden frames."""
+    sequence = None
+    shown = False
+    for kind, payload in _av1_obus(view, offset, size, initial):
         if kind == 1:  # OBU_SEQUENCE_HEADER
-            _require(not sequence, "invalid_av1_sequence")
-            _check_av1_sequence(prefix)
-            sequence = True
+            _check_av1_sequence(payload)
+            _require(sequence is None or sequence == payload, "invalid_av1_sequence")
+            sequence = payload
         elif kind in (3, 6):  # OBU_FRAME_HEADER or OBU_FRAME
-            _require(sequence, "missing_av1_sequence")
-            # show_existing_frame=0, frame_type=KEY_FRAME (00), show_frame=1.
-            _require(prefix and prefix[0] & 0xF0 == 0x10, "not_av1_keyframe")
-            return
+            _require(not shown, "unsafe_av1_end")
+            if sync:
+                _require(sequence is not None, "missing_av1_sequence")
+                # show_existing_frame=0, frame_type=KEY_FRAME (00), show_frame=1.
+                _require(payload and payload[0] & 0xF0 == 0x10, "not_av1_keyframe")
+            if not single_frame:
+                return
+            # Require show_existing_frame=0 and show_frame=1 for every picture.
+            _require(payload and payload[0] & 0x90 == 0x10, "unsafe_av1_end")
+            shown = True
         else:
-            _require(kind in (2, 5, 15), "invalid_av1_obu")
-    raise VideoClipError("no_av1_frame")
+            _require(kind in (2, 5, 15) or (kind == 4 and shown), "invalid_av1_obu")
+    _require(shown, "no_av1_frame")
 
 
 def _descriptor_body(data, tag):
@@ -290,8 +311,10 @@ def _check_idr(view, entry, offset, size):
     raise VideoClipError("no_idr")
 
 
-def check_samples(view, entry, offsets, sizes, first, sync_indices):
-    """Validate a cut from first through the end of the supplied sample tables."""
+def check_samples(view, entry, offsets, sizes, first, sync_indices, *, stop=None):
+    """Validate a cut from first to stop (exclusive) within the sample tables."""
+    if stop is None:
+        stop = len(sizes)
     codec = bytes(entry[4:8])
     if codec == b"mp4v":
         # An uncoded VOP occupies a sample but produces no decoded frame.
@@ -301,20 +324,32 @@ def check_samples(view, entry, offsets, sizes, first, sync_indices):
         def check_vop(i, window):
             _check_mp4v_sample(bytes(window[:_MP4V_PREFIX]), resolution, require_intra=i in (0, first))
 
-        _check_headers(view, range(len(sizes)), offsets, sizes, _MP4V_PREFIX, check_vop)
+        _check_headers(view, range(stop), offsets, sizes, _MP4V_PREFIX, check_vop)
     elif codec == b"av01":
         config = _child(entry[86:], b"av1C")
         _require(len(config) >= 4 and config[0] == 0x81, "invalid_av1_config")
         if len(config) > 4:
-            for kind, prefix in _av1_obus(io.BytesIO(config[4:]), 0, len(config) - 4):
+            obus = _av1_obus(io.BytesIO(config[4:]), 0, len(config) - 4)
+            for index, (kind, payload) in enumerate(obus):
                 if kind == 1:
-                    _check_av1_sequence(prefix)
+                    _require(index == 0, "invalid_av1_config")
+                    _check_av1_sequence(payload)
+
+        # A shown key frame resets all references. Verify the next sync
+        # sample when it supplies the end boundary, without copying it.
+        selected = sync_indices[(first <= sync_indices) & (sync_indices <= stop)]
+        _require(len(selected) and selected[0] == first, "not_keyframe")
+        last_sync = int(selected[-1])
+        partial = last_sync < stop < len(sizes)
+        if partial:
+            # A sample can carry pictures displayed much later. Check every
+            # sample in the unfinished GOP, including its first sync sample.
+            selected = np.concatenate((selected, np.arange(last_sync + 1, stop)))
 
         def check_sequence(i, prefix):
-            _check_av1_start(view, int(offsets[i]), int(sizes[i]), prefix)
+            _check_av1_start(view, int(offsets[i]), int(sizes[i]), prefix,
+                             sync=i <= last_sync, single_frame=partial and i >= last_sync)
 
-        # A clip can contain several coded video sequences.
-        selected = sync_indices[(first <= sync_indices) & (sync_indices < len(sizes))]
         _check_headers(view, selected, offsets, sizes, _AV1_PREFIX, check_sequence)
     else:
         _check_idr(view, entry, int(offsets[first]), int(sizes[first]))
