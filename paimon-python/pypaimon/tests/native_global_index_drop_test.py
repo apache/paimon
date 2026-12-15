@@ -102,6 +102,29 @@ def test_prepare_and_dry_run_preserve_files_until_explicit_commit(rest_catalog, 
     assert table.snapshot_manager().get_latest_snapshot().id == before + 1
 
 
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('kind', ['btree', 'bitmap'])
+@pytest.mark.parametrize('native_write', [pytest.param(None, marks=native_drop, id='default'), 'false'])
+def test_constant_partition_filters_on_build_and_drop(rest_catalog, kind, native_write):
+    catalog, _ = rest_catalog
+    table = indexes._create(catalog, partitioned=True).copy({'write.native.enabled': native_write})
+    indexes._append(table, indexes.ROWS)
+    pb = table.new_read_builder().new_predicate_builder()
+    before = table.snapshot_manager().get_latest_snapshot().id
+
+    assert table.create_global_index('name', index_type=kind, partition_filter=pb.always_false()) == 0
+    assert table.snapshot_manager().get_latest_snapshot().id == before
+    assert table.create_global_index('name', index_type=kind, partition_filter=pb.always_true()) == 3
+    built = table.snapshot_manager().get_latest_snapshot().id
+
+    assert table.drop_global_index('name', index_type=kind, partition_filter=pb.always_true(), dry_run=True) == 3
+    assert table.drop_global_index('name', index_type=kind, partition_filter=pb.always_false(), dry_run=True) == 0
+    assert table.drop_global_index('name', index_type=kind, partition_filter=pb.always_false()) == 0
+    assert table.snapshot_manager().get_latest_snapshot().id == built
+    assert table.drop_global_index('name', index_type=kind, partition_filter=pb.always_true()) == 3
+    assert indexes._files(table) == []
+
+
 @pytest.mark.native_plan
 @native_drop
 def test_native_drop_binding_conjunction_and_execute_dry_run(rest_catalog):

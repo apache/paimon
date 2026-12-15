@@ -44,6 +44,7 @@ import org.apache.paimon.index.vector.CentroidRouter;
 import org.apache.paimon.index.vector.VectorIndexReader;
 import org.apache.paimon.index.vector.VectorIndexTrainer;
 import org.apache.paimon.index.vector.VectorIndexTraining;
+import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -67,6 +68,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -83,11 +85,15 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.apache.paimon.predicate.VectorDistanceRange.atMost;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -265,6 +271,24 @@ class CentroidVectorGlobalIndexTest {
     }
 
     @Test
+    void testRangeFallbackRequiresNoPublishedHits() throws IOException {
+        AtomicInteger chunks = new AtomicInteger();
+        BatchVectorRangeSearch.Consumer count = (query, ids, scores) -> chunks.incrementAndGet();
+        NativeCentroidRoutedIndexReader.RangeDelivery noHits =
+                new NativeCentroidRoutedIndexReader.RangeDelivery(count);
+        assertThat(noHits.unsupportedShard()).isFalse();
+        assertThat(chunks.get()).isZero();
+
+        NativeCentroidRoutedIndexReader.RangeDelivery published =
+                new NativeCentroidRoutedIndexReader.RangeDelivery(count);
+        published.accept(0, new long[] {1}, new float[] {1F});
+        assertThatThrownBy(published::unsupportedShard)
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("after results were emitted");
+        assertThat(chunks.get()).isOne();
+    }
+
+    @Test
     void reusesTheRowIdFilterAcrossCentroidsInTheSameBatch() throws Exception {
         FileIO io = new LocalFileIO();
         Path directory = new Path(temp.toString());
@@ -331,6 +355,149 @@ class CentroidVectorGlobalIndexTest {
             assertThat(found.get(1).get().results()).containsExactly(BASE + 1);
             assertThat(clips.get()).isEqualTo(1);
             assertThat(serializations.get()).isEqualTo(1);
+
+            clips.set(0);
+            serializations.set(0);
+            List<RoaringNavigableMap64> rangeHits =
+                    Arrays.asList(new RoaringNavigableMap64(), new RoaringNavigableMap64());
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            vectors,
+                                            atMost(1.0),
+                                            Collections.singletonMap("centroid.nprobe", "2"),
+                                            include),
+                                    (queryIndex, ids, scores) -> {
+                                        for (long id : ids) {
+                                            rangeHits.get(queryIndex).add(id);
+                                        }
+                                    }))
+                    .isTrue();
+            assertThat(rangeHits.get(0)).containsExactly(BASE);
+            assertThat(rangeHits.get(1)).containsExactly(BASE + 1);
+            assertThat(clips.get()).isEqualTo(1);
+            assertThat(serializations.get()).isEqualTo(1);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void rangeSearchMergesAppendedCentroidShardBatches() throws Exception {
+        FileIO io = new LocalFileIO();
+        Path directory = new Path(temp.toString());
+        GlobalIndexFileWriter files = fileWriter(io, directory);
+        Map<String, String> options = new HashMap<>();
+        options.put("dimension", "2");
+        options.put("index.type", "ivf_flat");
+        options.put("metric", "l2");
+        options.put("centroid.nlist", "2");
+        options.put("nlist", "1");
+        NativeCentroidVectorGlobalIndexer indexer =
+                new NativeCentroidVectorGlobalIndexer(
+                        new ArrayType(new FloatType()), options, "ivf-flat", 1);
+        List<GlobalIndexIOMeta> metas = new ArrayList<>();
+        float[][] centers = {{0, 0}, {100, 0}};
+        GlobalIndexIOMeta secondBatchNearShard;
+        try (VectorTrainingModel model =
+                indexer.trainGlobalModel(
+                        2,
+                        Collections.singletonList(new TrainingBatch(new float[] {0, 0, 100, 0}, 2))
+                                .iterator())) {
+            ResultEntry routing =
+                    indexer.writeRoutingModel(
+                            files, files.newFilePath("router"), model.serialize());
+            metas.add(toIOMeta(io, directory, CentroidIndexMeta.router(routing, model.nlist())));
+            int nearCentroid = model.assignCentroid(centers[0]);
+            int farCentroid = model.assignCentroid(centers[1]);
+            assertThat(nearCentroid).isNotEqualTo(farCentroid);
+
+            // Batch 1 at offset 0 (size 2): local row 0 -> near, local row 1 -> far.
+            GlobalIndexSingleColumnWriter near = indexer.createCentroidWriter(files);
+            GlobalIndexSingleColumnWriter far = indexer.createCentroidWriter(files);
+            try (Closeable closeNear = (Closeable) near;
+                    Closeable closeFar = (Closeable) far) {
+                near.write(new float[] {0.5f, 0}, 0);
+                far.write(new float[] {100, 0}, 1);
+                metas.add(
+                        toIOMeta(
+                                io,
+                                directory,
+                                CentroidIndexMeta.shard(near.finish().get(0), nearCentroid, 0, 2)));
+                metas.add(
+                        toIOMeta(
+                                io,
+                                directory,
+                                CentroidIndexMeta.shard(far.finish().get(0), farCentroid, 0, 2)));
+            }
+
+            // Appended batch 2 at offset 2 (size 3): local row 1 -> global relative row 3.
+            GlobalIndexSingleColumnWriter nearAppended = indexer.createCentroidWriter(files);
+            try (Closeable closeAppended = (Closeable) nearAppended) {
+                nearAppended.write(new float[] {0.25f, 0}, 1);
+                secondBatchNearShard =
+                        toIOMeta(
+                                io,
+                                directory,
+                                CentroidIndexMeta.shard(
+                                        nearAppended.finish().get(0), nearCentroid, 2, 3));
+                metas.add(secondBatchNearShard);
+            }
+        }
+
+        List<Path> opened = new ArrayList<>();
+        GlobalIndexFileReader trackingReader =
+                file -> {
+                    opened.add(file.filePath());
+                    return io.newInputStream(file.filePath());
+                };
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (GlobalIndexReader reader =
+                new OffsetGlobalIndexReader(
+                        indexer.createReader(trackingReader, metas, 5, null, executor),
+                        BASE,
+                        BASE + 4)) {
+            for (Map<String, String> searchOptions :
+                    Arrays.asList(
+                            Collections.<String, String>emptyMap(),
+                            Collections.singletonMap("centroid.nprobe", "1"))) {
+                RoaringNavigableMap64 matched = new RoaringNavigableMap64();
+                assertThat(
+                                reader.visitBatchVectorRangeSearch(
+                                        new BatchVectorRangeSearch(
+                                                new float[][] {{0, 0}},
+                                                atMost(1.0),
+                                                searchOptions,
+                                                null),
+                                        (queryIndex, ids, scores) -> {
+                                            for (long id : ids) {
+                                                matched.add(id);
+                                            }
+                                        }))
+                        .isTrue();
+                assertThat(matched).containsExactly(BASE, BASE + 3);
+            }
+
+            // Include filter restricted to batch 1 must skip opening batch 2's appended shard.
+            RoaringNavigableMap64 firstBatchOnly = new RoaringNavigableMap64();
+            firstBatchOnly.addRange(new Range(BASE, BASE + 1));
+            opened.clear();
+            RoaringNavigableMap64 filtered = new RoaringNavigableMap64();
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            new float[][] {{0, 0}},
+                                            atMost(1.0),
+                                            Collections.singletonMap("centroid.nprobe", "1"),
+                                            firstBatchOnly),
+                                    (queryIndex, ids, scores) -> {
+                                        for (long id : ids) {
+                                            filtered.add(id);
+                                        }
+                                    }))
+                    .isTrue();
+            assertThat(filtered).containsExactly(BASE);
+            assertThat(opened).doesNotContain(secondBatchNearShard.filePath());
         } finally {
             executor.shutdownNow();
         }
@@ -555,7 +722,123 @@ class CentroidVectorGlobalIndexTest {
             assertThat(batch.get(2).get().results().contains(BASE)).isTrue();
             assertThat(opened.values()).allSatisfy(count -> assertThat(count.get()).isEqualTo(1));
 
+            RoaringNavigableMap64 allowed = new RoaringNavigableMap64();
+            allowed.add(BASE);
+            allowed.add(BASE + 101L * 200);
+            opened.clear();
+            List<RoaringNavigableMap64> rangeRows =
+                    Arrays.asList(
+                            new RoaringNavigableMap64(),
+                            new RoaringNavigableMap64(),
+                            new RoaringNavigableMap64());
+            assertThat(
+                            reader.visitBatchVectorRangeSearch(
+                                    new BatchVectorRangeSearch(
+                                            queries,
+                                            atMost(Float.MAX_VALUE),
+                                            Collections.singletonMap("centroid.nprobe", "1"),
+                                            allowed),
+                                    (queryIndex, ids, scores) -> {
+                                        for (long id : ids) {
+                                            rangeRows.get(queryIndex).add(id);
+                                        }
+                                    }))
+                    .isTrue();
+            assertThat(rangeRows.get(0)).containsExactly(BASE);
+            assertThat(rangeRows.get(1)).containsExactly(BASE + 101L * 200);
+            assertThat(rangeRows.get(2)).containsExactly(BASE);
+            assertThat(opened).hasSize(2);
+            assertThat(opened.values()).allSatisfy(count -> assertThat(count.get()).isOne());
+
+            if ("ivf-flat".equals(type)) {
+                ExecutorService shared = Executors.newSingleThreadExecutor();
+                Thread caller = Thread.currentThread();
+                AtomicInteger openedShards = new AtomicInteger();
+                AtomicBoolean probedExecutor = new AtomicBoolean();
+                try (GlobalIndexReader full =
+                        indexer.createReader(
+                                file -> {
+                                    assertThat(file.filePath()).isNotEqualTo(router.filePath());
+                                    openedShards.incrementAndGet();
+                                    return io.newInputStream(file.filePath());
+                                },
+                                metas,
+                                rowCount,
+                                null,
+                                shared)) {
+                    List<RoaringNavigableMap64> fullRows =
+                            Arrays.asList(
+                                    new RoaringNavigableMap64(),
+                                    new RoaringNavigableMap64(),
+                                    new RoaringNavigableMap64());
+                    assertThat(
+                                    full.visitBatchVectorRangeSearch(
+                                            new BatchVectorRangeSearch(
+                                                    queries,
+                                                    atMost(Float.MAX_VALUE),
+                                                    Collections.emptyMap(),
+                                                    null),
+                                            (queryIndex, ids, scores) -> {
+                                                assertThat(Thread.currentThread()).isSameAs(caller);
+                                                if (probedExecutor.compareAndSet(false, true)) {
+                                                    try {
+                                                        shared.submit(() -> {})
+                                                                .get(5, TimeUnit.SECONDS);
+                                                    } catch (InterruptedException e) {
+                                                        Thread.currentThread().interrupt();
+                                                        throw new IOException(e);
+                                                    } catch (ExecutionException
+                                                            | TimeoutException e) {
+                                                        throw new IOException(e);
+                                                    }
+                                                }
+                                                for (long id : ids) {
+                                                    fullRows.get(queryIndex).add(id);
+                                                }
+                                            }))
+                            .isTrue();
+                    assertThat(fullRows)
+                            .allSatisfy(rows -> assertThat(rows).hasSize(vectors.length));
+                    assertThat(probedExecutor).isTrue();
+                    BatchVectorRangeSearch singleQuery =
+                            new BatchVectorRangeSearch(
+                                    new float[][] {vectors[0]},
+                                    atMost(Float.MAX_VALUE),
+                                    Collections.emptyMap(),
+                                    null);
+                    openedShards.set(0);
+                    IOException consumerFailure = new IOException("Range consumer failed.");
+                    assertThatThrownBy(
+                                    () ->
+                                            full.visitBatchVectorRangeSearch(
+                                                    singleQuery,
+                                                    (queryIndex, ids, scores) -> {
+                                                        throw consumerFailure;
+                                                    }))
+                            .isSameAs(consumerFailure);
+                    assertThat(openedShards.get()).isOne();
+
+                    openedShards.set(0);
+                    try {
+                        assertThatThrownBy(
+                                        () ->
+                                                full.visitBatchVectorRangeSearch(
+                                                        singleQuery,
+                                                        (queryIndex, ids, scores) ->
+                                                                caller.interrupt()))
+                                .isInstanceOf(InterruptedIOException.class);
+                        assertThat(caller.isInterrupted()).isTrue();
+                        assertThat(openedShards.get()).isOne();
+                    } finally {
+                        Thread.interrupted();
+                    }
+                } finally {
+                    shared.shutdownNow();
+                }
+            }
+
             // The first batch may already have opened shards near either query. Count fresh opens.
+            GlobalIndexReader closedFresh;
             try (GlobalIndexReader fresh =
                     indexer.createReader(fileReader, metas, rowCount, null, executor)) {
                 opened.clear();
@@ -601,7 +884,34 @@ class CentroidVectorGlobalIndexTest {
                                 Collections.singletonMap("centroid.nprobe", "0"));
                 assertThatThrownBy(() -> fresh.visitVectorSearch(invalid).get())
                         .hasRootCauseInstanceOf(IllegalArgumentException.class);
+                if (diskann) {
+                    assertThatThrownBy(
+                                    () ->
+                                            fresh.visitBatchVectorRangeSearch(
+                                                    new BatchVectorRangeSearch(
+                                                            queries,
+                                                            atMost(1.0),
+                                                            Collections.singletonMap(
+                                                                    "ivf.nprobe", "1"),
+                                                            new RoaringNavigableMap64()),
+                                                    (q, ids, scores) -> {}))
+                            .isInstanceOf(IllegalArgumentException.class)
+                            .hasMessageContaining("centroid.nprobe");
+                }
+                closedFresh = fresh;
             }
+            GlobalIndexReader closedReader = closedFresh;
+            assertThatThrownBy(
+                            () ->
+                                    closedReader.visitBatchVectorRangeSearch(
+                                            new BatchVectorRangeSearch(
+                                                    queries,
+                                                    atMost(1.0),
+                                                    Collections.emptyMap(),
+                                                    null),
+                                            (q, ids, scores) -> {}))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("closed");
 
             try (GlobalIndexReader pruning =
                     indexer.createReader(fileReader, metas, rowCount, null, executor)) {

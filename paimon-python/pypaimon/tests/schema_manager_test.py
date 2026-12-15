@@ -19,6 +19,7 @@ import os
 import tempfile
 import unittest
 from copy import deepcopy
+from datetime import date
 from unittest.mock import patch
 
 from pypaimon import CatalogFactory
@@ -32,7 +33,7 @@ from pypaimon.common.options.core_options import CoreOptions, MergeEngine
 from pypaimon.common.options.options import Options
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         MapType, MultisetType, RowType, VectorType)
-from pypaimon.schema.default_value import validate_default_value
+from pypaimon.schema.default_value import convert_default_value, validate_default_value
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import (RemoveOption, SchemaChange, SetOption,
                                            UpdateColumnDefaultValue)
@@ -1249,6 +1250,20 @@ class TestUpdateColumnDefaultValue(unittest.TestCase):
             self.manager.commit_changes([
                 UpdateColumnDefaultValue(["missing"], "1"),
             ])
+
+    def test_default_dates_outside_datetime_year_range(self):
+        def legacy_weekday(year, month, day):
+            # Python 3.6 computes calendar weekdays directly with datetime.date.
+            return date(year, month, day).weekday()
+
+        with patch('calendar.weekday', side_effect=legacy_weekday):
+            validate_default_value(AtomicType('DATE'), '0000-02-29')
+            timestamp_type = AtomicType('TIMESTAMP(3)')
+            validate_default_value(timestamp_type, '+12345-01-01')
+            self.assertEqual(
+                convert_default_value(timestamp_type, '+12000-02-31'),
+                convert_default_value(timestamp_type, '+12000-02-29'),
+            )
 
     def test_accepts_scalar_defaults_java_accepts(self):
         cases = [

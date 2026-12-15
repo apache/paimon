@@ -23,11 +23,15 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.geo.BoundingBox;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
 
@@ -183,6 +187,68 @@ public class PredicateBuilder {
 
     public Predicate contains(Transform transform, Object patternLiteral) {
         return leaf(Contains.INSTANCE, transform, patternLiteral);
+    }
+
+    /** Tests array membership; {@code tags.id} projects a direct ROW child from each element. */
+    public Predicate arrayContains(String fieldPath, Object literal) {
+        return arrayContains(arrayFieldTransform(fieldPath), literal);
+    }
+
+    public Predicate arraysOverlap(String fieldPath, List<?> literals) {
+        return arraysOverlap(arrayFieldTransform(fieldPath), literals);
+    }
+
+    public Predicate arrayContainsAll(String fieldPath, List<?> literals) {
+        return arrayContainsAll(arrayFieldTransform(fieldPath), literals);
+    }
+
+    private Transform arrayFieldTransform(String fieldPath) {
+        Preconditions.checkArgument(fieldPath != null && !fieldPath.isEmpty(), "Empty field path");
+        int idx = indexOf(fieldPath);
+        if (idx >= 0) {
+            DataField field = rowType.getFields().get(idx);
+            return new FieldTransform(new FieldRef(idx, field.name(), field.type()));
+        }
+        int separator = fieldPath.indexOf('.');
+        Preconditions.checkArgument(separator > 0, "Unknown array field '%s'", fieldPath);
+        idx = indexOf(fieldPath.substring(0, separator));
+        Preconditions.checkArgument(idx >= 0, "Unknown array field '%s'", fieldPath);
+        return arrayField(idx, fieldPath.substring(separator + 1));
+    }
+
+    /** Projects a direct ROW child; separate predicates may match different array elements. */
+    public Transform arrayField(int arrayIndex, String childName) {
+        DataField field = rowType.getFields().get(arrayIndex);
+        Preconditions.checkArgument(
+                field.type() instanceof ArrayType
+                        && ((ArrayType) field.type()).getElementType() instanceof RowType,
+                "Expected ARRAY<ROW> for '%s'",
+                field.name());
+        RowType element = (RowType) ((ArrayType) field.type()).getElementType();
+        Preconditions.checkArgument(
+                element.containsField(childName), "Unknown array child '%s'", childName);
+        return new ArrayFieldTransform(
+                new FieldRef(arrayIndex, field.name(), field.type()),
+                element.getField(childName).id());
+    }
+
+    static Object normalizeArrayFieldLiteral(DataType type, Object literal) {
+        if (literal != null && type instanceof DecimalType) {
+            return normalizeArrayFieldDecimal(
+                    (DecimalType) type, ((Decimal) literal).toBigDecimal());
+        }
+        if (literal != null
+                && (type instanceof TimestampType || type instanceof LocalZonedTimestampType)
+                && Timestamp.isCompact(DataTypeChecks.getPrecision(type))
+                && ((Timestamp) literal).getNanoOfMillisecond() != 0) {
+            return null;
+        }
+        return literal;
+    }
+
+    static Decimal normalizeArrayFieldDecimal(DecimalType type, BigDecimal original) {
+        Decimal decimal = Decimal.fromBigDecimal(original, type.getPrecision(), type.getScale());
+        return decimal != null && original.compareTo(decimal.toBigDecimal()) == 0 ? decimal : null;
     }
 
     public Predicate arrayContains(int idx, Object elementLiteral) {

@@ -152,6 +152,9 @@ def _try_to_pad_batch_by_schema(
     """
     if batch.schema.equals(target_schema, check_metadata=True):
         return batch
+    if not target_schema and batch.num_rows:
+        return pyarrow.Table.from_batches(
+            [zero_column_batch(batch.num_rows)], schema=target_schema).to_batches()[0]
 
     columns = []
     num_rows = batch.num_rows

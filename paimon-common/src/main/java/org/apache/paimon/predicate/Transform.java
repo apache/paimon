@@ -33,6 +33,7 @@ import java.util.List;
         include = JsonTypeInfo.As.PROPERTY,
         property = Transform.FIELD_NAME)
 @JsonSubTypes({
+    @JsonSubTypes.Type(value = ArrayFieldTransform.class, name = ArrayFieldTransform.NAME),
     @JsonSubTypes.Type(
             value = GeometryIntersectsTransform.class,
             name = GeometryIntersectsTransform.NAME),

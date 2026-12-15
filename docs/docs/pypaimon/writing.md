@@ -145,9 +145,7 @@ are preserved. Python execution is initialized only when that backend is selecte
 
 `write_ray()` uses the shared Python coordinator and lets workers select Native
 writers. For postpone fixed-bucket writes, overwrite plans use the new input
-unless an explicit bucket plan was supplied. A complete primary-key
-`with_write_type()` leaves the writer unchanged; primary-key column subsets
-remain unsupported.
+unless an explicit bucket plan was supplied.
 
 Append `with_write_type()` preserves the selected column order. Both the full
 table schema and the selected schema are accepted as Arrow input; only selected
@@ -158,12 +156,12 @@ Reads restore omitted partition columns from split metadata. Selected-schema
 inputs must include the routing columns they need; `write_arrow(data, bucket=...)`
 also accepts a bucket assigned upstream.
 
-Configure `with_write_type()` before the first effective write. Empty batches
-and ignored events do not lock the selection. Row-to-Arrow encoding failures
-before execution starts also leave it configurable. After writing, the same ordered
-selection can be set again, but changing its columns or their order is rejected,
-including after `prepare_commit()` or idle writer cleanup. Create a new writer
-to use a different write type.
+For append tables, configure `with_write_type()` before the first effective
+write. Empty batches and ignored events do not lock the selection. Row-to-Arrow
+encoding failures before execution starts also leave it configurable. After
+writing, the same ordered selection can be set again, but changing its columns
+or their order is rejected, including after `prepare_commit()` or idle writer
+cleanup. Create a new writer to use a different write type.
 
 Changing `with_blob_consumer()` affects newly created partition/bucket writers.
 Active bucket writers retain their consumer across stream
@@ -190,6 +188,31 @@ write_builder = table.new_batch_write_builder().overwrite()
 # overwrite partition 'dt=2024-01-01'
 write_builder = table.new_batch_write_builder().overwrite({'dt': '2024-01-01'})
 ```
+
+### Sparse Updates on Primary-key Tables
+
+Create the table with `merge-engine=sparse-update`. Batch and stream writers use
+`with_write_type()` to select the top-level columns in the next write. Include
+primary-key and routing columns and every non-nullable column without a default.
+Each writer can change the selection between writes. For other primary-key merge
+engines, `with_write_type()` accepts only the full table schema.
+
+```python
+table_write.with_write_type(['id', 'city']).write_arrow(pa.table({
+    'id': pa.array([1, 2], type=pa.int64()),
+    'city': pa.array([None, 'Paris'], type=pa.string()),
+}))
+```
+
+For an existing key, an omitted column keeps its stored value. For a new key,
+an omitted column receives its scalar default or NULL. A supplied NULL sets a
+nullable column to NULL, even when the column has a default.
+
+The Python backend supports sparse updates with the Java file format. Python
+writes produce level-0 files. On deletion-vector tables, set
+`deletion-vectors.merge-on-read=true` to include those files before Java
+compaction. Python can read changelogs produced by Java `lookup` or
+`full-compaction` writers.
 
 ### Manifest Column Statistics
 

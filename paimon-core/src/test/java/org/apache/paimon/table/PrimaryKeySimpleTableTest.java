@@ -3192,6 +3192,7 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
         testData.put(PARTIAL_UPDATE, Pair.of(null, 100L));
         testData.put(AGGREGATE, Pair.of(30L, 70L));
         testData.put(FIRST_ROW, Pair.of(100L, 70L));
+        testData.put(MergeEngine.SPARSE_UPDATE, Pair.of(50L, 100L));
 
         Pair<Long, Long> currentTestData = testData.get(mergeEngine);
         FileStoreTable table =
