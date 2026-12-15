@@ -46,7 +46,6 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -138,13 +137,8 @@ public class IndexFileHandler {
             return Collections.emptyList();
         }
 
-        List<IndexManifestEntry> result = new ArrayList<>();
-        for (IndexManifestEntry file : indexManifestFile.read(indexManifest)) {
-            if (file.indexFile().indexType().equals(indexType)) {
-                result.add(file);
-            }
-        }
-        return result;
+        return indexManifestFile.read(
+                indexManifest, null, indexTypeFilter(indexType), Filter.alwaysTrue());
     }
 
     public List<IndexManifestEntry> scan(
@@ -163,10 +157,10 @@ public class IndexFileHandler {
     public List<IndexFileMeta> scan(
             Snapshot snapshot, String indexType, BinaryRow partition, int bucket) {
         List<IndexFileMeta> result = new ArrayList<>();
-        for (IndexManifestEntry file : scanEntries(snapshot, indexType, partition)) {
-            if (file.bucket() == bucket) {
-                result.add(file.indexFile());
-            }
+        for (IndexManifestEntry file :
+                scanBucketEntries(
+                        snapshot, indexType, Collections.singleton(Pair.of(partition, bucket)))) {
+            result.add(file.indexFile());
         }
         return result;
     }
@@ -175,12 +169,11 @@ public class IndexFileHandler {
             Snapshot snapshot, BinaryRow partition, int bucket) {
         List<IndexFileMeta> result = new ArrayList<>();
         for (IndexManifestEntry entry :
-                scan(
+                scanBucketEntries(
                         snapshot,
+                        Collections.singleton(Pair.of(partition, bucket)),
                         candidate ->
-                                candidate.partition().equals(partition)
-                                        && candidate.bucket() == bucket
-                                        && candidate.indexFile().globalIndexMeta() != null
+                                candidate.indexFile().globalIndexMeta() != null
                                         && candidate.indexFile().globalIndexMeta().sourceMeta()
                                                 != null)) {
             result.add(entry.indexFile());
@@ -254,33 +247,37 @@ public class IndexFileHandler {
 
     public List<IndexManifestEntry> scanBucketEntries(
             Snapshot snapshot, String indexType, Set<Pair<BinaryRow, Integer>> buckets) {
-        if (snapshot == null || buckets.isEmpty()) {
-            return Collections.emptyList();
-        }
-        String indexManifest = snapshot.indexManifest();
-        if (indexManifest == null) {
-            return Collections.emptyList();
-        }
+        return scanBucketEntries(
+                snapshot, buckets, indexTypeFilter(indexType), Filter.alwaysTrue());
+    }
 
-        Function<InternalRow, BinaryRow> partitionGetter =
-                IndexManifestEntrySerializer.partitionGetter();
-        Function<InternalRow, Integer> bucketGetter = IndexManifestEntrySerializer.bucketGetter();
+    public List<IndexManifestEntry> scanBucketEntries(
+            Snapshot snapshot,
+            Set<Pair<BinaryRow, Integer>> buckets,
+            Filter<IndexManifestEntry> entryFilter) {
+        return scanBucketEntries(snapshot, buckets, Filter.alwaysTrue(), entryFilter);
+    }
+
+    private List<IndexManifestEntry> scanBucketEntries(
+            @Nullable Snapshot snapshot,
+            Set<Pair<BinaryRow, Integer>> buckets,
+            Filter<InternalRow> rowFilter,
+            Filter<IndexManifestEntry> entryFilter) {
+        if (snapshot == null || snapshot.indexManifest() == null || buckets.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return indexManifestFile.readBuckets(
+                snapshot.indexManifest(), buckets, rowFilter, entryFilter);
+    }
+
+    private static Filter<InternalRow> indexTypeFilter(String indexType) {
         Function<InternalRow, String> indexTypeGetter =
                 IndexManifestEntrySerializer.indexTypeGetter();
-        Map<BinaryRow, Set<Integer>> bucketsByPartition = new HashMap<>();
-        for (Pair<BinaryRow, Integer> bucket : buckets) {
-            bucketsByPartition
-                    .computeIfAbsent(bucket.getLeft(), k -> new HashSet<>())
-                    .add(bucket.getRight());
-        }
-        Filter<InternalRow> rowFilter =
-                row ->
-                        indexType.equals(indexTypeGetter.apply(row))
-                                && bucketsByPartition
-                                        .getOrDefault(
-                                                partitionGetter.apply(row), Collections.emptySet())
-                                        .contains(bucketGetter.apply(row));
-        return indexManifestFile.read(indexManifest, null, rowFilter, Filter.alwaysTrue());
+        return row -> indexType.equals(indexTypeGetter.apply(row));
+    }
+
+    public boolean hasManifestCache() {
+        return indexManifestFile.hasCache();
     }
 
     public Path indexManifestFilePath(String indexManifest) {

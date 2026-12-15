@@ -830,9 +830,10 @@ public class SnapshotReaderImpl implements SnapshotReader {
             return result;
         }
 
-        // 2. read from file system
+        // A cached index manifest already supports bucket lookups. Only prefetch other
+        // buckets for the DV cache when reading the manifest from storage.
         Map<Pair<BinaryRow, Integer>, List<IndexFileMeta>> partitionFileMetas =
-                dvMetaCache == null
+                dvMetaCache == null || indexFileHandler.hasManifestCache()
                         ? indexFileHandler.scanBuckets(
                                 snapshot, DELETION_VECTORS_INDEX, remainingBuckets)
                         : indexFileHandler.scan(
