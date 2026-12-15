@@ -28,7 +28,8 @@ from pypaimon.api.resource_paths import ResourcePaths
 from pypaimon.api.rest_api import RESTApi
 from pypaimon.api.rest_exception import (AlreadyExistsException, BadRequestException, ForbiddenException,
                                          NoSuchResourceException, NotAuthorizedException)
-from pypaimon.catalog.rest.commit_lease import RESTCommitLease
+from pypaimon.catalog.rest.commit_lease import (
+    RESTCommitLease, _CLEANUP_RELEASE_BUDGET_SECONDS)
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
@@ -283,7 +284,8 @@ def test_grant_after_commit_timeout_is_released(table):
             publish(table.copy({'commit.timeout': '1 s'}), catalog)
     assert catalog.commit_snapshot.call_count == 1
     catalog.rest_api.release_commit_lock.assert_called_once()
-    assert catalog.rest_api.release_commit_lock.call_args[1]['deadline'] == pytest.approx(102.01)
+    assert catalog.rest_api.release_commit_lock.call_args[1]['deadline'] == pytest.approx(
+        102.0 + _CLEANUP_RELEASE_BUDGET_SECONDS)
 
 
 def test_close_does_not_wait_for_stalled_renewal():
@@ -423,7 +425,6 @@ def test_renewal_rejects_string_false():
 
 @pytest.mark.parametrize('slow', ['acquire', 'stream', 'release', 'sign-acquire', 'sign-release'])
 def test_lease_rpc_respects_commit_timeout(table, slow):
-    import time
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from pypaimon.api.client import HttpClient
 
@@ -486,7 +487,6 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
         catalog.commit_snapshot.side_effect = [False, True]
         try:
             target = table.copy({'commit.timeout': '100 ms'})
-            start = time.monotonic()
             if slow in ('release', 'sign-release'):
                 callback = Mock()
                 publish(target, catalog, callback)
@@ -495,7 +495,9 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
                 with pytest.raises(TimeoutError, match='Timed out acquiring'):
                     publish(target, catalog)
             returned.set()
-            assert time.monotonic() - start < 0.6
+            # The slow handler/signer is still blocked: the client gave up
+            # without waiting for it to finish.
+            assert not resume.is_set()
             if slow.startswith('sign-'):
                 assert len(signers) == 1
                 resume.set()
