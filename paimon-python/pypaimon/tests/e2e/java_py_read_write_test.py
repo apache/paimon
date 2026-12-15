@@ -25,6 +25,7 @@ from decimal import Decimal
 
 import pandas as pd
 import pyarrow as pa
+import pytest
 from parameterized import parameterized
 from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.table.source.split import split_files
@@ -32,6 +33,7 @@ from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.data.generic_variant import GenericVariant
+from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
 from pypaimon.schema.data_types import PyarrowFieldParser, VectorType
 from pypaimon.schema.schema import Schema
@@ -515,6 +517,15 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # Note: Normal read filters out system fields, so we verify through Java read
         # which explicitly reads KeyValue objects and checks valueKind
         print(f"Format: {file_format}, Python read completed. ValueKind verification should be done in Java test.")
+
+    @pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
+    def test_read_first_non_null_value_late_null(self):
+        """Native merges the snapshot Java reads in testJavaWriteReadFirstNonNullValueLateNull."""
+        table = self.catalog.get_table('default.first_non_null_value_late_null')
+        self.assertTrue(is_rust_table(table))
+        read_builder = table.new_read_builder()
+        rows = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits()).to_pylist()
+        self.assertEqual([{'id': 1, 'seq': 10, 'metric': 70, 'other': 100}], rows)
 
     def test_py_write_row_append_table(self):
         """Python writes a ROW-format append-only table for Java to read."""
