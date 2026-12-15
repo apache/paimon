@@ -18,7 +18,7 @@
 
 package org.apache.paimon.spark.execution
 
-import org.apache.paimon.CoreOptions
+import org.apache.paimon.{CoreOptions, Snapshot}
 import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.globalindex.{GlobalIndexResult, IndexedSplit, ScoredGlobalIndexResult}
 import org.apache.paimon.options.Options
@@ -37,7 +37,7 @@ import org.apache.paimon.spark.read.{VectorRangeSearchStream, VectorSearchResult
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.{FileStoreTable, InnerTable, SpecialFields, Table}
-import org.apache.paimon.table.source.{BatchVectorSearchBuilder, CentroidVectorSearchPlan, DataSplit, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchPosition, ReadBuilder, VectorRangeRead, VectorScan}
+import org.apache.paimon.table.source.{BatchVectorSearchBuilder, CentroidVectorSearchPlan, DataSplit, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchPosition, ReadBuilder, VectorRangeRead}
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.{InstantiationUtil, RoaringNavigableMap64}
 
@@ -482,13 +482,13 @@ case class LateralVectorSearchExec(
           throw new IllegalArgumentException("Centroid shuffle requires a file store table.")
       }
       val builder = newVectorSearchBuilder()
-      pushSearchFilters(Nil, builder)
+      val partitionFilter = pushSearchFilters(Nil, builder)
       val scan = builder.newVectorScan().scan()
       val plan = CentroidVectorSearchPlan.create(table, columnName, limit, options.asJava, scan)
       if (plan.rangeCount() == 0) {
         return sparkContext.emptyRDD[InternalRow]
       }
-      return executeCentroidShuffle(plan)
+      return executeCentroidShuffle(plan, scan.snapshot(), partitionFilter)
     }
 
     distanceRange match {
@@ -520,12 +520,8 @@ case class LateralVectorSearchExec(
         val resultProjection =
           UnsafeProjection.create(output, child.output ++ projectOutput)
         val joinedRow = new JoinedRow
-        val readerTracker = new LateralVectorSearchReaderTracker
-        Option(TaskContext.get())
-          .foreach(_.addTaskCompletionListener[Unit](_ => readerTracker.closeCurrent()))
-        val searchContext =
-          createSearchContext(rightProjection, readerTracker, plannedRangeTopK)
-        val batchSize = searchContext.batchSize
+        val context = createReadContext(rightProjection, vectorSearchOutput)
+        val readBatch = createBatchSearch(context, plannedRangeTopK)
 
         outerRows.map(_.copy()).grouped(batchSize).flatMap {
           outerRowBatch =>
@@ -540,7 +536,7 @@ case class LateralVectorSearchExec(
             if (searchBatch.isEmpty) {
               Iterator.empty
             } else {
-              search(searchBatch.toVector, searchContext).map {
+              search(searchBatch.toVector, readBatch, context).map {
                 case (outerRow, rightRow) =>
                   resultProjection(joinedRow(outerRow, rightRow)).copy()
               }
@@ -549,6 +545,9 @@ case class LateralVectorSearchExec(
     }
   }
 
+  private def batchSize: Int =
+    math.max(1, new CoreOptions(innerTable.options()).vectorSearchLateralJoinBatchSize())
+
   private def newVectorSearchBuilder(): BatchVectorSearchBuilder =
     innerTable
       .newBatchVectorSearchBuilder()
@@ -556,17 +555,15 @@ case class LateralVectorSearchExec(
       .withLimit(limit)
       .withOptions(options.asJava)
 
-  private def executeCentroidShuffle(plan: CentroidVectorSearchPlan): RDD[InternalRow] = {
+  private def executeCentroidShuffle(
+      plan: CentroidVectorSearchPlan,
+      snapshot: Snapshot,
+      partitionFilter: Option[PartitionPredicate]): RDD[InternalRow] = {
     val partitions = SQLConf.get.numShufflePartitions
-    val batchSize =
-      math.max(1, new CoreOptions(innerTable.options()).vectorSearchLateralJoinBatchSize())
+    val size = batchSize
     // Columns used only to prune partitions are not needed to project the hits.
     val required = AttributeSet.fromAttributeSets(projectList.map(_.references))
     val resultOutput = vectorSearchOutput.filter(required.contains)
-    require(
-      VectorSearchResultUtils.isVectorSearchMetaOnly(resultOutput.map(_.name)),
-      "Centroid shuffle only supports searched-table row ID and score projections."
-    )
     val queries = child.execute().mapPartitions {
       input =>
         val vectorProjection = UnsafeProjection.create(Seq(queryVectorExpr), child.output)
@@ -579,21 +576,46 @@ case class LateralVectorSearchExec(
         }
     }
 
-    CentroidQueryShuffle.execute(queries, plan, partitions, batchSize, limit).mapPartitions {
-      matches =>
+    CentroidQueryShuffle.execute(queries, plan, partitions, size, limit).mapPartitions {
+      queryResults =>
         val project = UnsafeProjection.create(projectList, outerOutput ++ resultOutput)
         val projection = UnsafeProjection.create(output, output)
         val joined = new JoinedRow
-        val right = new GenericInternalRow(resultOutput.size)
-        val rowIdColumns = resultOutput.map(_.name == SpecialFields.ROW_ID.name())
-        matches.map {
-          case (outer, rowId, score) =>
-            rowIdColumns.zipWithIndex.foreach {
-              case (true, index) => right.setLong(index, rowId)
-              case (false, index) => right.setFloat(index, score)
-            }
-            val projected = project(joined(outer, right))
-            projection(joined(outer, projected)).copy()
+        if (
+          resultOutput.isEmpty ||
+          VectorSearchResultUtils.isVectorSearchMetaOnly(resultOutput.map(_.name))
+        ) {
+          val right = new GenericInternalRow(resultOutput.size)
+          val rowIdColumns = resultOutput.map(_.name == SpecialFields.ROW_ID.name()).zipWithIndex
+          queryResults.flatMap(CentroidQueryShuffle.resultRows).map {
+            case (outer, rowId, score) =>
+              rowIdColumns.foreach {
+                case (true, index) => right.setLong(index, rowId)
+                case (false, index) => right.setFloat(index, score)
+              }
+              val projected = project(joined(outer, right))
+              projection(joined(outer, projected)).copy()
+          }
+        } else {
+          val context = createReadContext(project, resultOutput)
+          partitionFilter.foreach(filter => context.readBuilder.withPartitionFilter(filter))
+          // As in the regular lateral path, batch by query before expanding the Top-K hits.
+          queryResults.grouped(size).flatMap {
+            batch =>
+              // Deduplicate only the lookup. Each hit keeps its own query row and score.
+              val byRowId =
+                scala.collection.mutable.LongMap.empty[ArrayBuffer[LateralVectorSearchMatch]]
+              batch.iterator.flatMap(CentroidQueryShuffle.resultRows).foreach {
+                case (outer, rowId, score) =>
+                  byRowId.getOrElseUpdate(rowId, ArrayBuffer()) +=
+                    LateralVectorSearchMatch(outer, score)
+              }
+              val ids = new RoaringNavigableMap64()
+              byRowId.keysIterator.foreach(ids.add)
+              fetchRows(byRowId, GlobalIndexResult.create(ids), snapshot, context).map {
+                case (outer, projected) => projection(joined(outer, projected)).copy()
+              }
+          }
         }
     }
   }
@@ -733,15 +755,14 @@ case class LateralVectorSearchExec(
     }
   }
 
-  private def createSearchContext(
+  private def createReadContext(
       rightProjection: UnsafeProjection,
-      readerTracker: LateralVectorSearchReaderTracker,
-      plannedRangeTopK: Option[(VectorRangeRead, Vector[Array[Byte]])])
-      : LateralVectorSearchContext = {
-    val metaColumnsOnly =
-      VectorSearchResultUtils.isVectorSearchMetaOnly(vectorSearchOutput.map(_.name))
+      resultOutput: Seq[Attribute]): LateralVectorSearchContext = {
+    val readerTracker = new LateralVectorSearchReaderTracker
+    Option(TaskContext.get())
+      .foreach(_.addTaskCompletionListener[Unit](_ => readerTracker.closeCurrent()))
     val rowType = innerTable.rowType()
-    val readFieldNames = vectorSearchOutput
+    val readFieldNames = resultOutput
       .filterNot(
         attr =>
           attr.name == PaimonMetadataColumn.SEARCH_SCORE_COLUMN ||
@@ -758,7 +779,7 @@ case class LateralVectorSearchExec(
       .newReadBuilder()
       .withReadType(readRowType)
     val scoreMetadataColumns =
-      if (vectorSearchOutput.exists(_.name == PaimonMetadataColumn.SEARCH_SCORE_COLUMN)) {
+      if (resultOutput.exists(_.name == PaimonMetadataColumn.SEARCH_SCORE_COLUMN)) {
         Seq(PaimonMetadataColumn.SEARCH_SCORE)
       } else {
         Seq.empty
@@ -771,39 +792,19 @@ case class LateralVectorSearchExec(
           (readRowTypeWithRowId.getFields.asScala ++ scoreMetadataColumns.map(
             _.toPaimonDataField)).asJava)
       }
-    val (vectorSearchBuilder, vectorPlan, rangeTopK) = plannedRangeTopK match {
-      case Some((rangeRead, encodedTasks)) =>
-        applyPredicates(
-          convertSearchFilters(),
-          partitionFilter =>
-            Seq(readBuilder, physicalReadBuilder).foreach(_.withPartitionFilter(partitionFilter)),
-          dataFilter => Seq(readBuilder, physicalReadBuilder).foreach(_.withFilter(dataFilter))
-        )
-        val loader = Thread.currentThread().getContextClassLoader
-        val decodedTasks = encodedTasks
-          .map(bytes => InstantiationUtil.deserializeObject[VectorRangeRead.Task](bytes, loader))
-          .asJava
-        (null, null, Some((rangeRead, decodedTasks)))
-      case None =>
-        val builder = newVectorSearchBuilder()
-        pushSearchFilters(Seq(readBuilder, physicalReadBuilder), builder)
-        (builder, builder.newVectorScan().scan(), None)
-    }
-    val coreOptions = CoreOptions.fromMap(innerTable.options())
-    val sparkRow = SparkInternalRow.create(resultRowType, coreOptions.blobAsDescriptor())
-    val batchSize = Math.max(1, coreOptions.vectorSearchLateralJoinBatchSize())
-
+    val sparkRow =
+      SparkInternalRow.create(
+        resultRowType,
+        CoreOptions.fromMap(innerTable.options()).blobAsDescriptor())
     LateralVectorSearchContext(
       readBuilder,
       physicalReadBuilder,
-      vectorSearchBuilder,
-      vectorPlan,
-      rangeTopK,
+      resultOutput,
       scoreMetadataColumns,
       sparkRow,
       rowIdOrdinal = resultRowType.getFieldIndex(SpecialFields.ROW_ID.name()),
-      metaColumnsOnly = metaColumnsOnly,
-      projectionInputOrdinals = vectorSearchOutput.map {
+      metaColumnsOnly = VectorSearchResultUtils.isVectorSearchMetaOnly(resultOutput.map(_.name)),
+      projectionInputOrdinals = resultOutput.map {
         attr =>
           if (attr.name == PaimonMetadataColumn.SEARCH_SCORE_COLUMN) {
             -1
@@ -812,14 +813,44 @@ case class LateralVectorSearchExec(
           }
       },
       rightProjection,
-      batchSize,
       readerTracker
     )
   }
 
+  private def createBatchSearch(
+      context: LateralVectorSearchContext,
+      plannedRangeTopK: Option[(VectorRangeRead, Vector[Array[Byte]])])
+      : Array[Array[Float]] => (Seq[GlobalIndexResult], Snapshot) = {
+    val readBuilders = Seq(context.readBuilder, context.physicalReadBuilder)
+    plannedRangeTopK match {
+      case Some((rangeRead, encodedTasks)) =>
+        applyPredicates(
+          convertSearchFilters(),
+          partitionFilter => readBuilders.foreach(_.withPartitionFilter(partitionFilter)),
+          dataFilter => readBuilders.foreach(_.withFilter(dataFilter))
+        )
+        val loader = Thread.currentThread().getContextClassLoader
+        val decodedTasks = encodedTasks
+          .map(bytes => InstantiationUtil.deserializeObject[VectorRangeRead.Task](bytes, loader))
+          .asJava
+        vectors => {
+          val topK = rangeRead.searchTopK(decodedTasks, vectors)
+          (topK.results().asScala.toVector, topK.snapshot())
+        }
+      case None =>
+        val builder = newVectorSearchBuilder()
+        pushSearchFilters(readBuilders, builder)
+        val plan = builder.newVectorScan().scan()
+        vectors => {
+          val results = builder.withVectors(vectors).newBatchVectorRead().readBatch(plan)
+          (results.asScala.toVector, plan.snapshot())
+        }
+    }
+  }
+
   private def pushSearchFilters(
       readBuilders: Seq[ReadBuilder],
-      vectorSearchBuilder: BatchVectorSearchBuilder): Unit = {
+      vectorSearchBuilder: BatchVectorSearchBuilder): Option[PartitionPredicate] = {
     applyPredicates(
       convertSearchFilters(),
       partitionFilter => {
@@ -836,7 +867,7 @@ case class LateralVectorSearchExec(
   private def applyPredicates(
       predicates: Seq[Predicate],
       onPartitionFilter: PartitionPredicate => Unit,
-      onDataFilter: Predicate => Unit): Unit = {
+      onDataFilter: Predicate => Unit): Option[PartitionPredicate] = {
     if (predicates.nonEmpty) {
       val split = splitPartitionPredicatesAndDataPredicates(
         predicates.asJava,
@@ -851,6 +882,9 @@ case class LateralVectorSearchExec(
       if (!split.getRight.isEmpty) {
         onDataFilter(PredicateBuilder.and(split.getRight))
       }
+      Option(split.getLeft.orElse(null))
+    } else {
+      None
     }
   }
 
@@ -874,21 +908,10 @@ case class LateralVectorSearchExec(
 
   private def search(
       queries: Seq[LateralVectorSearchQuery],
+      readBatch: Array[Array[Float]] => (Seq[GlobalIndexResult], Snapshot),
       context: LateralVectorSearchContext): Iterator[(InternalRow, InternalRow)] = {
     val vectors = queries.map(_.queryVector).toArray
-    val (globalIndexResults, searchSnapshot) = context.rangeTopK match {
-      case Some((rangeRead, tasks)) =>
-        val topK = rangeRead.searchTopK(tasks, vectors)
-        (topK.results().asScala.toVector, topK.snapshot())
-      case None =>
-        val results = context.vectorSearchBuilder
-          .withVectors(vectors)
-          .newBatchVectorRead()
-          .readBatch(context.vectorPlan)
-          .asScala
-          .toVector
-        (results, context.vectorPlan.snapshot())
-    }
+    val (globalIndexResults, searchSnapshot) = readBatch(vectors)
     // Batch vector search must return one result per input query vector and preserve the input
     // order, because createRowIdToMatches pairs each result with its original outer row by index.
     require(
@@ -909,13 +932,21 @@ case class LateralVectorSearchExec(
     }
     val rowIdToMatches = createRowIdToMatches(queries, globalIndexResults)
     val batchGlobalIndexResult = createBatchGlobalIndexResult(globalIndexResults)
+    fetchRows(rowIdToMatches, batchGlobalIndexResult, searchSnapshot, context)
+  }
+
+  private def fetchRows(
+      rowIdToMatches: scala.collection.Map[Long, scala.collection.Seq[LateralVectorSearchMatch]],
+      batchGlobalIndexResult: GlobalIndexResult,
+      snapshot: Snapshot,
+      context: LateralVectorSearchContext): Iterator[(InternalRow, InternalRow)] = {
     if (batchGlobalIndexResult.results().isEmpty) {
       return Iterator.empty
     }
     val scan = PaimonBaseScan.withSearchResult(
       context.readBuilder.newScan().asInstanceOf[InnerTableScan],
       batchGlobalIndexResult,
-      searchSnapshot)
+      snapshot)
     val read = context.readBuilder.newRead()
 
     scan.plan().splits().asScala.iterator.flatMap {
@@ -1044,8 +1075,8 @@ case class LateralVectorSearchExec(
       rightRow: InternalRow,
       searchMatch: LateralVectorSearchMatch,
       context: LateralVectorSearchContext): InternalRow = {
-    val values = new Array[Any](vectorSearchOutput.size)
-    vectorSearchOutput.zipWithIndex.foreach {
+    val values = new Array[Any](context.resultOutput.size)
+    context.resultOutput.zipWithIndex.foreach {
       case (attr, index) =>
         val ordinal = context.projectionInputOrdinals(index)
         values(index) = if (ordinal < 0) {
@@ -1146,16 +1177,13 @@ case class LateralVectorSearchExec(
   private case class LateralVectorSearchContext(
       readBuilder: ReadBuilder,
       physicalReadBuilder: ReadBuilder,
-      vectorSearchBuilder: BatchVectorSearchBuilder,
-      vectorPlan: VectorScan.Plan,
-      rangeTopK: Option[(VectorRangeRead, java.util.List[VectorRangeRead.Task])],
+      resultOutput: Seq[Attribute],
       scoreMetadataColumns: Seq[PaimonMetadataColumn],
       sparkRow: SparkInternalRow,
       rowIdOrdinal: Int,
       metaColumnsOnly: Boolean,
       projectionInputOrdinals: Seq[Int],
       rightProjection: UnsafeProjection,
-      batchSize: Int,
       readerTracker: LateralVectorSearchReaderTracker)
 
   private case class LateralVectorSearchQuery(outerRow: InternalRow, queryVector: Array[Float])

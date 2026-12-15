@@ -60,7 +60,7 @@ private[execution] object CentroidQueryShuffle {
   // Spark's reducer can spill combiners with the application's serializer. Keep the
   // state as a tuple of built-in types: the heap, the left row's field count and its bytes.
   // The heap stores its size followed by (rowId, float score bits) pairs.
-  private type TopKState = (Array[Long], Int, Array[Byte])
+  type TopKState = (Array[Long], Int, Array[Byte])
 
   private def hitOffset(index: Int): Int = 1 + 2 * index
 
@@ -165,7 +165,7 @@ private[execution] object CentroidQueryShuffle {
     withHeap(if (right._3 == null) left else right, heap)
   }
 
-  private def resultRows(state: TopKState): Iterator[(UnsafeRow, Long, Float)] = {
+  def resultRows(state: TopKState): Iterator[(UnsafeRow, Long, Float)] = {
     val (heap, numFields, outerBytes) = state
     if (outerBytes == null) {
       Iterator.empty
@@ -183,7 +183,7 @@ private[execution] object CentroidQueryShuffle {
       plan: CentroidVectorSearchPlan,
       partitions: Int,
       batchSize: Int,
-      limit: Int): RDD[(UnsafeRow, Long, Float)] = {
+      limit: Int): RDD[TopKState] = {
     // Keep support for Spark applications with Kryo registrationRequired=true: the plan is
     // broadcast as bytes and shuffle records use a serializer local to this operation.
     val broadcast = queries.sparkContext.broadcast(InstantiationUtil.serializeObject(plan))
@@ -301,6 +301,5 @@ private[execution] object CentroidQueryShuffle {
       )
       .setName("Paimon centroid Top-K shuffle")
       .values
-      .flatMap(resultRows)
   }
 }

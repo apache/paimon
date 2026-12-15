@@ -281,19 +281,20 @@ the shuffle partition. Each search opens the shard for its indexed row-ID range.
 For a table partitioned by `dt`, restrict the search to a partition inside the lateral subquery.
 
 ```sql
-SELECT q.id, r._ROW_ID, r.__paimon_search_score
+SELECT q.id, r._ROW_ID, r.title, r.__paimon_search_score
 FROM queries q,
 LATERAL (
-    SELECT _ROW_ID, __paimon_search_score
+    SELECT _ROW_ID, title, __paimon_search_score
     FROM vector_search('db.documents', 'embedding', q.embedding, 10,
                        map('centroid.nprobe', '16'))
     WHERE dt = '2026-12-01'
 ) r;
 ```
 
-Partition predicates prune index ranges before routing. The search projects only
-`_ROW_ID` and/or `__paimon_search_score`. Deleted rows are filtered against the
-same snapshot as the index plan.
+Partition predicates prune index ranges before routing. If the search projects only
+`_ROW_ID` and `__paimon_search_score`, no table lookup is needed. To return other columns
+such as `title` or the document embedding, Spark reads the final top-K row IDs in batches.
+The search, deletion filtering and row lookup use the same snapshot.
 
 Predicates on non-partition columns of the searched table, refinement, unindexed rows
 requiring a raw scan and missing explicit probe counts cause an error. Keep the option

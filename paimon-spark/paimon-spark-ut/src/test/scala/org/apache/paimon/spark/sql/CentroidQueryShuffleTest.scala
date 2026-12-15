@@ -170,10 +170,37 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
       }
       checkRejected("to be a positive integer", "map('centroid.nprobe','0')", "WHERE p = 99")
 
-      checkRejected(
-        "only supports searched-table row ID and score projections",
-        select = "q.qid, r.id",
-        searchColumns = "id")
+      def fetch(enabled: Boolean, filter: String, opts: String = options): Seq[Row] =
+        readLateralRows(
+          enabled,
+          opts,
+          expectShuffle = enabled,
+          filter = filter,
+          select = s"q.qid, q.v, r.doc, r.embedding, r.p, $hits",
+          expectedOuterColumns = if (enabled) Some(Seq("qid", "v")) else None,
+          searchColumns = "id AS doc, v AS embedding, p, _ROW_ID, __paimon_search_score"
+        )
+
+      Seq("", "WHERE p = 0", "WHERE p IN (0, 1)").foreach {
+        filter =>
+          val rows = fetch(true, filter)
+          assert(rows.size == 12)
+          assert(rows == fetch(false, filter))
+          assert(!rows.exists(_.getInt(2) == 0))
+          if (filter == "WHERE p = 0") {
+            assert(rows.forall(_.getInt(4) == 0))
+          }
+      }
+
+      def docIds(enabled: Boolean): Seq[Row] =
+        readLateralRows(
+          enabled,
+          options,
+          expectShuffle = enabled,
+          select = "q.qid, r.id",
+          tail = "ORDER BY q.qid, r.id",
+          searchColumns = "id")
+      assert(docIds(enabled = true) == docIds(enabled = false))
 
       val refine = "map('centroid.nprobe','2','ivf.nprobe','1','ivf.refine_factor','2')"
       checkRejected("does not support vector refinement", refine)
@@ -186,7 +213,7 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
       // An unindexed partition outside the selection cannot enter the search.
       assert(read(enabled = true, probes = 2, predicate = true) == filtered)
       val full = "map('centroid.nprobe','2','ivf.nprobe','1','vector-index.search-mode','full')"
-      assert(readLateralRows(true, full, expectShuffle = true, filter = "WHERE p = 1") == filtered)
+      assert(fetch(true, "WHERE p = 1", full) == fetch(false, "WHERE p = 1", full))
       checkRejected("requires index-only search", full, "WHERE p = 3")
       val fast = "map('centroid.nprobe','2','ivf.nprobe','1','vector-index.search-mode','fast')"
       assert(readLateralRows(true, fast, expectShuffle = false, filter = "WHERE p = 3").isEmpty)
@@ -217,6 +244,99 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
       assert(search("").isEmpty)
       assert(search("WHERE p = 0").isEmpty)
       assert(search("WHERE p = 99").isEmpty)
+    }
+  }
+
+  test("centroid shuffle reads appended shards and applies deletions before row lookup") {
+    withTable("T", "Q") {
+      spark.sql("""CREATE TABLE T (id INT, v ARRAY<FLOAT>, p INT)
+                  |PARTITIONED BY (p) TBLPROPERTIES (
+                  |'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+                  |'deletion-vectors.enabled'='true', 'vector-index.search-mode'='fast')
+                  |""".stripMargin)
+      // Both the range start and the appended file's offset are non-zero.
+      spark.sql("INSERT INTO T VALUES (0, array(0.0f, 0.0f), 0)").collect()
+      spark
+        .sql("""INSERT INTO T VALUES (1, array(0.0f, 0.0f), 1),
+               |(2, array(100.0f, 0.0f), 1), (3, NULL, 1)""".stripMargin)
+        .collect()
+      spark
+        .sql("""CALL sys.create_global_index(table=>'test.T',index_column=>'v',
+               |index_type=>'ivf-flat',partitions=>'p=1',
+               |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=2,ivf-flat.nlist=1')
+               |""".stripMargin)
+        .collect()
+      spark.sql("INSERT INTO T VALUES (4, array(101.0f, 0.0f), 1)").collect()
+      spark
+        .sql("""CALL sys.add_global_index_shards(table=>'test.T',index_column=>'v',
+               |index_type=>'ivf-flat',partitions=>'p=1',options=>'ivf-flat.nlist=1')
+               |""".stripMargin)
+        .collect()
+      spark.sql("CREATE TABLE Q (qid BIGINT, v ARRAY<FLOAT>) TBLPROPERTIES ('bucket'='-1')")
+      spark.sql("INSERT INTO Q VALUES (0, array(101.0f, 0.0f))").collect()
+
+      def checkHits(expectedIds: Seq[Int]): Unit = {
+        def read(enabled: Boolean): Seq[Row] =
+          readLateralRows(
+            enabled,
+            "map('centroid.nprobe','1','ivf.nprobe','1')",
+            expectShuffle = enabled,
+            filter = "WHERE p = 1",
+            select = "q.qid, r.id, r._ROW_ID, r.__paimon_search_score",
+            searchColumns = "id, _ROW_ID, __paimon_search_score"
+          )
+        val hits = read(enabled = true)
+        assert(hits.map(_.getInt(1)) == expectedIds)
+        assert(hits == read(enabled = false))
+      }
+
+      checkHits(Seq(2, 4))
+      spark.sql("DELETE FROM T WHERE id = 4").collect()
+      checkHits(Seq(2))
+    }
+  }
+
+  test("centroid row lookup preserves repeated matches across query batches and pins the snapshot") {
+    withTable("T") {
+      spark.sql("""CREATE TABLE T (id INT, v ARRAY<FLOAT>, p INT) PARTITIONED BY (p)
+                  |TBLPROPERTIES ('bucket'='-1', 'row-tracking.enabled'='true',
+                  |'data-evolution.enabled'='true', 'deletion-vectors.enabled'='true',
+                  |'file.format'='parquet', 'vector-index.search-mode'='detail',
+                  |'vector-search.lateral-join.batch-size'='2')""".stripMargin)
+      spark.sql("""INSERT INTO T SELECT CAST(id AS INT), array(CAST(id AS FLOAT), 1.0f), 1
+                  |FROM range(32)""".stripMargin)
+      spark
+        .sql("""CALL sys.create_global_index(table=>'test.T',index_column=>'v',
+               |index_type=>'ivf-flat',
+               |options=>'ivf-flat.sharding=centroid,ivf-flat.dimension=2,ivf-flat.metric=l2,ivf-flat.centroid.nlist=2,ivf-flat.nlist=1')
+               |""".stripMargin)
+        .collect()
+
+      withSQLConf(
+        "spark.paimon.vector-search.lateral-join.centroid-shuffle.enabled" -> "true",
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.shuffle.partitions" -> "1"
+      ) {
+        // Three queries form a full batch and a tail batch. K exceeds the batch size, and
+        // all queries share a business ID and the same nearest documents with different scores.
+        val sql =
+          """SELECT q.id, r.doc, r.__paimon_search_score
+            |FROM (SELECT 7 AS id, array(CAST(id AS FLOAT) / 10.0f, 1.0f) AS v FROM range(3)) q,
+            |LATERAL (
+            |  SELECT id AS doc, p AS part, __paimon_search_score
+            |  FROM vector_search('T', 'v', q.v, 3, map('centroid.nprobe','2','ivf.nprobe','1'))
+            |) r WHERE r.part = 1""".stripMargin
+        val planned = spark.sql(sql).queryExecution.toRdd
+        assert(planned.toDebugString.contains("Paimon centroid query shuffle"))
+        spark.sql("DELETE FROM T WHERE id = 0").collect()
+        val before = planned.map(r => (r.getInt(0), r.getInt(1), r.getFloat(2))).collect()
+        assert(before.length == 9 && before.forall(_._1 == 7))
+        val byDoc = before.groupBy(_._2)
+        assert(byDoc.keySet == Set(0, 1, 2))
+        byDoc.values.foreach(hits => assert(hits.map(_._3).distinct.length == 3))
+        val after = spark.sql(sql).collect()
+        assert(after.map(_.getInt(1)).sorted.toSeq == Seq(1, 1, 1, 2, 2, 2, 3, 3, 3))
+      }
     }
   }
 
@@ -269,6 +389,20 @@ class CentroidQueryShuffleTest extends PaimonSparkTestBase {
             baseline.groupBy(_.getLong(0)).mapValues(_.size).toMap ==
               Map(0L -> 3, 1L -> 3, 2L -> 3))
           assert(shuffled == baseline)
+
+          def documents(enabled: Boolean): Seq[Row] =
+            readLateralRows(
+              enabled,
+              queryOptions,
+              expectShuffle = enabled,
+              filter = "WHERE p = 1",
+              select = "q.qid, r.id, r.v, r._ROW_ID, r.__paimon_search_score",
+              searchColumns = "id, v, _ROW_ID, __paimon_search_score"
+            )
+
+          val hits = documents(enabled = true)
+          assert(hits.size == 9 && hits.forall(_.getInt(1) >= 256))
+          assert(hits == documents(enabled = false))
         }
       }
   }
