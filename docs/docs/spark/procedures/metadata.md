@@ -29,6 +29,31 @@ See [Streaming Recovery](../streaming-recovery), [SQL Functions](../sql-function
 
 For catalog selection and invocation syntax, see [Procedures](../procedures).
 
+## table_storage_size
+
+Returns the physical sizes in bytes of the data files and dedicated changelog files of a table.
+It lists the table's data directories and configured external data paths, so the result includes
+orphan files and files awaiting physical cleanup, not only the files referenced by the current
+snapshot. Data directories are shared across branches, so the result covers the whole table even
+when the identifier specifies a branch. Temporary files, standalone indexes, BLOB reference
+sidecars, and checksum sidecars are excluded. The procedure lists files on storage, so its running
+time grows with the number of directories and files, and the result reflects the files observed
+during the scan. It is not supported on a table with `query-auth.enabled`.
+
+**Arguments**
+
+- `table` (`STRING`, required): the target table identifier.
+- `parallelism` (`INT`, optional): the number of Spark tasks used to list the bucket directories. Omit for the larger of the Spark default parallelism and `spark.sql.shuffle.partitions`.
+
+**Output**
+
+- `data_size` (`BIGINT`): the physical size of data files in bytes.
+- `changelog_size` (`BIGINT`): the physical size of dedicated changelog files in bytes.
+
+```sql
+CALL sys.table_storage_size(table => 'default.T');
+```
+
 ## reset_consumer
 
 Reset or delete consumer.

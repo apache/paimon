@@ -52,7 +52,7 @@ Choose a group, then use the page contents to jump to a procedure:
 | [Tags, branches, and rollback](./procedures/versions) | Create and manage versions, merge branches, or restore table state. |
 | [Migration and copy](./procedures/migration) | Migrate Hive tables, import external files, or copy Paimon files. |
 | [Indexes and row IDs](./procedures/indexes) | Build or drop indexes and reassign row IDs. |
-| [Consumers, views, and functions](./procedures/metadata) | Manage reader progress, partition completion, and catalog objects. |
+| [Consumers, views, and functions](./procedures/metadata) | Manage reader progress, partition completion, and catalog objects. Report physical data and changelog storage sizes. |
 
 ## Procedure Index
 
@@ -116,6 +116,7 @@ Choose a group, then use the page contents to jump to a procedure:
 [`reset_consumer`](./procedures/metadata#reset_consumer),
 [`clear_consumers`](./procedures/metadata#clear_consumers),
 [`mark_partition_done`](./procedures/metadata#mark_partition_done),
+[`table_storage_size`](./procedures/metadata#table_storage_size),
 [`alter_view_dialect`](./procedures/metadata#alter_view_dialect),
 [`create_function`](./procedures/metadata#create_function),
 [`alter_function`](./procedures/metadata#alter_function),
