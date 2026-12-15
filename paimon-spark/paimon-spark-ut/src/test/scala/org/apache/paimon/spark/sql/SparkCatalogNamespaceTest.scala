@@ -29,7 +29,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.analysis.{NamespaceAlreadyExistsException, NoSuchNamespaceException}
 
 /** REST catalogs expose dotted database names as nested Spark namespaces. */
-class SparkCatalogNamespaceTest extends PaimonSparkTestWithRestCatalogBase {
+class SparkCatalogNamespaceTest extends RestViewCompatibilityTestBase {
 
   override protected def sparkConf: SparkConf = {
     val conf = super.sparkConf
@@ -236,6 +236,103 @@ class SparkCatalogNamespaceTest extends PaimonSparkTestWithRestCatalogBase {
     } finally {
       sql("USE paimon.default")
     }
+  }
+
+  test("view time travel and IDENTIFIER keep the original table after USE and DDL replay") {
+    sql("CREATE NAMESPACE paimon.history")
+    sql("CREATE NAMESPACE paimon.history.cn")
+    Seq(("history", 77), ("history.cn", 11)).foreach {
+      case (db, id) =>
+        sql(s"CREATE TABLE paimon.$db.orders (id INT) USING paimon TBLPROPERTIES ('bucket'='-1')")
+        sql(s"INSERT INTO paimon.$db.orders VALUES ($id)")
+    }
+    val sources = Seq(
+      "orders VERSION AS OF 1",
+      "orders TIMESTAMP AS OF '2100-01-01 00:00:00'",
+      "IDENTIFIER('orders')",
+      "IDENTIFIER(concat('ord', 'ers'))")
+    sources.zipWithIndex.foreach {
+      case (source, index) =>
+        val name = s"paimon.history.cn.v$index"
+        sql("USE paimon.history.cn")
+        sql(s"CREATE VIEW $name AS SELECT * FROM $source")
+        sql("USE paimon.history")
+        checkAnswer(sql(s"SELECT * FROM $name"), Row(11))
+        val ddl = sql(s"SHOW CREATE TABLE $name").head().getString(0)
+        sql(s"DROP VIEW $name")
+        sql("USE spark_catalog.default")
+        sql(ddl)
+        checkAnswer(sql(s"SELECT * FROM $name"), Row(11))
+    }
+    sql("USE paimon.default")
+  }
+
+  test("recursive IDENTIFIER and temporary references leave the existing view untouched") {
+    sql("CREATE NAMESPACE paimon.guard.cn")
+    sql("USE paimon.guard.cn")
+    sql("CREATE TABLE orders (id INT) USING paimon")
+    sql("INSERT INTO orders VALUES (11)")
+    sql("CREATE VIEW saved AS SELECT * FROM orders")
+    Seq("IDENTIFIER('saved')", "IDENTIFIER(concat('paimon.guard.cn.', 'saved'))").foreach {
+      source =>
+        assert(intercept[IllegalArgumentException] {
+          sql(s"CREATE OR REPLACE VIEW saved AS SELECT * FROM $source")
+        }.getMessage.contains("Recursive Paimon view"))
+    }
+    sql("CREATE TEMP VIEW orders AS SELECT 55 AS id")
+    sql("CREATE GLOBAL TEMP VIEW global_orders AS SELECT 66 AS id")
+    try {
+      checkAnswer(sql("SELECT * FROM orders"), Row(55))
+      Seq("orders", "global_temp.global_orders", "IDENTIFIER('orders')").foreach {
+        source =>
+          assert(intercept[IllegalArgumentException] {
+            sql(s"CREATE OR REPLACE VIEW saved AS SELECT * FROM $source")
+          }.getMessage.contains("temporary view"))
+      }
+      checkAnswer(sql("SELECT * FROM saved"), Row(11))
+      sql("CREATE VIEW cte_view AS WITH orders AS (SELECT 99 AS id) SELECT * FROM orders")
+      checkAnswer(sql("SELECT * FROM cte_view"), Row(99))
+    } finally {
+      spark.catalog.dropTempView("orders")
+      spark.catalog.dropGlobalTempView("global_orders")
+      sql("USE paimon.default")
+    }
+  }
+
+  test("stored views distinguish SQL-on-files from a database named parquet") {
+    sql("CREATE NAMESPACE paimon.parquet")
+    sql("CREATE TABLE paimon.parquet.t (id INT) USING paimon")
+    sql("INSERT INTO paimon.parquet.t VALUES (12)")
+    sql("CREATE NAMESPACE paimon.paths.cn")
+    sql("USE paimon.paths.cn")
+    val path = tempDBDir.getCanonicalPath + "/input.parquet"
+    spark.range(16, 17).write.parquet(path)
+    val source = s"parquet.`$path`"
+    sql(s"CREATE VIEW files AS SELECT * FROM $source")
+    sql("CREATE VIEW normal AS SELECT * FROM parquet.t")
+    sql("USE spark_catalog.default")
+    checkAnswer(sql("SELECT * FROM paimon.paths.cn.files"), Row(16L))
+    checkAnswer(sql("SELECT * FROM paimon.paths.cn.normal"), Row(12))
+    sql("USE paimon.default")
+  }
+
+  test("recursive references through REST catalog aliases cannot replace an existing view") {
+    sql("CREATE NAMESPACE paimon.recursive_alias.cn")
+    sql("USE paimon.recursive_alias.cn")
+    sql("CREATE VIEW saved AS SELECT 11 AS id")
+    checkAnswer(sql("SELECT * FROM nested.recursive_alias.cn.saved"), Row(11))
+    val recursive = "SELECT * FROM nested.recursive_alias.cn.saved"
+    Seq(
+      s"CREATE OR REPLACE VIEW saved AS $recursive",
+      s"CALL sys.alter_view_dialect('saved', 'update', 'spark', '$recursive')"
+    ).foreach {
+      statement =>
+        assert(intercept[IllegalArgumentException] {
+          sql(statement).collect()
+        }.getMessage.contains("Recursive Paimon view"))
+        checkAnswer(sql("SELECT * FROM saved"), Row(11))
+    }
+    sql("USE paimon.default")
   }
 
   test("orphan cleanup resolves database wildcards like single tables even with no branches") {

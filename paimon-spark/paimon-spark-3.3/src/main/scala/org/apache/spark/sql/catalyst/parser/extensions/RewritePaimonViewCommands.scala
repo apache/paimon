@@ -21,7 +21,7 @@ package org.apache.spark.sql.catalyst.parser.extensions
 import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.catalyst.plans.logical.{CreatePaimonView, DropPaimonView, ResolvedIdentifier}
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{PaimonViewSql, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, UnresolvedDBObjectName, UnresolvedView}
 import org.apache.spark.sql.catalyst.analysis.SimpleAnalyzer.ResolveNamespace
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -45,6 +45,7 @@ case class RewritePaimonViewCommands(spark: SparkSession)
           query,
           allowExisting,
           replace) =>
+      PaimonViewSql.checkCatalogs(spark, properties.get(PaimonViewSql.RequiredCatalogs))
       CreatePaimonView(
         child = resolved,
         queryText = queryText,

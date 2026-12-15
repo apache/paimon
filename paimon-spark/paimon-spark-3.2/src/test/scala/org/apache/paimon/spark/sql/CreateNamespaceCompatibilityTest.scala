@@ -32,6 +32,15 @@ class CreateNamespaceCompatibilityTest extends PaimonSparkTestWithRestCatalogBas
       .set("spark.sql.catalog.fs.warehouse", tempDBDir.getCanonicalPath + "/fs")
   }
 
+  test("resolve an aggregate in a stored REST view on Spark 3.2") {
+    sql("CREATE NAMESPACE paimon.stats.cn")
+    sql("CREATE TABLE paimon.stats.cn.t (id INT) USING paimon")
+    sql("USE paimon.stats.cn")
+    sql("CREATE VIEW totals AS SELECT count(*) AS n FROM t")
+    sql("USE paimon.default")
+    checkAnswer(sql("SELECT * FROM paimon.stats.cn.totals"), Row(0L))
+  }
+
   test("create a database using Spark 3.2's namespace command") {
     sql("CREATE NAMESPACE fs.ordinary")
     checkAnswer(sql("SHOW NAMESPACES IN fs LIKE 'ordinary'"), Row("ordinary"))

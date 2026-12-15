@@ -19,15 +19,16 @@
 package org.apache.paimon.spark.catalyst.analysis
 
 import org.apache.paimon.catalog.Catalog.ViewNotExistException
+import org.apache.paimon.catalog.DelegateCatalog
+import org.apache.paimon.options.CatalogOptions
+import org.apache.paimon.rest.{RESTCatalog, RESTCatalogInternalOptions, RESTCatalogOptions}
 import org.apache.paimon.spark.catalog.SupportView
 
-import org.apache.spark.sql.{PaimonUtils, SparkSession}
-import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
-import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.PaimonViewSql.Definition
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.catalog.{Identifier, PaimonLookupCatalog}
-import org.apache.spark.sql.paimon.shims.SparkShimLoader
 
+import java.net.URI
 import java.util.Locale
 
 import scala.collection.mutable
@@ -39,15 +40,20 @@ private[spark] class PaimonViewDependencyChecker(spark: SparkSession) extends Pa
 
   // Reuse only within one resolution traversal, never across queries or metadata changes.
   private val completedDepths = mutable.Map[ViewReference, Int]()
+  private val restCatalogNames = mutable.Map[RestWarehouse, String]()
   private val maxNestedViewDepth = spark.sessionState.conf.maxNestedViewDepth
 
-  def validate(catalog: SupportView, ident: Identifier, queryText: String): Unit = {
+  def validate(
+      catalog: SupportView,
+      ident: Identifier,
+      query: Definition,
+      context: Seq[String]): Unit = {
     val active = mutable.ArrayBuffer[ViewReference]()
 
     def visit(
         currentCatalog: SupportView,
         currentIdent: Identifier,
-        currentQueryText: => String): Int = {
+        definition: => (Definition, Seq[String])): Int = {
       val reference = viewReference(currentCatalog, currentIdent)
       val cycleStart = active.indexOf(reference)
       if (cycleStart >= 0) {
@@ -73,18 +79,24 @@ private[spark] class PaimonViewDependencyChecker(spark: SparkSession) extends Pa
           depth
         case None =>
           // Load first so that a table at the depth limit is not counted as another view.
-          val query = currentQueryText
+          val (query, viewContext) = definition
           checkDepth(1)
           active += reference
           try {
-            val childDepth = viewDependencies(query).foldLeft(0) {
+            val childDepth = viewDependencies(query, viewContext).foldLeft(0) {
               case (depth, (dependencyCatalog, dependencyIdent)) =>
                 val dependencyDepth =
                   try {
                     visit(
                       dependencyCatalog,
-                      dependencyIdent,
-                      dependencyCatalog.loadView(dependencyIdent).query(SupportView.DIALECT))
+                      dependencyIdent, {
+                        val view = PaimonViewResolver.definitionOf(
+                          dependencyCatalog.loadView(dependencyIdent))
+                        (
+                          view,
+                          PaimonViewResolver.contextOf(view, dependencyCatalog, dependencyIdent))
+                      }
+                    )
                   } catch {
                     case _: ViewNotExistException => 0
                   }
@@ -99,34 +111,25 @@ private[spark] class PaimonViewDependencyChecker(spark: SparkSession) extends Pa
       }
     }
 
-    visit(catalog, ident, queryText)
+    visit(catalog, ident, (query, context))
   }
 
-  private def viewDependencies(queryText: String): Seq[(SupportView, Identifier)] = {
-    val parsedPlan = PaimonUtils.parseQueryCompat(spark.sessionState.sqlParser, queryText)
-    val earlyRules = SparkShimLoader.shim.earlyBatchRules()
-    val rewritten = earlyRules.foldLeft(parsedPlan)((plan, rule) => rule.apply(plan))
+  private def viewDependencies(
+      query: Definition,
+      context: Seq[String]): Seq[(SupportView, Identifier)] = {
+    val parsedPlan = query.parse(spark)
     val dependencies = mutable.ArrayBuffer[(SupportView, Identifier)]()
-
-    def collectDependencies(plan: LogicalPlan): Unit = {
-      plan.foreach {
-        node =>
-          node match {
-            case UnresolvedRelation(
-                  CatalogAndIdentifier(dependencyCatalog: SupportView, dependencyIdent),
-                  _,
-                  _) =>
-              dependencies += ((dependencyCatalog, dependencyIdent))
-            case _ =>
-          }
-          node.expressions.foreach {
-            _.collect { case subquery: SubqueryExpression => subquery.plan }
-              .foreach(collectDependencies)
-          }
+    // Use the same traversal as expansion, including the source of a RelationTimeTravel leaf.
+    PaimonViewResolver.qualify(
+      spark,
+      parsedPlan,
+      context,
+      {
+        case CatalogAndIdentifier(dependencyCatalog: SupportView, dependencyIdent) =>
+          dependencies += ((dependencyCatalog, dependencyIdent))
+        case _ =>
       }
-    }
-
-    collectDependencies(rewritten)
+    )
     dependencies.toSeq
   }
 
@@ -135,10 +138,30 @@ private[spark] class PaimonViewDependencyChecker(spark: SparkSession) extends Pa
       if (catalog.paimonCatalog().caseSensitive()) name else name.toLowerCase(Locale.ROOT)
     }
     ViewReference(
-      catalog.paimonCatalogName(),
-      ident.namespace().toSeq.map(normalize),
+      catalogName(catalog),
+      Seq(normalize(catalog.getDatabaseNameFromNamespace(ident.namespace()))),
       normalize(ident.name()))
   }
+
+  // Two Spark aliases can point to the same REST objects. Use the first alias for cycle
+  // detection and error messages, keeping endpoint and warehouse details out of the path.
+  private def catalogName(catalog: SupportView): String = {
+    val name = catalog.paimonCatalogName()
+    DelegateCatalog.rootCatalog(catalog.paimonCatalog()) match {
+      case rest: RESTCatalog =>
+        val options = rest.options()
+        // URI equality ignores case in the scheme and host, but preserves the path's case.
+        val key = RestWarehouse(
+          URI.create(options.get(RESTCatalogOptions.URI.key()).stripSuffix("/")).normalize(),
+          options.get(CatalogOptions.WAREHOUSE.key()),
+          options.get(RESTCatalogInternalOptions.PREFIX.key())
+        )
+        restCatalogNames.getOrElseUpdate(key, name)
+      case _ => name
+    }
+  }
+
+  private case class RestWarehouse(uri: URI, warehouse: String, prefix: String)
 
   private case class ViewReference(catalogName: String, namespace: Seq[String], name: String) {
     def displayName: String = (catalogName +: namespace :+ name).mkString(".")
