@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, Codege
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.GenericArrayData
-import org.apache.spark.sql.types.{ArrayType => SparkArrayType, DataType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType => SparkArrayType, DataType, MapType, StructField, StructType, UserDefinedType}
 
 import scala.collection.mutable
 
@@ -95,7 +95,7 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
             followThreeValuedLogic)
           if attr.references.subsetOf(outputSet) && lf.references.isEmpty =>
         extractExistsMembershipAtom(attr, lv, body) match {
-          case Some((target, literal)) =>
+          case Some((target, literal, _)) =>
             PaimonArrayExists(target, literal, lf, followThreeValuedLogic)
           case None => ex
         }
@@ -112,9 +112,9 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
       splitConjunctivePredicates(body).flatMap {
         atom =>
           extractExistsMembershipAtom(attr, lv, atom).map {
-            case (target, literal) if literal.dataType.isInstanceOf[SparkArrayType] =>
+            case (target, literal, true) =>
               PaimonArraysOverlap(target, literal)
-            case (target, literal) =>
+            case (target, literal, false) =>
               PaimonArrayContains(target, literal)
           }
       }
@@ -126,7 +126,8 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
       case GetArrayStructFields(attr: Attribute, field, ordinal, numFields, containsNull)
           if attr.references.subsetOf(outputSet) &&
             attr.dataType.isInstanceOf[SparkArrayType] &&
-            attr.dataType.asInstanceOf[SparkArrayType].elementType.isInstanceOf[StructType] =>
+            attr.dataType.asInstanceOf[SparkArrayType].elementType.isInstanceOf[StructType] &&
+            isSupportedScalarType(field.dataType) =>
         Some(PaimonArrayField(attr, Literal(field.name), field, ordinal, numFields, containsNull))
 
       case ArrayTransform(
@@ -134,7 +135,7 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
             LambdaFunction(GetStructField(lv: NamedLambdaVariable, ordinal, _), args, _))
           if attr.references.subsetOf(
             outputSet) && args.nonEmpty && lv.exprId == args.head.exprId =>
-        buildArrayField(attr, ordinal)
+        buildArrayField(attr, ordinal).filter(af => isSupportedScalarType(af.field.dataType))
 
       case array
           if !array.isInstanceOf[GetArrayStructFields] &&
@@ -145,6 +146,11 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
 
       case _ => None
     }
+
+  private def isSupportedScalarType(dataType: DataType): Boolean = dataType match {
+    case _: SparkArrayType | _: StructType | _: MapType | _: UserDefinedType[_] => false
+    case _ => true
+  }
 
   private def buildArrayField(attr: Attribute, ordinal: Int): Option[PaimonArrayField] = {
     attr.dataType match {
@@ -169,26 +175,29 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
       expr: Expression): Option[(Expression, DataType)] = expr match {
     case v: NamedLambdaVariable if v.exprId == lv.exprId =>
       attr.dataType match {
-        case SparkArrayType(elemType, _) => Some((attr, elemType))
+        case SparkArrayType(elemType, _) if isSupportedScalarType(elemType) =>
+          Some((attr, elemType))
         case _ => None
       }
     case GetStructField(v: NamedLambdaVariable, ordinal, _) if v.exprId == lv.exprId =>
-      buildArrayField(attr, ordinal).map(af => (af, af.field.dataType))
+      buildArrayField(attr, ordinal)
+        .filter(af => isSupportedScalarType(af.field.dataType))
+        .map(af => (af, af.field.dataType))
     case _ => None
   }
 
   private def extractExistsMembershipAtom(
       attr: Attribute,
       lv: NamedLambdaVariable,
-      atom: Expression): Option[(Expression, Literal)] = atom match {
+      atom: Expression): Option[(Expression, Literal, Boolean)] = atom match {
     case EqualTo(left, lit: Literal) if lit.value != null =>
       extractLambdaTarget(attr, lv, left).collect {
-        case (target, elemType) if lit.dataType == elemType => (target, lit)
+        case (target, elemType) if lit.dataType == elemType => (target, lit, false)
       }
 
     case EqualTo(lit: Literal, right) if lit.value != null =>
       extractLambdaTarget(attr, lv, right).collect {
-        case (target, elemType) if lit.dataType == elemType => (target, lit)
+        case (target, elemType) if lit.dataType == elemType => (target, lit, false)
       }
 
     case In(value, list) if list.nonEmpty && list.forall(_.isInstanceOf[Literal]) =>
@@ -203,7 +212,8 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
                   target,
                   Literal(
                     new GenericArrayData(nonNullValues.toArray),
-                    SparkArrayType(elemType, containsNull = false))))
+                    SparkArrayType(elemType, containsNull = false)),
+                  true))
             } else {
               None
             }
@@ -222,7 +232,8 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
                 target,
                 Literal(
                   new GenericArrayData(nonNullValues),
-                  SparkArrayType(elemType, containsNull = false))))
+                  SparkArrayType(elemType, containsNull = false)),
+                true))
           } else {
             None
           }

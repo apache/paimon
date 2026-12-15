@@ -200,6 +200,35 @@ class ArrayRowPredicatePushDownTest extends PaimonSparkTestBase {
       assert(!hasArrayPredicate(qCompositeChild))
       checkAnswer(sql(qCompositeChild), Seq(Row(1)))
 
+      val qCompositeChildExists =
+        "SELECT id FROM t WHERE exists(tags, x -> x.ignored = array(1)) ORDER BY id"
+      assert(!hasArrayPredicate(qCompositeChildExists))
+      checkAnswer(sql(qCompositeChildExists), Seq(Row(1)))
+
+      val qConjunctiveExistsWithComposite =
+        "SELECT id FROM t WHERE exists(tags, x -> x.ignored = array(1) AND x.tag_id = 10L) ORDER BY id"
+      val compositeConjFilters = getPaimonScan(qConjunctiveExistsWithComposite).pushedDataFilters
+      assert(compositeConjFilters.contains(builder.arrayContains("tags.tag_id", 10L)))
+      assert(compositeConjFilters.count {
+        case leaf: LeafPredicate =>
+          leaf.function() == ArrayContains.INSTANCE ||
+          leaf.function() == ArraysOverlap.INSTANCE
+        case _ => false
+      } == 1)
+      checkAnswer(sql(qConjunctiveExistsWithComposite), Seq(Row(1)))
+
+      val qConjunctiveExistsWithStruct =
+        "SELECT id FROM t WHERE exists(tags, x -> x.nested = named_struct('a', 1) AND x.tag_id = 10L) ORDER BY id"
+      val structConjFilters = getPaimonScan(qConjunctiveExistsWithStruct).pushedDataFilters
+      assert(structConjFilters.contains(builder.arrayContains("tags.tag_id", 10L)))
+      assert(structConjFilters.count {
+        case leaf: LeafPredicate =>
+          leaf.function() == ArrayContains.INSTANCE ||
+          leaf.function() == ArraysOverlap.INSTANCE
+        case _ => false
+      } == 1)
+      checkAnswer(sql(qConjunctiveExistsWithStruct), Seq(Row(1)))
+
       val qNestedDepth = "SELECT id FROM t WHERE array_contains(tags.nested.a, 1) ORDER BY id"
       assert(!hasArrayPredicate(qNestedDepth))
       checkAnswer(sql(qNestedDepth), Seq(Row(1)))
@@ -256,6 +285,92 @@ class ArrayRowPredicatePushDownTest extends PaimonSparkTestBase {
             s"Unexpected pushdown for sub-microsecond timestamp query: $query"
           )
           checkAnswer(sql(query), Seq(Row(1)))
+      }
+    }
+  }
+
+  test("do not push down array predicates with floating-point zero literals") {
+    withTable("fp_zero_arr") {
+      sql("""
+            |CREATE TABLE fp_zero_arr (
+            |  id INT,
+            |  dscores ARRAY<DOUBLE>,
+            |  fscores ARRAY<FLOAT>,
+            |  tags ARRAY<STRUCT<dscore: DOUBLE, fscore: FLOAT>>
+            |) TBLPROPERTIES (
+            |  'bucket' = '-1',
+            |  'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true'
+            |)
+            |""".stripMargin)
+
+      sql("""
+            |INSERT INTO fp_zero_arr VALUES
+            |  (1, array(CAST(-0.0 AS DOUBLE)), array(CAST(-0.0 AS FLOAT)),
+            |      array(named_struct('dscore', CAST(-0.0 AS DOUBLE), 'fscore', CAST(-0.0 AS FLOAT)))),
+            |  (2, array(CAST(0.0 AS DOUBLE)), array(CAST(0.0 AS FLOAT)),
+            |      array(named_struct('dscore', CAST(0.0 AS DOUBLE), 'fscore', CAST(0.0 AS FLOAT)))),
+            |  (3, array(CAST(2.5 AS DOUBLE)), array(CAST(1.5 AS FLOAT)),
+            |      array(named_struct('dscore', CAST(2.5 AS DOUBLE), 'fscore', CAST(1.5 AS FLOAT))))
+            |""".stripMargin)
+
+      def hasArrayPushDown(query: String): Boolean = {
+        getPaimonScan(query).pushedDataFilters.exists {
+          case leaf: LeafPredicate =>
+            leaf.function() == ArrayContains.INSTANCE ||
+            leaf.function() == ArraysOverlap.INSTANCE
+          case _ => false
+        }
+      }
+
+      // Floating-point zero literals (+0.0 / -0.0, FLOAT / DOUBLE) must not be pushed down
+      // because Spark treats -0.0 and +0.0 as equal whereas multivalue index keys do not.
+      Seq(
+        (
+          "SELECT id FROM fp_zero_arr WHERE array_contains(dscores, CAST(0.0 AS DOUBLE)) ORDER BY id",
+          Seq(Row(1), Row(2))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE array_contains(dscores, CAST(-0.0 AS DOUBLE)) ORDER BY id",
+          Seq(Row(1), Row(2))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE arrays_overlap(dscores, array(CAST(0.0 AS DOUBLE), CAST(2.5 AS DOUBLE))) ORDER BY id",
+          Seq(Row(1), Row(2), Row(3))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE array_contains(fscores, CAST(0.0 AS FLOAT)) ORDER BY id",
+          Seq(Row(1), Row(2))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE array_contains(fscores, CAST(-0.0 AS FLOAT)) ORDER BY id",
+          Seq(Row(1), Row(2))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE array_contains(tags.dscore, CAST(0.0 AS DOUBLE)) ORDER BY id",
+          Seq(Row(1), Row(2))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE array_contains(tags.dscore, CAST(-0.0 AS DOUBLE)) ORDER BY id",
+          Seq(Row(1), Row(2))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE arrays_overlap(tags.dscore, array(CAST(-0.0 AS DOUBLE), CAST(2.5 AS DOUBLE))) ORDER BY id",
+          Seq(Row(1), Row(2), Row(3))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE exists(tags, x -> x.dscore = CAST(0.0 AS DOUBLE)) ORDER BY id",
+          Seq(Row(1), Row(2))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE exists(tags, x -> x.fscore = CAST(-0.0 AS FLOAT)) ORDER BY id",
+          Seq(Row(1), Row(2)))
+      ).foreach {
+        case (query, expected) =>
+          assert(!hasArrayPushDown(query), s"Unexpected pushdown for floating-point zero: $query")
+          checkAnswer(sql(query), expected)
+      }
+
+      // Non-zero floating-point literals should still push down cleanly.
+      Seq(
+        "SELECT id FROM fp_zero_arr WHERE array_contains(dscores, CAST(2.5 AS DOUBLE)) ORDER BY id",
+        "SELECT id FROM fp_zero_arr WHERE array_contains(tags.dscore, CAST(2.5 AS DOUBLE)) ORDER BY id",
+        "SELECT id FROM fp_zero_arr WHERE exists(tags, x -> x.fscore = CAST(1.5 AS FLOAT)) ORDER BY id"
+      ).foreach {
+        query =>
+          assert(hasArrayPushDown(query), s"Expected pushdown for non-zero float query: $query")
+          checkAnswer(sql(query), Seq(Row(3)))
       }
     }
   }
