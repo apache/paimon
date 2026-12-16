@@ -24,20 +24,9 @@ from types import SimpleNamespace
 from typing import Optional
 from urllib.parse import urlsplit
 
-from pypaimon.catalog.native_catalog import _option_value_to_string, _options_to_native
+from pypaimon.catalog.native_catalog import _option_value_to_string, _options_to_native, native_filesystem_path
 from pypaimon.common.options.config import CatalogOptions, FuseOptions, OssOptions
 from pypaimon.common.options.options_utils import OptionsUtils
-
-
-def _native_variant_write_supported(table, columns=None):
-    """Rust 0.5.0 omits Java-required field IDs inside shredded VARIANTs."""
-    if not table.options.variant_shredding_schema():
-        return True
-    from pypaimon.schema.data_types import AtomicType
-
-    names = set(table.field_names if columns is None else columns)
-    return not any(field.name in names and isinstance(field.type, AtomicType) and field.type.type == 'VARIANT'
-                   for field in table.fields)
 
 
 def _native_blob_view_supported(table, read_names) -> bool:
@@ -395,7 +384,7 @@ def _retain_filesystem_table(table, catalog, native=None):
             return native
         return catalog.table_from_resolved_schema(
             (table.identifier.get_database_name(), table.identifier.get_table_name()),
-            table.table_path, _resolved_schema_json(table), branch=table.current_branch())
+            native_filesystem_path(table.table_path), _resolved_schema_json(table), branch=table.current_branch())
     base = cache.get_or_create(key, create)
     if native is not None and 'query-auth.enabled' not in table.table_schema.options:
         _table_handle(table, catalog, table.identifier, lambda: base)

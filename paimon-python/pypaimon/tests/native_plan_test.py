@@ -961,8 +961,9 @@ class NativePlanTest(unittest.TestCase):
         native_table.branch.return_value = 'dev'
         fake_df = ModuleType('pypaimon_rust.datafusion')
         fake_df.Table = Mock()
-        fake_df.Table.from_rest_response.return_value = native_table
         fake_df.PaimonCatalog = Mock()
+        catalog = fake_df.PaimonCatalog.return_value
+        catalog.table_from_rest_response.return_value = native_table
         fake_module = ModuleType('pypaimon_rust')
         fake_module.datafusion = fake_df
         with patch.dict(sys.modules, {'pypaimon_rust': fake_module,
@@ -981,13 +982,14 @@ class NativePlanTest(unittest.TestCase):
             native_table.copy_with_pinned_snapshot.assert_called_once_with(None)
             del table._read_snapshot
             self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
-        fake_df.PaimonCatalog.assert_not_called()
-        fake_df.Table.from_rest_response.assert_called_once_with(
-            response, database='db', table='t$branch_dev',
-            rest_options=_catalog_options(table))
-        self.assertEqual(fake_df.Table.from_rest_response.call_args[1]['rest_options']['fs.oss.impl'], 'cpp')
+        fake_df.PaimonCatalog.assert_called_once_with(
+            dict(_catalog_options(table), metastore='rest'), config_required=False)
+        self.assertEqual(fake_df.PaimonCatalog.call_args[0][0]['fs.oss.impl'], 'cpp')
+        catalog.table_from_rest_response.assert_called_once_with(
+            ('db', 't$branch_dev'), response, initial_data_token=None)
+        fake_df.Table.from_rest_response.assert_not_called()
         self.assertEqual(native_table.copy_with_resolved_schema.call_args_list,
-                         [call(resolved, branch='dev')] * 5)
+                         [call(resolved, branch='dev')] * 2)
         self.assertEqual(native_table.new_read_builder.call_count, 4)
         pinned_table.new_read_builder.assert_called_once_with()
 

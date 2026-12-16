@@ -18,12 +18,14 @@
 """Process-local Rust catalogs and the metadata boundary shared by both catalogs."""
 
 import json
+import math
 import os
 from threading import Lock
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from pypaimon.common.json_util import JSON
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 
 
@@ -42,8 +44,15 @@ def _option_value_to_string(value) -> str:
 
 def _options_to_native(options) -> dict:
     """Encode all effective options for Rust; None represents an unset option."""
-    return {str(key): _option_value_to_string(value)
-            for key, value in options.items() if value is not None}
+    encoded = {str(key): _option_value_to_string(value)
+               for key, value in options.items() if value is not None}
+    # Keep typed table defaults and build overrides identical across the string ABI.
+    # An explicit override can still replace a non-finite default before use.
+    key = CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM.key()
+    value = options.get(key)
+    if isinstance(value, (bool, float)) and math.isfinite(value):
+        encoded[key] = str(int(value))
+    return encoded
 
 
 class _CatalogHandles:
@@ -108,6 +117,15 @@ def configure_rest_catalog(context, config_required):
     return resolved
 
 
+def native_filesystem_path(path):
+    # Python accepts encoded file URIs as warehouse/table roots. Rust FileIO
+    # treats '%' literally to preserve partition values such as pt=a%2Fb.
+    if path.startswith('file:') and '%' in path:
+        from pypaimon.filesystem.local_file_io import LocalFileIO
+        return str(LocalFileIO._to_file(path))
+    return path
+
+
 def native_catalog(context, metastore, options=None):
     if metastore not in ('filesystem', 'rest'):
         return None
@@ -121,6 +139,8 @@ def native_catalog(context, metastore, options=None):
                 'file', 'oss', 's3', 's3a', 'gs', 'az', 'abfs', 'abfss'):
             return None
     effective = dict(properties if options is None else options, metastore=metastore)
+    if metastore == 'filesystem' and 'warehouse' in effective:
+        effective['warehouse'] = native_filesystem_path(effective['warehouse'])
     handles = vars(context).setdefault('_native_catalog_handles', _CatalogHandles())
     return handles.get(factory, properties, effective)
 

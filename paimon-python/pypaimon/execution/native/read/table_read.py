@@ -31,7 +31,7 @@ from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
-from pypaimon.schema.data_types import DataField, MapType
+from pypaimon.schema.data_types import DataField
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.data_evolution_utils import is_dedicated, row_id_groups
 
@@ -118,8 +118,6 @@ class NativeTableRead:
             return self._fallback(
                 "the table uses an unsupported BLOB view")
         try:
-            if not self._orc_shared_shredding_supported(splits):
-                return self._fallback("ORC shared-shredding MAP columns require the Python reader")
             from pypaimon.execution.native.read.split_adapter import native_split_from_python
         except Exception as e:
             runtime._raise_if_native_fork_safety_error(e)
@@ -186,25 +184,6 @@ class NativeTableRead:
             file_name = data_file.file_name.lower()
             if (not file_name.endswith(_NATIVE_READ_FILE_SUFFIXES)
                     and not file_name.endswith(_NATIVE_BLOB_FILE_SUFFIXES)):
-                return False
-        return True
-
-    def _orc_shared_shredding_supported(self, splits):
-        # Rust 0.5.0 cannot restore Java's ORC shared-shredding MAP metadata.
-        # Check retained files and schemas: current write options may have changed.
-        table = self._read.table
-        if not any(isinstance(field.type, MapType) for field in table.fields):
-            return True
-        schema_ids = {file.schema_id for split in splits for file in split.files
-                      if file.file_name.lower().endswith('.orc')}
-        if not schema_ids:
-            return True
-        if any(table.options.map_storage_layout(field.name) == 'shared-shredding' for field in table.fields):
-            return False
-        for schema_id in schema_ids:
-            schema = table.schema_manager.get_schema(schema_id)
-            options = CoreOptions.from_dict(schema.options)
-            if any(options.map_storage_layout(field.name) == 'shared-shredding' for field in schema.fields):
                 return False
         return True
 
