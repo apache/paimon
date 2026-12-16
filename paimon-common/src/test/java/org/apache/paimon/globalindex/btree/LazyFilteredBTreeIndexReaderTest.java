@@ -173,7 +173,10 @@ public class LazyFilteredBTreeIndexReaderTest extends AbstractIndexReaderTest {
                             }
                             assertResult(result.result(), expected);
                             assertThat(result.contributingFieldIds()).containsExactly(1);
-                            if (comparator.compare(bounds[0], bounds[1]) <= 0) {
+                            // File pruning skips empty ranges before reaching the BTree reader.
+                            int boundsOrder = comparator.compare(bounds[0], bounds[1]);
+                            if (boundsOrder < 0
+                                    || (boundsOrder == 0 && lowerInclusive && upperInclusive)) {
                                 verify(btreeReader)
                                         .visitRange(
                                                 bounds[0],

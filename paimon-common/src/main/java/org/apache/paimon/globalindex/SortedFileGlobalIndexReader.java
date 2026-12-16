@@ -212,13 +212,24 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         return visitRange(fieldRef, from, to, reader -> visitBetween(reader, from, to));
     }
 
-    /** Prune files using enclosing inclusive bounds, then apply the exact range in the reader. */
+    /** Select files for an inclusive range. */
     protected CompletableFuture<Optional<GlobalIndexResult>> visitRange(
             FieldRef fieldRef,
             Object from,
             Object to,
             Function<R, Optional<GlobalIndexResult>> visitor) {
         return visitParallel(() -> fileSelector.visitBetween(fieldRef, from, to), visitor);
+    }
+
+    /** Apply both bounds before checking the scan budget and opening readers. */
+    protected CompletableFuture<Optional<GlobalIndexResult>> visitRange(
+            Object from,
+            Object to,
+            boolean fromInclusive,
+            boolean toInclusive,
+            Function<R, Optional<GlobalIndexResult>> visitor) {
+        return visitParallel(
+                () -> fileSelector.selectRange(from, to, fromInclusive, toInclusive), visitor);
     }
 
     @Override

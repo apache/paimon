@@ -272,9 +272,10 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
     public CompletableFuture<Optional<GlobalIndexResult>> visitRange(
             FieldRef fieldRef, Object from, Object to, boolean fromInclusive, boolean toInclusive) {
         return visitRange(
-                fieldRef,
                 from,
                 to,
+                fromInclusive,
+                toInclusive,
                 reader -> reader.visitRange(from, to, fromInclusive, toInclusive));
     }
 

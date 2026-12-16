@@ -143,7 +143,12 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
     }
 
     Optional<GlobalIndexResult> visitBetween(Object from, Object to) {
-        return createResult(between(from, to));
+        return visitRange(from, to, true, true);
+    }
+
+    Optional<GlobalIndexResult> visitRange(
+            Object from, Object to, boolean fromInclusive, boolean toInclusive) {
+        return createResult(rangeQuery(from, to, fromInclusive, toInclusive));
     }
 
     RoaringNavigableMap64 like(Predicate<Object> keyPredicate) {
@@ -327,12 +332,22 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
         return scanDictionary(key -> comparator.compare(key, literal) <= 0, null, literal);
     }
 
-    private RoaringNavigableMap64 between(Object from, Object to) {
-        if (from == null || to == null || comparator.compare(from, to) > 0) {
+    private RoaringNavigableMap64 rangeQuery(
+            Object from, Object to, boolean fromInclusive, boolean toInclusive) {
+        if (from == null || to == null) {
+            return new RoaringNavigableMap64();
+        }
+        int boundsOrder = comparator.compare(from, to);
+        if (boundsOrder > 0 || (boundsOrder == 0 && !(fromInclusive && toInclusive))) {
             return new RoaringNavigableMap64();
         }
         return scanDictionary(
-                key -> comparator.compare(key, from) >= 0 && comparator.compare(key, to) <= 0,
+                key -> {
+                    int lower = comparator.compare(key, from);
+                    int upper = comparator.compare(key, to);
+                    return (lower > 0 || (fromInclusive && lower == 0))
+                            && (upper < 0 || (toInclusive && upper == 0));
+                },
                 from,
                 to);
     }

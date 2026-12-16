@@ -32,7 +32,9 @@ import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.KeySerializer;
+import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.ResultEntry;
+import org.apache.paimon.globalindex.UnionGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.options.Options;
@@ -415,6 +417,12 @@ public class LazyFilteredBitmapIndexReaderTest {
             assertRows(reader.visitGreaterThan(intFieldRef, 255).join(), 6L, 7L);
             assertRows(reader.visitGreaterOrEqual(intFieldRef, 255).join(), 5L, 6L, 7L);
             assertRows(reader.visitBetween(intFieldRef, -256, 255).join(), 1L, 2L, 3L, 4L, 5L);
+            assertRows(
+                    reader.visitRange(intFieldRef, -256, 255, false, true).join(), 2L, 3L, 4L, 5L);
+            assertRows(
+                    reader.visitRange(intFieldRef, -256, 255, true, false).join(), 1L, 2L, 3L, 4L);
+            assertRows(reader.visitRange(intFieldRef, -256, 255, false, false).join(), 2L, 3L, 4L);
+            assertRows(reader.visitRange(intFieldRef, -256, -256, false, true).join());
             assertRows(reader.visitBetween(intFieldRef, -255, 254).join(), 2L, 3L, 4L);
             assertRows(
                     reader.visitBetween(intFieldRef, -2000, 2000).join(),
@@ -659,6 +667,92 @@ public class LazyFilteredBitmapIndexReaderTest {
                         newDirectExecutorService())) {
             assertRows(reader.visitGreaterOrEqual(fieldRef, str("Y")).join(), 2L, 3L);
             assertThat(reader.visitContains(fieldRef, str("Z")).join()).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPairedRangePrunesFilesBeforeCheckingBudget(boolean fitsBudget) throws Exception {
+        GlobalIndexIOMeta left =
+                writeData(Arrays.asList(Pair.of(str("A"), 0L), Pair.of(str("B"), 1L)));
+        GlobalIndexIOMeta middle =
+                writeData(Arrays.asList(Pair.of(str("C"), 2L), Pair.of(str("D"), 3L)));
+        GlobalIndexIOMeta right =
+                writeData(Arrays.asList(Pair.of(str("E"), 4L), Pair.of(str("F"), 5L)));
+        Options options = new Options();
+        long budget = fitsBudget ? middle.fileSize() : middle.fileSize() - 1;
+        options.set(
+                BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE,
+                org.apache.paimon.options.MemorySize.ofBytes(budget));
+        CountingGlobalIndexFileReader counting = new CountingGlobalIndexFileReader();
+        GlobalIndexReader reader =
+                new BitmapGlobalIndexer(dataField, options)
+                        .createReader(
+                                counting,
+                                Arrays.asList(left, middle, right),
+                                6,
+                                null,
+                                newDirectExecutorService());
+        RowType rowType = RowType.of(dataField);
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(rowType, ignored -> Collections.singletonList(reader))) {
+            // Each bound alone selects two files. Only the middle file overlaps (B, E).
+            Predicate range =
+                    PredicateBuilder.and(
+                            builder.greaterThan(0, str("B")), builder.lessThan(0, str("E")));
+            if (fitsBudget) {
+                assertRows(evaluator.evaluate(range), 2L, 3L);
+                assertThat(counting.openCount()).isOne();
+            } else {
+                assertThat(evaluator.evaluate(range)).isEmpty();
+                assertThat(counting.openCount()).isZero();
+            }
+
+            Predicate empty =
+                    PredicateBuilder.and(
+                            builder.greaterThan(0, str("A")), builder.lessOrEqual(0, str("A")));
+            assertRows(evaluator.evaluate(empty));
+            assertThat(counting.openCount()).isEqualTo(fitsBudget ? 1 : 0);
+        }
+    }
+
+    @Test
+    void testRangeAcrossOffsetReadersRequiresEveryResult() throws Exception {
+        GlobalIndexIOMeta first = writeData(Collections.singletonList(Pair.of(str("B"), 0L)));
+        GlobalIndexIOMeta second = writeData(Collections.singletonList(Pair.of(str("B"), 0L)));
+        GlobalIndexIOMeta extra = writeData(Collections.singletonList(Pair.of(str("C"), 1L)));
+        Options options = new Options();
+        options.set(
+                BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE,
+                org.apache.paimon.options.MemorySize.ofBytes(
+                        Math.max(first.fileSize(), second.fileSize())));
+        BitmapGlobalIndexer indexer = new BitmapGlobalIndexer(dataField, options);
+        GlobalIndexReader left =
+                indexer.createReader(
+                        fileReader,
+                        Collections.singletonList(first),
+                        1,
+                        null,
+                        newDirectExecutorService());
+        GlobalIndexReader right =
+                indexer.createReader(
+                        fileReader,
+                        Arrays.asList(second, extra),
+                        2,
+                        null,
+                        newDirectExecutorService());
+        try (GlobalIndexReader union =
+                new UnionGlobalIndexReader(
+                        Arrays.asList(
+                                new OffsetGlobalIndexReader(left, 10, 10),
+                                new OffsetGlobalIndexReader(right, 20, 21)))) {
+            assertRows(
+                    union.visitRange(fieldRef, str("A"), str("C"), false, false).join(), 10L, 20L);
+            // Including C exceeds the second reader's budget. Returning only row 10 would lose
+            // rows.
+            assertThat(union.visitRange(fieldRef, str("A"), str("C"), false, true).join())
+                    .isEmpty();
         }
     }
 
