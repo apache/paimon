@@ -196,16 +196,16 @@ def test_rename_non_sequence_column_matching_padded_entry(tmp_path):
     assert _read_sequence_field_table(options, "ts") == [{"ts": 10, "amount": 100}]
 
 
-def test_rename_sequence_field_keeps_native_control_character(tmp_path):
+def test_rename_sequence_field_uses_java_control_character_trimming(tmp_path):
     other_column = "\x1cts"
-    catalog, options = _create_sequence_field_table(tmp_path, f"t0, {other_column}", other_column, python_rename=True)
+    catalog, options = _create_sequence_field_table(tmp_path, f"t0, {other_column}", other_column)
     catalog.alter_table("db.t", [SchemaChange.rename_column("ts", "stamp")])
-    assert _read_sequence_field_table(options, "stamp") == [{"stamp": 9, "amount": 900}]
+    assert _read_sequence_field_table(options, "stamp") == [{"stamp": 10, "amount": 100}]
 
 
 def test_rename_control_character_column_preserves_python_sequence_order(tmp_path):
     other_column = "\x1cts"
-    catalog, _ = _create_sequence_field_table(tmp_path, f"t0,{other_column}", other_column, python_rename=True)
+    catalog, _ = _create_sequence_field_table(tmp_path, f"t0,{other_column}", other_column)
     catalog.alter_table("db.t", [
         SchemaChange.rename_column(other_column, " ts"),
         SchemaChange.rename_column(" ts", "backup"),
@@ -219,14 +219,14 @@ def test_rename_control_character_column_preserves_python_sequence_order(tmp_pat
     assert read.new_read().to_arrow(splits).to_pylist() == [{"ts": 10, "amount": 100}]
 
 
-def test_rename_sequence_field_to_native_control_character(tmp_path):
-    catalog, options = _create_sequence_field_table(tmp_path, "t0, ts", python_rename=True)
-    new_name = "\x1cstamp"
-    catalog.alter_table("db.t", [
-        SchemaChange.rename_column("ts", " ts"),
-        SchemaChange.rename_column(" ts", new_name),
-    ])
-    assert _read_sequence_field_table(options, f'"{new_name}"') == [{new_name: 10, "amount": 100}]
+def test_rename_sequence_field_rejects_unrepresentable_control_character(tmp_path):
+    catalog, options = _create_sequence_field_table(tmp_path, "t0, ts")
+    with pytest.raises(RuntimeError, match="Cannot represent column"):
+        catalog.alter_table("db.t", [
+            SchemaChange.rename_column("ts", " ts"),
+            SchemaChange.rename_column(" ts", "\x1cstamp"),
+        ])
+    assert _read_sequence_field_table(options, "ts") == [{"ts": 10, "amount": 100}]
 
 
 if __name__ == "__main__":

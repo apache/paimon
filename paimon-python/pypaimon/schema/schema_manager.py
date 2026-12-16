@@ -25,7 +25,7 @@ from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import CoreOptions, Options
-from pypaimon.common.options.core_options import MergeEngine
+from pypaimon.common.options.core_options import JAVA_TRIM_CHARACTERS, MergeEngine
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.schema.column_directive_utils import (
     apply_add_column_directive, apply_directives,
@@ -46,12 +46,6 @@ from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
                                            UpdateColumnType, UpdateComment)
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.special_fields import SpecialFields
-
-
-# Python strips these control characters at field boundaries; the native reader keeps them.
-_PYTHON_ONLY_SEQUENCE_PADDING = re.compile(r"^\s*[\x1c-\x1f]|[\x1c-\x1f]\s*$")
-# Java's String.trim() removes characters up to U+0020.
-_JAVA_TRIM_CHARACTERS = "".join(chr(codepoint) for codepoint in range(0x21))
 
 
 def _find_field_index(fields: List[DataField], field_name: str) -> Optional[int]:
@@ -1388,7 +1382,6 @@ class SchemaManager:
         if sequence_field in new_options:
             sequence_fields = new_options[sequence_field].split(",")
             parsed_names = CoreOptions.from_dict(new_options).sequence_field()
-            original_names = {field.name for field in sequence_option_fields}
             final_names = {field.id: field.name for field in new_fields}
             sequence_names = {
                 field.name: final_names[field.id] for field in sequence_option_fields
@@ -1400,40 +1393,13 @@ class SchemaManager:
                 parsed_names.append("")
 
             for i, old_name in enumerate(parsed_names):
-                entry = sequence_fields[i]
-                # Preserve Java bindings to column names with whitespace Python strips.
-                java_name = entry.strip(_JAVA_TRIM_CHARACTERS)
-                java_final_name = sequence_names.get(java_name)
-                if java_final_name is not None and java_name != java_name.strip():
-                    if java_final_name == java_name:
-                        continue
-                    if (not java_final_name or "," in java_final_name
-                            or java_final_name != java_final_name.strip(_JAVA_TRIM_CHARACTERS)):
-                        raise ValueError(
-                            f"Cannot preserve Java sequence.field binding for {java_name!r} "
-                            f"after rename to {java_final_name!r}"
-                        )
-                    # The final name of the original Python field follows its ID.
-                    if (old_name in original_names
-                            and java_final_name.strip() != sequence_names.get(old_name)):
-                        raise ValueError(
-                            f"Ambiguous sequence.field rename from {java_name!r} to {java_final_name!r} "
-                            f"would change the existing Python binding for {old_name!r}"
-                        )
-                    sequence_fields[i] = java_final_name
+                new_name = sequence_names.get(old_name, old_name)
+                if new_name == old_name:
                     continue
-
-                new_name = sequence_names.get(old_name)
-                if new_name is None or (old_name != entry and (
-                    _PYTHON_ONLY_SEQUENCE_PADDING.search(entry)
-                    or _PYTHON_ONLY_SEQUENCE_PADDING.search(new_name)
-                )):
-                    sequence_fields[i] = rename_mappings.get(entry, entry)
-                elif new_name != old_name and (
-                    old_name == entry or ("," not in new_name and new_name == new_name.strip())
-                ):
-                    # A space keeps an empty field name even at the end of the list.
-                    sequence_fields[i] = new_name or " "
+                if "," in new_name or new_name != new_name.strip(JAVA_TRIM_CHARACTERS):
+                    raise ValueError(f"Cannot represent column '{new_name}' in '{sequence_field}'.")
+                # A space keeps an empty field name even at the end of a legacy schema's list.
+                sequence_fields[i] = new_name or " "
             new_options[sequence_field] = ",".join(sequence_fields[:len(parsed_names)])
 
         return new_options
