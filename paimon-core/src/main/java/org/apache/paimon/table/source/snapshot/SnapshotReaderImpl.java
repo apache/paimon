@@ -73,6 +73,7 @@ import org.apache.paimon.utils.SnapshotManager;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -620,7 +621,11 @@ public class SnapshotReaderImpl implements SnapshotReader {
                                                         bucket,
                                                         beforeVectors.get(file),
                                                         afterVectors.get(file)));
-                if (!isStreaming && diffMergesUnchangedFiles()) {
+                // with deletion vectors, only level 0 files are not merged yet
+                if (!isStreaming
+                        && diffMergesUnchangedFiles()
+                        && (!deletionVectors
+                                || hasLevel0File(beforeEntries, dataEntries, unchangedEntries))) {
                     keepOverlappingUnchangedFiles(unchangedEntries, beforeEntries, dataEntries);
                 }
 
@@ -918,11 +923,13 @@ public class SnapshotReaderImpl implements SnapshotReader {
 
     /**
      * Whether the value of a key in a diff also depends on the records in files which are unchanged
-     * between the two snapshots. With deletion vectors each file is already merged. Otherwise only
-     * a deduplicate table without sequence field can take the newest record as the value.
+     * between the two snapshots. A deletion vector table without merge-on-read only reads the
+     * changed files as before. Otherwise only a deduplicate table without sequence field can take
+     * the newest record as the value.
      */
     private boolean diffMergesUnchangedFiles() {
-        if (tableSchema.primaryKeys().isEmpty() || deletionVectors) {
+        if (tableSchema.primaryKeys().isEmpty()
+                || (deletionVectors && !options.deletionVectorsMergeOnRead())) {
             return false;
         }
         MergeEngine mergeEngine = options.mergeEngine();
@@ -987,6 +994,18 @@ public class SnapshotReaderImpl implements SnapshotReader {
             beforeEntries.addAll(overlapping);
             dataEntries.addAll(overlapping);
         }
+    }
+
+    @SafeVarargs
+    private static boolean hasLevel0File(Collection<ManifestEntry>... entries) {
+        for (Collection<ManifestEntry> list : entries) {
+            for (ManifestEntry entry : list) {
+                if (entry.file().level() == 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private RecordComparator keyComparator() {

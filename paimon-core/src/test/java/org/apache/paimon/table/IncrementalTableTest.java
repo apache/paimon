@@ -45,11 +45,13 @@ import org.apache.paimon.utils.TagManager;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN;
 import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE;
@@ -307,9 +309,10 @@ public class IncrementalTableTest extends TableTestBase {
                         "Tag end TAG1 with snapshot id 1 should be >= tag start TAG2 with snapshot id 2");
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"aggregation", "partial-update", "sequence-field"})
-    public void testTagIncrementalMergesUnchangedFiles(String mode) throws Exception {
+    @ParameterizedTest(name = "{0}, dv merge-on-read {1}")
+    @MethodSource("mergeModes")
+    public void testTagIncrementalMergesUnchangedFiles(String mode, boolean dvMergeOnRead)
+            throws Exception {
         Identifier identifier = identifier("T");
         Schema.Builder schema =
                 Schema.newBuilder()
@@ -319,6 +322,11 @@ public class IncrementalTableTest extends TableTestBase {
                         .primaryKey("pk")
                         .option("bucket", "1")
                         .option("write-only", "true");
+        if (dvMergeOnRead) {
+            // level 0 files are read and merged with the other files
+            schema.option("deletion-vectors.enabled", "true")
+                    .option("deletion-vectors.merge-on-read", "true");
+        }
         GenericRow current;
         boolean changed = true;
         switch (mode) {
@@ -363,6 +371,43 @@ public class IncrementalTableTest extends TableTestBase {
                 .containsExactlyElementsOf(expected);
 
         // the unchanged file of snapshot 2 does not overlap with the new file and is not read
+        IncrementalSplit split = incrementalSplit(table, "TAG1,TAG2");
+        assertThat(split.beforeFiles()).hasSize(1);
+        assertThat(split.afterFiles()).hasSize(2);
+    }
+
+    private static Stream<Arguments> mergeModes() {
+        return Stream.of("aggregation", "partial-update", "sequence-field")
+                .flatMap(mode -> Stream.of(Arguments.of(mode, false), Arguments.of(mode, true)));
+    }
+
+    @Test
+    public void testDeletionVectorIncrementalSkipsMergedFiles() throws Exception {
+        Identifier identifier = identifier("T");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.INT())
+                        .column("col2", DataTypes.INT())
+                        .primaryKey("pk")
+                        .option("bucket", "1")
+                        .option("sequence.field", "col1")
+                        .option("deletion-vectors.enabled", "true")
+                        .option("deletion-vectors.merge-on-read", "true")
+                        .build();
+        catalog.createTable(identifier, schema, true);
+        Table table = catalog.getTable(identifier);
+
+        // every write is compacted, so no file stays at level 0
+        write(table, ioManager, GenericRow.of(1, 100, 1), GenericRow.of(20, 7, 7));
+        write(table, ioManager, GenericRow.of(10, 1, 1));
+        table.createTag("TAG1", table.latestSnapshot().get().id());
+        write(table, ioManager, GenericRow.of(1, 200, null));
+        table.createTag("TAG2", table.latestSnapshot().get().id());
+
+        assertThat(read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2")))
+                .containsExactly(GenericRow.of(1, 200, null));
+        // the file of key 10 overlaps with the changed file of key 1 and 20, but is merged already
         IncrementalSplit split = incrementalSplit(table, "TAG1,TAG2");
         assertThat(split.beforeFiles()).hasSize(1);
         assertThat(split.afterFiles()).hasSize(2);
