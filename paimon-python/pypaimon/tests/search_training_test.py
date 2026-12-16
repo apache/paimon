@@ -347,10 +347,10 @@ def test_initially_empty_search_keeps_empty_training_view(tmp_path, target):
     query = table.search([0., 0.]).select(["state"])
     scan = DataEvolutionVectorScan.scan
 
-    def append_before_search(execution):
+    def append_before_search(execution, **kwargs):
         table.add(pa.Table.from_pylist([
             {"episode_index": 0, "frame_index": 0, "state": 10, "embedding": [0., 0.]}], schema=schema))
-        return scan(execution)
+        return scan(execution, **kwargs)
 
     options = {"streaming": False} if target == "to_torch" else {}
     with patch.object(DataEvolutionVectorScan, "scan", append_before_search):

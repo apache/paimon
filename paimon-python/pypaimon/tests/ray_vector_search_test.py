@@ -34,6 +34,7 @@ from pypaimon.multimodal.query import ScanQuery
 from pypaimon.execution.python.read.search import distributed_vector_search as search_module
 from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
+from pypaimon.table.source.search_dispatch import python_search_reader
 
 
 SCHEMA = pa.schema([
@@ -203,9 +204,9 @@ def test_empty_snapshot_does_not_follow_first_commit(table, ray_cluster):
     query = table.search([1., 1.]).select(["id"])
     scan = DataEvolutionVectorScan.scan
 
-    def append_before_scan(search_scan):
+    def append_before_scan(search_scan, **kwargs):
         add_rows(table, [[1., 1.]])
-        return scan(search_scan)
+        return scan(search_scan, **kwargs)
 
     with patch.object(DataEvolutionVectorScan, "scan", append_before_scan), \
             patch.object(RaySearchTaskExecutor, "map", side_effect=AssertionError("empty task")):
@@ -321,7 +322,7 @@ def test_refinement_uses_global_candidates(table):
 
     add_rows(table, [[0., 1.], [10., 1.], [20., 1.], [1., 1.]])
     query = table.search([1., 1.], options={"refine_factor": "2"}).limit(1)._for_execution()
-    reader = query._vector_search_builder(query).new_vector_search_read()
+    reader = python_search_reader(query._vector_search_builder(query).new_vector_search_read())
     distributed = search_module.DistributedVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     index_file = IndexFileMeta("ivf-flat", "fake", 1, 2, None)
     splits = [IndexVectorSearchSplit(0, 1, [index_file]), IndexVectorSearchSplit(2, 3, [index_file])]
@@ -349,7 +350,7 @@ def test_duplicate_scores_keep_plan_order(table):
     from pypaimon.index.index_file_meta import IndexFileMeta
 
     query = table.search([1., 1.]).limit(2)._for_execution()
-    reader = query._vector_search_builder(query).new_vector_search_read()
+    reader = python_search_reader(query._vector_search_builder(query).new_vector_search_read())
     distributed = search_module.DistributedVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     index_file = IndexFileMeta("ivf-flat", "fake", 1, 2)
     splits = [IndexVectorSearchSplit(0, 1, [index_file]), IndexVectorSearchSplit(0, 3, [index_file])]
@@ -369,7 +370,7 @@ def test_metric_mismatch_fails_even_when_one_shard_has_no_hits(table):
     from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
 
     query = table.search([1., 1.])
-    reader = query._vector_search_builder(query).new_vector_search_read()
+    reader = python_search_reader(query._vector_search_builder(query).new_vector_search_read())
     distributed = search_module.DistributedVectorSearchRead(reader, RaySearchTaskExecutor(2, {}))
     closed = []
 
