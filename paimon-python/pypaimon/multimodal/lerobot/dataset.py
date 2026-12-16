@@ -48,6 +48,8 @@ from pypaimon.multimodal.lerobot.metadata import (
     _EPISODE_CONTROL_COLUMNS,
     _dataset_fps,
     _positive_integer,
+    _COMPANION_OPTION_KEYS,
+    _companion_identifier,
     _companion_table_identifiers,
     _tag_snapshot_id,
     _validate_tag_name,
@@ -1360,26 +1362,34 @@ def _load_dataset(table, tag_name, dataset_index=None):
     return frames, metadata
 
 
+def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefix=None):
+    """Resolve managed links on the selected frame snapshot before opening companions."""
+    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+
+    if tag_name is not None:
+        _validate_tag_name(tag_name)
+
+    def pin(table, name):
+        if snapshot_ids is not None:
+            table = _time_travel_table(table, snapshot_id=snapshot_ids[name])
+        table = _component_table(catalog, table, tag_name)
+        return table._copy_with_snapshot(TimeTravelUtil.resolve_snapshot(table))
+
+    frames = pin(frames, "frames")
+    if prefix is None or any(k in frames.table_schema.options for k in _COMPANION_OPTION_KEYS.values()):
+        identifiers = _companion_table_identifiers(frames)
+    else:
+        identifiers = {key: _companion_identifier(prefix, "_" + key) for key in ("episodes", "datasets")}
+    episodes = pin(catalog.get_table(identifiers["episodes"]), "episodes")
+    datasets = pin(catalog.get_table(identifiers["datasets"]), "datasets")
+    return frames, episodes, datasets
+
+
 def _load_source_group(table, tag_name):
     raw_table = getattr(table, "raw_table", None)
     if raw_table is None:
         raise TypeError("table must be a MultimodalTable.")
-    if tag_name is not None:
-        _validate_tag_name(tag_name)
-    identifiers = _companion_table_identifiers(raw_table)
-    catalog = table.catalog
-    frames = _component_table(catalog, raw_table, tag_name)
-    episodes_table = _component_table(
-        catalog, catalog.get_table(identifiers["episodes"]), tag_name)
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-    snapshot = TimeTravelUtil.resolve_snapshot(frames)
-    if snapshot is not None:
-        frames = frames._copy_with_snapshot(snapshot)
-    snapshot = TimeTravelUtil.resolve_snapshot(episodes_table)
-    if snapshot is not None:
-        episodes_table = episodes_table._copy_with_snapshot(snapshot)
-    datasets_table = _component_table(
-        catalog, catalog.get_table(identifiers["datasets"]), tag_name)
+    frames, episodes_table, datasets_table = _resolve_group_tables(table.catalog, raw_table, tag_name)
     source_rows = _read_arrow(datasets_table, _source_metadata_columns(datasets_table)).sort_by("id").to_pylist()
     if not source_rows:
         raise ValueError("LeRobot Dataset metadata is required.")
@@ -2107,7 +2117,7 @@ def _episode_tasks(metadata):
     return tuple(result)
 
 
-def _selected_episodes(episodes, total_episodes):
+def _selected_episodes(episodes, total_episodes=None):
     if episodes is None:
         return None
     selected = []
@@ -2118,7 +2128,10 @@ def _selected_episodes(episodes, total_episodes):
         except TypeError as error:
             raise ValueError(
                 "episodes must contain integer indices.") from error
-        if index < 0 or index >= total_episodes:
+        if total_episodes is None:
+            if isinstance(value, bool) or index < 0:
+                raise ValueError("episodes must contain non-negative integer indices.")
+        elif index < 0 or index >= total_episodes:
             raise ValueError(
                 "episodes must contain indices in [0, %d)." % total_episodes)
         if index in seen:

@@ -24,8 +24,8 @@ under the License.
 
 # LeRobot Datasets
 
-Import a LeRobot Dataset v3 table group, capture frames directly, or train from
-retained data. These workflows use a `conn` from
+Import a LeRobot Dataset v3 table group, [scan Episodes](#scan-lerobot-episodes),
+capture frames directly, or train from retained data. These workflows use a `conn` from
 [Multimodal Tables](./multimodal-tables#connect).
 
 ## Data model
@@ -502,6 +502,63 @@ dependencies and stops at the first following keyframe when all requested
 frames are available. Frame timestamps must match the source video. Remux uses
 a 1 MiB input buffer and retains up to 64 MiB of remote source blocks per writer
 for reuse across adjacent Episodes.
+
+## Scan LeRobot Episodes
+
+Use `conn.scan_lerobot_episodes()` to read one row per Episode. Pass the group
+prefix used for import. The scan resolves the frames table and its managed
+companion tables. For older groups without managed links, it looks for
+`<prefix>_episodes` and `<prefix>_datasets` in the same database.
+
+```python
+views = ["observation.images.overhead", "observation.images.wrist"]
+scan = conn.scan_lerobot_episodes(
+    "robot_merged",
+    dataset_name="dataset_a",
+    episodes=[0, 7],
+    video_columns=views,
+).select(["episode_index", "tasks"])
+
+# Collect a small selection or consume it as Arrow record batches.
+table = scan.to_arrow()
+with scan.to_arrow_batch_reader(batch_size=128) as reader:
+    for batch in reader:
+        print(batch.num_rows)
+
+# Inspect the first selected camera and bind its clip to the frames table.
+from pypaimon.multimodal import VideoClipDescriptor
+
+descriptor = VideoClipDescriptor.from_struct(table[views[0]][0])
+with descriptor.bind(conn.get_table("robot_merged_frames")) as clip:
+    print(clip.first_frame.frame_index, clip.frame_count)
+```
+
+Each execution reads the selected rows again. The first execution pins the
+three snapshots for the lifetime of the scan. Create a new scan for newer
+data. For a repeatable group read, pass a common `tag_name` created after
+import, or a `snapshot_ids` mapping with IDs for `frames`, `episodes`, and
+`datasets`. Without an explicit version each table resolves independently.
+
+- Choose one source by `dataset_id`, exact unique `dataset_name`, or
+  zero-based `dataset_index` in dataset ID order. A single source needs no selector.
+- Episode indices are local to the source. Omit `episodes` to read all Episodes.
+  An empty list returns an empty result. Row order is unspecified.
+- Skip the projection to keep all original Episode fields. A projection keeps
+  exactly the named metadata columns in order. Include identifiers explicitly
+  when needed. Use `select([])` for video columns alone.
+- Each requested camera adds a column with its original frame field name.
+  A clip is an Arrow struct with a serialized `first_frame` descriptor
+  (binary) and `frame_count` (int64). The existing `videos` metadata field
+  retains its value. Exclude conflicting metadata columns with `select()`.
+- Without `video_columns`, the scan skips reading frame rows. With videos, the
+  local reader groups Episode keys into bounded windows, looks up frame spans
+  and checks each video covers the complete trajectory in one MP4. It returns
+  at most `batch_size` rows per batch. Close the reader when stopping early.
+
+Scanning requires only the base PyPaimon dependencies. The scan reads
+metadata and video indexes without decoding video, signing URLs or creating
+temporary copies. Binding a descriptor gives you a `VideoClip`. Its existing
+format and keyframe requirements apply when you materialize a clip.
 
 ## Export a LeRobot Dataset
 
