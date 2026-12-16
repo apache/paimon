@@ -168,8 +168,9 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         }
     }
 
-    @Test
-    void testPartialUpdatesReconstructUntouchedColumns() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"diff", "row-diff"})
+    void testPartialUpdatesReconstructUntouchedColumns(String mode) throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "old-0", "base-0"), row(1, "old-1", "base-1"));
         update(
@@ -184,17 +185,17 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 0,
                 GenericRow.of(text("name-0")),
                 GenericRow.of(text("name-1")));
-        assertThat(collect(diff(table, "1,3")))
+        assertThat(collect(incremental(table, "1,3", mode)))
                 .containsExactly(row(0, "name-0", "new-0"), row(1, "name-1", null));
-        assertThat(collect(diff(table, "2,3")))
+        assertThat(collect(incremental(table, "2,3", mode)))
                 .containsExactly(row(0, "name-0", "new-0"), row(1, "name-1", null));
-        assertThat(collect(diff(table, "1,3").withProjection(new int[] {0})))
+        assertThat(collect(incremental(table, "1,3", mode).withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(0), GenericRow.of(1));
 
         RowType tracking = SpecialFields.rowTypeWithRowTracking(table.rowType());
         List<InternalRow> projected =
                 collect(
-                        diff(table, "2,3")
+                        incremental(table, "2,3", mode)
                                 .withReadType(
                                         tracking.project(
                                                 Arrays.asList(

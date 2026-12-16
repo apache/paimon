@@ -269,11 +269,7 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
 
     /** Prunes a complete dependency group after identifying the changed RowIDs. */
     public List<ManifestEntry> pruneIncrementalDiffDependencies(List<ManifestEntry> group) {
-        List<ManifestEntry> dependencies =
-                readType != null && readType.containsField(SpecialFields.SEQUENCE_NUMBER.name())
-                        // The newest file can supply the sequence number without projected columns.
-                        ? group
-                        : pruneByReadType(group);
+        List<ManifestEntry> dependencies = pruneByReadType(group);
         return dropStats && (inputFilter != null || manifestEntryFilter != null)
                 ? dependencies.stream().map(this::dropStats).collect(Collectors.toList())
                 : dependencies;
@@ -295,7 +291,10 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
      * the group's row-id range.
      */
     private List<ManifestEntry> pruneByReadType(List<ManifestEntry> group) {
-        if (readType == null || group.size() <= 1) {
+        // The latest sequence number may come from a file with no projected user columns.
+        if (readType == null
+                || group.size() <= 1
+                || readType.containsField(SpecialFields.SEQUENCE_NUMBER.name())) {
             return group;
         }
         Set<Integer> filterFieldIds = Collections.emptySet();
