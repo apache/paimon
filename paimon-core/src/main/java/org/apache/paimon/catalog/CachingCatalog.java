@@ -331,6 +331,19 @@ public class CachingCatalog extends DelegateCatalog {
     }
 
     @Override
+    public boolean alterTableIfSchemaIdMatches(
+            Identifier identifier, long expectedSchemaId, List<SchemaChange> changes)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        try {
+            return super.alterTableIfSchemaIdMatches(identifier, expectedSchemaId, changes);
+        } finally {
+            // The outcome may be unknown when an exception is thrown, so drop the cached table
+            // whatever happens.
+            invalidateTable(identifier);
+        }
+    }
+
+    @Override
     public void replaceTable(Identifier identifier, Schema newSchema, boolean ignoreIfNotExists)
             throws TableNotExistException {
         super.replaceTable(identifier, newSchema, ignoreIfNotExists);

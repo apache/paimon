@@ -57,6 +57,20 @@ rows read as `NULL` for added columns. Additions commit per table and can persis
 fails later. For database synchronization, `--ignore_incompatible` controls whether incompatible
 tables are skipped.
 
+The additions are validated against the schema version they are committed on, and are committed
+only if the table is still at that version. A concurrent `ALTER TABLE` therefore makes the job
+re-plan instead of committing changes which were validated against an outdated schema, and a table
+which this option already modified is never skipped by `--ignore_incompatible`. This requires a
+catalog which can validate and commit a schema version atomically: only `FileSystemCatalog`
+supports it today, other catalogs fail job submission with an explicit error instead of altering
+the table.
+
+A schema version identifies a state of a table, not the table itself. Versions start again at `0`
+when the table is dropped and created again, and a schema rollback deletes the versions after its
+target, so additions planned against an earlier table with the same version can be applied to a
+different table. Do not drop and recreate the destination table, or roll its schema back, while a
+job with this option is being submitted.
+
 ## Synchronizing Tables
 
 By using [MySqlSyncTableAction](https://github.com/apache/paimon/blob/master/paimon-flink/paimon-flink-cdc/src/main/java/org/apache/paimon/flink/action/cdc/mysql/MySqlSyncTableAction.java) in a Flink DataStream job or directly through `flink run`, users can synchronize one or multiple tables from MySQL into one Paimon table.

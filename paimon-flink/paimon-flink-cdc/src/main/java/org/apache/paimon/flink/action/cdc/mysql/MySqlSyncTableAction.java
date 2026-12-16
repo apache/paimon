@@ -109,7 +109,26 @@ public class MySqlSyncTableAction extends SyncTableActionBase {
         }
         validateMetadataComputedColumns(table.primaryKeys(), source.fields());
         return MySqlStartupSchemaEvolution.addMissingColumns(
-                catalog, identifier, table, expected, source, caseSensitive, tableConfig);
+                catalog,
+                identifier,
+                table,
+                expected,
+                source,
+                mySqlSchemasInfo.pkTables().stream()
+                        .map(JdbcSchemasInfo.JdbcSchemaInfo::schema)
+                        .collect(Collectors.toList()),
+                caseSensitive,
+                tableConfig);
+    }
+
+    @Override
+    protected FileStoreTable alterTableOptions(Identifier identifier, FileStoreTable table) {
+        if (addMissingColumnsOnStartup) {
+            // The startup repair applies the dynamic options together with the missing columns, so
+            // that nothing is altered against a schema which has not been validated yet.
+            return table;
+        }
+        return super.alterTableOptions(identifier, table);
     }
 
     @Override
