@@ -20,6 +20,7 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReadThreadPool;
@@ -97,7 +98,11 @@ public final class PrimaryKeySortedIndexScan {
     }
 
     static ReaderFactory readerFactory(
-            FileIO fileIO, FileStorePathFactory pathFactory, RowType rowType, Options options) {
+            FileIO fileIO,
+            FileStorePathFactory pathFactory,
+            RowType rowType,
+            Options options,
+            @Nullable GlobalIndexCache sharedCache) {
         IndexFilePathFactories pathFactories = new IndexFilePathFactories(pathFactory);
         ExecutorService executor =
                 GlobalIndexReadThreadPool.getExecutorService(options.get(GLOBAL_INDEX_THREAD_NUM));
@@ -119,7 +124,8 @@ public final class PrimaryKeySortedIndexScan {
                             definition.indexType(),
                             Collections.singletonList(rowType.getField(definition.fieldId())),
                             definition.options());
-            return indexer.createReader(fileReader, ioMetas, totalRowCount, null, executor);
+            return indexer.createReader(
+                    fileReader, ioMetas, totalRowCount, null, executor, sharedCache);
         };
     }
 

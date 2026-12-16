@@ -18,6 +18,8 @@
 
 package org.apache.paimon.utils;
 
+import org.roaringbitmap.ContainerPointer;
+import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.longlong.LongIterator;
 import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
@@ -59,7 +61,7 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
     private final Roaring64NavigableMap roaring64NavigableMap;
 
     public RoaringNavigableMap64() {
-        this.roaring64NavigableMap = new Roaring64NavigableMap();
+        this.roaring64NavigableMap = new Roaring64NavigableMap(SizedBitmap::new);
     }
 
     private RoaringNavigableMap64(Roaring64NavigableMap bitmap) {
@@ -344,6 +346,32 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
 
     public void clear() {
         roaring64NavigableMap.clear();
+    }
+
+    /** Estimates the memory held by the decoded bitmap and its containers. */
+    public long retainedSizeInBytes() {
+        // The delegate counts the map entries and their keys. Include the map, wrapper and
+        // empty cardinality arrays as well.
+        return 192L + roaring64NavigableMap.getLongSizeInBytes();
+    }
+
+    /** Roaring64 delegates the size of each 32-bit bucket to its bitmap. */
+    private static final class SizedBitmap extends RoaringBitmap {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public long getLongSizeInBytes() {
+            // Bitmap, RoaringArray and the headers of the key and container arrays.
+            long size = 96L;
+            ContainerPointer pointer = getContainerPointer();
+            while (pointer.getContainer() != null) {
+                // getSizeInBytes only accounts for the payload. Include the container object,
+                // backing array header, alignment, key and reference even for a single hit.
+                size += 56L + pointer.getContainer().getSizeInBytes();
+                pointer.advance();
+            }
+            return size;
+        }
     }
 
     public byte[] serialize() throws IOException {

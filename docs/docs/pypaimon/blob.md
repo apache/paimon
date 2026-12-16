@@ -137,6 +137,13 @@ arrow_table = multimodal_table.scan().to_arrow(blob_parallelism=1)
 This limits reads within each split; multiple active splits or independent
 queries can still send requests concurrently.
 
+For coalesced Python range reads, the catalog option
+`file-io.read-coalesce.max-lanes-per-path` limits concurrent streams per
+file in one batch. The default is 16. Raise this positive integer when most
+ranges target one file and the batch has spare workers. The total worker
+budget still applies. More streams can reduce queueing but also increase
+file opens and request costs.
+
 ### Row-by-row reading
 
 Use `row.get_blob(pos)` to access blob columns one row at a time:

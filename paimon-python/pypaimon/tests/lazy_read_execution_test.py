@@ -238,3 +238,22 @@ def test_public_scan_input_validation_does_not_need_a_python_scanner(table, conf
         scan = table.new_read_builder().new_scan()
         with pytest.raises(ValueError):
             configure(scan)
+
+
+def test_importing_python_scan_and_read_executors_does_not_load_polars():
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, '-c', '''
+import sys
+from typing import Optional, get_type_hints
+
+import pypaimon.execution.python.read.table_scan
+import pypaimon.execution.python.read.table_read
+from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+
+assert 'polars' not in sys.modules
+return_type = get_type_hints(RecordBatchReader.read_next_df)['return']
+import polars
+assert return_type == Optional[polars.DataFrame]
+'''], check=True)

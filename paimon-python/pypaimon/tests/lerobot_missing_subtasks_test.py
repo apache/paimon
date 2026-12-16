@@ -22,6 +22,10 @@ import pyarrow.parquet as pq
 import pytest
 
 import pypaimon.multimodal as pm
+# Legacy combined-view checks; the 0.7 public API has separate tests.
+from pypaimon.multimodal.lerobot.dataset import (
+    _LegacyPaimonMultiLeRobotDataset as LegacyMultiDataset,
+)
 from pypaimon.tests.lerobot_aggregate_test import rows, source, variant_value
 from pypaimon.tests.lerobot_aggregate_test import ray_cluster  # noqa: F401
 from pypaimon.multimodal.lerobot.aggregate import _batch_stats
@@ -132,7 +136,7 @@ def test_partial_vocabularies_do_not_remap_unresolved_ids(tmp_path, append, miss
         conn.append_to_lerobot("robot", sources[1], tag_name="after")
     else:
         conn.load_from_lerobot("robot", sources, tag_name="after")
-    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), tag_name="after")
+    reader = LegacyMultiDataset(conn.get_table("robot_frames"), tag_name="after")
     try:
         expected = ([17, None, 42, 17, 42] + [0, 1, 0, 1, 0] if missing_first
                     else [0, 1, 0, 1, 0] + [17, None, 42, 17, 42])
@@ -181,7 +185,7 @@ def test_selected_unresolved_dataset_statistics(tmp_path, dataset_summary):
 @pytest.mark.parametrize("append", [False, True])
 @pytest.mark.parametrize("dataset_summary", [False, True])
 @pytest.mark.parametrize("parallelism", [1, 2])
-def test_selected_known_dataset_uses_unresolved_group_ids(
+def test_selected_known_dataset_retains_local_ids_in_unresolved_group(
         tmp_path, append, dataset_summary, parallelism, request):
     pytest.importorskip("torch")
     pytest.importorskip("datasets")
@@ -208,7 +212,7 @@ def test_selected_known_dataset_uses_unresolved_group_ids(
     try:
         values = [reader[index]["subtask_index"].item() for index in range(len(reader))]
         assert values == [0, 1, 0, 1, 0]
-        assert reader.meta.subtasks is None
+        assert reader.meta.subtasks.index.tolist() == ["release", "place"]
         for name, value in _batch_stats(values).items():
             np.testing.assert_allclose(reader.meta.stats["subtask_index"][name], value)
     finally:
@@ -218,7 +222,7 @@ def test_selected_known_dataset_uses_unresolved_group_ids(
                                          dataset_index=1, tag_name="resolved")
         try:
             values = [reader[index]["subtask_index"].item() for index in range(len(reader))]
-            assert values == [2, 3, 2, 3, 2]
+            assert values == [0, 1, 0, 1, 0]
             assert reader.meta.subtasks is not None
             for name, value in _batch_stats(values).items():
                 np.testing.assert_allclose(reader.meta.stats["subtask_index"][name], value)
@@ -305,7 +309,7 @@ def test_unresolved_view_drops_subtask_count(tmp_path):
     path.write_text(json.dumps(info))
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", [known, unknown])
-    reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"))
+    reader = LegacyMultiDataset(conn.get_table("robot_frames"))
     try:
         assert reader.meta.subtasks is None
         assert "total_subtasks" not in reader.meta.info
