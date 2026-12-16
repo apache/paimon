@@ -216,38 +216,37 @@ def open_vortex_file(file_io: FileIO, file_path: str) -> Iterator[Any]:
     yield vortex_file
 
 
-def _write_vortex_array(file_io: FileIO, path: str, array: Any, options: Any) -> None:
+def _write_vortex_data(file_io: FileIO, path: str, data: Any, options: Any) -> None:
     file_path_for_vortex, store_kwargs = to_vortex_specified(file_io, path, "write")
     if store_kwargs:
         vortex_store, key = _store_for(file_path_for_vortex, store_kwargs)
-        options.write(array, key, store=vortex_store)
+        options.write(data, key, store=vortex_store)
     else:
         if not urlparse(file_path_for_vortex).scheme:
             os.makedirs(os.path.dirname(file_path_for_vortex), exist_ok=True)
-        options.write(array, file_path_for_vortex)
+        options.write(data, file_path_for_vortex)
 
 
 def write_vortex_file(file_io: FileIO, path: str, data: Any, compact: bool = False,
                       edition: Optional[str] = None) -> None:
-    """Write a pyarrow table as a Vortex file, using FileIO for HDFS paths.
+    """Write a PyArrow table or batch reader as a Vortex file, using FileIO for HDFS paths.
 
     ``compact`` selects the compact encodings, which make files smaller and reads slower.
     ``edition`` selects the Vortex edition, which sets the oldest Vortex version that can read
     the file. Without it, the default edition of the installed Vortex version is used.
     """
-    import vortex
     from vortex.io import VortexWriteOptions
 
     options = VortexWriteOptions.compact() if compact else VortexWriteOptions.default()
     if edition:
         options = options.with_edition(edition)
 
-    array = vortex.array(data)
+    # Let Vortex validate the schema and edition before consuming the Arrow stream.
     if _hdfs_location(file_io, path) is not None:
         stream = file_io.new_output_stream(path)
         try:
             with stream as output:
-                options.write_to(array, output)
+                options.write_to(data, output)
         except BaseException as error:
             # The caller rolls back ordinary write failures after the stream is closed.
             if not isinstance(error, Exception):
@@ -258,5 +257,5 @@ def write_vortex_file(file_io: FileIO, path: str, data: Any, compact: bool = Fal
     file_io.execute_with_fallback(
         path,
         "write",
-        lambda delegate: _write_vortex_array(delegate, path, array, options),
+        lambda delegate: _write_vortex_data(delegate, path, data, options),
         retry=False)

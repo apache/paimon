@@ -215,6 +215,15 @@ class CatalogOptions:
 
 
 class FileIOOptions:
+    READ_COALESCE_MAX_LANES_PER_PATH = (
+        ConfigOptions.key("file-io.read-coalesce.max-lanes-per-path")
+        .int_type()
+        .default_value(16)
+        .with_description(
+            "Maximum concurrent streams per file in a Python range read. "
+            "Increasing this can help skewed batches at the cost of extra file opens."
+        )
+    )
     READ_COALESCE_MAX_GAP = (
         ConfigOptions.key("file-io.read-coalesce.max-gap")
         .memory_type()

@@ -566,6 +566,12 @@ public class SparkCatalog extends SparkBaseCatalog
             Map<String, String> properties)
             throws NoSuchNamespaceException, NoSuchTableException {
         org.apache.paimon.catalog.Identifier tableIdent = toIdentifier(ident, catalogName);
+        Map<String, String> loadOptions =
+                getMergedOptions(catalogName, tableIdent, Collections.emptyMap());
+        org.apache.paimon.catalog.CatalogUtils.checkNotBranch(
+                withBranch(tableIdent, loadOptions.get(CoreOptions.BRANCH.key())), "replaceTable");
+        org.apache.paimon.catalog.CatalogUtils.checkNotBranch(
+                withBranch(tableIdent, properties.get(CoreOptions.BRANCH.key())), "replaceTable");
         Schema targetSchema = toInitialSchema(schema, partitions, properties);
 
         try {

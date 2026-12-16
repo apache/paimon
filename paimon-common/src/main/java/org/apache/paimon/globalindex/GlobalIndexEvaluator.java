@@ -20,12 +20,14 @@ package org.apache.paimon.globalindex;
 
 import org.apache.paimon.predicate.And;
 import org.apache.paimon.predicate.BBoxIntersects;
+import org.apache.paimon.predicate.CompoundFunction;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Equal;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.GeometryIntersectsTransform;
 import org.apache.paimon.predicate.GreaterOrEqual;
 import org.apache.paimon.predicate.GreaterThan;
+import org.apache.paimon.predicate.In;
 import org.apache.paimon.predicate.IsNaN;
 import org.apache.paimon.predicate.IsNotNull;
 import org.apache.paimon.predicate.LeafBinaryFunction;
@@ -35,6 +37,8 @@ import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.LeafTernaryFunction;
 import org.apache.paimon.predicate.LessOrEqual;
 import org.apache.paimon.predicate.LessThan;
+import org.apache.paimon.predicate.NotEqual;
+import org.apache.paimon.predicate.NotIn;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.TopN;
@@ -252,6 +256,57 @@ public class GlobalIndexEvaluator implements Closeable {
                         });
     }
 
+    /** Combine adjacent comparisons in a flattened list when the reader supports IN and NOT IN. */
+    public static void combineInPredicates(
+            CompoundFunction function,
+            List<Predicate> children,
+            java.util.function.Predicate<FieldRef> supported) {
+        for (int i = 0; i < children.size(); i++) {
+            LeafPredicate in = sameColumnIn(function, children, i);
+            if (in == null) {
+                continue;
+            }
+            if (supported.test(in.fieldRefOptional().get())) {
+                children.set(i, in);
+                children.subList(i + 1, i + in.literals().size()).clear();
+            } else {
+                i += in.literals().size() - 1;
+            }
+        }
+    }
+
+    /** Recover a run of same-field comparisons expanded from IN or NOT IN by PredicateBuilder. */
+    @Nullable
+    private static LeafPredicate sameColumnIn(
+            CompoundFunction function, List<Predicate> children, int start) {
+        if (start + 1 >= children.size() || !(children.get(start) instanceof LeafPredicate)) {
+            return null;
+        }
+        boolean negated = function instanceof And;
+        LeafFunction comparison = negated ? NotEqual.INSTANCE : Equal.INSTANCE;
+        LeafPredicate first = (LeafPredicate) children.get(start);
+        Optional<FieldRef> field = first.fieldRefOptional();
+        if (!comparison.equals(first.function()) || !field.isPresent()) {
+            return null;
+        }
+        List<Object> literals = new ArrayList<>();
+        literals.add(first.literals().get(0));
+        for (int i = start + 1; i < children.size(); i++) {
+            if (!(children.get(i) instanceof LeafPredicate)) {
+                break;
+            }
+            LeafPredicate leaf = (LeafPredicate) children.get(i);
+            if (!comparison.equals(leaf.function()) || !field.equals(leaf.fieldRefOptional())) {
+                break;
+            }
+            literals.add(leaf.literals().get(0));
+        }
+        return literals.size() == 1
+                ? null
+                : LeafPredicate.of(
+                        first.transform(), negated ? NotIn.INSTANCE : In.INSTANCE, literals);
+    }
+
     private CompletableFuture<Optional<Evaluation>> visitCompoundAsync(
             CompoundPredicate predicate) {
         List<Predicate> children = normalizedChildren(predicate);
@@ -263,6 +318,14 @@ public class GlobalIndexEvaluator implements Closeable {
         List<CompletableFuture<Optional<Evaluation>>> childFutures =
                 new ArrayList<>(children.size());
         for (int i = 0; i < children.size(); i++) {
+            LeafPredicate in = sameColumnIn(predicate.function(), children, i);
+            if (in != null) {
+                int end = i + in.literals().size();
+                childFutures.add(
+                        visitInAsync(in, new ArrayList<>(children.subList(i, end)), predicate));
+                i = end - 1;
+                continue;
+            }
             Predicate child = children.get(i);
             CompletableFuture<Optional<Evaluation>> range = null;
             if (predicate.function() instanceof And && isRangeBound(child)) {
@@ -288,7 +351,30 @@ public class GlobalIndexEvaluator implements Closeable {
             }
             childFutures.add(range == null ? visitAsync(child) : range);
         }
+        return combineAsync(childFutures, predicate);
+    }
 
+    private CompletableFuture<Optional<Evaluation>> visitInAsync(
+            LeafPredicate in, List<Predicate> comparisons, CompoundPredicate parent) {
+        // Submit fallback tasks outside the completing reader's executor, which may have only
+        // one permit. Some indexes only support individual comparisons.
+        return visitAsync(in)
+                .thenComposeAsync(
+                        result -> {
+                            if (result.isPresent()) {
+                                return CompletableFuture.completedFuture(result);
+                            }
+                            return combineAsync(
+                                    comparisons.stream()
+                                            .map(this::visitAsync)
+                                            .collect(Collectors.toList()),
+                                    parent);
+                        });
+    }
+
+    private CompletableFuture<Optional<Evaluation>> combineAsync(
+            List<CompletableFuture<Optional<Evaluation>>> childFutures,
+            CompoundPredicate predicate) {
         return CompletableFuture.allOf(childFutures.toArray(new CompletableFuture[0]))
                 .thenApply(
                         v -> {

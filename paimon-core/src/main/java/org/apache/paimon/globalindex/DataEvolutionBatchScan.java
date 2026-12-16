@@ -40,6 +40,7 @@ import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.predicate.RowIdPredicateVisitor;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.AbstractBatchTableScan;
 import org.apache.paimon.table.source.AppendBatchTableScan;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DataTableScan;
@@ -47,6 +48,7 @@ import org.apache.paimon.table.source.InnerTableScan;
 import org.apache.paimon.table.source.PlanImpl;
 import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Filter;
@@ -301,6 +303,19 @@ public class DataEvolutionBatchScan implements DataTableScan {
             batchScan.withStartingSnapshot(snapshot);
         }
         return this;
+    }
+
+    /** Pin a batch scan or its data evolution wrapper to an already resolved snapshot. */
+    public static void pinStartingSnapshot(TableScan scan, @Nullable Snapshot snapshot) {
+        if (snapshot == null) {
+            return;
+        }
+        if (scan instanceof DataEvolutionBatchScan) {
+            scan = ((DataEvolutionBatchScan) scan).batchScan;
+        }
+        if (scan instanceof AbstractBatchTableScan) {
+            ((AbstractBatchTableScan) scan).withStartingSnapshot(snapshot);
+        }
     }
 
     @Override

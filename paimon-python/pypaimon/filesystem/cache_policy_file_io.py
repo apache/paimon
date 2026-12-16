@@ -473,6 +473,19 @@ class CachePolicyFileIO(FileIO):
         return self._origin_file_io.create_blob_presigned_url(
             table_root, descriptor, validity)
 
+    def _presign_video_clip(self, clip, validity, **options):
+        resolve = options.get("cleanup_file_io")
+        if resolve is not None:
+            def resolve_origin():
+                file_io = resolve()
+                return (
+                    file_io._origin_file_io
+                    if isinstance(file_io, CachePolicyFileIO)
+                    else file_io
+                )
+            options["cleanup_file_io"] = resolve_origin
+        return self._origin_file_io._presign_video_clip(clip, validity, **options)
+
     @property
     def uri_reader_factory(self):
         from pypaimon.common.uri_reader import UriReaderFactory

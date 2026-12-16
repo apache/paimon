@@ -21,8 +21,12 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
+import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
+import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.CompoundPredicate;
@@ -49,10 +53,10 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
 
@@ -91,23 +95,30 @@ class FilteredRowIdReader {
             RowType rowType,
             Predicate filter,
             GlobalIndexEvaluator.Evaluation evaluation,
-            Set<IndexFileMeta> indexFiles) {
+            Set<IndexFileMeta> indexFiles,
+            DataEvolutionIndexSchema schema) {
         // A proven-empty AND branch needs no other fields to decide its enclosing OR.
         // Completeness accounts for that proof; contributing fields only describe index usage.
         // Geometry predicates may have been lowered to bounding boxes during index planning.
         if (!evaluation.allPredicatesEvaluated() || hasSpatialFilter(filter)) {
             return false;
         }
-        Set<Integer> rtreeFields =
-                indexFiles.stream()
-                        .filter(
-                                file ->
-                                        RTreeGlobalIndexerFactory.IDENTIFIER.equals(
-                                                file.indexType()))
-                        .map(file -> file.globalIndexMeta().indexFieldId())
-                        .collect(Collectors.toSet());
+        RoaringNavigableMap64 matches = evaluation.result().results();
+        Map<Integer, Set<String>> indexTypes = new HashMap<>();
+        for (IndexFileMeta file : indexFiles) {
+            GlobalIndexMeta meta = file.globalIndexMeta();
+            // Only single-column indexes covering surviving rows can contribute candidates.
+            if ((meta.extraFieldIds() == null || meta.extraFieldIds().length == 0)
+                    && (matches.contains(meta.rowRangeEnd())
+                            || matches.intersects(meta.rowRangeStart(), meta.rowRangeEnd()))
+                    && schema.isCompatible(file)) {
+                indexTypes
+                        .computeIfAbsent(meta.indexFieldId(), id -> new HashSet<>())
+                        .add(file.indexType());
+            }
+        }
         return evaluation.evaluatedPredicates().stream()
-                .noneMatch(predicate -> hasCandidateOnlyLeaf(predicate, rowType, rtreeFields));
+                .noneMatch(predicate -> hasCandidateOnlyLeaf(predicate, rowType, indexTypes));
     }
 
     /** An envelope can prune spatial matches, but exact geometry must decide ranked slots. */
@@ -125,10 +136,10 @@ class FilteredRowIdReader {
     }
 
     private static boolean hasCandidateOnlyLeaf(
-            Predicate predicate, RowType rowType, Set<Integer> rtreeFields) {
+            Predicate predicate, RowType rowType, Map<Integer, Set<String>> indexTypes) {
         if (predicate instanceof CompoundPredicate) {
             for (Predicate child : ((CompoundPredicate) predicate).children()) {
-                if (hasCandidateOnlyLeaf(child, rowType, rtreeFields)) {
+                if (hasCandidateOnlyLeaf(child, rowType, indexTypes)) {
                     return true;
                 }
             }
@@ -137,22 +148,36 @@ class FilteredRowIdReader {
         if (predicate instanceof LeafPredicate) {
             LeafPredicate leaf = (LeafPredicate) predicate;
             LeafFunction function = leaf.function();
-            // A bbox on this field may have supplied candidates for a sibling geometry comparison.
-            return leaf.transform() instanceof GeometryIntersectsTransform
-                    || (!rtreeFields.isEmpty()
-                            && collectFieldIds(rowType, leaf).stream()
-                                    .filter(rtreeFields::contains)
-                                    .map(rowType::getField)
-                                    .anyMatch(
-                                            field ->
-                                                    !RTreeGlobalIndexerFactory.canEvaluate(
-                                                            Collections.singletonList(field),
-                                                            leaf)))
-                    || function instanceof Contains
+            if (function instanceof Contains
                     || function instanceof EndsWith
-                    || function instanceof Like;
+                    || function instanceof Like) {
+                // Readers on the same field are unioned. One lossy reader makes the union lossy.
+                Set<String> types =
+                        leaf.fieldRefOptional()
+                                .map(ref -> indexTypes.get(rowType.getField(ref.name()).id()))
+                                .orElse(Collections.emptySet());
+                return types.isEmpty()
+                        || !types.stream().allMatch(type -> isExactStringMatch(type, function));
+            }
+            // A bbox on this field may have supplied candidates for a sibling geometry comparison.
+            if (leaf.transform() instanceof GeometryIntersectsTransform) {
+                return true;
+            }
+            for (int id : collectFieldIds(rowType, leaf)) {
+                Set<String> types = indexTypes.getOrDefault(id, Collections.emptySet());
+                if (types.contains(RTreeGlobalIndexerFactory.IDENTIFIER)
+                        && !RTreeGlobalIndexerFactory.canEvaluate(
+                                Collections.singletonList(rowType.getField(id)), leaf)) {
+                    return true;
+                }
+            }
         }
         return false;
+    }
+
+    private static boolean isExactStringMatch(String type, LeafFunction function) {
+        return BitmapGlobalIndexerFactory.IDENTIFIER.equals(type)
+                || (FMGlobalIndexerFactory.IDENTIFIER.equals(type) && function instanceof Contains);
     }
 
     /** Logs that a candidate-only index answer was dropped because refinement is disabled. */
@@ -210,7 +235,7 @@ class FilteredRowIdReader {
         return matching;
     }
 
-    private RowType readType() {
+    RowType readType() {
         RowType tableRowType = table.rowType();
         Set<String> filterFields = PredicateVisitor.collectFieldNames(filter);
         List<String> readFields = new ArrayList<>();

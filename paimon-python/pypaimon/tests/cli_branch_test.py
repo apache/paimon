@@ -29,6 +29,7 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.cli.cli import main
+from pypaimon.tests.cli_test_helpers import assert_invalid_table_identifiers
 
 
 class CliBranchTest(unittest.TestCase):
@@ -173,9 +174,20 @@ class CliBranchTest(unittest.TestCase):
     # -- bad input -----------------------------------------------------------
 
     def test_invalid_identifier(self):
-        _, err, code = self._run('branch', 'create', 'nodot', 'b1')
-        self.assertEqual(1, code)
-        self.assertIn("Invalid table identifier", err)
+        commands = (
+            lambda ident: ('branch', 'create', ident, 'b1'),
+            lambda ident: ('branch', 'list', ident),
+            lambda ident: ('branch', 'delete', ident, 'b1'),
+            lambda ident: ('branch', 'rename', ident, 'b1', 'b2'),
+            lambda ident: ('branch', 'fast-forward', ident, 'b1'),
+        )
+        assert_invalid_table_identifiers(self, self._run, commands)
+
+    def test_quoted_identifier(self):
+        self._run('branch', 'create', '`db`.`t`', 'b1')
+        out, err, code = self._run('branch', 'list', '`db`.`t`')
+        self.assertEqual((0, ''), (code, err))
+        self.assertIn('b1', out)
 
 
 if __name__ == "__main__":

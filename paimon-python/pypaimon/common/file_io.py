@@ -82,8 +82,6 @@ def pread(stream, length: int, offset: int) -> bytes:
 
 
 _COALESCE_VIEW_MAX_RETAINED_AMPLIFICATION = 2.0
-# Bound per-object opens; 16 cuts them by 75% for default 64-range batches.
-_MAX_RANGE_LANES_PER_PATH = 16
 _RANGE_REQUEST_WEIGHT = 1 << 20
 
 
@@ -108,7 +106,9 @@ def _coalesce_ranges(items, max_gap, max_span):
             stop = off + length
             if cur and off - end <= max_gap and stop - start <= max_span:
                 cur.append((idx, off, length))
-                end = max(end, stop)
+                # An empty range needs no bytes, even if its offset is past EOF.
+                if length:
+                    end = max(end, stop)
             else:
                 if cur:
                     spans.append((path, start, end - start, cur))
@@ -218,15 +218,16 @@ class FileIO(ABC):
         """Read ``ranges`` (each ``None`` or ``(path, offset, length)``), returning
         bytes in the same order. Same-file nearby ranges are merged into one read
         to cut round trips, then sliced. Each worker lane reuses one exclusive
-        stream for consecutive spans of the same path. Negative length (read to
-        EOF) is read on its own, never merged.
+        stream for consecutive spans of the same path. Known-length ranges
+        must be read in full. Negative length (read to EOF) is read on its
+        own, never merged.
 
         A failed read propagates and aborts the whole batch (unlike a per-row
         ``file.open()`` loop that fails one row at a time).
         """
-        max_gap, max_span = self._resolve_coalesce_limits()
+        max_gap, max_span, lane_limit = self._resolve_coalesce_limits()
         return self._read_ranges_coalesced(
-            ranges, parallelism, max_gap, max_span,
+            ranges, parallelism, max_gap, max_span, lane_limit,
             max_retained_amplification=0, return_views=False)
 
     def read_ranges_coalesced_views(self, ranges, parallelism, *,
@@ -242,9 +243,9 @@ class FileIO(ABC):
         excessive gap bytes; set ``max_retained_amplification`` to a non-positive
         value to always share the merged buffer.
         """
-        max_gap, max_span = self._resolve_coalesce_limits()
+        max_gap, max_span, lane_limit = self._resolve_coalesce_limits()
         return self._read_ranges_coalesced(
-            ranges, parallelism, max_gap, max_span, max_retained_amplification,
+            ranges, parallelism, max_gap, max_span, lane_limit, max_retained_amplification,
             return_views=True)
 
     def _resolve_coalesce_limits(self):
@@ -252,12 +253,16 @@ class FileIO(ABC):
         properties = getattr(self, "properties", None)
         if not isinstance(properties, Options):
             properties = Options({})
+        lane_limit = properties.get(FileIOOptions.READ_COALESCE_MAX_LANES_PER_PATH)
+        if lane_limit < 1:
+            raise ValueError("file-io.read-coalesce.max-lanes-per-path must be positive")
         return (
             properties.get(FileIOOptions.READ_COALESCE_MAX_GAP).get_bytes(),
             properties.get(FileIOOptions.READ_COALESCE_MAX_BLOCK).get_bytes(),
+            lane_limit,
         )
 
-    def _read_ranges_coalesced(self, ranges, parallelism, max_gap, max_span,
+    def _read_ranges_coalesced(self, ranges, parallelism, max_gap, max_span, lane_limit,
                                max_retained_amplification, return_views):
         from concurrent.futures import ThreadPoolExecutor
 
@@ -303,7 +308,7 @@ class FileIO(ABC):
         ]
         total_load = sum(path_loads)
         path_capacities = [
-            min(len(path_tasks), _MAX_RANGE_LANES_PER_PATH)
+            min(len(path_tasks), lane_limit)
             for path_tasks in path_task_groups
         ]
         path_lane_counts = [
@@ -391,6 +396,21 @@ class FileIO(ABC):
                     return self._file_io.read_file_range(
                         path, offset, length)
 
+            def read_fully(self, path, offset, length):
+                chunk = self.read(path, offset, length)
+                if len(chunk) == length:
+                    return chunk
+
+                # A short read can end in a gap or in the middle of a BLOB.
+                # Complete the span before slicing any of its members.
+                buf = bytearray()
+                while chunk:
+                    buf.extend(chunk)
+                    if len(buf) >= length:
+                        return bytes(buf)
+                    chunk = self.read(path, offset + len(buf), length - len(buf))
+                raise IOError(f"Unexpected EOF reading {length} bytes at offset {offset}, got {len(buf)}")
+
             def close(self):
                 self._close_current()
                 if self._close_error is not None:
@@ -400,7 +420,7 @@ class FileIO(ABC):
             kind, payload = task
             if kind == "span":
                 path, span_off, span_len, members = payload
-                buf = reader.read(path, span_off, span_len)
+                buf = reader.read_fully(path, span_off, span_len)
                 if return_views:
                     buf = memoryview(buf)
                     useful = sum(length for _, _, length in members)
@@ -569,6 +589,11 @@ class FileIO(ABC):
         raise NotImplementedError(
             "{} does not support creating blob presigned URLs.".format(
                 type(self).__name__))
+
+    def _presign_video_clip(self, clip, validity, **options):
+        """Return (URL, cleanup callback, copy plan) for a frame-bounded MP4."""
+        raise NotImplementedError(
+            "{} does not support video clip URLs.".format(type(self).__name__))
 
     def read_overwritten_file_utf8(self, path: str) -> Optional[str]:
         retry_number = 0

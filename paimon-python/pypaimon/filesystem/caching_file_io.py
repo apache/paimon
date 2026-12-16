@@ -580,6 +580,9 @@ class CachingFileIO(FileIO):
     def create_blob_presigned_url(self, *args, **kwargs):
         return self._delegate.create_blob_presigned_url(*args, **kwargs)
 
+    def _presign_video_clip(self, clip, validity, **options):
+        return self._delegate._presign_video_clip(clip, validity, **options)
+
     def write_parquet(self, *args, **kwargs):
         return self._delegate.write_parquet(*args, **kwargs)
 

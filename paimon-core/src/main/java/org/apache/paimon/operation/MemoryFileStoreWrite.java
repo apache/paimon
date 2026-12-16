@@ -163,10 +163,9 @@ public abstract class MemoryFileStoreWrite<T> extends AbstractFileStoreWrite<T> 
 
     @Override
     public void close() throws Exception {
-        if (writerBufferMetric == null) {
-            super.close();
-        } else {
-            IOUtils.closeAll(super::close, writerBufferMetric::close);
-        }
+        IOUtils.closeAll(
+                super::close,
+                writerBufferMetric == null ? null : writerBufferMetric::close,
+                cacheManager);
     }
 }

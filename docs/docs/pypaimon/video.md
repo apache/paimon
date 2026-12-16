@@ -213,6 +213,71 @@ The generic `update()` API rejects assignments to the configured
 `video-frame-field`; use `replace_video()` so Paimon can preserve the complete
 video payload and its embedded row-to-frame mapping.
 
+### Create a temporary URL for a video clip
+
+With `pypaimon[oss]`, use `table.videos()` when each key identifies one
+complete MP4 BLOB. It uses the same key lookup as `table.blobs()`.
+
+```python
+from datetime import timedelta
+
+store = table.videos(column="content", key_column="id")
+with store.get_object(key="video_001", range="frames=48-95") as video:
+    url = video.to_presigned_url(validity=timedelta(minutes=30))
+    # Wait for the consumer to finish reading the URL inside the block.
+```
+
+Frame numbers start at zero, follow presentation order and include both
+endpoints. The example selects 48 frames. Use `frames=48-` for all remaining
+frames or omit `range` for the whole video. Use `table.blobs()` for byte
+ranges. A byte range passed to `VideoClip.from_blob` must itself contain a
+complete MP4.
+
+For tables with one row per frame, read the column with
+`blob-as-descriptor=true` and order the frames by presentation index.
+
+```python
+from datetime import timedelta
+from pypaimon.multimodal import VideoClip
+
+with VideoClip.from_frames(table, ordered_frames) as clip:
+    url = clip.to_presigned_url(timedelta(minutes=15))
+    # The consumer must finish reading the URL before leaving this block.
+```
+
+`MultimodalTable.video_clip(ordered_frames)` is the equivalent table method.
+Both `table.videos()` and `VideoClip.from_blob()` reject frame rows, including
+rows with a byte range. To select the underlying MP4 explicitly, pass
+`row.descriptor.payload_descriptor` for a frame row returned by `table.blobs()`.
+To select frames within a complete MP4 BLOB use
+`VideoClip.from_blob(table, blob, start_frame=0, frame_count=120)`.
+`clip.plan()` inspects the MP4 index and the initial sample headers without
+writing objects or decoding frames. The plan reports the byte offset, byte
+length, output frame count and native dimensions.
+
+The reader requires a non-fragmented MP4 with one video track and a readable
+sample index. For the full frame range, OSS copies the exact MP4 payload,
+preserving variable frame timing and any audio tracks. For a subrange, the
+reader uploads a small MP4 header and copies encoded packets with UploadPartCopy.
+Subranges require a single constant-rate AVC or HEVC track, no other tracks,
+a decodable IDR start and contiguous samples. A cut that would add or omit
+frames raises `VideoClipError`. No re-encoding or automatic resizing occurs.
+
+The default placement is a unique `_videourl_*.mp4` object beside the source.
+Use `staging_prefix="oss://my-bucket/tmp/video/"` to choose another private
+same-region prefix. Credentials must allow source reads, target writes, reads
+and deletion. The signed HTTPS endpoint is public by default. Set
+`internal=True` when the consumer has OSS intranet access.
+
+Context exit or `clip.close()` attempts to delete each temporary copy using
+current credentials. If multipart completion times out, the reader checks
+the destination's upload marker before deleting it. If ownership cannot be
+verified, the reader leaves the object in place. Versioned destinations
+require `oss:DeleteObjectVersion` on the staging prefix for cleanup.
+URL expiration alone does not remove objects. Configure a lifecycle rule
+for abandoned copies, including noncurrent versions when applicable.
+Do not log or persist signed URLs.
+
 ### Read with PyTorch DataLoader
 
 Install the PyTorch extra, then convert the multimodal scan directly. Unlike a

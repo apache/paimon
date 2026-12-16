@@ -390,7 +390,6 @@ class CachePolicyFileIOTest(unittest.TestCase):
                 ("write", "cache-endpoint", True, "core2026.08.3")):
             with self.subTest(policy=policy):
                 fake = types.ModuleType("vortex")
-                fake.array = MagicMock(return_value="array")
                 fake.store = types.SimpleNamespace(from_url=MagicMock())
                 fake_io = types.ModuleType("vortex.io")
                 fake_io.VortexWriteOptions = MagicMock()
@@ -400,13 +399,14 @@ class CachePolicyFileIOTest(unittest.TestCase):
                 options.with_edition.return_value = options
                 io = CachePolicyFileIO.create(
                     TABLE_ROOT, _options(**{"io-cache.policy": policy}), _RecordingFactory())
+                payload = object()
                 with patch.dict("sys.modules", {"vortex": fake, "vortex.io": fake_io}), \
                         patch.object(vortex_utils, "_store_cache", {}):
-                    write_vortex_file(io, TABLE_ROOT + "/bucket-0/data-a.vortex", [],
+                    write_vortex_file(io, TABLE_ROOT + "/bucket-0/data-a.vortex", payload,
                                       compact=compact, edition=edition)
                 self.assertIn(endpoint, fake.store.from_url.call_args.kwargs["endpoint"])
                 options.write.assert_called_once_with(
-                    "array", "database/table/bucket-0/data-a.vortex",
+                    payload, "database/table/bucket-0/data-a.vortex",
                     store=fake.store.from_url.return_value)
                 if compact:
                     fake_io.VortexWriteOptions.compact.assert_called_once_with()
@@ -424,13 +424,12 @@ class CachePolicyFileIOTest(unittest.TestCase):
         path = TABLE_ROOT + "/bucket-0/data-a.vortex"
         written = []
 
-        def fail_write(array, key, store=None):
+        def fail_write(data, key, store=None):
             written.append(store)
             if "cache-endpoint" in store:
                 raise ConnectionResetError("cache write reset")
 
         fake = types.ModuleType("vortex")
-        fake.array = MagicMock(return_value="array")
         fake.store = types.SimpleNamespace(
             from_url=lambda root, **kwargs: kwargs["endpoint"])
         fake_io = types.ModuleType("vortex.io")
@@ -460,7 +459,6 @@ class CachePolicyFileIOTest(unittest.TestCase):
 
         path = TABLE_ROOT + "/bucket-0/data-a.vortex"
         fake = types.ModuleType("vortex")
-        fake.array = MagicMock(return_value="array")
         fake.store = types.SimpleNamespace(
             from_url=lambda root, **kwargs: kwargs["endpoint"])
         fake_io = types.ModuleType("vortex.io")
@@ -1099,6 +1097,27 @@ class CachePolicyFileIOTest(unittest.TestCase):
             local_policy.filesystem.delete_dir_contents("", accept_root_dir=True)
             self.assertEqual([], os.listdir(origin_dir))
             local_policy.close()
+
+    def test_presign_video_clip_delegates_to_origin_and_unwraps_cleanup_file_io(self):
+        factory = _RecordingFactory()
+        file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), factory)
+        origin = file_io._origin_file_io
+        captured = {}
+
+        def fake_presign(clip, validity, **options):
+            captured["clip"] = clip
+            captured["validity"] = validity
+            captured["cleanup_resolved"] = options["cleanup_file_io"]()
+            return ("https://signed", lambda: None, None)
+
+        origin._presign_video_clip = fake_presign
+        result = file_io._presign_video_clip("clip", 60, cleanup_file_io=lambda: file_io)
+        self.assertEqual("https://signed", result[0])
+        self.assertEqual("clip", captured["clip"])
+        self.assertEqual(60, captured["validity"])
+        self.assertIs(origin, captured["cleanup_resolved"])
+        self.assertEqual(1, len(factory.calls))
+        file_io.close()
 
     def test_policy_does_not_require_vpc_validation(self):
         file_io = CachePolicyFileIO.create(TABLE_ROOT, _options(), _RecordingFactory())
