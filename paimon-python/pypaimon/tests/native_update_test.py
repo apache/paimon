@@ -36,6 +36,35 @@ from pypaimon.write.backend_dispatch import native_row_id_update_selected
 pytestmark = pytest.mark.native_plan
 
 
+def test_row_id_update_reads_original_files_at_the_planned_snapshot(tmp_path):
+    from pypaimon.execution.native.read.split_adapter import native_split_from_python
+    from pypaimon.execution.native.read.table_read import NativeTableRead
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+        'write.native.enabled': 'false', 'read.native.enabled': 'true',
+    }), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    writer.write_arrow(pa.table({'id': [1, 2], 'value': [10, 20]}, schema=schema))
+    builder.new_commit().commit(writer.prepare_commit())
+    writer.close()
+    snapshot_id = table.snapshot_manager().get_latest_snapshot().id
+    updater = builder.new_update().new_update_by_row_id()
+    with patch.object(NativeTableRead, '_fallback', side_effect=AssertionError('Python read selected')), \
+            patch('pypaimon.execution.native.read.split_adapter.native_split_from_python',
+                  wraps=native_split_from_python) as convert:
+        messages = updater.update_columns(pa.table({'_ROW_ID': [0], 'value': [11]}), ['value'])
+    assert convert.call_args.args[0].snapshot_id == snapshot_id
+    builder.new_commit().commit(messages)
+    read = table.new_read_builder()
+    assert read.new_read().to_arrow(read.new_scan().plan().splits())['value'].to_pylist() == [11, 20]
+
+
 @pytest.mark.parametrize('stream', [False, True])
 def test_incremental_row_id_updater_uses_core_and_accumulates_columns(tmp_path, stream):
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
