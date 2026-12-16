@@ -343,9 +343,9 @@ public final class ProjectedDataFileMeta implements DataFileMeta {
     }
 
     private SimpleStats stats(int fieldIndex) {
+        RowType statsType = (RowType) SCHEMA.getTypeAt(fieldIndex);
         InternalRow stats =
-                currentRow()
-                        .getRow(requiredPosition(fieldIndex), SimpleStats.SCHEMA.getFieldCount());
+                currentRow().getRow(requiredPosition(fieldIndex), statsType.getFieldCount());
         checkState(stats != null, "Data file stats cannot be null.");
         return SimpleStats.fromRow(stats);
     }

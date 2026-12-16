@@ -47,7 +47,7 @@ public class LegacyManifestFileMetaSerializerPaimon10 extends ObjectSerializer<M
                             new DataField(1, "_FILE_SIZE", new BigIntType(false)),
                             new DataField(2, "_NUM_ADDED_FILES", new BigIntType(false)),
                             new DataField(3, "_NUM_DELETED_FILES", new BigIntType(false)),
-                            new DataField(4, "_PARTITION_STATS", SimpleStats.SCHEMA),
+                            new DataField(4, "_PARTITION_STATS", SimpleStats.SCALAR_SCHEMA),
                             new DataField(5, "_SCHEMA_ID", new BigIntType(false))));
 
     public LegacyManifestFileMetaSerializerPaimon10() {
@@ -62,7 +62,7 @@ public class LegacyManifestFileMetaSerializerPaimon10 extends ObjectSerializer<M
                 meta.fileSize(),
                 meta.numAddedFiles(),
                 meta.numDeletedFiles(),
-                meta.partitionStats().toRow(),
+                meta.partitionStats().toScalarRow(),
                 meta.schemaId());
     }
 

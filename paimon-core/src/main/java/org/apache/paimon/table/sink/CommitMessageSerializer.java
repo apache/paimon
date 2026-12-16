@@ -53,11 +53,12 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBinaryRow;
 /** {@link VersionedSerializer} for {@link CommitMessage}. */
 public class CommitMessageSerializer implements VersionedSerializer<CommitMessage> {
 
-    public static final int CURRENT_VERSION = 14;
+    public static final int CURRENT_VERSION = 15;
 
     private final DataFileMetaSerializer dataFileSerializer;
     private final IndexFileMetaSerializer indexEntrySerializer;
 
+    private DataFileMetaSerializer dataFileMetaLegacyStatsSerializer;
     private DataFileMetaFirstRowIdLegacySerializer dataFileMetaFirstRowIdLegacySerializer;
     private DataFileMetaWriteColsLegacySerializer dataFileMetaWriteColsLegacySerializer;
     private DataFileMeta12LegacySerializer dataFileMeta12LegacySerializer;
@@ -70,7 +71,11 @@ public class CommitMessageSerializer implements VersionedSerializer<CommitMessag
     private IndexFileMetaV4Deserializer indexEntryV4Deserializer;
 
     public CommitMessageSerializer() {
-        this.dataFileSerializer = new DataFileMetaSerializer();
+        this(new DataFileMetaSerializer());
+    }
+
+    CommitMessageSerializer(DataFileMetaSerializer dataFileSerializer) {
+        this.dataFileSerializer = dataFileSerializer;
         this.indexEntrySerializer = new IndexFileMetaSerializer();
     }
 
@@ -203,8 +208,13 @@ public class CommitMessageSerializer implements VersionedSerializer<CommitMessag
 
     private IOExceptionSupplier<List<DataFileMeta>> fileDeserializer(
             int version, DataInputView view) {
-        if (version >= 13) {
+        if (version >= 15) {
             return () -> dataFileSerializer.deserializeList(view);
+        } else if (version >= 13) {
+            if (dataFileMetaLegacyStatsSerializer == null) {
+                dataFileMetaLegacyStatsSerializer = DataFileMetaSerializer.legacyStatsSerializer();
+            }
+            return () -> dataFileMetaLegacyStatsSerializer.deserializeList(view);
         } else if (version >= 9) {
             if (dataFileMetaWriteColsLegacySerializer == null) {
                 dataFileMetaWriteColsLegacySerializer = new DataFileMetaWriteColsLegacySerializer();

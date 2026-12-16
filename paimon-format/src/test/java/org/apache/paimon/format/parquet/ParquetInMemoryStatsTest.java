@@ -30,10 +30,12 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.geo.BoundingBox;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BooleanType;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.DoubleType;
@@ -44,13 +46,28 @@ import org.apache.paimon.types.SmallIntType;
 import org.apache.paimon.types.TinyIntType;
 import org.apache.paimon.types.VarCharType;
 
+import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.column.statistics.geospatial.GeospatialStatistics;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
+import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.hadoop.metadata.FileMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.math.BigDecimal;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.stream.IntStream;
 
+import static org.apache.paimon.geo.WkbTestUtils.point;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -78,7 +95,8 @@ public class ParquetInMemoryStatsTest {
                                 new FloatType(),
                                 new DoubleType(),
                                 new DecimalType(10, 2),
-                                new DateType())
+                                new DateType(),
+                                DataTypes.GEOMETRY())
                         .build();
 
         FileFormat format = FileFormat.fromIdentifier("parquet", new Options());
@@ -90,7 +108,7 @@ public class ParquetInMemoryStatsTest {
         FormatWriter writer = writerFactory.create(out, "SNAPPY");
 
         for (int i = 0; i < 100; i++) {
-            GenericRow row = new GenericRow(10);
+            GenericRow row = new GenericRow(11);
             row.setField(0, BinaryString.fromString("value_" + i));
             row.setField(1, i % 2 == 0);
             row.setField(2, (byte) (i % 127));
@@ -103,12 +121,13 @@ public class ParquetInMemoryStatsTest {
             row.setField(7, (i + 1) * 2.2);
             row.setField(8, Decimal.fromBigDecimal(new BigDecimal(i + ".99"), 10, 2));
             row.setField(9, 18000 + i); // date as days since epoch
+            row.setField(10, point(i, 100 - i));
             writer.addElement(row);
         }
 
         // Also add some nulls
         for (int i = 0; i < 10; i++) {
-            GenericRow row = new GenericRow(10);
+            GenericRow row = new GenericRow(11);
             // Leave all fields null
             writer.addElement(row);
         }
@@ -148,6 +167,17 @@ public class ParquetInMemoryStatsTest {
         assertThat(fromFile[4].min()).isEqualTo(0);
         assertThat(fromFile[4].max()).isEqualTo(9900);
         assertThat(fromFile[4].nullCount()).isEqualTo(10L);
+        assertThat(fromMemory[10].min()).isNull();
+        assertThat(fromMemory[10].max()).isNull();
+        assertThat(fromMemory[10].geometryBounds()).isEqualTo(BoundingBox.of(0, 1, 99, 100));
+
+        statsCollectors[10] = SimpleColStatsCollector.from("counts");
+        SimpleStatsExtractor countsExtractor =
+                format.createStatsExtractor(rowType, statsCollectors).get();
+        SimpleColStats geometryCounts =
+                countsExtractor.extract(fileIO, path, fileSize, writerMetadata)[10];
+        assertThat(geometryCounts.nullCount()).isEqualTo(10L);
+        assertThat(geometryCounts.geometryBounds()).isNull();
     }
 
     @Test
@@ -188,6 +218,58 @@ public class ParquetInMemoryStatsTest {
 
         // Results should be identical
         assertThat(fromFallback).isEqualTo(fromFile);
+    }
+
+    @Test
+    void testGeometryBoundsRequireAllNonNullRowGroups() {
+        PrimitiveType geometry =
+                Types.optional(PrimitiveType.PrimitiveTypeName.BINARY)
+                        .as(LogicalTypeAnnotation.geometryType(null))
+                        .named("geom");
+        FileMetaData file =
+                new FileMetaData(new MessageType("file", geometry), Collections.emptyMap(), "test");
+        GeospatialStatistics.Builder first = GeospatialStatistics.newBuilder(geometry);
+        first.update(Binary.fromConstantByteArray(point(1, 4)));
+        GeospatialStatistics.Builder second = GeospatialStatistics.newBuilder(geometry);
+        second.update(Binary.fromConstantByteArray(point(3, 2)));
+        BlockMetaData firstGroup = geometryGroup(geometry, first.build(), 0);
+        BlockMetaData secondGroup = geometryGroup(geometry, second.build(), 0);
+        BlockMetaData allNullGroup = geometryGroup(geometry, null, 1);
+        BlockMetaData missingBoundsGroup = geometryGroup(geometry, null, 0);
+
+        assertThat(
+                        ParquetUtil.extractGeometryBounds(
+                                new ParquetMetadata(
+                                        file,
+                                        Arrays.asList(firstGroup, secondGroup, allNullGroup))))
+                .containsEntry("geom", BoundingBox.of(1, 2, 3, 4));
+        assertThat(
+                        ParquetUtil.extractGeometryBounds(
+                                new ParquetMetadata(
+                                        file, Arrays.asList(firstGroup, missingBoundsGroup))))
+                .isEmpty();
+    }
+
+    private static BlockMetaData geometryGroup(
+            PrimitiveType type, GeospatialStatistics bounds, long nullCount) {
+        BlockMetaData block = new BlockMetaData();
+        block.setRowCount(1);
+        block.addColumn(
+                ColumnChunkMetaData.get(
+                        ColumnPath.get("geom"),
+                        type,
+                        CompressionCodecName.UNCOMPRESSED,
+                        null,
+                        Collections.emptySet(),
+                        Statistics.getBuilderForReading(type).withNumNulls(nullCount).build(),
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        null,
+                        bounds));
+        return block;
     }
 
     @Test

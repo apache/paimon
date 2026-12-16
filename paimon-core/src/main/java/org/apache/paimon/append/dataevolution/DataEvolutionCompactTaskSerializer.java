@@ -43,7 +43,7 @@ import static org.apache.paimon.utils.SerializationUtils.serializeBinaryRow;
 public class DataEvolutionCompactTaskSerializer
         implements VersionedSerializer<DataEvolutionCompactTask> {
 
-    private static final int CURRENT_VERSION = 5;
+    private static final int CURRENT_VERSION = 6;
 
     private final DataFileMetaSerializer dataFileSerializer;
 
@@ -94,7 +94,7 @@ public class DataEvolutionCompactTaskSerializer
     public DataEvolutionCompactTask deserialize(int version, byte[] serialized) throws IOException {
         checkVersion(version);
         DataInputDeserializer view = new DataInputDeserializer(serialized);
-        return deserialize(version, view);
+        return deserialize(view);
     }
 
     public List<DataEvolutionCompactTask> deserializeList(int version, DataInputView view)
@@ -103,7 +103,7 @@ public class DataEvolutionCompactTaskSerializer
         int length = readCount(view, getClass().getSimpleName());
         List<DataEvolutionCompactTask> list = new ArrayList<>(presizedCapacity(length));
         for (int i = 0; i < length; i++) {
-            list.add(deserialize(version, view));
+            list.add(deserialize(view));
         }
         return list;
     }
@@ -120,8 +120,7 @@ public class DataEvolutionCompactTaskSerializer
         }
     }
 
-    private DataEvolutionCompactTask deserialize(int version, DataInputView view)
-            throws IOException {
+    private DataEvolutionCompactTask deserialize(DataInputView view) throws IOException {
         BinaryRow partition = deserializeBinaryRow(view);
         List<DataFileMeta> files = dataFileSerializer.deserializeList(view);
         DataEvolutionCompactTask.TaskType type =
