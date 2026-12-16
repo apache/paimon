@@ -55,6 +55,30 @@ class LookupDataTableScanTest extends ScannerTestBase {
     }
 
     @Test
+    void testLookupScanReadsRequestedBranch() throws Exception {
+        table.createBranch("dev");
+        FileStoreTable dev = table.switchToBranch("dev");
+        try (StreamTableWrite mainWrite = table.newWrite(commitUser);
+                StreamTableCommit mainCommit = table.newCommit(commitUser);
+                StreamTableWrite devWrite = dev.newWrite(commitUser);
+                StreamTableCommit devCommit = dev.newCommit(commitUser)) {
+            mainWrite.write(rowData(1, 1, 10L));
+            mainCommit.commit(1, mainWrite.prepareCommit(true, 1));
+            devWrite.write(rowData(1, 1, 20L));
+            devCommit.commit(1, devWrite.prepareCommit(true, 1));
+        }
+
+        FileStoreTable lookup = LookupFileStoreTable.create(table, table.primaryKeys());
+        FileStoreTable switched = lookup.switchToBranch("dev");
+        StreamTableScan scan = switched.newStreamScan();
+        assertThat(scan).isInstanceOf(LookupDataTableScan.class);
+        assertThat(getResult(switched.newRead(), scan.plan().splits()))
+                .containsExactly("+I 1|1|20");
+        assertThat(getResult(lookup.newRead(), lookup.newStreamScan().plan().splits()))
+                .containsExactly("+I 1|1|10");
+    }
+
+    @Test
     void testAutomaticLookupFileMonitoringKeepsSnapshotExpiration() throws Exception {
         writeFourCommits();
         expireSnapshots();
