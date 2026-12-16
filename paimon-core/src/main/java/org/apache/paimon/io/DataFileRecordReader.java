@@ -64,6 +64,7 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
 
     // Set once a corrupt file has been skipped, so later readBatch() calls stop reading it.
     private boolean corrupted;
+    private boolean selectionExhausted;
 
     public DataFileRecordReader(
             RowType tableRowType,
@@ -120,6 +121,7 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
         this.maxSequenceNumber = maxSequenceNumber;
         this.systemFields = systemFields;
         this.selection = selection;
+        this.selectionExhausted = selection != null && selection.isEmpty();
         this.filePath = filePath;
     }
 
@@ -178,7 +180,7 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
             LOG.warn("Reader is not initialized, maybe file: {} is corrupt.", filePath);
             return null;
         }
-        if (corrupted) {
+        if (corrupted || selectionExhausted) {
             return null;
         }
         FileRecordIterator<InternalRow> iterator;
@@ -263,7 +265,7 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
         }
 
         if (selection != null) {
-            iterator = iterator.selection(selection);
+            iterator = iterator.selection(selection, () -> selectionExhausted = true);
         }
 
         return iterator;

@@ -138,3 +138,29 @@ Background I/O may fall outside the CPU and byte counters of the Spark task thre
 See [CatalogOptions](../maintenance/configurations#catalogoptions) for catalog settings and
 [CoreOptions](../maintenance/configurations#coreoptions) for storage, scan, retention, and
 other table options.
+
+## Parallel reads of a single Parquet file
+
+When a scan has fewer tasks than available cores, the connector can divide a large
+Parquet file into disjoint row ranges. The target must be non-negative.
+The default is 0 (disabled). The following statements target half a million rows per
+task and restore the default after the query. Quote keys containing hyphens with
+backticks for `RESET`.
+
+```sql
+SET `spark.paimon.read.parquet.target-rows-per-task`=500000;
+-- Run the query here.
+RESET `spark.paimon.read.parquet.target-rows-per-task`;
+```
+
+Each eligible single-file split can produce up to 16 tasks, bounded by Spark's default
+parallelism. An explicit `scan.parallelism` takes precedence and disables row-range
+splitting. The reader enforces exact row positions even if Parquet cannot skip pages.
+After runtime partition pruning, the scan does not introduce new ranges because Spark
+may have already planned a single-partition aggregate.
+
+This applies only to plain, single-file Parquet partitions of ordinary append tables.
+Bucket grouping, pushed limits, top-N, metadata, row tracking, data evolution, deletion
+vectors and query authorization keep the original partitions. Scans that ignore corrupt
+or missing files also keep each file intact. Each task opens the file separately.
+Check storage requests, bytes read and task duration before reducing the target.

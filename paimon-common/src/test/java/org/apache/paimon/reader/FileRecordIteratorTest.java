@@ -310,6 +310,29 @@ public class FileRecordIteratorTest {
     }
 
     @Test
+    public void testSelectionExhaustedOnSkipOrGap() throws IOException {
+        RoaringBitmap32 selection = RoaringBitmap32.bitmapOf(3, 5);
+        int[] exhausted = {0};
+        FileRecordIterator<Long> selected =
+                createPositionIterator(Arrays.asList(3L, 5L, 6L), new int[1])
+                        .selection(selection, () -> exhausted[0]++);
+        assertThat(selected.next()).isEqualTo(3L);
+        assertThat(exhausted[0]).isZero();
+        assertThat(selected.skip()).isTrue();
+        assertThat(exhausted[0]).isOne();
+        assertThat(selected.next()).isNull();
+        assertThat(selected.skip()).isFalse();
+        assertThat(exhausted[0]).isOne();
+
+        // Page pruning skipped the last selected row.
+        selected =
+                createPositionIterator(Arrays.asList(4L, 8L), new int[1])
+                        .selection(selection, () -> exhausted[0]++);
+        assertThat(selected.next()).isNull();
+        assertThat(exhausted[0]).isEqualTo(2);
+    }
+
+    @Test
     public void testSelectionAtMaximumPosition() throws IOException {
         RoaringBitmap32 selection =
                 RoaringBitmap32.bitmapOf(Integer.MAX_VALUE, Integer.MIN_VALUE, -1);
