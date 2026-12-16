@@ -16,10 +16,10 @@
 # under the License.
 
 from abc import abstractmethod
+from functools import lru_cache
 from itertools import repeat
-from typing import Iterator, Optional, Tuple, TypeVar
+from typing import TYPE_CHECKING, Iterator, Optional, Tuple, TypeVar
 
-import polars
 import pyarrow as pa
 from packaging.version import parse
 from pyarrow import RecordBatch, Table
@@ -31,7 +31,15 @@ from pypaimon.table.row.offset_row import OffsetRow
 
 T = TypeVar('T')
 
-_LEGACY_POLARS = parse(polars.__version__) < parse('1.0')
+if TYPE_CHECKING:
+    import polars
+
+
+@lru_cache(maxsize=1)
+def _legacy_polars():
+    import polars
+
+    return parse(polars.__version__) < parse('1.0')
 
 
 def _polars_arrow_array(array):
@@ -111,10 +119,12 @@ class RecordBatchReader(RecordReader):
         Returns the current batch position in the file.
         """
 
-    def read_next_df(self) -> Optional[polars.DataFrame]:
+    def read_next_df(self) -> Optional["polars.DataFrame"]:
         arrow_batch = self.read_arrow_batch()
         if arrow_batch is None:
             return None
+        import polars
+
         # Older Polars versions accept Arrow Table but not RecordBatch.
         return polars.from_arrow(_polars_arrow_table(arrow_batch))
 
@@ -139,10 +149,12 @@ class RecordBatchReader(RecordReader):
         # Older Polars drops the row count when converting a zero-column table.
         if batch.num_columns == 0:
             return repeat((), batch.num_rows), 0
+        import polars
+
         table = _polars_arrow_table(batch)
         # Older Polars cannot materialize nested ROW, DECIMAL or binary arrays.
         # Polars 0.18 has iter_rows, but still loses null ROW values.
-        if _LEGACY_POLARS and any(pa.types.is_nested(f.type) for f in table.schema):
+        if _legacy_polars() and any(pa.types.is_nested(f.type) for f in table.schema):
             if table.num_rows == 0:
                 return iter(()), table.num_columns
             columns = []

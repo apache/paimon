@@ -238,3 +238,15 @@ def test_public_scan_input_validation_does_not_need_a_python_scanner(table, conf
         scan = table.new_read_builder().new_scan()
         with pytest.raises(ValueError):
             configure(scan)
+
+
+def test_importing_python_scan_and_read_executors_does_not_load_polars():
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, '-c', '''
+import sys
+import pypaimon.execution.python.read.table_scan
+import pypaimon.execution.python.read.table_read
+assert 'polars' not in sys.modules
+'''], check=True)
