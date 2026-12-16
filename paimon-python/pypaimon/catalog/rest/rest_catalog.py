@@ -128,7 +128,7 @@ class RESTCatalog(Catalog):
         if catalog is None:
             return self.rest_api
         from pypaimon.execution.native.rest_catalog import NativeRESTApi
-        return NativeRESTApi(catalog, self)
+        return NativeRESTApi(catalog)
 
     def catalog_loader(self):
         """
@@ -466,8 +466,9 @@ class RESTCatalog(Catalog):
     ) -> PagedList[Partition]:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+        api = self._api
         try:
-            return self._api.list_partitions_paged(
+            return api.list_partitions_paged(
                 identifier,
                 max_results,
                 page_token,
@@ -478,18 +479,11 @@ class RESTCatalog(Catalog):
         except ForbiddenException as e:
             raise TableNoPermissionException(identifier) from e
         except NotImplementedException:
-            # The server does not implement the partition-listing endpoint.
-            # Mirror Java RESTCatalog#listPartitionsPaged and fall back to
-            # computing partitions from the table's own metadata.
-            #
-            # Scope: this Python fallback reads Paimon manifests, so it only
-            # supports data tables (FileStoreTable). Java re-raises solely for
-            # catalog-managed-partition tables (a FormatTable whose
-            # partitionManager is set) and otherwise scans the table's file
-            # system, including an unmanaged format table's directory layout
-            # (CatalogUtils.listPartitionsFromFileSystem). PyPaimon does not
-            # scan format/object tables here yet, so those still surface the
-            # server's NotImplemented error rather than being listed.
+            # Rust has already tried the filesystem for eligible tables. Keep a
+            # server error for catalog-managed partitions instead of scanning again.
+            from pypaimon.execution.native.rest_catalog import NativeRESTApi
+            if isinstance(api, NativeRESTApi):
+                raise
             from pypaimon.catalog.catalog_utils import (
                 list_partitions_from_file_system)
 

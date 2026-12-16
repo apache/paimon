@@ -62,6 +62,60 @@ def _read(table):
         return sorted(builder.new_read().to_arrow(splits)['id'].to_pylist())
 
 
+def test_alter_nested_fields_and_nullable_metadata_stays_native(catalog):
+    from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+    from pypaimon.schema.data_types import AtomicType
+
+    schema = pa.schema([('id', pa.int64()), ('r', pa.struct([('n', pa.int32())]))])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema), False)
+    original = catalog.get_table('default.t').table_schema
+    # The REST fixture runs a Python SchemaManager on the server.
+    path = ('pypaimon.schema.schema_manager.SchemaManager.commit_changes'
+            if isinstance(catalog, FileSystemCatalog) else 'pypaimon.api.rest_api.RESTApi.alter_table')
+    with patch(path, side_effect=AssertionError('unexpected Python ALTER')):
+        catalog.alter_table('default.t', [
+            SchemaChange.update_column_default_value(['id'], '42'),
+            SchemaChange.update_column_comment('id', 'identifier'),
+            SchemaChange.rename_column(['r', 'n'], 'value'),
+            SchemaChange.update_column_type(['r', 'value'], AtomicType('BIGINT')),
+            SchemaChange.update_column_comment(['r', 'value'], 'nested'),
+        ])
+        changed = catalog.get_table('default.t').table_schema
+        assert changed.id == original.id + 1
+        assert changed.fields[0].default_value == '42'
+        assert changed.fields[0].description == 'identifier'
+        nested = changed.fields[1].type.fields[0]
+        assert nested.id == original.fields[1].type.fields[0].id
+        assert (nested.name, nested.type.type, nested.description) == ('value', 'BIGINT', 'nested')
+        catalog.alter_table('default.t', [
+            SchemaChange.update_column_default_value(['id'], None),
+            SchemaChange.update_column_comment('id', None),
+            SchemaChange.update_column_comment(['r', 'value'], None),
+        ])
+        cleared = catalog.get_table('default.t').table_schema
+        assert cleared.id == changed.id + 1
+        assert cleared.fields[0].default_value is None
+        assert cleared.fields[0].description is None
+        assert cleared.fields[1].type.fields[0].description is None
+
+
+def test_rest_commit_without_table_uuid_stays_native(request):
+    from dataclasses import replace
+
+    pytest.importorskip('pypaimon_rust.datafusion')
+    cat, _ = request.getfixturevalue('rest_catalog')
+    _create(cat)
+    table = cat.get_table('default.t')
+    _write(table, [{'id': 1}])
+    latest = table.snapshot_manager().get_latest_snapshot()
+    following = replace(latest, id=latest.id + 1, uuid='next-snapshot')
+    with patch('pypaimon.api.rest_api.RESTApi.commit_snapshot',
+               side_effect=AssertionError('unexpected Python commit')):
+        assert not cat.commit_snapshot(table.identifier, None, 'wrong-base', following, [])
+        assert cat.commit_snapshot(table.identifier, None, latest.uuid, following, [])
+    assert table.snapshot_manager().get_latest_snapshot().id == following.id
+
+
 def test_table_and_loader_reuse_catalog_without_pinning_latest(catalog):
     _create(catalog)
     table = catalog.get_table('default.t')
@@ -82,6 +136,22 @@ def test_table_and_loader_reuse_catalog_without_pinning_latest(catalog):
     assert _read(frozen) == [1]
     assert _read(table.copy({'read.batch-size': '2'})) == [1, 2]
     assert table._native_table() is handles[0]
+
+
+@pytest.mark.parametrize('warehouse', ['./local warehouse', 'file:local%20warehouse'])
+def test_relative_warehouse_retains_native_location(tmp_path, monkeypatch, warehouse):
+    pytest.importorskip('pypaimon_rust.datafusion')
+    monkeypatch.chdir(tmp_path)
+    cat = CatalogFactory.create({'warehouse': warehouse})
+    assert cat._native_catalog() is not None
+    cat.create_database('default', True)
+    _create(cat)
+    table = cat.get_table('default.t')
+    assert table._native_table().location() == str(tmp_path / 'local warehouse' / 'default.db' / 't')
+    _write(table, [{'id': 1}])
+    serialized = pickle.dumps(table)
+    monkeypatch.chdir(tmp_path.parent)
+    assert _read(pickle.loads(serialized)) == [1]
 
 
 def test_serialized_table_keeps_its_schema_and_rebuilds_local_resources(catalog):
@@ -189,6 +259,36 @@ def test_filesystem_validates_before_publishing_schema(tmp_path, options, messag
     with pytest.raises(ValueError, match=message):
         cat.create_table('default.t', schema, False)
     assert cat.list_tables('default') == []
+
+
+def test_filesystem_creates_siblings_from_the_selected_native_branch(tmp_path):
+    from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
+    from pypaimon.catalog.catalog_exception import BranchAlreadyExistException, TagNotExistException
+
+    cat = CatalogFactory.create({'warehouse': str(tmp_path)})
+    cat.create_database('default', True)
+    _create(cat)
+    main = cat.get_table('default.t')
+    _write(main, [{'id': 1}])
+    main.create_tag('release')
+    cat.create_branch('default.t', 'dev')
+    dev = 'default.t$branch_dev'
+    cat.alter_table(dev, [SchemaChange.set_option('source', 'dev')])
+    table = cat.get_table(dev)
+    _write(table, [{'id': 2}])
+    table.create_tag('release')
+    with patch.object(FileSystemBranchManager, 'create_branch', side_effect=AssertionError('Python branch copy')):
+        cat.create_branch(dev, 'copy', tag_name='release')
+        cat.create_branch(dev, 'empty')
+        with pytest.raises(BranchAlreadyExistException):
+            cat.create_branch(dev, 'copy')
+        with pytest.raises(TagNotExistException):
+            cat.create_branch(dev, 'missing', tag_name='unknown')
+    assert _read(cat.get_table('default.t$branch_copy')) == [2]
+    assert _read(main) == [1]
+    empty = cat.get_table('default.t$branch_empty')
+    assert empty.table_schema.options['source'] == 'dev'
+    assert empty.snapshot_manager().get_latest_snapshot() is None
 
 
 def test_filesystem_fast_forward_replaces_cached_snapshot_on_a_retained_table(tmp_path):

@@ -41,8 +41,8 @@ from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.common.time_utils import (duration_to_iso8601,
                                         local_datetime_to_system_zone_millis)
 from pypaimon.catalog.native_catalog import (
-    filesystem_call, filesystem_catalog, identifier_pair, json_array, native_changes, partition_rows,
-    schema_json, validate_tag_retention,
+    filesystem_call, filesystem_catalog, identifier_pair, json_array, partition_rows,
+    native_filesystem_path, relative_local_path, schema_json, validate_tag_retention,
 )
 from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.schema.schema import Schema
@@ -190,6 +190,9 @@ class FileSystemCatalog(Catalog):
             from pypaimon.execution.native.table import _retain_filesystem_table
             native_table = filesystem_call(native.get_table, identifier=identifier)
             table_schema = TableSchema.from_json(native_table.schema_json())
+            if relative_local_path(native_filesystem_path(self.warehouse)):
+                # Workers may restore this table in a different working directory.
+                table_path = native_table.location()
         else:
             table_schema = self.get_table_schema(identifier)
 
@@ -280,9 +283,8 @@ class FileSystemCatalog(Catalog):
         native = self._native_catalog()
         if native is not None:
             try:
-                if native_changes(changes, load_schema=lambda: self.get_table_schema(identifier)):
-                    return filesystem_call(native.alter_table, json_array(changes), ignore_if_not_exists,
-                                           identifier=identifier)
+                return filesystem_call(native.alter_table, json_array(changes), ignore_if_not_exists,
+                                       identifier=identifier)
             except TableNotExistException:
                 if not ignore_if_not_exists:
                     raise
@@ -592,7 +594,10 @@ class FileSystemCatalog(Catalog):
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         native = self._native_catalog()
-        if native is not None and identifier.get_branch_name() is None:
+        if native is not None:
+            if identifier.get_branch_name() is not None:
+                source = filesystem_call(native.get_table, identifier=identifier)
+                return filesystem_call(source.create_branch, branch_name, tag_name)
             return filesystem_call(native.create_branch, branch_name, tag_name, identifier=identifier)
         table = self.get_table(identifier)
         try:

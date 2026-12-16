@@ -32,7 +32,7 @@ from pypaimon.api.rest_exception import (
     ServiceUnavailableException,
 )
 from pypaimon.common.json_util import JSON
-from pypaimon.catalog.native_catalog import identifier_pair, json_array, native_changes, partition_rows, schema_json
+from pypaimon.catalog.native_catalog import identifier_pair, json_array, partition_rows, schema_json
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.instant import SnapshotInstant, TagInstant
 
@@ -44,11 +44,10 @@ _HTTP_ERRORS = {
 
 
 class NativeRESTApi:
-    """Select Python-only requests before sending any mutation to the catalog."""
+    """Adapt the Python REST API to the process-local Rust catalog."""
 
-    def __init__(self, catalog, owner):
+    def __init__(self, catalog):
         self.catalog = catalog
-        self.owner = owner
 
     @staticmethod
     def _call(method, *args, **kwargs):
@@ -107,8 +106,6 @@ class NativeRESTApi:
         return self._call(self.catalog.rename_table, identifier_pair(source), identifier_pair(target))
 
     def alter_table(self, identifier, changes):
-        if not native_changes(changes):
-            return self.owner.rest_api.alter_table(identifier, changes)
         return self._call(self.catalog.alter_table, identifier_pair(identifier), json_array(changes))
 
     def load_table_token(self, identifier):
@@ -120,8 +117,10 @@ class NativeRESTApi:
         return JSON.from_json(result.to_json(), TableSnapshot) if result is not None else None
 
     def commit_snapshot(self, identifier, table_uuid, base_snapshot_uuid, snapshot, statistics):
-        if table_uuid is None or snapshot is None or statistics is None:
-            return self.owner.rest_api.commit_snapshot(identifier, table_uuid, base_snapshot_uuid, snapshot, statistics)
+        if snapshot is None:
+            raise ValueError("Snapshot cannot be None")
+        if statistics is None:
+            raise ValueError("Statistics cannot be None")
         return self._call(self.catalog.commit_snapshot, identifier_pair(identifier), table_uuid,
                           base_snapshot_uuid, JSON.to_json(snapshot), json_array(statistics))
 
@@ -132,7 +131,7 @@ class NativeRESTApi:
         elif isinstance(instant, TagInstant):
             target = Instant.tag(instant.tag_name)
         else:
-            return self.owner.rest_api.rollback_to(identifier, instant, from_snapshot, table_uuid=table_uuid)
+            raise ValueError(f"Unknown instant type: {type(instant).__name__}")
         return self._call(self.catalog.rollback_to, identifier_pair(identifier), target,
                           from_snapshot, table_uuid=table_uuid)
 

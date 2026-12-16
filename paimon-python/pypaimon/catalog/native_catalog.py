@@ -120,10 +120,14 @@ def configure_rest_catalog(context, config_required):
 def native_filesystem_path(path):
     # Python accepts encoded file URIs as warehouse/table roots. Rust FileIO
     # treats '%' literally to preserve partition values such as pt=a%2Fb.
-    if path.startswith('file:') and '%' in path:
+    if path.startswith('file:') and ('%' in path or not path.startswith('file:/')):
         from pypaimon.filesystem.local_file_io import LocalFileIO
         return str(LocalFileIO._to_file(path))
     return path
+
+
+def relative_local_path(path):
+    return not os.path.isabs(path) and not urlsplit(path).scheme
 
 
 def native_catalog(context, metastore, options=None):
@@ -135,8 +139,8 @@ def native_catalog(context, metastore, options=None):
     properties = _options_to_native(context.options.to_map())
     if metastore == 'filesystem':
         warehouse = properties.get('warehouse', '')
-        if not os.path.isabs(warehouse) and urlsplit(warehouse).scheme not in (
-                'file', 'oss', 's3', 's3a', 'gs', 'az', 'abfs', 'abfss'):
+        if not warehouse or (not os.path.isabs(warehouse) and urlsplit(warehouse).scheme not in (
+                '', 'file', 'oss', 's3', 's3a', 'gs', 'az', 'abfs', 'abfss')):
             return None
     effective = dict(properties if options is None else options, metastore=metastore)
     if metastore == 'filesystem' and 'warehouse' in effective:
@@ -180,31 +184,6 @@ def json_array(records):
 def partition_rows(rows):
     from pypaimon.api.api_response import Partition
     return [JSON.from_json(json.dumps(row), Partition) for row in json.loads(rows)]
-
-
-def native_changes(changes, *, load_schema=None):
-    # REST forwards nested field paths to the server. The filesystem schema
-    # editor in core currently implements only top-level changes.
-    from pypaimon.schema.data_types import AtomicType, MapType, RowType
-    from pypaimon.schema.schema_change import UpdateColumnComment, UpdateColumnDefaultValue, UpdateColumnType
-
-    fields = None
-    for change in changes:
-        if isinstance(change, UpdateColumnDefaultValue) or (
-                isinstance(change, UpdateColumnComment) and change.new_comment is None):
-            return False
-        if load_schema is None:
-            continue
-        if len(getattr(change, 'field_names', [])) > 1:
-            return False
-        # Only the Python reader currently implements Java's ROW/MAP string casts.
-        if (isinstance(change, UpdateColumnType) and isinstance(change.new_data_type, AtomicType)
-                and change.new_data_type.type == 'STRING'):
-            if fields is None:
-                fields = {field.name: field.type for field in load_schema().fields}
-            if isinstance(fields.get(change.field_names[0]), (MapType, RowType)):
-                return False
-    return True
 
 
 def validate_tag_retention(retention):

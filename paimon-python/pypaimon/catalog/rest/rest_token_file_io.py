@@ -424,7 +424,7 @@ class RESTTokenFileIO(FileIO):
             catalog = context.native_catalog('rest')
             if catalog is not None:
                 from pypaimon.execution.native.rest_catalog import NativeRESTApi
-                api = NativeRESTApi(catalog, None)
+                api = NativeRESTApi(catalog)
         if api is None:
             self.api_instance = api = RESTApi(self.properties, False)
         response = api.load_table_token(table_identifier)
