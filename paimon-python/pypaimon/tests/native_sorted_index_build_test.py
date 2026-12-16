@@ -95,6 +95,14 @@ def _files(table):
     return [entry.index_file for entry in IndexFileHandler(table).scan(None)]
 
 
+def _assert_index_source(files, snapshot_id, schema_id):
+    for file in files:
+        source = DataEvolutionIndexSourceMeta.deserialize(file.global_index_meta.source_meta)
+        assert source.scan_snapshot_id == snapshot_id
+        # Version 1 only recorded the snapshot. Version 2 also records the build schema.
+        assert source.source_schema_id in (None, schema_id)
+
+
 def _message_files(messages):
     return [entry.index_file for message in messages for entry in message.index_adds]
 
@@ -514,10 +522,7 @@ def test_append_and_unrelated_column_changes_do_not_invalidate_staged_index(rest
     table = _create(catalog, options={'commit.native.enabled': str(native_commit).lower()})
     _append(table, ROWS)
     messages = _build(table, kind)
-    for file in _message_files(messages):
-        source = DataEvolutionIndexSourceMeta.deserialize(file.global_index_meta.source_meta)
-        assert source.scan_snapshot_id == 1
-        assert source.source_schema_id in (None, table.table_schema.id)
+    _assert_index_source(_message_files(messages), 1, table.table_schema.id)
     updater = table.new_batch_write_builder().new_update()
     _commit(table, updater.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0], 'id': pa.array([10], pa.int32())})))
     _append(table, [{'id': 6, 'name': 'a', 'pt': 0}])
