@@ -23,6 +23,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
+import org.apache.paimon.globalindex.GlobalIndexReadThreadPool;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
@@ -57,8 +58,15 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_THREAD_NUM;
 import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
  * Evaluates a row predicate on the data for a given set of row ids and returns the ids that satisfy
@@ -217,11 +225,119 @@ class FilteredRowIdReader {
                             .plan()
                             .splits();
         }
-        try (RecordReader<InternalRow> reader =
-                readBuilder(readTable, readType, true)
-                        .newRead()
-                        .executeFilter()
-                        .createReader(candidateSplits)) {
+        if (candidateSplits.isEmpty()) {
+            return matching;
+        }
+        ReadBuilder filteredReadBuilder = readBuilder(readTable, readType, true);
+        int parallelism = table.coreOptions().toConfiguration().get(GLOBAL_INDEX_THREAD_NUM);
+        checkArgument(
+                parallelism > 0,
+                "Option '%s' must be greater than 0.",
+                GLOBAL_INDEX_THREAD_NUM.key());
+        int workerCount = Math.min(parallelism, candidateSplits.size());
+        if (workerCount <= 1) {
+            TableRead tableRead = filteredReadBuilder.newRead().executeFilter();
+            for (Split split : candidateSplits) {
+                readSplit(tableRead, split, rowIdIndex, rows, matching);
+            }
+            return matching;
+        }
+        return matchingRowIdsConcurrently(
+                filteredReadBuilder, candidateSplits, rowIdIndex, rows, parallelism, workerCount);
+    }
+
+    private RoaringNavigableMap64 matchingRowIdsConcurrently(
+            ReadBuilder filteredReadBuilder,
+            List<Split> candidateSplits,
+            int rowIdIndex,
+            RoaringNavigableMap64 rows,
+            int parallelism,
+            int workerCount) {
+        ExecutorService executor = GlobalIndexReadThreadPool.getExecutorService(parallelism);
+        AtomicInteger nextSplit = new AtomicInteger(0);
+        AtomicBoolean failed = new AtomicBoolean(false);
+        ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
+
+        List<Future<RoaringNavigableMap64>> futures = new ArrayList<>(workerCount - 1);
+        try {
+            for (int i = 0; i < workerCount - 1; i++) {
+                futures.add(
+                        executor.submit(
+                                () -> {
+                                    Thread currentThread = Thread.currentThread();
+                                    ClassLoader previous = currentThread.getContextClassLoader();
+                                    currentThread.setContextClassLoader(contextClassLoader);
+                                    try {
+                                        return readSplitsConcurrently(
+                                                filteredReadBuilder,
+                                                candidateSplits,
+                                                nextSplit,
+                                                failed,
+                                                rowIdIndex,
+                                                rows);
+                                    } finally {
+                                        currentThread.setContextClassLoader(previous);
+                                    }
+                                }));
+            }
+
+            RoaringNavigableMap64 matching =
+                    readSplitsConcurrently(
+                            filteredReadBuilder,
+                            candidateSplits,
+                            nextSplit,
+                            failed,
+                            rowIdIndex,
+                            rows);
+
+            for (Future<RoaringNavigableMap64> future : futures) {
+                matching.or(awaitFuture(future));
+            }
+            return matching;
+        } catch (Throwable t) {
+            failed.set(true);
+            for (Future<RoaringNavigableMap64> future : futures) {
+                future.cancel(true);
+            }
+            rethrow(t);
+            throw new AssertionError("Unreachable");
+        }
+    }
+
+    private RoaringNavigableMap64 readSplitsConcurrently(
+            ReadBuilder filteredReadBuilder,
+            List<Split> candidateSplits,
+            AtomicInteger nextSplit,
+            AtomicBoolean failed,
+            int rowIdIndex,
+            RoaringNavigableMap64 rows) {
+        RoaringNavigableMap64 localMatching = new RoaringNavigableMap64();
+        TableRead tableRead = null;
+        try {
+            while (!failed.get()) {
+                int index = nextSplit.getAndIncrement();
+                if (index >= candidateSplits.size()) {
+                    break;
+                }
+                if (tableRead == null) {
+                    tableRead = filteredReadBuilder.newRead().executeFilter();
+                }
+                readSplit(tableRead, candidateSplits.get(index), rowIdIndex, rows, localMatching);
+            }
+        } catch (Throwable t) {
+            failed.set(true);
+            throw t;
+        }
+        return localMatching;
+    }
+
+    private void readSplit(
+            TableRead tableRead,
+            Split split,
+            int rowIdIndex,
+            RoaringNavigableMap64 rows,
+            RoaringNavigableMap64 matching) {
+        try (RecordReader<InternalRow> reader = tableRead.createReader(split)) {
             reader.forEachRemaining(
                     row -> {
                         long rowId = row.getLong(rowIdIndex);
@@ -232,7 +348,33 @@ class FilteredRowIdReader {
         } catch (IOException e) {
             throw new RuntimeException("Failed to evaluate the row filter on table data.", e);
         }
-        return matching;
+    }
+
+    private static RoaringNavigableMap64 awaitFuture(Future<RoaringNavigableMap64> future) {
+        try {
+            return future.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(
+                    "Interrupted while evaluating the row filter on table data.", e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            rethrow(cause);
+            throw new AssertionError("Unreachable");
+        }
+    }
+
+    private static void rethrow(Throwable failure) {
+        if (failure instanceof Error) {
+            throw (Error) failure;
+        }
+        if (failure instanceof RuntimeException) {
+            throw (RuntimeException) failure;
+        }
+        throw new RuntimeException("Failed to evaluate the row filter on table data.", failure);
     }
 
     RowType readType() {
