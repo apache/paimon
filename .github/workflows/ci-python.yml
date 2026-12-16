@@ -31,7 +31,7 @@ env:
 
 jobs:
   rust-backend:
-    name: Build paimon-rust main (009a0eb2)
+    name: Build paimon-rust main with catalog fixes (4f46f28c)
     runs-on: ubuntu-latest
     container: rust:1.98.0-bookworm
     timeout-minutes: 50
@@ -42,8 +42,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          repository: apache/paimon-rust
-          ref: 009a0eb2171c53a97ece62d3f2bdfd3042372fb8
+          repository: JingsongLi/paimon-rust
+          ref: 4f46f28c46610f9a66bc0c097b4b1a3331758009
           persist-credentials: false
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
@@ -88,7 +88,7 @@ jobs:
           name: rust-backend
           path: ${{ runner.temp }}/rust-backend
       - &select-backend
-        name: Select paimon-rust main for Python 3.10+
+        name: Select the pinned paimon-rust build for Python 3.10+
         if: env.LEGACY_PYTHON != 'true'
         shell: bash
         run: |
