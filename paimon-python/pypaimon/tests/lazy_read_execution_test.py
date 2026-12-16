@@ -246,7 +246,14 @@ def test_importing_python_scan_and_read_executors_does_not_load_polars():
 
     subprocess.run([sys.executable, '-c', '''
 import sys
+from typing import Optional, get_type_hints
+
 import pypaimon.execution.python.read.table_scan
 import pypaimon.execution.python.read.table_read
+from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+
 assert 'polars' not in sys.modules
+return_type = get_type_hints(RecordBatchReader.read_next_df)['return']
+import polars
+assert return_type == Optional[polars.DataFrame]
 '''], check=True)

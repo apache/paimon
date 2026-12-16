@@ -32,7 +32,10 @@ from pypaimon.table.row.offset_row import OffsetRow
 T = TypeVar('T')
 
 if TYPE_CHECKING:
-    import polars
+    from polars import DataFrame as _PolarsDataFrame
+else:
+    # get_type_hints evaluates this forward reference only when the return type is requested.
+    _PolarsDataFrame = "__import__('polars').DataFrame"
 
 
 @lru_cache(maxsize=1)
@@ -119,7 +122,7 @@ class RecordBatchReader(RecordReader):
         Returns the current batch position in the file.
         """
 
-    def read_next_df(self) -> Optional["polars.DataFrame"]:
+    def read_next_df(self) -> Optional[_PolarsDataFrame]:
         arrow_batch = self.read_arrow_batch()
         if arrow_batch is None:
             return None
