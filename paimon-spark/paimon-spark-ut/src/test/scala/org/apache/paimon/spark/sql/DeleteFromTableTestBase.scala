@@ -24,6 +24,7 @@ import org.apache.paimon.data.GenericRow
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.spark.catalyst.analysis.Delete
 import org.apache.paimon.types.RowKind
+import org.apache.paimon.utils.ExceptionUtils
 
 import org.apache.spark.sql.Row
 import org.assertj.core.api.Assertions.{assertThat, assertThatThrownBy}
@@ -259,6 +260,69 @@ abstract class DeleteFromTableTestBase extends PaimonSparkTestBase {
           }
         }
       }
+  }
+
+  test("Paimon Delete: enable partial-update remove-record-on-delete on a table with data") {
+    withTable("t") {
+      sql("""CREATE TABLE t (id INT, name STRING, age INT)
+            |TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '1', 'merge-engine' = 'partial-update')
+            |""".stripMargin)
+      sql("INSERT INTO t VALUES (1, 'a', NULL), (2, 'b', NULL)")
+      sql("INSERT INTO t VALUES (1, NULL, 16)")
+
+      // Without the option, deleting from uncompacted data is not possible.
+      assertThatThrownBy(() => sql("DELETE FROM t WHERE id = 1"))
+        .hasMessageContaining("please use 'COMPACT' procedure first")
+      // The option has to be the same for all jobs, so a dynamic option cannot enable it.
+      withSparkSQLConf("spark.paimon.partial-update.remove-record-on-delete" -> "true") {
+        assertThatThrownBy(() => sql("DELETE FROM t WHERE id = 1"))
+          .hasMessageContaining("cannot be changed by dynamic options")
+      }
+      // A dynamic option that keeps the value is fine.
+      withSparkSQLConf("spark.paimon.partial-update.remove-record-on-delete" -> "false") {
+        checkAnswer(sql("SELECT count(*) FROM t"), Seq(Row(2)))
+      }
+
+      sql("ALTER TABLE t SET TBLPROPERTIES ('partial-update.remove-record-on-delete' = 'true')")
+      sql("DELETE FROM t WHERE age = 16")
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(2, "b", null)))
+      withSparkSQLConf("spark.paimon.partial-update.remove-record-on-delete" -> "TRUE") {
+        checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(2, "b", null)))
+      }
+
+      // The table now holds -D records, which a disabled option would fail to merge.
+      assertThatThrownBy(
+        () =>
+          sql(
+            "ALTER TABLE t SET TBLPROPERTIES ('partial-update.remove-record-on-delete' = 'false')"))
+        .hasMessageContaining("from true to false")
+      assertThatThrownBy(
+        () => sql("ALTER TABLE t UNSET TBLPROPERTIES ('partial-update.remove-record-on-delete')"))
+        .hasMessageContaining("from true to false")
+      checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(2, "b", null)))
+    }
+  }
+
+  test("Paimon Delete: cannot enable remove-record-on-delete with conflicting options") {
+    Seq(
+      "'ignore-delete' = 'true'",
+      "'fields.g.sequence-group' = 'name,age'",
+      "'fields.g.sequence-group' = 'name,age', 'partial-update.remove-record-on-sequence-group' = 'g'"
+    ).foreach {
+      options =>
+        withTable("t") {
+          sql(s"""CREATE TABLE t (id INT, name STRING, age INT, g INT)
+                 |TBLPROPERTIES ('primary-key' = 'id', 'bucket' = '1',
+                 |'merge-engine' = 'partial-update', $options)
+                 |""".stripMargin)
+          sql("INSERT INTO t VALUES (1, 'a', 1, 1)")
+          assertThatThrownBy(
+            () =>
+              sql(
+                "ALTER TABLE t SET TBLPROPERTIES ('partial-update.remove-record-on-delete' = 'true')"))
+            .hasMessageContaining("have conflicting behavior")
+        }
+    }
   }
 
   test("Paimon Delete: first-row table") {
@@ -575,6 +639,53 @@ abstract class DeleteFromTableTestBase extends PaimonSparkTestBase {
         latestSnapshot = table.latestSnapshot().get()
         assert(latestSnapshot.id == 3)
         assert(latestSnapshot.commitKind.equals(Snapshot.CommitKind.OVERWRITE))
+      }
+    }
+  }
+
+  test("Paimon delete: rewriting files of a fixed-bucket append table does not compact them") {
+    for (fullCompaction <- Seq(false, true)) {
+      withTable("t") {
+        val props = if (fullCompaction) ", 'full-compaction.delta-commits' = '1'" else ""
+        sql(
+          s"CREATE TABLE t (id INT, v STRING) TBLPROPERTIES ('bucket' = '1', 'bucket-key' = 'id'$props)")
+        sql("INSERT INTO t VALUES (1, 'a'), (5, 'e')")
+        // With the rewritten file the bucket holds 5 files, the default compaction.min.file-num.
+        Seq(2, 3, 4).foreach(i => sql(s"INSERT INTO t VALUES ($i, 'v$i')"))
+        val table = loadTable("t")
+        val before = table.latestSnapshot().get().id
+
+        sql("DELETE FROM t WHERE id = 1")
+        checkAnswer(sql("SELECT id FROM t ORDER BY id"), Seq(Row(2), Row(3), Row(4), Row(5)))
+        val latestSnapshot = table.latestSnapshot().get()
+        assert(latestSnapshot.id == before + 1)
+        assert(latestSnapshot.commitKind.equals(Snapshot.CommitKind.OVERWRITE))
+      }
+    }
+  }
+
+  test("Paimon delete: rewriting a fixed-bucket table after changing bucket number fails") {
+    for (ordered <- Seq(true, false)) {
+      withTable("t") {
+        sql(s"""
+               |CREATE TABLE t (id INT, v INT) TBLPROPERTIES (
+               |  'bucket' = '2',
+               |  'bucket-key' = 'id',
+               |  'bucket-append-ordered' = '$ordered')
+               |""".stripMargin)
+        sql("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60)")
+        sql("ALTER TABLE t SET TBLPROPERTIES ('bucket' = '4')")
+        val table = loadTable("t")
+        assert(table.store().newScan().plan().files().size() == 2)
+        val before = table.latestSnapshot().get().id
+
+        // The file holding id 1 also holds other rows, so the rewrite adds files with the new
+        // bucket number while the file of the other bucket stays.
+        val error = intercept[Exception](sql("DELETE FROM t WHERE id = 1"))
+        val trace = ExceptionUtils.stringifyException(error)
+        assert(trace.contains("new bucket num 4, but the previous bucket num is 2"), trace)
+        assert(table.latestSnapshot().get().id == before)
+        checkAnswer(sql("SELECT count(*), sum(v) FROM t"), Row(6, 210))
       }
     }
   }

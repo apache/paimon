@@ -134,7 +134,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final boolean fieldSequenceEnabled;
     private final List<WrapperWithFieldIndex<FieldAggregator>> fieldAggregators;
     private final boolean removeRecordOnDelete;
-    private final Set<Integer> sequenceGroupPartialDelete;
+    private final Map<Integer, FieldsComparator> deleteGroupComparators;
     private final boolean[] nullables;
     private final boolean[] isSequenceField;
 
@@ -167,7 +167,10 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         this.fieldAggregators = getKeySortedListFromMap(fieldAggregators);
         this.fieldSequenceEnabled = fieldSequenceEnabled;
         this.removeRecordOnDelete = removeRecordOnDelete;
-        this.sequenceGroupPartialDelete = sequenceGroupPartialDelete;
+        this.deleteGroupComparators = new HashMap<>();
+        for (int field : sequenceGroupPartialDelete) {
+            deleteGroupComparators.put(field, fieldSeqComparators.get(field));
+        }
         this.nullables = nullables;
         this.isSequenceField = new boolean[getters.length];
         fieldSeqComparators.forEach(
@@ -238,7 +241,12 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
         latestSequenceNumber = kv.sequenceNumber();
         if (fieldSeqComparators.isEmpty()) {
-            currentDeleteRow = false;
+            if (currentDeleteRow) {
+                // The record was removed by the previous delete, so later records start a new
+                // row instead of keeping the deleted record's values in their null fields.
+                currentDeleteRow = false;
+                row = new GenericRow(getters.length);
+            }
             updateNonNullFields(kv);
         } else {
             updateWithSequenceGroup(kv);
@@ -300,7 +308,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     // Multiple sequence fields should be updated at once.
                     if (isSequenceField[i]) {
                         for (int fieldIndex : seqComparator.compareFields()) {
-                            if (sequenceGroupPartialDelete.contains(fieldIndex)) {
+                            if (deleteGroupComparators.containsKey(fieldIndex)) {
                                 currentDeleteRow = false;
                             }
                             row.setField(
@@ -343,6 +351,20 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     }
 
     private void retractWithSequenceGroup(KeyValue kv) {
+        boolean[] isProcessedSequenceField = new boolean[getters.length];
+        if (kv.valueKind() == RowKind.DELETE) {
+            // Evaluate whole-row deletes against the row before retracting any fields.
+            for (FieldsComparator comparator : deleteGroupComparators.values()) {
+                if (!isEmptySequenceGroup(kv, comparator, isProcessedSequenceField)
+                        && comparator.compare(kv.value(), row) >= 0) {
+                    currentDeleteRow = true;
+                    row = new GenericRow(getters.length);
+                    initRow(row, kv.value());
+                    return;
+                }
+            }
+        }
+
         Set<Integer> updatedSequenceFields = new HashSet<>();
         Iterator<WrapperWithFieldIndex<FieldsComparator>> comparatorIter =
                 fieldSeqComparators.iterator();
@@ -351,7 +373,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         Iterator<WrapperWithFieldIndex<FieldAggregator>> aggIter = fieldAggregators.iterator();
         WrapperWithFieldIndex<FieldAggregator> curAgg = aggIter.hasNext() ? aggIter.next() : null;
 
-        boolean[] isProcessedSequenceField = new boolean[getters.length];
         for (int i = 0; i < getters.length; i++) {
             FieldsComparator seqComparator = null;
             if (curComparator != null && curComparator.fieldIndex == i) {
@@ -380,17 +401,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     // Multiple sequence fields should be updated at once.
                     if (isSequenceField[i]) {
                         for (int field : seqComparator.compareFields()) {
-                            if (!updatedSequenceFields.contains(field)) {
-                                if (kv.valueKind() == RowKind.DELETE
-                                        && sequenceGroupPartialDelete.contains(field)) {
-                                    currentDeleteRow = true;
-                                    row = new GenericRow(getters.length);
-                                    initRow(row, kv.value());
-                                    return;
-                                } else {
-                                    row.setField(field, getters[field].getFieldOrNull(kv.value()));
-                                    updatedSequenceFields.add(field);
-                                }
+                            if (updatedSequenceFields.add(field)) {
+                                row.setField(field, getters[field].getFieldOrNull(kv.value()));
                             }
                             // Mark these sequence fields as processed
                             isProcessedSequenceField[field] = true;

@@ -125,8 +125,8 @@ class PrimaryKeyTableSplitGenerator(AbstractSplitGenerator):
         Raw-convertible engines distribute file names; other engines keep every
         version of a key in its bucket. Select entries before packing splits.
         """
-        by_file_name = (self.deletion_vectors_enabled
-                        or self.merge_engine == MergeEngine.FIRST_ROW)
+        by_file_name = (self.merge_engine != MergeEngine.SPARSE_UPDATE
+                        and (self.deletion_vectors_enabled or self.merge_engine == MergeEngine.FIRST_ROW))
         return [entry for entry in file_entries if (
             java_file_name_shard(entry.file.file_name, self.number_of_para_subtasks)
             if by_file_name else entry.bucket % self.number_of_para_subtasks

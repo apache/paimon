@@ -678,8 +678,11 @@ public class ParquetFileReader implements Closeable {
      * @param allParts all parts to read.
      * @return true or false.
      */
-    private boolean shouldUseVectoredIo(final List<ConsecutivePartList> allParts) {
-        return f.in() instanceof VectoredReadable && arePartsValidForVectoredIo(allParts);
+    private boolean shouldUseVectoredIo(final List<ConsecutivePartList> allParts)
+            throws IOException {
+        return !allParts.isEmpty()
+                && f.in() instanceof VectoredReadable
+                && arePartsValidForVectoredIo(allParts);
     }
 
     /**

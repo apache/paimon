@@ -85,6 +85,28 @@ class FileStoreTableTest(unittest.TestCase):
 
         self.assertIn("Cannot change bucket number", str(context.exception))
 
+    def test_copy_rejects_changing_remove_record_on_delete(self):
+        key = "partial-update.remove-record-on-delete"
+        message = f"Option '{key}' cannot be changed by dynamic options, please use ALTER TABLE instead."
+        schema = Schema.from_pyarrow_schema(self.pa_schema, primary_keys=['user_id', 'dt'], partition_keys=['dt'],
+                                            options={'bucket': '1', 'merge-engine': 'partial-update', key: 'true'})
+        self.catalog.create_table('default.test_copy_remove_record_on_delete', schema, False)
+        enabled = self.catalog.get_table('default.test_copy_remove_record_on_delete')
+        # (table, values that change it, values that keep it)
+        for table, changed, unchanged in [
+            (self.table, ["true", "TRUE", True], ["false", False, None]),
+            (enabled, ["false", False, None], ["true", "TRUE", True]),
+        ]:
+            for copy in [table.copy, table.copy_without_time_travel]:
+                for value in changed:
+                    with self.subTest(table=table.identifier, value=value, copy=copy.__name__):
+                        with self.assertRaises(ValueError) as context:
+                            copy({key: value})
+                        self.assertEqual(message, str(context.exception))
+                for value in unchanged:
+                    with self.subTest(table=table.identifier, value=value, copy=copy.__name__):
+                        copy({key: value})
+
     def test_copy_without_time_travel_preserves_resolved_schema(self):
         current_schema = self.table.table_schema
         with mock.patch.object(

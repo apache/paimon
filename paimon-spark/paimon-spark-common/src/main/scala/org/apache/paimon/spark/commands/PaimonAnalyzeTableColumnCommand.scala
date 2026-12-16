@@ -82,15 +82,18 @@ case class PaimonAnalyzeTableColumnCommand(
 
     val stats = new Statistics(
       currentSnapshot.id(),
-      currentSnapshot.schemaId(),
+      tableSchema.id(),
       mergedRecordCount,
       mergedRecordSize,
       colStatsMap)
 
     // commit stats
     val commit = table.newBatchWriteBuilder().newCommit()
-    commit.updateStatistics(stats)
-    commit.close()
+    try {
+      commit.updateStatistics(stats)
+    } finally {
+      commit.close()
+    }
 
     Seq.empty[Row]
   }

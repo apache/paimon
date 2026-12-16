@@ -27,6 +27,7 @@ _BINARY_OPS = {
     'lessOrEqual': '<=',
     'greaterThan': '>',
     'greaterOrEqual': '>=',
+    'notLike': 'NOT LIKE',
 }
 
 
@@ -65,6 +66,8 @@ def render_predicate(predicate: Predicate) -> str:
         return "{} IS NULL".format(field)
     if method == 'isNotNull':
         return "{} IS NOT NULL".format(field)
+    if method == 'isNaN':
+        return "is_nan({})".format(field)
     if method == 'startsWith':
         return "{} STARTSWITH {}".format(field, _format_literal(literals[0]))
     if method == 'endsWith':

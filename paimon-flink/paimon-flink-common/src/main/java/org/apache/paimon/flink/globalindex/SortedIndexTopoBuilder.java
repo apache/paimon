@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.globalindex;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -26,6 +27,7 @@ import org.apache.paimon.data.serializer.BinaryRowSerializer;
 import org.apache.paimon.flink.FlinkRowData;
 import org.apache.paimon.flink.FlinkRowWrapper;
 import org.apache.paimon.flink.LogicalTypeConversion;
+import org.apache.paimon.flink.globalindex.rtree.RTreeIndexTopoSink;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.flink.sink.CommittableTypeInfo;
 import org.apache.paimon.flink.sink.CommitterOperatorFactory;
@@ -41,6 +43,7 @@ import org.apache.paimon.flink.utils.StreamExecutionEnvironmentUtils;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScanResult;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
@@ -90,7 +93,7 @@ import java.util.Optional;
 import java.util.function.Supplier;
 
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.groupSplitsByRange;
-import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardSplitsByRowRange;
+import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardPartitionSplitsByRowRange;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.splitByContiguousRowRange;
 import static org.apache.paimon.io.CompactIncrement.emptyIncrement;
 import static org.apache.paimon.io.DataIncrement.deleteIndexIncrement;
@@ -102,11 +105,14 @@ public class SortedIndexTopoBuilder {
     private static final int BUILD_TASK_ID_FIELD_ID = -1;
     static final Partitioner<Integer> BUILD_TASK_PARTITIONER =
             (taskId, numPartitions) -> Math.floorMod(taskId, numPartitions);
-    private static final HashSet<String> SUPPORTED_INDEX_TYPES =
+    private static final HashSet<String> DEFAULT_INDEX_TYPES =
             new HashSet<>(Arrays.asList("btree", "bitmap", "multivalue"));
+    private static final Map<String, SortedIndexTopoSink> TOPO_SINKS =
+            Collections.singletonMap(
+                    RTreeGlobalIndexerFactory.IDENTIFIER, new RTreeIndexTopoSink());
 
     public static boolean supports(String indexType) {
-        return SUPPORTED_INDEX_TYPES.contains(indexType);
+        return DEFAULT_INDEX_TYPES.contains(indexType) || TOPO_SINKS.containsKey(indexType);
     }
 
     /** Builds independent indexes, each defined by its ordered columns. */
@@ -151,12 +157,12 @@ public class SortedIndexTopoBuilder {
             PartitionPredicate partitionPredicate,
             Options userOptions)
             throws Exception {
+        SortedIndexTopoSink topoSink = TOPO_SINKS.get(indexType);
         List<DataStream<Committable>> allStreams = new ArrayList<>();
         for (List<String> indexColumns : definitions) {
             if (indexColumns.isEmpty()) {
                 throw new IllegalArgumentException("At least one index column is required.");
             }
-            String indexColumn = indexColumns.get(0);
             SortedGlobalIndexScanner indexScanner =
                     indexScannerSupplier.get().withIndexFields(indexColumns);
             if (partitionPredicate != null) {
@@ -182,79 +188,99 @@ public class SortedIndexTopoBuilder {
             // 2. Select the ordered index fields and ROW_ID.
             RowType sourceReadType = table.rowType().project(indexColumns);
             RowType dataReadType = SpecialFields.rowTypeWithRowId(sourceReadType);
-            String buildTaskIdField = buildTaskIdFieldName(dataReadType);
             SortedGlobalIndexWriter indexWriter =
                     new SortedGlobalIndexWriter(table, indexType, userOptions)
                             .withIndexFields(indexColumns);
-            Options indexOptions = indexWriter.indexOptions();
+            long rowsPerFile = indexWriter.targetRecordsPerFile();
             GlobalIndexKeyExtractor keyExtractor = indexWriter.keyExtractor();
-            RowType sortReadType =
-                    normalizedReadType(
-                            dataReadType, buildTaskIdField, indexColumn, keyExtractor.keyType());
-            int taskIdPos = sortReadType.getFieldIndex(buildTaskIdField);
-            int indexFieldPos = sortReadType.getFieldIndex(indexColumn);
-            int rowIdPos = sortReadType.getFieldIndex(SpecialFields.ROW_ID.name());
-            DataType indexFieldType = sortReadType.getTypeAt(indexFieldPos);
-
-            // 3. Calculate maximum parallelism bound
-            long recordsPerRange =
-                    indexOptions.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE);
-            int maxParallelism =
-                    indexOptions.get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
-
-            // 4. Build one topology for all contiguous row ranges
-            CoreOptions coreOptions = table.coreOptions();
+            // R-tree, Multivalue and composite BTree sort locally within row-ID shards.
+            // Range-sorted indexes build over each original contiguous range and roll files later.
+            Map<BinaryRow, Map<Range, List<Split>>> buildRanges =
+                    keyExtractor.localSort()
+                            ? shardPartitionSplitsByRowRange(partitionRangeSplits, rowsPerFile)
+                            : partitionRangeSplits;
             ReadBuilder readBuilder = table.newReadBuilder().withReadType(dataReadType);
-            int partitionFieldSize = table.partitionKeys().size();
-            BinaryRowSerializer binaryRowSerializer = new BinaryRowSerializer(partitionFieldSize);
-            List<SortedBuildTask> buildTasks = new ArrayList<>();
-            List<SortedSplitTask> splitTasks = new ArrayList<>();
-            for (Map.Entry<BinaryRow, Map<Range, List<Split>>> partitionEntry :
-                    partitionRangeSplits.entrySet()) {
-                BinaryRow partition = partitionEntry.getKey();
-                byte[] partitionBytes = binaryRowSerializer.serializeToBytes(partition);
-                Map<Range, List<Split>> ranges =
-                        keyExtractor.isIdentity() && sourceReadType.getFieldCount() == 1
-                                ? partitionEntry.getValue()
-                                : shardSplitsByRowRange(partitionEntry.getValue(), recordsPerRange);
-                for (Map.Entry<Range, List<Split>> entry : ranges.entrySet()) {
-                    Range range = entry.getKey();
-                    List<Split> rangeSplits = entry.getValue();
-                    if (rangeSplits.isEmpty()) {
-                        continue;
-                    }
+            DataStream<Committable> commitMessages;
+            if (topoSink != null) {
+                Optional<DataStream<Committable>> written =
+                        topoSink.sink(
+                                env,
+                                table,
+                                buildRanges,
+                                readBuilder,
+                                indexWriter,
+                                scanResult.scanSnapshotId());
+                if (!written.isPresent()) {
+                    continue;
+                }
+                commitMessages = written.get();
+            } else {
+                String indexColumn = indexColumns.get(0);
+                int maxParallelism =
+                        indexWriter
+                                .indexOptions()
+                                .get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
+                CoreOptions coreOptions = table.coreOptions();
+                int partitionFieldSize = table.partitionKeys().size();
+                String buildTaskIdField = buildTaskIdFieldName(dataReadType);
+                RowType sortReadType =
+                        normalizedReadType(
+                                dataReadType,
+                                buildTaskIdField,
+                                indexColumn,
+                                keyExtractor.keyType());
+                int taskIdPos = sortReadType.getFieldIndex(buildTaskIdField);
+                int indexFieldPos = sortReadType.getFieldIndex(indexColumn);
+                int rowIdPos = sortReadType.getFieldIndex(SpecialFields.ROW_ID.name());
+                DataType indexFieldType = sortReadType.getTypeAt(indexFieldPos);
+                BinaryRowSerializer binaryRowSerializer =
+                        new BinaryRowSerializer(partitionFieldSize);
+                List<SortedBuildTask> buildTasks = new ArrayList<>();
+                List<SortedSplitTask> splitTasks = new ArrayList<>();
+                for (Map.Entry<BinaryRow, Map<Range, List<Split>>> partitionEntry :
+                        buildRanges.entrySet()) {
+                    BinaryRow partition = partitionEntry.getKey();
+                    byte[] partitionBytes = binaryRowSerializer.serializeToBytes(partition);
+                    for (Map.Entry<Range, List<Split>> entry :
+                            partitionEntry.getValue().entrySet()) {
+                        Range range = entry.getKey();
+                        List<Split> rangeSplits = entry.getValue();
+                        if (rangeSplits.isEmpty()) {
+                            continue;
+                        }
 
-                    int taskId = buildTasks.size();
-                    buildTasks.add(new SortedBuildTask(taskId, range, partitionBytes));
-                    for (Split split : rangeSplits) {
-                        splitTasks.add(new SortedSplitTask(taskId, split));
+                        int taskId = buildTasks.size();
+                        buildTasks.add(new SortedBuildTask(taskId, range, partitionBytes));
+                        for (Split split : rangeSplits) {
+                            splitTasks.add(new SortedSplitTask(taskId, split));
+                        }
                     }
                 }
-            }
 
-            if (buildTasks.isEmpty()) {
-                return Optional.empty();
-            }
+                if (buildTasks.isEmpty()) {
+                    return Optional.empty();
+                }
 
-            DataStream<Committable> commitMessages =
-                    executeForBuildTasks(
-                            env,
-                            buildTasks,
-                            splitTasks,
-                            readBuilder,
-                            indexWriter,
-                            scanResult.scanSnapshotId(),
-                            partitionFieldSize,
-                            taskIdPos,
-                            indexFieldPos,
-                            rowIdPos,
-                            indexFieldType,
-                            sourceReadType,
-                            keyExtractor,
-                            coreOptions,
-                            sortReadType,
-                            recordsPerRange,
-                            maxParallelism);
+                commitMessages =
+                        executeForBuildTasks(
+                                env,
+                                buildTasks,
+                                splitTasks,
+                                readBuilder,
+                                indexWriter,
+                                scanResult.scanSnapshotId(),
+                                partitionFieldSize,
+                                taskIdPos,
+                                indexFieldPos,
+                                rowIdPos,
+                                indexFieldType,
+                                sourceReadType,
+                                keyExtractor,
+                                coreOptions,
+                                sortReadType,
+                                rowsPerFile,
+                                maxParallelism);
+            }
 
             List<IndexManifestEntry> deletedIndexEntries = scanResult.deletedIndexEntries();
             if (!deletedIndexEntries.isEmpty()) {
@@ -304,10 +330,29 @@ public class SortedIndexTopoBuilder {
             PartitionPredicate partitionPredicate,
             Options userOptions)
             throws Exception {
+        SortedIndexTopoSink topoSink = TOPO_SINKS.get(indexType);
+        if (topoSink != null) {
+            topoSink.validateTable(table);
+        }
+        Snapshot buildSnapshot = table.snapshotManager().latestSnapshot();
+        if (buildSnapshot == null
+                || buildSnapshot.nextRowId() == null
+                || buildSnapshot.nextRowId() <= 0) {
+            return;
+        }
+
+        // Use the same snapshot for every index scan and as the commit conflict-check boundary.
+        FileStoreTable commitTable =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                                Long.toString(buildSnapshot.id())));
         if (buildIndex(
                 env,
-                () -> new SortedGlobalIndexScanner(table, indexType, userOptions),
-                table,
+                () ->
+                        new SortedGlobalIndexScanner(table, indexType, userOptions)
+                                .withSnapshot(buildSnapshot),
+                commitTable,
                 definitions,
                 indexType,
                 partitionPredicate,
@@ -332,9 +377,9 @@ public class SortedIndexTopoBuilder {
             GlobalIndexKeyExtractor keyExtractor,
             CoreOptions coreOptions,
             RowType readType,
-            long recordsPerRange,
+            long rowsPerFile,
             int maxParallelism) {
-        int parallelism = calculateParallelism(buildTasks, recordsPerRange, maxParallelism);
+        int parallelism = calculateParallelism(buildTasks, rowsPerFile, maxParallelism);
 
         DataStream<SortedSplitTask> sourceStream =
                 StreamExecutionEnvironmentUtils.fromData(
@@ -354,7 +399,7 @@ public class SortedIndexTopoBuilder {
                 sortRows(
                         env,
                         rowDataStream,
-                        keyExtractor.isIdentity() && sourceReadType.getFieldCount() == 1,
+                        keyExtractor.localSort(),
                         taskIdPos,
                         indexFieldPos,
                         coreOptions,
@@ -383,14 +428,14 @@ public class SortedIndexTopoBuilder {
     private static DataStream<InternalRow> sortRows(
             StreamExecutionEnvironment env,
             DataStream<InternalRow> input,
-            boolean identity,
+            boolean localSort,
             int taskIdPos,
             int indexFieldPos,
             CoreOptions coreOptions,
             RowType readType,
             boolean compressNulls,
             int parallelism) {
-        if (!identity) {
+        if (localSort) {
             // Only co-location by build task is required here. Using keyBy in batch mode makes
             // Flink insert another managed-memory sorter before Paimon's heap-and-spill sorter.
             // Materialize the repartition result so batch scheduling can reuse slots between the
@@ -457,7 +502,7 @@ public class SortedIndexTopoBuilder {
     }
 
     static int calculateParallelism(
-            List<SortedBuildTask> buildTasks, long recordsPerRange, int maxParallelism) {
+            List<SortedBuildTask> buildTasks, long rowsPerFile, int maxParallelism) {
         long totalRecords = 0;
         for (SortedBuildTask task : buildTasks) {
             long count = task.rowRange.count();
@@ -468,7 +513,7 @@ public class SortedIndexTopoBuilder {
             }
         }
 
-        long parallelism = Math.max(totalRecords / recordsPerRange, 1);
+        long parallelism = Math.max(totalRecords / rowsPerFile, 1);
         return (int) Math.min(parallelism, maxParallelism);
     }
 

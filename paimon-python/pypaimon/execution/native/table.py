@@ -22,6 +22,7 @@ import os
 from threading import Lock
 from types import SimpleNamespace
 from typing import Optional
+from urllib.parse import urlsplit
 
 from pypaimon.common.options.config import CatalogOptions, FuseOptions, OssOptions
 from pypaimon.common.options.options_utils import OptionsUtils
@@ -125,12 +126,7 @@ def _catalog_context_options(table) -> dict:
     """Normalize catalog storage properties without rebuilding the metastore."""
     loader = table.catalog_environment.catalog_loader
     context_options = loader.context().options
-    options = context_options.to_map()
-    normalized = {
-        str(key): _option_value_to_string(value)
-        for key, value in options.items()
-        if value is not None
-    }
+    normalized = _options_to_native(context_options.to_map())
     if FuseOptions.FUSE_ENABLED.key() in normalized:
         normalized[FuseOptions.FUSE_ENABLED.key()] = _option_value_to_string(
             context_options.get(FuseOptions.FUSE_ENABLED))
@@ -140,9 +136,19 @@ def _catalog_context_options(table) -> dict:
         )
         impl = normalized.get(OssOptions.OSS_IMPL.key())
         if JINDO_AVAILABLE and (impl is None or impl.lower() == 'jindo'):
-            # This catalog is only used for Rust scan planning.
             normalized[OssOptions.OSS_IMPL.key()] = 'jindo'
     return normalized
+
+
+def _native_write_options(table, options) -> dict:
+    """Keep the Rust writer on OpenDAL's writable OSS backend."""
+    key = OssOptions.OSS_IMPL.key()
+    if (str(table.table_path).startswith('oss://')
+            and (key not in options or options[key].lower() in ('jindo', 'cpp'))):
+        # Both native SDK adapters are read-only. Make the writable backend
+        # explicit even when the REST data token supplies the OSS settings.
+        return {**options, key: 'legacy'}
+    return options
 
 
 def _resolved_schema_file_io_options(table) -> Optional[dict]:
@@ -158,9 +164,7 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
         if (type(environment) is not CatalogEnvironment
                 or type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO)):
             return None
-        return {str(key): _option_value_to_string(value)
-                for key, value in table.file_io.properties.to_map().items()
-                if value is not None}
+        return _options_to_native(table.file_io.properties.to_map())
     from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
     if _catalog_metastore(loader) != 'filesystem' and type(loader) is not JdbcCatalogLoader:
         # REST tables must retain catalog snapshot loading and token refresh.
@@ -307,9 +311,17 @@ def _validate_native_fuse_binding(table):
     raise RuntimeError('Native catalog cannot reconstruct the bound FUSE FileIO')
 
 
-def _native_table(table):
+def _native_table(table, *, for_write=False):
     """Transport the resolved schema, shared FileIO and captured read view."""
-    _validate_native_fuse_binding(table)
+    identifier = _validate_native_fuse_binding(table) or table.identifier
+    file_io_options = _resolved_schema_file_io_options(table)
+    options = _catalog_options(table) if file_io_options is None else file_io_options
+    if for_write:
+        options = _native_write_options(table, options)
+
+    def load():
+        return _load_native_table(table, identifier, options, use_catalog=file_io_options is None)
+
     if ('_read_snapshot' in vars(table)
             and _catalog_metastore(table.catalog_environment.catalog_loader) == 'rest'):
         from pypaimon.common.json_util import JSON
@@ -318,19 +330,40 @@ def _native_table(table):
         cache = resources.setdefault('native_table', _NativeRestTableCache())
         key = (table.table_path, table.identifier.get_full_name(), table.file_io,
                environment.uuid, environment.rest_table_response,
-               tuple(sorted(_catalog_options(table).items())),
+               tuple(sorted(options.items())),
                JSON.to_json(table._read_snapshot) if table._read_snapshot is not None else None)
         # Keep core's verified snapshot alive for this captured view, including
         # ordinary read-option copies. Pickling/forking starts a fresh cache.
-        native = cache.get_or_create(key, lambda: _load_native_table(table))
+        native = cache.get_or_create(key, load)
         return _with_native_read_snapshot(table, _with_native_resolved_schema(table, native))
-    return _load_native_table(table)
+    return load()
 
 
-def _load_native_table(table):
-    identifier = _validate_native_fuse_binding(table) or table.identifier
+def _resolved_table_cache_binding(path, options):
+    """Reuse only local storage or OSS with explicitly bound credentials.
+
+    Other backends may resolve credentials from an implicit provider during
+    construction. Keep constructing those handles so rotation is not hidden.
+    """
+    if os.path.isabs(path):
+        return ()
+    uri = urlsplit(path)
+    if uri.scheme == 'file' and not uri.netloc and uri.path.startswith('/'):
+        return ()
+    if uri.scheme != 'oss' or not all(options.get(option.key()) for option in (
+            OssOptions.OSS_ENDPOINT, OssOptions.OSS_ACCESS_KEY_ID, OssOptions.OSS_ACCESS_KEY_SECRET)):
+        return None
+    impl = options.get(OssOptions.OSS_IMPL.key(), 'legacy').lower()
+    if impl not in ('legacy', 'cpp', 'jindo'):
+        return None
+    # These are the native Jindo loader's two environment overrides. Explicit
+    # options (including securityToken and library paths) are already in the key.
+    return ((os.environ.get('JINDOSDK_LIBRARY_PATH'), os.environ.get('JINDOSDK_HOME'))
+            if impl == 'jindo' else ())
+
+
+def _load_native_table(table, identifier, options, *, use_catalog):
     rest_response = _resolved_rest_table_response(table, identifier)
-    file_io_options = _resolved_schema_file_io_options(table)
     if rest_response is not None:
         cache = table.catalog_environment.__dict__.setdefault(
             '_native_rest_table_cache', _NativeRestTableCache())
@@ -338,20 +371,35 @@ def _load_native_table(table):
             rest_response,
             database=identifier.get_database_name(),
             table=identifier.get_object_name(),
-            options=_catalog_options(table),
+            options=options,
             token_loader=lambda: _rest_data_token(table))
-    elif file_io_options is not None:
+    elif not use_catalog:
         from pypaimon_rust.datafusion import Table
-        rt = Table.from_resolved_schema(
-            table.table_path, _resolved_schema_json(table),
-            database=table.identifier.get_database_name(),
-            table=table.identifier.get_table_name(),
-            branch=table.current_branch(), options=file_io_options)
+        resolved = _resolved_schema_json(table)
+
+        def create():
+            return Table.from_resolved_schema(
+                table.table_path, resolved,
+                database=table.identifier.get_database_name(),
+                table=table.identifier.get_table_name(),
+                branch=table.current_branch(), options=options)
+
+        binding = _resolved_table_cache_binding(table.table_path, options)
+        if binding is not None:
+            # Ordinary read-option copies share this environment. Retain only
+            # the unpinned table/FileIO; each scan still discovers its snapshot.
+            cache = table.catalog_environment.__dict__.setdefault(
+                '_native_resolved_table_cache', _NativeRestTableCache())
+            key = (table.table_path, table.identifier.get_full_name(), table.current_branch(),
+                   resolved, tuple(sorted(options.items())), table.file_io, binding)
+            rt = cache.get_or_create(key, create)
+        else:
+            rt = create()
     else:
         from pypaimon_rust.datafusion import PaimonCatalog
         # The Python loader has already resolved /config, including typed
         # FUSE options. Match RESTCatalogLoader.load() and reuse that context.
-        catalog = PaimonCatalog(_catalog_options(table), config_required=False)
+        catalog = PaimonCatalog(options, config_required=False)
         # REST may keep branch schemas in the catalog only. Load the base
         # environment, then attach the schema/branch already resolved here.
         rt = catalog.get_table((
@@ -362,7 +410,7 @@ def _load_native_table(table):
         # Construct the originally bound table, then use the existing copy API.
         # Core retains its FileIO while resolving the branch's REST identity.
         rt = rt.copy({'branch': table.current_branch()})
-    if file_io_options is None:
+    if use_catalog:
         rt = _with_native_resolved_schema(table, rt)
     if table.current_branch() != 'main':
         if rt.branch() != table.current_branch():

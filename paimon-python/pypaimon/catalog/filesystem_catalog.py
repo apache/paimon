@@ -282,7 +282,10 @@ class FileSystemCatalog(Catalog):
 
         source_path = self.get_table_path(source_identifier)
         target_path = self.get_table_path(target_identifier)
-        self.file_io.rename(source_path, target_path)
+        if not self.file_io.rename(source_path, target_path):
+            raise RuntimeError(
+                f"Failed to rename table '{source_identifier.get_full_name()}' "
+                f"to '{target_identifier.get_full_name()}'")
 
     def drop_table(self, identifier: Union[str, Identifier], ignore_if_not_exists: bool = False) -> None:
         if not isinstance(identifier, Identifier):

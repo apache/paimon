@@ -501,10 +501,7 @@ class FileStoreTable(Table):
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
-            CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
-            CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
-        ]
+        selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS
         options = {key: None for key in selectors if key in self.table_schema.options}
         options[CoreOptions.SCAN_MODE.key()] = "from-snapshot" if snapshot is not None else "default"
         if snapshot is not None:
@@ -530,6 +527,13 @@ class FileStoreTable(Table):
             raise ValueError('Cannot change immutable option ' + directory_key)
         if CoreOptions.BUCKET.key() in options and int(options.get(CoreOptions.BUCKET.key())) != self.options.bucket():
             raise ValueError("Cannot change bucket number")
+        # Every reader and writer must agree on it, otherwise -D records written by one job make
+        # the merge of the others fail. Mirrors Java AbstractFileStoreTable#checkImmutability.
+        remove_key = "partial-update.remove-record-on-delete"
+        if remove_key in options and _parse_boolean(options[remove_key]) != _parse_boolean(
+                self.table_schema.options.get(remove_key)):
+            raise ValueError(
+                f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
         new_options = CoreOptions.copy(self.options).options.to_map()
         for k, v in options.items():
             if v is None:
@@ -669,3 +673,8 @@ class FileStoreTable(Table):
             raise ValueError("No valid external paths found after filtering")
 
         return paths
+
+
+def _parse_boolean(value) -> bool:
+    # Same as Java Boolean.parseBoolean, unset means false.
+    return value is not None and str(value).lower() == "true"

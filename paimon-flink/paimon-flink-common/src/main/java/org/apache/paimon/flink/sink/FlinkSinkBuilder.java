@@ -98,6 +98,7 @@ public class FlinkSinkBuilder {
     @Nullable private Integer parallelism;
     @Nullable private TableSortInfo tableSortInfo;
     @Nullable private UriReaderFactory blobDescriptorReaderFactory;
+    @Nullable private int[] sparseUpdateColumns;
 
     // ============== for extension ==============
 
@@ -131,6 +132,11 @@ public class FlinkSinkBuilder {
     /** From {@link DataStream} with {@link RowData}. */
     public FlinkSinkBuilder forRowData(DataStream<RowData> input) {
         this.input = input;
+        return this;
+    }
+
+    FlinkSinkBuilder withSparseUpdateColumns(@Nullable int[] columns) {
+        sparseUpdateColumns = columns;
         return this;
     }
 
@@ -338,19 +344,16 @@ public class FlinkSinkBuilder {
             DataStream<InternalRow> input, boolean globalIndex) {
         if (compactSink && !globalIndex) {
             // todo support global index sort compact
-            return configureBlobDescriptorReaderFactory(
-                            new DynamicBucketCompactSink(table, overwritePartition))
+            return configureSink(new DynamicBucketCompactSink(table, overwritePartition))
                     .build(input, parallelism);
         }
 
         if (globalIndex) {
-            return configureBlobDescriptorReaderFactory(
-                            new GlobalDynamicBucketSink(table, overwritePartition))
+            return configureSink(new GlobalDynamicBucketSink(table, overwritePartition))
                     .build(input, parallelism);
         }
 
-        return configureBlobDescriptorReaderFactory(
-                        new RowDynamicBucketSink(table, overwritePartition))
+        return configureSink(new RowDynamicBucketSink(table, overwritePartition))
                 .build(input, parallelism);
     }
 
@@ -415,8 +418,7 @@ public class FlinkSinkBuilder {
                             input,
                             new StripedBucketWriteChannelComputer(table.schema(), writersPerBucket),
                             parallelism);
-            return configureBlobDescriptorReaderFactory(
-                            new FixedBucketSink(table, overwritePartition))
+            return configureSink(new FixedBucketSink(table, overwritePartition))
                     .sinkFrom(partitioned);
         }
 
@@ -444,7 +446,7 @@ public class FlinkSinkBuilder {
                                 new FixedBucketRowKeyExtractor(
                                         sinkTable.schema(), partitionBucketMapping)),
                         parallelism);
-        return configureBlobDescriptorReaderFactory(
+        return configureSink(
                         new FixedBucketSink(sinkTable, overwritePartition, partitionBucketMapping))
                 .sinkFrom(partitioned);
     }
@@ -459,8 +461,7 @@ public class FlinkSinkBuilder {
                 channelComputer = new PostponeBucketChannelComputer(table.schema());
             }
             DataStream<InternalRow> partitioned = partition(input, channelComputer, parallelism);
-            return configureBlobDescriptorReaderFactory(
-                            new PostponeBucketSink(table, overwritePartition))
+            return configureSink(new PostponeBucketSink(table, overwritePartition))
                     .sinkFrom(partitioned);
         } else {
             Map<BinaryRow, Integer> knownNumBuckets = PostponeUtils.getKnownNumBuckets(table);
@@ -470,7 +471,7 @@ public class FlinkSinkBuilder {
                             new PostponeFixedBucketChannelComputer(table.schema(), knownNumBuckets),
                             parallelism);
 
-            return configureBlobDescriptorReaderFactory(
+            return configureSink(
                             new PostponeFixedBucketSink(table, overwritePartition, knownNumBuckets))
                     .sinkFrom(partitioned);
         }
@@ -494,14 +495,14 @@ public class FlinkSinkBuilder {
             }
         }
 
-        return configureBlobDescriptorReaderFactory(
-                        new RowAppendTableSink(table, overwritePartition, parallelism))
+        return configureSink(new RowAppendTableSink(table, overwritePartition, parallelism))
                 .sinkFrom(input);
     }
 
-    private <T extends FlinkSink<?>> T configureBlobDescriptorReaderFactory(T sink) {
+    private <T extends FlinkSink<?>> T configureSink(T sink) {
         sink.setBlobDescriptorReaderFactory(
                 checkNotNull(blobDescriptorReaderFactory, "BLOB descriptor reader is not set."));
+        sink.setSparseUpdateColumns(sparseUpdateColumns);
         return sink;
     }
 

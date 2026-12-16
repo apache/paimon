@@ -378,6 +378,7 @@ def test_native_query_auth_transports_rules_for_core_authorization():
 ])
 @pytest.mark.parametrize('option, runtime, expected', [
     (2, None, 2), (4, 2, 2), (1, 4, 4), (4, 1, 1), (4, 16, 16),
+    (None, 1, 1), (None, 4, 4),
 ])
 def test_native_read_delegates_all_splits_and_parallelism_once(method_name, ordered, option, runtime, expected):
     read = _table_read()
@@ -396,6 +397,30 @@ def test_native_read_delegates_all_splits_and_parallelism_once(method_name, orde
     assert native.call_args.args == (read.table, list(range(4)))
     assert native.call_args.kwargs['parallelism'] == expected
     assert native.call_args.kwargs['ordered'] == ordered
+
+
+@pytest.mark.parametrize('method_name', [
+    'to_arrow', 'to_arrow_batch_reader', '_to_managed_arrow_batch_reader',
+])
+@pytest.mark.parametrize('cpu_count, expected', [(8, 8), (None, 1)])
+def test_native_arrow_auto_budget_allows_core_to_split_independent_files(method_name, cpu_count, expected):
+    read = _table_read()
+    read._read_parallelism = None
+    read.table.options.data_evolution_enabled.return_value = True
+    split = _Split()
+    split.files = [_Split(file_name='data-{}.parquet'.format(i)).files[0] for i in range(5)]
+    split._native_split = object()
+    with patch('os.cpu_count', return_value=cpu_count), \
+            patch('pypaimon.execution.native.read.table_read.native_read',
+                  return_value=[_id_batch(range(5))]) as native:
+        result = getattr(read, method_name)([split])
+        if method_name != 'to_arrow':
+            result = result.read_all()
+    assert result.to_pydict() == {'id': list(range(5))}
+    native.assert_called_once()
+    assert native.call_args.args[1] == [split._native_split]
+    # The bridge transports a budget; Core validates independent file groups.
+    assert native.call_args.kwargs['parallelism'] == expected
 
 
 @pytest.mark.parametrize('ordered', [False, True])
@@ -590,6 +615,7 @@ def test_native_blob_default_requires_http_retry_support(capability, requested, 
 
 def test_native_row_iterator_keeps_serial_blob_reads():
     read = _table_read()
+    read._read_parallelism = None
     split = _Split()
     split._native_split = object()
     with patch('pypaimon.execution.native.read.table_read.native_read',
@@ -638,8 +664,10 @@ def test_native_read_transports_blob_parallelism_for_one_core_read(
 
 @pytest.mark.parametrize('method_name', ['to_arrow', 'to_arrow_batch_reader'])
 @pytest.mark.parametrize('native_enabled', [False, True])
-def test_default_blob_parallelism_stays_serial_on_python_fallback(method_name, native_enabled):
+@pytest.mark.parametrize('parallelism', [None, 16])
+def test_default_blob_parallelism_stays_serial_on_python_fallback(method_name, native_enabled, parallelism):
     read = _table_read()
+    read._read_parallelism = None
     read.table.options.native_read_enabled.return_value = native_enabled
     split = _Split()
     split._native_split = object()
@@ -651,11 +679,11 @@ def test_default_blob_parallelism_stays_serial_on_python_fallback(method_name, n
     with patch('pypaimon.execution.native.read.table_read.native_read',
                side_effect=RuntimeError('setup failed')) as native, \
             patch(python_path + method, return_value=output) as python_read:
-        result = getattr(read, method_name)([split], parallelism=16)
+        result = getattr(read, method_name)([split], parallelism=parallelism)
         if method_name != 'to_arrow':
             result = result.read_all()
     assert result.to_pydict() == {'id': [1]}
-    python_read.assert_called_once_with([split], schema, 16, 1)
+    python_read.assert_called_once_with([split], schema, parallelism, 1)
     assert native.call_count == int(native_enabled)
 
 

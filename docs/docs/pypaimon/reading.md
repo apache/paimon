@@ -80,6 +80,8 @@ Limitations:
 - Filtering a projected MAP key is not supported.
 - MAP-key projection with query authorization is not supported.
 - `ARRAY<ROW>` paths are not supported.
+- `variant_get` projections with `not_like()` or `is_nan()` are not supported.
+- `variant_get` and `try_variant_get` projections with constant predicates are not supported.
 
 ### Generate Splits
 
@@ -426,6 +428,8 @@ paimon -c paimon.yaml table explain default.events --format json
 
 | Predicate kind        | Predicate method                              |
 |:----------------------|:----------------------------------------------|
+| TRUE                  | PredicateBuilder.always_true()                |
+| FALSE                 | PredicateBuilder.always_false()               |
 | p1 and p2             | PredicateBuilder.and_predicates([p1, p2])     |
 | p1 or p2              | PredicateBuilder.or_predicates([p1, p2])      |
 | f = literal           | PredicateBuilder.equal(f, literal)            |
@@ -439,6 +443,12 @@ paimon -c paimon.yaml table explain default.events --format json
 | f.startswith(literal) | PredicateBuilder.startswith(f, literal)       |
 | f.endswith(literal)   | PredicateBuilder.endswith(f, literal)         |
 | f.contains(literal)   | PredicateBuilder.contains(f, literal)         |
+| f like literal        | PredicateBuilder.like(f, literal)             |
+| f not like literal    | PredicateBuilder.not_like(f, literal)         |
 | f is in [l1, l2]      | PredicateBuilder.is_in(f, [l1, l2])           |
 | f is not in [l1, l2]  | PredicateBuilder.is_not_in(f, [l1, l2])       |
 | lower \<= f \<= upper   | PredicateBuilder.between(f, lower, upper)     |
+| f \< lower or f > upper | PredicateBuilder.not_between(f, lower, upper) |
+
+**Limitations.**
+* Vector, full-text and hybrid searches do not support constant predicates (`always_true()` and `always_false()`).

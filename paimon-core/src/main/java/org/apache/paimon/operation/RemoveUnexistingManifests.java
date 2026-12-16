@@ -110,8 +110,16 @@ public class RemoveUnexistingManifests {
         Pair<String, Long> baseManifestList = manifestList.write(existingManifestFiles);
         Pair<String, Long> deltaManifestList = manifestList.write(Collections.emptyList());
 
+        // Dropping an unavailable manifest can change the data visible in the repaired snapshot.
         if (!commit.replaceManifestList(
-                latest, totalRecordCount, baseManifestList, deltaManifestList)) {
+                latest,
+                totalRecordCount,
+                baseManifestList,
+                deltaManifestList,
+                latest.indexManifest(),
+                latest.nextRowId(),
+                latest.properties(),
+                null)) {
             throw new RuntimeException(
                     "Failed, snapshot conflict, maybe multiple jobs is running to commit snapshots.");
         }

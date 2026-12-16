@@ -21,6 +21,7 @@ package org.apache.paimon;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.VectorGlobalIndexer;
+import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
 import org.apache.paimon.index.pk.PrimaryKeyIndexDefinition;
 import org.apache.paimon.index.pk.PrimaryKeyIndexDefinitions;
 import org.apache.paimon.options.Options;
@@ -161,6 +162,28 @@ class GlobalIndexOptionsTest {
         assertThat(values.get(prefix + key)).isEqualTo(tableValue);
         assertThat(new CoreOptions(options).globalIndexOptions(type, "payload").toMap())
                 .isEqualTo(options.toMap());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"rtree", "btree", "bitmap", "multivalue"})
+    void testFieldOptionsOverrideSortedBuildSettings(String type) {
+        Options options = new Options();
+        options.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 5_000L);
+        options.set(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM, 8);
+        options.setString(
+                "fields.payload.index-options",
+                "{\"sorted-index.records-per-file\":1000,\"sorted-index.build.max-parallelism\":2}");
+
+        CoreOptions coreOptions = new CoreOptions(options);
+        Options resolved = coreOptions.globalIndexOptions(type, "payload");
+        assertThat(resolved.get(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE))
+                .isEqualTo(1_000L);
+        assertThat(resolved.get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM))
+                .isEqualTo(2);
+        assertThat(coreOptions.globalIndexOptions(type, "other").toMap())
+                .isEqualTo(options.toMap());
+        assertThat(new CoreOptions(resolved).globalIndexOptions(type, "payload").toMap())
+                .isEqualTo(resolved.toMap());
     }
 
     @ParameterizedTest

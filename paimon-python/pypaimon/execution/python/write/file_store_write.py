@@ -325,7 +325,7 @@ class FileStoreWrite:
         surfaces the error. Silently degrading to dedupe there is the
         same live corruption pattern this PR exists to close.
 
-        ``with_write_type`` (column-subset writes) on a PK table is
+        Outside sparse-update tables, ``with_write_type`` (column-subset writes) is
         also rejected here. The buffer layout
         ``_add_system_fields`` produces would carry only the subset
         on the value side, while a ``MergeFunction`` such as
@@ -348,6 +348,11 @@ class FileStoreWrite:
 
         engine = self.options.merge_engine()
         raw_options = self.options.options.to_map()
+
+        if engine == MergeEngine.SPARSE_UPDATE:
+            from pypaimon.execution.python.read.reader.sparse_update_merge_function import SparseUpdateMergeFunction
+            return SparseUpdateMergeFunction(
+                len(self.table.trimmed_primary_keys), [f.id for f in self.table.fields])
 
         if self.write_cols is not None:
             raise NotImplementedError(

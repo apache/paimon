@@ -48,7 +48,7 @@ import java.util.function.Supplier;
 public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         implements GlobalIndexReader {
 
-    private final SortedFileMetaSelector fileSelector;
+    protected final SortedFileMetaSelector fileSelector;
     private final List<GlobalIndexIOMeta> files;
     private final Map<Path, R> readerCache;
     private final ExecutorService executor;
@@ -341,12 +341,15 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
         List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
                 new ArrayList<>(selected.size());
         for (GlobalIndexIOMeta meta : selected) {
-            futures.add(
-                    CompletableFuture.supplyAsync(
-                            () -> visitor.apply(getOrCreateReader(meta)), executor));
+            futures.add(visitFile(meta, visitor));
         }
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
                 .thenApply(v -> unionResults(futures));
+    }
+
+    protected <T> CompletableFuture<T> visitFile(GlobalIndexIOMeta meta, Function<R, T> visitor) {
+        return CompletableFuture.supplyAsync(
+                () -> visitor.apply(getOrCreateReader(meta)), executor);
     }
 
     protected CompletableFuture<Optional<GlobalIndexResult>> visitAllFiles(

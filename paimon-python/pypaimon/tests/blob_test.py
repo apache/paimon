@@ -220,12 +220,11 @@ class BlobTest(unittest.TestCase):
                 BlobFormatWriter(io.BytesIO(), copy_buffer_size=bad)
         BlobFormatWriter(io.BytesIO(), copy_buffer_size=8).close()
 
-        # CoreOptions defaults to 4 KiB, accepts values above the old 256 MiB ceiling,
-        # and retains only the Java int technical limit for cross-language consistency.
-        self.assertEqual(CoreOptions(Options({})).blob_copy_buffer_size(), 4096)
+        self.assertEqual(CoreOptions(Options({})).blob_copy_buffer_size(), 256 * 1024)
+        self.assertEqual(BlobFormatWriter.BUFFER_SIZE, 256 * 1024)
         self.assertEqual(
-            CoreOptions(Options({'blob.copy-buffer-size': '256 kb'})).blob_copy_buffer_size(),
-            256 * 1024)
+            CoreOptions(Options({'blob.copy-buffer-size': '4 kb'})).blob_copy_buffer_size(),
+            4 * 1024)
         self.assertEqual(
             CoreOptions(Options({'blob.copy-buffer-size': '512 mb'})).blob_copy_buffer_size(),
             512 * 1024 * 1024)
@@ -237,6 +236,51 @@ class BlobTest(unittest.TestCase):
         for bad in ['0 bytes', '2 gb', '3 gb']:
             with self.assertRaises(ValueError):
                 CoreOptions(Options({'blob.copy-buffer-size': bad})).blob_copy_buffer_size()
+
+    def test_blob_writer_bounds_short_reads_and_writes_inline_bytes_directly(self):
+        from pypaimon.execution.python.write.blob_format_writer import BlobFormatWriter
+
+        class ShortStream(io.BytesIO):
+            def __init__(self):
+                super().__init__(b"prefix0123456789suffix")
+                self.requests = []
+                self.position_checks = 0
+
+            def read(self, size=-1):
+                self.requests.append(size)
+                return super().read(min(size, 2))
+
+            def tell(self):
+                self.position_checks += 1
+                return super().tell()
+
+        streams = [ShortStream() for _ in range(4)]
+        uri_reader = MagicMock()
+        uri_reader.new_input_stream.side_effect = streams
+        field = DataField(0, "payload", AtomicType("BLOB"))
+        inline = BlobData(b"inline bytes")
+        uri = "test://source"
+        with open(self.file, 'wb') as output:
+            observed_output = MagicMock(wraps=output)
+            writer = BlobFormatWriter(observed_output, copy_buffer_size=4)
+            for offset, length in [(6, 0), (6, 1), (6, 7), (19, -1)]:
+                value = BlobRef(uri_reader, BlobDescriptor(uri, offset, length))
+                writer.add_element(GenericRow([value], [field], RowKind.INSERT))
+            writer.add_element(GenericRow([inline], [field], RowKind.INSERT))
+            writer.close()
+
+        self.assertEqual([[], [1], [4, 4, 3, 1], [4, 4, 4]], [s.requests for s in streams])
+        self.assertEqual([1, 1, 1, 0], [s.position_checks for s in streams])
+        self.assertTrue(all(s.closed for s in streams))
+        self.assertTrue(any(args[0][0] is inline.data for args in observed_output.write.call_args_list))
+        file_io = LocalFileIO(self.temp_dir, Options({}))
+        reader = FormatBlobReader(file_io, self.file, [field.name], [field], None, False)
+        try:
+            self.assertEqual(
+                [b"", b"0", b"0123456", b"fix", inline.data],
+                reader.read_arrow_batch().column(0).to_pylist())
+        finally:
+            reader.close()
 
     def test_from_data(self):
         """Test Blob.from_data() method."""
@@ -2674,11 +2718,7 @@ class BlobTest(unittest.TestCase):
         from pypaimon.schema.data_types import AtomicType, DataField
 
         obj = MergeFileSplitRead.__new__(MergeFileSplitRead)
-        obj.read_fields = [
-            DataField(0, "_KEY_id", AtomicType("INT")),
-            DataField(1, "id", AtomicType("INT")),
-        ]
-        obj.value_arity = 1
+        obj.value_fields = [DataField(1, "id", AtomicType("INT"))]
         reader = MergeFileSplitRead._create_blob_view_prescan_reader(
             obj, {"picture"})
         self.assertIsInstance(reader, EmptyRecordBatchReader)
@@ -2693,13 +2733,6 @@ class BlobTest(unittest.TestCase):
         pic = DataField(1, "pic", AtomicType("BLOB"))
         ts = DataField(2, "ts", AtomicType("INT"))
         obj = MergeFileSplitRead.__new__(MergeFileSplitRead)
-        obj.read_fields = [
-            DataField(0, "_KEY_id", AtomicType("INT")),
-            DataField(0, "id", AtomicType("INT")),
-            ts,
-            pic,
-        ]
-        obj.value_arity = 3
 
         class _Table:
             options = CoreOptions(Options({"sequence.field": "ts"}))
@@ -2710,6 +2743,7 @@ class BlobTest(unittest.TestCase):
             ]
 
         obj.table = _Table()
+        obj.value_fields = obj.table.fields
         names = [
             f.name for f in
             MergeFileSplitRead._blob_view_prescan_read_type(obj, {"pic"})
@@ -6608,6 +6642,31 @@ class CoalesceRangesTest(unittest.TestCase):
 
         self.assertEqual([b"h"] * 9900 + [b"c"] * 100, result)
         self.assertEqual(Counter({"hot": 16, "cold": 16}), streams)
+
+    def test_range_path_limit_is_configurable_within_total_budget(self):
+        from pypaimon.common.file_io import FileIO
+
+        for limit, workers, expected in [(32, 64, 32), (32, 4, 4), (2, 8, 2)]:
+            file_io = FileIO.get("file:///tmp", Options({
+                "file-io.read-coalesce.max-gap": "0 b",
+                "file-io.read-coalesce.max-lanes-per-path": str(limit),
+            }))
+            data = bytes(range(128))
+            opened = []
+
+            def new_input_stream(path):
+                stream = io.BytesIO(data)
+                opened.append(stream)
+                return stream
+
+            file_io.new_input_stream = new_input_stream
+            result = file_io.read_ranges_coalesced([("a", i, 1) for i in range(0, 128, 2)], workers)
+            self.assertEqual(data[::2], b"".join(result))
+            self.assertEqual(expected, len(opened))
+            self.assertTrue(all(stream.closed for stream in opened))
+        invalid = FileIO.get("file:///tmp", Options({"file-io.read-coalesce.max-lanes-per-path": "0"}))
+        with self.assertRaisesRegex(ValueError, "max-lanes-per-path"):
+            invalid.read_ranges_coalesced([("a", 0, 1)], 2)
 
     def test_path_memberships_can_exceed_worker_count(self):
         from collections import Counter

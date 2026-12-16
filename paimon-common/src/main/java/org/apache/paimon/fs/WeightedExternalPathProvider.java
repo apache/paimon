@@ -48,7 +48,7 @@ public class WeightedExternalPathProvider implements ExternalPathProvider {
                         + weights.length);
         this.relativeBucketPath = relativeBucketPath;
         this.cumulativeWeightMap = buildCumulativeWeightMap(externalTablePaths, weights);
-        this.totalWeight = Arrays.stream(weights).sum();
+        this.totalWeight = Arrays.stream(weights).asLongStream().sum();
     }
 
     @Override
