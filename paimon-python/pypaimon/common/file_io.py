@@ -106,7 +106,9 @@ def _coalesce_ranges(items, max_gap, max_span):
             stop = off + length
             if cur and off - end <= max_gap and stop - start <= max_span:
                 cur.append((idx, off, length))
-                end = max(end, stop)
+                # An empty range needs no bytes, even if its offset is past EOF.
+                if length:
+                    end = max(end, stop)
             else:
                 if cur:
                     spans.append((path, start, end - start, cur))
@@ -216,8 +218,9 @@ class FileIO(ABC):
         """Read ``ranges`` (each ``None`` or ``(path, offset, length)``), returning
         bytes in the same order. Same-file nearby ranges are merged into one read
         to cut round trips, then sliced. Each worker lane reuses one exclusive
-        stream for consecutive spans of the same path. Negative length (read to
-        EOF) is read on its own, never merged.
+        stream for consecutive spans of the same path. Known-length ranges
+        must be read in full. Negative length (read to EOF) is read on its
+        own, never merged.
 
         A failed read propagates and aborts the whole batch (unlike a per-row
         ``file.open()`` loop that fails one row at a time).
@@ -393,6 +396,21 @@ class FileIO(ABC):
                     return self._file_io.read_file_range(
                         path, offset, length)
 
+            def read_fully(self, path, offset, length):
+                chunk = self.read(path, offset, length)
+                if len(chunk) == length:
+                    return chunk
+
+                # A short read can end in a gap or in the middle of a BLOB.
+                # Complete the span before slicing any of its members.
+                buf = bytearray()
+                while chunk:
+                    buf.extend(chunk)
+                    if len(buf) >= length:
+                        return bytes(buf)
+                    chunk = self.read(path, offset + len(buf), length - len(buf))
+                raise IOError(f"Unexpected EOF reading {length} bytes at offset {offset}, got {len(buf)}")
+
             def close(self):
                 self._close_current()
                 if self._close_error is not None:
@@ -402,7 +420,7 @@ class FileIO(ABC):
             kind, payload = task
             if kind == "span":
                 path, span_off, span_len, members = payload
-                buf = reader.read(path, span_off, span_len)
+                buf = reader.read_fully(path, span_off, span_len)
                 if return_views:
                     buf = memoryview(buf)
                     useful = sum(length for _, _, length in members)
