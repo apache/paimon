@@ -6191,6 +6191,27 @@ class CoalesceRangesTest(unittest.TestCase):
             self.assertEqual(got[4], data[100:])     # length -1 => read to EOF
             self.assertIsNone(got[5])                # None offset/length => skipped
 
+    def test_coalesced_span_completes_short_reads_before_slicing(self):
+        data = b"0123456789"
+        file_io = LocalFileIO()
+        stream = MagicMock(spec=["read_at", "close"])
+        stream.read_at.side_effect = lambda size, offset: data[offset:offset + min(size, 3)]
+        file_io.new_input_stream = MagicMock(return_value=stream)
+
+        ranges = [("blob", 8, 2), ("blob", 2, 4), ("blob", 12, 0)]
+        self.assertEqual([b"89", b"2345", b""], file_io.read_ranges_coalesced(ranges, 1))
+        self.assertEqual([call(8, 2), call(5, 5), call(2, 8)], stream.read_at.call_args_list)
+        file_io.new_input_stream.assert_called_once_with("blob")
+        stream.close.assert_called_once_with()
+
+    def test_coalesced_span_rejects_premature_eof(self):
+        file_io = LocalFileIO()
+        stream = io.BytesIO(b"012345")
+        file_io.new_input_stream = MagicMock(return_value=stream)
+        with self.assertRaisesRegex(IOError, "Unexpected EOF"):
+            file_io.read_ranges_coalesced_views([("blob", 2, 2), ("blob", 4, 3)], 1)
+        self.assertTrue(stream.closed)
+
     def test_coalesce_limits_from_file_io_options(self):
         from pypaimon.common.options.config import FileIOOptions
         self.assertEqual(1 << 20, Options({}).get(
@@ -6571,6 +6592,7 @@ class CoalesceRangesTest(unittest.TestCase):
         from pypaimon.common.file_io import FileIO
 
         large = 8 << 20
+        data = b"x" * large
         file_io = FileIO.get(
             "file:///tmp", Options({"file-io.read-coalesce.max-gap": "0 b"}))
         streams = []
@@ -6581,7 +6603,7 @@ class CoalesceRangesTest(unittest.TestCase):
 
             def read_at(self, length, offset):
                 self.lengths.append(length)
-                return b"x"
+                return data[:length]
 
             def close(self):
                 pass
