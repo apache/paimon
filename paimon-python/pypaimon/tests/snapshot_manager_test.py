@@ -46,6 +46,12 @@ def _create_mock_snapshot_with_time(snapshot_id: int, time_millis: int):
     return snapshot
 
 
+def _create_mock_snapshot_with_watermark(snapshot_id: int, watermark):
+    snapshot = _create_mock_snapshot(snapshot_id)
+    snapshot.watermark = watermark
+    return snapshot
+
+
 def _build_manager(file_io):
     from pypaimon.snapshot.snapshot_manager import SnapshotManager
     return SnapshotManager(file_io, "/tmp/test_table")
@@ -233,6 +239,79 @@ class SnapshotManagerEarlierThanTest(unittest.TestCase):
 
         self.assertIsNone(manager.earlier_than_time_mills(1999))
         self.assertIsNone(manager.earlier_than_time_mills(0))
+
+
+class SnapshotManagerWatermarkTest(unittest.TestCase):
+    """Java SnapshotManager.laterOrEqualWatermark semantics."""
+
+    def _manager(self, snapshots):
+        manager = _build_manager(Mock())
+        manager.list_snapshot_ids = Mock(return_value=sorted(snapshots))
+        manager.get_snapshot_by_id = lambda snapshot_id: snapshots.get(snapshot_id)
+        return manager
+
+    def test_missing_watermarks_inherit_nearest_earlier_value(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, 10),
+            2: _create_mock_snapshot_with_watermark(2, 20),
+            3: _create_mock_snapshot_with_watermark(3, None),
+            4: _create_mock_snapshot_with_watermark(4, None),
+            5: _create_mock_snapshot_with_watermark(5, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 2)
+        self.assertEqual(manager.later_or_equal_watermark(20).id, 2)
+        self.assertEqual(manager.later_or_equal_watermark(10).id, 1)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+
+    def test_min_value_is_a_missing_watermark(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, -(1 << 63)),
+            2: _create_mock_snapshot_with_watermark(2, 20),
+            3: _create_mock_snapshot_with_watermark(3, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 2)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+
+    def test_repeated_watermarks_return_the_earliest(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, 10),
+            2: _create_mock_snapshot_with_watermark(2, 20),
+            3: _create_mock_snapshot_with_watermark(3, 20),
+            4: _create_mock_snapshot_with_watermark(4, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(20).id, 2)
+
+    def test_snapshot_id_gaps_are_skipped(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, 10),
+            3: _create_mock_snapshot_with_watermark(3, 20),
+            5: _create_mock_snapshot_with_watermark(5, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 3)
+        self.assertEqual(manager.later_or_equal_watermark(0).id, 1)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+
+    def test_leading_missing_watermarks_are_skipped(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, None),
+            2: _create_mock_snapshot_with_watermark(2, None),
+            3: _create_mock_snapshot_with_watermark(3, 30),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 3)
+        self.assertIsNone(manager.later_or_equal_watermark(40))
+
+    def test_all_missing_watermarks_return_none(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, None),
+            2: _create_mock_snapshot_with_watermark(2, None),
+        })
+
+        self.assertIsNone(manager.later_or_equal_watermark(0))
 
 
 def _file_info(path):
