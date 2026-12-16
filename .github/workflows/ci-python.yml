@@ -50,6 +50,7 @@ jobs:
         run: |
           fixes=(
             0e64e82ac1ac589de0064cbc752fa40c637fb960  # apache/paimon-rust#1673
+            5a3508fceaddf70683a1c24c2f712d6243f0c63b  # apache/paimon-rust#1673
             8627c81b1f40d278cb0cfa8aa004345101833628  # apache/paimon-rust#1672
             d1b8b2d08eee9b8568f2a4868566c91d2d494eed  # apache/paimon-rust#1671
             b95ab600b427a034f741eff9628610a174371d5d  # apache/paimon-rust#1670
