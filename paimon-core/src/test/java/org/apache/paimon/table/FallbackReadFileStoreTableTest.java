@@ -1331,13 +1331,38 @@ public class FallbackReadFileStoreTableTest {
         FallbackReadFileStoreTable.FallbackReadScan scan =
                 (FallbackReadFileStoreTable.FallbackReadScan) table.newScan();
         consumer.accept(scan);
+        return readAndCollect(table, scan);
+    }
+
+    private List<Pair<Integer, Integer>> readAndCollect(FileStoreTable table, DataTableScan scan)
+            throws Exception {
         List<Pair<Integer, Integer>> result = new ArrayList<>();
         for (Split split : scan.plan().splits()) {
-            RecordReader<InternalRow> reader = table.newRead().createReader(split);
-            reader.forEachRemaining(r -> result.add(Pair.of(r.getInt(0), r.getInt(1))));
-            reader.close();
+            try (RecordReader<InternalRow> reader = table.newRead().createReader(split)) {
+                reader.forEachRemaining(r -> result.add(Pair.of(r.getInt(0), r.getInt(1))));
+            }
         }
         return result;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testPinnedAppendScan(boolean customReader) throws Exception {
+        FileStoreTable main = createTable();
+        main.createBranch("other");
+        FileStoreTable other = createTableFromBranch(main, "other");
+        writeDataIntoTable(other, 0, rowData(1, 10));
+        writeDataIntoTable(main, 0, rowData(2, 20));
+        FileStoreTable pinned =
+                new FallbackReadFileStoreTable(main, other, true)
+                        .pinBranchSnapshots(main.latestSnapshot().get());
+        writeDataIntoTable(other, 1, rowData(3, 30));
+        writeDataIntoTable(main, 1, rowData(1, 11));
+
+        DataTableScan scan =
+                customReader ? pinned.newScan(FileStoreTable::newSnapshotReader) : pinned.newScan();
+        assertThat(readAndCollect(pinned, scan))
+                .containsExactlyInAnyOrder(Pair.of(1, 10), Pair.of(2, 20));
     }
 
     @Test

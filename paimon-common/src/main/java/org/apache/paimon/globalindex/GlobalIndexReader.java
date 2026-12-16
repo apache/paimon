@@ -151,6 +151,18 @@ public interface GlobalIndexReader
         return false;
     }
 
+    /**
+     * Streams range hits in the requested metric's distance units, before converting to scores.
+     * Readers without distance support return false without delivering any hits.
+     */
+    default boolean visitBatchVectorRangeSearchWithDistances(
+            BatchVectorRangeSearch search,
+            String metric,
+            BatchVectorRangeSearch.DistanceConsumer consumer)
+            throws IOException {
+        return false;
+    }
+
     default CompletableFuture<Optional<ScoredGlobalIndexResult>> visitFullTextSearch(
             FullTextSearch fullTextSearch) {
         throw new UnsupportedOperationException();

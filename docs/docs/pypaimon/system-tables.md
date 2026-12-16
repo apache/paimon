@@ -67,7 +67,7 @@ arrow_table = read_builder.new_read().to_arrow(splits)
 Supported filters are equality and comparison (`equal`, `not_equal`,
 `less_than`, `less_or_equal`, `greater_than`, `greater_or_equal`,
 `between`, `not_between`), `is_in` / `is_not_in`, `is_null` /
-`is_not_null`, and `and_predicates` / `or_predicates`. On `STRING`
+`is_not_null`, `always_true` / `always_false`, and `and_predicates` / `or_predicates`. On `STRING`
 columns, `startswith`, `endswith`, `contains`, and SQL `like` (`%`,
 `_`, and `\` escapes) are applied by an exact row match. `like` treats
 `_` as one character, including a newline.

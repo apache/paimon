@@ -695,7 +695,16 @@ class MultimodalTable:
         else:
             columns = list(columns)
 
-        batch = query.select(columns).with_row_id().to_arrow()
+        # The final select restores repeated top-level columns. Nested aliases
+        # depend on earlier duplicates in the projection.
+        read_columns = columns
+        unique_columns = list(dict.fromkeys(columns))
+        if len(unique_columns) < len(columns):
+            paths = query._table.new_read_builder()._resolve_projection_paths(unique_columns)
+            if len(paths) == len(unique_columns) and all(len(path) == 1 for path in paths):
+                read_columns = unique_columns
+
+        batch = query.select(read_columns).with_row_id().to_arrow()
         requested = pa.array(row_ids, type=pa.int64())
         positions = pc.index_in(
             requested, value_set=batch.column(SpecialFields.ROW_ID.name))
@@ -703,6 +712,16 @@ class MultimodalTable:
             missing = requested.filter(pc.is_null(positions)).to_pylist()
             raise KeyError("Row IDs not found: %s" % list(dict.fromkeys(missing)))
         return batch.take(positions).select(columns)
+
+    def video_clip(self, frames):
+        """Bind ordered video-frame descriptors to this table for clip URLs."""
+        from pypaimon.multimodal.video_clip import VideoClip
+        return VideoClip.from_frames(self, frames)
+
+    def videos(self, *, column: Optional[str] = None, key_column: Optional[str] = None):
+        """Look up MP4 BLOBs by key and select a presentation frame range."""
+        from pypaimon.multimodal.video_clip import VideoStore
+        return VideoStore(self, column=column, key_column=key_column)
 
     def blobs(self, *, column: Optional[str] = None, key_column: Optional[str] = None):
         from pypaimon.multimodal.blob_store import BlobStore

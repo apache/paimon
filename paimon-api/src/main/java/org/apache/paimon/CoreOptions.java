@@ -84,6 +84,10 @@ public class CoreOptions implements Serializable {
     public static final String AGG_FUNCTION = "aggregate-function";
     public static final String DEFAULT_AGG_FUNCTION = "default-aggregate-function";
 
+    public static final String SUM_FAIL_ON_OVERFLOW = "sum.fail-on-overflow";
+
+    public static final String PRODUCT_FAIL_ON_OVERFLOW = "product.fail-on-overflow";
+
     public static final String IGNORE_RETRACT = "ignore-retract";
 
     public static final String NESTED_KEY = "nested-key";
@@ -3645,14 +3649,14 @@ public class CoreOptions implements Serializable {
 
     public boolean fieldSumAggFailOnOverflow(String fieldName) {
         return options.get(
-                key(FIELDS_PREFIX + "." + fieldName + ".sum.fail-on-overflow")
+                key(FIELDS_PREFIX + "." + fieldName + "." + SUM_FAIL_ON_OVERFLOW)
                         .booleanType()
                         .defaultValue(false));
     }
 
     public boolean fieldProductAggFailOnOverflow(String fieldName) {
         return options.get(
-                key(FIELDS_PREFIX + "." + fieldName + ".product.fail-on-overflow")
+                key(FIELDS_PREFIX + "." + fieldName + "." + PRODUCT_FAIL_ON_OVERFLOW)
                         .booleanType()
                         .defaultValue(false));
     }

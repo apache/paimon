@@ -235,7 +235,7 @@ class FilteredRowIdReader {
         return matching;
     }
 
-    private RowType readType() {
+    RowType readType() {
         RowType tableRowType = table.rowType();
         Set<String> filterFields = PredicateVisitor.collectFieldNames(filter);
         List<String> readFields = new ArrayList<>();

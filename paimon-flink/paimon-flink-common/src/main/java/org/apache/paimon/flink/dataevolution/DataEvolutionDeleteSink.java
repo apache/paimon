@@ -93,6 +93,10 @@ public class DataEvolutionDeleteSink implements Serializable {
         }
 
         List<AnchorRange> anchorRanges = planAnchorRanges();
+        if (anchorRanges.isEmpty()) {
+            return rowIds.sinkTo(new DiscardingSink<>()).name("END").setParallelism(1);
+        }
+
         DataStream<DeletionTarget> targets =
                 rowIds.rebalance()
                         .map(
@@ -217,10 +221,6 @@ public class DataEvolutionDeleteSink implements Serializable {
         }
 
         anchorRanges.sort(Comparator.comparingLong(range -> range.from));
-        Preconditions.checkState(
-                !anchorRanges.isEmpty(),
-                "Cannot find data-evolution anchor files in snapshot %s.",
-                baseSnapshotId);
         for (int i = 1; i < anchorRanges.size(); i++) {
             AnchorRange previous = anchorRanges.get(i - 1);
             AnchorRange current = anchorRanges.get(i);
