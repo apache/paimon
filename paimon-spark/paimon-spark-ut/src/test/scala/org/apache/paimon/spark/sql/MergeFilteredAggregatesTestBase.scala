@@ -21,6 +21,7 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.spark.PaimonSparkTestBase
 
 import org.apache.spark.SparkConf
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 
 abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
@@ -29,13 +30,15 @@ abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
       .set("spark.sql.ansi.enabled", "false")
       .set("spark.paimon.aggregate.merge-filtered.enabled", "true")
 
-  private def check(query: String, expected: Int): Unit = {
+  private def check(query: String, expected: Int): Unit = checkPlan(spark.sql(query), expected)
+
+  private def checkPlan(query: => DataFrame, expected: Int): Unit = {
     val enabled = "spark.paimon.aggregate.merge-filtered.enabled"
     withSparkSQLConf(enabled -> "false") {
-      val reference = spark.sql(query)
+      val reference = query
       val rows = reference.collect().toList
       withSparkSQLConf(enabled -> "true") {
-        val result = spark.sql(query)
+        val result = query
         val plan = result.queryExecution.optimizedPlan
         val scans = plan.collect { case scan: DataSourceV2ScanRelation => scan }
         assert(scans.size == expected, result.queryExecution.analyzed.treeString)
@@ -65,6 +68,25 @@ abstract class MergeFilteredAggregatesTestBase extends PaimonSparkTestBase {
       }
       check(query.replace("COUNT(v)", "SUM(v)"), 3)
       check(query.replace("k=1", "rand() > 2"), 3)
+    }
+  }
+
+  test("keep ANSI predicates behind their branch filters after switching to legacy mode") {
+    withTable("t") {
+      sql("CREATE TABLE t (k INT, a INT, b INT, raw STRING) USING paimon")
+      sql("INSERT INTO t VALUES (1,1,2,'1'), (2,1,2,'2'), (3,2147483647,-2147483648,'bad')")
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        Seq("CAST(raw AS INT)", "a + 1", "b - 1").foreach {
+          value =>
+            def branch(key: String) =
+              spark.sql(s"SELECT COUNT(*) AS $key FROM t WHERE k = $key AND $value > 0")
+            val left = branch("a")
+            val right = branch("b")
+            withSparkSQLConf("spark.sql.ansi.enabled" -> "false") {
+              checkPlan(left.crossJoin(right), 2)
+            }
+        }
+      }
     }
   }
 

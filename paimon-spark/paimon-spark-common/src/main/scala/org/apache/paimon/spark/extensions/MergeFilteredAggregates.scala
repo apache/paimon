@@ -139,12 +139,17 @@ private[spark] object MergeFilteredAggregates extends Rule[LogicalPlan] with Pre
     case _ => false
   }
 
-  private def simple(e: Expression): Boolean = e match {
-    case _: Literal | _: AttributeReference => true
-    case _: And | _: Or | _: BinaryComparison | _: Add | _: Subtract =>
-      e.children.forall(simple)
-    case c: Cast if c.dataType.isInstanceOf[NumericType] => simple(c.child)
-    case _ => false
+  // Hoisting a predicate can expose rows skipped by a branch. Expressions can retain ANSI
+  // evaluation even after the session switches to legacy mode.
+  private def simple(e: Expression): Boolean = {
+    val safe = e match {
+      case _: Literal | _: AttributeReference | _: And | _: Or | _: BinaryComparison => true
+      case a: Add => a == new Add(a.left, a.right)
+      case s: Subtract => s == new Subtract(s.left, s.right)
+      case c: Cast => !c.ansiEnabled && c.dataType.isInstanceOf[NumericType]
+      case _ => false
+    }
+    safe && e.children.forall(simple)
   }
 
   private def supported(e: NamedExpression): Boolean = e match {
