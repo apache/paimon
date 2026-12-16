@@ -375,6 +375,10 @@ def _load_native_table(table, identifier, options, *, use_catalog):
             token_loader=lambda: _rest_data_token(table))
     elif not use_catalog:
         from pypaimon_rust.datafusion import Table
+        # A standalone FileIO cannot see a filesystem catalog's fast-forward.
+        # Keep its cache local to this handle when metadata paths are reused.
+        if _catalog_metastore(table.catalog_environment.catalog_loader) == 'filesystem':
+            options.pop('local-cache.dir', None)
         resolved = _resolved_schema_json(table)
 
         def create():
