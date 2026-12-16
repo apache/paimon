@@ -771,6 +771,29 @@ public class FilesTableTest extends TableTestBase {
         assertThat(rows.size()).isEqualTo(5);
     }
 
+    @Test
+    public void testFutureFileCreationTimeReturnsEmptyAndPinsSnapshot() throws Exception {
+        long futureMillis = System.currentTimeMillis() + 600_000L;
+        FilesTable futureFilesTable =
+                (FilesTable)
+                        filesTable.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
+                                        String.valueOf(futureMillis)));
+        TableScan.Plan plan = futureFilesTable.newScan().plan();
+        List<Split> splits = plan.splits();
+        assertThat(splits).hasSize(2);
+
+        // Concurrent commit after planning must not change the pinned snapshot or leak files.
+        write(table, GenericRow.of(3, 1, 10, 10));
+
+        List<InternalRow> rows = new ArrayList<>();
+        for (Split split : splits) {
+            rows.addAll(readSplit(futureFilesTable, split));
+        }
+        assertThat(rows).isEmpty();
+    }
+
     private List<InternalRow> readSplit(FilesTable targetTable, Split split) throws IOException {
         List<InternalRow> rows = new ArrayList<>();
         targetTable.newReadBuilder().newRead().createReader(split).forEachRemaining(rows::add);

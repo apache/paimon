@@ -301,6 +301,13 @@ public class FilesTable implements ReadonlyTable {
         FilesSplit(
                 @Nullable BinaryRow partition,
                 @Nullable LeafPredicate bucketPredicate,
+                @Nullable LeafPredicate levelPredicate) {
+            this(partition, bucketPredicate, levelPredicate, null);
+        }
+
+        FilesSplit(
+                @Nullable BinaryRow partition,
+                @Nullable LeafPredicate bucketPredicate,
                 @Nullable LeafPredicate levelPredicate,
                 @Nullable Snapshot snapshot) {
             this.partition = partition;

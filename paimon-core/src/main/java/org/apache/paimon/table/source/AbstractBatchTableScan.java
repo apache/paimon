@@ -126,8 +126,17 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         return configured == null ? null : configured.specifiedSnapshot();
     }
 
-    /** Uses an already resolved snapshot for a full batch read. */
+    /** Pins an already resolved snapshot without discarding startup scanner filters. */
     public void withStartingSnapshot(Snapshot snapshot) {
+        StartingScanner scanner = startingScanner();
+        if (scanner instanceof ReadPlanStartingScanner) {
+            SnapshotReader configured =
+                    ((ReadPlanStartingScanner) scanner).prepareRead(snapshotReader);
+            if (configured != null) {
+                configured.withSnapshot(snapshot);
+                return;
+            }
+        }
         startingScanner = new FullStartingScanner(snapshotReader.snapshotManager(), snapshot);
     }
 
