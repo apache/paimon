@@ -71,15 +71,6 @@ under the License.
             <version>${spark.version}</version>
         </dependency>
 
-        <!-- Unshaded reactor tests need Paimon's bitmapOfRange. Keep the runtime jar
-             provided by Spark for MergeRowsExec and the shaded copy for Paimon. -->
-        <dependency>
-            <groupId>org.roaringbitmap</groupId>
-            <artifactId>RoaringBitmap</artifactId>
-            <version>${roaringbitmap.version}</version>
-            <scope>provided</scope>
-        </dependency>
-
         <!-- test -->
 
         <dependency>

@@ -212,26 +212,6 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "Whether to allow full scan when reading a partitioned table.");
 
-    public static final ConfigOption<Boolean> READ_REPARTITION_LARGE_BLOB_SCAN_ENABLED =
-            key("read.repartition-large-blob-scan.enabled")
-                    .booleanType()
-                    .defaultValue(false)
-                    .withDescription(
-                            "Whether to insert a shuffle after a batch scan of a table with BLOB columns "
-                                    + "(including ARRAY<BLOB> and MAP values of BLOB) when any input partition "
-                                    + "exceeds twice filesMaxPartitionBytes. The shuffle partition count is "
-                                    + "the total input bytes divided by filesMaxPartitionBytes, rounded up. "
-                                    + "Skips the shuffle if this count is no greater than the existing input partition count. "
-                                    + "Does not change the number of scan tasks.");
-
-    public static final ConfigOption<Long> READ_PARQUET_TARGET_ROWS_PER_TASK =
-            key("read.parquet.target-rows-per-task")
-                    .longType()
-                    .defaultValue(0L)
-                    .withDescription(
-                            "Target number of rows per task for splitting a single Parquet file of an append "
-                                    + "table. Set to zero to disable splitting.");
-
     public static final ConfigOption<Integer> READ_PARQUET_PREFETCH =
             key("read.parquet.prefetch")
                     .intType()
@@ -248,12 +228,17 @@ public class SparkConnectorOptions {
                             "Maximum number of prefetch threads shared by tasks in each executor. Set a "
                                     + "positive value in the Spark application configuration before startup.");
 
-    public static final ConfigOption<Boolean> READ_PARQUET_VECTORIZED_ENABLED =
-            key("read.parquet.vectorized.enabled")
+    public static final ConfigOption<Boolean> READ_REPARTITION_LARGE_BLOB_SCAN_ENABLED =
+            key("read.repartition-large-blob-scan.enabled")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Whether to return columnar batches for eligible Parquet scans of append tables.");
+                            "Whether to insert a shuffle after a batch scan of a table with BLOB columns "
+                                    + "(including ARRAY<BLOB> and MAP values of BLOB) when any input partition "
+                                    + "exceeds twice filesMaxPartitionBytes. The shuffle partition count is "
+                                    + "the total input bytes divided by filesMaxPartitionBytes, rounded up. "
+                                    + "Skips the shuffle if this count is no greater than the existing input partition count. "
+                                    + "Does not change the number of scan tasks.");
 
     public static final ConfigOption<Boolean> FORMAT_TABLE_REPAIR_COLLECT_STATISTICS =
             key("format-table.repair.collect-statistics")

@@ -19,17 +19,17 @@
 package org.apache.paimon.spark
 
 import org.apache.paimon.{CoreOptions, Snapshot}
-import org.apache.paimon.globalindex.{DataEvolutionBatchScan, GlobalIndexResult, GlobalIndexResultSerializer, IndexedSplit, ScoredGlobalIndexResult}
+import org.apache.paimon.globalindex.{DataEvolutionBatchScan, GlobalIndexResult, GlobalIndexResultSerializer, ScoredGlobalIndexResult}
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder, VectorSearch}
 import org.apache.paimon.spark.PostponeMergeOnRead.MergePlan
 import org.apache.paimon.spark.metric.SparkMetricRegistry
-import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, BinPackingSplits, PaimonStatistics, PaimonSupportsRuntimeFiltering, SparkHybridSearchBuilderImpl, SparkVectorSearchBuilderImpl}
+import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, PaimonStatistics, PaimonSupportsRuntimeFiltering, SparkHybridSearchBuilderImpl, SparkVectorSearchBuilderImpl}
 import org.apache.paimon.spark.sources.PaimonMicroBatchStream
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.{DataTable, FileStoreTable, InnerTable}
-import org.apache.paimon.table.source.{AbstractBatchTableScan, DataSplit, FullTextSearchBuilder, InnerTableScan, Split, VectorRangeRead, VectorSearchBuilder}
-import org.apache.paimon.utils.{InstantiationUtil, Range}
+import org.apache.paimon.table.source.{AbstractBatchTableScan, FullTextSearchBuilder, InnerTableScan, Split, VectorRangeRead, VectorSearchBuilder}
+import org.apache.paimon.utils.InstantiationUtil
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.SQLConfHelper
@@ -38,7 +38,6 @@ import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Batch, Statistics}
 import org.apache.spark.sql.connector.read.streaming.MicroBatchStream
 import org.apache.spark.sql.execution.SQLExecution
-import org.apache.spark.sql.types._
 
 import java.util.{Collections, OptionalLong}
 
@@ -93,6 +92,15 @@ abstract class PaimonBaseScan(table: InnerTable)
           evalVectorSearchWithSnapshot(table, search, pushedPartitionFilters, pushedDataFilters))
       .orElse(pushedHybridSearch.map(_ => evalHybridSearch()))
       .orElse(pushedFullTextSearch.map(_ => evalFullTextSearch()))
+  }
+
+  override protected def parquetPrefetchDepth: Int = {
+    val option = SparkConnectorOptions.READ_PARQUET_PREFETCH
+    val depth = OptionUtils.getOptionString(option).toInt
+    require(depth >= 0, s"spark.paimon.${option.key()} must be non-negative")
+    if (depth > 0 && PaimonAppendScan.isSimple(this) && readTableRowType.getFieldCount > 0)
+      math.min(depth, 3)
+    else 0
   }
 
   override def filterAttributes(): Array[NamedReference] = {
@@ -151,96 +159,9 @@ abstract class PaimonBaseScan(table: InnerTable)
     if (postponeMergeOnRead.enabled) {
       throw new UnsupportedOperationException(
         "Postpone merge-on-read must be executed by PostponeMergeOnReadExec.")
-    }
-    ensureNoFullScan()
-    val batch = super.toBatch
-    if (
-      !OptionUtils
-        .getOptionString(SparkConnectorOptions.READ_PARQUET_VECTORIZED_ENABLED)
-        .toBoolean ||
-      !PaimonAppendScan.isSimple(this) || requiredSchema.isEmpty || !requiredSchema.fields.forall(
-        _.dataType match {
-          case IntegerType | LongType | ShortType | FloatType | DoubleType | ByteType | DateType |
-              BooleanType | StringType | _: DecimalType =>
-            true
-          case _ => false
-        })
-    ) return batch
-    batch match {
-      case pb: PaimonBatch
-          if pb.dataProjection == null && pb.inputPartitions.nonEmpty &&
-            pb.inputPartitions.forall {
-              case p: SimplePaimonInputPartition => p.splits.forall(rawParquet)
-              case p: PrefetchPartition => p.splits.forall(rawParquet)
-              case _ => false
-            } =>
-        PaimonColumnarBatch(pb, readSchema())
-      case _ => batch
-    }
-  }
-
-  private def rawParquet(split: Split): Boolean = split match {
-    case ds: DataSplit if ds.getClass == classOf[DataSplit] =>
-      ds.rawConvertible() && !ds.isStreaming && !ds.deletionFiles().isPresent &&
-      !ds.dataFiles().isEmpty && ds.dataFiles().asScala.forall(_.fileFormat() == "parquet")
-    case _ => false
-  }
-
-  // Version-specific bucket planning bypasses this path when preserving data grouping.
-  override protected def getInputPartitions(splits: Array[Split]): Seq[PaimonInputPartition] = {
-    val packed = super.getInputPartitions(splits)
-    val target =
-      OptionUtils.getOptionString(SparkConnectorOptions.READ_PARQUET_TARGET_ROWS_PER_TASK).toLong
-    val depth =
-      math.min(3, OptionUtils.getOptionString(SparkConnectorOptions.READ_PARQUET_PREFETCH).toInt)
-    require(
-      target >= 0,
-      s"spark.paimon.${SparkConnectorOptions.READ_PARQUET_TARGET_ROWS_PER_TASK.key()} must be non-negative")
-    require(
-      depth >= 0,
-      s"spark.paimon.${SparkConnectorOptions.READ_PARQUET_PREFETCH.key()} must be non-negative")
-    if (
-      (target == 0 && depth == 0) || packed.isEmpty ||
-      !PaimonAppendScan.isSimple(this) || readTableRowType.getFieldCount == 0
-    ) return packed
-
-    // A runtime filter can leave just one file in a formerly packed partition.
-    // Spark 3.2 may already have eliminated an exchange on the original single
-    // partition. Never introduce extra ranges after runtime filtering.
-    val fanOut =
-      if (target > 0 && pushedRuntimePartitionFilters.isEmpty)
-        math.min(16, SparkSession.active.sparkContext.defaultParallelism / packed.size)
-      else 1
-    if (fanOut < 2 && depth == 0) return packed
-    lazy val packing = BinPackingSplits(coreOptions, readRowSizeRatio)
-    packed.flatMap {
-      part =>
-        part.splits match {
-          case Seq(ds: DataSplit)
-              if fanOut >= 2 && part.isInstanceOf[SimplePaimonInputPartition] &&
-                rawParquet(ds) && ds.dataFiles().size() == 1 &&
-                ds.rowCount() > target && ds.rowCount() <= Int.MaxValue =>
-            val rows = ds.rowCount()
-            val count = math.min(fanOut.toLong, 1L + (rows - 1) / target).toInt
-            (0 until count).map {
-              i =>
-                val range = new Range(rows * i / count, rows * (i + 1) / count - 1)
-                PaimonInputPartition(new IndexedSplit(ds, Collections.singletonList(range), null))
-            }
-          case ss
-              if depth > 0 && part.isInstanceOf[SimplePaimonInputPartition] &&
-                ss.forall(rawParquet) =>
-            // Packing can combine all files in one bucket into a single DataSplit.
-            // Keep the Spark task intact and open its files in the original order.
-            val files = ss.flatMap {
-              case ds: DataSplit if ds.dataFiles().size() > 1 =>
-                ds.dataFiles().asScala.map(file => packing.copyDataSplit(ds, Seq(file), Nil))
-              case single => Seq(single)
-            }
-            if (files.size > 1) Seq(PrefetchPartition(files, math.min(depth, files.size - 1)))
-            else Seq(part)
-          case _ => Seq(part)
-        }
+    } else {
+      ensureNoFullScan()
+      super.toBatch
     }
   }
 

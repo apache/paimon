@@ -102,6 +102,8 @@ class PrefetchQueueTest extends AnyFunSuite {
     val inputs = new Inputs
     val pending = mutable.Queue.empty[Runnable]
     val reader = inputs.reader(op => pending.enqueue(op))
+    reader.nextReader().close()
+    assert(pending.size == 1)
     try {
       Thread.currentThread().interrupt()
       intercept[InterruptedException](reader.nextReader())
@@ -112,6 +114,60 @@ class PrefetchQueueTest extends AnyFunSuite {
       reader.close()
     }
     inputs.batches.foreach(b => verify(b).releaseBatch())
+    inputs.files.foreach(f => verify(f).close())
+  }
+
+  test("a blocked prefetch cannot delay another task's first file") {
+    val a = new Inputs
+    val b = new Inputs
+    val blocked = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val executor = Executors.newSingleThreadExecutor()
+    val task = Executors.newSingleThreadExecutor()
+    when(a.files.last.readBatch()).thenAnswer(
+      (_: InvocationOnMock) => {
+        blocked.countDown()
+        release.await()
+        a.batches.last
+      })
+    val first = a.reader(executor)
+    val second = b.reader(executor)
+    try {
+      first.nextReader().close()
+      assert(blocked.await(10, TimeUnit.SECONDS))
+      first.close()
+      task
+        .submit(new Runnable {
+          override def run(): Unit = {
+            second.nextReader().close()
+            second.close()
+          }
+        })
+        .get(10, TimeUnit.SECONDS)
+      verify(b.files.head).readBatch()
+      verify(b.files.head).close()
+    } finally {
+      release.countDown()
+      task.shutdown()
+      executor.shutdown()
+      assert(task.awaitTermination(10, TimeUnit.SECONDS))
+      assert(executor.awaitTermination(10, TimeUnit.SECONDS))
+      first.close()
+      second.close()
+    }
+    verify(a.files.last).close()
+    verify(a.batches.last).releaseBatch()
+  }
+
+  test("a failed first file closes the reader and any completed lookahead") {
+    val inputs = new Inputs
+    val failure = new IOException("failed first file")
+    when(inputs.files.head.readBatch()).thenThrow(failure)
+    val reader = inputs.reader()
+    assert(intercept[IOException](reader.nextReader()) eq failure)
+    assert(!reader.hasNext)
+    reader.close()
+    verify(inputs.batches.last).releaseBatch()
     inputs.files.foreach(f => verify(f).close())
   }
 

@@ -21,7 +21,7 @@ package org.apache.paimon.spark.read
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.CoreOptions._
 import org.apache.paimon.io.DataFileMeta
-import org.apache.paimon.spark.{PaimonBucketedInputPartition, PaimonInputPartition}
+import org.apache.paimon.spark.{PaimonBucketedInputPartition, PaimonInputPartition, PrefetchPartition}
 import org.apache.paimon.spark.util.SplitUtils
 import org.apache.paimon.table.FallbackReadFileStoreTable.FallbackSplit
 import org.apache.paimon.table.format.FormatDataSplit
@@ -55,7 +55,9 @@ case class BinPackingSplits(coreOptions: CoreOptions, readRowSizeRatio: Double =
       .getOrElse(spark.sparkContext.defaultParallelism)
   }
 
-  def pack(splits: Array[Split]): Seq[PaimonInputPartition] = {
+  def pack(splits: Array[Split]): Seq[PaimonInputPartition] = pack(splits, 0)
+
+  private[spark] def pack(splits: Array[Split], prefetchDepth: Int): Seq[PaimonInputPartition] = {
     val (toReshuffle, reserved) = splits.partition {
       case _: FallbackSplit => false
       case split: DataSplit => split.rawConvertible() || coreOptions.dataEvolutionEnabled()
@@ -69,7 +71,7 @@ case class BinPackingSplits(coreOptions: CoreOptions, readRowSizeRatio: Double =
       val reshuffled = if (coreOptions.dataEvolutionEnabled()) {
         packDataEvolutionSplit(toReshuffle.collect { case ds: DataSplit => ds })
       } else {
-        packDataSplit(toReshuffle.collect { case ds: DataSplit => ds })
+        packDataSplit(toReshuffle.collect { case ds: DataSplit => ds }, prefetchDepth)
       }
       val all = reserved.map(PaimonInputPartition.apply) ++ reshuffled
       val duration = System.currentTimeMillis() - startTS
@@ -100,8 +102,16 @@ case class BinPackingSplits(coreOptions: CoreOptions, readRowSizeRatio: Double =
     }
   }
 
-  private def packDataSplit(splits: Array[DataSplit]): Array[PaimonInputPartition] = {
+  private def packDataSplit(
+      splits: Array[DataSplit],
+      prefetchDepth: Int): Array[PaimonInputPartition] = {
     val maxSplitBytes = computeMaxSplitBytes(splits)
+    val prefetch = prefetchDepth > 0 && splits.forall {
+      split =>
+        split.getClass == classOf[DataSplit] && !split.isStreaming &&
+        !split.deletionFiles().isPresent && !split.dataFiles().isEmpty &&
+        split.dataFiles().asScala.forall(_.fileFormat() == "parquet")
+    }
 
     var currentSize = 0L
     val currentSplits = new ArrayBuffer[DataSplit]
@@ -123,7 +133,11 @@ case class BinPackingSplits(coreOptions: CoreOptions, readRowSizeRatio: Double =
 
     def closeInputPartition(): Unit = {
       closeDataSplit()
-      if (currentSplits.nonEmpty) {
+      if (prefetch && currentSplits.size > 1) {
+        partitions += PrefetchPartition(
+          currentSplits.toVector,
+          math.min(prefetchDepth, currentSplits.size - 1))
+      } else if (currentSplits.nonEmpty) {
         partitions += PaimonInputPartition(currentSplits.toArray)
       }
       currentSplits.clear()
@@ -150,6 +164,8 @@ case class BinPackingSplits(coreOptions: CoreOptions, readRowSizeRatio: Double =
               currentDeletionFiles += deletionFile
             }
             currentSize += size
+            // Give each reader one file. Only the byte budget starts a new Spark task.
+            if (prefetch) closeDataSplit()
         }
     }
     closeInputPartition()
@@ -196,7 +212,7 @@ case class BinPackingSplits(coreOptions: CoreOptions, readRowSizeRatio: Double =
     partitions.toSeq
   }
 
-  private[spark] def copyDataSplit(
+  private def copyDataSplit(
       split: DataSplit,
       dataFiles: Seq[DataFileMeta],
       deletionFiles: Seq[DeletionFile]): DataSplit = {

@@ -18,8 +18,4 @@
 
 package org.apache.paimon.spark.sql
 
-class AppendRangeScanTest extends AppendRangeScanTestBase
-
 class PrefetchingSplitReaderTest extends PrefetchingSplitReaderTestBase
-
-class PaimonColumnarBatchTest extends PaimonColumnarBatchTestBase

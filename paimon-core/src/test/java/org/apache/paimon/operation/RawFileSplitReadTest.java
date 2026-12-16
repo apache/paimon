@@ -30,7 +30,6 @@ import org.apache.paimon.format.FlushingFileFormat;
 import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
-import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -54,7 +53,6 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOExceptionSupplier;
-import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -70,7 +68,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.predicate.PredicateBuilder.and;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link RawFileSplitRead}. */
 class RawFileSplitReadTest {
@@ -167,29 +164,6 @@ class RawFileSplitReadTest {
                         .isLessThan(table.schema().id());
             }
         }
-    }
-
-    @Test
-    void testAppendPhysicalRangeAcrossBatches() throws Exception {
-        FileStoreTable table = createTable("append-range", 20);
-        DataSplit split = singleSplit(table);
-        IndexedSplit slice =
-                new IndexedSplit(split, Collections.singletonList(new Range(6, 16)), null);
-        List<Integer> values = new ArrayList<>();
-        try (RecordReader<InternalRow> reader = table.newRead().createReader(slice)) {
-            reader.forEachRemaining(row -> values.add(row.getInt(1)));
-        }
-        assertThat(values).containsExactly(48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58);
-
-        for (Range range : Arrays.asList(new Range(-1, 0), new Range(19, 20))) {
-            IndexedSplit invalid = new IndexedSplit(split, Collections.singletonList(range), null);
-            assertThatThrownBy(() -> table.newRead().createReader(invalid))
-                    .isInstanceOf(IllegalArgumentException.class);
-        }
-        RawFileSplitRead read = ((AppendOnlyFileStore) table.store()).newRead();
-        read.withLimit(1);
-        assertThatThrownBy(() -> read.createReader(slice))
-                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

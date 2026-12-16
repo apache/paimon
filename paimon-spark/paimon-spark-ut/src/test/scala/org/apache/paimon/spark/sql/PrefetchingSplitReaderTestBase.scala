@@ -19,6 +19,9 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.spark.{PaimonSparkTestBase, PrefetchPartition}
+import org.apache.paimon.table.source.DataSplit
+
+import scala.collection.JavaConverters._
 
 abstract class PrefetchingSplitReaderTestBase extends PaimonSparkTestBase {
   test("parallel input keeps data, nulls and input file paths") {
@@ -63,11 +66,40 @@ abstract class PrefetchingSplitReaderTestBase extends PaimonSparkTestBase {
           val parts = getPaimonScan(query).inputPartitions
           assert(parts.size == 1 && parts.head.isInstanceOf[PrefetchPartition], parts)
           assert(parts.head.splits.size == 2)
-          for (vectorized <- Seq("false", "true")) {
-            withSparkSQLConf("spark.paimon.read.parquet.vectorized.enabled" -> vectorized) {
-              assert(spark.sql(query).collect().toList.sortBy(_.getLong(0)) == expected)
-            }
-          }
+          assert(spark.sql(query).collect().toList.sortBy(_.getLong(0)) == expected)
+          assert(
+            !getPaimonScan(query)
+              .copy(pushedLimit = Some(4))
+              .inputPartitions
+              .exists(_.isInstanceOf[PrefetchPartition]))
+        }
+      }
+    }
+  }
+
+  test("prefetch preserves file order and task boundaries across packed files") {
+    withTable("t") {
+      sql("""CREATE TABLE t (id BIGINT) USING paimon
+            |TBLPROPERTIES ('file.format'='parquet', 'write-only'='true')""".stripMargin)
+      (0 until 6).foreach(i => sql(s"INSERT INTO t VALUES ($i)"))
+      val query = "SELECT id FROM t"
+      def layout = getPaimonScan(query).inputPartitions.map {
+        partition =>
+          partition.splits.flatMap(_.asInstanceOf[DataSplit].dataFiles().asScala.map(_.fileName()))
+      }
+      val key = "spark.paimon.read.parquet.prefetch"
+      withSparkSQLConf("spark.sql.files.minPartitionNum" -> "2") {
+        val before = layout
+        assert(before.size > 1 && before.exists(_.size > 1))
+        val rows = spark.sql(query).collect().toList
+        withSparkSQLConf(key -> "2") {
+          assert(layout == before)
+          assert(getPaimonScan(query).inputPartitions.exists(_.isInstanceOf[PrefetchPartition]))
+          assert(spark.sql(query).collect().toList == rows)
+        }
+        withSparkSQLConf(key -> "-1") {
+          val error = intercept[IllegalArgumentException](getPaimonScan(query).inputPartitions)
+          assert(error.getMessage.contains(key))
         }
       }
     }

@@ -34,9 +34,9 @@ private[spark] case class PrefetchPartition(splits: Seq[Split], depth: Int)
   extends PaimonInputPartition
 
 /**
- * Opens independent raw files in order, overlapping their first batches with the current read. A
- * TableRead can keep mutable decoder state. Reuse it only after its last reader has closed. Spark
- * input-file metadata and row conversion must stay on the task thread.
+ * Consumes independent raw files in order while prefetching later files. A TableRead can keep
+ * mutable decoder state. Reuse it only after its last reader has closed. Spark input-file metadata
+ * and row conversion must stay on the task thread.
  */
 final private[spark] class PrefetchingSplitReader(
     partition: PrefetchPartition,
@@ -53,34 +53,41 @@ final private[spark] class PrefetchingSplitReader(
 
   def hasNext: Boolean = !closed && (pending.nonEmpty || splits.hasNext)
 
+  private def open(input: TableRead, split: Split): Opened = {
+    val reader = input.createReader(split)
+    try {
+      new Opened(input, split, reader, reader.readBatch())
+    } catch {
+      case t: Throwable =>
+        IOUtils.closeQuietly(reader)
+        throw t
+    }
+  }
+
   private def schedule(input: TableRead): Unit = {
     val split = splits.next()
     pending.enqueue(
-      CompletableFuture.supplyAsync(
-        () => {
-          if (closed) null
-          else {
-            val reader = input.createReader(split)
-            try {
-              new Opened(input, split, reader, reader.readBatch())
-            } catch {
-              case t: Throwable =>
-                IOUtils.closeQuietly(reader)
-                throw t
-            }
-          }
-        },
-        executor
-      ))
+      CompletableFuture
+        .supplyAsync[Opened](() => if (closed) null else open(input, split), executor))
   }
 
   /** The caller owns the returned reader and closes it before asking for the next split. */
   def nextReader(): Opened = {
     if (reusable == null) {
-      (0 to partition.depth).foreach(_ => if (splits.hasNext) schedule(builder.newRead()))
-    } else if (splits.hasNext) {
-      schedule(reusable)
+      // Never queue the first file behind another task's speculative I/O. Start lookahead
+      // before opening it so the first two files can still be read concurrently.
+      val first = splits.next()
+      reusable = builder.newRead()
+      try {
+        (0 until partition.depth).foreach(_ => if (splits.hasNext) schedule(builder.newRead()))
+        return open(reusable, first)
+      } catch {
+        case t: Throwable =>
+          close()
+          throw t
+      }
     }
+    if (splits.hasNext) schedule(reusable)
 
     // Keep ownership in the queue until get succeeds, including on task interruption.
     val next =
