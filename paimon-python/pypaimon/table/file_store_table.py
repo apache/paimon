@@ -491,7 +491,7 @@ class FileStoreTable(Table):
                 return table
 
         # Refresh the schema while retaining the copy's FileIO and catalog binding.
-        target = FileStoreTable(table.file_io, table.identifier, table.table_path, schema, env)
+        target = type(self)(table.file_io, table.identifier, table.table_path, schema, env)
         return target._copy(table._applied_dynamic_options, resolve_time_travel=True)
 
     def copy_without_time_travel(self, options: dict) -> 'FileStoreTable':
@@ -566,14 +566,14 @@ class FileStoreTable(Table):
             )
             catalog_env = self.catalog_environment.copy(new_identifier)
 
-        new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
-                                   new_table_schema, catalog_env)
+        new_table = type(self)(self.file_io, new_identifier, self.table_path,
+                               new_table_schema, catalog_env)
         if resolve_time_travel and not preserve_snapshot:
             # Resolve snapshots, tags and schemas in the target branch.
             time_travel_schema = new_table._try_time_travel(Options(new_options), set(applied_options))
             if time_travel_schema is not None:
-                new_table = FileStoreTable(self.file_io, new_identifier, self.table_path,
-                                           time_travel_schema, catalog_env)
+                new_table = type(self)(self.file_io, new_identifier, self.table_path,
+                                       time_travel_schema, catalog_env)
 
         new_table._applied_dynamic_options = applied_options
         if preserve_snapshot:

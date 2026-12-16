@@ -105,6 +105,28 @@ catalog_options = {
 
 </TabItem>
 
+<TabItem value="hive-catalog" label="Hive">
+
+Install `pypaimon[hive]` (Python 3.8+) and the storage extra (`pypaimon[hdfs]`
+for HDFS, Python 3.10+), then connect to Hive Metastore:
+
+```python
+from pypaimon import CatalogFactory
+
+catalog = CatalogFactory.create({
+    'metastore': 'hive',
+    'warehouse': 'hdfs://namenode:8020/paimon',
+    'uri': 'thrift://metastore:9083',
+})
+table = catalog.get_table('db.table')
+```
+
+Hive catalog currently reads registered Paimon tables only. Writes and Kerberos/SASL
+Metastore authentication are not supported.
+For tables created with `location-in-properties=true`, pass that option here too.
+
+</TabItem>
+
 <TabItem value="jdbc-catalog" label="JDBC">
 
 PyPaimon keeps the catalog type `jdbc` for compatibility with Paimon catalog options,
@@ -172,9 +194,9 @@ credential refresh according to its `Expiration` field.
 
 </Tabs>
 
-PyPaimon supports filesystem, JDBC, and REST catalogs. See [Catalog](../concepts/catalog).
+PyPaimon supports filesystem, Hive, JDBC, and REST catalogs. See [Catalog](../concepts/catalog).
 
-Use this catalog for the database and table operations below.
+Use the selected catalog for the operations below; Hive supports reads only.
 
 ## OSS and custom S3 checksums
 

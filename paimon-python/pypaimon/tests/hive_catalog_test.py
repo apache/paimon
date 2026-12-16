@@ -1,0 +1,189 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+from types import SimpleNamespace
+import threading
+from unittest.mock import patch
+
+import pyarrow as pa
+import pytest
+
+pytest.importorskip('pymetastore')
+from pymetastore.hive_metastore import ThriftHiveMetastore
+from pymetastore.hive_metastore.ttypes import NoSuchObjectException
+from thrift.protocol import TBinaryProtocol
+from thrift.transport import TSocket, TTransport
+
+from pypaimon import CatalogFactory, Schema
+from pypaimon.catalog.catalog_exception import DatabaseNotExistException, TableNotExistException
+from pypaimon.catalog.hive_catalog import HiveCatalog, HiveReadOnlyTable
+from pypaimon.execution.native.runtime import native_runtime_available
+
+
+class FakeMetastore:
+    def __init__(self, location, properties_location=False):
+        self.location = location
+        self.properties_location = properties_location
+        self.tables = {
+            't': self.table('t', True),
+            'other': self.table('other', False),
+        }
+
+    def table(self, name, paimon):
+        sd = SimpleNamespace(
+            inputFormat='org.apache.paimon.hive.mapred.PaimonInputFormat' if paimon else 'text',
+            outputFormat='org.apache.paimon.hive.mapred.PaimonOutputFormat' if paimon else 'text',
+            location='/wrong/path' if self.properties_location else self.location,
+        )
+        return SimpleNamespace(
+            dbName='db', tableName=name, sd=sd,
+            parameters={'paimon_location': self.location if self.properties_location else '/wrong/path'})
+
+    def get_all_databases(self):
+        return ['db']
+
+    def get_database(self, name):
+        if name != 'db':
+            raise NoSuchObjectException()
+        return SimpleNamespace(parameters={}, description=None)
+
+    def get_all_tables(self, database):
+        return list(self.tables)
+
+    def get_table(self, database, table):
+        if database != 'db' or table not in self.tables:
+            raise NoSuchObjectException()
+        return self.tables[table]
+
+    def get_table_objects_by_name(self, database, names):
+        return [self.get_table(database, name) for name in names]
+
+
+def fake_connection(self):
+    class Connection:
+        def __enter__(connection):
+            return self._test_metastore
+
+        def __exit__(connection, exc_type, exc_value, traceback):
+            return False
+
+    return Connection()
+
+
+@pytest.mark.parametrize('properties_location', [False, True])
+def test_hive_catalog_reads_registered_table(tmp_path, properties_location):
+    warehouse = str(tmp_path / 'warehouse')
+    filesystem = CatalogFactory.create({'warehouse': warehouse})
+    filesystem.create_database('db', False)
+    filesystem.create_table('db.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int32())])), False)
+    source = filesystem.get_table('db.t')
+    writer_builder = source.new_batch_write_builder()
+    writer, committer = writer_builder.new_write(), writer_builder.new_commit()
+    try:
+        writer.write_arrow(pa.table({'id': pa.array([1, 2], type=pa.int32())}))
+        committer.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        committer.close()
+
+    options = {'metastore': 'hive', 'warehouse': str(tmp_path / 'unused'),
+               'uri': 'thrift://localhost:9083'}
+    if properties_location:
+        options['location-in-properties'] = 'true'
+    with patch.object(HiveCatalog, '_metastore', fake_connection):
+        catalog = CatalogFactory.create(options)
+        catalog._test_metastore = FakeMetastore(source.table_path, properties_location)
+        assert catalog.list_databases() == ['db']
+        assert catalog.list_tables('db') == ['t']
+        with pytest.raises(DatabaseNotExistException):
+            catalog.list_tables('missing')
+        table = catalog.get_table('db.t')
+        assert isinstance(table, HiveReadOnlyTable)
+        assert table.table_path == source.table_path
+        assert catalog.get_table_path('db.t') == source.table_path
+        assert catalog.get_table_schema('db.t').fields[0].name == 'id'
+        for native in (False, True):
+            reader_table = table.copy({
+                'read.native.enabled': str(native).lower(),
+                'scan.native-plan.enabled': str(native).lower()})
+            builder = reader_table.new_read_builder()
+            plan = builder.new_scan().plan()
+            if native and native_runtime_available():
+                assert plan.stats().native_planned
+            assert builder.new_read().to_arrow(plan.splits()).to_pydict() == {
+                'id': [1, 2]}
+        with pytest.raises(TableNotExistException):
+            catalog.get_table('db.other')
+        with pytest.raises(TableNotExistException):
+            catalog.get_table('db.missing')
+        with pytest.raises(NotImplementedError, match='read-only'):
+            table.new_batch_write_builder()
+        with pytest.raises(NotImplementedError, match='read-only'):
+            table.copy({'read.batch-size': '1'}).new_batch_write_builder()
+        source.branch_manager().create_branch('dev')
+        branch = catalog.get_table('db.t$branch_dev')
+        assert branch.current_branch() == 'dev'
+        assert branch.schema().fields[0].name == 'id'
+        with pytest.raises(NotImplementedError, match='read-only'):
+            branch.copy({'read.batch-size': '1'}).new_stream_write_builder()
+        with pytest.raises(NotImplementedError, match='read-only'):
+            catalog.create_table('db.new', Schema.from_pyarrow_schema(pa.schema([('v', pa.int32())])), False)
+
+
+def test_hive_catalog_validates_uri():
+    for uri in ('http://localhost:9083', 'thrift://', 'thrift://user:pass@host:9083'):
+        with pytest.raises(ValueError, match='URI'):
+            CatalogFactory.create({'metastore': 'hive', 'warehouse': '/tmp/warehouse', 'uri': uri})
+
+
+def test_hive_catalog_from_context(tmp_path):
+    from pypaimon.catalog.catalog_context import CatalogContext
+    from pypaimon.common.options import Options
+
+    context = CatalogContext.create_from_options(Options({
+        'metastore': 'hive', 'warehouse': str(tmp_path), 'uri': 'thrift://localhost:9083'}))
+    assert isinstance(CatalogFactory.create_from_context(context), HiveCatalog)
+
+
+def test_hive_catalog_uses_thrift_and_fails_over(tmp_path):
+    class Handler:
+        def get_all_databases(self):
+            return ['db']
+
+    server = TSocket.TServerSocket(host='127.0.0.1', port=0)
+    server.listen()
+    port = server.handle.getsockname()[1]
+
+    def serve():
+        client = server.accept()
+        transport = TTransport.TBufferedTransport(client)
+        protocol = TBinaryProtocol.TBinaryProtocol(transport)
+        try:
+            ThriftHiveMetastore.Processor(Handler()).process(protocol, protocol)
+        finally:
+            client.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        catalog = CatalogFactory.create({
+            'metastore': 'hive', 'warehouse': str(tmp_path),
+            'uri': 'thrift://127.0.0.1:1,thrift://127.0.0.1:{}'.format(port)})
+        assert catalog.list_databases() == ['db']
+    finally:
+        thread.join(timeout=2)
+        server.close()

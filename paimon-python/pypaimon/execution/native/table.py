@@ -165,15 +165,16 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
                 or type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO)):
             return None
         return _options_to_native(table.file_io.properties.to_map())
+    from pypaimon.catalog.hive_catalog_loader import HiveCatalogLoader
     from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
-    if _catalog_metastore(loader) != 'filesystem' and type(loader) is not JdbcCatalogLoader:
+    if (_catalog_metastore(loader) != 'filesystem'
+            and type(loader) not in (JdbcCatalogLoader, HiveCatalogLoader)):
         # REST tables must retain catalog snapshot loading and token refresh.
         return None
     context = loader.context()
     if context.options is None:
         return None
-    # JDBC, like filesystem catalogs, uses on-disk snapshots. Its already
-    # resolved table does not need another database connection during planning.
+    # JDBC and Hive use on-disk snapshots after the Python catalog resolves the table.
     return _catalog_context_options(table)
 
 
