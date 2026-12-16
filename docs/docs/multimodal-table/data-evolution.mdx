@@ -546,23 +546,13 @@ re-plan the operation against the latest snapshot.
 
 ### Row diff
 
-Use `row-diff` to refresh a downstream table after appends or column backfills.
-For example, this Flink batch query reads the latest values of rows written in (100, 105].
+Set `incremental-between-scan-mode=row-diff` and `incremental-between=100,105` to
+read each row written in `(100, 105]` once, as it appears in snapshot 105.
+Same-value writes and updates to unprojected columns count. Ordinary compaction
+and deleted rows are excluded. For deleted IDs, use `DataEvolutionChangePlanner.deletedRowIds(start, end)` in Java.
 
-```sql
-SELECT id, annotation FROM items
-/*+ OPTIONS('incremental-between' = '100,105', 'incremental-between-scan-mode' = 'row-diff') */;
-```
-
-Each surviving row appears once, even after multiple updates. A write counts
-even when the value is unchanged or the updated column is not projected.
-Ordinary compaction is skipped. For deletes, Java callers can use
-`new DataEvolutionChangePlanner(table).deletedRowIds(start, end)` to get ranges
-visible only at the start and read their business keys from the starting snapshot.
-
-Use two snapshot IDs or two tags. Planning reads the intervening snapshot deltas
-and requires retained history, an unchanged schema and [stable row IDs](./data-evolution-maintenance#row-id-lifetime).
-Rebuild the downstream baseline after row ID reassignment.
+Specify two snapshot IDs or two tags. Rebuild the baseline if snapshot history
+is incomplete, the schema changes or [row IDs are reassigned](./data-evolution-maintenance#row-id-lifetime).
 
 ### File diff
 
