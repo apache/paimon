@@ -337,12 +337,9 @@ public class DataEvolutionBatchScan implements DataTableScan {
             Preconditions.checkArgument(
                     globalIndexResult == null,
                     "Cannot use an external global-index result for row-diff.");
-            List<Range> changes = batchScan.prepareRowDiff(table);
-            if (pushedRowRangeIndex != null) {
-                changes = Range.and(changes, pushedRowRangeIndex.ranges());
-            }
+            List<Range> changes = batchScan.prepareRowDiff(table, pushedRowRangeIndex);
             if (changes.isEmpty()) {
-                return Collections::emptyList;
+                return batchScan.plan();
             }
             withRowRanges(changes);
             return planEager();

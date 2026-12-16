@@ -64,9 +64,11 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataEvolutionChangePlanner;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -751,6 +753,25 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
             assertThat(rows).hasSize(1);
             assertThat(rows.get(0).getString(1).toString()).isEqualTo("new");
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"1,1", "1,2"})
+    void testRowDiffEndOfScan(String between) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "base"));
+        write(table, row(1, "b", "new"));
+
+        TableScan scan = rowDiff(table, between).newScan();
+        assertThat(scan.plan().splits()).hasSize(between.equals("1,1") ? 0 : 1);
+        assertThatThrownBy(scan::plan).isInstanceOf(EndOfScanException.class);
+
+        TableScan filtered =
+                rowDiff(table, between)
+                        .withRowRanges(Collections.singletonList(new Range(0, 0)))
+                        .newScan();
+        assertThat(filtered.plan().splits()).isEmpty();
+        assertThatThrownBy(filtered::plan).isInstanceOf(EndOfScanException.class);
     }
 
     @Test

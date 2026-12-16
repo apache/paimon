@@ -40,6 +40,7 @@ import org.apache.paimon.table.source.snapshot.StaticFromSnapshotStartingScanner
 import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TagManager;
 
@@ -135,11 +136,15 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         startingScanner = new FullStartingScanner(snapshotReader.snapshotManager(), snapshot);
     }
 
-    @Override
-    protected final TableScan.Plan planWithoutAuth() {
+    private void checkHasNext() {
         if (!hasNext) {
             throw new EndOfScanException();
         }
+    }
+
+    @Override
+    protected final TableScan.Plan planWithoutAuth() {
+        checkHasNext();
         hasNext = false;
 
         Plan preProcessedPlan = preProcessPlan();
@@ -190,7 +195,8 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
     }
 
     /** Resolve both endpoints once, then read the changed ranges from the same end snapshot. */
-    public List<Range> prepareRowDiff(FileStoreTable table) {
+    public List<Range> prepareRowDiff(FileStoreTable table, @Nullable RowRangeIndex selection) {
+        checkHasNext();
         StartingScanner scanner = startingScanner();
         if (scanner instanceof EmptyResultStartingScanner) {
             return Collections.emptyList();
@@ -201,7 +207,14 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         IncrementalDiffStartingScanner diff = (IncrementalDiffStartingScanner) scanner;
         List<Range> changes =
                 new DataEvolutionChangePlanner(table).changedRanges(diff.start(), diff.end());
-        withStartingSnapshot(diff.end());
+        if (selection != null) {
+            changes = Range.and(changes, selection.ranges());
+        }
+        if (changes.isEmpty()) {
+            startingScanner = new EmptyResultStartingScanner(snapshotReader.snapshotManager());
+        } else {
+            withStartingSnapshot(diff.end());
+        }
         return changes;
     }
 
