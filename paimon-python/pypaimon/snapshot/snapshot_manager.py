@@ -397,39 +397,70 @@ class SnapshotManager:
     def later_or_equal_watermark(self, watermark: int) -> Optional[Snapshot]:
         """Find the earliest snapshot whose watermark is >= the given value.
 
-        A snapshot without a watermark (absent, or the Java ``Long.MIN_VALUE``
-        sentinel) takes the ordering position of the nearest earlier snapshot
-        that carries one, matching Java's
+        The catalog's latest snapshot is the upper bound: files that are
+        visible in storage before the catalog publishes them must not be
+        selected. A snapshot without a watermark (absent, or the Java
+        ``Long.MIN_VALUE`` sentinel) takes the ordering position of the
+        nearest earlier snapshot that carries one, matching Java's
         ``SnapshotManager.laterOrEqualWatermark``. Watermarks repeat because a
         commit watermark is the running maximum, so the search keeps going left
         after an exact match.
         """
-        snapshot_ids = self.list_snapshot_ids()
+        latest_snap = self.get_latest_snapshot()
+        if latest_snap is None:
+            return None
+        earliest_snap = self.try_get_earliest_snapshot(latest_snap.id)
+        if earliest_snap is None:
+            return None
+
+        # Fast path: contiguous IDs, no directory listing.
+        first_id = earliest_snap.id
+        result, gap = self._search_watermark(
+            lambda index: self.get_snapshot_by_id(first_id + index),
+            latest_snap.id - first_id + 1,
+            watermark,
+        )
+        if not gap:
+            return result
+
+        # Expiration can leave gaps. List the retained IDs, still capped at
+        # the catalog's latest snapshot.
+        snapshot_ids = [
+            snapshot_id for snapshot_id in self.list_snapshot_ids()
+            if snapshot_id <= latest_snap.id
+        ]
         if not snapshot_ids:
             return None
+        return self._search_watermark(
+            lambda index: self.get_snapshot_by_id(snapshot_ids[index]),
+            len(snapshot_ids),
+            watermark,
+        )[0]
+
+    @staticmethod
+    def _search_watermark(snapshot_at, size, watermark):
+        """Search watermark positions; ``gap`` reports a missing snapshot ID."""
 
         def missing(value):
             return value is None or value == -(1 << 63)
 
-        def snapshot_at(index):
-            return self.get_snapshot_by_id(snapshot_ids[index])
-
-        def watermark_at(index):
-            snapshot = snapshot_at(index)
-            return None if snapshot is None else snapshot.watermark
-
         earliest = 0
-        latest = len(snapshot_ids) - 1
+        latest = size - 1
 
         # Find the first snapshot with a real watermark.
-        earliest_watermark = watermark_at(earliest)
-        while missing(earliest_watermark) and earliest < latest:
+        earliest_watermark = None
+        while earliest <= latest:
+            snapshot = snapshot_at(earliest)
+            if snapshot is None:
+                return None, True
+            earliest_watermark = snapshot.watermark
+            if not missing(earliest_watermark):
+                break
             earliest += 1
-            earliest_watermark = watermark_at(earliest)
         if missing(earliest_watermark):
-            return None
+            return None, False
         if earliest_watermark >= watermark:
-            return snapshot_at(earliest)
+            return snapshot_at(earliest), False
 
         result = None
         while earliest <= latest:
@@ -437,24 +468,30 @@ class SnapshotManager:
             # A snapshot without a watermark takes the position of the nearest
             # earlier snapshot (within the search window) that carries one.
             pos = mid
-            commit_watermark = watermark_at(pos)
+            snapshot = snapshot_at(pos)
+            if snapshot is None:
+                return None, True
+            commit_watermark = snapshot.watermark
             while missing(commit_watermark) and pos > earliest:
                 pos -= 1
-                commit_watermark = watermark_at(pos)
+                snapshot = snapshot_at(pos)
+                if snapshot is None:
+                    return None, True
+                commit_watermark = snapshot.watermark
 
             if missing(commit_watermark):
                 # No snapshot with a watermark in [earliest, mid].
                 earliest = mid + 1
             elif commit_watermark > watermark:
                 latest = pos - 1
-                result = snapshot_at(pos)
+                result = snapshot
             elif commit_watermark < watermark:
                 earliest = mid + 1
             else:
-                result = snapshot_at(pos)
+                result = snapshot
                 latest = pos - 1
 
-        return result
+        return result, False
 
     def get_snapshot_by_id(self, snapshot_id: int) -> Optional[Snapshot]:
         """

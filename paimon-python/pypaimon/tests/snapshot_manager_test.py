@@ -248,6 +248,8 @@ class SnapshotManagerWatermarkTest(unittest.TestCase):
         manager = _build_manager(Mock())
         manager.list_snapshot_ids = Mock(return_value=sorted(snapshots))
         manager.get_snapshot_by_id = lambda snapshot_id: snapshots.get(snapshot_id)
+        manager.get_latest_snapshot = lambda: snapshots[max(snapshots)]
+        manager.try_get_earliest_snapshot = lambda *args: snapshots[min(snapshots)]
         return manager
 
     def test_missing_watermarks_inherit_nearest_earlier_value(self):
@@ -263,6 +265,19 @@ class SnapshotManagerWatermarkTest(unittest.TestCase):
         self.assertEqual(manager.later_or_equal_watermark(20).id, 2)
         self.assertEqual(manager.later_or_equal_watermark(10).id, 1)
         self.assertIsNone(manager.later_or_equal_watermark(25))
+
+    def test_catalog_latest_snapshot_bounds_the_search(self):
+        snap1 = _create_mock_snapshot_with_watermark(1, 10)
+        snap2 = _create_mock_snapshot_with_watermark(2, 20)
+        manager = self._manager({1: snap1, 2: snap2})
+        # The loader has published only snapshot 1; snapshot 2 is already
+        # visible in storage but must not be selected.
+        manager.get_latest_snapshot = lambda: snap1
+        manager.try_get_earliest_snapshot = lambda *args: snap1
+
+        self.assertIsNone(manager.later_or_equal_watermark(15))
+        self.assertEqual(manager.later_or_equal_watermark(5).id, 1)
+        manager.list_snapshot_ids.assert_not_called()
 
     def test_min_value_is_a_missing_watermark(self):
         manager = self._manager({
@@ -287,13 +302,16 @@ class SnapshotManagerWatermarkTest(unittest.TestCase):
     def test_snapshot_id_gaps_are_skipped(self):
         manager = self._manager({
             1: _create_mock_snapshot_with_watermark(1, 10),
-            3: _create_mock_snapshot_with_watermark(3, 20),
-            5: _create_mock_snapshot_with_watermark(5, None),
+            4: _create_mock_snapshot_with_watermark(4, 20),
+            8: _create_mock_snapshot_with_watermark(8, None),
         })
 
-        self.assertEqual(manager.later_or_equal_watermark(15).id, 3)
+        # The contiguous fast path hits the missing IDs 2/3 and must fall
+        # back to the retained ID list.
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 4)
         self.assertEqual(manager.later_or_equal_watermark(0).id, 1)
         self.assertIsNone(manager.later_or_equal_watermark(25))
+        manager.list_snapshot_ids.assert_called()
 
     def test_leading_missing_watermarks_are_skipped(self):
         manager = self._manager({
