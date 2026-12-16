@@ -480,6 +480,8 @@ class NotIn(Tester):
         # Any null literal makes SQL NOT IN unknown for every non-matching row.
         if any(literal is None for literal in literals):
             return val.is_valid() & val.is_null()
+        if not literals:
+            return val.is_valid()
         return (~val.isin(literals)) & val.is_valid()
 
 
