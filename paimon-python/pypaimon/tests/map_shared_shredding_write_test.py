@@ -252,7 +252,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
                 self.assertEqual([1, None], result.column('metrics_a').to_pylist())
 
     def test_reject_default_layout_on_non_map(self):
-        table = self._create_table('parquet', 2, {
+        table = self._create_table('parquet', 2).copy({
             'fields.metrics.map.storage-layout': 'default',
             'fields.id.map.storage-layout': 'default',
         })
@@ -434,7 +434,9 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
     def test_reject_postpone_with_fixed_output_bucket(self):
         from pypaimon.execution.python.write.writer.append_only_data_writer import AppendOnlyDataWriter
 
-        table = self._create_table('parquet', 2, {'bucket': '-2'})
+        table = self._create_table('parquet', 2, {
+            'bucket': '-2', 'fields.metrics.map.storage-layout': 'default',
+        }).copy({'fields.metrics.map.storage-layout': 'shared-shredding'})
         with self.assertRaisesRegex(ValueError, 'postpone bucket'):
             AppendOnlyDataWriter(table, (), 0, 0, table.options)
 

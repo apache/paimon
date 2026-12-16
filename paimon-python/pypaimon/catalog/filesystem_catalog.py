@@ -242,7 +242,7 @@ class FileSystemCatalog(Catalog):
         except TableNotExistException:
             if schema.options and CoreOptions.TYPE.key() in schema.options and schema.options.get(
                     CoreOptions.TYPE.key()) != "table":
-                raise ValueError(f"Table Type: {schema.options.get(CoreOptions.TYPE.key())}")
+                raise NotImplementedError(f"Unknown table type: {schema.options.get(CoreOptions.TYPE.key())}")
             table_path = self.get_table_path(identifier)
             schema_manager = SchemaManager(self.file_io, table_path)
             schema_manager.create_table(schema)

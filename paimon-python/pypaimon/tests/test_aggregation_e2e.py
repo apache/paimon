@@ -232,9 +232,8 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
     def _create_and_expect_unsupported(self, table_name, extra_options,
                                        expected_substring,
                                        error_type=NotImplementedError):
-        table = self._create_pk_table(
-            table_name, extra_options=extra_options
-        )
+        # Exercise the read and write guards even when the catalog validates CREATE.
+        table = self._create_pk_table(table_name).copy(extra_options)
         with self.assertRaises(error_type) as write_error:
             self._write(table, [
                 {'id': 1, 'total': 10, 'max_score': 1, 'label': 'a'},

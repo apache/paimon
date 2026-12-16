@@ -33,10 +33,8 @@ from pypaimon.schema.column_directive_utils import (
 from pypaimon.schema.data_type_casts import can_execute_cast, supports_cast
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
                                         DataType, MapType, MultisetType, RowType,
-                                        VectorType,
-                                        is_array_blob_type, is_blob_file_field,
-                                        is_blob_file_type, is_blob_type,
-                                        is_map_blob_type, reassign_field_id)
+                                        VectorType, is_blob_file_field, is_blob_file_type,
+                                        is_blob_type, reassign_field_id)
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.default_value import validate_default_value
 from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
@@ -469,7 +467,7 @@ def _assert_not_renaming_blob_column(
     for field in new_fields:
         if field.name == field_name and is_blob_file_field(field):
             raise ValueError(
-                f"Cannot rename BLOB, ARRAY<BLOB> or MAP<X, BLOB> column: [{field_name}]"
+                f"Cannot rename BLOB column: [{field_name}]"
             )
 
 
@@ -485,9 +483,6 @@ def _validate_blob_fields(
 
     blob_field_names = {field.name for field in fields if is_blob_file_field(field)}
     scalar_blob_field_names = {field.name for field in fields if is_blob_type(field.type)}
-    array_blob_field_names = {field.name for field in fields if is_array_blob_type(field.type)}
-    map_blob_fields = [field for field in fields if is_map_blob_type(field.type)]
-    map_blob_field_names = {field.name for field in map_blob_fields}
 
     for field in fields:
         if not is_blob_file_type(field.type) and _contains_blob_type(field.type):
@@ -525,33 +520,20 @@ def _validate_blob_fields(
             f"Invalid fields: {sorted(non_scalar_video_fields)}"
         )
 
-    all_inline_fields = descriptor_fields.union(view_fields)
-    non_blob_inline_fields = all_inline_fields.difference(scalar_blob_field_names)
-    if non_blob_inline_fields:
-        nested_inline_fields = sorted(
-            non_blob_inline_fields.intersection(
-                array_blob_field_names.union(map_blob_field_names)
-            )
-        )
-        if nested_inline_fields:
-            raise ValueError(
-                "ARRAY<BLOB> and MAP<X, BLOB> are only supported by '{}'. "
-                "Invalid inline blob fields: {}".format(
-                    CoreOptions.BLOB_FIELD.key(), nested_inline_fields
+    for option, names in ((CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), descriptor_fields),
+                          (CoreOptions.BLOB_VIEW_FIELD.key(), view_fields)):
+        for name in sorted(names):
+            if name not in scalar_blob_field_names:
+                raise ValueError(
+                    f"Field '{name}' in '{option}' must be a BLOB field in table schema. "
+                    f"ARRAY<BLOB> and MAP<X, BLOB> are only supported by '{CoreOptions.BLOB_FIELD.key()}'."
                 )
-            )
-        raise ValueError(
-            "Fields in 'blob-descriptor-field' or 'blob-view-field' must be blob fields "
-            "in schema. Non-BLOB fields: {}".format(sorted(non_blob_inline_fields))
-        )
+            if option == CoreOptions.BLOB_VIEW_FIELD.key() and name in descriptor_fields:
+                raise ValueError(
+                    f"Field '{name}' in '{option}' can not also be in '{CoreOptions.BLOB_DESCRIPTOR_FIELD.key()}'."
+                )
 
-    overlapping_inline_fields = descriptor_fields.intersection(view_fields)
-    if overlapping_inline_fields:
-        raise ValueError(
-            "Fields in 'blob-descriptor-field' and 'blob-view-field' must not overlap. "
-            "Overlapping fields: {}".format(sorted(overlapping_inline_fields))
-        )
-
+    all_inline_fields = descriptor_fields.union(view_fields)
     overlapping_video_fields = video_fields.intersection(all_inline_fields)
     if overlapping_video_fields:
         raise ValueError(
@@ -828,6 +810,10 @@ def _validate_columns_and_keys(schema: Schema):
         if not set(keys) <= set(names):
             raise ValueError(
                 f"Table column {names} should include all {included} {keys}")
+    for field in schema.fields:
+        if (field.name in schema.primary_keys and isinstance(field.type, AtomicType)
+                and field.type.type == 'VARIANT'):
+            raise ValueError(f"The VARIANT type of primary key field '{field.name}' is unsupported.")
 
 
 def _validate_sequence_field_option(value: Optional[str]) -> None:
@@ -1448,6 +1434,6 @@ class SchemaManager:
                 ):
                     # A space keeps an empty field name even at the end of the list.
                     sequence_fields[i] = new_name or " "
-            new_options[sequence_field] = ",".join(sequence_fields)
+            new_options[sequence_field] = ",".join(sequence_fields[:len(parsed_names)])
 
         return new_options

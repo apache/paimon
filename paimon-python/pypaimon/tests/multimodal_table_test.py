@@ -1353,7 +1353,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual("DECIMAL(12, 2)", types_by_name["amount"])
         self.assertEqual("DATE", types_by_name["dt"])
         self.assertEqual("TIMESTAMP(6)", types_by_name["created_at"])
-        self.assertEqual("TIMESTAMP_LTZ(6)", types_by_name["created_ltz"])
+        self.assertEqual("TIMESTAMP(6) WITH LOCAL TIME ZONE", types_by_name["created_ltz"])
         self.assertEqual("ARRAY<STRING>", types_by_name["tags"])
         self.assertEqual("MAP<STRING NOT NULL, INT>", types_by_name["attrs"])
         self.assertEqual("ROW<rank: INT>", types_by_name["meta"])

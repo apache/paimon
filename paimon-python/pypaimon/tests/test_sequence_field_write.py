@@ -217,7 +217,8 @@ def test_dynamic_bucket_sequence_rejected_before_index_creation(
     from pathlib import Path
     from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
 
-    table, _ = make_table({'bucket': '-1', 'sequence.field': sequence}, sequence_type=type_)
+    table, _ = make_table({'bucket': '-1'}, sequence_type=type_)
+    table = table.copy({'sequence.field': sequence})
     builder = (table.new_stream_write_builder() if streaming
                else table.new_batch_write_builder())
     writer_class = StreamTableWrite if streaming else BatchTableWrite

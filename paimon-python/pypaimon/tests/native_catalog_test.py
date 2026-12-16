@@ -156,6 +156,23 @@ def test_filesystem_rejects_partition_only_primary_key(tmp_path):
     assert cat.list_tables('default') == []
 
 
+@pytest.mark.parametrize('options,message', [
+    ({'sequence.field': 'v,,id'}, "Sequence field '' can not be found"),
+    ({'sequence.field': 'v,v'}, 'defined repeatedly'),
+    ({'merge-engine': 'first-row', 'sequence.field': 'v'}, 'FIRST_ROW'),
+    ({'fields.id.map.storage-layout': 'default'}, 'its type is not MAP'),
+])
+def test_filesystem_validates_before_publishing_schema(tmp_path, options, message):
+    cat = CatalogFactory.create({'warehouse': str(tmp_path)})
+    cat.create_database('default', True)
+    schema = Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64()), ('v', pa.int64())]),
+        primary_keys=['id'], options={'bucket': '1', **options})
+    with pytest.raises(ValueError, match=message):
+        cat.create_table('default.t', schema, False)
+    assert cat.list_tables('default') == []
+
+
 def test_filesystem_fast_forward_replaces_cached_snapshot_on_a_retained_table(tmp_path):
     from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
 

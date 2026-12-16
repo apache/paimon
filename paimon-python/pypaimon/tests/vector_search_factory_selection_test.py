@@ -41,7 +41,7 @@ def table(tmp_path, request):
         "scan.native-plan.enabled": "false", "vector-index.search-mode": "full",
     }
     if request.param:
-        options.update({"bucket": "2", "pk-vector.index.columns": "embedding",
+        options.update({"bucket": "2", "deletion-vectors.enabled": "true", "pk-vector.index.columns": "embedding",
                         "fields.embedding.pk-vector.index.type": "ivf-flat"})
     else:
         options.update({"row-tracking.enabled": "true", "data-evolution.enabled": "true"})

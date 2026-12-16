@@ -1455,7 +1455,7 @@ class ReaderBasicTest(unittest.TestCase):
             f"{len(splits_default)} splits with default")
 
     def test_create_table_with_invalid_type(self):
-        """Test create_table raises ValueError when table type is not 'table'."""
+        """An unknown table type is unsupported, as in Java TableType."""
         from pypaimon.common.options.core_options import CoreOptions
 
         pa_schema = pa.schema([
@@ -1469,12 +1469,8 @@ class ReaderBasicTest(unittest.TestCase):
             options={CoreOptions.TYPE.key(): 'view'}  # Invalid type, should be "table"
         )
 
-        # Attempt to create table should raise ValueError
-        with self.assertRaises(ValueError) as context:
+        with self.assertRaisesRegex(NotImplementedError, '(?i)unknown table type: view'):
             self.catalog.create_table('default.test_invalid_type', schema_with_invalid_type, False)
-
-        # Verify the error message contains the expected text
-        self.assertIn("Table Type", str(context.exception))
 
     def test_read_batch_size_config(self):
         from pypaimon.common.options.core_options import CoreOptions

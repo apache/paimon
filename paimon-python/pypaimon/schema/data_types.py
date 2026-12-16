@@ -798,7 +798,7 @@ class PyarrowFieldParser:
             if pa_type.tz is None:
                 type_name = f'TIMESTAMP({precision_mapping[pa_type.unit]})'
             else:
-                type_name = f'TIMESTAMP_LTZ({precision_mapping[pa_type.unit]})'
+                type_name = f'TIMESTAMP({precision_mapping[pa_type.unit]}) WITH LOCAL TIME ZONE'
         elif types.is_date32(pa_type):
             type_name = 'DATE'
         elif types.is_time(pa_type):
