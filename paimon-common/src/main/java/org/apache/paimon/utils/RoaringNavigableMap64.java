@@ -50,7 +50,8 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
 
     private static final int RANGE_LIST_SELECT_SAMPLE_SIZE = 64;
 
-    private static final int MAX_CONSECUTIVE_SHORT_RUNS = 8;
+    // Six run searches covering 4096 hits take roughly 128 select calls.
+    private static final int SHIFT_RUN_SEARCH_BUDGET = 6;
 
     private static final long ROARING_CONTAINER_SPAN = 1L << 16;
 
@@ -290,27 +291,51 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
 
     private void addShiftedRuns(RoaringNavigableMap64 source, long offset, long count, long last) {
         long index = 0;
-        int shortRuns = 0;
+        long batchStart = 0;
+        int searches = 0;
         while (index < count) {
             long start = source.roaring64NavigableMap.select(index);
-            // Sampling can miss sparse regions between dense runs. Iterate one bounded window
-            // directly, then resume at the next run without revisiting the dense prefix.
-            if (shortRuns >= MAX_CONSECUTIVE_SHORT_RUNS) {
+            if (last - start == count - index - 1) {
+                addInclusiveRange(start + offset, last + offset);
+                return;
+            }
+            // Periodic gaps can pass the density sample. Refill the search budget only after
+            // enough hits, so a long prefix cannot hide a fragmented tail.
+            if (index - batchStart >= RANGE_LIST_SELECT_MIN_CARDINALITY) {
+                batchStart = index;
+                searches = 0;
+            }
+            if (searches >= SHIFT_RUN_SEARCH_BUDGET) {
                 long end = source.batchWindowEnd(index, count, start, last);
                 if (end >= start) {
                     RoaringNavigableMap64 window = source.intersectScope(new Range(start, end));
-                    window.roaring64NavigableMap.forEach(
-                            rowId -> roaring64NavigableMap.addLong(rowId + offset));
+                    addShiftedWindow(window, offset, (index - batchStart) / searches);
                     index += window.getLongCardinality();
-                    shortRuns = 0;
+                    batchStart = index;
+                    searches = 0;
                     continue;
                 }
             }
             long endIndex = source.findRangeEndIndex(index, count, start);
             long rangeOffset = endIndex - index;
             addInclusiveRange(start + offset, start + offset + rangeOffset);
-            shortRuns = rangeOffset < RANGE_LIST_SELECT_SAMPLE_SIZE ? shortRuns + 1 : 0;
+            searches++;
             index = endIndex + 1;
+        }
+    }
+
+    private void addShiftedWindow(
+            RoaringNavigableMap64 window, long offset, long averageRunLength) {
+        // For periodic gaps, find runs sequentially but still shift each run in bulk.
+        // For sparse hits, adding individual rows avoids a range operation per hit.
+        if (averageRunLength >= RANGE_LIST_SELECT_SAMPLE_SIZE) {
+            window.visitRangesByIterator(
+                    window.getLongCardinality(),
+                    false,
+                    (start, end) -> addInclusiveRange(start + offset, end + offset));
+        } else {
+            window.roaring64NavigableMap.forEach(
+                    rowId -> roaring64NavigableMap.addLong(rowId + offset));
         }
     }
 

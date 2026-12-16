@@ -77,6 +77,27 @@ public class RoaringNavigableMap64Test {
     }
 
     @ParameterizedTest
+    @CsvSource({"100000,100", "100000,200", "1000000,100", "1000000,513"})
+    void testOrWithOffsetBoundsSelectsForPeriodicGaps(int rows, int period) throws Exception {
+        AtomicInteger selects = new AtomicInteger();
+        Roaring64NavigableMap source = countingSelects(selects);
+        RoaringNavigableMap64 expected = new RoaringNavigableMap64();
+        long offset = Long.MAX_VALUE - rows + 1;
+        for (int row = 0; row < rows; row++) {
+            if (row % period != period - 1) {
+                source.addLong(row);
+                expected.add(row + offset);
+            }
+        }
+
+        // Periodic gaps pass the density sample, but finding every gap with select is expensive.
+        RoaringNavigableMap64 shifted = new RoaringNavigableMap64();
+        shifted.orWithOffset(wrap(source), offset);
+        assertThat(shifted).isEqualTo(expected);
+        assertThat(selects.get()).isLessThan(256);
+    }
+
+    @ParameterizedTest
     @CsvSource({
         "100000,1,100000,16",
         "60000,1,100000,256",
@@ -86,14 +107,7 @@ public class RoaringNavigableMap64Test {
     void testOrWithOffsetBoundsSelectsInSparseRegions(
             int regionSize, int regions, int endExclusive, int selectLimit) throws Exception {
         AtomicInteger selects = new AtomicInteger();
-        Roaring64NavigableMap source =
-                new Roaring64NavigableMap() {
-                    @Override
-                    public long select(long index) {
-                        selects.incrementAndGet();
-                        return super.select(index);
-                    }
-                };
+        Roaring64NavigableMap source = countingSelects(selects);
         RoaringNavigableMap64 expected = new RoaringNavigableMap64();
         long offset = 100_000;
         for (int i = 0; i < regions; i++) {
@@ -849,6 +863,16 @@ public class RoaringNavigableMap64Test {
 
         assertThat(bitmap.tryToRangeList(2, scope)).contains(expected);
         assertThat(bitmap.tryToRangeList(1, scope)).isEmpty();
+    }
+
+    private static Roaring64NavigableMap countingSelects(AtomicInteger selects) {
+        return new Roaring64NavigableMap() {
+            @Override
+            public long select(long index) {
+                selects.incrementAndGet();
+                return super.select(index);
+            }
+        };
     }
 
     private static RoaringNavigableMap64 wrap(Roaring64NavigableMap source) throws Exception {
