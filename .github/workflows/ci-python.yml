@@ -48,6 +48,8 @@ jobs:
       - name: Apply pinned catalog fixes pending the 0.6.0 release
         shell: bash
         run: |
+          # Checkout's temporary Git configuration ends before this container step.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           fixes=(
             0e64e82ac1ac589de0064cbc752fa40c637fb960  # apache/paimon-rust#1673
             5a3508fceaddf70683a1c24c2f712d6243f0c63b  # apache/paimon-rust#1673
