@@ -17,19 +17,23 @@
 
 """Local Episode scans, including indexed video and the regular frame reader."""
 
+import json
 import sys
 from unittest.mock import Mock
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from pypaimon.catalog.catalog_factory import CatalogFactory
+from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
 from pypaimon.multimodal import MultimodalConnection, VideoClipDescriptor, VideoClipError, VideoFrameDescriptor, connect
 from pypaimon.multimodal.lerobot.episode_clips import _spans, append_video_columns, read_episode_spans
 from pypaimon.multimodal.lerobot.episode_scan import _predicate
 from pypaimon.read.split import DataSplit
 from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.schema.schema_change import SchemaChange
 
 
 def frame(n, uri="oss://bucket/robot/shared.video", *, offset=5):
@@ -140,6 +144,72 @@ def test_single_source_default_and_snapshot_after_append(tmp_path):
     assert scan.to_arrow().equals(baseline)
     with pytest.raises(ValueError, match="Multiple LeRobot sources"):
         connection.scan_lerobot_episodes("robot").to_arrow()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot import requires Python 3.10+")
+def test_historical_scan_keeps_original_companions(tmp_path):
+    from pypaimon.tests.lerobot_aggregate_test import source
+
+    conn = connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "a", frames=8))
+    conn.load_from_lerobot("other", source(tmp_path / "b", frames=12))
+    snapshots = conn.create_lerobot_tag("robot", "before")
+    # Both the tag and snapshot IDs exist on the wrong group as well.
+    assert conn.create_lerobot_tag("other", "before") == snapshots
+    columns = ["dataset_id", "length"]
+    original = conn.scan_lerobot_episodes("robot").select(columns).to_arrow()
+    conn.catalog.alter_table("default.robot_frames", [
+        SchemaChange.set_option(f"pypaimon.lerobot.{name}-table", f"default.other_{name}")
+        for name in ("episodes", "datasets")
+    ], False)
+    assert conn.scan_lerobot_episodes("robot").select("length").to_arrow()["length"].to_pylist() == [6, 6]
+    for version in ({"tag_name": "before"}, {"snapshot_ids": snapshots}):
+        scan = conn.scan_lerobot_episodes("robot", **version)
+        assert scan.select(columns).to_arrow().equals(original)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot import requires Python 3.10+")
+def test_full_scan_after_adding_variant_column(tmp_path):
+    from pypaimon.tests.lerobot_aggregate_test import source
+
+    conn = connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "a", video=True), dataset_name="old")
+    second = source(tmp_path / "b", video=True, value=20)
+    path = tmp_path / "b/meta/episodes/chunk-000/file-000.parquet"
+    pq.write_table(pq.read_table(path).append_column("intrinsics/foo", pa.array([48, 82])), path)
+    conn.append_to_lerobot("robot", second, dataset_name="new")
+    for name, nulls in (("old", 2), ("new", 0)):
+        for views in ([], ["camera"]):
+            table = conn.scan_lerobot_episodes("robot", dataset_name=name, video_columns=views).to_arrow()
+            table.validate(full=True)
+            assert table.num_rows == 2
+            assert table["intrinsics"].null_count == nulls
+            assert not table.schema.field("stats").nullable
+
+
+def test_scan_preserves_null_mask_on_required_variant(group, monkeypatch):
+    _, opts, _, _, _, dataset_id = group
+    conn = connect(options=opts)
+    get_table = conn.catalog.get_table
+    mask = TableQueryAuthResult(None, {"stats": json.dumps({"name": "NULL"})})
+
+    def authorized(name):
+        table = get_table(name)
+        if table.identifier.get_full_name() == "default.robot_episodes":
+            table = table.copy({"query-auth.enabled": "true"})
+            table.catalog_environment.table_query_auth = lambda options, identifier: lambda select: mask
+        return table
+
+    monkeypatch.setattr(conn.catalog, "get_table", authorized)
+    for views in ([], ["camera"]):
+        scan = conn.scan_lerobot_episodes("robot", dataset_id=dataset_id, video_columns=views)
+        with scan.select(["stats", "dataset_id"]).to_arrow_batch_reader(batch_size=1) as reader:
+            assert reader.schema.field("stats").nullable
+            assert not reader.schema.field("dataset_id").nullable
+            table = reader.read_all()
+        table.validate(full=True)
+        assert table["stats"].to_pylist() == [None, None]
+        assert table["dataset_id"].to_pylist() == [dataset_id, dataset_id]
 
 
 def test_video_index_matches_regular_read(group, monkeypatch):
@@ -267,9 +337,24 @@ def test_scan_construction_is_lazy():
     catalog.get_table.assert_not_called()
 
 
-def test_single_source_without_managed_links(tmp_path):
-    import json
+@pytest.mark.parametrize("views", [[], ["camera"]])
+def test_full_scan_rejects_duplicate_across_windows(tmp_path, views):
+    conn = connect(options={"warehouse": str(tmp_path / "warehouse")})
+    info = {"features": {"camera": {"dtype": "video"}}}
+    conn.create_table("robot_datasets", data=pa.table({"id": ["only"], "info": [json.dumps(info)]}))
+    keys = list(range(1024))
+    conn.create_table("robot_episodes", data=pa.table({
+        "episode_index": keys + [0], "length": [1] * 1025,
+    }))
+    conn.create_table("robot_frames", data=pa.table({
+        "episode_index": keys, "frame_index": [0] * 1024, "camera": [frame(i).serialize() for i in keys],
+    }))
+    scan = conn.scan_lerobot_episodes("robot", video_columns=views).select("length")
+    with pytest.raises(ValueError, match="Duplicate"):
+        scan.to_arrow()
 
+
+def test_single_source_without_managed_links(tmp_path):
     conn = connect(options={"warehouse": str(tmp_path / "warehouse")})
     cameras = ["observation.images.wrist", "observation.images.top"]
     info = {"features": {name: {"dtype": "video"} for name in cameras}}

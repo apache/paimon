@@ -537,12 +537,16 @@ Each execution reads the selected rows again. The first execution pins the
 three snapshots for the lifetime of the scan. Create a new scan for newer
 data. For a repeatable group read, pass a common `tag_name` created after
 import, or a `snapshot_ids` mapping with IDs for `frames`, `episodes`, and
-`datasets`. Without an explicit version each table resolves independently.
+`datasets`. These reads resolve companion table names from the selected frames
+snapshot. Without an explicit version each table resolves independently.
 
 - Choose one source by `dataset_id`, exact unique `dataset_name`, or
   zero-based `dataset_index` in dataset ID order. A single source needs no selector.
 - Episode indices are local to the source. Omit `episodes` to read all Episodes.
   An empty list returns an empty result. Row order is unspecified.
+  The scan checks `episode_index` for duplicates across batches even when
+  the projection omits it. A streaming reader reports duplicates as it
+  encounters them and missing requested indices at the end of the scan.
 - Skip the projection to keep all original Episode fields. A projection keeps
   exactly the named metadata columns in order. Include identifiers explicitly
   when needed. Use `select([])` for video columns alone.

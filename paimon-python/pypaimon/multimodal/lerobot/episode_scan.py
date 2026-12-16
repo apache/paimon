@@ -30,8 +30,8 @@ from pypaimon.multimodal.lerobot.episode_clips import (
 )
 from pypaimon.multimodal.lerobot.metadata import _companion_identifier, _validate_tag_name
 from pypaimon.read.read_support import _ClosableArrowBatchReader
-from pypaimon.read.read_type import output_schema
 from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 
 class LeRobotEpisodeScan:
@@ -106,7 +106,7 @@ class _EpisodePlan:
             raise ValueError("Episode and video column names overlap. Use select() to exclude conflicting columns.")
         builder = table.new_read_builder()
         if projection is not None:
-            controls = ["episode_index"] if episodes or video_columns else []
+            controls = ["episode_index"]
             if video_columns:
                 controls.append("length")
             builder.with_projection(projection + [key for key in controls if key not in projection])
@@ -118,9 +118,9 @@ class _EpisodePlan:
         if episodes and not self.splits:
             raise ValueError(f"Missing Episode indices: {episodes[:20]}")
         self.read = builder.new_read()
-        # Keep declared field types and nullability, including when there are no rows.
-        self.schema = output_schema(PyarrowFieldParser.from_paimon_schema(self.read.read_type),
-                                    self.read.output_projection)
+        # Keep declared nullability except where query authorization can produce nulls.
+        self.schema = self.read._output_arrow_schema(
+            self.splits, schema=PyarrowFieldParser.from_paimon_schema(self.read.read_type))
         self.output_schema = pa.schema([self.schema.field(name) for name in self.columns] +
                                        [pa.field(name, _CLIP) for name in video_columns])
         if video_columns:
@@ -134,20 +134,29 @@ class _EpisodePlan:
         if not self.splits:
             return
         remaining = set(self.episodes) if self.episodes else None
+        # Episode keys are source-local and usually dense. Retain only a compressed
+        # bitmap between windows on full scans, never the rows or their descriptors.
+        seen = RoaringBitmap64() if remaining is None else None
         with self.read._to_managed_arrow_batch_reader(self.splits, parallelism=1) as reader:
             # Group small metadata batches only when looking up the corresponding frames.
             windows = (_metadata_windows(reader) if self.video_columns else
                        (pa.Table.from_batches([batch]) for batch in reader))
             for metadata in windows:
-                metadata = metadata.cast(self.schema)
-                if self.video_columns or remaining is not None:
-                    keys = metadata["episode_index"].to_pylist()
-                    if any(ep is None or ep < 0 for ep in keys) or len(set(keys)) != len(keys):
-                        raise ValueError("Duplicate or invalid Episode key.")
+                # Rebind the read columns without casting null VARIANT structs
+                # from older files through their non-nullable child fields.
+                metadata = pa.Table.from_arrays(metadata.columns, schema=self.schema)
+                keys = metadata["episode_index"].to_pylist()
+                for key in keys:
+                    if key is None or key < 0:
+                        raise ValueError("Invalid Episode key.")
                     if remaining is not None:
-                        if not remaining.issuperset(keys):
+                        if key not in remaining:
                             raise ValueError("Duplicate or unexpected Episode key.")
-                        remaining.difference_update(keys)
+                        remaining.remove(key)
+                    else:
+                        if key in seen:
+                            raise ValueError("Duplicate Episode key.")
+                        seen.add(key)
                 if self.video_columns:
                     predicate, splits = self.frame_splits(keys)
                     spans = read_episode_spans(self.frames, splits, predicate, self.video_columns)

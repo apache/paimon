@@ -1376,6 +1376,16 @@ def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefi
         return table._copy_with_snapshot(TimeTravelUtil.resolve_snapshot(table))
 
     frames = pin(frames, "frames")
+    if tag_name is not None or snapshot_ids is not None:
+        # Time travel retains current runtime options. Resolve only the companion
+        # links from the stored schema, including their absence in legacy groups.
+        snapshot = TimeTravelUtil.resolve_snapshot(frames)
+        schema = frames.schema_manager.get_schema(snapshot.schema_id)
+        if schema is None:
+            raise ValueError(f"Missing schema {snapshot.schema_id} for LeRobot frames snapshot {snapshot.id}.")
+        frames = frames.copy_without_time_travel({
+            key: schema.options.get(key) for key in _COMPANION_OPTION_KEYS.values()
+        })
     if prefix is None or any(k in frames.table_schema.options for k in _COMPANION_OPTION_KEYS.values()):
         identifiers = _companion_table_identifiers(frames)
     else:
