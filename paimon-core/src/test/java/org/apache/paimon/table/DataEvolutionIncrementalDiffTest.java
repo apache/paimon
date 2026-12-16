@@ -775,6 +775,26 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     @Test
+    void testRowDiffRequiresSnapshotEndpoints() throws Exception {
+        FileStoreTable table = create();
+        assertThatThrownBy(() -> rowDiff(table, "100,105").newScan().plan())
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("snapshot-100");
+    }
+
+    @Test
+    void testNumericRowDiffIgnoresTagConversion() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "base"));
+        write(table, row(1, "b", "new"));
+        FileStoreTable configured =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT.key(), "true"));
+        assertThat(collect(rowDiff(configured, "1,2"))).containsExactly(row(1, "b", "new"));
+    }
+
+    @Test
     void testRowDiffNetChanges() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "base"));

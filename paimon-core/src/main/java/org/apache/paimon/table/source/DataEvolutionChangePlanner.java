@@ -138,16 +138,17 @@ public final class DataEvolutionChangePlanner {
         }
         List<Range> changes = new ArrayList<>();
         List<Long> ids =
-                LongStream.rangeClosed(start.id() + 1, end.id())
-                        .boxed()
-                        .collect(Collectors.toList());
+                LongStream.rangeClosed(start.id(), end.id()).boxed().collect(Collectors.toList());
         // Prefetch one bounded batch at a time. Compare adjacent snapshots in commit order.
         try (CloseableBatchIterator<Pair<Snapshot, List<ManifestEntry>>> deltas =
                 ManifestReadThreadPool.sequentialBatchedExecuteCloseable(
-                        id -> Collections.singletonList(loadDelta(id, end)),
+                        id -> Collections.singletonList(loadDelta(id, start.id())),
                         ids,
                         table.coreOptions().scanManifestParallelism())) {
-            Snapshot previous = start;
+            Snapshot previous = deltas.next().getLeft();
+            if (!previous.equals(start)) {
+                return Optional.empty();
+            }
             while (deltas.hasNext()) {
                 Pair<Snapshot, List<ManifestEntry>> delta = deltas.next();
                 Snapshot next = delta.getLeft();
@@ -155,6 +156,9 @@ public final class DataEvolutionChangePlanner {
                     return Optional.empty();
                 }
                 previous = next;
+            }
+            if (!previous.equals(end)) {
+                return Optional.empty();
             }
         } catch (IOException | RuntimeException e) {
             // Historical manifests and DVs can disappear during expiry or metadata repair.
@@ -237,12 +241,16 @@ public final class DataEvolutionChangePlanner {
         return collectDeletionChanges(before, after, changes);
     }
 
-    private Pair<Snapshot, List<ManifestEntry>> loadDelta(long id, Snapshot end) {
+    private Pair<Snapshot, List<ManifestEntry>> loadDelta(long id, long startId) {
         Snapshot snapshot;
         try {
-            snapshot = id == end.id() ? end : snapshots.tryGetSnapshot(id);
+            // A rollback can reuse a snapshot ID, including a cached intermediate snapshot.
+            snapshot = SnapshotManager.tryFromPath(snapshots.fileIO(), snapshots.snapshotPath(id));
         } catch (FileNotFoundException e) {
             throw new UncheckedIOException(e);
+        }
+        if (id == startId) {
+            return Pair.of(snapshot, Collections.emptyList());
         }
         ManifestFile manifestFile = manifestFileFactory.create();
         List<ManifestEntry> entries = new ArrayList<>();

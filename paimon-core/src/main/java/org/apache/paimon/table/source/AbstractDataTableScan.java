@@ -645,8 +645,7 @@ abstract class AbstractDataTableScan implements DataTableScan {
             checkArgument(
                     options.dataEvolutionEnabled(), "row-diff requires a Data Evolution table.");
             checkArgument(
-                    conf.contains(CoreOptions.INCREMENTAL_BETWEEN)
-                            && !options.incrementalBetweenTagToSnapshot(),
+                    conf.contains(CoreOptions.INCREMENTAL_BETWEEN),
                     "row-diff requires incremental-between with two snapshot IDs or tags.");
         }
 
@@ -663,6 +662,8 @@ abstract class AbstractDataTableScan implements DataTableScan {
 
             if (startTag.isPresent() && endTag.isPresent()) {
                 if (options.incrementalBetweenTagToSnapshot()) {
+                    checkArgument(
+                            !rowDiff, "row-diff does not support converting tags to snapshot IDs.");
                     CoreOptions.IncrementalBetweenScanMode scanMode =
                             options.incrementalBetweenScanMode();
                     return IncrementalDeltaStartingScanner.betweenSnapshotIds(
@@ -693,6 +694,11 @@ abstract class AbstractDataTableScan implements DataTableScan {
                         endId,
                         startId);
 
+                if (rowDiff) {
+                    return IncrementalDiffStartingScanner.betweenSnapshotIds(
+                            startId, endId, snapshotManager);
+                }
+
                 if (snapshotManager.earliestSnapshot() == null) {
                     LOG.warn("There is currently no snapshot. Waiting for snapshot generation.");
                     return new EmptyResultStartingScanner(snapshotManager);
@@ -704,7 +710,7 @@ abstract class AbstractDataTableScan implements DataTableScan {
 
                 CoreOptions.IncrementalBetweenScanMode scanMode =
                         options.incrementalBetweenScanMode();
-                return scanMode == DIFF || rowDiff
+                return scanMode == DIFF
                         ? IncrementalDiffStartingScanner.betweenSnapshotIds(
                                 startId, endId, snapshotManager)
                         : IncrementalDeltaStartingScanner.betweenSnapshotIds(

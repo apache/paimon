@@ -551,7 +551,8 @@ read each row written in `(100, 105]` once, as it appears in snapshot 105.
 Same-value writes and updates to unprojected columns count. Ordinary compaction
 and deleted rows are excluded. For deleted IDs, use `DataEvolutionChangePlanner.deletedRowIds(start, end)` in Java.
 
-Specify two snapshot IDs or two tags. Rebuild the baseline if snapshot history
+Specify two snapshot IDs or two tags. After a rollback, rebuild the baseline before reusing a numeric cursor.
+Also rebuild it if snapshot history
 is incomplete, the schema changes or [row IDs are reassigned](./data-evolution-maintenance#row-id-lifetime).
 
 ### File diff

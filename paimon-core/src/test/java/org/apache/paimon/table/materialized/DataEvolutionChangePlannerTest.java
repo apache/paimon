@@ -126,7 +126,7 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
                 FileStoreTableFactory.create(io, source.location())
                         .copy(
                                 Collections.singletonMap(
-                                        CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "2"));
+                                        CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "3"));
         assertThat(plan(observed, start, end)).hasValue(Collections.singletonList(new Range(1, 2)));
     }
 
@@ -246,6 +246,26 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         List<Split> changes = rowDiffSplits(source, initial, compacted);
         assertThat(changes).hasSize(1);
         assertThat(((IndexedSplit) changes.get(0)).rowRanges()).containsExactly(new Range(0, 0));
+    }
+
+    @Test
+    public void testRejectsReusedSnapshotIdAfterRollback() throws Exception {
+        FileStoreTable source = createUnpartitionedSource();
+        Snapshot start = append(source, GenericRow.of(10, 100));
+        Snapshot old = append(source, GenericRow.of(11, 110));
+        source.rollbackTo(start.id());
+        Snapshot replacement = append(source, GenericRow.of(12, 120));
+        Snapshot end = append(source, GenericRow.of(13, 130));
+        assertThat(replacement.id()).isEqualTo(old.id());
+
+        DataEvolutionChangePlanner planner = new DataEvolutionChangePlanner(source);
+        assertThatThrownBy(() -> planner.changedRanges(old, end))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> planner.deletedRowIds(old, end))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> planner.changedRanges(start, old))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(planner.changedRanges(replacement, end)).containsExactly(new Range(2, 2));
     }
 
     @Test
