@@ -10,7 +10,7 @@ This PyPi package contains the Python APIs for using Paimon.
 
 Pypaimon requires Python 3.6+.
 
-On Python 3.10+, `pip install pypaimon` also installs `pypaimon-rust>=0.5.0`.
+On Python 3.10+, `pip install pypaimon` also installs `pypaimon-rust>=0.6.0`.
 Native split planning, reads, writes, updates and commits are enabled by default
 for supported operations. Older Python versions and unsupported operations use
 Python execution. To select Python execution explicitly, set
@@ -19,17 +19,17 @@ Python execution. To select Python execution explicitly, set
 
 # Catalog and table execution
 
-Filesystem and REST catalogs use Rust by default when the installed
-`pypaimon-rust` provides the catalog bindings. Reuse the catalog across calls
+Filesystem and REST catalogs use Rust by default with `pypaimon-rust` 0.6.0
+or newer. Reuse the catalog across calls
 to `get_table` to share its FileIO caches, including Parquet metadata.
 A loaded table keeps its schema and read options. New reads can see new
 snapshots unless the read was pinned to a particular snapshot. Pickled
 tables rebuild native resources in the receiving process.
 
 Set `catalog.native.enabled` to `false` in `CatalogFactory.create` to use the
-Python catalog. The table execution options above are independent. Older
-wheels, custom Python clients and operations without a Rust implementation
-continue to use the Python paths. A failed native mutation is never replayed
+Python catalog. The table execution options above are independent. Custom
+Python clients and operations without a Rust implementation continue to
+use the Python paths. A failed native mutation is never replayed
 through another client.
 
 # Build
@@ -487,7 +487,7 @@ not installed, commits use Python. The current native route supports main-branch
 tables using filesystem/JDBC catalogs or `FileStoreTable.from_path()` with
 standard FileIO. Truncate, REST/catalog-managed publication, custom
 FileIO/environments, commit callbacks, and snapshot properties use Python.
-With Native 0.5.0, Data Evolution commits containing retained row-ID files use
+Data Evolution commits containing retained row-ID files use
 Python publication to validate written field IDs against the schema of each
 snapshot attempt. Native write and update preparation remain available.
 Compact increments remain unsupported by both committers.

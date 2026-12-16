@@ -417,8 +417,8 @@ def _load_native_table(table, identifier, options, *, use_catalog, catalog=None)
         rt = _with_native_resolved_schema(table, _retain_filesystem_table(table, catalog))
     elif not use_catalog:
         from pypaimon_rust.datafusion import Table
-        # A standalone FileIO has no catalog hook for invalidating files replaced
-        # by a filesystem fast-forward. Keep its block cache process-local.
+        # A standalone FileIO cannot see a filesystem catalog's fast-forward.
+        # Keep its cache local to this handle when metadata paths are reused.
         if _catalog_metastore(table.catalog_environment.catalog_loader) == 'filesystem':
             options.pop('local-cache.dir', None)
         resolved = _resolved_schema_json(table)
