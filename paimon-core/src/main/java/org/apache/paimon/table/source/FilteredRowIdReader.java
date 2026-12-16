@@ -20,6 +20,7 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
@@ -448,6 +449,14 @@ class FilteredRowIdReader {
 
     RoaringNavigableMap64 matchingRowIds(
             RoaringNavigableMap64 rows, @Nullable List<Split> candidateSplits) {
+        return matchingRowIds(rows, candidateSplits, null);
+    }
+
+    @VisibleForTesting
+    RoaringNavigableMap64 matchingRowIds(
+            RoaringNavigableMap64 rows,
+            @Nullable List<Split> candidateSplits,
+            @Nullable ExecutorService executorOverride) {
         RoaringNavigableMap64 matching = new RoaringNavigableMap64();
         if (rows.isEmpty()) {
             return matching;
@@ -482,8 +491,12 @@ class FilteredRowIdReader {
             }
             return matching;
         }
+        ExecutorService executor =
+                executorOverride != null
+                        ? executorOverride
+                        : GlobalIndexReadThreadPool.getExecutorService(workerCount - 1);
         return matchingRowIdsConcurrently(
-                filteredReadBuilder, candidateSplits, rowIdIndex, rows, parallelism, workerCount);
+                filteredReadBuilder, candidateSplits, rowIdIndex, rows, workerCount, executor);
     }
 
     private RoaringNavigableMap64 matchingRowIdsConcurrently(
@@ -491,19 +504,24 @@ class FilteredRowIdReader {
             List<Split> candidateSplits,
             int rowIdIndex,
             RoaringNavigableMap64 rows,
-            int parallelism,
-            int workerCount) {
-        ExecutorService executor = GlobalIndexReadThreadPool.getExecutorService(parallelism);
+            int workerCount,
+            ExecutorService executor) {
         AtomicInteger nextSplit = new AtomicInteger(0);
         AtomicBoolean failed = new AtomicBoolean(false);
         ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
 
-        List<Future<RoaringNavigableMap64>> futures = new ArrayList<>(workerCount - 1);
+        int backgroundWorkers = workerCount - 1;
+        List<AtomicBoolean> startedFlags = new ArrayList<>(backgroundWorkers);
+        List<Future<RoaringNavigableMap64>> futures = new ArrayList<>(backgroundWorkers);
         try {
-            for (int i = 0; i < workerCount - 1; i++) {
-                futures.add(
+            for (int i = 0; i < backgroundWorkers; i++) {
+                AtomicBoolean started = new AtomicBoolean(false);
+                Future<RoaringNavigableMap64> future =
                         executor.submit(
                                 () -> {
+                                    if (!started.compareAndSet(false, true)) {
+                                        return new RoaringNavigableMap64();
+                                    }
                                     Thread currentThread = Thread.currentThread();
                                     ClassLoader previous = currentThread.getContextClassLoader();
                                     currentThread.setContextClassLoader(contextClassLoader);
@@ -518,7 +536,9 @@ class FilteredRowIdReader {
                                     } finally {
                                         currentThread.setContextClassLoader(previous);
                                     }
-                                }));
+                                });
+                startedFlags.add(started);
+                futures.add(future);
             }
 
             RoaringNavigableMap64 matching =
@@ -530,14 +550,20 @@ class FilteredRowIdReader {
                             rowIdIndex,
                             rows);
 
-            for (Future<RoaringNavigableMap64> future : futures) {
+            for (int i = 0; i < futures.size(); i++) {
+                Future<RoaringNavigableMap64> future = futures.get(i);
+                if (!future.isDone() && startedFlags.get(i).compareAndSet(false, true)) {
+                    future.cancel(false);
+                    continue;
+                }
                 matching.or(awaitFuture(future));
             }
             return matching;
         } catch (Throwable t) {
             failed.set(true);
-            for (Future<RoaringNavigableMap64> future : futures) {
-                future.cancel(true);
+            for (int i = 0; i < futures.size(); i++) {
+                startedFlags.get(i).set(true);
+                futures.get(i).cancel(true);
             }
             rethrow(t);
             throw new AssertionError("Unreachable");
