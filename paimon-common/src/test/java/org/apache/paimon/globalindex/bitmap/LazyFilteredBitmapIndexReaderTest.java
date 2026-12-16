@@ -37,6 +37,7 @@ import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.UnionGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
+import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
@@ -47,6 +48,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.utils.IOFunction;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -66,6 +68,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -74,6 +77,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /** Tests for {@link LazyFilteredBitmapReader}. */
 public class LazyFilteredBitmapIndexReaderTest {
@@ -717,6 +722,66 @@ public class LazyFilteredBitmapIndexReaderTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testOverBudgetRangeDoesNotRecheckFileBounds(boolean withOtherIndex) throws Exception {
+        GlobalIndexIOMeta first = writeData(Collections.singletonList(Pair.of(str("B"), 0L)));
+        GlobalIndexIOMeta second = writeData(Collections.singletonList(Pair.of(str("C"), 1L)));
+        AtomicInteger decodes = new AtomicInteger();
+        KeySerializer serializer =
+                new KeySerializer.StringSerializer() {
+                    @Override
+                    public Object deserialize(MemorySlice data) {
+                        decodes.incrementAndGet();
+                        return super.deserialize(data);
+                    }
+                };
+        CountingGlobalIndexFileReader counting = new CountingGlobalIndexFileReader();
+        GlobalIndexReader bitmap =
+                new LazyFilteredBitmapReader(
+                        counting,
+                        Arrays.asList(first, second),
+                        serializer,
+                        first.fileSize(),
+                        2,
+                        newDirectExecutorService(),
+                        null);
+        RowType rowType = RowType.of(dataField);
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        List<GlobalIndexReader> readers = new ArrayList<>();
+        readers.add(bitmap);
+        if (withOtherIndex) {
+            // An independent index can still provide a partial result for the lower bound.
+            FieldRef field = new FieldRef(0, dataField.name(), dataType);
+            GlobalIndexReader other = mock(GlobalIndexReader.class);
+            when(other.visitRange(field, str("A"), str("D"), false, false))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+            when(other.visitGreaterThan(field, str("A")))
+                    .thenReturn(
+                            CompletableFuture.completedFuture(
+                                    Optional.of(GlobalIndexResult.fromRange(new Range(0, 1)))));
+            when(other.visitLessThan(field, str("D")))
+                    .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+            readers.add(other);
+        }
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(rowType, ignored -> readers)) {
+            Predicate range =
+                    PredicateBuilder.and(
+                            builder.greaterThan(0, str("A")), builder.lessThan(0, str("D")));
+            Optional<GlobalIndexEvaluator.Evaluation> result =
+                    evaluator.evaluateWithContributingFields(range);
+            if (withOtherIndex) {
+                assertRows(result.map(GlobalIndexEvaluator.Evaluation::result), 0L, 1L);
+                assertThat(result.get().allPredicatesEvaluated()).isFalse();
+            } else {
+                assertThat(result).isEmpty();
+            }
+            assertThat(counting.openCount()).isZero();
+            assertThat(decodes.get()).as("min and max of each file").isLessThanOrEqualTo(4);
+        }
+    }
+
     @Test
     void testRangeAcrossOffsetReadersRequiresEveryResult() throws Exception {
         GlobalIndexIOMeta first = writeData(Collections.singletonList(Pair.of(str("B"), 0L)));
@@ -728,9 +793,10 @@ public class LazyFilteredBitmapIndexReaderTest {
                 org.apache.paimon.options.MemorySize.ofBytes(
                         Math.max(first.fileSize(), second.fileSize())));
         BitmapGlobalIndexer indexer = new BitmapGlobalIndexer(dataField, options);
+        AtomicInteger reads = new AtomicInteger();
         GlobalIndexReader left =
                 indexer.createReader(
-                        fileReader,
+                        countingReader(reads),
                         Collections.singletonList(first),
                         1,
                         null,
@@ -742,11 +808,23 @@ public class LazyFilteredBitmapIndexReaderTest {
                         2,
                         null,
                         newDirectExecutorService());
-        try (GlobalIndexReader union =
+        GlobalIndexReader rightGroup =
                 new UnionGlobalIndexReader(
-                        Arrays.asList(
-                                new OffsetGlobalIndexReader(left, 10, 10),
-                                new OffsetGlobalIndexReader(right, 20, 21)))) {
+                        Collections.singletonList(new OffsetGlobalIndexReader(right, 20, 21)));
+        GlobalIndexReader union =
+                new UnionGlobalIndexReader(
+                        Arrays.asList(new OffsetGlobalIndexReader(left, 10, 10), rightGroup));
+        RowType rowType = RowType.of(dataField);
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(rowType, ignored -> Collections.singletonList(union))) {
+            Predicate range =
+                    PredicateBuilder.and(
+                            builder.greaterThan(0, str("A")), builder.lessOrEqual(0, str("C")));
+            assertThat(evaluator.evaluate(range)).isEmpty();
+            // The nested reader declines both bounds, so the left shard need not be read.
+            assertThat(reads.get()).isZero();
+
             assertRows(
                     union.visitRange(fieldRef, str("A"), str("C"), false, false).join(), 10L, 20L);
             // Including C exceeds the second reader's budget. Returning only row 10 would lose

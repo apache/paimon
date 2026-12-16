@@ -344,9 +344,11 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
         return scanDictionary(
                 key -> {
                     int lower = comparator.compare(key, from);
+                    if (lower < 0 || (lower == 0 && !fromInclusive)) {
+                        return false;
+                    }
                     int upper = comparator.compare(key, to);
-                    return (lower > 0 || (fromInclusive && lower == 0))
-                            && (upper < 0 || (toInclusive && upper == 0));
+                    return upper < 0 || (toInclusive && upper == 0);
                 },
                 from,
                 to);

@@ -22,6 +22,7 @@ import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
+import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader;
 import org.apache.paimon.globalindex.SortedFileGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.predicate.FieldRef;
@@ -43,7 +44,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
 
 /** Reader for bitmap global index files. */
-public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<BitmapIndexReader> {
+public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<BitmapIndexReader>
+        implements RangePlanningGlobalIndexReader {
 
     private final GlobalIndexFileReader fileReader;
     private final KeySerializer keySerializer;
@@ -163,14 +165,20 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
     }
 
     @Override
-    public CompletableFuture<Optional<GlobalIndexResult>> visitRange(
+    public Optional<RangeScan> planRange(
             FieldRef fieldRef, Object from, Object to, boolean fromInclusive, boolean toInclusive) {
-        return visitRange(
-                from,
-                to,
-                fromInclusive,
-                toInclusive,
-                reader -> reader.visitRange(from, to, fromInclusive, toInclusive));
+        // Either bound alone selects a superset of these files, so neither can fit if the
+        // combined range exceeds the scan budget.
+        Optional<List<GlobalIndexIOMeta>> selected =
+                selectRangeFiles(from, to, fromInclusive, toInclusive);
+        if (!selected.isPresent()) {
+            return Optional.empty();
+        }
+        return Optional.of(
+                () ->
+                        visitSelectedFiles(
+                                selected,
+                                reader -> reader.visitRange(from, to, fromInclusive, toInclusive)));
     }
 
     @Override

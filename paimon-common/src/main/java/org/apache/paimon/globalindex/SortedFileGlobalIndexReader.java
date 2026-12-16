@@ -222,14 +222,18 @@ public abstract class SortedFileGlobalIndexReader<R extends Closeable>
     }
 
     /** Apply both bounds before checking the scan budget and opening readers. */
+    protected Optional<List<GlobalIndexIOMeta>> selectRangeFiles(
+            Object from, Object to, boolean fromInclusive, boolean toInclusive) {
+        return fileSelector.selectRange(from, to, fromInclusive, toInclusive);
+    }
+
     protected CompletableFuture<Optional<GlobalIndexResult>> visitRange(
             Object from,
             Object to,
             boolean fromInclusive,
             boolean toInclusive,
             Function<R, Optional<GlobalIndexResult>> visitor) {
-        return visitParallel(
-                () -> fileSelector.selectRange(from, to, fromInclusive, toInclusive), visitor);
+        return visitSelectedFiles(selectRangeFiles(from, to, fromInclusive, toInclusive), visitor);
     }
 
     @Override

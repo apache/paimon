@@ -37,7 +37,8 @@ import java.util.function.LongConsumer;
  * A {@link GlobalIndexReader} that combines results from multiple readers by performing a union
  * (OR) operation on their results.
  */
-public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
+public class UnionGlobalIndexReader
+        implements ContainsRefiningGlobalIndexReader, RangePlanningGlobalIndexReader {
 
     private final List<GlobalIndexReader> readers;
     private final LongConsumer durationConsumer;
@@ -188,10 +189,24 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
     }
 
     @Override
-    public CompletableFuture<Optional<GlobalIndexResult>> visitRange(
+    public Optional<RangeScan> planRange(
             FieldRef fieldRef, Object from, Object to, boolean fromInclusive, boolean toInclusive) {
-        return unionAsync(
-                reader -> reader.visitRange(fieldRef, from, to, fromInclusive, toInclusive));
+        long start = durationConsumer == null ? 0L : System.nanoTime();
+        List<RangeScan> scans = new ArrayList<>(readers.size());
+        for (GlobalIndexReader reader : readers) {
+            Optional<RangeScan> scan =
+                    RangePlanningGlobalIndexReader.planRange(
+                            reader, fieldRef, from, to, fromInclusive, toInclusive);
+            // A union needs every shard. Do not start any scans until all shards agree.
+            if (!scan.isPresent()) {
+                if (durationConsumer != null) {
+                    durationConsumer.accept(System.nanoTime() - start);
+                }
+                return Optional.empty();
+            }
+            scans.add(scan.get());
+        }
+        return Optional.of(() -> unionAsync(scans, RangeScan::execute, start));
     }
 
     @Override
@@ -245,11 +260,17 @@ public class UnionGlobalIndexReader implements ContainsRefiningGlobalIndexReader
 
     private CompletableFuture<Optional<GlobalIndexResult>> unionAsync(
             Function<GlobalIndexReader, CompletableFuture<Optional<GlobalIndexResult>>> visitor) {
-        long start = durationConsumer == null ? 0L : System.nanoTime();
+        return unionAsync(readers, visitor, durationConsumer == null ? 0L : System.nanoTime());
+    }
+
+    private <T> CompletableFuture<Optional<GlobalIndexResult>> unionAsync(
+            List<T> inputs,
+            Function<T, CompletableFuture<Optional<GlobalIndexResult>>> visitor,
+            long start) {
         List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
-                new ArrayList<>(readers.size());
-        for (GlobalIndexReader reader : readers) {
-            futures.add(visitor.apply(reader));
+                new ArrayList<>(inputs.size());
+        for (T input : inputs) {
+            futures.add(visitor.apply(input));
         }
         CompletableFuture<Optional<GlobalIndexResult>> result =
                 CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
