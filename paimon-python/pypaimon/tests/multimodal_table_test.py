@@ -2257,12 +2257,59 @@ class MultimodalTableTest(unittest.TestCase):
             schema=_schema({"meta.x": pa.int32(), "meta": pa.struct([("x__0", pa.int32())])}),
             options=_PARQUET_OPTIONS,
         )
-        # The second literal "meta.x" gets the alias "meta.x__0" when a nested
-        # path is present. Removing it would break the final selection by name.
+        # The nested selector matches the scan alias of the second literal "meta.x".
         columns = ["meta.x", "meta.x", "meta.x__0"]
         empty = docs.take_batch([], columns=columns)
         self.assertEqual(0, empty.num_rows)
         self.assertEqual(columns, empty.column_names)
+
+    def test_take_batch_preserves_nested_row_values_with_colliding_names(self):
+        # Reading ROW children on data evolution tables requires the native reader.
+        pytest.importorskip("pypaimon_rust")
+        docs = self.conn.create_table(
+            "docs",
+            schema=_schema({
+                "meta.x": pa.int32(),
+                "meta": pa.struct([("x__0", pa.int32())]),
+                "_ROW": pa.struct([("ID", pa.int32())]),
+            }),
+            data=[
+                {"meta.x": 17, "meta": {"x__0": 37}, "_ROW": {"ID": 47}},
+                {"meta.x": 18, "meta": {"x__0": 38}, "_ROW": {"ID": 48}},
+            ],
+            options=_PARQUET_OPTIONS,
+        ).copy({"read.native.enabled": "true"})
+        row_ids = [1, 0, 1]
+        for columns, expected in (
+            (["meta.x", "meta.x", "meta.x__0"], [[18, 17, 18], [18, 17, 18], [38, 37, 38]]),
+            (["meta.x__0", "meta.x__0"], [[38, 37, 38], [38, 37, 38]]),
+            (["_ROW.ID", "_ROW_ID"], [[48, 47, 48], row_ids]),
+        ):
+            with self.subTest(columns=columns):
+                batch = docs.take_batch(row_ids, columns=columns)
+                self.assertEqual(columns, batch.column_names)
+                self.assertEqual(expected, [column.to_pylist() for column in batch.columns])
+
+    def test_take_batch_preserves_map_keys_and_repeated_row_ids(self):
+        docs = self.conn.create_table(
+            "docs",
+            schema=_schema({"tags": pa.map_(pa.string(), pa.int32())}),
+            data=[{"tags": [("k", 7)]}, {"tags": [("other", 8)]}],
+            options=_PARQUET_OPTIONS,
+        )
+        columns = ["tags['k']", "_ROW_ID", "tags['k']", "_ROW_ID"]
+        row_ids = [1, 0, 1]
+        batch = docs.take_batch(row_ids, columns=columns)
+        self.assertEqual(columns, batch.column_names)
+        values = [None, 7, None]
+        self.assertEqual([values, row_ids, values, row_ids], [column.to_pylist() for column in batch.columns])
+        empty = docs.take_batch([], columns=columns)
+        self.assertEqual(0, empty.num_rows)
+        self.assertEqual(batch.schema, empty.schema)
+
+        # An unknown selector must not pick up the flattened MAP key's alias.
+        with self.assertRaisesRegex(KeyError, "tags_k"):
+            docs.take_batch([0], columns=["tags['k']", "tags_k"])
 
     def test_take_batch_empty_and_missing_rows(self):
         docs = self.conn.create_table(
