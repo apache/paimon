@@ -27,6 +27,8 @@ import org.apache.paimon.flink.sorter.TableSortInfo;
 import org.apache.paimon.flink.sorter.TableSorter;
 import org.apache.paimon.flink.source.FlinkSourceBuilder;
 import org.apache.paimon.options.ConfigOption;
+import org.apache.paimon.options.FallbackKey;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
@@ -115,6 +117,10 @@ public class SortCompactAction extends CompactAction {
         Map<String, String> pinOptions = new HashMap<>();
         for (ConfigOption<?> option : TIME_TRAVEL_OPTIONS) {
             pinOptions.put(option.key(), null);
+            // Legacy spellings such as log.scan would otherwise still select the scan mode.
+            for (FallbackKey fallbackKey : option.fallbackKeys()) {
+                pinOptions.put(fallbackKey.getKey(), null);
+            }
         }
         if (readSnapshot != null) {
             pinOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(readSnapshot.id()));
@@ -198,7 +204,20 @@ public class SortCompactAction extends CompactAction {
             case FROM_SNAPSHOT:
             case FROM_SNAPSHOT_FULL:
             case FROM_TIMESTAMP:
-                Optional<Snapshot> snapshot = TimeTravelUtil.tryTravelToSnapshot(table);
+                // TimeTravelUtil only reads the primary keys, so move legacy spellings such as
+                // log.scan.timestamp-millis to them first.
+                Options options = Options.fromMap(table.options());
+                for (ConfigOption<?> option : TIME_TRAVEL_OPTIONS) {
+                    for (FallbackKey fallbackKey : option.fallbackKeys()) {
+                        String value = options.remove(fallbackKey.getKey());
+                        if (value != null && !options.containsKey(option.key())) {
+                            options.setString(option.key(), value);
+                        }
+                    }
+                }
+                Optional<Snapshot> snapshot =
+                        TimeTravelUtil.tryTravelToSnapshot(
+                                options, table.snapshotManager(), table.tagManager());
                 if (snapshot.isPresent()) {
                     return snapshot.get();
                 }

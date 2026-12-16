@@ -427,8 +427,9 @@ public class SortCompactActionForAppendTableITCase extends ActionITCaseBase {
         Assertions.assertThat(getData(tableName)).hasSize(2 * 10 * 10 + 2 * 2);
     }
 
-    @Test
-    public void testSortCompactAfterColumnReorder() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSortCompactAfterColumnReorder(boolean legacyScanMode) throws Exception {
         catalog.createDatabase(database, true);
         catalog.createTable(
                 identifier(),
@@ -452,7 +453,12 @@ public class SortCompactActionForAppendTableITCase extends ActionITCaseBase {
                 SchemaChange.updateColumnPosition(SchemaChange.Move.first("b")),
                 false);
 
-        createAction("order", "size", Collections.singletonList("a")).run();
+        // log.scan is the legacy spelling of scan.mode.
+        List<String> extraConfigs =
+                legacyScanMode
+                        ? Lists.newArrayList("--table_conf", "log.scan=latest-full")
+                        : new ArrayList<>();
+        createAction("order", "size", Collections.singletonList("a"), extraConfigs).run();
 
         List<String> rows = new ArrayList<>();
         for (InternalRow row : getData(tableName)) {
@@ -463,7 +469,15 @@ public class SortCompactActionForAppendTableITCase extends ActionITCaseBase {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"snapshot-id", "snapshot-full", "tag", "timestamp"})
+    @ValueSource(
+            strings = {
+                "snapshot-id",
+                "snapshot-full",
+                "legacy-snapshot-full",
+                "tag",
+                "timestamp",
+                "legacy-timestamp"
+            })
     public void testTimeTravelToOlderSnapshotFailsInsteadOfLosingData(String selector)
             throws Exception {
         prepareData(10, 1);
@@ -486,8 +500,17 @@ public class SortCompactActionForAppendTableITCase extends ActionITCaseBase {
                                 "scan.mode=from-snapshot-full",
                                 "scan.snapshot-id=" + snapshot.id());
                 break;
+            case "legacy-snapshot-full":
+                timeTravel =
+                        Lists.newArrayList(
+                                "log.scan=from-snapshot-full", "scan.snapshot-id=" + snapshot.id());
+                break;
             case "tag":
                 timeTravel = Lists.newArrayList("scan.tag-name=before-append");
+                break;
+            case "legacy-timestamp":
+                timeTravel =
+                        Lists.newArrayList("log.scan.timestamp-millis=" + snapshot.timeMillis());
                 break;
             default:
                 timeTravel = Lists.newArrayList("scan.timestamp-millis=" + snapshot.timeMillis());
