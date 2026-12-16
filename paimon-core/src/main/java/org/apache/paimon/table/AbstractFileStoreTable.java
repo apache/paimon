@@ -82,6 +82,7 @@ import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -466,19 +467,22 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         // set dynamic options with default values
         CoreOptions.setDefaultValues(newOptions);
 
-        // copy a new table schema to contain dynamic options
-        TableSchema newTableSchema = tableSchema.copy(newOptions.toMap());
-
         Set<String> mergedDynamicOptionKeys = new HashSet<>(dynamicOptions.keySet());
         if (appliedDynamicOptionKeys != null) {
             mergedDynamicOptionKeys.addAll(appliedDynamicOptionKeys);
         }
 
-        if (tryTimeTravel) {
-            // see if merged options contain time travel option
-            newTableSchema =
-                    tryTimeTravel(newOptions, mergedDynamicOptionKeys).orElse(newTableSchema);
-        }
+        Optional<TableSchema> historical =
+                tryTimeTravel ? tryTimeTravel(newOptions) : Optional.empty();
+        TableSchema newTableSchema =
+                copySchemaWithOptions(
+                        historical.orElse(tableSchema),
+                        historical.isPresent()
+                                ? excludeCurrentSchemaFieldOptions(
+                                        historical.get(), newOptions, mergedDynamicOptionKeys)
+                                : newOptions.toMap(),
+                        mergedDynamicOptionKeys,
+                        dynamicOptions);
 
         if (new CoreOptions(tableSchema.options())
                         .toConfiguration()
@@ -504,8 +508,14 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             TableSchema latestSchema = optionalLatestSchema.get();
             Map<String, String> mergedOptions = new HashMap<>(latestSchema.options());
             mergedOptions.putAll(tableSchema.options());
-            TableSchema newTableSchema = latestSchema.copy(mergedOptions);
-            return copy(newTableSchema);
+            return copy(
+                    copySchemaWithOptions(
+                            latestSchema,
+                            mergedOptions,
+                            appliedDynamicOptionKeys == null
+                                    ? Collections.emptySet()
+                                    : appliedDynamicOptionKeys,
+                            Collections.emptyMap()));
         } else {
             return this;
         }
@@ -677,7 +687,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         return snapshotExpire;
     }
 
-    private Optional<TableSchema> tryTimeTravel(Options options, Set<String> dynamicOptionKeys) {
+    private Optional<TableSchema> tryTimeTravel(Options options) {
         Snapshot snapshot;
         try {
             snapshot =
@@ -689,11 +699,20 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         if (snapshot == null) {
             return Optional.empty();
         }
-        TableSchema historicalSchema = schemaManager().schema(snapshot.schemaId());
-        return Optional.of(
-                historicalSchema.copy(
-                        excludeCurrentSchemaFieldOptions(
-                                historicalSchema, options, dynamicOptionKeys)));
+        return Optional.of(schemaManager().schema(snapshot.schemaId()));
+    }
+
+    protected boolean isDynamicOption(String key) {
+        return appliedDynamicOptionKeys != null && appliedDynamicOptionKeys.contains(key);
+    }
+
+    /** Rebind schema-dependent options before building a store for another schema. */
+    protected TableSchema copySchemaWithOptions(
+            TableSchema target,
+            Map<String, String> options,
+            Set<String> overrides,
+            Map<String, String> dynamicOptions) {
+        return target.copy(options);
     }
 
     /** Prevents current column declarations from overriding a historical schema's field options. */

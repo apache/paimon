@@ -41,11 +41,15 @@ import org.apache.paimon.mergetree.compact.LookupMergeFunction;
 import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
 import org.apache.paimon.mergetree.compact.MergeFunctionWrapper;
 import org.apache.paimon.mergetree.compact.ReducerMergeFunctionWrapper;
+import org.apache.paimon.mergetree.compact.aggregate.AggregateMergeFunction;
+import org.apache.paimon.mergetree.compact.aggregate.AggregateReadType;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.EmptyRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.schema.SchemaEvolutionUtil;
+import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.source.ChainSplit;
@@ -54,6 +58,8 @@ import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.NestedProjectedRow;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.TypeUtils;
 import org.apache.paimon.utils.UserDefinedSeqComparator;
@@ -65,6 +71,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -83,6 +91,9 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
 
     private final CoreOptions options;
     private final TableSchema tableSchema;
+    private final Set<Pair<Integer, String>> knownFieldNames = new HashSet<>();
+    private Iterator<Long> remainingSchemaIds = Collections.emptyIterator();
+    private long highestSchemaId = -1;
     private final RowType keyType;
     private final RowType physicalValueType;
     private final FileIO fileIO;
@@ -131,6 +142,52 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
 
     public MergeSorter mergeSorter() {
         return mergeSorter;
+    }
+
+    /** Only array aggregations need to defer nested projection until after DIFF. */
+    @Nullable
+    public RowType nestedDiffProjection(@Nullable RowType requested) {
+        MergeFunctionFactory<KeyValue> factory = unwrapLookup(mfFactory);
+        if (!(factory instanceof AggregateMergeFunction.Factory)) {
+            return null;
+        }
+        AggregateMergeFunction.Factory aggregate = (AggregateMergeFunction.Factory) factory;
+        RowType output = outerReadType == null ? actualReadType() : outerReadType;
+        if (aggregate.hasNestedProjection(output)
+                || (requested != null && aggregate.hasNestedProjection(requested))) {
+            return requested == null ? output : requested;
+        }
+        return null;
+    }
+
+    /** Keep both sides in the comparison layout without changing the caller's merge reader. */
+    public MergeFileSplitRead forDiff(RowType projection, boolean compareValues) {
+        RowType input = actualReadType();
+        if (physicalValueType.equals(input) && outerReadType == null && readKeyType == null) {
+            return this;
+        }
+
+        // A single side has no values to compare. Resolve the requested projection directly,
+        // since two VARIANT extractions may use the same field IDs for different paths.
+        RowType full =
+                compareValues
+                        ? AggregateReadType.forComparison(physicalValueType, input)
+                        : adjustReadType(projection);
+        MergeFileSplitRead copy =
+                new MergeFileSplitRead(
+                        options,
+                        tableSchema,
+                        keyType,
+                        full,
+                        keyComparator,
+                        mfFactory,
+                        readerFactoryBuilder.copyWithoutProjection().withReadValueType(full));
+        copy.filtersForKeys = filtersForKeys;
+        copy.filtersForAll = filtersForAll;
+        if (ioManager != null) {
+            copy.withIOManager(ioManager);
+        }
+        return copy;
     }
 
     public TableSchema tableSchema() {
@@ -419,18 +476,24 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             @Nullable List<DeletionFile> deletionFiles,
             boolean keepDelete)
             throws IOException {
-        // Sections are read by SortMergeReader, which sorts and merges records by keys.
-        // So we cannot project keys or else the sorting will be incorrect.
+        return finishMergeReader(readFiles(partition, bucket, files, deletionFiles), keepDelete);
+    }
+
+    private RecordReader<KeyValue> readFiles(
+            BinaryRow partition,
+            int bucket,
+            List<DataFileMeta> files,
+            @Nullable List<DeletionFile> deletionFiles)
+            throws IOException {
         DeletionVector.Factory dvFactory = DeletionVector.factory(fileIO, files, deletionFiles);
         KeyValueFileReaderFactory overlappedSectionFactory =
                 readerFactoryBuilder.build(partition, bucket, dvFactory, false, filtersForKeys);
         KeyValueFileReaderFactory nonOverlappedSectionFactory =
                 readerFactoryBuilder.build(partition, bucket, dvFactory, false, filtersForAll);
-        return createMergeReader(
+        return readSections(
                 files,
                 overlappedSectionFactory,
                 nonOverlappedSectionFactory,
-                keepDelete,
                 new ReducerMergeFunctionWrapper(mfFactory.create(actualReadType())));
     }
 
@@ -439,6 +502,21 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             KeyValueFileReaderFactory overlappedSectionFactory,
             KeyValueFileReaderFactory nonOverlappedSectionFactory,
             boolean keepDelete,
+            MergeFunctionWrapper<KeyValue> mergeFuncWrapper)
+            throws IOException {
+        return finishMergeReader(
+                readSections(
+                        files,
+                        overlappedSectionFactory,
+                        nonOverlappedSectionFactory,
+                        mergeFuncWrapper),
+                keepDelete);
+    }
+
+    private RecordReader<KeyValue> readSections(
+            List<DataFileMeta> files,
+            KeyValueFileReaderFactory overlappedSectionFactory,
+            KeyValueFileReaderFactory nonOverlappedSectionFactory,
             MergeFunctionWrapper<KeyValue> mergeFuncWrapper)
             throws IOException {
         List<ReaderSupplier<KeyValue>> sectionReaders = new ArrayList<>();
@@ -455,7 +533,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                                     mergeFuncWrapper,
                                     mergeSorter));
         }
-        return finishMergeReader(ConcatRecordReader.create(sectionReaders), keepDelete);
+        return ConcatRecordReader.create(sectionReaders);
     }
 
     /**
@@ -597,7 +675,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             reader = new DropDeleteReader(reader);
         }
 
-        return projectOuter(projectKey(reader));
+        return projectValues(projectKey(reader), outerReadType);
     }
 
     public RecordReader<KeyValue> createNoMergeReader(
@@ -619,13 +697,13 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             suppliers.add(() -> readerFactory.createRecordReader(file));
         }
 
-        return projectOuter(ConcatRecordReader.create(suppliers));
+        return projectValues(ConcatRecordReader.create(suppliers), outerReadType);
     }
 
     /**
      * Returns the pushed read type if {@link #withReadType(RowType)} was called, else the default
      * read type. This is the value layout the merge, comparator and serializer run on internally;
-     * when a sequence field was appended for merging, {@link #createMergeReader} projects its
+     * when fields were added or expanded for merging, {@link #createMergeReader} projects its
      * output back to {@code outerReadType}, so the emitted rows can be narrower than this type.
      */
     public RowType actualReadType() {
@@ -641,12 +719,62 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         return reader.transform(kv -> kv.replaceKey(projectedRow.replaceRow(kv.key())));
     }
 
-    private RecordReader<KeyValue> projectOuter(RecordReader<KeyValue> reader) {
-        if (outerReadType != null) {
-            ProjectedRow projectedRow = ProjectedRow.from(outerReadType, actualReadType());
-            reader = reader.transform(kv -> kv.replaceValue(projectedRow.replaceRow(kv.value())));
+    /** Projects the merged values after the last comparison. */
+    public RecordReader<KeyValue> projectValues(
+            RecordReader<KeyValue> reader, @Nullable RowType outputType) {
+        if (outputType == null) {
+            return reader;
         }
-        return reader;
+        NestedProjectedRow projection;
+        try {
+            projection =
+                    NestedProjectedRow.create(
+                            actualReadType(), outputType, this::isKnownProjection);
+        } catch (RuntimeException e) {
+            closeAndSuppress(reader, e);
+            throw e;
+        }
+        return projection == null
+                ? reader
+                : reader.transform(kv -> kv.replaceValue(projection.replaceRow(kv.value())));
+    }
+
+    private boolean isKnownProjection(@Nullable DataField source, DataField field) {
+        // DIFF compares rows in the original layout. Only fields added in a later schema
+        // may be null-filled. A missing field in a narrower merge projection is an error.
+        if (source == null && field.id() <= tableSchema.highestFieldId()) {
+            return false;
+        }
+        // DIFF can project a merge reader configured with an older field name.
+        if (knownFieldNames.isEmpty()) {
+            SchemaEvolutionUtil.collectFieldNames(tableSchema.logicalRowType(), knownFieldNames);
+        }
+        Pair<Integer, String> name = Pair.of(field.id(), field.name());
+        if (findFieldName(name)) {
+            return true;
+        }
+
+        // A reused reader may see a projection from a schema created after its last scan.
+        remainingSchemaIds =
+                readerFactoryBuilder.schemaManager().listAllIds().stream()
+                        .filter(id -> id > highestSchemaId && id != tableSchema.id())
+                        .sorted(Comparator.reverseOrder())
+                        .iterator();
+        return findFieldName(name);
+    }
+
+    private boolean findFieldName(Pair<Integer, String> name) {
+        SchemaManager schemas = readerFactoryBuilder.schemaManager();
+        while (!knownFieldNames.contains(name)) {
+            if (!remainingSchemaIds.hasNext()) {
+                return false;
+            }
+            long id = remainingSchemaIds.next();
+            SchemaEvolutionUtil.collectFieldNames(
+                    schemas.schema(id).logicalRowType(), knownFieldNames);
+            highestSchemaId = Math.max(highestSchemaId, id);
+        }
+        return true;
     }
 
     @Nullable

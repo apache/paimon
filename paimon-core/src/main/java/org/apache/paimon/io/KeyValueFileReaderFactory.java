@@ -384,6 +384,10 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
                     options.dataEvolutionNestedFieldEnabled());
         }
 
+        public SchemaManager schemaManager() {
+            return schemaManager;
+        }
+
         public FileIO fileIO() {
             return fileIO;
         }
