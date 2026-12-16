@@ -3315,7 +3315,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             return original_preload(lookup_self, view_structs)
 
         limit = 3
-        read_builder = target_table.new_read_builder()
+        # This test inspects the Python preloader's input, including its size.
+        read_builder = target_table.copy({'read.native.enabled': 'false'}).new_read_builder()
         read_builder.with_limit(limit)
         with mock.patch.object(BlobViewLookup, 'preload', autospec=True,
                                side_effect=capturing_preload):
@@ -5604,7 +5605,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             target_writer.prepare_commit())
         target_writer.close()
 
-        raw_table = target_table.copy({'data-evolution.enabled': 'false'})
+        # Exercise RawFileSplitRead and observe its Python split selection.
+        raw_table = target_table.copy({'data-evolution.enabled': 'false', 'read.native.enabled': 'false'})
         self.assertFalse(raw_table.options.data_evolution_enabled())
 
         read_builder = raw_table.new_read_builder()

@@ -37,7 +37,11 @@ def _native_blob_view_supported(table, read_names) -> bool:
     environment = getattr(table, 'catalog_environment', None)
     loader = getattr(environment, 'catalog_loader', None)
     if loader is not None:
-        return _catalog_metastore(loader) == 'rest'
+        metastore = _catalog_metastore(loader)
+        if metastore == 'filesystem':
+            # Standalone resolved-schema handles lack an upstream catalog.
+            return _table_catalog(table, None) is not None
+        return metastore == 'rest'
     # A catalogless resolved table has no context to resolve views, so native and
     # Python both retain the view struct values. If a catalog context is retained
     # without a loader, Python can resolve through it but Rust from_resolved_schema

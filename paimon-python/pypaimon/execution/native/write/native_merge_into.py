@@ -54,13 +54,16 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
         _validate_scan_mode(source)
         if not _native_blob_view_supported(source, source.field_names):
             return None
-        # Core resolves a full snapshot or PyPaimon's existing timestamp window.
-        # Use the resolved startup mode so companion options that imply a mode
-        # (such as scan.file-creation-time-millis) also fall back to Python.
+        # Validate implied startup modes as well as explicit scan.mode values.
+        incremental_keys = {
+            'incremental-between-timestamp', 'incremental-between',
+            'incremental-between-scan-mode', 'incremental-between-tag-to-snapshot',
+        }
         if (source.options.startup_mode() not in (
                 'default', 'latest', 'latest-full', 'from-snapshot',
-                'from-snapshot-full', 'from-timestamp', 'incremental')
-                or any(str(key).startswith('incremental-') and key != 'incremental-between-timestamp'
+                'from-snapshot-full', 'from-timestamp', 'incremental',
+                'from-file-creation-time', 'from-creation-timestamp')
+                or any(str(key).startswith('incremental-') and key not in incremental_keys
                        for key in source.table_schema.options)):
             return None
         from pypaimon.schema.data_types import PyarrowFieldParser

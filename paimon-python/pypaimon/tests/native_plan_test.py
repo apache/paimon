@@ -524,7 +524,7 @@ class NativePlanTest(unittest.TestCase):
             setattr(scan.table.catalog_environment.catalog_loader.context(), attr, object())
             self.assertTrue(NativeTableScan(scan)._native_plan_supported())
 
-    def test_plan_files_falls_back_for_creation_time_scan(self):
+    def test_native_planning_supports_creation_time_scans(self):
         for key in (CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
                     CoreOptions.SCAN_CREATION_TIME_MILLIS.key()):
             with self.subTest(key=key):
@@ -533,7 +533,7 @@ class NativePlanTest(unittest.TestCase):
                 scan.table.options.options.contains_key.side_effect = (
                     lambda candidate, key=key: candidate == key)
 
-                self.assertIsNone(NativeTableScan(scan).plan_files(False, False))
+                self.assertTrue(NativeTableScan(scan)._native_plan_supported())
 
     def test_plan_native_empty_preserves_snapshot_without_fallback(self):
         for snapshot_id in (None, 7):
@@ -1376,18 +1376,24 @@ class NativePlanTest(unittest.TestCase):
         self.assertNotIn('incremental_range', native.call_args[1])
         fs.scan.assert_not_called()
 
-    def test_incremental_selectors_use_python_planning(self):
+    def test_incremental_event_windows_use_native_planning(self):
         for options in ({'incremental-between': '1,2'},
-                        {'incremental-between-timestamp': '100,200', 'incremental-between-scan-mode': 'changelog'},
-                        {'incremental-to-auto-tag': 'tag2'}):
+                        {'incremental-between': 'a,b', 'incremental-between-tag-to-snapshot': 'true'},
+                        {'incremental-between-timestamp': '100,200', 'incremental-between-scan-mode': 'changelog'}):
             with self.subTest(options=options):
                 fs = Mock(partition_key_predicate=None)
                 scan = _scan(True, fs)
                 scan.table.options.options = Options(options)
-                with patch('pypaimon.execution.native.read.plan.native_plan') as native:
-                    scan.plan()
-                native.assert_not_called()
-                fs.scan.assert_called_once()
+                with patch('pypaimon.execution.native.read.plan.native_plan',
+                           return_value=Plan([], 2)) as native:
+                    self.assertEqual(scan.plan().snapshot_id, 2)
+                native.assert_called_once()
+                fs.scan.assert_not_called()
+
+    def test_auto_tag_is_not_a_native_event_window(self):
+        scan = _scan(True, Mock(partition_key_predicate=None))
+        scan.table.options.options = Options({'incremental-to-auto-tag': 'tag2'})
+        self.assertFalse(NativeTableScan(scan)._native_plan_supported())
 
     def test_native_plan_forwards_explicit_incremental_mode(self):
         table = _scan(True, Mock()).table

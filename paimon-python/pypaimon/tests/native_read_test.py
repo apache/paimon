@@ -961,7 +961,7 @@ def test_native_read_pruning_blob_limit_allows_predicate(layout):
 
 
 @pytest.mark.parametrize('limit', [None, 1])
-def test_native_read_blob_view_keeps_filesystem_fallback(limit):
+def test_native_read_blob_view_requires_bound_filesystem_catalog(limit):
     read = _blob_table_read(limit=limit)
     read.table.options.data_evolution_enabled.return_value = True
     read.table.options.blob_view_fields.return_value = {'payload'}
@@ -971,6 +971,7 @@ def test_native_read_blob_view_keeps_filesystem_fallback(limit):
     split.merged_row_count = Mock(return_value=2)
 
     with patch('pypaimon.execution.native.table._catalog_metastore', return_value='filesystem'), \
+            patch('pypaimon.execution.native.table._table_catalog', return_value=None), \
             patch('pypaimon.execution.native.read.table_read.native_read') as native:
         assert NativeTableRead(read).read_batches(
             [split], pa.schema([('payload', pa.large_binary())])) is None

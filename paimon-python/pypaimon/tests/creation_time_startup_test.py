@@ -31,14 +31,21 @@ SCHEMA = pa.schema([('id', pa.int64()), ('v', pa.string())])
 _CREATION_STEP_MILLIS = 3_600_000
 
 
+@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.native_plan)])
+def native_plan(request):
+    if request.param:
+        pytest.importorskip('pypaimon_rust.datafusion')
+    return request.param
+
+
 @pytest.fixture(params=['append', 'pk'])
-def catalog(tmp_path, request):
+def catalog(tmp_path, request, native_plan):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     options = {
         'write.native.enabled': 'false',
         'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false',
+        'scan.native-plan.enabled': str(native_plan).lower(),
         'source.split.target-size': '1 b',
         'source.split.open-file-cost': '1 b',
     }
@@ -86,7 +93,12 @@ def _set_snapshot_time(catalog, snapshot_id, time_millis):
 def _read(catalog, options):
     table = catalog.get_table('default.t').copy(options)
     builder = table.new_read_builder()
-    plan = builder.new_scan().plan()
+    scan = builder.new_scan()
+    plan = scan.plan()
+    if table.options.native_plan_enabled():
+        assert scan._execution._is_native
+        files = scan._execution.plan_files(False, False)
+        assert files is not None
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 

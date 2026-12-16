@@ -35,6 +35,7 @@ from pypaimon.read import split_serializer
 logger = logging.getLogger(__name__)
 
 _NATIVE_TIME_TRAVEL_OPTIONS = frozenset({
+    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(), CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
     CoreOptions.SCAN_VERSION.key(), CoreOptions.SCAN_SNAPSHOT_ID.key(),
     CoreOptions.SCAN_TAG_NAME.key(), CoreOptions.SCAN_TIMESTAMP.key(),
     CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), CoreOptions.SCAN_WATERMARK.key(),
@@ -279,11 +280,7 @@ class NativeTableScan:
         options = scan.table.options.options
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         unsupported_scan_keys = set(SCAN_KEYS) - _NATIVE_TIME_TRAVEL_OPTIONS
-        # Explicit incremental modes use the Python scanner.
-        unsupported_scan_keys.update((
-            CoreOptions.INCREMENTAL_BETWEEN.key(), CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE.key(),
-            CoreOptions.INCREMENTAL_TO_AUTO_TAG.key(),
-        ))
+        unsupported_scan_keys.add(CoreOptions.INCREMENTAL_TO_AUTO_TAG.key())
         return not any(options.contains_key(k) for k in unsupported_scan_keys)
 
     def _native_global_index_result_supported(self, request: Optional[ScanRequest] = None) -> bool:
