@@ -269,6 +269,36 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
     }
 
     @Test
+    public void testRollbackDrainsOnlyCurrentPrefetchBatch() throws Exception {
+        FileStoreTable source = createUnpartitionedSource();
+        Snapshot start = append(source, GenericRow.of(10, 100));
+        Snapshot old = append(source, GenericRow.of(11, 110));
+        source.rollbackTo(start.id());
+        append(source, GenericRow.of(12, 120));
+        Snapshot prefetched = append(source, GenericRow.of(13, 130));
+        Snapshot end = append(source, GenericRow.of(14, 140));
+
+        Set<String> opened = ConcurrentHashMap.newKeySet();
+        TraceableFileIO io =
+                new TraceableFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        opened.add(path.getName());
+                        return super.newInputStream(path);
+                    }
+                };
+        FileStoreTable observed =
+                FileStoreTableFactory.create(io, source.location())
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "2"));
+        assertThat(plan(observed, old, end)).isEmpty();
+        assertThat(opened)
+                .contains(prefetched.deltaManifestList())
+                .doesNotContain(end.deltaManifestList());
+    }
+
+    @Test
     public void testRequiresFullRefreshWhenIntermediateSnapshotIsMissing() throws Exception {
         FileStoreTable source = createUnpartitionedSource();
         Snapshot initial = append(source, GenericRow.of(10, 100));

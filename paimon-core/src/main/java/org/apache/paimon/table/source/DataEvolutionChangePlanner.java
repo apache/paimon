@@ -43,6 +43,8 @@ import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.ThreadPoolUtils.CloseableBatchIterator;
 
+import org.apache.paimon.shade.guava30.com.google.common.collect.Iterators;
+
 import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
@@ -52,12 +54,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
@@ -137,25 +139,30 @@ public final class DataEvolutionChangePlanner {
             return Optional.empty();
         }
         List<Range> changes = new ArrayList<>();
-        List<Long> ids =
-                LongStream.rangeClosed(start.id(), end.id()).boxed().collect(Collectors.toList());
-        // Prefetch one bounded batch at a time. Compare adjacent snapshots in commit order.
-        try (CloseableBatchIterator<Pair<Snapshot, List<ManifestEntry>>> deltas =
-                ManifestReadThreadPool.sequentialBatchedExecuteCloseable(
-                        id -> Collections.singletonList(loadDelta(id, start.id())),
-                        ids,
-                        table.coreOptions().scanManifestParallelism())) {
-            Snapshot previous = deltas.next().getLeft();
-            if (!previous.equals(start)) {
-                return Optional.empty();
-            }
-            while (deltas.hasNext()) {
-                Pair<Snapshot, List<ManifestEntry>> delta = deltas.next();
-                Snapshot next = delta.getLeft();
-                if (!collectChanges(previous, next, delta.getRight(), dependencies, changes)) {
-                    return Optional.empty();
+        Integer configured = table.coreOptions().scanManifestParallelism();
+        int parallelism =
+                configured == null || configured <= 0
+                        ? Runtime.getRuntime().availableProcessors()
+                        : configured;
+        Iterator<List<Long>> batches =
+                Iterators.partition(
+                        LongStream.rangeClosed(start.id(), end.id()).iterator(), parallelism);
+        try {
+            Snapshot previous = start;
+            while (batches.hasNext()) {
+                for (Pair<Snapshot, List<ManifestEntry>> delta :
+                        loadBatch(batches.next(), start.id(), parallelism)) {
+                    Snapshot next = delta.getLeft();
+                    if (next.id() == start.id()) {
+                        if (!next.equals(start)) {
+                            return Optional.empty();
+                        }
+                    } else if (!collectChanges(
+                            previous, next, delta.getRight(), dependencies, changes)) {
+                        return Optional.empty();
+                    }
+                    previous = next;
                 }
-                previous = next;
             }
             if (!previous.equals(end)) {
                 return Optional.empty();
@@ -239,6 +246,21 @@ public final class DataEvolutionChangePlanner {
         }
 
         return collectDeletionChanges(before, after, changes);
+    }
+
+    private List<Pair<Snapshot, List<ManifestEntry>>> loadBatch(
+            List<Long> ids, long startId, int parallelism) {
+        // Drain this batch before deciding on a full refresh. Closing a partially consumed
+        // iterator interrupts running manifest reads and can turn a normal fallback into an error.
+        List<Pair<Snapshot, List<ManifestEntry>>> batch = new ArrayList<>(ids.size());
+        try (CloseableBatchIterator<Pair<Snapshot, List<ManifestEntry>>> deltas =
+                ManifestReadThreadPool.sequentialBatchedExecuteCloseable(
+                        id -> Collections.singletonList(loadDelta(id, startId)),
+                        ids,
+                        parallelism)) {
+            deltas.forEachRemaining(batch::add);
+        }
+        return batch;
     }
 
     private Pair<Snapshot, List<ManifestEntry>> loadDelta(long id, long startId) {
