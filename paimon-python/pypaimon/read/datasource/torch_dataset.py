@@ -398,6 +398,12 @@ class TorchDataset(Dataset):
             [Range(row_id, row_id) for row_id in set(row_ids)], True)
         splits = self._select_splits(ranges)
 
+        if isinstance(self._row_ids, _RowIdRangeIndex):
+            from pypaimon.read.read_dispatch import try_read_torch_blob_batch
+            rows = try_read_torch_blob_batch(self.table_read, splits, row_ids, self._blob_parallelism)
+            if rows is not None:
+                return rows
+
         read_has_row_id = any(
             field.name == SpecialFields.ROW_ID.name
             for field in self.table_read.read_type

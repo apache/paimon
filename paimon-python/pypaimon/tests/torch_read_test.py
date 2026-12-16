@@ -717,6 +717,98 @@ class TorchReadTest(unittest.TestCase):
 
         print(f"✓ Test passed: Successfully read {len(all_user_ids)} rows with correct data")
 
+    def test_map_demand_reads_requested_blobs_only(self):
+        from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
+        from pypaimon.globalindex.indexed_split import IndexedSplit
+        from pypaimon.read.query_auth_split import QueryAuthSplit
+
+        identifier = 'default.test_map_demand_blobs'
+        schema = Schema(fields=[
+            DataField(0, 'id', AtomicType('INT')), DataField(1, 'image', AtomicType('BLOB'))
+        ], options={'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+                    'file.format': 'parquet', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
+                    'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+        self.catalog.create_table(identifier, schema, False)
+        table = self.catalog.get_table(identifier).copy({"source.split.target-size": "1 b"})
+
+        def append(start):
+            builder = table.new_batch_write_builder()
+            writer, commit = builder.new_write(), builder.new_commit()
+            try:
+                writer.write_arrow(pa.Table.from_pylist(
+                    [{'id': i, 'image': None if i == 2 else bytes([i])} for i in range(start, start + 5)],
+                    schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
+                commit.commit(writer.prepare_commit())
+            finally:
+                writer.close()
+                commit.close()
+
+        append(0)
+        append(5)
+        builder = table.new_read_builder().with_projection(['image', 'id'])
+        read = builder.new_read()
+        splits = builder.new_scan().plan().splits()
+        self.assertEqual(len(splits), 2)
+        expected = read.to_arrow(splits).to_pylist()
+        positions = [6, 2, 1, 6, -1]
+        io = table.file_io
+        with patch('os.cpu_count', return_value=2), \
+                patch.object(io, 'read_blobs_concurrent', wraps=io.read_blobs_concurrent) as fetch:
+            ds = read.to_torch(splits, blob_parallelism=64)
+            self.assertIsNone(ds._data)
+            self.assertEqual([], ds.__getitems__([]))
+            with self.assertRaises(IndexError):
+                ds[len(ds)]
+            fetch.assert_not_called()
+            self.assertEqual([expected[i] for i in positions], ds.__getitems__(positions))
+            self.assertEqual(1, fetch.call_count)
+            self.assertEqual(4, len(fetch.call_args.args[0]))
+            self.assertEqual(64, fetch.call_args.args[1])
+            self.assertEqual(expected[1], ds[1])
+        # Block both sides until they overlap. A sequential reader must fail
+        # the barrier instead of passing on a fast filesystem.
+        from threading import Barrier
+        barrier = Barrier(2, timeout=10)
+        original_arrow = TableRead.to_arrow
+        original_fetch = io.read_blobs_concurrent
+
+        def scalar(reader, *args, **kwargs):
+            self.assertNotIn('image', [field.name for field in reader.read_type])
+            barrier.wait()
+            return original_arrow(reader, *args, **kwargs)
+
+        def images(*args, **kwargs):
+            barrier.wait()
+            return original_fetch(*args, **kwargs)
+
+        with patch.object(TableRead, 'to_arrow', scalar), patch.object(io, 'read_blobs_concurrent', images):
+            self.assertEqual(expected[1], ds[1])
+
+        append(10)
+        self.assertEqual(10, len(ds))
+        self.assertEqual(expected, ds[:])
+        for workers in (None, 1, 4, 128):
+            other = read.to_torch(splits[::-1], blob_parallelism=workers)
+            self.assertEqual(expected[5:] + expected[:5], other[:])
+
+        auth = TableQueryAuthResult(filter=None, column_masking=None)
+        protected = [QueryAuthSplit(s, auth) for s in splits]
+        with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as arrow:
+            alt = read.to_torch(protected, blob_parallelism=64)
+            self.assertEqual(expected[1], alt[1])
+            self.assertIn('image', [field.name for field in arrow.call_args.args[0].read_type])
+        serial = table.copy({'read.parallelism': '1'}).new_read_builder().with_projection(['image', 'id'])
+        with patch('pypaimon.execution.python.read.torch_blob_batch._payloads',
+                   side_effect=AssertionError('explicit serial read')):
+            self.assertEqual(expected[1], serial.new_read().to_torch(splits)[1])
+        descriptors = table.copy({'blob-as-descriptor': 'true'}).new_read_builder().new_read()
+        self.assertEqual(descriptors.to_arrow(splits).to_pylist(),
+                         descriptors.to_torch(splits, blob_parallelism=64)[:])
+
+        restricted = [IndexedSplit(splits[0], [Range(1, 2)])]
+        partial = read.to_torch(restricted)
+        self.assertEqual([expected[i] for i in [2, 1, 2]], partial.__getitems__([1, 0, 1]))
+
     @parameterized.expand([("materialized", False), ("lazy", True)])
     def test_map_blob_parallelism(self, name, lazy):
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
