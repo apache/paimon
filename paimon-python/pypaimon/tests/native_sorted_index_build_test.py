@@ -99,8 +99,7 @@ def _assert_index_source(files, snapshot_id, schema_id):
     for file in files:
         source = DataEvolutionIndexSourceMeta.deserialize(file.global_index_meta.source_meta)
         assert source.scan_snapshot_id == snapshot_id
-        # Version 1 only recorded the snapshot. Version 2 also records the build schema.
-        assert source.source_schema_id in (None, schema_id)
+        assert source.source_schema_id == schema_id
 
 
 def _message_files(messages):

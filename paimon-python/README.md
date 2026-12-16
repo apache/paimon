@@ -10,7 +10,7 @@ This PyPi package contains the Python APIs for using Paimon.
 
 Pypaimon requires Python 3.6+.
 
-On Python 3.10+, `pip install pypaimon` also installs `pypaimon-rust>=0.5.0`.
+On Python 3.10+, `pip install pypaimon` also installs `pypaimon-rust>=0.6.0`.
 Native split planning, reads, writes, updates and commits are enabled by default
 for supported operations. Older Python versions and unsupported operations use
 Python execution. To select Python execution explicitly, set
@@ -472,7 +472,7 @@ not installed, commits use Python. The current native route supports main-branch
 tables using filesystem/JDBC catalogs or `FileStoreTable.from_path()` with
 standard FileIO. Truncate, REST/catalog-managed publication, custom
 FileIO/environments, commit callbacks, and snapshot properties use Python.
-With Native 0.5.0, Data Evolution commits containing retained row-ID files use
+Data Evolution commits containing retained row-ID files use
 Python publication to validate written field IDs against the schema of each
 snapshot attempt. Native write and update preparation remain available.
 Compact increments remain unsupported by both committers.
