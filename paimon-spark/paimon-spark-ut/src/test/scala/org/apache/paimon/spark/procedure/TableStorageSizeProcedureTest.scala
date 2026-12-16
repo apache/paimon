@@ -18,20 +18,22 @@
 
 package org.apache.paimon.spark.procedure
 
-import org.apache.paimon.data.{BinaryRow, GenericRow}
+import org.apache.paimon.data.BinaryRow
 import org.apache.paimon.fs.Path
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.table.{ExpireSnapshotsImpl, FileStoreTable}
 
 import org.apache.spark.sql.Row
 
+import java.io.File
+
 class TableStorageSizeProcedureTest extends PaimonSparkTestBase {
 
-  test("Paimon procedure: empty table has no data or changelog bytes") {
+  test("Paimon procedure: empty table has no bytes or files") {
     withTable("empty_size") {
       spark.sql("CREATE TABLE empty_size (id INT) USING paimon")
       val result = spark.sql("CALL sys.table_storage_size('empty_size')")
-      assert(result.schema.fieldNames.toSeq == Seq("data_size", "changelog_size"))
+      assert(result.schema.fieldNames.toSeq == Seq("storage_size_in_bytes", "file_count"))
       checkAnswer(result, Row(0L, 0L))
     }
   }
@@ -42,11 +44,11 @@ class TableStorageSizeProcedureTest extends PaimonSparkTestBase {
       spark.sql("INSERT INTO parallelism_size VALUES (1)")
       val table = loadTable("parallelism_size")
       val bucket = table.store().pathFactory().bucketPath(BinaryRow.EMPTY_ROW, 0)
-      val dataBytes = bytesWithPrefix(table, bucket, "data-")
-      assert(dataBytes > 0)
+      val (size, count) = physical(table, bucket)
+      assert(size > 0 && count > 0)
       checkAnswer(
         spark.sql("CALL sys.table_storage_size(table => 'parallelism_size', parallelism => 1)"),
-        Row(dataBytes, 0L))
+        Row(size, count))
 
       val error = intercept[Exception] {
         spark
@@ -63,90 +65,45 @@ class TableStorageSizeProcedureTest extends PaimonSparkTestBase {
     }
   }
 
-  test(
-    "Paimon procedure: physical storage includes new orphan files and row sidecars, excludes auxiliary files") {
+  test("Paimon procedure: counts every regular file under the bucket directory except temp files") {
     withTable("physical_size") {
       spark.sql("CREATE TABLE physical_size (id INT) USING paimon")
       spark.sql("INSERT INTO physical_size VALUES (1)")
       val table = loadTable("physical_size")
       val bucket = table.store().pathFactory().bucketPath(BinaryRow.EMPTY_ROW, 0)
-      val dataBytes = bytesWithPrefix(table, bucket, "data-")
-      assert(dataBytes > 0)
+      val (baseSize, baseCount) = physical(table, bucket)
+      assert(baseSize > 0 && baseCount > 0)
+
       val dataName = "data-00000000-0000-0000-0000-000000000001-0.parquet"
-      writeBytes(table, new Path(bucket, dataName), 13)
+      // Whatever the name, a regular file occupies storage: sidecars, hidden files, files in
+      // hidden directories and unrecognized names all count.
+      val counted = Seq(
+        dataName -> 13,
+        "changelog-00000000-0000-0000-0000-000000000002-0.parquet" -> 17,
+        (dataName + ".index") -> 19,
+        (dataName + ".blobref") -> 19,
+        (dataName + ".row") -> 19,
+        (dataName + ".crc") -> 19,
+        "index-00000000-0000-0000-0000-000000000003-0" -> 19,
+        "_SUCCESS" -> 19,
+        ".hidden-orphan-file" -> 19,
+        "unrecognized-orphan-file" -> 11,
+        "archive.tmp" -> 7,
+        s"1001/0010/1010/11110000/$dataName" -> 13,
+        "1001/0010/1010/11110000/changelog-orphan.parquet" -> 19,
+        s".staging/$dataName" -> 37
+      )
+      counted.foreach { case (name, length) => writeBytes(table, new Path(bucket, name), length) }
+      // A writer's in-flight files are not storage yet.
+      writeBytes(table, new Path(bucket, dataName).createTempPath(), 23)
       writeBytes(
         table,
-        new Path(bucket, "changelog-00000000-0000-0000-0000-000000000002-0.parquet"),
-        17)
-      Seq(
-        dataName + ".index",
-        dataName + ".blobref",
-        dataName + ".tmp",
-        "index-00000000-0000-0000-0000-000000000003-0",
-        "_SUCCESS").foreach(name => writeBytes(table, new Path(bucket, name), 19))
-      // Row-store sidecars hold a full copy of the rows, so they count as data.
-      writeBytes(table, new Path(bucket, dataName + ".row"), 19)
-      writeBytes(table, new Path(bucket, dataName).createTempPath(), 23)
-      writeBytes(table, new Path(table.store().pathFactory().manifestPath(), "orphan-manifest"), 29)
-      writeBytes(table, new Path(table.store().pathFactory().indexPath(), "orphan-index"), 31)
-      val rowName = "data-00000000-0000-0000-0000-000000000012-0.row"
-      writeBytes(table, new Path(bucket, rowName), 7)
-      writeBytes(table, new Path(bucket, rowName + ".row"), 23)
-      val compressedRowName = "data-00000000-0000-0000-0000-000000000013-0.zstd.row"
-      writeBytes(table, new Path(bucket, compressedRowName), 29)
-      writeBytes(table, new Path(bucket, compressedRowName + ".row"), 31)
-      writeBytes(table, new Path(bucket, "unrecognized-orphan-file"), 11)
-      writeBytes(table, new Path(bucket, s"1001/0010/1010/11110000/$dataName"), 13)
-      writeBytes(table, new Path(bucket, "1001/0010/1010/11110000/changelog-orphan.parquet"), 19)
-      writeBytes(table, new Path(bucket, s".staging/$dataName"), 37)
+        new Path(bucket, "tmp-compacted-changelog-00000000-0000-0000-0000-000000000015"),
+        37)
 
       checkAnswer(
         spark.sql("CALL sys.table_storage_size('physical_size')"),
-        Row(dataBytes + 146, 36L))
-      assert(table.fileIO().exists(new Path(bucket, dataName)))
-    }
-  }
-
-  test("Paimon procedure: primary key data and independently retained changelog are separate") {
-    withTable("changelog_size") {
-      spark.sql("""
-                  |CREATE TABLE changelog_size (id INT) USING paimon TBLPROPERTIES (
-                  |  'primary-key' = 'id',
-                  |  'bucket' = '1',
-                  |  'write-only' = 'true',
-                  |  'changelog-producer' = 'input',
-                  |  'snapshot.num-retained.min' = '1',
-                  |  'snapshot.num-retained.max' = '1',
-                  |  'changelog.num-retained.max' = '2')
-                  |""".stripMargin)
-      val table = loadTable("changelog_size")
-      val builder = table.newStreamWriteBuilder().withCommitUser("storage-size-test")
-      val writer = builder.newWrite()
-      val commit = builder.newCommit()
-      try {
-        (1 to 2).foreach {
-          id =>
-            writer.write(GenericRow.of(Int.box(id)))
-            commit.commit(id.toLong, writer.prepareCommit(true, id.toLong))
-        }
-      } finally {
-        writer.close()
-        commit.close()
-      }
-      val bucket = table.store().pathFactory().bucketPath(BinaryRow.EMPTY_ROW, 0)
-      val dataBytes = bytesWithPrefix(table, bucket, "data-")
-      val changelogBytes = bytesWithPrefix(table, bucket, "changelog-")
-      assert(dataBytes > 0 && changelogBytes > 0)
-      checkAnswer(
-        spark.sql("CALL sys.table_storage_size('changelog_size')"),
-        Row(dataBytes, changelogBytes))
-
-      table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire()
-      assert(!table.snapshotManager().snapshotExists(1L))
-      assert(table.changelogManager().longLivedChangelogExists(1L))
-      checkAnswer(
-        spark.sql("CALL sys.table_storage_size('changelog_size')"),
-        Row(bytesWithPrefix(table, bucket, "data-"), changelogBytes))
+        Row(baseSize + counted.map(_._2).sum, baseCount + counted.length))
     }
   }
 
@@ -169,10 +126,10 @@ class TableStorageSizeProcedureTest extends PaimonSparkTestBase {
       spark.sql("CALL sys.compact(table => 'compaction_size')")
       val compactedSnapshot = table.snapshotManager().latestSnapshot().id()
       assert(oldFiles.forall(file => table.fileIO().exists(file.getPath)))
-      val beforeExpiration = bytesWithPrefix(table, bucket, "data-")
+      val (beforeExpiration, beforeCount) = physical(table, bucket)
       checkAnswer(
         spark.sql("CALL sys.table_storage_size('compaction_size')"),
-        Row(beforeExpiration, 0L))
+        Row(beforeExpiration, beforeCount))
 
       val expire = table
         .newExpireSnapshots()
@@ -181,11 +138,11 @@ class TableStorageSizeProcedureTest extends PaimonSparkTestBase {
       assert(
         expire.expireUntil(table.snapshotManager().earliestSnapshotId(), compactedSnapshot) > 0)
       assert(oldFiles.forall(file => !table.fileIO().exists(file.getPath)))
-      val afterExpiration = bytesWithPrefix(table, bucket, "data-")
-      assert(afterExpiration < beforeExpiration)
+      val (afterExpiration, afterCount) = physical(table, bucket)
+      assert(afterExpiration < beforeExpiration && afterCount < beforeCount)
       checkAnswer(
         spark.sql("CALL sys.table_storage_size('compaction_size')"),
-        Row(afterExpiration, 0L))
+        Row(afterExpiration, afterCount))
     }
   }
 
@@ -199,21 +156,192 @@ class TableStorageSizeProcedureTest extends PaimonSparkTestBase {
         "CALL sys.create_branch(table => 'branch_size', branch => 'feature', tag => 'base')")
       val mainQuery = "CALL sys.table_storage_size('branch_size')"
       val branchQuery = s"CALL sys.table_storage_size('$dbName0.`branch_size$$branch_feature`')"
-      val baseSize = spark.sql(mainQuery).head().getLong(0)
-      assert(baseSize > 0)
-      checkAnswer(spark.sql(branchQuery), Row(baseSize, 0L))
+      val base = spark.sql(mainQuery).head()
+      assert(base.getLong(0) > 0 && base.getLong(1) > 0)
+      checkAnswer(spark.sql(branchQuery), base)
       spark.sql("INSERT INTO branch_size VALUES (2)")
-      val afterMainWrite = spark.sql(mainQuery).head().getLong(0)
-      assert(afterMainWrite > baseSize)
-      checkAnswer(spark.sql(branchQuery), Row(afterMainWrite, 0L))
+      val afterMainWrite = spark.sql(mainQuery).head()
+      assert(afterMainWrite.getLong(0) > base.getLong(0))
+      checkAnswer(spark.sql(branchQuery), afterMainWrite)
       spark.sql("INSERT INTO `branch_size$branch_feature` VALUES (3)")
-      val afterBranchWrite = spark.sql(branchQuery).head().getLong(0)
-      assert(afterBranchWrite > afterMainWrite)
-      checkAnswer(spark.sql(mainQuery), Row(afterBranchWrite, 0L))
+      val afterBranchWrite = spark.sql(branchQuery).head()
+      assert(afterBranchWrite.getLong(0) > afterMainWrite.getLong(0))
+      checkAnswer(spark.sql(mainQuery), afterBranchWrite)
     }
   }
 
-  test("Paimon procedure: data evolution column files and dedicated payloads count as data") {
+  test("Paimon procedure: the default layout stays in scope under a path directory") {
+    withTable("default_dir_size") {
+      spark.sql("""
+                  |CREATE TABLE default_dir_size (id INT) USING paimon TBLPROPERTIES (
+                  |  'data-file.path-directory' = 'payload')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO default_dir_size VALUES (1)")
+      val table = loadTable("default_dir_size")
+      val (customSize, customCount) =
+        physical(table, new Path(table.location(), "payload/bucket-0"))
+      assert(customCount > 0)
+      // Files in the default layout are still below the table location, so they count.
+      writeBytes(table, new Path(table.location(), "bucket-0/data-orphan.parquet"), 17)
+      // Only bucket directories are scanned, so a file outside them is out of scope.
+      writeBytes(table, new Path(table.location(), "payload/residue.parquet"), 7)
+      checkAnswer(
+        spark.sql("CALL sys.table_storage_size('default_dir_size')"),
+        Row(customSize + 17, customCount + 1))
+    }
+  }
+
+  test("Paimon procedure: only directories named like a bucket are scanned") {
+    withTable("bucket_name_size") {
+      spark.sql("""
+                  |CREATE TABLE bucket_name_size (id INT) USING paimon TBLPROPERTIES (
+                  |  'data-file.path-directory' = 'bucket-data')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO bucket_name_size VALUES (1)")
+      val table = loadTable("bucket_name_size")
+      val (size, count) = physical(table, new Path(table.location(), "bucket-data/bucket-0"))
+      assert(count > 0)
+      // The path directory itself is not a bucket, and neither is a look-alike directory.
+      writeBytes(table, new Path(table.location(), "bucket-data/residue.parquet"), 7)
+      writeBytes(table, new Path(table.location(), "bucket-0.bak/data.parquet"), 7)
+      // A postpone bucket is a real bucket directory.
+      writeBytes(table, new Path(table.location(), "bucket-postpone/data.parquet"), 7)
+      checkAnswer(
+        spark.sql("CALL sys.table_storage_size('bucket_name_size')"),
+        Row(size + 7, count + 1))
+    }
+  }
+
+  test("Paimon procedure: written partitions are summed regardless of parallelism") {
+    withTable("partition_size") {
+      spark.sql("""
+                  |CREATE TABLE partition_size (id INT, a STRING, b INT) USING paimon
+                  |PARTITIONED BY (a, b)
+                  |""".stripMargin)
+      spark.sql("INSERT INTO partition_size VALUES (1, 'foo', 1), (2, 'foo', 2), (3, 'bar', 1)")
+      val table = loadTable("partition_size")
+      val partitions = Seq("a=foo/b=1", "a=foo/b=2", "a=bar/b=1")
+      var expectedSize = 0L
+      var expectedCount = 0L
+      partitions.foreach {
+        partition =>
+          val (size, count) = physical(table, new Path(table.location(), s"$partition/bucket-0"))
+          assert(size > 0 && count > 0, s"no files written under $partition")
+          expectedSize += size
+          expectedCount += count
+      }
+      val expected = Row(expectedSize, expectedCount)
+      checkAnswer(spark.sql("CALL sys.table_storage_size('partition_size')"), expected)
+      Seq(1, 4).foreach {
+        parallelism =>
+          checkAnswer(
+            spark.sql(
+              s"CALL sys.table_storage_size(table => 'partition_size', parallelism => $parallelism)"),
+            expected)
+      }
+    }
+  }
+
+  test("Paimon procedure: only directories of the declared partition keys are scanned") {
+    withTable("partition_name_size") {
+      spark.sql("""
+                  |CREATE TABLE partition_name_size (id INT, pt STRING) USING paimon
+                  |PARTITIONED BY (pt)
+                  |""".stripMargin)
+      val table = loadTable("partition_name_size")
+      writeBytes(table, new Path(table.location(), "pt=foo/bucket-0/file"), 7)
+      // Same depth and shape, but not a partition of this table.
+      writeBytes(table, new Path(table.location(), "backup=foo/bucket-0/unrelated"), 7)
+      checkAnswer(spark.sql("CALL sys.table_storage_size('partition_name_size')"), Row(7L, 1L))
+    }
+  }
+
+  test("Paimon procedure: a data file path directory outside the table directory is rejected") {
+    withTable("absolute_size", "parent_size") {
+      spark.sql("""
+                  |CREATE TABLE absolute_size (id INT) USING paimon TBLPROPERTIES (
+                  |  'data-file.path-directory' = '/tmp/paimon-storage-size-escape')
+                  |""".stripMargin)
+      spark.sql("""
+                  |CREATE TABLE parent_size (id INT) USING paimon TBLPROPERTIES (
+                  |  'data-file.path-directory' = '../paimon-storage-size-escape')
+                  |""".stripMargin)
+      Seq("absolute_size", "parent_size").foreach {
+        name =>
+          val error = intercept[Exception] {
+            spark.sql(s"CALL sys.table_storage_size('$name')").collect()
+          }
+          var cause: Throwable = error
+          var messages = ""
+          while (cause != null) {
+            messages += String.valueOf(cause.getMessage) + " "
+            cause = cause.getCause
+          }
+          assert(messages.contains("outside the table directory"))
+      }
+    }
+  }
+
+  test("Paimon procedure: external paths are outside the scope") {
+    withTempDir {
+      externalDir =>
+        withTable("external_size") {
+          val externalRoot = s"file://${externalDir.getCanonicalPath}"
+          spark.sql(s"""
+                       |CREATE TABLE external_size (id INT) USING paimon TBLPROPERTIES (
+                       |  'data-file.external-paths' = '$externalRoot',
+                       |  'data-file.external-paths.strategy' = 'round-robin')
+                       |""".stripMargin)
+          spark.sql("INSERT INTO external_size VALUES (1)")
+          val table = loadTable("external_size")
+          assert(table.fileIO().listFiles(new Path(externalRoot), true).nonEmpty)
+          checkAnswer(spark.sql("CALL sys.table_storage_size('external_size')"), Row(0L, 0L))
+        }
+    }
+  }
+
+  test("Paimon procedure: entropy templates are outside the scope") {
+    withTempDir {
+      externalDir =>
+        withTable("template_size") {
+          val externalRoot = s"file://${externalDir.getCanonicalPath}"
+          val template = s"$externalRoot/{hash}-{hash}/database.db/template_size"
+          spark.sql(s"""
+                       |CREATE TABLE template_size (id INT) USING paimon TBLPROPERTIES (
+                       |  'data-file.external-paths' = '$template',
+                       |  'data-file.external-paths.strategy' = 'entropy-inject-template')
+                       |""".stripMargin)
+          spark.sql("INSERT INTO template_size VALUES (1)")
+          val table = loadTable("template_size")
+          assert(table.fileIO().listFiles(new Path(externalRoot), true).nonEmpty)
+          checkAnswer(spark.sql("CALL sys.table_storage_size('template_size')"), Row(0L, 0L))
+        }
+    }
+  }
+
+  test("Paimon procedure: imported files count only when they live in the table directory") {
+    withTempDir {
+      dir =>
+        withTable("import_size") {
+          spark.sql("CREATE TABLE import_size (id INT) TBLPROPERTIES ('file.format'='parquet')")
+          val table = loadTable("import_size")
+          val bucket = table.store().pathFactory().bucketPath(BinaryRow.EMPTY_ROW, 0)
+          val external = new File(dir, "external").getCanonicalPath
+          spark.sql("SELECT 1 AS id").write.parquet(external)
+          spark.sql(s"CALL sys.import_files('import_size', '$external')")
+          assert(table.fileIO().listFiles(new Path(external), true).nonEmpty)
+          checkAnswer(spark.sql("CALL sys.table_storage_size('import_size')"), Row(0L, 0L))
+
+          spark.sql("SELECT 2 AS id").write.parquet(bucket.toString)
+          spark.sql(s"CALL sys.import_files('import_size', '$bucket')")
+          val (size, count) = physical(table, bucket)
+          assert(count > 0)
+          checkAnswer(spark.sql("CALL sys.table_storage_size('import_size')"), Row(size, count))
+        }
+    }
+  }
+
+  test("Paimon procedure: data evolution column files and payloads count") {
     withTable("evolution_size") {
       spark.sql("""
                   |CREATE TABLE evolution_size (id INT, b INT, c INT) USING paimon TBLPROPERTIES (
@@ -231,7 +359,7 @@ class TableStorageSizeProcedureTest extends PaimonSparkTestBase {
       checkAnswer(spark.sql("SELECT * FROM evolution_size"), Seq(Row(1, 100, 20), Row(2, 30, 40)))
       val table = loadTable("evolution_size")
       val bucket = table.store().pathFactory().bucketPath(BinaryRow.EMPTY_ROW, 0)
-      val dataBytes = bytesWithPrefix(table, bucket, "data-")
+      val (baseSize, baseCount) = physical(table, bucket)
       writeBytes(table, new Path(bucket, "data-00000000-0000-0000-0000-000000000004-0.blob"), 7)
       writeBytes(
         table,
@@ -243,156 +371,7 @@ class TableStorageSizeProcedureTest extends PaimonSparkTestBase {
         13)
       checkAnswer(
         spark.sql("CALL sys.table_storage_size('evolution_size')"),
-        Row(dataBytes + 31, 0L))
-    }
-  }
-
-  test("Paimon procedure: external partition data uses full paths and deduplicates roots") {
-    withTempDir {
-      externalDir =>
-        withTable("external_size") {
-          val externalRoot = s"file://${externalDir.getCanonicalPath}"
-          spark.sql(s"""
-                       |CREATE TABLE external_size (id INT, pt STRING) USING paimon
-                       |PARTITIONED BY (pt) TBLPROPERTIES (
-                       |  'data-file.path-directory' = 'payload',
-                       |  'data-file.external-paths' = '$externalRoot,$externalRoot',
-                       |  'data-file.external-paths.strategy' = 'round-robin')
-                       |""".stripMargin)
-          spark.sql("INSERT INTO external_size VALUES (1, 'a'), (2, 'b')")
-          val table = loadTable("external_size")
-          val externalPath = new Path(externalRoot)
-          val existingBytes = table.fileIO().listFiles(externalPath, true).map(_.getLen).sum
-          assert(existingBytes > 0)
-          val name = "data-00000000-0000-0000-0000-000000000007-0.parquet"
-          writeBytes(table, new Path(table.location(), s"payload/pt=a/bucket-0/$name"), 17)
-          writeBytes(table, new Path(externalPath, s"payload/pt=a/bucket-0/$name"), 19)
-          checkAnswer(
-            spark.sql("CALL sys.table_storage_size('external_size')"),
-            Row(existingBytes + 36, 0L))
-        }
-    }
-  }
-
-  test("Paimon procedure: changelog classification preserves historical schema prefixes") {
-    withTable("prefix_size") {
-      spark.sql("""
-                  |CREATE TABLE prefix_size (id INT) USING paimon TBLPROPERTIES (
-                  |  'primary-key' = 'id', 'bucket' = '1',
-                  |  'data-file.prefix' = 'records-', 'changelog-file.prefix' = 'changes-')
-                  |""".stripMargin)
-      val table = loadTable("prefix_size")
-      val bucket = table.store().pathFactory().bucketPath(BinaryRow.EMPTY_ROW, 0)
-      writeBytes(
-        table,
-        new Path(bucket, "records-00000000-0000-0000-0000-000000000008-0.parquet"),
-        7)
-      writeBytes(
-        table,
-        new Path(bucket, "changes-00000000-0000-0000-0000-000000000009-0.parquet"),
-        11)
-      spark.sql("""
-                  |ALTER TABLE prefix_size SET TBLPROPERTIES (
-                  |  'data-file.prefix' = 'index-', 'changelog-file.prefix' = 'snapshot-')
-                  |""".stripMargin)
-      writeBytes(
-        table,
-        new Path(bucket, "index-00000000-0000-0000-0000-000000000010-0.parquet"),
-        13)
-      writeBytes(
-        table,
-        new Path(bucket, "snapshot-00000000-0000-0000-0000-000000000011-0.parquet"),
-        17)
-      writeBytes(table, new Path(bucket, "index-00000000-0000-0000-0000-000000000014-0"), 19)
-      checkAnswer(spark.sql("CALL sys.table_storage_size('prefix_size')"), Row(20L, 28L))
-    }
-  }
-
-  test("Paimon procedure: dot-prefixed data files count while hidden files stay excluded") {
-    withTable("dot_prefix_size") {
-      spark.sql("""
-                  |CREATE TABLE dot_prefix_size (id INT) USING paimon TBLPROPERTIES (
-                  |  'data-file.prefix' = '.data-')
-                  |""".stripMargin)
-      spark.sql("INSERT INTO dot_prefix_size VALUES (1)")
-      val table = loadTable("dot_prefix_size")
-      val bucket = table.store().pathFactory().bucketPath(BinaryRow.EMPTY_ROW, 0)
-      val dataBytes = bytesWithPrefix(table, bucket, ".data-")
-      assert(dataBytes > 0)
-      val dataName = ".data-00000000-0000-0000-0000-000000000001-0.parquet"
-      writeBytes(table, new Path(bucket, dataName), 13)
-      writeBytes(table, new Path(bucket, dataName).createTempPath(), 23)
-      writeBytes(table, new Path(bucket, dataName + ".crc"), 29)
-      writeBytes(table, new Path(bucket, ".hidden-orphan-file"), 31)
-      checkAnswer(
-        spark.sql("CALL sys.table_storage_size('dot_prefix_size')"),
-        Row(dataBytes + 13, 0L))
-    }
-  }
-
-  test("Paimon procedure: entropy templates restrict scanning to the configured table suffix") {
-    withTempDir {
-      externalDir =>
-        withTable("template_size") {
-          val externalRoot = s"file://${externalDir.getCanonicalPath}"
-          val template = s"$externalRoot/{hash}/database.db/template_size"
-          spark.sql(s"""
-                       |CREATE TABLE template_size (id INT) USING paimon TBLPROPERTIES (
-                       |  'data-file.external-paths' = '$template',
-                       |  'data-file.external-paths.strategy' = 'entropy-inject-template')
-                       |""".stripMargin)
-          val table = loadTable("template_size")
-          val hashRoot = new Path(externalRoot, "1001/0010/1010/11110000/database.db")
-          writeBytes(table, new Path(hashRoot, "template_size/bucket-0/data-orphan.parquet"), 7)
-          writeBytes(
-            table,
-            new Path(hashRoot, "template_size/bucket-0/changelog-orphan.parquet"),
-            11)
-          writeBytes(table, new Path(hashRoot, "unrelated_table/bucket-0/data-orphan.parquet"), 101)
-          checkAnswer(spark.sql("CALL sys.table_storage_size('template_size')"), Row(7L, 11L))
-        }
-    }
-  }
-
-  test(
-    "Paimon procedure: entropy template with two placeholders in one directory name is rejected") {
-    withTempDir {
-      externalDir =>
-        withTable("two_hash_size") {
-          val externalRoot = s"file://${externalDir.getCanonicalPath}"
-          val template = s"$externalRoot/{hash}-{hash}/database.db/two_hash_size"
-          spark.sql(s"""
-                       |CREATE TABLE two_hash_size (id INT) USING paimon TBLPROPERTIES (
-                       |  'data-file.external-paths' = '$template',
-                       |  'data-file.external-paths.strategy' = 'entropy-inject-template')
-                       |""".stripMargin)
-          val error = intercept[Exception] {
-            spark.sql("CALL sys.table_storage_size('two_hash_size')").collect()
-          }
-          var cause: Throwable = error
-          var messages = ""
-          while (cause != null) {
-            messages += String.valueOf(cause.getMessage) + " "
-            cause = cause.getCause
-          }
-          assert(messages.contains("cannot enumerate"))
-        }
-    }
-  }
-
-  test("Paimon procedure: compacted changelog counts the actual physical object") {
-    withTable("compacted_changelog_size") {
-      spark.sql("CREATE TABLE compacted_changelog_size (id INT) USING paimon")
-      val table = loadTable("compacted_changelog_size")
-      val bucket = table.store().pathFactory().bucketPath(BinaryRow.EMPTY_ROW, 0)
-      writeBytes(table, new Path(bucket, "compacted-changelog-test$0-4.cc-parquet"), 16)
-      writeBytes(
-        table,
-        new Path(bucket, "tmp-compacted-changelog-00000000-0000-0000-0000-000000000015"),
-        37)
-      checkAnswer(
-        spark.sql("CALL sys.table_storage_size('compacted_changelog_size')"),
-        Row(0L, 16L))
+        Row(baseSize + 31, baseCount + 3))
     }
   }
 
@@ -405,13 +384,13 @@ class TableStorageSizeProcedureTest extends PaimonSparkTestBase {
       spark.sql("INSERT INTO temp_prefix_size VALUES (1)")
       val table = loadTable("temp_prefix_size")
       val bucket = table.store().pathFactory().bucketPath(BinaryRow.EMPTY_ROW, 0)
-      val dataBytes = bytesWithPrefix(table, bucket, "tmp-compacted-changelog-")
-      assert(dataBytes > 0)
+      val (size, count) = physical(table, bucket)
+      assert(size > 0)
       writeBytes(
         table,
         new Path(bucket, "tmp-compacted-changelog-00000000-0000-0000-0000-000000000016"),
         37)
-      checkAnswer(spark.sql("CALL sys.table_storage_size('temp_prefix_size')"), Row(dataBytes, 0L))
+      checkAnswer(spark.sql("CALL sys.table_storage_size('temp_prefix_size')"), Row(size, count))
     }
   }
 
@@ -428,13 +407,96 @@ class TableStorageSizeProcedureTest extends PaimonSparkTestBase {
     }
   }
 
-  private def bytesWithPrefix(table: FileStoreTable, directory: Path, prefix: String): Long = {
-    table
-      .fileIO()
-      .listFiles(directory, false)
-      .filter(_.getPath.getName.startsWith(prefix))
-      .map(_.getLen)
-      .sum
+  test("Paimon procedure: a replaced path directory keeps counting its files") {
+    assume(gteqSpark3_4)
+    withTable("replace_size") {
+      spark.sql("""
+                  |CREATE TABLE replace_size (id INT) USING paimon TBLPROPERTIES (
+                  |  'data-file.path-directory' = 'payload_v1')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO replace_size VALUES (1)")
+      val table = loadTable("replace_size")
+      val (oldSize, oldCount) = physical(table, new Path(table.location(), "payload_v1"))
+      assert(oldSize > 0 && oldCount > 0)
+      checkAnswer(spark.sql("CALL sys.table_storage_size('replace_size')"), Row(oldSize, oldCount))
+
+      // REPLACE TABLE commits a new schema, so the path directory changes while the files written
+      // under the previous value stay on storage until they are physically removed.
+      spark.sql("""
+                  |REPLACE TABLE replace_size (id INT) USING paimon TBLPROPERTIES (
+                  |  'data-file.path-directory' = 'payload_v2')
+                  |""".stripMargin)
+      val replaced = loadTable("replace_size")
+      val (replacedOldSize, replacedOldCount) =
+        physical(replaced, new Path(replaced.location(), "payload_v1"))
+      assert(replacedOldSize == oldSize && replacedOldCount == oldCount)
+      checkAnswer(
+        spark.sql("CALL sys.table_storage_size('replace_size')"),
+        Row(replacedOldSize, replacedOldCount))
+
+      spark.sql("INSERT INTO replace_size VALUES (2)")
+      val afterWrite = loadTable("replace_size")
+      val (oldAfterSize, oldAfterCount) =
+        physical(afterWrite, new Path(afterWrite.location(), "payload_v1"))
+      val (newSize, newCount) = physical(afterWrite, new Path(afterWrite.location(), "payload_v2"))
+      assert(newSize > 0 && newCount > 0)
+      checkAnswer(
+        spark.sql("CALL sys.table_storage_size('replace_size')"),
+        Row(oldAfterSize + newSize, oldAfterCount + newCount))
+    }
+  }
+
+  test("Paimon procedure: a branch keeps its own path directory after main replaces it") {
+    assume(gteqSpark3_4)
+    withTable("branch_dir_size") {
+      spark.sql("""
+                  |CREATE TABLE branch_dir_size (id INT) USING paimon TBLPROPERTIES (
+                  |  'data-file.path-directory' = 'payload_v1')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO branch_dir_size VALUES (1)")
+      val table = loadTable("branch_dir_size")
+      table.createTag("base", table.snapshotManager().latestSnapshot().id())
+      spark.sql(
+        "CALL sys.create_branch(table => 'branch_dir_size', branch => 'feature', tag => 'base')")
+
+      spark.sql("""
+                  |REPLACE TABLE branch_dir_size (id INT) USING paimon TBLPROPERTIES (
+                  |  'data-file.path-directory' = 'payload_v2')
+                  |""".stripMargin)
+      spark.sql("INSERT INTO branch_dir_size VALUES (2)")
+      spark.sql("INSERT INTO `branch_dir_size$branch_feature` VALUES (3)")
+
+      val after = loadTable("branch_dir_size")
+      val (branchSize, branchCount) = physical(after, new Path(after.location(), "payload_v1"))
+      val (mainSize, mainCount) = physical(after, new Path(after.location(), "payload_v2"))
+      assert(branchCount > 0 && mainCount > 0)
+      checkAnswer(
+        spark.sql("CALL sys.table_storage_size('branch_dir_size')"),
+        Row(branchSize + mainSize, branchCount + mainCount))
+    }
+  }
+
+  test("Paimon procedure: a branch directory without a schema does not fail the scan") {
+    withTable("branch_schema_size") {
+      spark.sql("CREATE TABLE branch_schema_size (id INT) USING paimon")
+      spark.sql("INSERT INTO branch_schema_size VALUES (1)")
+      val table = loadTable("branch_schema_size")
+      table.createTag("base", table.snapshotManager().latestSnapshot().id())
+      spark.sql(
+        "CALL sys.create_branch(table => 'branch_schema_size', branch => 'feature', tag => 'base')")
+      val before = spark.sql("CALL sys.table_storage_size('branch_schema_size')").head()
+      assert(before.getLong(0) > 0 && before.getLong(1) > 0)
+
+      // A branch that is mid-creation or mid-drop: its directory is listed, its schema is gone.
+      table.fileIO().delete(new Path(table.location(), "branch/branch-feature/schema"), true)
+      checkAnswer(spark.sql("CALL sys.table_storage_size('branch_schema_size')"), before)
+    }
+  }
+
+  /** The bytes and file count of everything under a directory, as storage reports it. */
+  private def physical(table: FileStoreTable, directory: Path): (Long, Long) = {
+    val files = table.fileIO().listFiles(directory, true)
+    (files.map(_.getLen).sum, files.length.toLong)
   }
 
   private def writeBytes(table: FileStoreTable, path: Path, length: Int): Unit = {

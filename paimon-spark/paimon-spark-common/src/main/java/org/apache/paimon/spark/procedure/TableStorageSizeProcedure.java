@@ -37,7 +37,7 @@ import org.apache.spark.sql.types.StructType;
 import java.io.IOException;
 import java.util.List;
 
-/** Returns the physical data and changelog sizes of a Paimon table. */
+/** Returns the physical size and file count of a Paimon table's own data directories. */
 public class TableStorageSizeProcedure extends BaseProcedure {
 
     private static final ProcedureParameter[] PARAMETERS =
@@ -49,9 +49,12 @@ public class TableStorageSizeProcedure extends BaseProcedure {
     private static final StructType OUTPUT_TYPE =
             new StructType(
                     new StructField[] {
-                        new StructField("data_size", DataTypes.LongType, false, Metadata.empty()),
                         new StructField(
-                                "changelog_size", DataTypes.LongType, false, Metadata.empty())
+                                "storage_size_in_bytes",
+                                DataTypes.LongType,
+                                false,
+                                Metadata.empty()),
+                        new StructField("file_count", DataTypes.LongType, false, Metadata.empty())
                     });
 
     private TableStorageSizeProcedure(TableCatalog tableCatalog) {
@@ -138,6 +141,6 @@ public class TableStorageSizeProcedure extends BaseProcedure {
 
     @Override
     public String description() {
-        return "Returns the physical sizes of table data and dedicated changelog files.";
+        return "Returns the physical size and file count of a table's own data directories.";
     }
 }
