@@ -20,10 +20,10 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.CatalogContext;
-import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
@@ -51,14 +51,15 @@ class DataEvolutionTableReadTest {
         InnerTableRead prescanRead = mock(InnerTableRead.class);
         when(prescanRead.createReader(any(Split.class)))
                 .thenThrow(new IOException("expected prescan stop"));
+        FileStoreTable table = mock(FileStoreTable.class);
+        when(table.schema()).thenReturn(schema);
+        when(table.coreOptions()).thenReturn(new CoreOptions(options));
         DataEvolutionTableRead read =
                 new DataEvolutionTableRead(
                         Collections.emptyList(),
-                        schema,
-                        new CoreOptions(options),
+                        table,
                         CatalogContext.create(new Options()),
-                        () -> prescanRead,
-                        mock(FileIO.class));
+                        () -> prescanRead);
         ReadBatchSizer sizer = new ReadBatchSizer();
         read.withReadBatchSizer(sizer);
 

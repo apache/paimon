@@ -59,6 +59,7 @@ import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.ScoreRecordIterator;
 import org.apache.paimon.reader.ScoreRecordReader;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
@@ -817,6 +818,32 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .extracting(r -> r.getInt(0))
                 .containsExactly(0, 100, 200, 300, 400, 500, 600, 700, 800, 900);
         assertThat(collect(rowDiff(table, "1,2").withProjection(new int[0]))).hasSize(10);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRowDiffAfterDrop(boolean reuseName) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("new")),
+                GenericRow.of(text("old")));
+        table.schemaManager().commitChanges(SchemaChange.dropColumn("f2"));
+        if (reuseName) {
+            table.schemaManager().commitChanges(SchemaChange.addColumn("f2", DataTypes.INT()));
+        }
+        FileStoreTable latest = table.copyWithLatestSchema();
+        ReadBuilder builder = rowDiff(latest, "1,2").withProjection(new int[] {0});
+        assertThat(collect(builder)).extracting(r -> r.getInt(0)).containsExactly(0);
+        assertThat(
+                        new DataEvolutionChangePlanner(latest)
+                                .changedRanges(
+                                        latest.snapshotManager().snapshot(1),
+                                        latest.snapshotManager().snapshot(2)))
+                .containsExactly(new Range(0, 0));
     }
 
     @Test

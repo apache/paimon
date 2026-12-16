@@ -47,7 +47,6 @@ import java.util.NavigableMap;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import static org.apache.paimon.utils.Preconditions.checkState;
@@ -56,11 +55,13 @@ import static org.apache.paimon.utils.Preconditions.checkState;
 final class RowDiffSplit extends IndexedSplit {
     private static final long serialVersionUID = 1L;
     private final List<Split> before;
+    private final long schemaId;
     private final int[] projection;
 
-    private RowDiffSplit(IndexedSplit end, List<Split> before, int[] projection) {
+    private RowDiffSplit(IndexedSplit end, List<Split> before, long schemaId, int[] projection) {
         super(end.dataSplit(), end.rowRanges(), null);
         this.before = before;
+        this.schemaId = schemaId;
         this.projection = projection;
     }
 
@@ -83,6 +84,14 @@ final class RowDiffSplit extends IndexedSplit {
         return DataEvolutionBatchScan.wrapToIndexSplits(splits, index, null);
     }
 
+    // The planner rejects schema changes inside the interval. Later DDL must not change
+    // which columns are compared, even if the output projection no longer includes them.
+    private static FileStoreTable comparisonTable(FileStoreTable table, long schemaId) {
+        return table.schema().id() == schemaId
+                ? table
+                : table.copy(table.schemaManager().schema(schemaId).copy(table.options()));
+    }
+
     static TableScan.Plan attach(
             FileStoreTable table,
             Snapshot start,
@@ -95,6 +104,7 @@ final class RowDiffSplit extends IndexedSplit {
         checkState(
                 !table.coreOptions().queryAuthEnabled(),
                 "Row diff cannot compare masked columns with query authorization.");
+        table = comparisonTable(table, start.schemaId());
         RowType type = table.rowType();
         int[] projection =
                 IntStream.range(0, type.getFieldCount())
@@ -138,7 +148,10 @@ final class RowDiffSplit extends IndexedSplit {
                     entry = starts.higherEntry(entry.getKey());
                 }
             }
-            result.add(before.isEmpty() ? indexed : new RowDiffSplit(indexed, before, projection));
+            result.add(
+                    before.isEmpty()
+                            ? indexed
+                            : new RowDiffSplit(indexed, before, start.schemaId(), projection));
         }
         return () -> result;
     }
@@ -152,6 +165,7 @@ final class RowDiffSplit extends IndexedSplit {
         checkState(
                 !table.coreOptions().queryAuthEnabled(),
                 "Cannot expose raw changed row IDs with query authorization.");
+        table = comparisonTable(table, end.schemaId());
         RoaringNavigableMap64 changed =
                 GlobalIndexLiveRowFilter.snapshotRows(table, start, null, candidates);
         changed.or(GlobalIndexLiveRowFilter.snapshotRows(table, end, null, candidates));
@@ -160,33 +174,32 @@ final class RowDiffSplit extends IndexedSplit {
                     attach(table, start, candidates, fields, scan(table, end, candidates))
                             .splits()) {
                 if (split instanceof RowDiffSplit) {
-                    changed.andNot(
-                            ((RowDiffSplit) split).unchanged(table::newRead, table.rowType()));
+                    changed.andNot(((RowDiffSplit) split).unchanged(table));
                 }
             }
         }
         return Range.and(candidates, changed.toRangeList());
     }
 
-    IndexedSplit refine(Supplier<InnerTableRead> factory, RowType type) {
+    IndexedSplit refine(FileStoreTable table) {
         RoaringNavigableMap64 keep = new RoaringNavigableMap64();
         rowRanges().forEach(keep::addRange);
-        keep.andNot(unchanged(factory, type));
+        keep.andNot(unchanged(comparisonTable(table, schemaId)));
         return new IndexedSplit(dataSplit(), keep.toRangeList(), null);
     }
 
-    private RoaringNavigableMap64 unchanged(Supplier<InnerTableRead> factory, RowType type) {
-        RowType readType = SpecialFields.rowTypeWithRowId(type.project(projection));
+    private RoaringNavigableMap64 unchanged(FileStoreTable table) {
+        RowType readType = SpecialFields.rowTypeWithRowId(table.rowType().project(projection));
         int id = readType.getFieldCount() - 1;
         RoaringNavigableMap64 same = new RoaringNavigableMap64();
         // The streams can differ due to inserts and deletion vectors. Compare only matching IDs.
         try (CloseableIterator<InternalRow> left =
-                        factory.get()
+                        table.newRead()
                                 .withReadType(readType)
                                 .createReader(before)
                                 .toCloseableIterator();
                 CloseableIterator<InternalRow> right =
-                        factory.get()
+                        table.newRead()
                                 .withReadType(readType)
                                 .createReader(new IndexedSplit(dataSplit(), rowRanges(), null))
                                 .toCloseableIterator()) {
@@ -242,6 +255,7 @@ final class RowDiffSplit extends IndexedSplit {
 
     void serializeDiff(DataOutputView out) throws IOException {
         super.serialize(out);
+        out.writeLong(schemaId);
         out.writeInt(projection.length);
         for (int field : projection) {
             out.writeInt(field);
@@ -254,6 +268,7 @@ final class RowDiffSplit extends IndexedSplit {
 
     static RowDiffSplit deserializeDiff(DataInputView in) throws IOException {
         IndexedSplit end = IndexedSplit.deserialize(in);
+        long schemaId = in.readLong();
         int[] fields = new int[in.readInt()];
         for (int i = 0; i < fields.length; i++) {
             fields[i] = in.readInt();
@@ -263,6 +278,6 @@ final class RowDiffSplit extends IndexedSplit {
         for (int i = 0; i < size; i++) {
             before.add(IndexedSplit.deserialize(in));
         }
-        return new RowDiffSplit(end, before, fields);
+        return new RowDiffSplit(end, before, schemaId, fields);
     }
 }

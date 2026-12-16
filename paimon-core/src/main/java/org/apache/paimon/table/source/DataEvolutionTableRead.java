@@ -18,16 +18,14 @@
 
 package org.apache.paimon.table.source;
 
-import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.globalindex.IndexQuerySplit;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.reader.EmptyRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
-import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.splitread.SplitReadConfig;
 import org.apache.paimon.table.source.splitread.SplitReadProvider;
 
@@ -41,23 +39,19 @@ import java.util.function.Supplier;
 /** A {@link TableRead} for data-evolution enabled append-only tables. */
 public class DataEvolutionTableRead extends AppendTableRead {
 
-    private final CoreOptions options;
+    private final FileStoreTable table;
     @Nullable private final CatalogContext catalogContext;
     @Nullable private final Supplier<InnerTableRead> readFactory;
-    private final FileIO fileIO;
 
     public DataEvolutionTableRead(
             List<Function<SplitReadConfig, SplitReadProvider>> providerFactories,
-            TableSchema schema,
-            CoreOptions options,
+            FileStoreTable table,
             @Nullable CatalogContext catalogContext,
-            @Nullable Supplier<InnerTableRead> readFactory,
-            FileIO fileIO) {
-        super(providerFactories, schema);
-        this.options = options;
+            @Nullable Supplier<InnerTableRead> readFactory) {
+        super(providerFactories, table.schema());
+        this.table = table;
         this.catalogContext = catalogContext;
         this.readFactory = readFactory;
-        this.fileIO = fileIO;
     }
 
     @Override
@@ -65,7 +59,7 @@ public class DataEvolutionTableRead extends AppendTableRead {
         QueryAuthContext queryAuthContext = unwrapQueryAuthSplit(split);
         if (queryAuthContext.split() instanceof RowDiffSplit) {
             RowDiffSplit diff = (RowDiffSplit) queryAuthContext.split();
-            IndexedSplit selected = diff.refine(readFactory, schema().logicalRowType());
+            IndexedSplit selected = diff.refine(table);
             return selected.rowRanges().isEmpty()
                     ? new EmptyRecordReader<>()
                     : createSelectedReader(selected, queryAuthContext, executeFilter);
@@ -81,7 +75,7 @@ public class DataEvolutionTableRead extends AppendTableRead {
             IndexQuerySplit split, QueryAuthContext queryAuthContext) throws IOException {
         // A full-scan fallback can change the output sequence used by Flink's recordsToSkip,
         // especially when an index is stale. Fail if a planned index file is unavailable.
-        IndexedSplit indexedSplit = split.evaluate(fileIO);
+        IndexedSplit indexedSplit = split.evaluate(table.fileIO());
         if (indexedSplit.rowRanges().isEmpty()) {
             return new EmptyRecordReader<>();
         }
@@ -92,7 +86,8 @@ public class DataEvolutionTableRead extends AppendTableRead {
             Split dataSplit, QueryAuthContext queryAuthContext, boolean filterOnRead)
             throws IOException {
         int[] blobViewFields =
-                BlobViewTableReadSupport.blobViewFieldIndexes(currentReadType(), options);
+                BlobViewTableReadSupport.blobViewFieldIndexes(
+                        currentReadType(), table.coreOptions());
         ReadBatchSizer sizer = readBatchSizer();
         if (catalogContext != null && blobViewFields.length > 0) {
             if (readFactory == null) {
