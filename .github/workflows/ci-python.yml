@@ -96,6 +96,7 @@ jobs:
           sha256sum "${wheel[0]}"
           echo "pypaimon-rust @ file://${wheel[0]} ; python_version >= '3.10'" > "$RUNNER_TEMP/paimon-constraints.txt"
           echo "PIP_CONSTRAINT=$RUNNER_TEMP/paimon-constraints.txt" >> "$GITHUB_ENV"
+          echo "UV_CONSTRAINT=$RUNNER_TEMP/paimon-constraints.txt" >> "$GITHUB_ENV"
           echo "RUST_MIN_STACK=16777216" >> "$GITHUB_ENV"
 
       - name: Set up JDK ${{ env.JDK_VERSION }}
