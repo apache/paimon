@@ -57,6 +57,7 @@ class FirstRowMergeEngineE2ETest(unittest.TestCase):
         options = {
             'bucket': '1',
             'merge-engine': 'first-row',
+            'write-only': 'true',
         }
         if extra_options:
             options.update(extra_options)

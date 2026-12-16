@@ -748,6 +748,8 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         main = catalog.get_table(self.identifier)
         before = self._read(main).sort_by("id").to_pydict()
         snapshot_path = main.snapshot_manager().get_snapshot_path(2)
+        catalog.file_io.read_file_utf8(snapshot_path)
+        self.assertIsNotNone(catalog._cache_manager.get_block(snapshot_path, 0))
         cache_path = catalog._cache_manager._cache_path(snapshot_path, 0)
         unlink = os.unlink
 

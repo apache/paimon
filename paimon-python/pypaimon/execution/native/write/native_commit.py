@@ -62,8 +62,13 @@ def native_messages_supported(table, messages, *, for_commit=False) -> bool:
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
     """Return a native committer only when its publication protocol matches Python."""
-    if not _rest_catalog_supported(table) or not native_runtime_available():
+    if not native_runtime_available():
         return None
+    if not _rest_catalog_supported(table):
+        from pypaimon.execution.native.table import _table_catalog
+        loader = table.catalog_environment.catalog_loader
+        if _catalog_metastore(loader) != 'filesystem' or _table_catalog(table, None) is None:
+            return None
     native_table = create_native_write_table(table)
     if native_table is None:
         return None
@@ -186,8 +191,6 @@ def create_native_write_table(table):
         if not _rest_catalog_supported(table):
             return None
         return _native_rest_table(table, schema_json)
-    if type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO):
-        return None
     file_io_options = _resolved_schema_file_io_options(table)
     if file_io_options is None:
         return None
@@ -196,6 +199,8 @@ def create_native_write_table(table):
     if catalog is not None:
         return _retain_filesystem_table(table, catalog).copy_with_resolved_schema(
             schema_json, branch=table.current_branch())
+    if type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO):
+        return None
     return NativeTable.from_resolved_schema(
         table.table_path, schema_json,
         database=table.identifier.get_database_name(),

@@ -44,7 +44,8 @@ def _table(tmp_path, engine, dv, mor):
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         SCHEMA, primary_keys=['id'], options={
-            'bucket': '1', 'merge-engine': engine,
+            # The fixture assigns file levels explicitly to model Java compaction.
+            'bucket': '1', 'merge-engine': engine, 'write-only': 'true',
             'deletion-vectors.enabled': str(dv).lower(),
             'deletion-vectors.merge-on-read': str(mor).lower(),
             'source.split.target-size': '1 b',

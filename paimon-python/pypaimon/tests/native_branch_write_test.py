@@ -60,7 +60,7 @@ def _commit(builder, messages, checkpoint=None, overwrite=False):
     commit = builder.new_commit()
     retained_row_ids = builder.table.options.data_evolution_enabled() and any(
         file.first_row_id is not None for message in messages for file in message.new_files)
-    native_publication = builder.table.catalog_environment.supports_version_management and not retained_row_ids
+    native_publication = not retained_row_ids
     try:
         def publish():
             if checkpoint is None:
@@ -397,12 +397,9 @@ def test_native_branch_abort_removes_only_unpublished_output(tmp_path, native_re
     assert paths and all(branch.file_io.exists(path) for path in paths)
     commit = builder.new_commit()
     try:
-        if rest:
-            with patch('pypaimon.execution.python.write.file_store_commit.'
-                       'FileStoreCommit.abort',
-                       side_effect=AssertionError('Python abort fallback')):
-                commit.abort(messages)
-        else:
+        with patch('pypaimon.execution.python.write.file_store_commit.'
+                   'FileStoreCommit.abort',
+                   side_effect=AssertionError('Python abort fallback')):
             commit.abort(messages)
     finally:
         commit.close()

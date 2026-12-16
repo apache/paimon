@@ -107,8 +107,8 @@ def test_native_commit_is_default_and_can_be_disabled():
     assert not CoreOptions(Options({'commit.native.enabled': 'false'})).native_commit_enabled()
 
 
-@pytest.mark.parametrize('backend', ['filesystem', 'path', 'jdbc'])
-def test_non_rest_catalog_keeps_python_commit(tmp_path, backend):
+@pytest.mark.parametrize('backend', ['path', 'jdbc'])
+def test_unbound_table_keeps_python_commit(tmp_path, backend):
     table = _table(tmp_path, backend=backend)
     assert create_native_commit(table, 'job') is None
     builder = table.new_batch_write_builder()
@@ -117,6 +117,31 @@ def test_non_rest_catalog_keeps_python_commit(tmp_path, backend):
         commit.commit(_prepare(builder, [{'id': 1, 'pt': 'a'}]))
         assert _rows(table) == [{'id': 1, 'pt': 'a'}]
     finally:
+        commit.close()
+
+
+@requires_native
+@pytest.mark.parametrize('cached', [False, True])
+@pytest.mark.parametrize('mode', ['append', 'pk', 'de'])
+def test_filesystem_publication_uses_the_native_catalog(tmp_path, mode, cached):
+    from pypaimon.write.write_dispatch import NativeTableWrite
+
+    catalog = CatalogFactory.create({
+        'warehouse': str(tmp_path / 'warehouse'),
+        'local-cache.enabled': str(cached).lower(), 'local-cache.dir': str(tmp_path / 'cache')})
+    catalog.create_database('default', True)
+    table = _table(tmp_path, mode, catalog=catalog).copy({'write.native.enabled': 'true'})
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        writer.write_arrow(pa.table({'id': [1], 'pt': ['a']}))
+        with _must_not_fallback(commit):
+            commit.commit(writer.prepare_commit())
+        assert commit._native_commit is not None
+        assert _rows(table) == [{'id': 1, 'pt': 'a'}]
+    finally:
+        writer.close()
         commit.close()
 
 
@@ -452,8 +477,9 @@ def test_publication_response_loss_does_not_duplicate_or_delete_files(
 
 @pytest.mark.parametrize('properties', [{}, {'source': 'python'}])
 @pytest.mark.parametrize('overwrite', [False, True])
-def test_non_rest_snapshot_properties_keep_python_commit(tmp_path, properties, overwrite):
-    table = _table(tmp_path)
+@pytest.mark.parametrize('backend', ['filesystem', 'path'])
+def test_snapshot_properties_follow_catalog_binding(tmp_path, properties, overwrite, backend):
+    table = _table(tmp_path, backend=backend)
     builder = table.new_batch_write_builder()
     if overwrite:
         builder.overwrite()
@@ -462,7 +488,7 @@ def test_non_rest_snapshot_properties_keep_python_commit(tmp_path, properties, o
                wraps=create_native_commit) as create:
         commit.commit(_prepare(builder, [{'id': 1, 'pt': None}]), snapshot_properties=properties)
         create.assert_called_once()
-        assert commit._native_commit is None
+        assert (commit._native_commit is not None) == (backend == 'filesystem' and native_runtime_available())
     assert table.snapshot_manager().get_latest_snapshot().properties == (properties or None)
     commit.close()
 
@@ -526,8 +552,9 @@ def test_overwrite_conversion_failure_preserves_partition_scope(tmp_path):
         commit.close()
 
 
-def test_overwrite_callbacks_select_python(tmp_path):
-    table = _table(tmp_path)
+@pytest.mark.parametrize('backend', ['filesystem', 'path'])
+def test_overwrite_callbacks_follow_catalog_binding(tmp_path, backend):
+    table = _table(tmp_path, backend=backend)
     builder = table.new_batch_write_builder().overwrite()
     commit = builder.new_commit()
     callback = Mock()
@@ -537,7 +564,7 @@ def test_overwrite_callbacks_select_python(tmp_path):
             wraps=create_native_commit) as create:
         commit.commit(_prepare(builder, [{'id': 1, 'pt': 'a'}]))
         create.assert_called_once()
-        assert commit._native_commit is None
+        assert (commit._native_commit is not None) == (backend == 'filesystem' and native_runtime_available())
     assert _rows(table) == [{'id': 1, 'pt': 'a'}]
     callback.call.assert_called_once()
     commit.close()
