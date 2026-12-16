@@ -67,7 +67,7 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider {
     protected transient volatile Map<Pair<String, String>, FileSystem> fsMap;
 
     private final Path path;
-    private volatile Map<String, String> overrides;
+    private Map<String, String> overrides;
     private transient ClientCleanup cleanup;
 
     public HadoopFileIO(Path path) {
@@ -92,16 +92,17 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider {
     }
 
     @Override
-    public synchronized void setRuntimeContext(Map<String, String> context) {
+    public FileIO withRuntimeContext(Map<String, String> context) {
         Map<String, String> settings =
                 OptionsUtils.convertToPropertiesPrefixKey(context, HadoopJobOptions.PREFIX);
         if (settings.isEmpty() ? overrides == null : settings.equals(overrides)) {
-            return;
+            return this;
         }
-        close();
-        // An empty context after RESET restores the original catalog configuration.
-        overrides = settings.isEmpty() ? null : settings;
-        fsMap = null;
+        HadoopFileIO copy = new HadoopFileIO(path);
+        copy.hadoopConf = hadoopConf;
+        copy.options = options;
+        copy.overrides = settings.isEmpty() ? null : settings;
+        return copy;
     }
 
     public Configuration hadoopConf() {

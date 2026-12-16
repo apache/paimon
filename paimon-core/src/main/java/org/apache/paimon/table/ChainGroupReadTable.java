@@ -25,6 +25,7 @@ import org.apache.paimon.codegen.RecordComparator;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
@@ -174,6 +175,12 @@ public class ChainGroupReadTable extends FallbackReadFileStoreTable {
 
     @Override
     public FileStoreTable copyWithoutTimeTravel(Map<String, String> dynamicOptions) {
+        return copyWithoutTimeTravel(dynamicOptions, null);
+    }
+
+    @Override
+    public FileStoreTable copyWithoutTimeTravel(
+            Map<String, String> dynamicOptions, @Nullable FileIO jobIO) {
         Map<String, String> wrappedOptions =
                 prepareBranchOptions(dynamicOptions, wrapped.coreOptions().branch(), wrapped);
 
@@ -184,8 +191,8 @@ public class ChainGroupReadTable extends FallbackReadFileStoreTable {
                         other());
 
         return new ChainGroupReadTable(
-                wrapped.copyWithoutTimeTravel(wrappedOptions),
-                other().copyWithoutTimeTravel(otherOptions));
+                wrapped.copyWithoutTimeTravel(wrappedOptions, jobIO),
+                other().copyWithoutTimeTravel(otherOptions, jobIO));
     }
 
     @Override

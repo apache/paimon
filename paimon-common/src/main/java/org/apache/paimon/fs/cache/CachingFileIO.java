@@ -232,6 +232,14 @@ public class CachingFileIO implements FileIO {
     }
 
     @Override
+    public FileIO withRuntimeContext(Map<String, String> options) {
+        FileIO scoped = delegate.withRuntimeContext(options);
+        return scoped == delegate
+                ? this
+                : new CachingFileIO(scoped, cache, whitelist, cacheConfiguration, cacheNamespace);
+    }
+
+    @Override
     public void setRuntimeContext(Map<String, String> options) {
         delegate.setRuntimeContext(options);
     }

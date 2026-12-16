@@ -209,11 +209,10 @@ SQL settings apply to subsequent jobs in the session until reset. They override
 the underlying Hadoop settings when Paimon plans a job. A table hint cannot
 select separate source or sink settings. Existing files keep their replication.
 
-Tables in the same catalog can share a FileIO during planning. A later plan can
-replace the settings of an earlier plan before serialization. Setting
-`filesystem.job-level-settings.enabled` to `false` skips the update, so the
-FileIO can retain earlier overrides even after a session reset. Use separate
-catalog instances when plans need independent filesystem settings.
+Each planned table with Hadoop overrides gets its own FileIO. Later changes to
+session settings leave previously planned tables and catalog defaults unchanged.
+Set `filesystem.job-level-settings.enabled` to `false` on a table to keep its
+original filesystem settings even when the job supplies overrides.
 
 Paimon strips the first `hadoop.` and preserves the remaining key, including
 its case. For example, `hadoop.dfs.client.block.write.retries` sets

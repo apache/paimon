@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.StartupMode;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
@@ -34,6 +35,8 @@ import org.apache.paimon.table.source.Splits;
 import org.apache.paimon.table.source.StreamDataTableScan;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.RowType;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.Locale;
@@ -138,9 +141,15 @@ public class ChainTableFileStoreTable extends FallbackReadFileStoreTable {
 
     @Override
     public FileStoreTable copyWithoutTimeTravel(Map<String, String> dynamicOptions) {
+        return copyWithoutTimeTravel(dynamicOptions, null);
+    }
+
+    @Override
+    public FileStoreTable copyWithoutTimeTravel(
+            Map<String, String> dynamicOptions, @Nullable FileIO jobIO) {
         return new ChainTableFileStoreTable(
-                wrapped.copyWithoutTimeTravel(dynamicOptions),
-                other().copyWithoutTimeTravel(rewriteOtherOptions(dynamicOptions)));
+                wrapped.copyWithoutTimeTravel(dynamicOptions, jobIO),
+                other().copyWithoutTimeTravel(rewriteOtherOptions(dynamicOptions), jobIO));
     }
 
     @Override

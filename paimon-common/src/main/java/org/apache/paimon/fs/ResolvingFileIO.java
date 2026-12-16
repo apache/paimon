@@ -47,7 +47,7 @@ public class ResolvingFileIO implements FileIO {
     private Map<String, String> overrides;
 
     @Override
-    public synchronized void setRuntimeContext(Map<String, String> context) {
+    public FileIO withRuntimeContext(Map<String, String> context) {
         Map<String, String> settings = new HashMap<>();
         context.forEach(
                 (key, value) -> {
@@ -56,12 +56,12 @@ public class ResolvingFileIO implements FileIO {
                     }
                 });
         if (settings.isEmpty() ? overrides == null : settings.equals(overrides)) {
-            return;
+            return this;
         }
-        close();
-        // An empty context after RESET restores the original catalog configuration.
-        overrides = settings.isEmpty() ? null : settings;
-        fileIOMap.values().forEach(io -> io.setRuntimeContext(settings));
+        ResolvingFileIO copy = new ResolvingFileIO();
+        copy.context = this.context;
+        copy.overrides = settings.isEmpty() ? null : settings;
+        return copy;
     }
 
     @Override
@@ -200,10 +200,7 @@ public class ResolvingFileIO implements FileIO {
                 k -> {
                     try {
                         FileIO io = FileIO.get(path, context);
-                        if (overrides != null) {
-                            io.setRuntimeContext(overrides);
-                        }
-                        return io;
+                        return overrides == null ? io : io.withRuntimeContext(overrides);
                     } catch (IOException e) {
                         throw new RuntimeException(e);
                     }

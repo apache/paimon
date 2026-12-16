@@ -30,6 +30,7 @@ import org.apache.paimon.flink.sink.FlinkTableSink;
 import org.apache.paimon.flink.source.DataEvolutionDataTableSource;
 import org.apache.paimon.flink.source.DataTableSource;
 import org.apache.paimon.flink.source.SystemTableSource;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.HadoopJobOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.options.OptionsUtils;
@@ -233,7 +234,9 @@ public abstract class AbstractFlinkTableFactory
 
         Table table;
         if (origin instanceof FormatCatalogTable) {
-            table = ((FormatCatalogTable) origin).table();
+            FormatTable formatTable = ((FormatCatalogTable) origin).table();
+            FileIO jobIO = jobFileIO(formatTable, newOptions, context);
+            table = jobIO == null ? formatTable : formatTable.copyWithFileIO(jobIO);
         } else {
             FileStoreTable fileStoreTable;
             if (origin instanceof DataCatalogTable) {
@@ -254,11 +257,9 @@ public abstract class AbstractFlinkTableFactory
                     throw new RuntimeException(e);
                 }
             }
-            table = fileStoreTable.copyWithoutTimeTravel(newOptions);
-        }
-        if (Options.fromMap(table.options()).get(FILESYSTEM_JOB_LEVEL_SETTINGS_ENABLED)) {
-            Map<String, String> runtimeContext = getAllOptions(context);
-            table.fileIO().setRuntimeContext(runtimeContext);
+            table =
+                    fileStoreTable.copyWithoutTimeTravel(
+                            newOptions, jobFileIO(fileStoreTable, newOptions, context));
         }
         // notice that the Paimon table schema must be the same with the Flink's
         RowType rowType = toLogicalType(schema.rowType());
@@ -288,6 +289,17 @@ public abstract class AbstractFlinkTableFactory
                 primaryKeys);
 
         return table;
+    }
+
+    @Nullable
+    private static FileIO jobFileIO(
+            Table table, Map<String, String> options, DynamicTableFactory.Context context) {
+        if (!new Options(table.options(), options).get(FILESYSTEM_JOB_LEVEL_SETTINGS_ENABLED)) {
+            return null;
+        }
+        FileIO catalogIO = table.fileIO();
+        FileIO jobIO = catalogIO.withRuntimeContext(getAllOptions(context));
+        return jobIO == catalogIO ? null : jobIO;
     }
 
     @VisibleForTesting

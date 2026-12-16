@@ -88,6 +88,7 @@ public class AbstractFlinkTableFactoryTest {
         Path path = new Path("hdfs://job-options/table");
         HadoopFileIO io = new HadoopFileIO(path);
         org.apache.hadoop.conf.Configuration conf = new org.apache.hadoop.conf.Configuration(false);
+        conf.setClass("fs.hdfs.impl", TrackingFileSystem.class, FileSystem.class);
         conf.setInt("dfs.replication", 4);
         io.configure(CatalogContext.create(new Options(), conf));
         TableSchema schema =
@@ -106,19 +107,51 @@ public class AbstractFlinkTableFactoryTest {
         job.setString(key, "2");
         Table first = plan(base, job);
         assertThat(first.options()).doesNotContainKey(key);
-        assertThat(io.hadoopConf().get("dfs.replication")).isEqualTo("2");
-        Table serialized = org.apache.paimon.utils.InstantiationUtil.clone(first);
+        first.fileIO().exists(path);
+        TrackingFileSystem firstClient = TrackingFileSystem.last;
+
         job.setString(key, "6");
         Table second = plan(base, job);
-        assertThat(first.fileIO()).isSameAs(second.fileIO());
-        assertThat(io.hadoopConf().get("dfs.replication")).isEqualTo("6");
-        assertThat(((HadoopFileIO) serialized.fileIO()).hadoopConf().get("dfs.replication"))
-                .isEqualTo("2");
-        plan(base, new Configuration());
-        assertThat(io.hadoopConf().get("dfs.replication")).isEqualTo("4");
+        second.fileIO().exists(path);
+        TrackingFileSystem secondClient = TrackingFileSystem.last;
+
+        // Plan the disabled table before either plan is serialized or reset.
         job.setString("filesystem.job-level-settings.enabled", "false");
-        assertThat(plan(base, job).fileIO()).isSameAs(io);
+        Table disabled = plan(base, job);
+        assertThat(disabled.fileIO()).isSameAs(io);
         assertThat(io.hadoopConf().get("dfs.replication")).isEqualTo("4");
+        assertThat(((HadoopFileIO) first.fileIO()).hadoopConf().get("dfs.replication"))
+                .isEqualTo("2");
+        assertThat(((HadoopFileIO) second.fileIO()).hadoopConf().get("dfs.replication"))
+                .isEqualTo("6");
+        assertThat(firstClient.getConf().get("dfs.replication")).isEqualTo("2");
+        assertThat(secondClient.getConf().get("dfs.replication")).isEqualTo("6");
+
+        assertThat(plan(base, new Configuration()).fileIO()).isSameAs(io);
+        second.fileIO().close();
+        assertThat(secondClient.closed).isTrue();
+        assertThat(firstClient.closed).isFalse();
+        first.fileIO().exists(path);
+        assertThat(TrackingFileSystem.last).isSameAs(firstClient);
+        first.fileIO().close();
+    }
+
+    /** Records the client used by each plan before serialization. */
+    public static class TrackingFileSystem extends RawLocalFileSystem {
+        private static TrackingFileSystem last;
+        private boolean closed;
+
+        @Override
+        public boolean exists(org.apache.hadoop.fs.Path path) {
+            last = this;
+            return true;
+        }
+
+        @Override
+        public void close() throws java.io.IOException {
+            closed = true;
+            super.close();
+        }
     }
 
     @Test

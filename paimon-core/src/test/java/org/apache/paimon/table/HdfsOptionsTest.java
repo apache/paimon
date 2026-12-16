@@ -65,7 +65,8 @@ class HdfsOptionsTest {
                         ? new CachingFileIO(new ResolvingFileIO(), null, EnumSet.of(FileType.DATA))
                         : new HadoopFileIO(PATH);
         io.configure(CatalogContext.create(new Options(), conf));
-        io.setRuntimeContext(singletonMap("hadoop.dfs.replication", "2"));
+        FileIO catalog = io;
+        io = catalog.withRuntimeContext(singletonMap("hadoop.dfs.replication", "2"));
         try (FileSystem shared = FileSystem.get(PATH.toUri(), conf)) {
             io.newOutputStream(PATH, false).close();
             RecordingFileSystem original = RecordingFileSystem.last;
@@ -78,8 +79,7 @@ class HdfsOptionsTest {
             overrides.put("hadoop.io.file.buffer.size", "65536");
             overrides.put("hadoop.fs.test.mixedCase", "8");
             overrides.put("hadoop.dfs.client.socket-timeout", "29000");
-            FileIO copy = InstantiationUtil.clone(io);
-            copy.setRuntimeContext(overrides);
+            FileIO copy = InstantiationUtil.clone(catalog.withRuntimeContext(overrides));
             copy.newInputStream(PATH).close();
             RecordingFileSystem scoped = RecordingFileSystem.last;
             assertThat(scoped).isNotSameAs(original).isNotSameAs(shared);
@@ -109,11 +109,12 @@ class HdfsOptionsTest {
             assertThat(RecordingFileSystem.last.closed).isFalse();
             assertThat(conf.getInt(RETRIES, -1)).isEqualTo(4);
             assertThat(conf.get("fs.test.mixedCase")).isNull();
-            copy.setRuntimeContext(java.util.Collections.emptyMap());
-            assertThat(scoped.closed).isTrue();
-            copy.newOutputStream(PATH, false).close();
+            FileIO reset = copy.withRuntimeContext(java.util.Collections.emptyMap());
+            assertThat(scoped.closed).isFalse();
+            reset.newOutputStream(PATH, false).close();
             assertThat(RecordingFileSystem.last).isSameAs(shared);
             copy.close();
+            assertThat(scoped.closed).isTrue();
             assertThat(original.closed).isFalse();
             io.close();
             assertThat(original.closed).isTrue();
