@@ -21,11 +21,14 @@ package org.apache.paimon.append.dataevolution;
 import org.apache.paimon.AppendOnlyFileStore;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.fileindex.FileIndexOptions;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.blob.BlobFileFormat;
 import org.apache.paimon.format.blob.VideoFileFormat;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.FileWriter;
@@ -38,26 +41,58 @@ import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.LongCounter;
 import org.apache.paimon.utils.Range;
 
+import javax.annotation.Nullable;
+
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import static org.apache.paimon.types.BlobType.fieldNamesInBlobFile;
 import static org.apache.paimon.utils.DataEvolutionUtils.checkContiguousRowRange;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
+import static org.apache.paimon.utils.Preconditions.checkNotNull;
 
 /** Compacts dedicated blob files of a data evolution table. */
 public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
 
+    private final List<AnchorDeletionFile> deletionFiles;
+
     public DataEvolutionBlobCompactTask(BinaryRow partition, List<DataFileMeta> files) {
+        this(partition, files, Collections.emptyList());
+    }
+
+    public DataEvolutionBlobCompactTask(
+            BinaryRow partition, List<DataFileMeta> files, List<AnchorDeletionFile> deletionFiles) {
         super(partition, files);
+        checkArgument(deletionFiles != null, "Deletion files cannot be null.");
+        List<AnchorDeletionFile> sortedDeletionFiles = new ArrayList<>(deletionFiles);
+        sortedDeletionFiles.sort(Comparator.comparingLong(file -> file.rowIdRange().from));
+        for (int i = 1; i < sortedDeletionFiles.size(); i++) {
+            Range previous = sortedDeletionFiles.get(i - 1).rowIdRange();
+            Range current = sortedDeletionFiles.get(i).rowIdRange();
+            checkArgument(
+                    previous.to < current.from,
+                    "Anchor deletion file ranges must not overlap: %s and %s.",
+                    previous,
+                    current);
+        }
+        this.deletionFiles = Collections.unmodifiableList(sortedDeletionFiles);
+    }
+
+    public List<AnchorDeletionFile> deletionFiles() {
+        return deletionFiles;
     }
 
     @Override
@@ -72,8 +107,8 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
         DataField blobField = blobField(table, options, sortedCompactBefore);
         Range compactBeforeRange = checkContiguousRowRange(sortedCompactBefore);
         checkArgument(
-                sortedCompactBefore.size() > 1,
-                "Blob compaction task %s should contain at least two files to compact.",
+                sortedCompactBefore.size() > 1 || !deletionFiles.isEmpty(),
+                "Blob compaction task %s should contain at least two files or deletion vectors to compact.",
                 this);
 
         RowType blobWriteType = new RowType(Collections.singletonList(blobField));
@@ -99,11 +134,25 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
         FileWriter<InternalRow, DataFileMeta> writer =
                 createBlobFileWriter(table, options, blobWriteType, blobField.name(), pathFactory);
 
+        GenericRow nullRow = new GenericRow(1);
+        DeletionVectorCursor deletionVectorCursor =
+                deletionFiles.isEmpty()
+                        ? null
+                        : new DeletionVectorCursor(table.fileIO(), deletionFiles);
+        long[] currentRowId = new long[] {compactBeforeRange.from};
+        long[] deletedRowCount = new long[] {0L};
         try {
             reader.forEachRemaining(
                     row -> {
                         try {
-                            writer.write(row);
+                            long rowId = currentRowId[0]++;
+                            if (deletionVectorCursor != null
+                                    && deletionVectorCursor.isDeleted(rowId)) {
+                                deletedRowCount[0]++;
+                                writer.write(nullRow);
+                            } else {
+                                writer.write(row);
+                            }
                         } catch (Exception e) {
                             throw new RuntimeException(e);
                         }
@@ -119,7 +168,8 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
                         .assignFirstRowId(compactBeforeRange.from)
                         .assignSequenceNumber(
                                 minSequenceId(sortedCompactBefore),
-                                maxSequenceId(sortedCompactBefore));
+                                maxSequenceId(sortedCompactBefore))
+                        .assignDeleteRowCount(deletedRowCount[0]);
         compactAfter.add(compactedFile);
         checkArgument(compactAfter.size() == 1, "Blob file compaction should produce one file.");
         checkSameRowRange("Blob compact files", sortedCompactBefore, compactAfter);
@@ -197,5 +247,114 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
                 "Field %s in latest schema is not a blob file field.",
                 field.name());
         return field;
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(super.hashCode(), deletionFiles);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (!super.equals(o)) {
+            return false;
+        }
+        DataEvolutionBlobCompactTask that = (DataEvolutionBlobCompactTask) o;
+        return Objects.equals(deletionFiles, that.deletionFiles);
+    }
+
+    @Override
+    public String toString() {
+        return String.format(
+                "%s {partition = %s, compactBefore = %s, compactAfter = %s, deletionFiles = %s}",
+                getClass().getSimpleName(), partition, compactBefore, compactAfter, deletionFiles);
+    }
+
+    /** Deletion vector anchored on a normal data file row-ID range. */
+    public static final class AnchorDeletionFile {
+
+        private final Range rowIdRange;
+        private final DeletionFile deletionFile;
+
+        public AnchorDeletionFile(Range rowIdRange, DeletionFile deletionFile) {
+            this.rowIdRange = checkNotNull(rowIdRange, "rowIdRange");
+            this.deletionFile = checkNotNull(deletionFile, "deletionFile");
+        }
+
+        public Range rowIdRange() {
+            return rowIdRange;
+        }
+
+        public DeletionFile deletionFile() {
+            return deletionFile;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (o == null || getClass() != o.getClass()) {
+                return false;
+            }
+            AnchorDeletionFile that = (AnchorDeletionFile) o;
+            return Objects.equals(rowIdRange, that.rowIdRange)
+                    && Objects.equals(deletionFile, that.deletionFile);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(rowIdRange, deletionFile);
+        }
+
+        @Override
+        public String toString() {
+            return "AnchorDeletionFile{rowIdRange="
+                    + rowIdRange
+                    + ", deletionFile="
+                    + deletionFile
+                    + '}';
+        }
+    }
+
+    /** Lazily reads non-overlapping anchor deletion vectors in ascending row-ID order. */
+    private static final class DeletionVectorCursor {
+
+        private final FileIO fileIO;
+        private final List<AnchorDeletionFile> deletionFiles;
+
+        private int anchorIndex;
+        @Nullable private Range currentRange;
+        @Nullable private DeletionVector currentDeletionVector;
+
+        private DeletionVectorCursor(FileIO fileIO, List<AnchorDeletionFile> deletionFiles) {
+            this.fileIO = fileIO;
+            this.deletionFiles = deletionFiles;
+        }
+
+        private boolean isDeleted(long rowId) throws IOException {
+            while (anchorIndex < deletionFiles.size()
+                    && deletionFiles.get(anchorIndex).rowIdRange().to < rowId) {
+                anchorIndex++;
+                currentRange = null;
+                currentDeletionVector = null;
+            }
+            if (anchorIndex >= deletionFiles.size()) {
+                return false;
+            }
+            AnchorDeletionFile anchor = deletionFiles.get(anchorIndex);
+            Range range = anchor.rowIdRange();
+            if (rowId < range.from) {
+                return false;
+            }
+            if (currentDeletionVector == null) {
+                currentRange = range;
+                currentDeletionVector = DeletionVector.read(fileIO, anchor.deletionFile());
+            }
+            return currentDeletionVector.isDeleted(rowId - currentRange.from);
+        }
     }
 }

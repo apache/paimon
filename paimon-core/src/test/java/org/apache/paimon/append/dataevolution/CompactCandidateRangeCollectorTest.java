@@ -27,6 +27,7 @@ import java.util.List;
 
 import static org.apache.paimon.append.dataevolution.CompactCandidateRangeCollector.IGNORED_DEDICATED_FILE;
 import static org.apache.paimon.append.dataevolution.CompactCandidateRangeCollector.NORMAL_FILE;
+import static org.apache.paimon.append.dataevolution.CompactCandidateRangeCollector.UNKNOWN_DELETION_COUNT;
 import static org.apache.paimon.append.dataevolution.CompactCandidateRangeCollector.VECTOR_FILE;
 import static org.apache.paimon.append.dataevolution.DataEvolutionCompactCoordinator.largeFileThreshold;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -198,6 +199,51 @@ class CompactCandidateRangeCollectorTest {
         collector.add(0, IGNORED_DEDICATED_FILE, 5L, 10L, 40L);
 
         assertThat(finish(collector)).containsExactly("0-19:3");
+    }
+
+    @Test
+    void testSelectsSingleLargeBlobFileWhenDeletionRatioReached() {
+        // Below deletion ratio (29 / 100 < 0.3): skipped.
+        CompactCandidateRangeCollector below = dvCollector(0.3d);
+        below.add(0, NORMAL_FILE, 0L, 100L, 200L, 29L);
+        below.add(0, 3, 0L, 100L, 200L, 0L);
+        assertThat(below.usedWordCount()).isEqualTo(2 * 5);
+        assertThat(finish(below)).isEmpty();
+
+        // At deletion ratio (30 / 100 >= 0.3): selected even for a single large blob file.
+        CompactCandidateRangeCollector reached = dvCollector(0.3d);
+        reached.add(0, NORMAL_FILE, 0L, 100L, 200L, 30L);
+        reached.add(0, 3, 0L, 100L, 200L, 0L);
+        assertThat(finish(reached)).containsExactly("0-99:2");
+
+        // Already purged (deleteRowCount == dvCount == 30): skipped, no loop.
+        CompactCandidateRangeCollector purged = dvCollector(0.3d);
+        purged.add(0, NORMAL_FILE, 0L, 100L, 200L, 30L);
+        purged.add(0, 3, 0L, 100L, 200L, 30L);
+        assertThat(finish(purged)).isEmpty();
+
+        // Subsequent deletes evaluated against remaining live rows: (51 - 30) / (100 - 30) = 0.3.
+        CompactCandidateRangeCollector rolling = dvCollector(0.3d);
+        rolling.add(0, NORMAL_FILE, 0L, 100L, 200L, 51L);
+        rolling.add(0, 3, 0L, 100L, 200L, 30L);
+        assertThat(finish(rolling)).containsExactly("0-99:2");
+
+        // Fully deleted and purged (liveBefore == 0): skipped.
+        CompactCandidateRangeCollector fullyPurged = dvCollector(0.3d);
+        fullyPurged.add(0, NORMAL_FILE, 0L, 100L, 200L, 100L);
+        fullyPurged.add(0, 3, 0L, 100L, 200L, 100L);
+        assertThat(finish(fullyPurged)).isEmpty();
+
+        // Unknown DV cardinality conservatively passes unpurged blob files to phase 2.
+        CompactCandidateRangeCollector unknownDv = dvCollector(0.3d);
+        unknownDv.add(0, NORMAL_FILE, 0L, 100L, 200L, UNKNOWN_DELETION_COUNT);
+        unknownDv.add(0, 3, 0L, 100L, 200L, 0L);
+        assertThat(finish(unknownDv)).containsExactly("0-99:2");
+    }
+
+    private CompactCandidateRangeCollector dvCollector(double deletionRatio) {
+        return new CompactCandidateRangeCollector(
+                16, 100L, 100L, 1L, 5L, Long.MAX_VALUE, true, deletionRatio);
     }
 
     private CompactCandidateRangeCollector collector(

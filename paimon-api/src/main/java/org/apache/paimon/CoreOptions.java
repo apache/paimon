@@ -2866,6 +2866,16 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Whether to compact blob files when compacting a data evolution table.");
 
+    public static final ConfigOption<Double> BLOB_COMPACTION_DELETION_RATIO =
+            key("blob-compaction.deletion-ratio")
+                    .doubleType()
+                    .defaultValue(0.3d)
+                    .withDescription(
+                            "Minimum unpurged deletion-vector ratio of remaining live rows "
+                                    + "required to trigger single-file blob compaction for "
+                                    + "reclaiming deleted blob payloads with NULL placeholders. "
+                                    + "Must be finite and in (0.0, 1.0].");
+
     public static final ConfigOption<Boolean> SNAPSHOT_IGNORE_EMPTY_COMMIT =
             key("snapshot.ignore-empty-commit")
                     .booleanType()
@@ -4937,6 +4947,15 @@ public class CoreOptions implements Serializable {
 
     public boolean blobCompactionEnabled() {
         return options.get(BLOB_COMPACTION_ENABLED);
+    }
+
+    public double blobCompactionDeletionRatio() {
+        double ratio = options.get(BLOB_COMPACTION_DELETION_RATIO);
+        checkArgument(
+                Double.isFinite(ratio) && ratio > 0.0d && ratio <= 1.0d,
+                "The option %s must be finite and in (0.0, 1.0].",
+                BLOB_COMPACTION_DELETION_RATIO.key());
+        return ratio;
     }
 
     public boolean prepareCommitWaitCompaction() {

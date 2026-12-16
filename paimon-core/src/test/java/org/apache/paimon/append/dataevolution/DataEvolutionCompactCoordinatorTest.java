@@ -1421,6 +1421,48 @@ public class DataEvolutionCompactCoordinatorTest {
     }
 
     @Test
+    public void testSerializerBlobTaskWithDeletionFiles() throws IOException {
+        DataEvolutionCompactTaskSerializer serializer = new DataEvolutionCompactTaskSerializer();
+
+        List<DataFileMeta> files =
+                Collections.singletonList(createDataFileMeta("single.blob", 0L, 100L, 0, 1024));
+        List<DataEvolutionBlobCompactTask.AnchorDeletionFile> deletionFiles =
+                Arrays.asList(
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                new Range(50L, 99L), new DeletionFile("index-2", 64L, 32L, 15L)),
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                new Range(0L, 49L), new DeletionFile("index-1", 0L, 24L, 10L)));
+
+        BinaryRow partition = BinaryRow.singleColumn(7);
+        DataEvolutionBlobCompactTask task =
+                new DataEvolutionBlobCompactTask(partition, files, deletionFiles);
+
+        byte[] bytes = serializer.serialize(task);
+        DataEvolutionCompactTask deserialized =
+                serializer.deserialize(serializer.getVersion(), bytes);
+
+        assertThat(deserialized).isEqualTo(task);
+        assertThat(deserialized.type()).isEqualTo(DataEvolutionCompactTask.TaskType.BLOB);
+        DataEvolutionBlobCompactTask blobTask = (DataEvolutionBlobCompactTask) deserialized;
+        assertThat(blobTask.deletionFiles())
+                .containsExactly(
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                new Range(0L, 49L), new DeletionFile("index-1", 0L, 24L, 10L)),
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                new Range(50L, 99L), new DeletionFile("index-2", 64L, 32L, 15L)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(doubles = {0.0d, -0.1d, 1.1d, Double.NaN, Double.POSITIVE_INFINITY})
+    public void testBlobCompactionDeletionRatioValidation(double invalidRatio) {
+        Options options = new Options();
+        options.set(CoreOptions.BLOB_COMPACTION_DELETION_RATIO, invalidRatio);
+        assertThatThrownBy(() -> new CoreOptions(options).blobCompactionDeletionRatio())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(CoreOptions.BLOB_COMPACTION_DELETION_RATIO.key());
+    }
+
+    @Test
     public void testSerializerVectorTask() throws IOException {
         DataEvolutionCompactTaskSerializer serializer = new DataEvolutionCompactTaskSerializer();
 

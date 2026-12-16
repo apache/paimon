@@ -32,10 +32,15 @@ import org.apache.paimon.append.dataevolution.DataEvolutionDeletionVectorRewrite
 import org.apache.paimon.append.dataevolution.DataEvolutionNormalCompactTask;
 import org.apache.paimon.append.dataevolution.DataEvolutionRangeSortPlan;
 import org.apache.paimon.append.dataevolution.DataEvolutionRowIdReassigner;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BinaryVector;
+import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobData;
+import org.apache.paimon.data.BlobPlaceholder;
+import org.apache.paimon.data.BlobView;
+import org.apache.paimon.data.BlobViewStruct;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
@@ -45,6 +50,7 @@ import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVectorsIndexFile;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.format.blob.BlobFileFormat;
+import org.apache.paimon.format.blob.BlobFileMeta;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
@@ -2733,6 +2739,481 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
         List<Range> actual = blobFileRowRanges(table);
         assertThat(actual).hasSize(expectedCount);
         assertThat(actual.subList(0, expectedFirstRanges.size())).isEqualTo(expectedFirstRanges);
+    }
+
+    @Test
+    public void testSingleBlobFileDvCompactionReclaimsStorageWithNullPlaceholders()
+            throws Exception {
+        String tableName = "single_blob_dv_reclaim";
+        FileStoreTable table = createLargeBlobDvTable(tableName, false, "128 MB");
+        int blobPayloadSize = 64 * 1024;
+        writeLargeBlobRows(table, 10, blobPayloadSize);
+
+        List<DataFileMeta> initialNormalFiles = normalFiles(table);
+        List<DataFileMeta> initialBlobFiles = blobFiles(table);
+        assertThat(initialNormalFiles).hasSize(1);
+        assertThat(initialBlobFiles).hasSize(1);
+        long initialBlobSize = initialBlobFiles.get(0).fileSize();
+        assertThat(initialBlobSize).isGreaterThan(10L * blobPayloadSize);
+        assertThat(initialBlobFiles.get(0).deleteRowCount()).contains(0L);
+
+        // Delete 4 out of 10 rows (40% >= 30%): triggers single-file blob compaction even when the
+        // file already exceeds blob.target-file-size.
+        commitDeletionVectors(
+                table, Collections.singletonList(new DvSpec(new Range(0, 9), 1, 3, 5, 8)));
+
+        Map<String, String> compactOptions =
+                Collections.singletonMap(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "100 KB");
+        compactDataEvolutionTable(table.copy(compactOptions), true);
+
+        table = getTable(identifier(tableName)).copy(compactOptions);
+        assertThat(fileNames(normalFiles(table))).isEqualTo(fileNames(initialNormalFiles));
+        List<DataFileMeta> afterFirstBlobs = blobFiles(table);
+        assertThat(afterFirstBlobs).hasSize(1);
+        DataFileMeta firstCompactedBlob = afterFirstBlobs.get(0);
+        assertThat(firstCompactedBlob.fileName()).isNotEqualTo(initialBlobFiles.get(0).fileName());
+        assertThat(firstCompactedBlob.nonNullRowIdRange()).isEqualTo(new Range(0, 9));
+        assertThat(firstCompactedBlob.deleteRowCount()).contains(4L);
+        assertThat(firstCompactedBlob.fileSize())
+                .isLessThan(initialBlobSize - 3L * blobPayloadSize);
+
+        BlobFileMeta firstBlobMeta = readBlobFileMeta(table, firstCompactedBlob);
+        for (int pos = 0; pos < 10; pos++) {
+            boolean deleted = pos == 1 || pos == 3 || pos == 5 || pos == 8;
+            assertThat(firstBlobMeta.isNull(pos)).isEqualTo(deleted);
+            assertThat(firstBlobMeta.isPlaceHolder(pos)).isFalse();
+        }
+        assertLargeBlobRowsWithRowIds(table, 10, blobPayloadSize, 1, 3, 5, 8);
+        assertDeletionFileRanges(planDataSplit(table, new Range(0, 9)), new Range(0, 9));
+
+        // Second compaction plan on the same snapshot must produce zero tasks (no infinite loop).
+        assertThat(planAllCompactionTasks(table, true)).isEmpty();
+
+        // Delete 2 more rows out of 6 remaining live rows (33.3% >= 30%, even though 2/10 < 30%).
+        commitDeletionVectors(
+                table, Collections.singletonList(new DvSpec(new Range(0, 9), 1, 3, 5, 8, 0, 9)));
+        compactDataEvolutionTable(table, true);
+
+        table = getTable(identifier(tableName)).copy(compactOptions);
+        List<DataFileMeta> afterSecondBlobs = blobFiles(table);
+        assertThat(afterSecondBlobs).hasSize(1);
+        DataFileMeta secondCompactedBlob = afterSecondBlobs.get(0);
+        assertThat(secondCompactedBlob.deleteRowCount()).contains(6L);
+        assertThat(secondCompactedBlob.fileSize())
+                .isLessThan(firstCompactedBlob.fileSize() - blobPayloadSize);
+        assertLargeBlobRowsWithRowIds(table, 10, blobPayloadSize, 0, 1, 3, 5, 8, 9);
+        assertThat(planAllCompactionTasks(table, true)).isEmpty();
+
+        // Delete all remaining 4 live rows (100% of remaining live rows).
+        commitDeletionVectors(
+                table,
+                Collections.singletonList(
+                        new DvSpec(new Range(0, 9), 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)));
+        compactDataEvolutionTable(table, true);
+
+        table = getTable(identifier(tableName)).copy(compactOptions);
+        List<DataFileMeta> afterAllDeletedBlobs = blobFiles(table);
+        assertThat(afterAllDeletedBlobs).hasSize(1);
+        DataFileMeta allNullBlob = afterAllDeletedBlobs.get(0);
+        assertThat(allNullBlob.deleteRowCount()).contains(10L);
+        assertThat(allNullBlob.fileSize()).isLessThan(1024L);
+        BlobFileMeta allNullMeta = readBlobFileMeta(table, allNullBlob);
+        for (int pos = 0; pos < 10; pos++) {
+            assertThat(allNullMeta.isNull(pos)).isTrue();
+        }
+        assertLargeBlobRowsWithRowIds(table, 10, blobPayloadSize, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+        assertThat(planAllCompactionTasks(table, true)).isEmpty();
+    }
+
+    @Test
+    public void testMultiBlobFilesUnderOneNormalOnlyRewritesQualifyingBlobFile() throws Exception {
+        String tableName = "multi_blob_selective_dv_reclaim";
+        int blobPayloadSize = 64 * 1024;
+        // 300 KB target rolls 10 x 64 KB rows into 2 large blob files [0, 4] and [5, 9].
+        FileStoreTable table = createLargeBlobDvTable(tableName, false, "300 KB");
+        writeLargeBlobRows(table, 10, blobPayloadSize);
+
+        assertThat(normalFiles(table)).hasSize(1);
+        List<DataFileMeta> initialBlobs = blobFiles(table);
+        assertThat(initialBlobs).hasSize(2);
+        DataFileMeta firstBlob = initialBlobs.get(0);
+        DataFileMeta secondBlob = initialBlobs.get(1);
+        assertThat(firstBlob.nonNullRowIdRange()).isEqualTo(new Range(0, 4));
+        assertThat(secondBlob.nonNullRowIdRange()).isEqualTo(new Range(5, 9));
+
+        // 3/5 (60%) deleted in first blob, 1/5 (20% < 30%) deleted in second blob.
+        commitDeletionVectors(
+                table, Collections.singletonList(new DvSpec(new Range(0, 9), 0, 2, 4, 7)));
+
+        // Keep blobTargetFileSize smaller than estimated post-reclaim size so firstBlob stays
+        // standalone and does not merge with secondBlob.
+        Map<String, String> dynamicOptions = new HashMap<>();
+        dynamicOptions.put(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "100 KB");
+        compactDataEvolutionTable(table.copy(dynamicOptions), true);
+
+        table = getTable(identifier(tableName)).copy(dynamicOptions);
+        List<DataFileMeta> afterBlobs = blobFiles(table);
+        assertThat(afterBlobs).hasSize(2);
+        assertThat(afterBlobs.get(0).fileName()).isNotEqualTo(firstBlob.fileName());
+        assertThat(afterBlobs.get(0).deleteRowCount()).contains(3L);
+        assertThat(afterBlobs.get(0).fileSize())
+                .isLessThan(firstBlob.fileSize() - 2L * blobPayloadSize);
+        // Second blob stayed below threshold and must remain untouched.
+        assertThat(afterBlobs.get(1).fileName()).isEqualTo(secondBlob.fileName());
+        assertThat(afterBlobs.get(1).deleteRowCount()).contains(0L);
+
+        assertLargeBlobRowsWithRowIds(table, 10, blobPayloadSize, 0, 2, 4, 7);
+        assertThat(planAllCompactionTasks(table, true)).isEmpty();
+    }
+
+    @Test
+    public void testMultiBlobMergePurgesDeletionVectorsAndSetsDeleteRowCount() throws Exception {
+        String tableName = "multi_blob_merge_dv_purge";
+        int blobPayloadSize = 64 * 1024;
+        FileStoreTable table = createLargeBlobDvTable(tableName, false, "1 b");
+        writeLargeBlobRows(table, 5, blobPayloadSize);
+
+        assertThat(normalFiles(table)).hasSize(1);
+        assertThat(blobFiles(table)).hasSize(5);
+        long totalInitialBlobSize =
+                blobFiles(table).stream().mapToLong(DataFileMeta::fileSize).sum();
+
+        // Only 1/5 (20% < 30%) deleted, but small-file merge still compacts all 5 files.
+        commitDeletionVectors(table, Collections.singletonList(new DvSpec(new Range(0, 4), 2)));
+
+        Map<String, String> dynamicOptions = new HashMap<>();
+        dynamicOptions.put(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "128 MB");
+        compactDataEvolutionTable(table.copy(dynamicOptions), true);
+
+        table = getTable(identifier(tableName)).copy(dynamicOptions);
+        List<DataFileMeta> afterBlobs = blobFiles(table);
+        assertThat(afterBlobs).hasSize(1);
+        DataFileMeta mergedBlob = afterBlobs.get(0);
+        assertThat(mergedBlob.deleteRowCount()).contains(1L);
+        assertThat(mergedBlob.fileSize()).isLessThan(totalInitialBlobSize - blobPayloadSize / 2L);
+        BlobFileMeta mergedMeta = readBlobFileMeta(table, mergedBlob);
+        assertThat(mergedMeta.isNull(2)).isTrue();
+        assertLargeBlobRowsWithRowIds(table, 5, blobPayloadSize, 2);
+        assertThat(planAllCompactionTasks(table, true)).isEmpty();
+    }
+
+    @Test
+    public void testBlobNotNullColumnDvCompactionReadsCleanly() throws Exception {
+        String tableName = "blob_not_null_dv_reclaim";
+        int blobPayloadSize = 32 * 1024;
+        FileStoreTable table = createLargeBlobDvTable(tableName, true, "128 MB");
+        writeLargeBlobRows(table, 5, blobPayloadSize);
+        assertThat(blobFiles(table)).hasSize(1);
+
+        commitDeletionVectors(table, Collections.singletonList(new DvSpec(new Range(0, 4), 1, 3)));
+        Map<String, String> compactOptions =
+                Collections.singletonMap(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "50 KB");
+        compactDataEvolutionTable(table.copy(compactOptions), true);
+
+        table = getTable(identifier(tableName)).copy(compactOptions);
+        List<DataFileMeta> afterBlobs = blobFiles(table);
+        assertThat(afterBlobs).hasSize(1);
+        assertThat(afterBlobs.get(0).deleteRowCount()).contains(2L);
+        BlobFileMeta blobMeta = readBlobFileMeta(table, afterBlobs.get(0));
+        assertThat(blobMeta.isNull(1)).isTrue();
+        assertThat(blobMeta.isNull(3)).isTrue();
+        assertLargeBlobRowsWithRowIds(table, 5, blobPayloadSize, 1, 3);
+        assertThat(planAllCompactionTasks(table, true)).isEmpty();
+    }
+
+    @Test
+    public void testBlobViewDownstreamRemainsValidAfterUpstreamDvBlobCompaction() throws Exception {
+        String upstreamName = "upstream_blob_dv";
+        String downstreamName = "downstream_blob_view";
+        int blobPayloadSize = 64 * 1024;
+        FileStoreTable upstream = createLargeBlobDvTable(upstreamName, false, "128 MB");
+        writeLargeBlobRows(upstream, 5, blobPayloadSize);
+        assertThat(blobFiles(upstream)).hasSize(1);
+        long initialBlobSize = blobFiles(upstream).get(0).fileSize();
+
+        Schema.Builder downstreamSchema = Schema.newBuilder();
+        downstreamSchema.column("id", DataTypes.INT());
+        downstreamSchema.column("image", DataTypes.BLOB());
+        downstreamSchema.option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
+        downstreamSchema.option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
+        downstreamSchema.option(CoreOptions.BLOB_FIELD.key(), "image");
+        downstreamSchema.option(CoreOptions.BLOB_VIEW_FIELD.key(), "image");
+        catalog.createTable(identifier(downstreamName), downstreamSchema.build(), false);
+        FileStoreTable downstream = getTable(identifier(downstreamName));
+
+        int upstreamBlobFieldId = upstream.rowType().getField("f2").id();
+        Identifier upstreamId = identifier(upstreamName);
+        BatchWriteBuilder downstreamWriteBuilder = downstream.newBatchWriteBuilder();
+        try (BatchTableWrite write = downstreamWriteBuilder.newWrite();
+                BatchTableCommit commit = downstreamWriteBuilder.newCommit()) {
+            // Downstream references surviving upstream rows 0, 2, 4 by _ROW_ID.
+            for (long rowId : new long[] {0L, 2L, 4L}) {
+                write.write(
+                        GenericRow.of(
+                                (int) rowId,
+                                Blob.fromView(
+                                        new BlobViewStruct(
+                                                upstreamId, upstreamBlobFieldId, rowId))));
+            }
+            commit.commit(write.prepareCommit());
+        }
+
+        // Delete rows 1 and 3 in upstream (40% >= 30%) and compact upstream blob file.
+        commitDeletionVectors(
+                upstream, Collections.singletonList(new DvSpec(new Range(0, 4), 1, 3)));
+        Map<String, String> compactOptions =
+                Collections.singletonMap(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "100 KB");
+        compactDataEvolutionTable(upstream.copy(compactOptions), true);
+
+        upstream = getTable(upstreamId).copy(compactOptions);
+        assertThat(blobFiles(upstream)).hasSize(1);
+        DataFileMeta compactedBlob = blobFiles(upstream).get(0);
+        assertThat(compactedBlob.deleteRowCount()).contains(2L);
+        assertThat(compactedBlob.fileSize()).isLessThan(initialBlobSize - blobPayloadSize);
+
+        // Downstream BlobView must still resolve every referenced live row without row-ID drift.
+        downstream = getTable(identifier(downstreamName));
+        ReadBuilder readBuilder = downstream.newReadBuilder();
+        Map<Integer, byte[]> resolved = new HashMap<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().createReader(readBuilder.newScan().plan())) {
+            reader.forEachRemaining(
+                    row -> {
+                        int id = row.getInt(0);
+                        Blob blob = row.getBlob(1);
+                        assertThat(blob).isInstanceOf(BlobView.class);
+                        assertThat(((BlobView) blob).isResolved()).isTrue();
+                        resolved.put(id, blob.toData());
+                    });
+        }
+        assertThat(resolved.keySet()).containsExactlyInAnyOrder(0, 2, 4);
+        for (int id : new int[] {0, 2, 4}) {
+            assertThat(resolved.get(id)).isEqualTo(largeBlobPayload(id, blobPayloadSize));
+        }
+    }
+
+    @Test
+    public void testAdjacentShrunkLargeBlobFilesMergeInSinglePass() throws Exception {
+        String tableName = "adjacent_shrunk_blobs_merge";
+        int blobPayloadSize = 64 * 1024;
+        // 300 KB rolls 10 x 64 KB rows into 2 large blob files: [0, 4] and [5, 9] (~320 KB each).
+        FileStoreTable table = createLargeBlobDvTable(tableName, false, "300 KB");
+        writeLargeBlobRows(table, 10, blobPayloadSize);
+        assertThat(blobFiles(table)).hasSize(2);
+
+        // Delete 3/5 (60%) in each file -> estimated post-reclaim size ~128 KB each, 256 KB total.
+        commitDeletionVectors(
+                table, Collections.singletonList(new DvSpec(new Range(0, 9), 0, 1, 2, 5, 6, 7)));
+        compactDataEvolutionTable(table, true);
+
+        table = getTable(identifier(tableName));
+        List<DataFileMeta> afterBlobs = blobFiles(table);
+        assertThat(afterBlobs).hasSize(1);
+        assertThat(afterBlobs.get(0).nonNullRowIdRange()).isEqualTo(new Range(0, 9));
+        assertThat(afterBlobs.get(0).deleteRowCount()).contains(6L);
+        assertLargeBlobRowsWithRowIds(table, 10, blobPayloadSize, 0, 1, 2, 5, 6, 7);
+        assertThat(planAllCompactionTasks(table, true)).isEmpty();
+    }
+
+    @Test
+    public void testIncrementalBlobCompactionPreservesLivePlaceholdersWhileNullingDeletedRows()
+            throws Exception {
+        String tableName = "incremental_blob_dv_placeholders";
+        int blobPayloadSize = 32 * 1024;
+        FileStoreTable table = createLargeBlobDvTable(tableName, false, "128 MB");
+        writeLargeBlobRows(table, 6, blobPayloadSize);
+        String baseBlobFileName = blobFiles(table).get(0).fileName();
+
+        // Write two small partial blob updates covering [0, 5] with placeholders on untouched rows.
+        writePartialBlobFile(table, 0L, 6, Collections.singletonMap(0, new byte[] {101}));
+        writePartialBlobFile(table, 0L, 6, Collections.singletonMap(4, new byte[] {104}));
+
+        // Delete row 2 (placeholder in both newer files!) and row 4 (updated in second partial).
+        // Use high deletion ratio (0.8) so the base blob file stays retained under incremental
+        // mode.
+        commitDeletionVectors(table, Collections.singletonList(new DvSpec(new Range(0, 5), 2, 4)));
+
+        Map<String, String> dynamicOptions = new HashMap<>();
+        dynamicOptions.put(CoreOptions.DATA_EVOLUTION_COMPACTION_INCREMENTAL_ENABLED.key(), "true");
+        dynamicOptions.put(CoreOptions.BLOB_COMPACTION_DELETION_RATIO.key(), "0.8");
+        compactDataEvolutionTable(table.copy(dynamicOptions), true);
+
+        table = getTable(identifier(tableName)).copy(dynamicOptions);
+        List<DataFileMeta> blobs = blobFiles(table);
+        assertThat(blobs).hasSize(2);
+        DataFileMeta retainedBase =
+                blobs.stream()
+                        .filter(f -> f.fileName().equals(baseBlobFileName))
+                        .findFirst()
+                        .orElseThrow(AssertionError::new);
+        DataFileMeta compactedNewer =
+                blobs.stream()
+                        .filter(f -> !f.fileName().equals(baseBlobFileName))
+                        .findFirst()
+                        .orElseThrow(AssertionError::new);
+        assertThat(retainedBase.deleteRowCount()).contains(0L);
+        assertThat(compactedNewer.deleteRowCount()).contains(2L);
+
+        BlobFileMeta newerMeta = readBlobFileMeta(table, compactedNewer);
+        // Live untouched rows 1, 3, 5 keep PLACE_HOLDER so reads fall back to retainedBase.
+        assertThat(newerMeta.isPlaceHolder(1)).isTrue();
+        assertThat(newerMeta.isPlaceHolder(3)).isTrue();
+        assertThat(newerMeta.isPlaceHolder(5)).isTrue();
+        // Deleted rows 2 and 4 become NULL_LENGTH (terminating fallback and reclaiming payload).
+        assertThat(newerMeta.isNull(2)).isTrue();
+        assertThat(newerMeta.isNull(4)).isTrue();
+        // Live updated row 0 stays non-null.
+        assertThat(newerMeta.isNull(0)).isFalse();
+        assertThat(newerMeta.isPlaceHolder(0)).isFalse();
+
+        ReadBuilder readBuilder =
+                table.newReadBuilder()
+                        .withReadType(SpecialFields.rowTypeWithRowId(table.rowType()));
+        Map<Long, byte[]> actual = new HashMap<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().createReader(readBuilder.newScan().plan())) {
+            reader.forEachRemaining(row -> actual.put(row.getLong(3), row.getBlob(2).toData()));
+        }
+        assertThat(actual.keySet()).containsExactlyInAnyOrder(0L, 1L, 3L, 5L);
+        assertThat(actual.get(0L)).isEqualTo(new byte[] {101});
+        assertThat(actual.get(1L)).isEqualTo(largeBlobPayload(1, blobPayloadSize));
+        assertThat(actual.get(3L)).isEqualTo(largeBlobPayload(3, blobPayloadSize));
+        assertThat(actual.get(5L)).isEqualTo(largeBlobPayload(5, blobPayloadSize));
+    }
+
+    private void writePartialBlobFile(
+            FileStoreTable table, long firstRowId, int rowCount, Map<Integer, byte[]> updates)
+            throws Exception {
+        RowType blobType = table.rowType().project(Collections.singletonList("f2"));
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite().withWriteType(blobType);
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int i = 0; i < rowCount; i++) {
+                byte[] updated = updates.get(i);
+                write.write(
+                        GenericRow.of(
+                                updated == null
+                                        ? BlobPlaceholder.INSTANCE
+                                        : new BlobData(updated)));
+            }
+            List<CommitMessage> messages = write.prepareCommit();
+            setFirstRowId(messages, firstRowId);
+            commit.commit(messages);
+        }
+    }
+
+    private FileStoreTable createLargeBlobDvTable(
+            String tableName, boolean notNullBlob, String blobTargetFileSize) throws Exception {
+        Schema.Builder schemaBuilder = Schema.newBuilder();
+        schemaBuilder.column("f0", DataTypes.INT());
+        schemaBuilder.column("f1", DataTypes.STRING());
+        schemaBuilder.column("f2", notNullBlob ? DataTypes.BLOB().notNull() : DataTypes.BLOB());
+        schemaBuilder.option(CoreOptions.TARGET_FILE_SIZE.key(), "128 MB");
+        schemaBuilder.option(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), blobTargetFileSize);
+        schemaBuilder.option(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "5");
+        schemaBuilder.option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true");
+        schemaBuilder.option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true");
+        schemaBuilder.option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
+        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_ENABLED.key(), "true");
+        schemaBuilder.option(CoreOptions.BLOB_COMPACTION_DELETION_RATIO.key(), "0.3");
+        catalog.createTable(identifier(tableName), schemaBuilder.build(), false);
+        return getTable(identifier(tableName));
+    }
+
+    private void writeLargeBlobRows(FileStoreTable table, int count, int payloadSize)
+            throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int rowId = 0; rowId < count; rowId++) {
+                write.write(
+                        GenericRow.of(
+                                rowId,
+                                BinaryString.fromString("name-" + rowId),
+                                new BlobData(largeBlobPayload(rowId, payloadSize))));
+            }
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    private static byte[] largeBlobPayload(int rowId, int payloadSize) {
+        byte[] data = new byte[payloadSize];
+        Arrays.fill(data, (byte) (rowId + 1));
+        return data;
+    }
+
+    private static List<DataFileMeta> normalFiles(FileStoreTable table) {
+        return table.store().newScan().plan().files().stream()
+                .map(ManifestEntry::file)
+                .filter(DataEvolutionDeletionVectorTest::isNormalFile)
+                .sorted(Comparator.comparingLong(DataFileMeta::nonNullFirstRowId))
+                .collect(Collectors.toList());
+    }
+
+    private static List<DataFileMeta> blobFiles(FileStoreTable table) {
+        return table.store().newScan().plan().files().stream()
+                .map(ManifestEntry::file)
+                .filter(file -> BlobFileFormat.isBlobFile(file.fileName()))
+                .sorted(Comparator.comparingLong(DataFileMeta::nonNullFirstRowId))
+                .collect(Collectors.toList());
+    }
+
+    private static BlobFileMeta readBlobFileMeta(FileStoreTable table, DataFileMeta blobFile)
+            throws IOException {
+        Path path =
+                table.store()
+                        .pathFactory()
+                        .createDataFilePathFactory(BinaryRow.EMPTY_ROW, 0)
+                        .toPath(blobFile);
+        try (SeekableInputStream in = table.fileIO().newInputStream(path)) {
+            return new BlobFileMeta(in, blobFile.fileSize(), null);
+        }
+    }
+
+    private static List<DataEvolutionCompactTask> planAllCompactionTasks(
+            FileStoreTable table, boolean compactBlob) {
+        Snapshot snapshot = table.latestSnapshot().get();
+        DataEvolutionCompactCoordinator coordinator =
+                new DataEvolutionCompactCoordinator(table, compactBlob, false, snapshot);
+        List<DataEvolutionCompactTask> tasks = new ArrayList<>();
+        try {
+            while (true) {
+                tasks.addAll(coordinator.plan());
+            }
+        } catch (EndOfScanException ignored) {
+        }
+        return tasks;
+    }
+
+    private static void assertLargeBlobRowsWithRowIds(
+            FileStoreTable table, int totalRows, int payloadSize, long... deletedRowIds)
+            throws IOException {
+        ReadBuilder readBuilder =
+                table.newReadBuilder()
+                        .withReadType(SpecialFields.rowTypeWithRowId(table.rowType()));
+        Map<Long, byte[]> actual = new HashMap<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().createReader(readBuilder.newScan().plan())) {
+            reader.forEachRemaining(
+                    row -> {
+                        int id = row.getInt(0);
+                        long rowId = row.getLong(3);
+                        assertThat(rowId).isEqualTo((long) id);
+                        assertThat(row.getString(1).toString()).isEqualTo("name-" + id);
+                        assertThat(row.isNullAt(2)).isFalse();
+                        actual.put(rowId, row.getBlob(2).toData());
+                    });
+        }
+        List<Long> expectedRowIds = new ArrayList<>();
+        for (int rowId = 0; rowId < totalRows; rowId++) {
+            if (!isDeleted(rowId, deletedRowIds)) {
+                expectedRowIds.add((long) rowId);
+            }
+        }
+        assertThat(actual.keySet()).containsExactlyInAnyOrderElementsOf(expectedRowIds);
+        for (long rowId : expectedRowIds) {
+            assertThat(actual.get(rowId)).isEqualTo(largeBlobPayload((int) rowId, payloadSize));
+        }
     }
 
     private static void assertBlobFileRowRanges(FileStoreTable table, List<Range> expected) {
