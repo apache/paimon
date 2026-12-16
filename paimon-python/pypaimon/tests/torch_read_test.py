@@ -718,6 +718,7 @@ class TorchReadTest(unittest.TestCase):
         print(f"✓ Test passed: Successfully read {len(all_user_ids)} rows with correct data")
 
     def test_map_demand_reads_requested_blobs_only(self):
+        from pypaimon.common.file_io import pread
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
         from pypaimon.globalindex.indexed_split import IndexedSplit
         from pypaimon.read.query_auth_split import QueryAuthSplit
@@ -790,6 +791,15 @@ class TorchReadTest(unittest.TestCase):
         for workers in (None, 1, 4, 128):
             other = read.to_torch(splits[::-1], blob_parallelism=workers)
             self.assertEqual(expected[5:] + expected[:5], other[:])
+
+        # Each image fits in one read, but their merged byte range does not.
+        def short_pread(stream, length, offset):
+            return pread(stream, min(length, 8), offset)
+
+        with patch('pypaimon.common.file_io.pread', short_pread):
+            for workers in (None, 1):
+                batch = read.to_torch(splits, blob_parallelism=workers).__getitems__([1, 0, 1])
+                self.assertEqual([expected[1], expected[0], expected[1]], batch)
 
         auth = TableQueryAuthResult(filter=None, column_masking=None)
         protected = [QueryAuthSplit(s, auth) for s in splits]
