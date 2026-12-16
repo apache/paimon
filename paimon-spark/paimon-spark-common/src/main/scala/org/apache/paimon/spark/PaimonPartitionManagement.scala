@@ -184,7 +184,7 @@ trait PaimonPartitionManagement extends SupportsAtomicPartitionManagement with L
    */
   private def toPartitionPredicate(values: Seq[Array[AnyRef]]): PartitionPredicate = {
     if (values.isEmpty) {
-      PartitionPredicate.fromPredicate(partitionRowType, PredicateBuilder.alwaysFalse())
+      PartitionPredicate.ALWAYS_FALSE
     } else if (values.forall(_.length == partitionRowType.getFieldCount)) {
       val serializer = new InternalRowSerializer(partitionRowType)
       PartitionPredicate.fromMultiple(

@@ -164,6 +164,12 @@ TRUNCATE TABLE my_table;
 TRUNCATE TABLE my_table PARTITION (dt = '2025-01-01');
 ```
 
+For a Paimon snapshot table, `TRUNCATE TABLE ... PARTITION` and
+[`DROP PARTITION`](./sql-alter#dropping-partitions) match timestamps at the partition column's
+precision. For example, on a `TIMESTAMP(3)` column, `.123000` matches `.123`, but `.123999` does
+not. The Paimon Spark SQL extensions reject timestamp strings with nonzero digits beyond
+microseconds, such as `.123000001`, because Spark would discard those digits.
+
 On a Format Table read through Paimon (`format-table.implementation = paimon`, the default),
 `TRUNCATE TABLE` deletes the data files of the table or of the named partitions and keeps the
 partitions: their directories remain, and with `metastore.partitioned-table = true` so do their
