@@ -138,7 +138,7 @@ def test_table_and_loader_reuse_catalog_without_pinning_latest(catalog):
     assert table._native_table() is handles[0]
 
 
-@pytest.mark.parametrize('warehouse', ['./local warehouse', 'file:local%20warehouse'])
+@pytest.mark.parametrize('warehouse', ['./local warehouse', 'missing/../local warehouse', 'file:local%20warehouse'])
 def test_relative_warehouse_retains_native_location(tmp_path, monkeypatch, warehouse):
     pytest.importorskip('pypaimon_rust.datafusion')
     monkeypatch.chdir(tmp_path)
