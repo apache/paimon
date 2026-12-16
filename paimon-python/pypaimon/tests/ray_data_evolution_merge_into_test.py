@@ -185,13 +185,15 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             reassigned, 1 << 30, 'manifest-{}'.format(token))
         base_manifest_list = 'manifest-list-{}-0'.format(token)
         delta_manifest_list = 'manifest-list-{}-1'.format(token)
-        manifest_list.write(base_manifest_list, manifests)
-        manifest_list.write(delta_manifest_list, [])
+        base_size = manifest_list.write(base_manifest_list, manifests)
+        delta_size = manifest_list.write(delta_manifest_list, [])
         snapshot = replace(
             latest,
             id=latest.id + 1,
             base_manifest_list=base_manifest_list,
+            base_manifest_list_size=base_size,
             delta_manifest_list=delta_manifest_list,
+            delta_manifest_list_size=delta_size,
             delta_record_count=0,
             commit_user='reassign-row-id-test',
             commit_identifier=0,

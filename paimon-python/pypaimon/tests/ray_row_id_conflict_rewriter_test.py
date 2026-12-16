@@ -32,7 +32,7 @@ from pypaimon.write.row_id_conflict import RowIdExistenceConflict
 
 class RayRowIdConflictRewriterTest(unittest.TestCase):
 
-    def test_cross_schema_check_selects_python_before_dispatch(self):
+    def test_cross_schema_check_preserves_native_dispatch(self):
         table = Mock()
         table.options.native_commit_enabled.return_value = True
         base = Mock(id=1, schema_id=0)
@@ -40,8 +40,8 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
         messages = [self._message(1, 'staged')]
         with patch('pypaimon.ray.row_id_conflict_rewriter.check_row_id_conflicts') as check:
             _validate_no_logical_conflict(table, messages, latest, base)
-        table.copy.assert_called_once_with({'commit.native.enabled': 'false'})
-        check.assert_called_once_with(table.copy.return_value, messages, 2, 1)
+        table.copy.assert_not_called()
+        check.assert_called_once_with(table, messages, 2, 1)
 
     def test_same_schema_native_check_failure_is_not_replayed(self):
         table = Mock()
