@@ -37,10 +37,11 @@ import java.util.Map;
 import java.util.stream.IntStream;
 
 import static org.apache.paimon.flink.action.MultiTablesSinkMode.COMBINED;
-import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.ALL_DATE_TO_STRING;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.BIGINT_UNSIGNED_TO_BIGINT;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.CHAR_TO_STRING;
+import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.DATE_TO_STRING;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.LONGTEXT_TO_BYTES;
+import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TIMESTAMP_TO_STRING;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TINYINT1_NOT_BOOL;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TO_NULLABLE;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TO_STRING;
@@ -679,18 +680,19 @@ public class MySqlCdcTypeMappingITCase extends MySqlActionITCaseBase {
         }
     }
 
-    // ----------------------------------- all-date-to-string --------------------------------------
+    // ------------------------------ date-to-string / timestamp-to-string ------------------------
 
     @Test
     @Timeout(60)
-    public void testAllDateToString() throws Exception {
+    public void testDateAndTimestampToString() throws Exception {
         Map<String, String> mySqlConfig = getBasicMySqlConfig();
         mySqlConfig.put("database-name", "all_date_to_string_test");
 
         MySqlSyncDatabaseAction action =
                 syncDatabaseActionBuilder(mySqlConfig)
                         .withMode(COMBINED.configString())
-                        .withTypeMappingModes(ALL_DATE_TO_STRING.configString())
+                        .withTypeMappingModes(
+                                DATE_TO_STRING.configString(), TIMESTAMP_TO_STRING.configString())
                         .withTableConfig(getBasicTableConfig())
                         .build();
         runActionWithDefaultEnv(action);

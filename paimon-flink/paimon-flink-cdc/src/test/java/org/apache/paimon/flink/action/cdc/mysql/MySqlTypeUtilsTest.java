@@ -29,17 +29,40 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class MySqlTypeUtilsTest {
 
     @Test
-    public void testAllDateToString() {
-        TypeMapping typeMapping = TypeMapping.parse(new String[] {"all-date-to-string"});
+    public void testDateToString() {
+        TypeMapping typeMapping = TypeMapping.parse(new String[] {"date-to-string"});
 
         assertThat(MySqlTypeUtils.toDataType("DATE", null, null, typeMapping))
                 .isEqualTo(DataTypes.STRING());
+
+        // date-to-string must not affect DATETIME / TIMESTAMP
+        assertThat(MySqlTypeUtils.toDataType("DATETIME", 19, null, typeMapping))
+                .isEqualTo(DataTypes.TIMESTAMP(0));
+        assertThat(MySqlTypeUtils.toDataType("TIMESTAMP", 26, 6, typeMapping))
+                .isEqualTo(DataTypes.TIMESTAMP(6));
+    }
+
+    @Test
+    public void testTimestampToString() {
+        TypeMapping typeMapping = TypeMapping.parse(new String[] {"timestamp-to-string"});
+
         assertThat(MySqlTypeUtils.toDataType("DATETIME", 19, null, typeMapping))
                 .isEqualTo(DataTypes.STRING());
         assertThat(MySqlTypeUtils.toDataType("TIMESTAMP", 26, 6, typeMapping))
                 .isEqualTo(DataTypes.STRING());
 
-        // types other than DATE / DATETIME / TIMESTAMP must not be affected
+        // timestamp-to-string must not affect DATE and TIME
+        assertThat(MySqlTypeUtils.toDataType("DATE", null, null, typeMapping))
+                .isEqualTo(DataTypes.DATE());
+        assertThat(MySqlTypeUtils.toDataType("TIME", null, null, typeMapping))
+                .isEqualTo(DataTypes.TIME());
+    }
+
+    @Test
+    public void testOtherTypesNotAffected() {
+        TypeMapping typeMapping =
+                TypeMapping.parse(new String[] {"date-to-string", "timestamp-to-string"});
+
         assertThat(MySqlTypeUtils.toDataType("INT", null, null, typeMapping))
                 .isEqualTo(DataTypes.INT());
         assertThat(MySqlTypeUtils.toDataType("VARCHAR", 10, null, typeMapping))

@@ -64,7 +64,8 @@
                 <li>"longtext-to-bytes": maps MySQL LONGTEXT types to BYTES.</li>
                 <li>"bigint-unsigned-to-bigint": maps MySQL BIGINT UNSIGNED, BIGINT UNSIGNED ZEROFILL, SERIAL to BIGINT. You should ensure overflow won't occur when using this option.</li>
                 <li>"decimal-no-change": Ignore decimal type change.</li>
-                <li>"all-date-to-string": maps DATE, DATETIME and TIMESTAMP to STRING.</li>
+                <li>"date-to-string": maps DATE to STRING.</li>
+                <li>"timestamp-to-string": maps DATETIME and TIMESTAMP to STRING.</li>
                 <li>"allow-non-string-to-string": allows an existing non-string column to evolve to a string type.</li>
             </ul>
             See <a href="./schema-evolution#mapping-options">type mapping options</a> for details.
