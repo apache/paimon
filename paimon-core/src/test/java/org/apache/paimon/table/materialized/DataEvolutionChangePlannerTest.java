@@ -67,6 +67,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -93,6 +95,39 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
                 .hasValue(Collections.singletonList(new Range(2, 2)));
         assertThat(plan(source, unrelated, appended, "value"))
                 .hasValue(Collections.singletonList(new Range(0, 2)));
+    }
+
+    @Test
+    public void testPrefetchesDeltasInParallel() throws Exception {
+        FileStoreTable source = createUnpartitionedSource();
+        Snapshot start = append(source, GenericRow.of(10, 100));
+        Snapshot first = append(source, GenericRow.of(11, 110));
+        Snapshot end = append(source, GenericRow.of(12, 120));
+
+        CountDownLatch secondOpened = new CountDownLatch(1);
+        TraceableFileIO io =
+                new TraceableFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        if (path.getName().equals(first.deltaManifestList())) {
+                            try {
+                                assertThat(secondOpened.await(30, TimeUnit.SECONDS)).isTrue();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException(e);
+                            }
+                        } else if (path.getName().equals(end.deltaManifestList())) {
+                            secondOpened.countDown();
+                        }
+                        return super.newInputStream(path);
+                    }
+                };
+        FileStoreTable observed =
+                FileStoreTableFactory.create(io, source.location())
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "2"));
+        assertThat(plan(observed, start, end)).hasValue(Collections.singletonList(new Range(1, 2)));
     }
 
     @Test

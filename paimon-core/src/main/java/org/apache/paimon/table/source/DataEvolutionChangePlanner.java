@@ -35,11 +35,13 @@ import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.DataEvolutionUtils;
+import org.apache.paimon.utils.ManifestReadThreadPool;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
+import org.apache.paimon.utils.ThreadPoolUtils.CloseableBatchIterator;
 
 import javax.annotation.Nullable;
 
@@ -55,6 +57,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.LongStream;
 
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
@@ -68,15 +72,19 @@ public final class DataEvolutionChangePlanner {
     private final FileStoreTable table;
     private final SnapshotManager snapshots;
     private final ManifestList manifestList;
-    private final ManifestFile manifestFile;
+    private final ManifestFile.Factory manifestFileFactory;
     private final IndexFileHandler indexFileHandler;
     private final Map<Long, TableSchema> schemas = new HashMap<>();
+
+    // Consecutive comparisons share one index manifest. Only the ordered consumer uses this cache.
+    @Nullable private String lastIndexManifest;
+    private Map<String, Pair<BinaryRow, DeletionFile>> lastDeletionFiles = Collections.emptyMap();
 
     public DataEvolutionChangePlanner(FileStoreTable table) {
         this.table = table;
         this.snapshots = table.snapshotManager();
         this.manifestList = table.store().manifestListFactory().create();
-        this.manifestFile = table.store().manifestFileFactory().create();
+        this.manifestFileFactory = table.store().manifestFileFactory();
         this.indexFileHandler = table.store().newIndexFileHandler();
     }
 
@@ -129,24 +137,31 @@ public final class DataEvolutionChangePlanner {
             return Optional.empty();
         }
         List<Range> changes = new ArrayList<>();
-        Snapshot previous = start;
-        while (previous.id() < end.id()) {
-            try {
-                Snapshot next =
-                        previous.id() + 1 == end.id()
-                                ? end
-                                : snapshots.tryGetSnapshot(previous.id() + 1);
-                if (!collectChanges(previous, next, dependencies, changes)) {
+        List<Long> ids =
+                LongStream.rangeClosed(start.id() + 1, end.id())
+                        .boxed()
+                        .collect(Collectors.toList());
+        // Prefetch one bounded batch at a time. Compare adjacent snapshots in commit order.
+        try (CloseableBatchIterator<Pair<Snapshot, List<ManifestEntry>>> deltas =
+                ManifestReadThreadPool.sequentialBatchedExecuteCloseable(
+                        id -> Collections.singletonList(loadDelta(id, end)),
+                        ids,
+                        table.coreOptions().scanManifestParallelism())) {
+            Snapshot previous = start;
+            while (deltas.hasNext()) {
+                Pair<Snapshot, List<ManifestEntry>> delta = deltas.next();
+                Snapshot next = delta.getLeft();
+                if (!collectChanges(previous, next, delta.getRight(), dependencies, changes)) {
                     return Optional.empty();
                 }
                 previous = next;
-            } catch (IOException | RuntimeException e) {
-                // Historical manifests and DVs can disappear during expiry or metadata repair.
-                if (findThrowable(e, FileNotFoundException.class).isPresent()) {
-                    return Optional.empty();
-                }
-                throw e;
             }
+        } catch (IOException | RuntimeException e) {
+            // Historical manifests and DVs can disappear during expiry or metadata repair.
+            if (findThrowable(e, FileNotFoundException.class).isPresent()) {
+                return Optional.empty();
+            }
+            throw e;
         }
         return Optional.of(Range.sortAndMergeOverlap(changes, true));
     }
@@ -154,6 +169,7 @@ public final class DataEvolutionChangePlanner {
     private boolean collectChanges(
             Snapshot before,
             Snapshot after,
+            List<ManifestEntry> delta,
             @Nullable Set<Integer> dependencies,
             List<Range> changes)
             throws IOException {
@@ -167,7 +183,6 @@ public final class DataEvolutionChangePlanner {
             return false;
         }
 
-        List<ManifestEntry> delta = readDelta(after);
         if (after.commitKind() == Snapshot.CommitKind.COMPACT) {
             if (!oldNextRowId.equals(newNextRowId)) {
                 // A range sort can allocate new IDs in a compact commit.
@@ -222,7 +237,14 @@ public final class DataEvolutionChangePlanner {
         return collectDeletionChanges(before, after, changes);
     }
 
-    private List<ManifestEntry> readDelta(Snapshot snapshot) {
+    private Pair<Snapshot, List<ManifestEntry>> loadDelta(long id, Snapshot end) {
+        Snapshot snapshot;
+        try {
+            snapshot = id == end.id() ? end : snapshots.tryGetSnapshot(id);
+        } catch (FileNotFoundException e) {
+            throw new UncheckedIOException(e);
+        }
+        ManifestFile manifestFile = manifestFileFactory.create();
         List<ManifestEntry> entries = new ArrayList<>();
         for (ManifestFileMeta manifest : manifestList.readDeltaManifests(snapshot)) {
             entries.addAll(
@@ -234,7 +256,7 @@ public final class DataEvolutionChangePlanner {
                             row -> true,
                             entry -> true));
         }
-        return entries;
+        return Pair.of(snapshot, entries);
     }
 
     private boolean sameDataFiles(Snapshot before, Snapshot after) {
@@ -302,6 +324,9 @@ public final class DataEvolutionChangePlanner {
     }
 
     private Map<String, Pair<BinaryRow, DeletionFile>> deletionFiles(Snapshot snapshot) {
+        if (Objects.equals(snapshot.indexManifest(), lastIndexManifest)) {
+            return lastDeletionFiles;
+        }
         Map<String, Pair<BinaryRow, DeletionFile>> files = new HashMap<>();
         for (IndexManifestEntry entry : indexFileHandler.scan(snapshot, DELETION_VECTORS_INDEX)) {
             String path = indexFileHandler.filePath(entry).toString();
@@ -314,6 +339,8 @@ public final class DataEvolutionChangePlanner {
                                         path, meta.offset(), meta.length(), meta.cardinality())));
             }
         }
+        lastIndexManifest = snapshot.indexManifest();
+        lastDeletionFiles = files;
         return files;
     }
 
