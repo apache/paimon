@@ -28,6 +28,7 @@ import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
@@ -47,6 +48,7 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
+import org.apache.paimon.table.source.DataEvolutionChangePlanner;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataTypes;
@@ -59,13 +61,16 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for planning changed row ranges from Data Evolution snapshots. */
 public class DataEvolutionChangePlannerTest extends TableTestBase {
@@ -170,6 +175,8 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
             commit.commit(write.prepareCommit());
         }
         Snapshot overwritten = latest(source);
+        assertThat(new DataEvolutionChangePlanner(source).deletedRowIds(before, overwritten))
+                .containsExactly(new Range(0, 1));
         assertThat(plan(source, before, overwritten, "value"))
                 .hasValue(Arrays.asList(new Range(0, 1), new Range(4, 4)));
 
@@ -185,6 +192,7 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
     public void testPlansNoChangesForCompaction() throws Exception {
         FileStoreTable source = createUnpartitionedSource();
         append(source, GenericRow.of(10, 100));
+        Snapshot initial = append(source, GenericRow.of(11, 110));
         Snapshot before = update(source, 0, "value", GenericRow.of(20));
         DataSplit split = onlySplit(source);
         DataEvolutionNormalCompactTask task =
@@ -199,6 +207,10 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         Snapshot compacted = latest(source);
         assertThat(compacted.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
         assertThat(plan(source, before, compacted, "value")).hasValue(Collections.emptyList());
+        assertThat(rowDiffSplits(source, before, compacted)).isEmpty();
+        List<Split> changes = rowDiffSplits(source, initial, compacted);
+        assertThat(changes).hasSize(1);
+        assertThat(((IndexedSplit) changes.get(0)).rowRanges()).containsExactly(new Range(0, 0));
     }
 
     @Test
@@ -210,6 +222,9 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         source.snapshotManager().deleteSnapshot(intermediate.id());
 
         assertThat(plan(source, initial, end, "value")).isEmpty();
+        assertThatThrownBy(() -> new DataEvolutionChangePlanner(source).changedRanges(initial, end))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Rebuild the baseline");
     }
 
     @Test
@@ -243,8 +258,19 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         append(source, GenericRow.of(9, 20));
         Snapshot before = append(source, GenericRow.of(7, 11));
         assertThat(new DataEvolutionRowIdReassigner(source).reassign().reassigned).isTrue();
+        Snapshot end = append(source, GenericRow.of(9, 21));
+        assertThatThrownBy(() -> rowDiffSplits(source, before, end))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("row ID reassignment");
 
         assertThat(plan(source, before, latest(source), "value")).isEmpty();
+    }
+
+    private List<Split> rowDiffSplits(FileStoreTable source, Snapshot start, Snapshot end) {
+        Map<String, String> options = new HashMap<>();
+        options.put("incremental-between", start.id() + "," + end.id());
+        options.put("incremental-between-scan-mode", "row-diff");
+        return source.copy(options).newReadBuilder().newScan().plan().splits();
     }
 
     private FileStoreTable createUnpartitionedSource() throws Exception {

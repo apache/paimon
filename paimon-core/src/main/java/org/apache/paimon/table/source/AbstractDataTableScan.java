@@ -638,6 +638,17 @@ abstract class AbstractDataTableScan implements DataTableScan {
 
     private StartingScanner createIncrementalStartingScanner(SnapshotManager snapshotManager) {
         Options conf = options.toConfiguration();
+        boolean rowDiff =
+                options.incrementalBetweenScanMode()
+                        == CoreOptions.IncrementalBetweenScanMode.ROW_DIFF;
+        if (rowDiff) {
+            checkArgument(
+                    options.dataEvolutionEnabled(), "row-diff requires a Data Evolution table.");
+            checkArgument(
+                    conf.contains(CoreOptions.INCREMENTAL_BETWEEN)
+                            && !options.incrementalBetweenTagToSnapshot(),
+                    "row-diff requires incremental-between with two snapshot IDs or tags.");
+        }
 
         if (conf.contains(CoreOptions.INCREMENTAL_BETWEEN)) {
             Pair<String, String> incrementalBetween = options.incrementalBetween();
@@ -693,7 +704,7 @@ abstract class AbstractDataTableScan implements DataTableScan {
 
                 CoreOptions.IncrementalBetweenScanMode scanMode =
                         options.incrementalBetweenScanMode();
-                return scanMode == DIFF
+                return scanMode == DIFF || rowDiff
                         ? IncrementalDiffStartingScanner.betweenSnapshotIds(
                                 startId, endId, snapshotManager)
                         : IncrementalDeltaStartingScanner.betweenSnapshotIds(

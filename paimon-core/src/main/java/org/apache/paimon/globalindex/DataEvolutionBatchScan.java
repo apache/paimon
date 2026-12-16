@@ -330,6 +330,23 @@ public class DataEvolutionBatchScan implements DataTableScan {
 
     @Override
     public Plan plan() {
+        CoreOptions options = table.coreOptions();
+        if (options.startupMode() == CoreOptions.StartupMode.INCREMENTAL
+                && options.incrementalBetweenScanMode()
+                        == CoreOptions.IncrementalBetweenScanMode.ROW_DIFF) {
+            Preconditions.checkArgument(
+                    globalIndexResult == null,
+                    "Cannot use an external global-index result for row-diff.");
+            List<Range> changes = batchScan.prepareRowDiff(table);
+            if (pushedRowRangeIndex != null) {
+                changes = Range.and(changes, pushedRowRangeIndex.ranges());
+            }
+            if (changes.isEmpty()) {
+                return Collections::emptyList;
+            }
+            withRowRanges(changes);
+            return planEager();
+        }
         return table.coreOptions()
                         .toConfiguration()
                         .get(CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED)

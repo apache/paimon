@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.paimon.table.materialized;
+package org.apache.paimon.table.source;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.dataevolution.SerializationAssignment;
@@ -34,10 +34,10 @@ import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
-import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.utils.DataEvolutionUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 
@@ -45,6 +45,7 @@ import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -62,7 +63,7 @@ import static org.apache.paimon.utils.ExceptionUtils.findThrowable;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** Finds source row IDs whose existence or projected input may have changed. */
-final class DataEvolutionChangePlanner {
+public final class DataEvolutionChangePlanner {
 
     private final FileStoreTable table;
     private final SnapshotManager snapshots;
@@ -71,7 +72,7 @@ final class DataEvolutionChangePlanner {
     private final IndexFileHandler indexFileHandler;
     private final Map<Long, TableSchema> schemas = new HashMap<>();
 
-    DataEvolutionChangePlanner(FileStoreTable table) {
+    public DataEvolutionChangePlanner(FileStoreTable table) {
         this.table = table;
         this.snapshots = table.snapshotManager();
         this.manifestList = table.store().manifestListFactory().create();
@@ -79,9 +80,51 @@ final class DataEvolutionChangePlanner {
         this.indexFileHandler = table.store().newIndexFileHandler();
     }
 
+    /** All written or removed row ranges, independent of the requested projection. */
+    public List<Range> changedRanges(Snapshot start, Snapshot end) {
+        checkState(
+                table.coreOptions().dataEvolutionEnabled(),
+                "Row diff requires a Data Evolution table.");
+        try {
+            return plan(start, end, null)
+                    .orElseThrow(
+                            () ->
+                                    new IllegalStateException(
+                                            "Cannot compute row-diff between snapshots "
+                                                    + start.id()
+                                                    + " and "
+                                                    + end.id()
+                                                    + ". Check snapshot retention, schema changes and row ID reassignment. Rebuild the baseline."));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** IDs visible at the start but absent at the end, including deletion-vector changes. */
+    public List<Range> deletedRowIds(Snapshot start, Snapshot end) {
+        checkState(
+                !table.coreOptions().queryAuthEnabled(),
+                "Cannot expose raw deleted row IDs with query authorization.");
+        List<Range> ranges = changedRanges(start, end);
+        // IDs allocated after the starting snapshot cannot contribute a net deletion.
+        if (start.nextRowId() != null && start.nextRowId() > 0) {
+            ranges =
+                    Range.and(
+                            ranges, Collections.singletonList(new Range(0, start.nextRowId() - 1)));
+        }
+        if (ranges.isEmpty()) {
+            return ranges;
+        }
+        RoaringNavigableMap64 before =
+                GlobalIndexLiveRowFilter.snapshotRows(table, start, null, ranges);
+        before.andNot(GlobalIndexLiveRowFilter.snapshotRows(table, end, null, ranges));
+        // Snapshot readers prune file groups, which can extend beyond the requested ranges.
+        return Range.and(ranges, before.toRangeList());
+    }
+
     /** An absent result requires a full refresh. A present empty list advances only the cursor. */
-    Optional<List<Range>> plan(Snapshot start, Snapshot end, Set<Integer> dependencies)
-            throws IOException {
+    public Optional<List<Range>> plan(
+            Snapshot start, Snapshot end, @Nullable Set<Integer> dependencies) throws IOException {
         if (start.id() > end.id()) {
             return Optional.empty();
         }
@@ -109,7 +152,10 @@ final class DataEvolutionChangePlanner {
     }
 
     private boolean collectChanges(
-            Snapshot before, Snapshot after, Set<Integer> dependencies, List<Range> changes)
+            Snapshot before,
+            Snapshot after,
+            @Nullable Set<Integer> dependencies,
+            List<Range> changes)
             throws IOException {
         Long oldNextRowId = before.nextRowId();
         Long newNextRowId = after.nextRowId();
@@ -156,6 +202,8 @@ final class DataEvolutionChangePlanner {
                 if (!isBlobFile(file.fileName()) && !isVectorStoreFile(file.fileName())) {
                     newRanges.add(range);
                 }
+            } else if (dependencies == null) {
+                changes.add(range);
             } else {
                 TableSchema schema =
                         schemas.computeIfAbsent(file.schemaId(), table.schemaManager()::schema);

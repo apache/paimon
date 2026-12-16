@@ -62,6 +62,7 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.source.DataEvolutionChangePlanner;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.ScanMode;
@@ -280,6 +281,8 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 2,
                 GenericRow.of(new BlobData(new byte[] {102})),
                 GenericRow.of(new BlobData(new byte[] {103})));
+        assertThat(collect(rowDiff(table, "1,3").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(3));
         List<InternalRow> rows = collect(diff(table, "1,3"));
         assertThat(rows).hasSize(1);
         assertThat(rows.get(0).getInt(0)).isEqualTo(3);
@@ -687,8 +690,9 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .isEqualTo(0L);
     }
 
-    @Test
-    void testProjectionAndFilterDoNotChangeEventDiscovery() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"diff", "row-diff"})
+    void testProjectionAndFilterDoNotChangeEventDiscovery(String mode) throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "old"), row(1, "b", "old"));
         write(table, row(2, "untouched", "match"));
@@ -698,7 +702,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 0,
                 GenericRow.of(text("match")),
                 GenericRow.of(text("other")));
-        ReadBuilder builder = diff(table, "2,3");
+        ReadBuilder builder = incremental(table, "2,3", mode);
         builder.withFilter(new PredicateBuilder(table.rowType()).equal(2, text("match")));
         builder.withProjection(new int[] {0, 1});
         assertThat(collect(builder)).containsExactly(GenericRow.of(0, text("a")));
@@ -739,10 +743,49 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                     (FileStoreTable) catalog.getTable(identifier("control" + primaryKey));
             write(table, GenericRow.of(1, text("old")));
             write(table, GenericRow.of(primaryKey ? 1 : 2, text("new")));
+            assertThatThrownBy(() -> rowDiff(table, "1,2").newScan().plan())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Data Evolution");
             List<InternalRow> rows = collect(diff(table, "1,2"));
             assertThat(rows).hasSize(1);
             assertThat(rows.get(0).getString(1).toString()).isEqualTo("new");
         }
+    }
+
+    @Test
+    void testRowDiffNetChanges() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "base"));
+        write(table, row(1, "b", "base"));
+        table.createTag("start", 2);
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("first")));
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("last")));
+        write(table, row(2, "c", "new"), row(3, "d", "new"));
+        deleteRows(table, 1, 3);
+        table.createTag("end", 6);
+        write(table, row(4, "e", "later"));
+
+        assertThat(collect(rowDiff(table, "2,6")))
+                .containsExactlyInAnyOrder(row(0, "a", "last"), row(2, "c", "new"));
+        assertThat(collect(rowDiff(table, "start,end").withProjection(new int[] {0})))
+                .containsExactlyInAnyOrder(GenericRow.of(0), GenericRow.of(2));
+        assertThat(
+                        collect(
+                                rowDiff(table, "2,6")
+                                        .withRowRanges(Collections.singletonList(new Range(1, 3)))))
+                .containsExactly(row(2, "c", "new"));
+        assertThat(collect(rowDiff(table, "5,6"))).isEmpty();
+        assertThat(collect(rowDiff(table, "6,6"))).isEmpty();
+        DataEvolutionChangePlanner planner = new DataEvolutionChangePlanner(table);
+        Snapshot end = table.snapshotManager().snapshot(6);
+        assertThat(planner.deletedRowIds(table.snapshotManager().snapshot(2), end))
+                .containsExactly(new Range(1, 1));
+        assertThat(planner.deletedRowIds(table.snapshotManager().snapshot(5), end))
+                .containsExactly(new Range(1, 1), new Range(3, 3));
+    }
+
+    private ReadBuilder rowDiff(FileStoreTable table, String between) {
+        return incremental(table, between, "row-diff");
     }
 
     private FileStoreTable create() throws Exception {
@@ -751,9 +794,13 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     private ReadBuilder diff(FileStoreTable table, String between) {
+        return incremental(table, between, "diff");
+    }
+
+    private ReadBuilder incremental(FileStoreTable table, String between, String mode) {
         Map<String, String> options = new HashMap<>();
         options.put("incremental-between", between);
-        options.put("incremental-between-scan-mode", "diff");
+        options.put("incremental-between-scan-mode", mode);
         return table.copy(options).newReadBuilder();
     }
 

@@ -28,6 +28,8 @@ import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.snapshot.EmptyResultStartingScanner;
 import org.apache.paimon.table.source.snapshot.FullStartingScanner;
 import org.apache.paimon.table.source.snapshot.IncrementalDiffStartingScanner;
 import org.apache.paimon.table.source.snapshot.ReadPlanStartingScanner;
@@ -37,6 +39,7 @@ import org.apache.paimon.table.source.snapshot.StartingScanner.ScannedResult;
 import org.apache.paimon.table.source.snapshot.StaticFromSnapshotStartingScanner;
 import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TagManager;
 
@@ -47,6 +50,7 @@ import javax.annotation.Nullable;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -183,6 +187,22 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
     public List<BinaryRow> topNPartitions(int num, int partitionFieldCount) {
         return PartitionTopNUtils.topNFileStorePartitions(
                 listPartitionEntries(), schema.logicalPartitionType(), num, partitionFieldCount);
+    }
+
+    /** Resolve both endpoints once, then read the changed ranges from the same end snapshot. */
+    public List<Range> prepareRowDiff(FileStoreTable table) {
+        StartingScanner scanner = startingScanner();
+        if (scanner instanceof EmptyResultStartingScanner) {
+            return Collections.emptyList();
+        }
+        if (!(scanner instanceof IncrementalDiffStartingScanner)) {
+            throw new IllegalStateException("row-diff requires an incremental snapshot interval.");
+        }
+        IncrementalDiffStartingScanner diff = (IncrementalDiffStartingScanner) scanner;
+        List<Range> changes =
+                new DataEvolutionChangePlanner(table).changedRanges(diff.start(), diff.end());
+        withStartingSnapshot(diff.end());
+        return changes;
     }
 
     /** Whether the resolved starting scanner implements an incremental DIFF. */
