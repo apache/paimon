@@ -24,7 +24,6 @@ import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.mergetree.compact.aggregate.FieldAggregator;
-import org.apache.paimon.mergetree.compact.aggregate.FieldNestedUpdateAgg;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastNonNullValueAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldPrimaryKeyAggFactory;
@@ -59,7 +58,6 @@ import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELE
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP;
 import static org.apache.paimon.options.ConfigOptions.key;
 import static org.apache.paimon.utils.InternalRowUtils.createFieldGetters;
-import static org.apache.paimon.utils.InternalRowUtils.getFieldOrNullKeepingWrapper;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
@@ -139,13 +137,10 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final Map<Integer, FieldsComparator> deleteGroupComparators;
     private final boolean[] nullables;
     private final boolean[] isSequenceField;
-    private final boolean[] isNullableNestedUpdateField;
-    private final int[] nestedUpdateSequenceFields;
 
     private InternalRow currentKey;
     private long latestSequenceNumber;
     private GenericRow row;
-    @Nullable private final GenericRow previousSeqRow;
     private KeyValue reused;
     private boolean currentDeleteRow;
     private boolean notNullColumnFilled;
@@ -186,26 +181,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                         }
                     }
                 });
-        this.isNullableNestedUpdateField = new boolean[getters.length];
-        Set<Integer> trackedSeqFields = new LinkedHashSet<>();
-        fieldAggregators.forEach(
-                (field, aggregator) -> {
-                    if (fieldSeqComparators.containsKey(field)
-                            && aggregator instanceof FieldNestedUpdateAgg) {
-                        if (nullables[field]) {
-                            isNullableNestedUpdateField[field] = true;
-                        }
-                        if (((FieldNestedUpdateAgg) aggregator).hasOuterSequenceGroup()) {
-                            for (int seqField : fieldSeqComparators.get(field).compareFields()) {
-                                trackedSeqFields.add(seqField);
-                            }
-                        }
-                    }
-                });
-        this.nestedUpdateSequenceFields =
-                trackedSeqFields.stream().mapToInt(Integer::intValue).toArray();
-        this.previousSeqRow =
-                this.nestedUpdateSequenceFields.length > 0 ? new GenericRow(getters.length) : null;
     }
 
     @Override
@@ -215,11 +190,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         this.meetInsert = false;
         this.notNullColumnFilled = false;
         this.row = new GenericRow(getters.length);
-        if (this.previousSeqRow != null) {
-            for (int seqField : this.nestedUpdateSequenceFields) {
-                this.previousSeqRow.setField(seqField, null);
-            }
-        }
         this.latestSequenceNumber = 0;
         fieldAggregators.forEach(w -> w.getValue().reset());
     }
@@ -231,7 +201,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         if (kv.valueKind().isRetract()) {
 
             if (!notNullColumnFilled) {
-                initRow(row, kv.value(), !ignoreDelete && fieldSequenceEnabled);
+                initRow(row, kv.value());
                 notNullColumnFilled = true;
             }
 
@@ -299,7 +269,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     }
 
     private void updateWithSequenceGroup(KeyValue kv) {
-        snapshotNestedUpdateSequenceFields();
 
         Iterator<WrapperWithFieldIndex<FieldsComparator>> comparatorIter =
                 fieldSeqComparators.iterator();
@@ -322,7 +291,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                 curAgg = aggIter.hasNext() ? aggIter.next() : null;
             }
 
-            Object accumulator = row.getRawField(i);
+            Object accumulator = row.getField(i);
             if (seqComparator != null) {
                 // Skip if this field has already been processed as part of a sequence group
                 if (isProcessedSequenceField[i]) {
@@ -334,10 +303,7 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     continue;
                 }
 
-                Object field =
-                        aggregator == null
-                                ? getters[i].getFieldOrNull(kv.value())
-                                : getFieldOrNullKeepingWrapper(kv.value(), i, getters[i]);
+                Object field = getters[i].getFieldOrNull(kv.value());
                 if (seqComparator.compare(kv.value(), row) >= 0) {
                     // Multiple sequence fields should be updated at once.
                     if (isSequenceField[i]) {
@@ -353,20 +319,12 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                         continue;
                     }
                     row.setField(
-                            i,
-                            aggregator == null
-                                    ? field
-                                    : aggregateWithSequenceGroup(
-                                            aggregator, accumulator, field, kv.value()));
+                            i, aggregator == null ? field : aggregator.agg(accumulator, field));
                 } else if (aggregator != null) {
-                    row.setField(
-                            i, aggregateReversedWithSequenceGroup(aggregator, accumulator, field));
+                    row.setField(i, aggregator.aggReversed(accumulator, field));
                 }
             } else {
-                Object field =
-                        aggregator == null
-                                ? getters[i].getFieldOrNull(kv.value())
-                                : getFieldOrNullKeepingWrapper(kv.value(), i, getters[i]);
+                Object field = getters[i].getFieldOrNull(kv.value());
                 if (aggregator != null) {
                     row.setField(i, aggregator.agg(accumulator, field));
                 } else if (field != null) {
@@ -407,7 +365,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
             }
         }
 
-        snapshotNestedUpdateSequenceFields();
         Set<Integer> updatedSequenceFields = new HashSet<>();
         Iterator<WrapperWithFieldIndex<FieldsComparator>> comparatorIter =
                 fieldSeqComparators.iterator();
@@ -456,92 +413,31 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                             row.setField(i, null);
                         } else {
                             // retract agg field
-                            Object accumulator = row.getRawField(i);
+                            Object accumulator = getters[i].getFieldOrNull(row);
                             row.setField(
                                     i,
-                                    retractAggregatorWithSequenceGroup(
-                                            aggregator,
-                                            accumulator,
-                                            getFieldOrNullKeepingWrapper(kv.value(), i, getters[i]),
-                                            kv.value()));
+                                    aggregator.retract(
+                                            accumulator, getters[i].getFieldOrNull(kv.value())));
                         }
                     }
                 } else if (aggregator != null) {
                     // retract agg field for old sequence
-                    Object accumulator = row.getRawField(i);
+                    Object accumulator = getters[i].getFieldOrNull(row);
                     row.setField(
                             i,
-                            retractAggregatorWithSequenceGroup(
-                                    aggregator,
-                                    accumulator,
-                                    getFieldOrNullKeepingWrapper(kv.value(), i, getters[i]),
-                                    previousSeqRow));
+                            aggregator.retract(accumulator, getters[i].getFieldOrNull(kv.value())));
                 }
             }
         }
     }
 
-    private void snapshotNestedUpdateSequenceFields() {
-        if (previousSeqRow != null) {
-            for (int seqField : nestedUpdateSequenceFields) {
-                previousSeqRow.setField(seqField, row.getField(seqField));
-            }
-        }
-    }
-
-    private Object aggregateWithSequenceGroup(
-            FieldAggregator aggregator,
-            Object accumulator,
-            @Nullable Object field,
-            InternalRow inputRow) {
-        if (aggregator instanceof FieldNestedUpdateAgg
-                && ((FieldNestedUpdateAgg) aggregator).hasOuterSequenceGroup()) {
-            return ((FieldNestedUpdateAgg) aggregator)
-                    .aggWithSequenceGroup(accumulator, field, previousSeqRow, inputRow);
-        }
-        return aggregator.agg(accumulator, field);
-    }
-
-    private Object aggregateReversedWithSequenceGroup(
-            FieldAggregator aggregator, Object accumulator, @Nullable Object field) {
-        if (aggregator instanceof FieldNestedUpdateAgg
-                && ((FieldNestedUpdateAgg) aggregator).hasOuterSequenceGroup()) {
-            return ((FieldNestedUpdateAgg) aggregator)
-                    .aggReversedWithSequenceGroup(accumulator, field, previousSeqRow);
-        }
-        return aggregator.aggReversed(accumulator, field);
-    }
-
-    private Object retractAggregatorWithSequenceGroup(
-            FieldAggregator aggregator,
-            Object accumulator,
-            @Nullable Object retractField,
-            @Nullable InternalRow resultingSeqRow) {
-        if (aggregator instanceof FieldNestedUpdateAgg
-                && ((FieldNestedUpdateAgg) aggregator).hasOuterSequenceGroup()) {
-            return ((FieldNestedUpdateAgg) aggregator)
-                    .retractWithSequenceGroup(
-                            accumulator, retractField, previousSeqRow, resultingSeqRow);
-        }
-        return aggregator.retract(accumulator, retractField);
-    }
-
     private void initRow(GenericRow row, InternalRow value) {
-        initRow(row, value, false);
-    }
-
-    private void initRow(
-            GenericRow row, InternalRow value, boolean skipNullableNestedUpdateFields) {
         for (int i = 0; i < getters.length; i++) {
             Object field = getters[i].getFieldOrNull(value);
             if (!nullables[i] && field == null) {
                 throw new IllegalArgumentException("Field " + i + " can not be null");
             }
-            row.setField(
-                    i,
-                    skipNullableNestedUpdateFields && isNullableNestedUpdateField[i]
-                            ? null
-                            : field);
+            row.setField(i, field);
         }
     }
 
@@ -780,20 +676,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                 this.fieldAggregators.forEach(
                         (f, supplier) -> projectedAggregators.put(f, supplier.get()));
             }
-
-            projectedAggregators.forEach(
-                    (field, aggregator) -> {
-                        if (aggregator instanceof FieldNestedUpdateAgg) {
-                            FieldsComparator seqComparator = projectedSeqComparators.get(field);
-                            if (seqComparator != null) {
-                                ((FieldNestedUpdateAgg) aggregator)
-                                        .configureOuterSequenceGroup(
-                                                targetType,
-                                                seqComparator.compareFields(),
-                                                seqComparator.isAscendingOrder());
-                            }
-                        }
-                    });
 
             List<DataType> fieldTypes = targetType.getFieldTypes();
             return new PartialUpdateMergeFunction(

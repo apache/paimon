@@ -354,78 +354,31 @@ class AggregateMergeFunctionTest {
         assertThat(splitMerge.value()).isEqualTo(expectedMergedRow);
         assertThat(expectedMergedRow).isEqualTo(splitMerge.value());
 
-        // 6. Retraction against null accumulator preserves NULL across un-split and split while
-        // keeping pending deletes for older records.
-        KeyValue nullInsert1 =
+        // 6. Retraction against null accumulator preserves NULL (does not materialize []) while
+        // keeping pending deletes if a subsequent non-null array arrives in the same merge.
+        KeyValue nullInsert =
                 new KeyValue()
                         .replace(GenericRow.of(1), 1L, RowKind.INSERT, GenericRow.of(1, null));
-        KeyValue emptyRetract =
-                new KeyValue()
-                        .replace(
-                                GenericRow.of(1),
-                                2L,
-                                RowKind.UPDATE_BEFORE,
-                                GenericRow.of(1, new GenericArray(new Object[0])));
+        KeyValue nonEmptyRetract = nestedKv(2L, RowKind.UPDATE_BEFORE, 20, "A");
         KeyValue nullUpdate =
                 new KeyValue()
                         .replace(
                                 GenericRow.of(1), 3L, RowKind.UPDATE_AFTER, GenericRow.of(1, null));
-        assertThat(mergeNested(factory, nullInsert1, emptyRetract, nullUpdate).value().isNullAt(1))
-                .isTrue();
-        assertThat(
-                        mergeNested(
-                                        factory,
-                                        nullInsert1,
-                                        mergeNested(factory, emptyRetract, nullUpdate))
-                                .value()
-                                .isNullAt(1))
-                .isTrue();
 
-        GenericRow expectedNullRow = GenericRow.of(1, null);
-        KeyValue nonEmptyRetract = nestedKv(2L, RowKind.UPDATE_BEFORE, 20, "A");
-
-        KeyValue singleNullRetract = mergeNested(factory, nullInsert1, nonEmptyRetract, nullUpdate);
+        KeyValue singleNullRetract = mergeNested(factory, nullInsert, nonEmptyRetract, nullUpdate);
         assertThat(singleNullRetract.value().isNullAt(1)).isTrue();
-        assertThat(singleNullRetract.value().getArray(1)).isNull();
-        assertThat(singleNullRetract.value()).isEqualTo(expectedNullRow);
-        assertThat(expectedNullRow).isEqualTo(singleNullRetract.value());
-        assertThat(singleNullRetract.value().hashCode()).isEqualTo(expectedNullRow.hashCode());
+        assertThat(singleNullRetract.value()).isEqualTo(GenericRow.of(1, null));
 
         KeyValue splitNullRetract = mergeNested(factory, nonEmptyRetract, nullUpdate);
         assertThat(splitNullRetract.value().isNullAt(1)).isTrue();
-        assertThat(splitNullRetract.value().getArray(1)).isNull();
-        assertThat(splitNullRetract.value()).isEqualTo(expectedNullRow);
-        assertThat(expectedNullRow).isEqualTo(splitNullRetract.value());
-        assertThat(splitNullRetract.value().hashCode()).isEqualTo(expectedNullRow.hashCode());
+        assertThat(mergeNested(factory, nullInsert, splitNullRetract).value().isNullAt(1)).isTrue();
 
-        KeyValue copiedSplitNullRetract = splitNullRetract.copy(keySer, valSer);
-        assertThat(copiedSplitNullRetract.value().isNullAt(1)).isTrue();
-        assertThat(copiedSplitNullRetract.value()).isEqualTo(expectedNullRow);
-
-        KeyValue utilsCopiedSplitNullRetract =
-                new KeyValue()
-                        .replace(
-                                InternalRowUtils.copyInternalRow(
-                                        splitNullRetract.key(), DataTypes.ROW(DataTypes.INT())),
-                                splitNullRetract.sequenceNumber(),
-                                splitNullRetract.valueKind(),
-                                InternalRowUtils.copyInternalRow(
-                                        splitNullRetract.value(), valueType));
-        assertThat(utilsCopiedSplitNullRetract.value().isNullAt(1)).isTrue();
-        assertThat(utilsCopiedSplitNullRetract.value()).isEqualTo(expectedNullRow);
-
-        KeyValue finalNullFromSplit = mergeNested(factory, nullInsert1, splitNullRetract);
-        assertThat(finalNullFromSplit.value().isNullAt(1)).isTrue();
-        assertThat(finalNullFromSplit.value()).isEqualTo(expectedNullRow);
-        assertThat(mergeNested(factory, nullInsert1, copiedSplitNullRetract).value().isNullAt(1))
-                .isTrue();
-        assertThat(
-                        mergeNested(factory, nullInsert1, utilsCopiedSplitNullRetract)
-                                .value()
-                                .isNullAt(1))
-                .isTrue();
-
-        // Pending delete {20} on the null-valued split summary still retracts 20 from older rows.
+        KeyValue retractNullThenInsert =
+                mergeNested(
+                        factory,
+                        nonEmptyRetract,
+                        nullUpdate,
+                        nestedKv(4L, RowKind.INSERT, 30, "B"));
         KeyValue olderTwoItems =
                 new KeyValue()
                         .replace(
@@ -437,22 +390,24 @@ class AggregateMergeFunctionTest {
                                         new GenericArray(
                                                 new Object[] {
                                                     GenericRow.of(20, BinaryString.fromString("A")),
-                                                    GenericRow.of(30, BinaryString.fromString("B"))
+                                                    GenericRow.of(40, BinaryString.fromString("C"))
                                                 })));
-        assertThat(readNestedItems(mergeNested(factory, olderTwoItems, splitNullRetract)))
-                .containsExactly("30:B");
-        assertThat(readNestedItems(mergeNested(factory, olderTwoItems, copiedSplitNullRetract)))
-                .containsExactly("30:B");
         assertThat(
                         readNestedItems(
-                                mergeNested(factory, olderTwoItems, utilsCopiedSplitNullRetract)))
-                .containsExactly("30:B");
-
-        // Non-null older row whose only element is retracted becomes empty array [], not NULL.
-        KeyValue olderSingleItem = nestedKv(0L, RowKind.INSERT, 20, "A");
-        KeyValue emptiedRow = mergeNested(factory, olderSingleItem, copiedSplitNullRetract);
-        assertThat(emptiedRow.value().isNullAt(1)).isFalse();
-        assertThat(emptiedRow.value().getArray(1).size()).isEqualTo(0);
+                                mergeNested(
+                                        factory,
+                                        olderTwoItems,
+                                        new KeyValue()
+                                                .replace(
+                                                        InternalRowUtils.copyInternalRow(
+                                                                retractNullThenInsert.key(),
+                                                                DataTypes.ROW(DataTypes.INT())),
+                                                        retractNullThenInsert.sequenceNumber(),
+                                                        retractNullThenInsert.valueKind(),
+                                                        InternalRowUtils.copyInternalRow(
+                                                                retractNullThenInsert.value(),
+                                                                valueType)))))
+                .containsExactly("30:B", "40:C");
     }
 
     private KeyValue mergeNestedWithCopy(

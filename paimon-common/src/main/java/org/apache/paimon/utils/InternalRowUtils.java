@@ -18,7 +18,6 @@
 
 package org.apache.paimon.utils;
 
-import org.apache.paimon.PartitionSettedRow;
 import org.apache.paimon.data.BinaryArray;
 import org.apache.paimon.data.BinaryMap;
 import org.apache.paimon.data.BinaryRow;
@@ -33,7 +32,6 @@ import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.InternalVector;
-import org.apache.paimon.data.JoinedRow;
 import org.apache.paimon.data.NestedRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.WrappedGenericArray;
@@ -223,11 +221,7 @@ public class InternalRowUtils {
 
             for (int i = 0; i < row.getFieldCount(); ++i) {
                 DataType fieldType = rowType.getTypeAt(i);
-                Object field = get(row, i, fieldType);
-                if (field == null) {
-                    field = extractWrappedGenericArray(row, i);
-                }
-                ret.setField(i, copy(field, fieldType));
+                ret.setField(i, copy(get(row, i, fieldType), fieldType));
             }
 
             return ret;
@@ -452,48 +446,6 @@ public class InternalRowUtils {
                 return getter.getFieldOrNull(row);
             };
         }
-    }
-
-    @Nullable
-    public static WrappedGenericArray extractWrappedGenericArray(InternalRow row, int pos) {
-        if (row instanceof GenericRow) {
-            Object raw = ((GenericRow) row).getRawField(pos);
-            return raw instanceof WrappedGenericArray ? (WrappedGenericArray) raw : null;
-        } else if (row instanceof ProjectedRow) {
-            ProjectedRow projected = (ProjectedRow) row;
-            int mappedIndex = projected.indexMapping[pos];
-            return projected.row == null || mappedIndex < 0
-                    ? null
-                    : extractWrappedGenericArray(projected.row, mappedIndex);
-        } else if (row instanceof JoinedRow) {
-            JoinedRow joined = (JoinedRow) row;
-            if (joined.row1() == null || joined.row2() == null) {
-                return null;
-            }
-            int arity1 = joined.row1().getFieldCount();
-            return pos < arity1
-                    ? extractWrappedGenericArray(joined.row1(), pos)
-                    : extractWrappedGenericArray(joined.row2(), pos - arity1);
-        } else if (row instanceof PartitionSettedRow) {
-            PartitionSettedRow partitioned = (PartitionSettedRow) row;
-            if (partitioned.wrappedRow() == null
-                    || partitioned.partitionInfo().inPartitionRow(pos)) {
-                return null;
-            }
-            return extractWrappedGenericArray(
-                    partitioned.wrappedRow(), partitioned.partitionInfo().getRealIndex(pos));
-        }
-        return null;
-    }
-
-    @Nullable
-    public static Object getFieldOrNullKeepingWrapper(
-            InternalRow row, int pos, InternalRow.FieldGetter getter) {
-        Object value = getter.getFieldOrNull(row);
-        if (value != null) {
-            return value;
-        }
-        return extractWrappedGenericArray(row, pos);
     }
 
     public static int compare(Object x, Object y, DataTypeRoot type) {

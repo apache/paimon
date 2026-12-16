@@ -397,7 +397,7 @@ public class MergeFileSplitReadTest {
                         .build();
 
         // Postpone input reduces (-D [10], +I [20]) for key 1 before merging with real bucket [10],
-        // and reduces (-D [10]) for key 2 before merging with real bucket [10, 30].
+        // and reduces (+I [40], -U [10]) for key 2 before merging with real bucket [10, 30].
         List<KeyValue> postponeRecords =
                 Arrays.asList(
                         nestedUpdateKeyValue(
@@ -415,7 +415,13 @@ public class MergeFileSplitReadTest {
                         nestedUpdateKeyValue(
                                 2,
                                 KeyValue.UNKNOWN_SEQUENCE,
-                                RowKind.DELETE,
+                                RowKind.INSERT,
+                                true,
+                                GenericRow.of(40, BinaryString.fromString("added"))),
+                        nestedUpdateKeyValue(
+                                2,
+                                KeyValue.UNKNOWN_SEQUENCE,
+                                RowKind.UPDATE_BEFORE,
                                 true,
                                 GenericRow.of(10, BinaryString.fromString("gone"))));
 
@@ -436,10 +442,11 @@ public class MergeFileSplitReadTest {
                     InternalRow item = items.getRow(i, 2);
                     formatted.add(item.getInt(0) + ":" + item.getString(1));
                 }
+                Collections.sort(formatted);
                 actual.put(kv.key().getInt(0), formatted);
             }
             assertThat(actual.get(1)).containsExactly("20:postpone");
-            assertThat(actual.get(2)).containsExactly("30:keep");
+            assertThat(actual.get(2)).containsExactly("30:keep", "40:added");
         }
     }
 

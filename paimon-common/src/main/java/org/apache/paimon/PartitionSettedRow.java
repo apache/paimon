@@ -55,14 +55,6 @@ public class PartitionSettedRow implements InternalRow {
         return this;
     }
 
-    public PartitionInfo partitionInfo() {
-        return partitionInfo;
-    }
-
-    public InternalRow wrappedRow() {
-        return row;
-    }
-
     // ---------------------------------------------------------------------------------------------
 
     @Override
