@@ -170,21 +170,41 @@ def test_native_vector_write_preserves_slices_and_nulls(
 
 
 @requires_native
+@pytest.mark.parametrize('file_format', ['parquet', 'vortex'])
 @pytest.mark.parametrize('streaming', [False, True])
-def test_unavailable_vector_format_falls_back_before_accepting_data(native_rest_catalog, streaming):
+def test_vortex_vector_round_trip_depends_on_wheel_support(native_rest_catalog, streaming, file_format):
+    from pypaimon.execution.native.runtime import native_vortex_supported
+
     schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32(), 2))])
     native_rest_catalog.create_table('default.vectors', Schema.from_pyarrow_schema(schema, options={
-        'write.native.enabled': 'true', 'row-tracking.enabled': 'true',
-        'data-evolution.enabled': 'true', 'vector.file.format': 'vortex',
+        'write.native.enabled': 'true', 'read.native.enabled': 'true', 'row-tracking.enabled': 'true',
+        'data-evolution.enabled': 'true', 'file.format': file_format, 'vector.file.format': 'vortex',
     }), False)
     table = native_rest_catalog.get_table('default.vectors')
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer = builder.new_write()
     try:
-        assert not isinstance(writer, NativeTableWrite)
-        assert table.snapshot_manager().get_latest_snapshot() is None
+        if not native_vortex_supported():
+            assert not isinstance(writer, NativeTableWrite)
+            assert table.snapshot_manager().get_latest_snapshot() is None
+            return
+        assert isinstance(writer, NativeTableWrite)
+        data = pa.Table.from_pylist([
+            {'id': 1, 'embedding': [1.0, 2.0]}, {'id': 2, 'embedding': None},
+        ], schema=schema)
+        with patch.object(NativeTableWrite, '_switch_to_python', side_effect=AssertionError('Vector fallback')):
+            writer.write_arrow(data)
+        messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
+        assert any(f.file_name.endswith('.vector.vortex') for msg in messages for f in msg.new_files)
+        commit = builder.new_commit()
+        try:
+            commit.commit(messages, 7) if streaming else commit.commit(messages)
+        finally:
+            commit.close()
     finally:
         writer.close()
+    with patch('pypaimon.read.read_dispatch.native_read_fallback', side_effect=AssertionError('unexpected fallback')):
+        assert _rows(table) == data.to_pylist()
 
 
 @requires_native

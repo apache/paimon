@@ -38,6 +38,14 @@ def native_runtime_available() -> bool:
     return True
 
 
+def native_vortex_supported() -> bool:
+    """Older wheels and builds without the optional Vortex codec lack this flag."""
+    try:
+        return getattr(import_module('pypaimon_rust'), 'VORTEX_SUPPORTED', False) is True
+    except ImportError:
+        return False
+
+
 def native_http_blob_retry_supported() -> bool:
     """Whether native default BLOB concurrency can tolerate HTTP throttling."""
     try:

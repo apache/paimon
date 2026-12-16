@@ -18,9 +18,9 @@
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import ChangelogProducer
+from pypaimon.common.options.core_options import ChangelogProducer, CoreOptions
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.execution.native.runtime import native_runtime_available
+from pypaimon.execution.native.runtime import native_runtime_available, native_vortex_supported
 from pypaimon.execution.native.table import _native_variant_write_supported
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
@@ -32,6 +32,15 @@ from pypaimon.execution.native.write.native_commit import (
 from pypaimon.write.row_utils import (
     require_columns, row_to_named_values, row_values_to_arrow_table, validate_write_columns,
 )
+
+
+def _native_write_format_supported(options):
+    file_format = options.file_format()
+    if options.vector_file_format() == CoreOptions.FILE_FORMAT_VORTEX:
+        # Java writes dedicated Vortex vectors alongside either Parquet or Vortex data.
+        return (file_format in (CoreOptions.FILE_FORMAT_PARQUET, CoreOptions.FILE_FORMAT_VORTEX)
+                and native_vortex_supported())
+    return file_format == CoreOptions.FILE_FORMAT_PARQUET
 
 
 def create_native_write(table, commit_user, static_partition=None, stream=False,
@@ -49,7 +58,7 @@ def create_native_write(table, commit_user, static_partition=None, stream=False,
             or (table.options.changelog_file_format() not in (None, 'parquet')
                 and table.options.changelog_producer() == ChangelogProducer.INPUT
                 and (stream or static_partition is None))
-            or table.options.file_format() != 'parquet'
+            or not _native_write_format_supported(table.options)
             or table.options.video_frame_fields()):
         return None
     # Rust 0.5.0 emits zero sequence bounds for ordinary bucketed append files.

@@ -744,7 +744,7 @@ def test_native_reader_setup_failure_falls_back_before_batches(ordered):
 
 def test_native_reader_qualifies_all_splits_before_starting_core():
     read = _table_read()
-    splits = [_Split(), _Split('unsupported.vortex')]
+    splits = [_Split(), _Split('data.unsupported')]
     for split in splits:
         split._native_split = object()
     with patch('pypaimon.execution.native.read.table_read.native_read') as native:
@@ -796,7 +796,7 @@ def test_native_read_failure_falls_back():
 
 def test_native_read_falls_back_for_unsupported_file_format():
     read = _table_read()
-    read.table.options.file_format.return_value = 'vortex'
+    read.table.options.file_format.return_value = 'unsupported'
     schema = pa.schema([('id', pa.int32())])
     split = _Split()
     split._native_split = object()
@@ -805,6 +805,62 @@ def test_native_read_falls_back_for_unsupported_file_format():
         assert NativeTableRead(read).read_batches([split], schema) is None
 
     native.assert_not_called()
+
+
+@pytest.mark.parametrize('file_format,file_name', [
+    ('vortex', 'data.vortex'), ('parquet', 'data.vector.vortex'),
+])
+@pytest.mark.parametrize('supported', [None, False, True])
+def test_native_vortex_requires_wheel_support(file_format, file_name, supported):
+    read = _table_read()
+    read.table.options.file_format.return_value = file_format
+    schema = pa.schema([('id', pa.int32())])
+    split = _Split(file_name)
+    split._native_split = object()
+    wheel = ModuleType('pypaimon_rust')
+    if supported is not None:
+        wheel.VORTEX_SUPPORTED = supported
+    with patch.dict(sys.modules, {'pypaimon_rust': wheel}), patch(
+            'pypaimon.execution.native.read.table_read.native_read', return_value=[_id_batch([1])]) as native:
+        result = NativeTableRead(read).read_batches([split], schema)
+        if supported:
+            assert list(result)[0].column('id').to_pylist() == [1]
+            native.assert_called_once()
+        else:
+            assert result is None
+            native.assert_not_called()
+
+
+@pytest.mark.parametrize('field', ['id', 'score'])
+def test_native_vortex_keeps_python_float_filter_semantics(field):
+    from pypaimon.common.predicate import Predicate
+
+    read = _table_read()
+    read.table.options.file_format.return_value = 'vortex'
+    read._scan_read_type = read.read_type + [DataField(1, 'score', AtomicType('DOUBLE'))]
+    read.predicate = Predicate('equal', 1, field, [-0.0]) if field == 'score' else Predicate('equal', 0, field, [1])
+    split = _Split('data.vortex')
+    split._native_split = object()
+    with patch('pypaimon.execution.native.runtime.native_vortex_supported', return_value=True), \
+            patch('pypaimon.execution.native.read.table_read.native_read', return_value=[_id_batch([1])]) as native:
+        result = NativeTableRead(read).read_batches([split], pa.schema([('id', pa.int32())]))
+        if field == 'score':
+            assert result is None
+            native.assert_not_called()
+        else:
+            assert list(result)[0].column('id').to_pylist() == [1]
+            native.assert_called_once()
+
+
+def test_native_vortex_still_requires_an_anchor_for_vector_updates():
+    read = _table_read()
+    read.table.options.data_evolution_enabled.return_value = True
+    split = _Split('data.vector.vortex')
+    split._native_split = object()
+    with patch('pypaimon.execution.native.runtime.native_vortex_supported', return_value=True), \
+            patch('pypaimon.execution.native.read.table_read.native_read') as native:
+        assert NativeTableRead(read).read_batches([split], pa.schema([('id', pa.int32())])) is None
+        native.assert_not_called()
 
 
 def test_native_avro_read_uses_native_path():
@@ -823,7 +879,7 @@ def test_native_avro_read_uses_native_path():
 
 
 @pytest.mark.parametrize('file_name', [
-    'camera.unsupported', 'data.vector.unsupported', 'data.vector.vortex'])
+    'camera.unsupported', 'data.vector.unsupported'])
 def test_native_read_falls_back_for_unsupported_dedicated_file(file_name):
     read = _table_read()
     schema = pa.schema([('id', pa.int32())])

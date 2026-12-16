@@ -29,9 +29,10 @@ from pypaimon.execution.native import runtime
 from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
+from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
-from pypaimon.schema.data_types import DataField, MapType
+from pypaimon.schema.data_types import AtomicType, DataField, MapType
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.data_evolution_utils import is_dedicated, row_id_groups
 
@@ -101,6 +102,7 @@ class NativeTableRead:
 
     def __init__(self, read):
         self._read = read
+        self._vortex_supported = None
 
     def read_batches(
             self,
@@ -113,7 +115,9 @@ class NativeTableRead:
         read = self._read
         if not read.table.options.native_read_enabled():
             return self._fallback("read.native.enabled is false")
-        if read.table.options.file_format() not in _NATIVE_READ_FILE_FORMATS:
+        file_format = read.table.options.file_format()
+        if (file_format not in _NATIVE_READ_FILE_FORMATS
+                and not (file_format == CoreOptions.FILE_FORMAT_VORTEX and self._can_read_vortex())):
             return self._fallback(
                 "the table file format is not supported")
         if not splits:
@@ -184,13 +188,27 @@ class NativeTableRead:
             kwargs['include_row_kind'] = True
         return kwargs
 
-    @staticmethod
-    def _split_files_supported(split):
+    def _can_read_vortex(self):
+        if self._vortex_supported is None:
+            self._vortex_supported = runtime.native_vortex_supported()
+            if self._vortex_supported and self._read.predicate is not None:
+                # Native floating-point comparisons use total ordering. Keep
+                # PyArrow's signed-zero and NaN semantics for Vortex filters.
+                names = predicate_field_names(self._read.predicate)
+                self._vortex_supported = not any(
+                    field.name in names and isinstance(field.type, AtomicType)
+                    and field.type.type.upper() in ('FLOAT', 'REAL', 'DOUBLE')
+                    for field in self._read._scan_read_type)
+        return self._vortex_supported
+
+    def _split_files_supported(self, split):
         for data_file in split.files:
             file_name = data_file.file_name.lower()
-            if (not file_name.endswith(_NATIVE_READ_FILE_SUFFIXES)
-                    and not file_name.endswith(_NATIVE_BLOB_FILE_SUFFIXES)):
-                return False
+            if file_name.endswith(_NATIVE_READ_FILE_SUFFIXES) or file_name.endswith(_NATIVE_BLOB_FILE_SUFFIXES):
+                continue
+            if file_name.endswith('.vortex') and self._can_read_vortex():
+                continue
+            return False
         return True
 
     def _orc_shared_shredding_supported(self, splits):
