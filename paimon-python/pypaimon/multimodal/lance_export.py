@@ -91,6 +91,9 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
     # A nested projection's alias may match an unrelated source column.
     video_field_ids = {field.id for field in query._table.fields if field.name in video_fields}
     for field in fields:
+        if "." in field.name:
+            raise ValueError(
+                "export_lance does not support '.' in top-level column %r; project it out." % field.name)
         if field.id in video_field_ids:
             raise ValueError("export_lance does not support video-frame column %r; project it out." % field.name)
         if _contains_type(field.type, "VARIANT"):
@@ -159,7 +162,7 @@ def _blob_reference_columns(table, fields, splits, materialized):
     video_fields = table.options.video_frame_fields()
     unresolved_views = (table.options.blob_view_fields()
                         if (not table.options.blob_view_resolve_enabled()
-                            or table.catalog_environment.catalog_loader is None) else set())
+                            or table.catalog_environment.catalog_context() is None) else set())
     # Plans normally share one captured policy. Compare provenance if a
     # planner returns multiple policies rather than guessing from masked bytes.
     policies = {id(getattr(split, "auth_result", None)): getattr(split, "auth_result", None) for split in splits}

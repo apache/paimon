@@ -21,18 +21,15 @@ package org.apache.paimon.globalindex.btree;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
-import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.io.cache.Cache;
-import org.apache.paimon.io.cache.CacheKey;
-import org.apache.paimon.io.cache.CacheManager;
-import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.IntType;
@@ -71,14 +68,14 @@ public class BTreeIndexReaderCloseTest {
         GlobalIndexFileWriter fileWriter =
                 new GlobalIndexFileWriter() {
                     @Override
-                    public String newFileName(String prefix) {
-                        return "test-btree-" + UUID.randomUUID() + prefix;
+                    public String newFilePath(String prefix) {
+                        return path("test-btree-" + UUID.randomUUID() + prefix).toString();
                     }
 
                     @Override
-                    public PositionOutputStream newOutputStream(String fileName)
+                    public PositionOutputStream newOutputStream(String filePath)
                             throws IOException {
-                        return fileIO.newOutputStream(path(fileName), true);
+                        return fileIO.newOutputStream(new Path(filePath), true);
                     }
                 };
 
@@ -94,7 +91,7 @@ public class BTreeIndexReaderCloseTest {
         assertThat(results).hasSize(1);
 
         ResultEntry entry = results.get(0);
-        Path filePath = path(entry.fileName());
+        Path filePath = new Path(entry.filePath());
         meta = new GlobalIndexIOMeta(filePath, fileIO.getFileSize(filePath), results.get(0).meta());
     }
 
@@ -104,11 +101,7 @@ public class BTreeIndexReaderCloseTest {
         AtomicInteger closed = new AtomicInteger();
         BTreeIndexReader reader =
                 new BTreeIndexReader(
-                        keySerializer,
-                        tracking(closed),
-                        meta,
-                        new CacheManager(MemorySize.VALUE_8_MB, 0),
-                        null);
+                        keySerializer, tracking(closed), meta, new GlobalIndexCache(), null);
         assertThat(closed).hasValue(0);
 
         reader.close();
@@ -130,7 +123,7 @@ public class BTreeIndexReaderCloseTest {
                                         keySerializer,
                                         tracking(closed),
                                         meta,
-                                        new CacheManager(MemorySize.VALUE_8_MB, 0),
+                                        new GlobalIndexCache(),
                                         null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("bad magic number");
@@ -138,23 +131,21 @@ public class BTreeIndexReaderCloseTest {
         assertThat(closed).hasValue(1);
     }
 
-    /**
-     * The reader and the file handle are two separate resources. A reader that fails to close must
-     * still surface its own failure unchanged, but it must not strand the handle.
-     */
     @Test
-    public void testCloseReleasesTheInputWhenTheReaderFails() throws Exception {
-        FailingCacheManager cacheManager = new FailingCacheManager();
-        AtomicInteger closed = new AtomicInteger();
+    public void testClosePropagatesInputFailure() throws Exception {
+        IOException failure = new IOException("close failed");
+        GlobalIndexFileReader fileReader =
+                file ->
+                        new SeekableInputStreamWrapper(fileIO.newInputStream(file.filePath())) {
+                            @Override
+                            public void close() throws IOException {
+                                super.close();
+                                throw failure;
+                            }
+                        };
         BTreeIndexReader reader =
-                new BTreeIndexReader(keySerializer, tracking(closed), meta, cacheManager, null);
-
-        cacheManager.failing = true;
-        assertThatThrownBy(reader::close)
-                .isInstanceOf(RuntimeException.class)
-                .hasMessage("cache is down");
-
-        assertThat(closed).hasValue(1);
+                new BTreeIndexReader(keySerializer, fileReader, meta, new GlobalIndexCache(), null);
+        assertThatThrownBy(reader::close).isSameAs(failure);
     }
 
     private Path path(String fileName) {
@@ -171,61 +162,13 @@ public class BTreeIndexReaderCloseTest {
     }
 
     private GlobalIndexFileReader tracking(AtomicInteger closed) {
-        return ioMeta -> {
-            SeekableInputStream delegate = fileIO.newInputStream(ioMeta.filePath());
-            return new SeekableInputStream() {
-                @Override
-                public void seek(long desired) throws IOException {
-                    delegate.seek(desired);
-                }
-
-                @Override
-                public long getPos() throws IOException {
-                    return delegate.getPos();
-                }
-
-                @Override
-                public int read() throws IOException {
-                    return delegate.read();
-                }
-
-                @Override
-                public int read(byte[] b, int off, int len) throws IOException {
-                    return delegate.read(b, off, len);
-                }
-
-                @Override
-                public void close() throws IOException {
-                    closed.incrementAndGet();
-                    delegate.close();
-                }
-            };
-        };
-    }
-
-    /** Fails page invalidation during reader close. */
-    private static class FailingCacheManager extends CacheManager {
-
-        private boolean failing = false;
-
-        FailingCacheManager() {
-            super(MemorySize.VALUE_8_MB, 0);
-        }
-
-        @Override
-        protected void invalidPage(CacheKey key, Cache.CacheValue expected) {
-            if (failing) {
-                throw new RuntimeException("cache is down");
-            }
-            super.invalidPage(key, expected);
-        }
-
-        @Override
-        public void invalidPage(CacheKey key) {
-            if (failing) {
-                throw new RuntimeException("cache is down");
-            }
-            super.invalidPage(key);
-        }
+        return file ->
+                new SeekableInputStreamWrapper(fileIO.newInputStream(file.filePath())) {
+                    @Override
+                    public void close() throws IOException {
+                        closed.incrementAndGet();
+                        super.close();
+                    }
+                };
     }
 }

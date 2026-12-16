@@ -22,6 +22,7 @@ import org.apache.paimon.catalog.Identifier
 import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestBase
 import org.apache.paimon.types.{DataTypes, VectorType}
+import org.apache.paimon.utils.ExceptionUtils
 
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.NoSuchPartitionsException
@@ -44,7 +45,11 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
       val e1 = intercept[Exception] {
         sql("""INSERT INTO T VALUES (1, "a"), (2, "b"), (null, "c")""")
       }
-      Assertions.assertTrue(e1.getMessage().contains("value appeared in non-nullable field"))
+      assert(
+        ExceptionUtils
+          .findThrowableWithMessage(e1, "value appeared in non-nullable field")
+          .isPresent,
+        ExceptionUtils.stringifyException(e1))
 
       sql("""INSERT INTO T VALUES (1, "a"), (2, "b"), (3, null)""")
       checkAnswer(
@@ -336,6 +341,48 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
         error.contains("TABLE_OR_VIEW_NOT_FOUND") ||
           error.contains("cannot be found") ||
           error.contains("not found"))
+    }
+  }
+
+  test("Paimon DDL: REPLACE TABLE rejects table constraints and keeps the old table") {
+    assume(gteqSpark4_1)
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) USING paimon")
+      sql("INSERT INTO t VALUES (7)")
+      val error = intercept[AnalysisException] {
+        sql("CREATE OR REPLACE TABLE t (id INT, CONSTRAINT positive CHECK (id > 0)) USING paimon")
+      }
+      Assertions.assertEquals("UNSUPPORTED_FEATURE.TABLE_OPERATION", error.getErrorClass)
+      checkAnswer(sql("SELECT * FROM t"), Seq(Row(7)))
+    }
+  }
+
+  test("Paimon DDL: REPLACE TABLE rejects deprecated spark.paimon.branch") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT) USING paimon")
+      sql("INSERT INTO t VALUES (1), (2)")
+      sql("CALL sys.create_branch(table => 'test.t', branch => 'b')")
+      sql("INSERT INTO `t$branch_b` VALUES (10)")
+
+      withSQLConf("spark.paimon.branch" -> "b") {
+        val error1 = intercept[IllegalArgumentException] {
+          sql("REPLACE TABLE t AS SELECT * FROM `t$branch_main`")
+        }
+        Assertions.assertTrue(error1.getMessage.contains("Cannot 'replaceTable' for branch table"))
+
+        val error2 = intercept[IllegalArgumentException] {
+          sql("REPLACE TABLE t USING paimon TBLPROPERTIES ('branch' = 'main') AS SELECT 3 AS id")
+        }
+        Assertions.assertTrue(error2.getMessage.contains("Cannot 'replaceTable' for branch table"))
+      }
+
+      val error3 = intercept[IllegalArgumentException] {
+        sql("REPLACE TABLE t USING paimon TBLPROPERTIES ('branch' = 'b') AS SELECT 3 AS id")
+      }
+      Assertions.assertTrue(error3.getMessage.contains("Cannot 'replaceTable' for branch table"))
+
+      checkAnswer(sql("SELECT * FROM `t$branch_main` ORDER BY id"), Seq(Row(1), Row(2)))
+      checkAnswer(sql("SELECT * FROM `t$branch_b` ORDER BY id"), Seq(Row(10)))
     }
   }
 

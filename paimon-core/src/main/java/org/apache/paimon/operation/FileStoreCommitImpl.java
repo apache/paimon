@@ -19,6 +19,7 @@
 package org.apache.paimon.operation;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.Snapshot.CommitKind;
 import org.apache.paimon.annotation.VisibleForTesting;
@@ -28,6 +29,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.io.DataFileMeta;
@@ -43,6 +45,7 @@ import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.manifest.SimpleFileEntry;
+import org.apache.paimon.operation.Lock.AcquireMode;
 import org.apache.paimon.operation.commit.CommitChanges;
 import org.apache.paimon.operation.commit.CommitChangesProvider;
 import org.apache.paimon.operation.commit.CommitCleaner;
@@ -54,12 +57,14 @@ import org.apache.paimon.operation.commit.DataEvolutionChangesProvider;
 import org.apache.paimon.operation.commit.DataEvolutionRowRangeConflictException;
 import org.apache.paimon.operation.commit.DiscardingCompactChangesProvider;
 import org.apache.paimon.operation.commit.ManifestEntryChanges;
+import org.apache.paimon.operation.commit.PrimaryKeyConflictDetection;
 import org.apache.paimon.operation.commit.RetryCommitResult;
+import org.apache.paimon.operation.commit.RetryCommitResult.AppendDeltaManifest;
 import org.apache.paimon.operation.commit.RetryCommitResult.CommitFailRetryResult;
 import org.apache.paimon.operation.commit.RetryCommitResult.ManifestMergeResult;
 import org.apache.paimon.operation.commit.RowIdConflictChecker;
 import org.apache.paimon.operation.commit.RowTrackingCommitUtils.RowTrackingAssigned;
-import org.apache.paimon.operation.commit.StrictModeChecker;
+import org.apache.paimon.operation.commit.SnapshotConflictChecker;
 import org.apache.paimon.operation.commit.SuccessCommitResult;
 import org.apache.paimon.operation.metrics.CommitMetrics;
 import org.apache.paimon.operation.metrics.CommitStats;
@@ -70,6 +75,7 @@ import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.stats.StatsFileHandler;
 import org.apache.paimon.table.BucketMode;
@@ -77,15 +83,20 @@ import org.apache.paimon.table.sink.CommitCallback;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitPreCallback;
+import org.apache.paimon.tag.TagPeriodHandler;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.DataFilePathFactories;
+import org.apache.paimon.utils.ExceptionUtils;
+import org.apache.paimon.utils.FileOperationThreadPool;
 import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.IndexFilePathFactories;
 import org.apache.paimon.utils.InternalRowPartitionComputer;
 import org.apache.paimon.utils.ListUtils;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RetryWaiter;
+import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.slf4j.Logger;
@@ -106,11 +117,16 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.Semaphore;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyList;
-import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
+import static java.util.Collections.emptyMap;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.manifest.ManifestEntry.nullableRecordCount;
 import static org.apache.paimon.manifest.ManifestEntry.recordCountAdd;
@@ -147,6 +163,12 @@ public class FileStoreCommitImpl implements FileStoreCommit {
 
     private static final Logger LOG = LoggerFactory.getLogger(FileStoreCommitImpl.class);
 
+    private enum RowIdCheck {
+        DEFAULT,
+        MATERIALIZE_DV,
+        RANGE_SORT
+    }
+
     private final SnapshotCommit snapshotCommit;
     private final FileIO fileIO;
     private final SchemaManager schemaManager;
@@ -167,15 +189,17 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     private final BucketMode bucketMode;
     private final RetryWaiter retryWaiter;
     private final InternalRowPartitionComputer partitionComputer;
-    @Nullable private final StrictModeChecker strictModeChecker;
+    private final SnapshotConflictChecker snapshotConflictChecker;
     private final ConflictDetection conflictDetection;
     private final CommitCleaner commitCleaner;
 
     private boolean ignoreEmptyCommit;
     private CommitMetrics commitMetrics;
     private boolean appendCommitCheckConflict = false;
-    private boolean materializeDvRowIdCheck = false;
+    private RowIdCheck rowIdCheck = RowIdCheck.DEFAULT;
+    @Nullable private RuntimeException rangeSortConflict;
     private long lastCommittedSnapshotId = -1L;
+    private long lastCommittedSchemaId = -1L;
     @Nullable private Snapshot.Operation operation;
     @Nullable private IOManager ioManager;
 
@@ -212,7 +236,9 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         this.manifestList = manifestListFactory.create();
         this.indexManifestFile = indexManifestFileFactory.create();
         this.rollback = rollback;
-        this.scanner = new CommitScanner(scanSupplier, snapshotManager, indexManifestFile, options);
+        this.scanner =
+                new CommitScanner(
+                        scanSupplier, schemaManager, snapshotManager, indexManifestFile, options);
         this.commitPreCallbacks = commitPreCallbacks;
         this.commitCallbacks = commitCallbacks;
         this.retryWaiter =
@@ -227,26 +253,26 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         this.commitMetrics = null;
         this.statsFileHandler = statsFileHandler;
         this.bucketMode = bucketMode;
-        this.strictModeChecker =
-                options.commitLastSafeSnapshot()
-                        .filter(ignored -> options.commitStrictModeEnabled())
-                        .map(
-                                id ->
-                                        new StrictModeChecker(
-                                                snapshotManager,
-                                                commitUser,
-                                                scanSupplier,
-                                                indexManifestFile,
-                                                options.dataEvolutionEnabled(),
-                                                id))
-                        .orElse(null);
         this.conflictDetection = conflictDetectFactory.create(scanner);
+        this.snapshotConflictChecker =
+                new SnapshotConflictChecker(
+                        snapshotManager,
+                        commitUser,
+                        scanner,
+                        options.dataEvolutionEnabled(),
+                        options.commitLastSafeSnapshot()
+                                .filter(ignored -> options.commitStrictModeEnabled())
+                                .orElse(null),
+                        conflictDetection instanceof PrimaryKeyConflictDetection
+                                && options.deletionVectorsEnabled()
+                                && !options.writeOnly());
         this.commitCleaner = new CommitCleaner(manifestList, manifestFile, indexManifestFile);
     }
 
-    private <T> T runWithLock(Callable<T> callable) {
+    /** Run metadata preparation and publication with the given lock acquisition policy. */
+    public <T> T runWithLock(Callable<T> callable, AcquireMode mode) {
         try {
-            return snapshotCommit.runWithLock(callable);
+            return snapshotCommit.runWithLock(callable, mode);
         } catch (RuntimeException e) {
             throw e;
         } catch (Exception e) {
@@ -280,14 +306,36 @@ public class FileStoreCommitImpl implements FileStoreCommit {
 
     @Override
     public FileStoreCommit materializeDvRowIdCheck() {
-        materializeDvRowIdCheck = true;
+        rowIdCheck = RowIdCheck.MATERIALIZE_DV;
         return this;
+    }
+
+    @Override
+    public FileStoreCommit dataEvolutionRangeSortCheck() {
+        rowIdCheck = RowIdCheck.RANGE_SORT;
+        return this;
+    }
+
+    @Override
+    public void setMaterializedTableRefresh(boolean enabled) {
+        conflictDetection.setMaterializedTableRefresh(enabled);
+    }
+
+    @Override
+    public boolean isRangeSortConflict(RuntimeException failure) {
+        return rangeSortConflict != null && rangeSortConflict == failure;
     }
 
     @Override
     public FileStoreCommit withOperation(Snapshot.Operation operation) {
         this.operation = operation;
         return this;
+    }
+
+    @Nullable
+    @Override
+    public Snapshot.Operation operation() {
+        return operation;
     }
 
     @Override
@@ -333,7 +381,10 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     @Override
-    public int commit(ManifestCommittable committable, boolean checkAppendFiles) {
+    public int commit(
+            ManifestCommittable committable,
+            boolean checkAppendFiles,
+            @Nullable RefreshState refreshState) {
         LOG.info(
                 "Ready to commit to table {}, number of commit messages: {}",
                 tableName,
@@ -347,19 +398,22 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         int attempts = 0;
 
         List<CommitMessage> commitMessages = committable.fileCommittables();
-        configureRowIdCheckFromMessages(commitMessages);
+        Map<Pair<BinaryRow, Integer>, Long> compactionBaselines =
+                prepareConflictChecks(commitMessages);
         ManifestEntryChanges changes = collectChanges(commitMessages);
         List<ManifestEntry> committedCompactFiles = changes.compactTableFiles;
         Set<Pair<BinaryRow, Integer>> materializedBuckets = materializedBuckets(commitMessages);
         try {
             List<SimpleFileEntry> appendSimpleEntries =
                     SimpleFileEntry.from(changes.appendTableFiles);
-            if (!ignoreEmptyCommit
+            if (refreshState != null
+                    || !ignoreEmptyCommit
                     || !changes.appendTableFiles.isEmpty()
                     || !changes.appendChangelog.isEmpty()
                     || !changes.appendIndexFiles.isEmpty()) {
                 CommitKind commitKind = CommitKind.APPEND;
-                if (appendCommitCheckConflict) {
+                if (appendCommitCheckConflict
+                        || conflictDetection.shouldCheckAppendFiles(appendSimpleEntries)) {
                     checkAppendFiles = true;
                 }
 
@@ -391,9 +445,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                                 changes.appendIndexFiles),
                                         commitKind,
                                         Collections.emptySet()),
+                                emptyMap(),
                                 committable.identifier(),
                                 committable.watermark(),
                                 committable.properties(),
+                                refreshState,
                                 commitKind,
                                 allowRollback,
                                 checkAppendFiles,
@@ -409,9 +465,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 attempts +=
                         tryCommit(
                                 compactProvider,
+                                compactionBaselines,
                                 committable.identifier(),
                                 committable.watermark(),
                                 committable.properties(),
+                                null,
                                 CommitKind.COMPACT,
                                 false,
                                 true,
@@ -438,7 +496,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         commitDuration,
                         generatedSnapshot,
                         attempts,
-                        lastCommittedSnapshotId);
+                        lastCommittedSnapshotId,
+                        lastCommittedSchemaId);
             }
         }
         return generatedSnapshot;
@@ -452,7 +511,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             long commitDuration,
             int generatedSnapshots,
             int attempts,
-            long lastCommittedSnapshotId) {
+            long lastCommittedSnapshotId,
+            long lastCommittedSchemaId) {
         CommitStats commitStats =
                 new CommitStats(
                         appendTableFiles,
@@ -462,27 +522,16 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         commitDuration,
                         generatedSnapshots,
                         attempts,
-                        lastCommittedSnapshotId);
+                        lastCommittedSnapshotId,
+                        lastCommittedSchemaId);
         commitMetrics.reportCommit(commitStats);
     }
 
-    private <T extends FileEntry> boolean containsFileDeletionOrDeletionVectors(
-            List<T> appendFileEntries, List<IndexManifestEntry> appendIndexFiles) {
-        for (T appendFileEntry : appendFileEntries) {
-            if (appendFileEntry.kind().equals(FileKind.DELETE)) {
-                return true;
-            }
-        }
-        for (IndexManifestEntry appendIndexFile : appendIndexFiles) {
-            if (appendIndexFile.indexFile().indexType().equals(DELETION_VECTORS_INDEX)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     @Override
-    public int overwritePartition(Map<String, String> partition, ManifestCommittable committable) {
+    public int overwritePartition(
+            Map<String, String> partition,
+            ManifestCommittable committable,
+            @Nullable RefreshState refreshState) {
         if (LOG.isDebugEnabled()) {
             LOG.debug(
                     "Ready to overwrite partition {}\nManifestCommittable: {}",
@@ -496,12 +545,15 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                     partition, partitionType, options.partitionDefaultName());
                     return PartitionPredicate.fromPredicate(partitionType, partitionPredicate);
                 },
-                committable);
+                committable,
+                refreshState);
     }
 
     @Override
     public int overwriteStaticPartitions(
-            List<BinaryRow> staticPartitions, ManifestCommittable committable) {
+            List<BinaryRow> staticPartitions,
+            ManifestCommittable committable,
+            @Nullable RefreshState refreshState) {
         checkArgument(!staticPartitions.isEmpty(), "Partitions list cannot be empty.");
         if (LOG.isDebugEnabled()) {
             LOG.debug(
@@ -511,11 +563,14 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         }
         return overwritePartition(
                 () -> PartitionPredicate.fromMultiple(partitionType, staticPartitions),
-                committable);
+                committable,
+                refreshState);
     }
 
     private int overwritePartition(
-            Supplier<PartitionPredicate> staticPartitionFilter, ManifestCommittable committable) {
+            Supplier<PartitionPredicate> staticPartitionFilter,
+            ManifestCommittable committable,
+            @Nullable RefreshState refreshState) {
         LOG.info(
                 "Ready to overwrite to table {}, number of commit messages: {}",
                 tableName,
@@ -525,8 +580,15 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         int generatedSnapshot = 0;
         int attempts = 0;
 
-        configureRowIdCheckFromMessages(committable.fileCommittables());
+        Map<Pair<BinaryRow, Integer>, Long> compactionBaselines =
+                prepareConflictChecks(committable.fileCommittables());
         ManifestEntryChanges changes = collectChanges(committable.fileCommittables());
+        boolean dynamicOverwrite =
+                partitionType.getFieldCount() > 0 && options.dynamicPartitionOverwrite();
+        if (refreshState != null && dynamicOverwrite && changes.appendTableFiles.isEmpty()) {
+            // No partitions are selected for overwrite. Publish progress through the append path.
+            return commit(committable, false, refreshState);
+        }
         if (!changes.appendChangelog.isEmpty() || !changes.compactChangelog.isEmpty()) {
             StringBuilder warnMessage =
                     new StringBuilder(
@@ -547,7 +609,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             boolean skipOverwrite = false;
             // partition filter is built from static or dynamic partitions
             PartitionPredicate partitionFilter = null;
-            if (partitionType.getFieldCount() > 0 && options.dynamicPartitionOverwrite()) {
+            if (dynamicOverwrite) {
                 if (changes.appendTableFiles.isEmpty()) {
                     // in dynamic mode, if there is no changes to commit, no data will be deleted
                     skipOverwrite = true;
@@ -590,7 +652,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 changes.appendIndexFiles,
                                 committable.identifier(),
                                 committable.watermark(),
-                                committable.properties());
+                                committable.properties(),
+                                refreshState);
                 generatedSnapshot += 1;
             }
 
@@ -604,9 +667,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                                 changes.compactIndexFiles),
                                         CommitKind.COMPACT,
                                         Collections.emptySet()),
+                                compactionBaselines,
                                 committable.identifier(),
                                 committable.watermark(),
                                 committable.properties(),
+                                null,
                                 CommitKind.COMPACT,
                                 false,
                                 true,
@@ -625,7 +690,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         commitDuration,
                         generatedSnapshot,
                         attempts,
-                        lastCommittedSnapshotId);
+                        lastCommittedSnapshotId,
+                        lastCommittedSchemaId);
             }
         }
         return generatedSnapshot;
@@ -712,20 +778,32 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             partitionFilter = PartitionPredicate.fromPredicate(partitionType, predicate);
         }
 
+        dropPartitions(partitionFilter, commitIdentifier);
+    }
+
+    @Override
+    public void dropPartitions(PartitionPredicate partitionFilter, long commitIdentifier) {
         tryOverwritePartition(
-                partitionFilter, emptyList(), emptyList(), commitIdentifier, null, new HashMap<>());
+                partitionFilter,
+                emptyList(),
+                emptyList(),
+                commitIdentifier,
+                null,
+                new HashMap<>(),
+                null);
     }
 
     @Override
     public void truncateTable(long commitIdentifier) {
         tryOverwritePartition(
-                null, emptyList(), emptyList(), commitIdentifier, null, new HashMap<>());
+                null, emptyList(), emptyList(), commitIdentifier, null, new HashMap<>(), null);
     }
 
     @Override
-    public void abort(List<CommitMessage> commitMessages) {
+    public void abort(List<CommitMessage> commitMessages, int threadNum) {
         DataFilePathFactories dataFactories = new DataFilePathFactories(pathFactory);
         IndexFilePathFactories indexFactories = new IndexFilePathFactories(pathFactory);
+        List<Path> filesToDelete = new ArrayList<>();
         for (CommitMessage message : commitMessages) {
             DataFilePathFactory dataPathFactory =
                     dataFactories.get(message.partition(), message.bucket());
@@ -739,7 +817,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
 
             // New files may also be compaction inputs, but abort still owns their cleanup.
             for (DataFileMeta file : dataFilesToDelete) {
-                file.collectFiles(dataPathFactory).forEach(fileIO::deleteQuietly);
+                filesToDelete.addAll(file.collectFiles(dataPathFactory));
             }
 
             // A level upgrade may reuse a main file while adding new auxiliary files.
@@ -751,15 +829,80 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             for (DataFileMeta file : commitMessage.compactIncrement().compactAfter()) {
                 file.collectFiles(dataPathFactory).stream()
                         .filter(path -> !compactInputPaths.contains(path))
-                        .forEach(fileIO::deleteQuietly);
+                        .forEach(filesToDelete::add);
             }
 
             List<IndexFileMeta> indexFilesToDelete = new ArrayList<>();
             indexFilesToDelete.addAll(commitMessage.newFilesIncrement().newIndexFiles());
             indexFilesToDelete.addAll(commitMessage.compactIncrement().newIndexFiles());
             for (IndexFileMeta file : indexFilesToDelete) {
-                fileIO.deleteQuietly(indexPathFactory.toPath(file));
+                filesToDelete.add(indexPathFactory.toPath(file));
             }
+        }
+        deleteConcurrently(filesToDelete, threadNum);
+    }
+
+    /**
+     * Attempts every delete and waits for all of them even when the caller is interrupted. The
+     * first unchecked failure in input order is rethrown as is, later ones are suppressed into it.
+     * Do not call this from a {@link FileOperationThreadPool} thread, it may wait for itself.
+     */
+    private void deleteConcurrently(List<Path> files, int threadNum) {
+        if (files.isEmpty()) {
+            return;
+        }
+
+        ExecutorService executor = FileOperationThreadPool.getExecutorService(threadNum);
+        // The bounded executor runs a task without a permit if the caller is interrupted while
+        // waiting for one, so abort bounds the deletes with its own permits and keeps waiting for
+        // them under interrupts. A thread-num of 0 or below is bounded by the pool size only.
+        Semaphore permits = new Semaphore(threadNum > 0 ? threadNum : files.size());
+        boolean interrupted = false;
+        // Run each delete with the caller's context class loader, as the sequential abort did.
+        ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
+        List<FutureTask<?>> deletes = new ArrayList<>(files.size());
+        for (Path file : files) {
+            FutureTask<?> delete =
+                    new FutureTask<>(
+                            () -> {
+                                Thread thread = Thread.currentThread();
+                                ClassLoader previous = thread.getContextClassLoader();
+                                thread.setContextClassLoader(classLoader);
+                                try {
+                                    fileIO.deleteQuietly(file);
+                                } finally {
+                                    thread.setContextClassLoader(previous);
+                                    permits.release();
+                                }
+                            },
+                            null);
+            permits.acquireUninterruptibly();
+            // Remember and clear the flag, so the bounded executor takes its permit as usual.
+            interrupted |= Thread.interrupted();
+            executor.execute(delete);
+            deletes.add(delete);
+        }
+
+        Throwable failure = null;
+        for (FutureTask<?> delete : deletes) {
+            while (true) {
+                try {
+                    delete.get();
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                } catch (ExecutionException e) {
+                    failure = ExceptionUtils.firstOrSuppressed(e.getCause(), failure);
+                    break;
+                }
+            }
+        }
+
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        if (failure != null) {
+            ExceptionUtils.rethrow(failure);
         }
     }
 
@@ -774,9 +917,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         String statsFileName = statsFileHandler.writeStats(stats);
         tryCommit(
                 CommitChangesProvider.provider(emptyList(), emptyList(), emptyList()),
+                emptyMap(),
                 commitIdentifier,
                 null,
                 Collections.emptyMap(),
+                null,
                 CommitKind.ANALYZE,
                 false,
                 false,
@@ -800,6 +945,15 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         return changes;
     }
 
+    private Map<Pair<BinaryRow, Integer>, Long> prepareConflictChecks(
+            List<CommitMessage> commitMessages) {
+        rangeSortConflict = null;
+        if (options.dataEvolutionEnabled()) {
+            configureRowIdCheckFromMessages(commitMessages);
+        }
+        return snapshotConflictChecker.prepareCompactionBaselines(commitMessages);
+    }
+
     private void configureRowIdCheckFromMessages(List<CommitMessage> commitMessages) {
         Long checkFromSnapshot = null;
         for (CommitMessage message : commitMessages) {
@@ -815,14 +969,16 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     snapshotId);
             checkFromSnapshot = snapshotId;
         }
+        String rewrite = rowIdCheck == RowIdCheck.RANGE_SORT ? "range-sort" : "materialize-DV";
         if (checkFromSnapshot != null) {
             for (CommitMessage message : commitMessages) {
                 if (message.checkFromSnapshot() != null) {
                     continue;
                 }
                 checkArgument(
-                        !materializeDvRowIdCheck,
-                        "A materialize-DV commit message is missing its check-from snapshot.");
+                        rowIdCheck == RowIdCheck.DEFAULT,
+                        "A %s commit message is missing its check-from snapshot.",
+                        rewrite);
                 CommitMessageImpl commitMessage = (CommitMessageImpl) message;
                 checkArgument(
                         commitMessage.newFilesIncrement().newFiles().stream()
@@ -832,10 +988,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         "A row-id commit message is missing its check-from snapshot.");
             }
         }
-        if (materializeDvRowIdCheck) {
+        if (rowIdCheck != RowIdCheck.DEFAULT) {
             checkArgument(
                     checkFromSnapshot != null || commitMessages.isEmpty(),
-                    "A materialize-DV commit is missing its check-from snapshot.");
+                    "A %s commit is missing its check-from snapshot.",
+                    rewrite);
             conflictDetection.setRowIdCheckFromSnapshotForMaterializeDvCompaction(
                     checkFromSnapshot);
         } else {
@@ -845,7 +1002,10 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     private Set<Pair<BinaryRow, Integer>> materializedBuckets(List<CommitMessage> commitMessages) {
-        if (!options.dataEvolutionEnabled() || !options.deletionVectorsEnabled()) {
+        // A range sort replaces row IDs even on tables without deletion vectors. Recheck indexes
+        // at every commit attempt, including indexes built after the rewrite was prepared.
+        if (!options.dataEvolutionEnabled()
+                || (!options.deletionVectorsEnabled() && rowIdCheck == RowIdCheck.DEFAULT)) {
             return Collections.emptySet();
         }
 
@@ -939,19 +1099,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     changes.tableFiles, changes.changelogFiles, changes.indexFiles);
         }
 
+        boolean rangeSort = rowIdCheck == RowIdCheck.RANGE_SORT;
+        Map<Pair<BinaryRow, Integer>, RowRangeIndex> sortedRanges =
+                rangeSort ? sortedInputRanges(changes.tableFiles) : Collections.emptyMap();
         return latestSnapshot -> {
-            List<IndexManifestEntry> indexFiles =
-                    changes.indexFiles.stream()
-                            // Replace global-index deletions prepared against an older snapshot.
-                            .filter(
-                                    entry ->
-                                            entry.kind() != FileKind.DELETE
-                                                    || entry.indexFile().globalIndexMeta() == null
-                                                    || !materializedBuckets.contains(
-                                                            Pair.of(
-                                                                    entry.partition(),
-                                                                    entry.bucket())))
-                            .collect(Collectors.toList());
+            List<IndexManifestEntry> indexFiles = new ArrayList<>(changes.indexFiles);
 
             // This provider is invoked again after every optimistic-commit conflict. Scanning the
             // latest snapshot here guarantees that an index committed concurrently is either
@@ -959,9 +1111,19 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             if (latestSnapshot != null && latestSnapshot.indexManifest() != null) {
                 for (IndexManifestEntry entry :
                         indexManifestFile.read(latestSnapshot.indexManifest())) {
-                    if (entry.indexFile().globalIndexMeta() != null
-                            && materializedBuckets.contains(
-                                    Pair.of(entry.partition(), entry.bucket()))) {
+                    GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+                    if (meta == null) {
+                        continue;
+                    }
+                    Pair<BinaryRow, Integer> bucket = Pair.of(entry.partition(), entry.bucket());
+                    if (!materializedBuckets.contains(bucket)) {
+                        continue;
+                    }
+                    RowRangeIndex ranges = sortedRanges.get(bucket);
+                    if (!rangeSort
+                            || (ranges != null
+                                    && ranges.intersects(
+                                            meta.rowRangeStart(), meta.rowRangeEnd()))) {
                         indexFiles.add(entry.toDeleteEntry());
                     }
                 }
@@ -971,11 +1133,34 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         };
     }
 
+    private static Map<Pair<BinaryRow, Integer>, RowRangeIndex> sortedInputRanges(
+            List<ManifestEntry> changes) {
+        Map<Pair<BinaryRow, Integer>, List<Range>> ranges = new HashMap<>();
+        for (ManifestEntry entry : changes) {
+            DataFileMeta file = entry.file();
+            if (entry.kind() == FileKind.DELETE
+                    && !isBlobFile(file.fileName())
+                    && !isVectorStoreFile(file.fileName())) {
+                ranges.computeIfAbsent(
+                                Pair.of(entry.partition(), entry.bucket()),
+                                ignored -> new ArrayList<>())
+                        .add(file.nonNullRowIdRange());
+            }
+        }
+        return ranges.entrySet().stream()
+                .collect(
+                        Collectors.toMap(
+                                Map.Entry::getKey,
+                                entry -> RowRangeIndex.create(entry.getValue())));
+    }
+
     private int tryCommit(
             CommitChangesProvider changesProvider,
+            Map<Pair<BinaryRow, Integer>, Long> compactionBaselines,
             long identifier,
             @Nullable Long watermark,
             Map<String, String> properties,
+            @Nullable RefreshState refreshState,
             CommitKind commitKind,
             boolean allowRollback,
             boolean detectConflicts,
@@ -990,9 +1175,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         tryCommitOnce(
                                 retryResult,
                                 changesProvider,
+                                compactionBaselines,
                                 identifier,
                                 watermark,
                                 properties,
+                                refreshState,
                                 commitKind,
                                 allowRollback,
                                 snapshotManager::latestSnapshot,
@@ -1019,6 +1206,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         String.format(
                                 "Commit failed for table %s after %s millis with %s retries, there maybe exist commit conflicts between multiple jobs.",
                                 tableName, options.commitTimeout(), retryCount);
+                if (refreshState != null
+                        && retryResult == null
+                        && failure instanceof Lock.AcquisitionException) {
+                    throw new CommitLockAcquisitionException(message, failure, commitUser);
+                }
                 throw new RuntimeException(message, failure);
             }
 
@@ -1090,13 +1282,16 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             List<IndexManifestEntry> indexFiles,
             long identifier,
             @Nullable Long watermark,
-            Map<String, String> properties) {
+            Map<String, String> properties,
+            @Nullable RefreshState refreshState) {
         return tryCommit(
                 scanner.overwriteChangesProvider(
                         options.bucket(), changes, indexFiles, partitionFilter),
+                emptyMap(),
                 identifier,
                 watermark,
                 properties,
+                refreshState,
                 CommitKind.OVERWRITE,
                 false,
                 true,
@@ -1132,9 +1327,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 tryCommitOnce(
                         retryResult,
                         CommitChangesProvider.provider(deltaFiles, changelogFiles, indexFiles),
+                        emptyMap(),
                         identifier,
                         watermark,
                         properties,
+                        null,
                         commitKind,
                         allowRollback,
                         () -> latestSnapshot,
@@ -1147,9 +1344,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     private CommitResult tryCommitOnce(
             @Nullable RetryCommitResult retryResult,
             CommitChangesProvider changesProvider,
+            Map<Pair<BinaryRow, Integer>, Long> compactionBaselines,
             long identifier,
             @Nullable Long watermark,
             Map<String, String> properties,
+            @Nullable RefreshState refreshState,
             CommitKind commitKind,
             boolean allowRollback,
             Supplier<Snapshot> latestSnapshotSupplier,
@@ -1162,14 +1361,17 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                             tryCommitOnceWithoutLock(
                                     retryResult,
                                     changesProvider,
+                                    compactionBaselines,
                                     identifier,
                                     watermark,
                                     properties,
+                                    refreshState,
                                     commitKind,
                                     allowRollback,
                                     latestSnapshotSupplier.get(),
                                     detectConflicts,
-                                    newStatsFileName));
+                                    newStatsFileName),
+                    retryResult == null ? AcquireMode.OPTIMISTIC_ALLOWED : AcquireMode.REQUIRED);
         } catch (Lock.AcquisitionException | RuntimeException e) {
             throw e;
         } catch (Exception e) {
@@ -1180,9 +1382,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     private CommitResult tryCommitOnceWithoutLock(
             @Nullable RetryCommitResult retryResult,
             CommitChangesProvider changesProvider,
+            Map<Pair<BinaryRow, Integer>, Long> compactionBaselines,
             long identifier,
             @Nullable Long watermark,
             Map<String, String> properties,
+            @Nullable RefreshState refreshState,
             CommitKind commitKind,
             boolean allowRollback,
             @Nullable Snapshot latestSnapshot,
@@ -1210,6 +1414,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         && snapshot.commitIdentifier() == identifier
                         && snapshot.commitKind() == commitKind) {
                     lastCommittedSnapshotId = snapshot.id();
+                    lastCommittedSchemaId = snapshot.schemaId();
                     return new SuccessCommitResult();
                 }
             }
@@ -1235,13 +1440,14 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             conflictDetection.checkSameBucketWithinDelta(deltaFiles);
         }
 
-        List<BinaryRow> changedPartitions = null;
-        if (strictModeChecker != null) {
-            changedPartitions = changedPartitions(deltaFiles, indexFiles);
-            strictModeChecker.check(
-                    newSnapshotId, commitKind, changedPartitions, rebasedReassignments);
-            strictModeChecker.update(newSnapshotId - 1);
-        }
+        // Check snapshot history even when the file-level conflict scan can be skipped.
+        List<BinaryRow> changedPartitions =
+                snapshotConflictChecker.check(
+                        newSnapshotId,
+                        commitKind,
+                        changes,
+                        rebasedReassignments,
+                        compactionBaselines);
 
         if (LOG.isDebugEnabled()) {
             LOG.debug("Ready to commit table files to snapshot {}", newSnapshotId);
@@ -1336,8 +1542,28 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         return RetryCommitResult.forRollback(exception.get());
                     }
                 }
+                if (rowIdCheck == RowIdCheck.RANGE_SORT && commitKind == CommitKind.COMPACT) {
+                    rangeSortConflict = exception.get();
+                }
                 throw exception.get();
             }
+        }
+        if (latestSnapshot != null) {
+            conflictDetection.checkRetainedGlobalIndexes(
+                    latestSnapshot, deltaFiles, indexFiles, commitKind);
+        }
+
+        TableSchema latestSchema =
+                schemaManager.latestOrThrow("Cannot get latest schema for table " + tableName);
+        Long currentWatermark = latestSnapshot == null ? null : latestSnapshot.watermark();
+        if (watermark != null && (currentWatermark == null || watermark > currentWatermark)) {
+            TagPeriodHandler.validateWatermark(options, watermark);
+            // A separate tag maintainer uses the persisted options, even with writer overrides.
+            if (latestSchema.options().containsKey(CoreOptions.TAG_AUTOMATIC_CREATION.key())) {
+                TagPeriodHandler.validateWatermark(
+                        CoreOptions.fromMap(latestSchema.options()), watermark);
+            }
+            currentWatermark = watermark;
         }
 
         Snapshot newSnapshot;
@@ -1349,22 +1575,19 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         String indexManifest = null;
         List<ManifestFileMeta> mergeBeforeManifests = new ArrayList<>();
         List<ManifestFileMeta> mergeAfterManifests = new ArrayList<>();
+        AppendDeltaManifest previousDelta =
+                retryResult instanceof CommitFailRetryResult
+                        ? ((CommitFailRetryResult) retryResult).appendDelta
+                        : null;
+        boolean reusedDelta = false;
         boolean skipManifestMerge = false;
         long nextRowIdStart = firstRowIdStart;
         try {
             long previousTotalRecordCount = 0L;
-            Long currentWatermark = watermark;
             if (latestSnapshot != null) {
                 previousTotalRecordCount = latestSnapshot.totalRecordCount();
                 // read all previous manifest files
                 mergeBeforeManifests = manifestList.readDataManifests(latestSnapshot);
-                Long latestWatermark = latestSnapshot.watermark();
-                if (latestWatermark != null) {
-                    currentWatermark =
-                            currentWatermark == null
-                                    ? latestWatermark
-                                    : Math.max(currentWatermark, latestWatermark);
-                }
                 oldIndexManifest = latestSnapshot.indexManifest();
             }
 
@@ -1426,7 +1649,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
 
             // write new delta files into manifest files
             deltaPartitionEntries = new ArrayList<>(PartitionEntry.merge(deltaFiles));
-            deltaManifestList = manifestList.write(manifestFile.write(deltaFiles));
+            reusedDelta = previousDelta != null && previousDelta.matches(deltaFiles);
+            deltaManifestList =
+                    reusedDelta
+                            ? previousDelta.manifestList
+                            : manifestList.write(manifestFile.write(deltaFiles));
 
             // write changelog into manifest files
             if (!changelogFiles.isEmpty()) {
@@ -1436,10 +1663,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             indexManifest =
                     indexManifestFile.writeIndexFiles(oldIndexManifest, indexFiles, bucketMode);
 
-            long latestSchemaId =
-                    schemaManager
-                            .latestOrThrow("Cannot get latest schema for table " + tableName)
-                            .id();
+            long latestSchemaId = latestSchema.id();
 
             // write new stats or inherit from the previous snapshot
             String statsFileName = null;
@@ -1468,6 +1692,15 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 properties, latestMaxSequenceNumber, deltaFiles);
             }
 
+            // An overwrite can change the rows through deletion vectors alone.
+            if (refreshState == null
+                    && latestSnapshot != null
+                    && !resetSnapshotStateForRtas
+                    && commitKind != CommitKind.OVERWRITE
+                    && (commitKind == CommitKind.COMPACT || deltaFiles.isEmpty())) {
+                refreshState = latestSnapshot.refreshState();
+            }
+
             // prepare snapshot file
             newSnapshot =
                     new Snapshot(
@@ -1493,11 +1726,15 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                             // if empty properties, just set to null
                             properties.isEmpty() ? null : properties,
                             nextRowIdStart,
-                            operation);
+                            operation,
+                            refreshState);
         } catch (Throwable e) {
             // fails when preparing for commit, we should clean up
             commitCleaner.cleanUpReuseTmpManifests(
-                    deltaManifestList, changelogManifestList, oldIndexManifest, indexManifest);
+                    reusedDelta ? null : deltaManifestList,
+                    changelogManifestList,
+                    oldIndexManifest,
+                    indexManifest);
             commitCleaner.cleanUpNoReuseTmpManifests(
                     baseManifestList, mergeBeforeManifests, mergeAfterManifests);
             throw new RuntimeException(
@@ -1539,13 +1776,29 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     identifier,
                     commitKind.name(),
                     commitTime);
+            // Freeze the effective inputs only after a rejected publication. Pre-commit
+            // callbacks can mutate entries after the manifest was written.
+            AppendDeltaManifest appendDelta = null;
+            if (commitKind == CommitKind.APPEND
+                    && latestSchema.primaryKeys().isEmpty()
+                    && !options.rowTrackingEnabled()
+                    && !options.snapshotSequenceOrdering()
+                    && commitPreCallbacks.isEmpty()
+                    && !deltaFiles.isEmpty()
+                    && deltaFiles.stream().allMatch(entry -> entry.kind() == FileKind.ADD)) {
+                appendDelta =
+                        reusedDelta
+                                ? previousDelta
+                                : new AppendDeltaManifest(deltaManifestList, deltaFiles);
+            }
             return RetryCommitResult.forCommitFail(
                     latestSnapshot,
                     baseDataFiles,
                     null,
                     skipManifestMerge
                             ? null
-                            : new ManifestMergeResult(mergeBeforeManifests, mergeAfterManifests));
+                            : new ManifestMergeResult(mergeBeforeManifests, mergeAfterManifests),
+                    appendDelta);
         }
 
         LOG.info(
@@ -1556,10 +1809,9 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 commitUser,
                 identifier,
                 commitKind.name());
-        if (strictModeChecker != null) {
-            strictModeChecker.update(newSnapshotId);
-        }
+        snapshotConflictChecker.onCommitSuccess(newSnapshotId);
         lastCommittedSnapshotId = newSnapshotId;
+        lastCommittedSchemaId = newSnapshot.schemaId();
         CommitCallback.Context context =
                 new CommitCallback.Context(
                         finalBaseFiles, finalDeltaFiles, indexFiles, newSnapshot, identifier);
@@ -1654,24 +1906,26 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             @Nullable String indexManifest,
             @Nullable Long nextRowId,
             @Nullable Map<String, String> properties) {
-        return replaceManifestListOnce(
+        return replaceManifestList(
                 latest,
                 totalRecordCount,
                 baseManifestList,
                 deltaManifestList,
                 indexManifest,
                 nextRowId,
-                properties);
+                properties,
+                latest.refreshState());
     }
 
-    private boolean replaceManifestListOnce(
+    boolean replaceManifestList(
             Snapshot latest,
             long totalRecordCount,
             Pair<String, Long> baseManifestList,
             Pair<String, Long> deltaManifestList,
             @Nullable String indexManifest,
             @Nullable Long nextRowId,
-            @Nullable Map<String, String> properties) {
+            @Nullable Map<String, String> properties,
+            @Nullable RefreshState refreshState) {
         return runWithLock(
                 () ->
                         replaceManifestListOnceWithoutLock(
@@ -1681,7 +1935,9 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 deltaManifestList,
                                 indexManifest,
                                 nextRowId,
-                                properties));
+                                properties,
+                                refreshState),
+                AcquireMode.REQUIRED);
     }
 
     private boolean replaceManifestListOnceWithoutLock(
@@ -1691,7 +1947,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             Pair<String, Long> deltaManifestList,
             @Nullable String indexManifest,
             @Nullable Long nextRowId,
-            @Nullable Map<String, String> properties) {
+            @Nullable Map<String, String> properties,
+            @Nullable RefreshState refreshState) {
         Snapshot head = snapshotManager.latestSnapshot();
         if (head == null || !head.equals(latest)) {
             return false;
@@ -1720,7 +1977,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         // if empty properties, just set to null
                         properties == null || properties.isEmpty() ? null : properties,
                         nextRowId,
-                        null);
+                        null,
+                        refreshState);
 
         return commitSnapshotImpl(latest, newSnapshot, emptyList());
     }
@@ -1735,7 +1993,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     private Pair<Boolean, CommitCallback.Context> rollbackToAsLatestOnce(Snapshot targetSnapshot) {
-        return runWithLock(() -> rollbackToAsLatestOnceWithoutLock(targetSnapshot));
+        return runWithLock(
+                () -> rollbackToAsLatestOnceWithoutLock(targetSnapshot), AcquireMode.REQUIRED);
     }
 
     private Pair<Boolean, CommitCallback.Context> rollbackToAsLatestOnceWithoutLock(
@@ -1819,6 +2078,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         targetSnapshot.statistics(),
                         targetSnapshot.properties(),
                         nextRowId,
+                        null,
                         null);
 
         // The rollback is an overwrite from the previous latest to the target, so the base files,
@@ -1896,10 +2156,21 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     public void compactManifest() {
+        compactManifest(null);
+    }
+
+    @Override
+    public void compactManifest(
+            @Nullable Function<List<ManifestFileMeta>, List<ManifestFileMeta>> merger) {
         int retryCount = 0;
         long startMillis = System.currentTimeMillis();
         while (true) {
-            boolean success = compactManifestOnce();
+            boolean success =
+                    compactManifestOnce(
+                            merger,
+                            retryCount == 0
+                                    ? AcquireMode.OPTIMISTIC_ALLOWED
+                                    : AcquireMode.REQUIRED);
             if (success) {
                 break;
             }
@@ -1917,11 +2188,13 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         }
     }
 
-    private boolean compactManifestOnce() {
-        return runWithLock(this::compactManifestOnceWithoutLock);
+    private boolean compactManifestOnce(
+            Function<List<ManifestFileMeta>, List<ManifestFileMeta>> merger, AcquireMode mode) {
+        return runWithLock(() -> compactManifestOnceWithoutLock(merger), mode);
     }
 
-    private boolean compactManifestOnceWithoutLock() {
+    private boolean compactManifestOnceWithoutLock(
+            Function<List<ManifestFileMeta>, List<ManifestFileMeta>> merger) {
         Snapshot latestSnapshot = snapshotManager.latestSnapshot();
 
         if (latestSnapshot == null) {
@@ -1933,48 +2206,72 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         List<ManifestFileMeta> mergeAfterManifests;
 
         mergeAfterManifests =
-                ManifestFileMerger.merge(
-                        mergeBeforeManifests,
-                        manifestFile,
-                        partitionType,
-                        manifestCompactionOptions(options),
-                        ioManager,
-                        true);
+                merger != null
+                        ? merger.apply(mergeBeforeManifests)
+                        : ManifestFileMerger.merge(
+                                mergeBeforeManifests,
+                                manifestFile,
+                                partitionType,
+                                manifestCompactionOptions(options),
+                                ioManager,
+                                true);
 
         if (new HashSet<>(mergeBeforeManifests).equals(new HashSet<>(mergeAfterManifests))) {
             // no need to commit this snapshot, because no compact were happened
             return true;
         }
 
-        Pair<String, Long> baseManifestList = manifestList.write(mergeAfterManifests);
-        Pair<String, Long> deltaManifestList = manifestList.write(emptyList());
+        Pair<String, Long> baseManifestList = null;
+        Pair<String, Long> deltaManifestList = null;
+        Snapshot newSnapshot;
+        try {
+            baseManifestList = manifestList.write(mergeAfterManifests);
+            deltaManifestList = manifestList.write(emptyList());
+            newSnapshot =
+                    new Snapshot(
+                            latestSnapshot.id() + 1,
+                            latestSnapshot.schemaId(),
+                            baseManifestList.getLeft(),
+                            baseManifestList.getRight(),
+                            deltaManifestList.getLeft(),
+                            deltaManifestList.getRight(),
+                            null,
+                            null,
+                            latestSnapshot.indexManifest(),
+                            commitUser,
+                            CoreFullVersion.get(),
+                            Long.MAX_VALUE,
+                            CommitKind.COMPACT,
+                            System.currentTimeMillis(),
+                            latestSnapshot.totalRecordCount(),
+                            0L,
+                            null,
+                            latestSnapshot.watermark(),
+                            latestSnapshot.statistics(),
+                            latestSnapshot.properties(),
+                            latestSnapshot.nextRowId(),
+                            null,
+                            latestSnapshot.refreshState());
 
-        // prepare snapshot file
-        Snapshot newSnapshot =
-                new Snapshot(
-                        latestSnapshot.id() + 1,
-                        latestSnapshot.schemaId(),
-                        baseManifestList.getLeft(),
-                        baseManifestList.getRight(),
-                        deltaManifestList.getLeft(),
-                        deltaManifestList.getRight(),
-                        null,
-                        null,
-                        latestSnapshot.indexManifest(),
-                        commitUser,
-                        CoreFullVersion.get(),
-                        Long.MAX_VALUE,
-                        CommitKind.COMPACT,
-                        System.currentTimeMillis(),
-                        latestSnapshot.totalRecordCount(),
-                        0L,
-                        null,
-                        latestSnapshot.watermark(),
-                        latestSnapshot.statistics(),
-                        latestSnapshot.properties(),
-                        latestSnapshot.nextRowId(),
-                        null);
+        } catch (Throwable failure) {
+            try {
+                commitCleaner.cleanUpNoReuseTmpManifests(
+                        baseManifestList, mergeBeforeManifests, mergeAfterManifests);
+            } catch (Throwable cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            if (deltaManifestList != null) {
+                try {
+                    manifestList.delete(deltaManifestList.getKey());
+                } catch (Throwable cleanupFailure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
+            }
+            throw failure;
+        }
 
+        // A catalog retry can return false after publishing the snapshot. Once publication
+        // starts, its manifests and lists may be referenced even if the caller sees a failure.
         return commitSnapshotImpl(latestSnapshot, newSnapshot, emptyList());
     }
 

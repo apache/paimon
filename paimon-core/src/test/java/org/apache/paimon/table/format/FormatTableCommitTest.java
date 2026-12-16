@@ -46,6 +46,8 @@ import org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExe
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 
 import javax.security.auth.Subject;
@@ -56,6 +58,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.security.AccessController;
 import java.security.PrivilegedAction;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -82,6 +85,7 @@ import java.util.function.Function;
 import static org.apache.paimon.CoreOptions.PARTITION_DEFAULT_NAME;
 import static org.apache.paimon.shade.guava30.com.google.common.base.Throwables.getCausalChain;
 import static org.apache.paimon.shade.guava30.com.google.common.base.Throwables.getRootCause;
+import static org.apache.paimon.utils.CommonTestUtils.waitUtil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -1270,15 +1274,20 @@ class FormatTableCommitTest {
         }
     }
 
-    @Test
-    void testOverwritingAPrefixClearsTheDefaultPartitionDirectory() throws Exception {
+    @ParameterizedTest
+    @CsvSource({
+        "__DEFAULT_PARTITION__,__DEFAULT_PARTITION__",
+        // The directory has the escaped default name, as every partition value is escaped.
+        "__NULL/VALUE__,__NULL%2FVALUE__"
+    })
+    void testOverwritingAPrefixClearsTheDefaultPartitionDirectory(
+            String defaultName, String defaultDirectory) throws Exception {
         LocalFileIO fileIO = LocalFileIO.create();
         Path tablePath = new Path(tempDir.toUri());
         // Value-only layout: the directory of a null partition value is the default partition
         // name, which starts with '_' without being a staging directory. The scan reads it, so an
         // overwrite has to clear it too.
-        Path defaultPartition =
-                new Path(tablePath, "2025/" + PARTITION_DEFAULT_NAME.defaultValue());
+        Path defaultPartition = new Path(tablePath, "2025/" + defaultDirectory);
         Path staleFile = new Path(defaultPartition, "data-old.csv");
         fileIO.writeFile(staleFile, "1", false);
         Path staleSibling = new Path(tablePath, "2025/10/data-old.csv");
@@ -1297,7 +1306,7 @@ class FormatTableCommitTest {
                         Arrays.asList("year", "month"),
                         fileIO,
                         true,
-                        PARTITION_DEFAULT_NAME.defaultValue(),
+                        defaultName,
                         true,
                         Identifier.create("overwrite_db", "overwrite_table"),
                         Collections.singletonMap("year", "2025"),
@@ -3013,6 +3022,12 @@ class FormatTableCommitTest {
         try {
             assertThat(fileIO.awaitDeletesStarted()).isTrue();
             commitThread.interrupt();
+            // Only the caller clears its flag, by observing the interrupt. Releasing earlier lets
+            // the deletes finish first, and a caller with completed results keeps going.
+            waitUtil(
+                    () -> !commitThread.isInterrupted(),
+                    Duration.ofSeconds(10),
+                    Duration.ofMillis(1));
             fileIO.releaseDeletes();
             commitThread.join(TimeUnit.SECONDS.toMillis(10));
         } finally {

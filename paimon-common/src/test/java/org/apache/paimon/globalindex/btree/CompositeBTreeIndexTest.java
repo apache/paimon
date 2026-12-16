@@ -25,6 +25,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.CompositeKeySerializer;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
@@ -34,7 +35,6 @@ import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
@@ -93,14 +93,14 @@ class CompositeBTreeIndexTest {
         GlobalIndexFileWriter files =
                 new GlobalIndexFileWriter() {
                     @Override
-                    public String newFileName(String prefix) {
-                        return prefix + UUID.randomUUID();
+                    public String newFilePath(String prefix) {
+                        return new Path(directory, prefix + UUID.randomUUID()).toString();
                     }
 
                     @Override
-                    public PositionOutputStream newOutputStream(String name)
+                    public PositionOutputStream newOutputStream(String filePath)
                             throws java.io.IOException {
-                        return io.newOutputStream(new Path(directory, name), false);
+                        return io.newOutputStream(new Path(filePath), false);
                     }
                 };
         GenericRow reused = row("category-a", -1, "");
@@ -126,7 +126,7 @@ class CompositeBTreeIndexTest {
                 .isEqualTo(row("category-a", -1, ""));
         assertThat(serializer.deserialize(MemorySlice.wrap(indexMeta.getLastKey())))
                 .isEqualTo(row("category-b", 7, "tag"));
-        Path path = new Path(directory, result.fileName());
+        Path path = new Path(result.filePath());
         GlobalIndexIOMeta meta =
                 new GlobalIndexIOMeta(path, io.getFileSize(path), result.rowCount(), result.meta());
         AtomicInteger deserializations = new AtomicInteger();
@@ -138,14 +138,13 @@ class CompositeBTreeIndexTest {
                         return super.deserialize(data);
                     }
                 };
-        try (CacheManager cache = new CacheManager(MemorySize.ofMebiBytes(1), 0.1);
-                BTreeIndexReader reader =
-                        new BTreeIndexReader(
-                                countingSerializer,
-                                file -> io.newInputStream(file.filePath()),
-                                meta,
-                                cache,
-                                null)) {
+        try (BTreeIndexReader reader =
+                new BTreeIndexReader(
+                        countingSerializer,
+                        file -> io.newInputStream(file.filePath()),
+                        meta,
+                        new GlobalIndexCache(),
+                        null)) {
             int onOpen = deserializations.get();
             assertThat(reader.visitEqual(row("category-a", -1, "")).get().results().toRangeList())
                     .containsExactly(new Range(0, 0));

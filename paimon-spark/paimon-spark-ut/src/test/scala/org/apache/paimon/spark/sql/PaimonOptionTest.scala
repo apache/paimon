@@ -18,19 +18,247 @@
 
 package org.apache.paimon.spark.sql
 
-import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.spark.{PaimonSparkTestBase, SparkConnectorOptions, SparkTable}
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.FileStoreTableFactory
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.{Row, SparkSession}
+import org.apache.spark.sql.catalyst.plans.logical.V2WriteCommand
+import org.apache.spark.sql.connector.catalog.{Identifier, TableCapability, TableCatalog}
+import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.paimon.Utils
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.junit.jupiter.api.Assertions
+
+import java.util.concurrent.ConcurrentLinkedQueue
+
+import scala.collection.JavaConverters._
 
 class PaimonOptionTest extends PaimonSparkTestBase {
 
   import testImplicits._
+
+  test("Paimon Option: V2 write is enabled by default") {
+    assert(SparkConnectorOptions.USE_V2_WRITE.defaultValue())
+    SQLConf.withExistingConf(new SQLConf) {
+      assert(OptionUtils.useV2Write())
+    }
+  }
+
+  test("Paimon Option: V2 write respects explicit configuration") {
+    for (enabled <- Seq(true, false)) {
+      val conf = new SQLConf
+      conf.setConfString("spark.paimon.write.use-v2-write", enabled.toString)
+      SQLConf.withExistingConf(conf) {
+        assert(OptionUtils.useV2Write() == enabled)
+      }
+    }
+  }
+
+  test("Paimon Option: default V2 write preserves table fallbacks") {
+    val tableProperties = Seq(
+      "'bucket' = '-1'" -> true,
+      "'bucket-key' = 'id', 'bucket' = '2'" -> true,
+      "'primary-key' = 'id', 'bucket' = '2'" -> true,
+      "'primary-key' = 'id', 'bucket' = '-1'" -> false
+    )
+    for ((properties, supportsV2) <- tableProperties) {
+      withTable("T") {
+        sql(s"CREATE TABLE T (id INT) TBLPROPERTIES ($properties)")
+        val table = SparkTable(loadTable("T"))
+        assert(table.capabilities().contains(TableCapability.BATCH_WRITE) == supportsV2)
+        assert(table.capabilities().contains(TableCapability.V1_BATCH_WRITE) == !supportsV2)
+        sql("INSERT INTO T VALUES (1), (2)")
+        checkAnswer(sql("SELECT * FROM T"), Seq(Row(1), Row(2)))
+      }
+    }
+  }
+
+  test("Paimon Option: V2 write can be disabled for supported tables") {
+    withSparkSQLConf("spark.paimon.write.use-v2-write" -> "false") {
+      sql("CREATE TABLE T (id INT) TBLPROPERTIES ('bucket-key' = 'id', 'bucket' = '2')")
+      assert(SparkTable(loadTable("T")).capabilities().contains(TableCapability.V1_BATCH_WRITE))
+      sql("INSERT INTO T VALUES (1), (2)")
+      checkAnswer(sql("SELECT * FROM T"), Seq(Row(1), Row(2)))
+    }
+  }
+
+  test("Paimon Option: V2 write follows merged table and session option precedence") {
+    val globalKey = "spark.paimon.write.use-v2-write"
+    val tableKey = s"spark.paimon.paimon.$dbName0.T.write.use-v2-write"
+    for (tableEnabled <- Seq(false, true)) {
+      withTable("T") {
+        sql(s"""
+               |CREATE TABLE T (id INT) TBLPROPERTIES (
+               |  'bucket-key' = 'id', 'bucket' = '2',
+               |  'write.use-v2-write' = '$tableEnabled')
+               |""".stripMargin)
+        val cases = Seq(
+          Seq.empty[(String, String)] -> tableEnabled,
+          Seq(globalKey -> "true") -> true,
+          Seq(globalKey -> "false") -> false,
+          Seq(globalKey -> "false", tableKey -> "true") -> true,
+          Seq(globalKey -> "true", tableKey -> "false") -> false
+        )
+        for (((configs, expected), index) <- cases.zipWithIndex) {
+          withSparkSQLConf(configs: _*) {
+            val table = spark.sessionState.catalogManager.currentCatalog
+              .asInstanceOf[TableCatalog]
+              .loadTable(Identifier.of(Array(dbName0), "T"))
+            assert(table.capabilities().contains(TableCapability.BATCH_WRITE) == expected)
+            assert(table.capabilities().contains(TableCapability.V1_BATCH_WRITE) == !expected)
+            sql(s"INSERT INTO T VALUES ($index)")
+          }
+        }
+        checkAnswer(sql("SELECT * FROM T"), (0 until cases.size).map(Row(_)))
+        assert(loadTable("T").options().get("write.use-v2-write") == tableEnabled.toString)
+      }
+    }
+  }
+
+  test("Paimon Option: table V2 write option cannot enable unsupported bucket modes") {
+    sql("""
+          |CREATE TABLE T (id INT) TBLPROPERTIES (
+          |  'primary-key' = 'id', 'bucket' = '-1', 'write.use-v2-write' = 'true')
+          |""".stripMargin)
+    assert(SparkTable(loadTable("T")).capabilities().contains(TableCapability.V1_BATCH_WRITE))
+    sql("INSERT INTO T VALUES (1), (2)")
+    checkAnswer(sql("SELECT * FROM T"), Seq(Row(1), Row(2)))
+  }
+
+  test("Paimon Option: default V2 write distributes composite bucket keys and quoted columns") {
+    withSparkSQLConf("spark.sql.shuffle.partitions" -> "3") {
+      sql("""
+            |CREATE TABLE T (`k.id` INT, k2 STRING, pt INT)
+            |PARTITIONED BY (pt)
+            |TBLPROPERTIES (
+            |  'primary-key' = 'k.id,k2,pt',
+            |  'bucket-key' = 'k.id,k2',
+            |  'bucket' = '4')
+            |""".stripMargin)
+      sql("""
+            |INSERT INTO T SELECT
+            |CAST(id % 12 AS INT), CAST(id % 3 AS STRING), CAST(id % 2 AS INT)
+            |FROM range(0, 120, 1, 4)
+            |""".stripMargin)
+      checkAnswer(sql("SELECT * FROM T"), (0 until 12).map(i => Row(i, (i % 3).toString, i % 2)))
+    }
+  }
+
+  test("Paimon Option: path-based writes fall back to V1 without a function catalog") {
+    sql("CREATE TABLE T (id INT) TBLPROPERTIES ('bucket-key' = 'id', 'bucket' = '2')")
+    for (enabled <- Seq(false, true)) {
+      val writes = captureV2Writes {
+        Seq(1, 2)
+          .toDF("id")
+          .write
+          .format("paimon")
+          .option("write.use-v2-write", enabled.toString)
+          .mode("append")
+          .save(loadTable("T").location().toString)
+      }
+      assert(writes.isEmpty)
+    }
+    checkAnswer(sql("SELECT * FROM T"), Seq(Row(1), Row(2), Row(1), Row(2)))
+  }
+
+  test("Paimon Option: DataSource catalog writes bind the catalog for V2 distribution") {
+    for (adaptive <- Seq(true, false)) {
+      withSparkSQLConf(
+        "spark.sql.adaptive.enabled" -> adaptive.toString,
+        "spark.sql.shuffle.partitions" -> "3",
+        "spark.sql.sources.partitionOverwriteMode" -> "dynamic") {
+        withTable("T") {
+          sql("""
+                |CREATE TABLE T (id INT, pt INT) PARTITIONED BY (pt)
+                |TBLPROPERTIES ('bucket-key' = 'id', 'bucket' = '1')
+                |""".stripMargin)
+          val location = loadTable("T").location().toString
+          val input = spark
+            .range(0, 40, 1, 4)
+            .selectExpr("CAST(id AS INT) AS id", "CAST(id % 2 AS INT) AS pt")
+          val writes = captureV2Writes {
+            input.write
+              .format("paimon")
+              .option("catalog", "paimon")
+              .option("database", dbName0)
+              .option("table", "T")
+              .mode("append")
+              .save(location)
+          }
+          assert(writes.size == 1)
+          val relation = writes.head.table.asInstanceOf[DataSourceV2Relation]
+          assert(relation.catalog.exists(_.name() == "paimon"))
+          assert(relation.identifier.contains(Identifier.of(Array(dbName0), "T")))
+          assert(relation.table.capabilities().contains(TableCapability.BATCH_WRITE))
+          checkAnswer(sql("SELECT * FROM T"), (0 until 40).map(i => Row(i, i % 2)))
+          checkAnswer(sql("SELECT COUNT(*) FROM `T$files`"), Seq(Row(2L)))
+
+          // A path overwrite still replaces the whole table, including partitions absent in input.
+          val overwrites = captureV2Writes {
+            Seq((100, 0))
+              .toDF("id", "pt")
+              .write
+              .format("paimon")
+              .option("catalog", "paimon")
+              .option("database", dbName0)
+              .option("table", "T")
+              .mode("overwrite")
+              .save(location)
+          }
+          assert(overwrites.size == 1)
+          checkAnswer(sql("SELECT * FROM T"), Seq(Row(100, 0)))
+        }
+      }
+    }
+  }
+
+  test("Paimon Option: DataSource write option overrides the session V2 write option") {
+    withSparkSQLConf("spark.paimon.write.use-v2-write" -> "false") {
+      sql("CREATE TABLE T (id INT) TBLPROPERTIES ('bucket-key' = 'id', 'bucket' = '2')")
+      for (enabled <- Seq(false, true)) {
+        val writes = captureV2Writes {
+          Seq(1, 2)
+            .toDF("id")
+            .write
+            .format("paimon")
+            .option("catalog", "paimon")
+            // Infer the database and table from the path when only the catalog is specified.
+            .option("write.use-v2-write", enabled.toString)
+            .mode("append")
+            .save(loadTable("T").location().toString)
+        }
+        assert(writes.nonEmpty == enabled)
+      }
+      checkAnswer(sql("SELECT * FROM T"), Seq(Row(1), Row(2), Row(1), Row(2)))
+    }
+  }
+
+  private def captureV2Writes(f: => Unit): Seq[V2WriteCommand] = {
+    val writes = new ConcurrentLinkedQueue[V2WriteCommand]()
+    val listener = new QueryExecutionListener {
+      override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit = {
+        qe.analyzed match {
+          case write: V2WriteCommand => writes.add(write)
+          case _ =>
+        }
+      }
+
+      override def onFailure(funcName: String, qe: QueryExecution, exception: Exception): Unit = {}
+    }
+    Utils.waitUntilEventEmpty(spark)
+    spark.listenerManager.register(listener)
+    try {
+      f
+      Utils.waitUntilEventEmpty(spark)
+      writes.asScala.toSeq
+    } finally {
+      spark.listenerManager.unregister(listener)
+    }
+  }
 
   test("Paimon Option: create table with sql conf") {
     withSparkSQLConf("spark.paimon.scan.snapshot-id" -> "2") {
@@ -183,6 +411,75 @@ class PaimonOptionTest extends PaimonSparkTestBase {
       "spark.paimon.*.*.T.scan.snapshot-id" -> "2") {
       checkAnswer(sql("SELECT * FROM T ORDER BY id"), Row(1) :: Row(2) :: Nil)
       checkAnswer(spark.read.format("paimon").table("T"), Row(1) :: Row(2) :: Nil)
+    }
+  }
+
+  test("Paimon Table Options: read the branch configured for the requested table") {
+    withTable("`sales(v2)`") {
+      sql("CREATE TABLE `sales(v2)` (id INT)")
+      sql(s"CALL paimon.sys.create_branch('$dbName0.`sales(v2)`', 'dev')")
+      sql("ALTER TABLE `sales(v2)$branch_dev` ADD COLUMNS (note STRING)")
+      sql("INSERT INTO `sales(v2)` VALUES (1)")
+      sql("INSERT INTO `sales(v2)$branch_dev` VALUES (2, 'dev-only')")
+
+      withSparkSQLConf(
+        "spark.paimon.branch" -> "main",
+        s"spark.paimon.paimon.$dbName0.sales(v2).branch" -> "dev") {
+        checkAnswer(sql("SELECT * FROM `sales(v2)`"), Row(2, "dev-only"))
+        checkAnswer(sql("SELECT * FROM `sales(v2)$branch_dev`"), Row(2, "dev-only"))
+      }
+
+      withSparkSQLConf(s"spark.paimon.spark_paimon_paimon.$dbName0.sales(v2).branch" -> "dev") {
+        checkAnswer(sql("SELECT * FROM `sales(v2)`"), Row(1))
+      }
+
+      def checkDevAuditLog(name: String): Unit = {
+        val result = sql(s"SELECT * FROM `$name`")
+        assert(result.columns.toSeq == Seq("rowkind", "id", "note"))
+        checkAnswer(result, Row("+I", 2, "dev-only"))
+      }
+
+      val databaseBranch = s"spark.paimon.paimon.$dbName0.*.branch"
+      withSparkSQLConf(databaseBranch -> "main") {
+        checkDevAuditLog("sales(v2)$branch_dev$audit_log")
+      }
+      val auditLogBranch = s"spark.paimon.paimon.$dbName0.sales(v2)$$audit_log.branch"
+      Seq(databaseBranch, auditLogBranch).foreach {
+        key =>
+          withSparkSQLConf(key -> "dev") {
+            checkDevAuditLog("sales(v2)$audit_log")
+          }
+      }
+    }
+  }
+
+  test("Paimon Table Options: read a snapshot from the configured branch") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT)")
+      sql(s"CALL paimon.sys.create_branch('$dbName0.t', 'dev')")
+      sql("INSERT INTO t VALUES (1)")
+      sql("INSERT INTO `t$branch_dev` VALUES (2)")
+      sql("INSERT INTO `t$branch_dev` VALUES (3)")
+      sql(s"CALL paimon.sys.create_tag('$dbName0.`t$$branch_dev`', 'second_snapshot')")
+      val secondCommitMillis =
+        loadTable("t$branch_dev").snapshotManager().latestSnapshot().timeMillis()
+      sql("INSERT INTO `t$branch_dev` VALUES (4)")
+
+      val tableOptions = s"spark.paimon.paimon.$dbName0.t"
+      withSparkSQLConf(s"$tableOptions.branch" -> "dev") {
+        checkAnswer(sql("SELECT id FROM t"), Seq(Row(2), Row(3), Row(4)))
+        withSparkSQLConf(s"$tableOptions.scan.snapshot-id" -> "1") {
+          if (gteqSpark3_3) {
+            checkAnswer(
+              sql("SELECT id FROM t VERSION AS OF 'second_snapshot'"),
+              Seq(Row(2), Row(3)))
+            checkAnswer(
+              sql(s"SELECT id FROM t TIMESTAMP AS OF timestamp_millis($secondCommitMillis)"),
+              Seq(Row(2), Row(3)))
+          }
+          checkAnswer(sql("SELECT id FROM t"), Row(2))
+        }
+      }
     }
   }
 

@@ -19,16 +19,32 @@ import io
 import multiprocessing
 import os
 import pickle
+import tempfile
 import threading
 import unittest
+from array import array
 from collections import OrderedDict
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import pyarrow as pa
+import pyarrow.fs as pafs
+
+from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+from pypaimon.common.file_io import FileIO
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
+from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.filesystem.oss_file_io import OssFileIO
+from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
 from pypaimon.multimodal.video import VideoFrameCollator, _VideoDecodePool
-from pypaimon.table.row.blob import BlobDescriptor
+from pypaimon.table.row.blob import BlobDescriptor, VideoFrameDescriptor
+
+try:
+    from pyarrow.fs import S3FileSystem
+except ImportError:
+    S3FileSystem = None
 
 
 def identity(value):
@@ -53,6 +69,116 @@ def decode_worker(collator, pool, connection):
 
 
 class VideoDecodeParallelismTest(unittest.TestCase):
+    def test_video_file_pool_falls_back_without_arrow_s3(self):
+        local = LocalFileIO()
+        arrow = object.__new__(PyArrowFileIO)
+        arrow.filesystem = pafs.LocalFileSystem()
+        arrow.new_input_stream = local.new_input_stream
+        options = CoreOptions(Options({"read.video.max-cached-files": "1"}))
+        original_getattr = pafs.__getattr__
+
+        def without_s3(name):
+            if name == "S3FileSystem":
+                raise ImportError("PyArrow has no S3 support")
+            return original_getattr(name)
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                vars(pafs), {"__getattr__": without_s3}):
+            vars(pafs).pop("S3FileSystem", None)
+            path = Path(directory) / "local.video"
+            path.write_bytes(b"headerpayload")
+            descriptor = VideoFrameDescriptor(str(path), 6, 7, 0)
+            for file_io in (local, arrow):
+                with self.subTest(file_io=type(file_io).__name__):
+                    collator = VideoFrameCollator(
+                        SimpleNamespace(file_io=file_io, options=options),
+                        video_column="camera", decoder_factory=identity,
+                        decode_fn=lambda source, _, row: source.read())
+                    try:
+                        self.assertEqual(
+                            collator({"camera": descriptor.serialize()})["frame"], b"payload")
+                        self.assertIsNone(collator._video_file_pool)
+                    finally:
+                        collator.close()
+
+    @unittest.skipUnless(S3FileSystem is not None, "requires Arrow S3")
+    def test_video_file_pool_readinto_uses_bytes_and_respects_payload_bounds(self):
+        file_io = object.__new__(PyArrowFileIO)
+        file_io.filesystem = Mock(spec=S3FileSystem)
+        file_io.new_input_stream = lambda _: pa.BufferReader(b"__abcdefghijNEXT")
+        table = SimpleNamespace(file_io=file_io, options=CoreOptions(Options({
+            "read.video.max-cached-files": "1"})))
+
+        def decode(source, _, row):
+            with self.assertRaises(TypeError):
+                source.readinto(b"readonly")
+            self.assertEqual(source.tell(), 0)
+            buffer = array("I", [0, 0])
+            view = memoryview(buffer).cast("B")
+            self.assertEqual(source.readinto(buffer), 8)
+            self.assertEqual(bytes(view), b"abcdefgh")
+            view[:] = b"--------"
+            self.assertEqual(source.readinto(buffer), 2)
+            self.assertEqual(bytes(view), b"ij------")
+            self.assertEqual(source.readinto(buffer), 0)
+            return source.tell()
+
+        collator = VideoFrameCollator(
+            table, video_column="camera", decoder_factory=identity, decode_fn=decode)
+        descriptor = VideoFrameDescriptor("oss://bucket/a.video", 2, 10, 0)
+        try:
+            self.assertEqual(collator({"camera": descriptor.serialize()})["frame"], 10)
+        finally:
+            collator.close()
+
+    @unittest.skipUnless(S3FileSystem is not None, "requires Arrow S3")
+    def test_video_file_pool(self):
+        opens = []
+
+        def open_stream(path):
+            stream = pa.BufferReader(b"abcd")
+            opens.append((path, stream))
+            return stream
+
+        def create_file_io():
+            filesystem = Mock(spec=S3FileSystem)
+            filesystem.open_input_file.side_effect = open_stream
+            with patch.object(PyArrowFileIO, "_initialize_oss_fs", return_value=filesystem):
+                return FileIO.get("oss://bucket/table", Options({"fs.oss.impl": "legacy"}))
+
+        first, second = create_file_io(), create_file_io()
+        self.assertIsInstance(first, OssFileIO)
+        token_io = object.__new__(RESTTokenFileIO)
+        token_io.file_io = Mock(return_value=first)
+        table = SimpleNamespace(file_io=token_io, options=CoreOptions(Options({
+            "read.video.max-cached-files": "1"})))
+        collator = VideoFrameCollator(
+            table, video_column="camera",
+            decoder_factory=identity, decode_fn=lambda source, _, row: source.read(),
+            max_open_videos=2, decode_parallelism=2,
+            collate_fn=list)
+
+        def row(path, offset):
+            descriptor = VideoFrameDescriptor("oss://bucket/" + path, offset, 2, 0)
+            return {"camera": descriptor.serialize()}
+
+        def read(*rows):
+            return [item["frame"] for item in collator(rows)]
+
+        try:
+            self.assertEqual(read(row("a.video", 2), row("a.video", 0)), [b"cd", b"ab"])
+            self.assertEqual(len(opens), 1)
+            self.assertEqual(read(row("b.video", 0)), [b"ab"])
+            self.assertEqual(len(opens), 2)
+            self.assertFalse(opens[0][1].closed)
+            token_io.file_io.return_value = second
+            self.assertEqual(read(row("a.video", 2)), [b"cd"])
+            self.assertTrue(opens[0][1].closed)
+            self.assertEqual(len(opens), 3)
+        finally:
+            collator.close()
+        self.assertTrue(all(stream.closed for _, stream in opens))
+
     def collator(self, capacity=2):
         return VideoFrameCollator(
             SimpleNamespace(file_io="test-file-io"), video_column="camera",
@@ -224,7 +350,7 @@ class VideoDecodeParallelismTest(unittest.TestCase):
         pixels = torch.arange(4 * 4 * 5 * 3).reshape(4, 4, 5, 3).to(torch.uint8)
         frames = pixels.permute(0, 3, 1, 2)
         rows = {i: {"camera": VideoFrameDescriptor(
-            "video-%s" % (i // 4), 0, 1, i % 4, -1, 0).serialize()}
+            "video-%s" % (i // 4), 0, 1, i % 4).serialize()}
             for i in range(12)}
         plans = [{"windows": {"camera": w}} for w in (
             [0, 0, 2], [4, 5, 6], [8, 9, 10], [0, 1, 3])]
@@ -281,7 +407,7 @@ class VideoDecodeParallelismTest(unittest.TestCase):
         names = ["camera-%s" % i for i in range(3)]
         for collator, name in zip(collators, names):
             collator.video_column = name
-        rows = {0: {name: VideoFrameDescriptor(name, 0, 1, 0, -1, 0).serialize()
+        rows = {0: {name: VideoFrameDescriptor(name, 0, 1, 0).serialize()
                     for name in names}}
         plans = [{"windows": {name: [0] for name in names}}]
         features = {name: {"dtype": "video", "shape": [4, 5, 3]} for name in names}
@@ -400,7 +526,7 @@ class VideoDecodeParallelismTest(unittest.TestCase):
         from pypaimon.table.row.blob import VideoFrameDescriptor
 
         pixels = torch.arange(10 * 4 * 5 * 3).reshape(10, 4, 5, 3).to(torch.uint8)
-        rows = {i: {"camera": VideoFrameDescriptor("video", 0, 1, i, -1, 0).serialize()}
+        rows = {i: {"camera": VideoFrameDescriptor("video", 0, 1, i).serialize()}
                 for i in range(10)}
         windows = ([0, 0, 2], [2, 3, 4], [9, 7, 8], [0, 0, 2])
         plans = [{"windows": {"camera": indices}} for indices in windows]
@@ -452,7 +578,6 @@ class VideoDecodeParallelismTest(unittest.TestCase):
         except ImportError as error:
             self.skipTest(str(error))
         from pypaimon.multimodal.lerobot.dataset import _open_video_decoder
-        from pypaimon.table.row.video_keyframe_index import VideoKeyframeIndex
 
         target = io.BytesIO()
         with av.open(target, mode="w", format="mp4") as container:
@@ -467,13 +592,11 @@ class VideoDecodeParallelismTest(unittest.TestCase):
             for packet in stream.encode():
                 container.mux(packet)
         payload = target.getvalue()
-        index = VideoKeyframeIndex.inspect(io.BytesIO(payload), len(payload))
         outputs = []
         for indexed in (False, True):
             for threads in (0, 1, 2):
                 source = io.BytesIO(payload)
                 if indexed:
-                    source.video_keyframe_index = index
                     source.video_length = len(payload)
                 decoder = _open_video_decoder(source, backend="pyav", codec_threads=threads)
                 try:
@@ -526,7 +649,7 @@ class VideoDecodeParallelismTest(unittest.TestCase):
             videos["video-%s" % video] = target.getvalue()
         rows = {i: {"camera": VideoFrameDescriptor(
             "video-%s" % (i // 8), 0, len(videos["video-%s" % (i // 8)]),
-            i % 8, -1, 0).serialize()} for i in range(24)}
+            i % 8).serialize()} for i in range(24)}
         plans = [{"windows": {"camera": indices}} for indices in (
             [0, 0, 3], [8, 9, 11], [16, 18, 19], [1, 2, 4])]
         outputs = []
@@ -580,7 +703,7 @@ class VideoDecodeParallelismTest(unittest.TestCase):
 
         windows = [[7, 2, 7], [0, 1, 2], [5, 6, 7], [2, 3, 4]]
         rows = {i: {"camera": VideoFrameDescriptor(
-            "one-video", 0, 1, i, -1, 0).serialize()} for i in range(8)}
+            "one-video", 0, 1, i).serialize()} for i in range(8)}
         plans = [{"windows": {"camera": window}} for window in windows]
         features = {"camera": {"dtype": "video", "shape": [4, 5, 3]}}
         for parallelism, capacity, replicas, expected in (
@@ -646,7 +769,7 @@ class VideoDecodeParallelismTest(unittest.TestCase):
 
         def decode(windows):
             rows = {i: {"camera": VideoFrameDescriptor(
-                "one-video", 0, 1, i, -1, 0).serialize()}
+                "one-video", 0, 1, i).serialize()}
                 for i in {index for window in windows for index in window}}
             plans = [{"windows": {"camera": window}} for window in windows]
             collator = self.collator(4)
@@ -694,10 +817,10 @@ class VideoDecodeParallelismTest(unittest.TestCase):
         collator = self.collator(2)
         descriptor = BlobDescriptor("one-video", 0, 1)
         with patch("pypaimon.multimodal.video.Blob.from_file", self.streams):
-            first = collator._decoder(descriptor, None, 0)
-            second = collator._decoder(descriptor, None, 1)
+            first = collator._decoder(descriptor, 0)
+            second = collator._decoder(descriptor, 1)
             self.assertIs(collator._decoder(descriptor), first)
-            third = collator._decoder(descriptor, None, 2)
+            third = collator._decoder(descriptor, 2)
             self.assertTrue(second.closed)
             self.assertFalse(first.closed)
             child = pickle.loads(pickle.dumps(collator))

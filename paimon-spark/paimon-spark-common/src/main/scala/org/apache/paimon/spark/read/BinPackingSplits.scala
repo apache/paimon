@@ -141,9 +141,7 @@ case class BinPackingSplits(coreOptions: CoreOptions, readRowSizeRatio: Double =
         val ddFiles = dataFileAndDeletionFiles(split)
         ddFiles.foreach {
           case (dataFile, deletionFile) =>
-            val size =
-              (dataFile.fileSize() * readRowSizeRatio).toLong + openCostInBytes + Option(
-                deletionFile).map(_.length()).getOrElse(0L)
+            val size = fileBytes(dataFile, deletionFile)
             if (currentSize + size > maxSplitBytes) {
               closeInputPartition()
             }
@@ -185,9 +183,7 @@ case class BinPackingSplits(coreOptions: CoreOptions, readRowSizeRatio: Double =
         val ddFiles = dataFileAndDeletionFiles(split)
         val size = ddFiles.map {
           case (dataFile, deletionFile) =>
-            (dataFile.fileSize() * readRowSizeRatio).toLong + openCostInBytes + Option(deletionFile)
-              .map(_.length())
-              .getOrElse(0L)
+            fileBytes(dataFile, deletionFile)
         }.sum
         if (currentSplits.nonEmpty && currentSize + size > maxSplitBytes) {
           closeInputPartition()
@@ -211,6 +207,7 @@ case class BinPackingSplits(coreOptions: CoreOptions, readRowSizeRatio: Double =
       .withBucket(split.bucket())
       .withTotalBuckets(split.totalBuckets())
       .withDataFiles(dataFiles.toList.asJava)
+      .isStreaming(split.isStreaming)
       .rawConvertible(split.rawConvertible)
       .withBucketPath(split.bucketPath)
     if (deletionVectors) {
@@ -232,12 +229,24 @@ case class BinPackingSplits(coreOptions: CoreOptions, readRowSizeRatio: Double =
     }
   }
 
+  private def fileBytes(data: DataFileMeta, deletion: DeletionFile): Long =
+    (data.fileSize() * readRowSizeRatio).toLong + openCostInBytes +
+      Option(deletion).map(_.length()).getOrElse(0L)
+
   private def computeMaxSplitBytes(dataSplits: Seq[DataSplit]): Long = {
     val defaultMaxSplitBytes = filesMaxPartitionBytes
     val minPartitionNum = conf.filesMinPartitionNum.getOrElse(leafNodeDefaultParallelism)
 
-    val totalRawBytes = BinPackingSplits.estimatedSize(dataSplits, openCostInBytes)
-    val bytesPerCore = totalRawBytes / minPartitionNum
+    // Size both the target and each file after column pruning. Using the full file size
+    // only for the target can pack a narrow scan into far fewer tasks than available cores.
+    val totalBytes =
+      if (readRowSizeRatio == 1.0) BinPackingSplits.estimatedSize(dataSplits, openCostInBytes)
+      else
+        dataSplits.iterator
+          .flatMap(dataFileAndDeletionFiles)
+          .map { case (file, deletion) => fileBytes(file, deletion) }
+          .sum
+    val bytesPerCore = totalBytes / minPartitionNum
 
     val maxSplitBytes = Math.min(defaultMaxSplitBytes, Math.max(openCostInBytes, bytesPerCore))
     logInfo(

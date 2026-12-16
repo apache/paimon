@@ -44,6 +44,7 @@ Compact files.
 - `partition_idle_time` (`STRING`, optional): this is used to do a full compaction for partition which had not received any new data for 'partition_idle_time'. And only these partitions will be compacted. This argument can not be used with order compact.
 - `compact_strategy` (`STRING`, optional): `full` selects all candidate files in the chosen scope; `minor` selects files according to the compaction policy. Defaults to `minor` when incremental clustering is enabled, otherwise `full`.
 - `buckets` (`STRING`, optional): fixed-bucket IDs, comma-separated IDs, or inclusive ranges, for example `'0-3,7'`. Omit to include all buckets. Valid only for fixed-bucket tables without sort compaction.
+- `options_map` (`MAP<STRING, STRING>`, optional): additional dynamic table options, including values containing commas. Options are applied in the order `options`, then `options_map`, so map entries override matching keys in `options`. Both apply only to this invocation and do not modify stored table properties. This argument is appended after `buckets` for positional calls.
 
 ```sql
 SET spark.sql.shuffle.partitions=10; --set the compact parallelism
@@ -66,7 +67,56 @@ CALL sys.compact(table => 'T', compact_strategy => 'minor');
 
 -- Limit full compaction to these buckets of a fixed-bucket table with at least 8 buckets.
 CALL sys.compact(table => 'T', compact_strategy => 'full', buckets => '0-3,7');
+
+-- Pass comma-containing values without splitting them into separate options.
+CALL sys.compact(
+  table => 'T',
+  options => 'file.format.per.level=0:orc',
+  options_map => map(
+    'file.format.per.level', '0:avro,1:parquet'
+  )
+);
 ```
+
+## sort_data_evolution
+
+Sort a Data Evolution append table within an inclusive range of input row IDs. Pass `range` as a
+string of the form `'[start, end]'` with two nonnegative BIGINT bounds. The optional `where`
+expression selects partitions. Every live file intersecting the selection must fit entirely
+inside the range. An endpoint that
+cuts a file causes the call to fail before writing. The result is the number of
+rewritten partitions, including zero for an empty selection.
+Query the [`$row_ranges` system table](../../concepts/system-tables#row-ranges-table)
+to find complete ranges for a partition. The procedure requires `query-auth.enabled = false`
+because it reads and rewrites the underlying physical files.
+
+```sql
+CALL sys.sort_data_evolution(
+  table => 'default.samples',
+  `range` => '[0,99999]',
+  order_by => 'tenant_id,event_time',
+  where => 'dt = 20261119'
+);
+```
+
+Spark range-partitions the selected rows by table partition, the requested sort fields,
+and the old row ID. A single table partition can use multiple reducers. Set
+`spark.sql.shuffle.partitions` to control the number of shuffle partitions. A value of 1
+sends all selected rows to one reducer. List comparable top-level fields in ascending priority order.
+Nulls sort first, and the old row ID breaks ties.
+The writer applies deletion vectors, writes the latest values of all columns, and
+copies managed BLOB and dedicated vector data into new files in the same order.
+Output files follow the table's normal rolling settings.
+
+The shuffle carries managed BLOB descriptors. Each reducer copies the referenced data
+when writing its sorted files. New row IDs are assigned in shuffle-range order.
+
+Surviving rows in the selection receive new row IDs and the sort snapshot's ID as their
+`_SEQUENCE_NUMBER`. Coordinate persisted row-ID
+references, including BLOB views in downstream tables, before invoking the procedure.
+The commit removes each global index file whose row-ID range overlaps a rewritten input
+file group in the same partition. Disjoint index files remain usable. Rebuild missing index
+coverage for the new row IDs and any unchanged rows covered by a removed index file.
 
 ## compact_database
 
@@ -122,6 +172,7 @@ Compact manifest files.
 
 - `table` (`STRING`, required): the target table identifier.
 - `options` (`STRING`, optional): the additional dynamic options of the table. These override stored table properties and are overridden by explicit procedure arguments.
+- `distributed` (`BOOLEAN`, optional): defaults to false. Set to true to read and merge manifests on Spark executors with a spillable shuffle. Set `parallelism` in `options` to a positive integer to control shuffle tasks (default: Spark default parallelism). Partitioned tables shuffle by partition to keep each partition together. Non-partitioned tables shuffle by bucket, allowing multiple buckets to use multiple merge tasks. A single-bucket non-partitioned table still uses one merge task. Within each partition and bucket, the merge preserves the relative order of surviving ADD entries. Each task holds the DELETE identifiers for one bucket at a time in memory. Distributed compaction does not support manifest sort or postpone-bucket tables (`bucket=-2`), whose read precedence depends on manifest scan order. If there are no DELETE entries, Spark skips compaction when there is only one manifest or every manifest is at least `manifest.target-file-size` in size.
 - `dry_run` (`BOOLEAN`, optional): when true, logs manifest metadata statistics without actually compacting. When manifest sort is enabled, the log also contains the number of manifest files in each level built by manifest sort. The result is printed to the application log; the SQL return value is still `true`.
 - `manifest_sort_enabled` (`BOOLEAN`, optional): whether to use manifest sort rewrite for this invocation.
 - `manifest_sort_partition_field` (`STRING`, optional): partition field used to sort manifest entries. Defaults to the first partition field.
@@ -132,6 +183,9 @@ amount of manifest data rewritten in one invocation.
 
 ```sql
 CALL sys.compact_manifest(`table` => 'default.T');
+
+CALL sys.compact_manifest(
+  `table` => 'default.T', distributed => true, options => 'parallelism=16');
 
 CALL sys.compact_manifest(`table` => 'default.T', dry_run => true);
 
@@ -265,6 +319,26 @@ Remove the orphan data files and metadata files.
 - `dry_run` (`BOOLEAN`, optional): when true, view only orphan files, don't actually remove files. Default is false.
 - `parallelism` (`INT`, optional): The maximum number of concurrent deleting files. By default is the number of processors available to the Java virtual machine.
 - `mode` (`STRING`, optional): The mode of remove orphan clean procedure (local or distributed) . By default is distributed.
+- `where` (`STRING`, optional): a deterministic predicate on partition columns of a single partitioned table. Supports both `local` and `distributed` modes. Cannot be combined with `database_name.*`.
+
+When `where` is set, only matching physical partition directories are searched for orphan data
+files, including expired partitions no longer present in snapshots. Equality predicates can
+address partition directories directly; range predicates enumerate partition directories and
+prune nonmatching subtrees before listing bucket contents. References from all retained snapshots,
+tags, changelogs and branches are still checked across the table. Table-wide orphan metadata
+files are not removed by a partition-filtered invocation. Omitting `where` keeps the existing
+table-wide cleanup behavior.
+
+Unparseable partition directories are skipped. Blank string literals in `where` are rejected
+because null, empty and whitespace-only values share the default partition directory. Use
+`IS NULL` to select that shared physical partition. In local mode, matching empty partition
+directories are also eligible for cleanup, subject to `older_than` and `dry_run`.
+
+Spark exposes timestamp values at microsecond precision. To avoid selecting physical partitions
+outside the requested Spark predicate, `where` value predicates referring to timestamp partition
+columns with precision greater than 6 are rejected, including comparisons and `IN` predicates
+inside `AND`, `OR` or `NOT`. Direct `IS NULL` / `IS NOT NULL` checks on those columns and
+predicates on other partition columns remain supported. Calls without `where` are unaffected.
 
 This procedure does not delete primary-key `.managed.blob` packs. Use [`remove_orphan_blobs`](#remove_orphan_blobs).
 
@@ -274,6 +348,12 @@ CALL sys.remove_orphan_files(table => 'default.T', older_than => '2023-10-31 12:
 CALL sys.remove_orphan_files(table => 'default.*', older_than => '2023-10-31 12:00:00');
 
 CALL sys.remove_orphan_files(table => 'default.T', older_than => '2023-10-31 12:00:00', dry_run => true);
+
+CALL sys.remove_orphan_files(
+  table => 'default.T',
+  where => 'year = 2026 AND month <= 10',
+  dry_run => true
+);
 
 CALL sys.remove_orphan_files(
   table => 'default.T',
@@ -328,8 +408,7 @@ CALL sys.remove_orphan_blobs(
 
 ## remove_unexisting_files
 
-Procedure to remove unexisting data files from manifest entries. See [Java docs](https://paimon.apac
-he.org/docs/master/api/java/org/apache/paimon/flink/action/RemoveUnexistingFilesAction.html) for
+Procedure to remove unexisting data files from manifest entries. See [Java docs](https://github.com/apache/paimon/blob/master/paimon-flink/paimon-flink-common/src/main/java/org/apache/paimon/flink/action/RemoveUnexistingFilesAction.java) for
 detailed use cases. Note that user is on his own risk using this procedure, which may cause data
 loss when used outside from the use cases listed in Java docs.
 

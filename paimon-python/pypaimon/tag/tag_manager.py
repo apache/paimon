@@ -158,9 +158,12 @@ class TagManager:
                     tag_file_name = os.path.basename(tag_file)
                 except TypeError:
                     tag_file_name = None
-            if tag_file_name is not None:
-                _, tag = tag_file_name.split("-", 1)
-                result.append(tag)
+            # Like the Java TagManager, skip files without the tag prefix,
+            # such as .DS_Store.
+            if not (tag_file_name or '').startswith(TAG_PREFIX):
+                continue
+            _, tag = tag_file_name.split("-", 1)
+            result.append(tag)
         return result
 
     def _create_or_replace_tag(
@@ -262,6 +265,7 @@ class TagManager:
         Raises:
             ValueError: If old_name or new_name is blank, old_name doesn't exist,
                        or new_name already exists
+            RuntimeError: If the rename operation fails
         """
         if not old_name or old_name.isspace():
             raise ValueError("Old tag name shouldn't be blank.")
@@ -280,6 +284,7 @@ class TagManager:
         # Rename the tag file from old name to new name
         old_path = self.tag_path(old_name)
         new_path = self.tag_path(new_name)
-        self.file_io.rename(old_path, new_path)
+        if not self.file_io.rename(old_path, new_path):
+            raise RuntimeError(f"Failed to rename tag from '{old_name}' to '{new_name}'")
 
         logger.info(f"Tag renamed from '{old_name}' to '{new_name}'.")

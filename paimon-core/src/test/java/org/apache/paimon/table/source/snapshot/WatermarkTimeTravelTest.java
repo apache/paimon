@@ -273,7 +273,8 @@ public class WatermarkTimeTravelTest extends ScannerTestBase {
                         s.statistics(),
                         s.properties(),
                         s.nextRowId(),
-                        s.operation());
+                        s.operation(),
+                        null);
         fileIO.delete(snapshotManager.snapshotPath(snapshotId), false);
         fileIO.tryToWriteAtomic(snapshotManager.snapshotPath(snapshotId), patched.toJson());
     }

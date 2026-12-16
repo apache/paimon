@@ -33,6 +33,7 @@ import org.apache.paimon.flink.sink.partition.StatisticsOrRecordChannelComputer;
 import org.apache.paimon.flink.sink.partition.StatisticsOrRecordTypeInfo;
 import org.apache.paimon.flink.sorter.TableSortInfo;
 import org.apache.paimon.flink.sorter.TableSorter;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.table.BlobDescriptorReaderFactory;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
@@ -62,6 +63,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.apache.paimon.CoreOptions.clusteringStrategy;
@@ -93,6 +95,7 @@ public class FlinkSinkBuilder {
     @Nullable private Integer parallelism;
     @Nullable private TableSortInfo tableSortInfo;
     @Nullable private UriReaderFactory blobDescriptorReaderFactory;
+    @Nullable private int[] sparseUpdateColumns;
 
     // ============== for extension ==============
 
@@ -126,6 +129,11 @@ public class FlinkSinkBuilder {
     /** From {@link DataStream} with {@link RowData}. */
     public FlinkSinkBuilder forRowData(DataStream<RowData> input) {
         this.input = input;
+        return this;
+    }
+
+    FlinkSinkBuilder withSparseUpdateColumns(@Nullable int[] columns) {
+        sparseUpdateColumns = columns;
         return this;
     }
 
@@ -333,24 +341,84 @@ public class FlinkSinkBuilder {
             DataStream<InternalRow> input, boolean globalIndex) {
         if (compactSink && !globalIndex) {
             // todo support global index sort compact
-            return configureBlobDescriptorReaderFactory(
-                            new DynamicBucketCompactSink(table, overwritePartition))
+            return configureSink(new DynamicBucketCompactSink(table, overwritePartition))
                     .build(input, parallelism);
         }
 
         if (globalIndex) {
-            return configureBlobDescriptorReaderFactory(
-                            new GlobalDynamicBucketSink(table, overwritePartition))
+            return configureSink(new GlobalDynamicBucketSink(table, overwritePartition))
                     .build(input, parallelism);
         }
 
-        return configureBlobDescriptorReaderFactory(
-                        new RowDynamicBucketSink(table, overwritePartition))
+        return configureSink(new RowDynamicBucketSink(table, overwritePartition))
                 .build(input, parallelism);
     }
 
     protected DataStreamSink<?> buildForFixedBucket(DataStream<InternalRow> input) {
         int bucketNums = table.bucketSpec().getNumBuckets();
+        Options options = Options.fromMap(table.options());
+        // sink.striped-bucket-write.enabled is the sole switch; writers-per-bucket only applies
+        // when it is
+        // on
+        if (options.get(FlinkConnectorOptions.SINK_STRIPED_BUCKET_WRITE_ENABLED)) {
+            checkArgument(
+                    !table.coreOptions().deletionVectorsEnabled(),
+                    "Striped bucket write does not support deletion-vectors.enabled: multiple writers "
+                            + "per bucket would maintain conflicting deletion-vector indexes and corrupt "
+                            + "reads. Disable deletion vectors or striped bucket write.");
+            checkArgument(
+                    table.coreOptions().writeOnly(),
+                    "Striped bucket write requires write-only=true: multiple writers per bucket cannot "
+                            + "run inline compaction without conflicts. Set write-only=true and run a "
+                            + "dedicated compaction job.");
+            checkArgument(
+                    !table.schema().primaryKeys().isEmpty()
+                            || !table.coreOptions().bucketAppendOrdered(),
+                    "Striped bucket write requires bucket-append-ordered=false for an append-only "
+                            + "table: striping spreads successive rows across independent writers, "
+                            + "breaking the append order that ordered reads rely on. Set "
+                            + "bucket-append-ordered=false or disable striped bucket write.");
+            // Mirrors the primary-key index enablement in KeyValueFileStore#newFixedBucketWrite:
+            // all of these are maintained per bucket by a single publisher, so multiple writers
+            // per bucket would each publish a conflicting index for the same bucket.
+            checkArgument(
+                    !table.coreOptions().primaryKeyIndexEnabled(),
+                    "Striped bucket write does not support primary-key indexes (vector, full-text, "
+                            + "FM, BTree, bitmap, multivalue): each writer would maintain and publish "
+                            + "a conflicting index for the same bucket. Remove the primary-key "
+                            + "indexes or disable striped bucket write.");
+            Optional<Integer> configuredWritersPerBucket =
+                    options.getOptional(
+                            FlinkConnectorOptions.SINK_STRIPED_BUCKET_WRITE_WRITERS_PER_BUCKET);
+            checkArgument(
+                    !configuredWritersPerBucket.isPresent()
+                            || configuredWritersPerBucket.get()
+                                    == StripedBucketWriteChannelComputer.MATCH_PARALLELISM
+                            || configuredWritersPerBucket.get() >= 1,
+                    "sink.striped-bucket-write.writers-per-bucket must be a positive integer or -1.");
+            int writersPerBucket =
+                    configuredWritersPerBucket.orElse(StripedBucketWriteChannelComputer.AUTO);
+            if (writersPerBucket > 0) {
+                // An explicit writers-per-bucket derives the writer parallelism instead of capping
+                // it
+                // to bucketNums
+                long derivedParallelism = (long) writersPerBucket * bucketNums;
+                checkArgument(
+                        derivedParallelism <= Integer.MAX_VALUE,
+                        "sink.striped-bucket-write.writers-per-bucket %s * bucket count %s overflowed.",
+                        writersPerBucket,
+                        bucketNums);
+                parallelism = (int) derivedParallelism;
+            }
+            DataStream<InternalRow> partitioned =
+                    partition(
+                            input,
+                            new StripedBucketWriteChannelComputer(table.schema(), writersPerBucket),
+                            parallelism);
+            return configureSink(new FixedBucketSink(table, overwritePartition))
+                    .sinkFrom(partitioned);
+        }
+
         if (parallelism == null
                 && bucketNums < input.getParallelism()
                 && table.partitionKeys().isEmpty()) {
@@ -362,8 +430,7 @@ public class FlinkSinkBuilder {
         }
         DataStream<InternalRow> partitioned =
                 partition(input, new RowDataChannelComputer(table.schema()), parallelism);
-        return configureBlobDescriptorReaderFactory(new FixedBucketSink(table, overwritePartition))
-                .sinkFrom(partitioned);
+        return configureSink(new FixedBucketSink(table, overwritePartition)).sinkFrom(partitioned);
     }
 
     private DataStreamSink<?> buildPostponeBucketSink(DataStream<InternalRow> input) {
@@ -376,8 +443,7 @@ public class FlinkSinkBuilder {
                 channelComputer = new PostponeBucketChannelComputer(table.schema());
             }
             DataStream<InternalRow> partitioned = partition(input, channelComputer, parallelism);
-            return configureBlobDescriptorReaderFactory(
-                            new PostponeBucketSink(table, overwritePartition))
+            return configureSink(new PostponeBucketSink(table, overwritePartition))
                     .sinkFrom(partitioned);
         } else {
             Map<BinaryRow, Integer> knownNumBuckets = PostponeUtils.getKnownNumBuckets(table);
@@ -387,7 +453,7 @@ public class FlinkSinkBuilder {
                             new PostponeFixedBucketChannelComputer(table.schema(), knownNumBuckets),
                             parallelism);
 
-            return configureBlobDescriptorReaderFactory(
+            return configureSink(
                             new PostponeFixedBucketSink(table, overwritePartition, knownNumBuckets))
                     .sinkFrom(partitioned);
         }
@@ -411,14 +477,14 @@ public class FlinkSinkBuilder {
             }
         }
 
-        return configureBlobDescriptorReaderFactory(
-                        new RowAppendTableSink(table, overwritePartition, parallelism))
+        return configureSink(new RowAppendTableSink(table, overwritePartition, parallelism))
                 .sinkFrom(input);
     }
 
-    private <T extends FlinkSink<?>> T configureBlobDescriptorReaderFactory(T sink) {
+    private <T extends FlinkSink<?>> T configureSink(T sink) {
         sink.setBlobDescriptorReaderFactory(
                 checkNotNull(blobDescriptorReaderFactory, "BLOB descriptor reader is not set."));
+        sink.setSparseUpdateColumns(sparseUpdateColumns);
         return sink;
     }
 

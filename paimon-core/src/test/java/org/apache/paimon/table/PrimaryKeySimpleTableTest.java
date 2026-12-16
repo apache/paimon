@@ -25,8 +25,11 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.fs.FileIOFinder;
@@ -52,6 +55,7 @@ import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.query.LocalTableQuery;
@@ -94,7 +98,9 @@ import org.apache.commons.math3.random.RandomDataGenerator;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
@@ -116,6 +122,7 @@ import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static java.util.Collections.singletonList;
 import static java.util.Collections.singletonMap;
@@ -138,6 +145,7 @@ import static org.apache.paimon.CoreOptions.MergeEngine.AGGREGATE;
 import static org.apache.paimon.CoreOptions.MergeEngine.DEDUPLICATE;
 import static org.apache.paimon.CoreOptions.MergeEngine.FIRST_ROW;
 import static org.apache.paimon.CoreOptions.MergeEngine.PARTIAL_UPDATE;
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP;
 import static org.apache.paimon.CoreOptions.PRIMARY_KEY_NULLABLE;
 import static org.apache.paimon.CoreOptions.SNAPSHOT_EXPIRE_LIMIT;
 import static org.apache.paimon.CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST;
@@ -157,6 +165,85 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link PrimaryKeyFileStoreTable}. */
 public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
+
+    private static Stream<Arguments> mergeMapTimestampTypes() {
+        Map<DataType, Object> timestamps = new HashMap<>();
+        timestamps.put(DataTypes.STRING(), BinaryString.fromString("100"));
+        timestamps.put(DataTypes.BIGINT(), Long.MAX_VALUE);
+        timestamps.put(DataTypes.TIMESTAMP(9), Timestamp.fromEpochMillis(0, 1));
+        timestamps.put(
+                DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(9), Timestamp.fromEpochMillis(0, 1));
+        return timestamps.entrySet().stream()
+                .flatMap(
+                        entry ->
+                                Stream.of(
+                                        Arguments.of(
+                                                false, false, entry.getKey(), entry.getValue()),
+                                        Arguments.of(false, true, entry.getKey(), entry.getValue()),
+                                        Arguments.of(true, false, entry.getKey(), entry.getValue()),
+                                        Arguments.of(
+                                                true, true, entry.getKey(), entry.getValue())));
+    }
+
+    @ParameterizedTest
+    @MethodSource("mergeMapTimestampTypes")
+    public void testMergeMapOverwriteOnEqualTs(
+            boolean partialUpdate, boolean overwrite, DataType tsType, Object ts) throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(),
+                            DataTypes.INT(),
+                            DataTypes.MAP(
+                                    DataTypes.STRING(),
+                                    DataTypes.ROW(
+                                            DataTypes.FIELD(4, "v", DataTypes.STRING()),
+                                            DataTypes.FIELD(5, "ts", tsType))),
+                            DataTypes.BIGINT()
+                        },
+                        new String[] {"pt", "a", "attrs", "seq"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        conf -> {
+                            conf.set(MERGE_ENGINE, partialUpdate ? PARTIAL_UPDATE : AGGREGATE);
+                            conf.set(CoreOptions.NUM_SORTED_RUNS_COMPACTION_TRIGGER, 3);
+                            conf.set("fields.attrs.aggregate-function", "merge_map_with_keytime");
+                            conf.set(
+                                    "fields.attrs." + CoreOptions.MERGE_MAP_OVERWRITE_ON_EQUAL_TS,
+                                    String.valueOf(overwrite));
+                            if (partialUpdate) {
+                                conf.set("fields.seq.sequence-group", "attrs");
+                            } else {
+                                conf.set("fields.seq.aggregate-function", "max");
+                            }
+                        },
+                        rowType);
+        Function<String, GenericMap> attrs =
+                value ->
+                        new GenericMap(
+                                Collections.singletonMap(
+                                        BinaryString.fromString("k"),
+                                        GenericRow.of(BinaryString.fromString(value), ts)));
+        Function<InternalRow, String> value =
+                row -> row.getMap(2).valueArray().getRow(0, 2).getString(0).toString();
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                StreamTableCommit commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.of(1, 1, attrs.apply("buffer-old"), 1L));
+            write.write(GenericRow.of(1, 1, attrs.apply("buffer-new"), 2L));
+            commit.commit(0, write.prepareCommit(false, 0));
+            assertThat(getResult(table.newRead(), table.newScan().plan().splits(), value))
+                    .containsExactly(overwrite ? "buffer-new" : "buffer-old");
+            write.write(GenericRow.of(1, 1, attrs.apply("file-new"), 3L));
+            commit.commit(1, write.prepareCommit(false, 1));
+            String expected = overwrite ? "file-new" : "buffer-old";
+            assertThat(getResult(table.newRead(), table.newScan().plan().splits(), value))
+                    .containsExactly(expected);
+            write.compact(binaryRow(1), 0, true);
+            commit.commit(2, write.prepareCommit(true, 2));
+            assertThat(getResult(table.newRead(), table.newScan().plan().splits(), value))
+                    .containsExactly(expected);
+        }
+    }
 
     @Test
     public void testNullablePrimaryKey() throws Exception {
@@ -1791,6 +1878,110 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
     }
 
     @Test
+    public void testAggregationRemoveRecordOnDeleteThenInsert() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT()
+                        },
+                        new String[] {"pt", "a", "b", "c"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "aggregation");
+                            options.set("aggregation.remove-record-on-delete", "true");
+                            options.set("fields.b.aggregate-function", "sum");
+                            options.set("fields.c.aggregate-function", "first_value");
+                        },
+                        rowType);
+        Function<InternalRow, String> rowToString = row -> internalRowToString(row, rowType);
+        SnapshotReader snapshotReader = table.newSnapshotReader();
+        TableRead read = table.newRead();
+        StreamTableWrite write = table.newWrite("");
+        StreamTableCommit commit = table.newCommit("");
+
+        write.write(GenericRow.of(1, 1, 10, 1));
+        commit.commit(0, write.prepareCommit(true, 0));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .containsExactly("+I[1, 1, 10, 1]");
+
+        // the delete removes the record, carrying the old image like a CDC delete
+        write.write(GenericRow.ofKind(RowKind.DELETE, 1, 1, 10, 1));
+        commit.commit(1, write.prepareCommit(true, 1));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .isEmpty();
+
+        // later inserts start a new aggregation, the deleted values must not survive
+        write.write(GenericRow.of(1, 1, 3, 7));
+        commit.commit(2, write.prepareCommit(true, 2));
+        write.write(GenericRow.of(1, 1, 4, 8));
+        commit.commit(3, write.prepareCommit(true, 3));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .containsExactly("+I[1, 1, 7, 7]");
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
+    public void testNestedUpdateWithoutKeyRetractsOneOfTwoEqualRows() throws Exception {
+        DataType itemType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(10, "sku", DataTypes.INT()),
+                        DataTypes.FIELD(11, "qty", DataTypes.INT()));
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(), DataTypes.INT(), DataTypes.ARRAY(itemType)
+                        },
+                        new String[] {"pt", "a", "items"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "aggregation");
+                            options.set("fields.items.aggregate-function", "nested_update");
+                        },
+                        rowType);
+        Function<InternalRow, String> rowToString =
+                row -> {
+                    InternalArray items = row.getArray(2);
+                    List<String> values = new ArrayList<>();
+                    for (int i = 0; i < items.size(); i++) {
+                        InternalRow item = items.getRow(i, 2);
+                        values.add(item.getInt(0) + ":" + item.getInt(1));
+                    }
+                    Collections.sort(values);
+                    return row.getInt(1) + " " + values;
+                };
+        SnapshotReader snapshotReader = table.newSnapshotReader();
+        TableRead read = table.newRead();
+        StreamTableWrite write = table.newWrite("");
+        StreamTableCommit commit = table.newCommit("");
+
+        // two equal lines and another one for the same key
+        write.write(GenericRow.of(1, 1, new GenericArray(new Object[] {GenericRow.of(1, 2)})));
+        write.write(GenericRow.of(1, 1, new GenericArray(new Object[] {GenericRow.of(1, 2)})));
+        write.write(GenericRow.of(1, 1, new GenericArray(new Object[] {GenericRow.of(2, 5)})));
+        commit.commit(0, write.prepareCommit(true, 0));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .containsExactly("1 [1:2, 1:2, 2:5]");
+
+        // an update retracts one of the equal lines
+        write.write(
+                GenericRow.ofKind(
+                        RowKind.UPDATE_BEFORE,
+                        1,
+                        1,
+                        new GenericArray(new Object[] {GenericRow.of(1, 2)})));
+        commit.commit(1, write.prepareCommit(true, 1));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .containsExactly("1 [1:2, 2:5]");
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
     public void testAggregationRemoveRecordOnDelete() throws Exception {
         RowType rowType =
                 RowType.of(
@@ -1943,6 +2134,50 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
     }
 
     @Test
+    public void testPartialUpdateRemoveRecordOnDeleteThenInsert() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(), DataTypes.INT(), DataTypes.INT(), DataTypes.INT()
+                        },
+                        new String[] {"pt", "a", "b", "c"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set("merge-engine", "partial-update");
+                            options.set("partial-update.remove-record-on-delete", "true");
+                        },
+                        rowType);
+        Function<InternalRow, String> rowToString = row -> internalRowToString(row, rowType);
+        SnapshotReader snapshotReader = table.newSnapshotReader();
+        TableRead read = table.newRead();
+        StreamTableWrite write = table.newWrite("");
+        StreamTableCommit commit = table.newCommit("");
+
+        write.write(GenericRow.of(1, 1, 10, 1));
+        commit.commit(0, write.prepareCommit(false, 0));
+        // the delete removes the record, carrying the old image like a CDC delete
+        write.write(GenericRow.ofKind(RowKind.DELETE, 1, 1, 10, 1));
+        commit.commit(1, write.prepareCommit(false, 1));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .isEmpty();
+
+        // a later insert starts a new row, the deleted value of b must not survive
+        write.write(GenericRow.of(1, 1, null, 7));
+        commit.commit(2, write.prepareCommit(false, 2));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .containsExactly("+I[1, 1, NULL, 7]");
+
+        write.compact(binaryRow(1), 0, true);
+        commit.commit(3, write.prepareCommit(true, 3));
+        assertThat(getResult(read, toSplits(snapshotReader.read().dataSplits()), rowToString))
+                .containsExactly("+I[1, 1, NULL, 7]");
+
+        write.close();
+        commit.close();
+    }
+
+    @Test
     public void testPartialUpdateRemoveRecordOnSequenceGroup() throws Exception {
         RowType rowType =
                 RowType.of(
@@ -2027,6 +2262,81 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
 
         write.close();
         commit.close();
+    }
+
+    @Test
+    public void testRenamePartialUpdateSequenceGroupDeleteField() throws Exception {
+        RowType rowType =
+                RowType.builder()
+                        .field("pt", DataTypes.INT())
+                        .field("a", DataTypes.INT())
+                        .field("ts", DataTypes.INT())
+                        .field("amount", DataTypes.INT())
+                        .field("other_ts", DataTypes.INT())
+                        .field("other_amount", DataTypes.INT())
+                        .field("unused_ts", DataTypes.INT())
+                        .build();
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set(MERGE_ENGINE, PARTIAL_UPDATE);
+                            options.set("fields.ts.sequence-group", "amount");
+                            options.set("fields.other_ts.sequence-group", "other_amount");
+                            options.set(
+                                    PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP, "ts,other_ts");
+                        },
+                        rowType);
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                StreamTableCommit commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.of(1, 1, 100, 7, 100, 8, 15));
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+
+        FileSystemSchemaManager schemaManager =
+                new FileSystemSchemaManager(table.fileIO(), table.location());
+        schemaManager.commitChanges(SchemaChange.renameColumn("ts", "event_time"));
+        FileStoreTable reopened = FileStoreTableFactory.create(table.fileIO(), table.location());
+        assertThat(reopened.rowType().getFieldNames())
+                .containsExactly(
+                        "pt", "a", "event_time", "amount", "other_ts", "other_amount", "unused_ts");
+        assertThat(reopened.options())
+                .containsEntry("fields.event_time.sequence-group", "amount")
+                .containsEntry(
+                        PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP.key(),
+                        "event_time,other_ts");
+        assertThatThrownBy(
+                        () ->
+                                schemaManager.commitChanges(
+                                        SchemaChange.renameColumn("event_time", "unused_ts,")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Column 'unused_ts,' cannot be represented");
+        assertThat(schemaManager.latest().get().id()).isEqualTo(reopened.schema().id());
+
+        Function<InternalRow, String> rowToString =
+                row -> internalRowToString(row, reopened.rowType());
+        assertThat(getResult(reopened.newRead(), reopened.newScan().plan().splits(), rowToString))
+                .containsExactly("+I[1, 1, 100, 7, 100, 8, 15]");
+
+        try (StreamTableWrite write = reopened.newWrite(commitUser);
+                StreamTableCommit commit = reopened.newCommit(commitUser)) {
+            write.write(GenericRow.ofKind(RowKind.DELETE, 1, 1, 90, null, null, null, null));
+            commit.commit(1, write.prepareCommit(true, 1));
+            assertThat(
+                            getResult(
+                                    reopened.newRead(),
+                                    reopened.newScan().plan().splits(),
+                                    rowToString))
+                    .containsExactly("+I[1, 1, 100, 7, 100, 8, 15]");
+
+            write.write(GenericRow.ofKind(RowKind.DELETE, 1, 1, 101, null, null, null, null));
+            commit.commit(2, write.prepareCommit(true, 2));
+            assertThat(
+                            getResult(
+                                    reopened.newRead(),
+                                    reopened.newScan().plan().splits(),
+                                    rowToString))
+                    .isEmpty();
+        }
     }
 
     @Test
@@ -2712,7 +3022,7 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
 
         // full value (no projection) -> downloader is wired -> lookup succeeds via download
         PartialLookupMetrics metrics =
-                new PartialLookupMetrics(new TestMetricRegistry(), table.name());
+                new PartialLookupMetrics(new TestMetricRegistry(), table.identifier());
         LocalTableQuery query =
                 table.newLocalTableQuery().withIOManager(ioManager).withMetrics(metrics);
         for (DataSplit split : dataSplits) {
@@ -2882,6 +3192,7 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
         testData.put(PARTIAL_UPDATE, Pair.of(null, 100L));
         testData.put(AGGREGATE, Pair.of(30L, 70L));
         testData.put(FIRST_ROW, Pair.of(100L, 70L));
+        testData.put(MergeEngine.SPARSE_UPDATE, Pair.of(50L, 100L));
 
         Pair<Long, Long> currentTestData = testData.get(mergeEngine);
         FileStoreTable table =

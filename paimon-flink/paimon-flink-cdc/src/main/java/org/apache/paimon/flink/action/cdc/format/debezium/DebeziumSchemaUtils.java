@@ -163,11 +163,8 @@ public class DebeziumSchemaUtils {
         return "bytes".equals(debeziumType) && schemaName == null;
     }
 
-    /** Collect Base64-encoded source fields, excluding computed and metadata output columns. */
-    public static Set<String> extractBase64EncodedFields(
-            DebeziumEvent.Field schema,
-            List<ComputedColumn> computedColumns,
-            CdcMetadataConverter[] metadataConverters) {
+    /** Collect Base64-encoded source fields before computed and metadata outputs are added. */
+    public static Set<String> extractBase64EncodedFields(DebeziumEvent.Field schema) {
         Set<String> fields = new HashSet<>();
         schema.beforeAndAfterFields()
                 .forEach(
@@ -176,6 +173,15 @@ public class DebeziumSchemaUtils {
                                 fields.add(name);
                             }
                         });
+        return fields;
+    }
+
+    /** Collect Base64-encoded source fields, excluding computed and metadata output columns. */
+    public static Set<String> extractBase64EncodedFields(
+            DebeziumEvent.Field schema,
+            List<ComputedColumn> computedColumns,
+            CdcMetadataConverter[] metadataConverters) {
+        Set<String> fields = extractBase64EncodedFields(schema);
         computedColumns.forEach(column -> fields.remove(column.columnName()));
         for (CdcMetadataConverter converter : metadataConverters) {
             fields.remove(converter.columnName());
@@ -463,6 +469,10 @@ public class DebeziumSchemaUtils {
     }
 
     public static DataType avroToPaimonDataType(Schema schema) {
+        return avroToPaimonDataType(schema, TypeMapping.defaultMapping());
+    }
+
+    public static DataType avroToPaimonDataType(Schema schema, TypeMapping typeMapping) {
         Map<String, String> connectParameters = getAvroConnectParameters(schema);
         if (!connectParameters.isEmpty()) {
             String typeName =
@@ -476,7 +486,7 @@ public class DebeziumSchemaUtils {
                     Optional.ofNullable(connectParameters.get(SCHEMA_PARAMETER_COLUMN_PRECISION))
                             .map(Integer::valueOf)
                             .orElse(null);
-            return MySqlTypeUtils.toDataType(typeName, length, scale, TypeMapping.defaultMapping());
+            return MySqlTypeUtils.toDataType(typeName, length, scale, typeMapping);
         }
 
         // Mapping by avro schema type

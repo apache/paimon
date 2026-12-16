@@ -27,10 +27,12 @@ import sys
 import textwrap
 import types
 import unittest
+from unittest.mock import patch
 
 import pyarrow as pa
 
 from pypaimon.common.identifier import Identifier
+from pypaimon.common.predicate import Predicate
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemReadBuilder, SystemTable
 from pypaimon.table.system.system_table_scan import SystemSplit, SystemTableScan
@@ -128,6 +130,76 @@ class SystemReadPipelineTest(unittest.TestCase):
         df = read.to_pandas(splits)
         self.assertEqual(3, len(df))
         self.assertEqual(["c1", "c2"], list(df.columns))
+
+    def test_large_scalar_filters_use_safe_evaluation(self):
+        for leaf_count in (256, 257, 1024):
+            for combination in ('and', 'or'):
+                with self.subTest(leaf_count=leaf_count, combination=combination):
+                    rb = self.table.new_read_builder()
+                    pb = rb.new_predicate_builder()
+                    leaves = [pb.greater_than('c2', 0) if combination == 'and'
+                              else pb.equal('c2', -i) for i in range(leaf_count - 1)]
+                    leaves.append(pb.equal('c2', 2))
+                    rb.with_filter(getattr(pb, combination + '_predicates')(leaves))
+                    rb.with_projection(['c1'])
+                    read, splits = self._splits_and_read(rb)
+                    if leaf_count == 256:
+                        guard = patch.object(read, '_filter_rows',
+                                             side_effect=AssertionError('Safe filter left Arrow'))
+                    else:
+                        guard = patch.object(Predicate, 'to_arrow',
+                                             side_effect=AssertionError('Unsafe Arrow conversion'))
+                    with guard:
+                        self.assertEqual({'c1': ['b']}, read.to_arrow(splits).to_pydict())
+
+    def test_incrementally_built_filters(self):
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed):
+                rb = self.table.new_read_builder()
+                pb = rb.new_predicate_builder()
+                predicate = pb.equal('c2', 2)
+                for i in range(1023):
+                    if mixed and i % 2:
+                        predicate = pb.and_predicates([pb.is_not_null('c2'), predicate])
+                    else:
+                        predicate = pb.or_predicates([pb.equal('c2', 0), predicate])
+                rb.with_filter(predicate).with_projection(['c1'])
+                read, splits = self._splits_and_read(rb)
+                self.assertEqual({'c1': ['b']}, read.to_arrow(splits).to_pydict())
+
+    def test_large_nested_filter_preserves_numeric_comparisons(self):
+        rb = self.table.new_read_builder()
+        pb = rb.new_predicate_builder()
+        alternatives = [pb.equal('c1', 'missing-' + str(i)) for i in range(254)]
+        alternatives.extend([pb.equal('c1', 'a'), pb.equal('c1', 'b')])
+        predicate = pb.and_predicates([
+            pb.or_predicates(alternatives), pb.greater_than('c2', 1), pb.less_than('c2', 2 ** 63),
+        ])
+        rb.with_filter(predicate).with_projection(['c1'])
+        read, splits = self._splits_and_read(rb)
+        self.assertEqual({'c1': ['b']}, read.to_arrow(splits).to_pydict())
+
+    def test_large_filter_precedes_projection_and_global_limit_for_all_outputs(self):
+        rb = self.table.new_read_builder()
+        pb = rb.new_predicate_builder()
+        predicate = pb.and_predicates([pb.greater_than('c2', 1) for _ in range(257)])
+        rb.with_filter(predicate).with_projection(['c1']).with_limit(1)
+        rows = self.table._build_arrow_table()
+        splits = [SystemSplit(rows.slice(0, 2)), SystemSplit(rows.slice(2))]
+        read = rb.new_read()
+        self.assertEqual({'c1': ['b']}, read.to_arrow(splits).to_pydict())
+        self.assertEqual({'c1': ['b']}, read.to_pandas(splits).to_dict('list'))
+        self.assertEqual([{'c1': 'b'}], list(read.to_iterator(splits)))
+        batches = list(read.to_record_batch_iterator(splits))
+        self.assertEqual({'c1': ['b']}, pa.Table.from_batches(batches).to_pydict())
+
+    def test_wide_integer_filter_uses_full_schema_before_projection(self):
+        rb = self.table.new_read_builder()
+        pb = rb.new_predicate_builder()
+        predicate = pb.and_predicates([pb.equal('c1', 'a'), pb.less_than('c2', 2 ** 63)])
+        rb.with_filter(predicate).with_projection(['c1'])
+        read, splits = self._splits_and_read(rb)
+        self.assertEqual({'c1': ['a']}, read.to_arrow(splits).to_pydict())
 
     def test_to_record_batch_iterator_yields_batches(self):
         rb = self.table.new_read_builder()

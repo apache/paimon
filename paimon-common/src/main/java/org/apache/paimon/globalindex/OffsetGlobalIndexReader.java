@@ -18,13 +18,13 @@
 
 package org.apache.paimon.globalindex;
 
+import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FullTextSearch;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.utils.Range;
-import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
@@ -211,6 +211,24 @@ public class OffsetGlobalIndexReader implements ContainsRefiningGlobalIndexReade
     }
 
     @Override
+    public boolean visitBatchVectorRangeSearch(
+            BatchVectorRangeSearch search, BatchVectorRangeSearch.Consumer consumer)
+            throws IOException {
+        return wrapped.visitBatchVectorRangeSearch(
+                search.offsetRange(offset, to),
+                (query, ids, scores) -> {
+                    for (int i = 0; i < ids.length; i++) {
+                        ids[i] = Math.addExact(ids[i], offset);
+                        if (ids[i] < offset || ids[i] > to) {
+                            throw new IOException(
+                                    "Vector range result row ID is outside the split.");
+                        }
+                    }
+                    consumer.accept(query, ids, scores);
+                });
+    }
+
+    @Override
     public CompletableFuture<Optional<ScoredGlobalIndexResult>> visitFullTextSearch(
             FullTextSearch fullTextSearch) {
         return wrapped.visitFullTextSearch(fullTextSearch.offsetRange(this.offset, this.to))
@@ -241,20 +259,19 @@ public class OffsetGlobalIndexReader implements ContainsRefiningGlobalIndexReade
         return result.map(r -> r.offset(offset));
     }
 
+    @Override
+    public CompletableFuture<Optional<GlobalIndexResult>> visitBBoxIntersects(
+            FieldRef fieldRef, double minX, double minY, double maxX, double maxY) {
+        return wrapped.visitBBoxIntersects(fieldRef, minX, minY, maxX, maxY)
+                .thenApply(this::applyOffset);
+    }
+
     @Nullable
     private GlobalIndexResult localCandidates(@Nullable GlobalIndexResult candidates) {
         if (candidates == null) {
             return null;
         }
-        RoaringNavigableMap64 local = new RoaringNavigableMap64();
-        for (Range range : candidates.results().toRangeList()) {
-            long from = Math.max(range.from, offset);
-            long rangeTo = Math.min(range.to, to);
-            if (from <= rangeTo) {
-                local.addRange(new Range(from - offset, rangeTo - offset));
-            }
-        }
-        return GlobalIndexResult.create(local);
+        return GlobalIndexResult.create(candidates.results().relativeRange(new Range(offset, to)));
     }
 
     private CompletableFuture<Optional<GlobalIndexResult>> visitContainsConjunctionFallback(

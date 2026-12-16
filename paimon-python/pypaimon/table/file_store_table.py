@@ -218,8 +218,8 @@ class FileStoreTable(Table):
         - int: rollback to the snapshot with that ID
         - str: rollback to the tag with that name
 
-        First tries catalog-based rollback (e.g., REST). If catalog rollback
-        is not available, falls back to local file cleanup.
+        Catalogs that provide rollback handle the entire operation. Tables
+        without catalog rollback clean up their filesystem metadata directly.
 
         Args:
             target: Snapshot ID (int) or tag name (str).
@@ -227,35 +227,25 @@ class FileStoreTable(Table):
         Raises:
             ValueError: If the target doesn't exist or type is unsupported.
         """
-        if isinstance(target, int):
-            self._rollback_to_snapshot(target)
-        elif isinstance(target, str):
-            self._rollback_to_tag(target)
-        else:
-            raise ValueError("Unsupported rollback target type: {}".format(type(target)))
-
-    def _rollback_to_snapshot(self, snapshot_id):
-        """Rollback to a snapshot by ID.
-
-        First tries catalog-based rollback. If not available, falls back to
-        local file cleanup. If the snapshot file has been expired, tries to
-        recover from a tag with the same snapshot ID.
-
-        Args:
-            snapshot_id: The snapshot ID to rollback to.
-
-        Raises:
-            ValueError: If the snapshot doesn't exist.
-        """
         from pypaimon.table.instant import Instant
+
+        if not isinstance(target, (int, str)):
+            raise ValueError("Unsupported rollback target type: {}".format(type(target)))
 
         table_rollback = self.catalog_environment.catalog_table_rollback()
         if table_rollback is not None:
-            table_rollback.rollback_to(Instant.snapshot(snapshot_id))
+            instant = Instant.snapshot(target) if isinstance(target, int) else Instant.tag(target)
+            table_rollback.rollback_to(instant)
             return
 
-        snapshot_mgr = self.snapshot_manager()
-        snapshot = snapshot_mgr.get_snapshot_by_id(snapshot_id)
+        if isinstance(target, int):
+            self._rollback_to_snapshot(target)
+        else:
+            tag = self.tag_manager().get_or_throw(target)
+            self._rollback_to_tagged_snapshot(tag.trim_to_snapshot())
+
+    def _rollback_to_snapshot(self, snapshot_id):
+        snapshot = self.snapshot_manager().get_snapshot_by_id(snapshot_id)
         if snapshot is not None:
             self.rollback_helper().clean_larger_than(snapshot)
             return
@@ -263,36 +253,14 @@ class FileStoreTable(Table):
         tag_mgr = self.tag_manager()
         for tag_name in tag_mgr.list_tags():
             tag = tag_mgr.get(tag_name)
-            if tag is not None:
-                tag_snapshot = tag.trim_to_snapshot()
-                if tag_snapshot.id == snapshot_id:
-                    self.rollback_to(tag_name)
-                    return
+            if tag is not None and tag.id == snapshot_id:
+                self._rollback_to_tagged_snapshot(tag.trim_to_snapshot())
+                return
 
         raise ValueError(
             "Rollback snapshot '{}' doesn't exist.".format(snapshot_id))
 
-    def _rollback_to_tag(self, tag_name):
-        """Rollback to a tag by name.
-
-        First tries catalog-based rollback. If not available, falls back to
-        local file cleanup and recreates the snapshot file if needed.
-
-        Args:
-            tag_name: The tag name to rollback to.
-
-        Raises:
-            ValueError: If the tag doesn't exist.
-        """
-        from pypaimon.table.instant import Instant
-
-        table_rollback = self.catalog_environment.catalog_table_rollback()
-        if table_rollback is not None:
-            table_rollback.rollback_to(Instant.tag(tag_name))
-            return
-
-        tag_mgr = self.tag_manager()
-        tagged_snapshot = tag_mgr.get_or_throw(tag_name).trim_to_snapshot()
+    def _rollback_to_tagged_snapshot(self, tagged_snapshot):
         helper = self.rollback_helper()
         helper.clean_larger_than(tagged_snapshot)
         helper.create_snapshot_file_if_needed(tagged_snapshot)
@@ -301,7 +269,7 @@ class FileStoreTable(Table):
         """Create a RollbackHelper instance for this table."""
         from pypaimon.table.rollback_helper import RollbackHelper
         return RollbackHelper(
-            self.snapshot_manager(), self.tag_manager(), self.file_io)
+            self.snapshot_manager(), self.changelog_manager(), self.tag_manager(), self.file_io)
 
     def rollback_to_timestamp(self, timestamp_millis: int) -> None:
         """Rollback table to the latest snapshot with commit time <= the given timestamp.
@@ -392,7 +360,7 @@ class FileStoreTable(Table):
             external_path_strategy=self.options.data_file_external_paths_strategy(),
             external_path_weights=self.options.data_file_external_paths_weights(),
             index_file_in_data_file_dir=self.options.index_file_in_data_file_dir(),
-            global_index_external_path=self.options.global_index_external_path(),
+            global_index_external_paths=self.options.global_index_external_paths(),
         )
 
     def new_snapshot_commit(self):
@@ -456,7 +424,7 @@ class FileStoreTable(Table):
 
     def create_global_index(self, index_column, index_type: str = "btree",
                             partition_filter=None, partitions=None,
-                            options: Optional[dict] = None, *, execution="local",
+                            options: Optional[dict] = None, *, extra_fields=None, execution="local",
                             concurrency=None, ray_remote_args=None) -> int:
         from pypaimon.globalindex.create_global_index import \
             create_global_index
@@ -467,6 +435,7 @@ class FileStoreTable(Table):
             partition_filter=partition_filter,
             partitions=partitions,
             options=options,
+            extra_fields=extra_fields,
             execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args,
         )
 
@@ -484,7 +453,46 @@ class FileStoreTable(Table):
         )
 
     def copy(self, options: dict) -> 'FileStoreTable':
-        return self._copy(options, resolve_time_travel=True)
+        table = self._copy(options, resolve_time_travel=True)
+        if table.identifier == self.identifier:
+            return table
+
+        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+        if any(key in table.table_schema.options for key in SCAN_KEYS):
+            return table
+
+        env = table.catalog_environment
+        if env.rest_table_response is not None:
+            from pypaimon.api.api_response import ErrorResponse
+            from pypaimon.catalog.catalog_exception import TableNotExistException
+
+            loader = env.catalog_loader
+            if loader is None:
+                from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
+                loader = RESTCatalogLoader(env.catalog_context())
+            try:
+                schema = loader.load().load_table_metadata(table.identifier).schema
+            except TableNotExistException as exc:
+                if getattr(exc.__cause__, 'resource_type', None) != ErrorResponse.RESOURCE_TYPE_BRANCH:
+                    raise
+                # The copy can carry a branch identifier before that branch exists.
+                return table
+            location = schema.options.get(CoreOptions.PATH.key())
+            if location != table.table_path:
+                from pypaimon.common.file_io import _is_local_path
+                from pypaimon.filesystem.local_file_io import LocalFileIO
+
+                if not (location and _is_local_path(location) and _is_local_path(table.table_path)
+                        and LocalFileIO._to_file(location) == LocalFileIO._to_file(table.table_path)):
+                    raise ValueError("REST resolved a different table location. Reopen the table.")
+        else:
+            schema = table.schema_manager.latest()
+            if schema is None:
+                return table
+
+        # Refresh the schema while retaining the copy's FileIO and catalog binding.
+        target = FileStoreTable(table.file_io, table.identifier, table.table_path, schema, env)
+        return target._copy(table._applied_dynamic_options, resolve_time_travel=True)
 
     def copy_without_time_travel(self, options: dict) -> 'FileStoreTable':
         """Copy this table while preserving its already resolved schema."""
@@ -493,10 +501,7 @@ class FileStoreTable(Table):
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
-            CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
-            CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
-        ]
+        selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS
         options = {key: None for key in selectors if key in self.table_schema.options}
         options[CoreOptions.SCAN_MODE.key()] = "from-snapshot" if snapshot is not None else "default"
         if snapshot is not None:
@@ -522,6 +527,13 @@ class FileStoreTable(Table):
             raise ValueError('Cannot change immutable option ' + directory_key)
         if CoreOptions.BUCKET.key() in options and int(options.get(CoreOptions.BUCKET.key())) != self.options.bucket():
             raise ValueError("Cannot change bucket number")
+        # Every reader and writer must agree on it, otherwise -D records written by one job make
+        # the merge of the others fail. Mirrors Java AbstractFileStoreTable#checkImmutability.
+        remove_key = "partial-update.remove-record-on-delete"
+        if remove_key in options and _parse_boolean(options[remove_key]) != _parse_boolean(
+                self.table_schema.options.get(remove_key)):
+            raise ValueError(
+                f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
         new_options = CoreOptions.copy(self.options).options.to_map()
         for k, v in options.items():
             if v is None:
@@ -661,3 +673,8 @@ class FileStoreTable(Table):
             raise ValueError("No valid external paths found after filtering")
 
         return paths
+
+
+def _parse_boolean(value) -> bool:
+    # Same as Java Boolean.parseBoolean, unset means false.
+    return value is not None and str(value).lower() == "true"

@@ -18,8 +18,8 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.CoreOptions
-import org.apache.paimon.globalindex.GlobalIndexResult
+import org.apache.paimon.{CoreOptions, Snapshot}
+import org.apache.paimon.globalindex.{DataEvolutionBatchScan, GlobalIndexResult, GlobalIndexResultSerializer, ScoredGlobalIndexResult}
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder, VectorSearch}
 import org.apache.paimon.spark.PostponeMergeOnRead.MergePlan
@@ -28,7 +28,8 @@ import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, Paim
 import org.apache.paimon.spark.sources.PaimonMicroBatchStream
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.{DataTable, FileStoreTable, InnerTable}
-import org.apache.paimon.table.source.{InnerTableScan, Split}
+import org.apache.paimon.table.source.{AbstractBatchTableScan, FullTextSearchBuilder, InnerTableScan, Split, VectorRangeRead, VectorSearchBuilder}
+import org.apache.paimon.utils.InstantiationUtil
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.SQLConfHelper
@@ -38,6 +39,8 @@ import org.apache.spark.sql.connector.read.{Batch, Statistics}
 import org.apache.spark.sql.connector.read.streaming.MicroBatchStream
 import org.apache.spark.sql.execution.SQLExecution
 
+import java.util.{Collections, OptionalLong}
+
 import scala.collection.JavaConverters._
 
 abstract class PaimonBaseScan(table: InnerTable)
@@ -45,15 +48,17 @@ abstract class PaimonBaseScan(table: InnerTable)
   with PaimonSupportsRuntimeFiltering
   with SQLConfHelper {
 
+  import PaimonBaseScan._
+
   private[spark] lazy val paimonMetricsRegistry: SparkMetricRegistry = SparkMetricRegistry()
 
   @transient private lazy val postponeMergeOnRead = new PostponeMergeOnRead(this)
 
   protected def getInputSplits: Array[Split] = {
-    val scan = readBuilder
-      .newScan()
-      .withGlobalIndexResult(evalGlobalIndexSearch())
-      .asInstanceOf[InnerTableScan]
+    val baseScan = readBuilder.newScan().asInstanceOf[InnerTableScan]
+    val scan = evalGlobalIndexSearch()
+      .map(search => withSearchResult(baseScan, search.result, search.snapshot))
+      .getOrElse(baseScan)
       .withMetricRegistry(paimonMetricsRegistry)
 
     val plan = scan.plan()
@@ -71,38 +76,29 @@ abstract class PaimonBaseScan(table: InnerTable)
     }
   }
 
-  private def evalGlobalIndexSearch(): GlobalIndexResult = {
+  private def evalGlobalIndexSearch(): Option[SearchResult] = {
     val globalSearchCount =
       Seq(pushedVectorSearch, pushedHybridSearch, pushedFullTextSearch).count(_.isDefined)
     if (globalSearchCount > 1) {
       throw new UnsupportedOperationException(
         "Cannot push down vector search, hybrid search and full-text search simultaneously.")
     }
-    if (pushedVectorSearch.isDefined) {
-      return evalVectorSearch()
+    if (globalSearchCount > 0) {
+      requireSingleSnapshotForIndexSearch(CoreOptions.fromMap(table.options()))
     }
-    if (pushedHybridSearch.isDefined) {
-      return evalHybridSearch()
-    }
-    if (pushedFullTextSearch.isDefined) {
-      return evalFullTextSearch()
-    }
-    null
+    pushedVectorSearch
+      .map(
+        search =>
+          evalVectorSearchWithSnapshot(table, search, pushedPartitionFilters, pushedDataFilters))
+      .orElse(pushedHybridSearch.map(_ => evalHybridSearch()))
+      .orElse(pushedFullTextSearch.map(_ => evalFullTextSearch()))
   }
 
   override def filterAttributes(): Array[NamedReference] = {
     if (postponeMergeOnRead.enabled) Array.empty else super.filterAttributes()
   }
 
-  private def evalVectorSearch(): GlobalIndexResult = {
-    PaimonBaseScan.evalVectorSearch(
-      table,
-      pushedVectorSearch.get,
-      pushedPartitionFilters,
-      pushedDataFilters)
-  }
-
-  private def evalHybridSearch(): GlobalIndexResult = {
+  private def evalHybridSearch(): SearchResult = {
     val hybridSearch = pushedHybridSearch.get
     val hybridSearchBuilder =
       if (CoreOptions.fromMap(table.options).vectorSearchDistributeEnabled()) {
@@ -120,10 +116,22 @@ abstract class PaimonBaseScan(table: InnerTable)
     if (pushedDataFilters.nonEmpty) {
       builder.withFilter(PredicateBuilder.and(pushedDataFilters.asJava))
     }
-    builder.executeLocal()
+    val routeResults = builder.routeBuilders().asScala.map {
+      route =>
+        val search =
+          if (route.route().isVector()) {
+            readVectorSearch(route.vectorSearchBuilder())
+          } else {
+            readFullTextSearch(route.fullTextSearchBuilder())
+          }
+        (builder.toRouteResult(route, search.result), search.snapshot)
+    }
+    val snapshots = routeResults.flatMap { case (_, snapshot) => Option(snapshot) }
+    require(snapshots.map(_.id()).distinct.size <= 1, "Hybrid search routes must use one snapshot.")
+    SearchResult(builder.rank(routeResults.map(_._1).asJava), snapshots.headOption.orNull)
   }
 
-  private def evalFullTextSearch(): GlobalIndexResult = {
+  private def evalFullTextSearch(): SearchResult = {
     val fullTextSearch = pushedFullTextSearch.get
     val ftBuilder = table
       .newFullTextSearchBuilder()
@@ -135,7 +143,7 @@ abstract class PaimonBaseScan(table: InnerTable)
     if (pushedDataFilters.nonEmpty) {
       ftBuilder.withFilter(PredicateBuilder.and(pushedDataFilters.asJava))
     }
-    ftBuilder.newFullTextRead().read(ftBuilder.newFullTextScan().scan())
+    readFullTextSearch(ftBuilder)
   }
 
   override def toBatch: Batch = {
@@ -162,10 +170,57 @@ abstract class PaimonBaseScan(table: InnerTable)
         planPostponeMerge()
           .map(_.corePlan.splits().asScala.toArray)
           .getOrElse(Array.empty[Split])
-      PaimonStatistics(splits, readTableRowType, table.rowType(), table.statistics())
-    } else {
-      super.estimateStatistics
+      val (tableStats, statsMatchSnapshot) = tableStatisticsWithFreshness(splits)
+      return PaimonStatistics(
+        splits,
+        readTableRowType,
+        table.rowType(),
+        tableStats,
+        statsMatchSnapshot = statsMatchSnapshot)
     }
+    if (!canEstimateFromSnapshot) {
+      return super.estimateStatistics
+    }
+    snapshotStatistics.getOrElse(super.estimateStatistics)
+  }
+
+  @transient private lazy val snapshotStatistics: Option[PaimonStatistics] = table match {
+    case fileStore: FileStoreTable =>
+      fileStore.newScan() match {
+        case scan: AbstractBatchTableScan =>
+          Option(scan.prepareSnapshot()).filter(_.totalRecordCount() > 0).map {
+            snapshot =>
+              val tableStats = fileStore.statistics(snapshot)
+              PaimonStatistics(
+                Array.empty[Split],
+                SparkTypeUtils.toPaimonRowType(readSchema()),
+                fileStore.rowType(),
+                tableStats,
+                OptionalLong.of(snapshot.totalRecordCount()),
+                statsMatchSnapshot = tableStats.isPresent &&
+                  PaimonStatistics.matchesSnapshot(fileStore, snapshot, tableStats.get)
+              )
+          }
+        case _ => None
+      }
+    case _ => None
+  }
+
+  private def canEstimateFromSnapshot: Boolean = {
+    // Split planning applies query authorization before returning statistics.
+    if (
+      coreOptions.queryAuthEnabled() || coreOptions.scanBucket() != null ||
+      !OptionUtils.readAllowFullScan()
+    ) {
+      return false
+    }
+    Seq(
+      pushedPartitionFilters,
+      pushedBucketFilters,
+      pushedDataFilters,
+      pushedRuntimePartitionFilters).forall(_.isEmpty) &&
+    Seq(pushedLimit, pushedTopN, pushedVectorSearch, pushedHybridSearch, pushedFullTextSearch)
+      .forall(_.isEmpty)
   }
 
   final private[spark] def planPostponeMerge(): Option[MergePlan] = {
@@ -186,9 +241,11 @@ abstract class PaimonBaseScan(table: InnerTable)
     paimonMetricsRegistry.buildSparkScanMetrics()
   }
 
-  final protected def ensureNoFullScan(): Unit = ensureNoFullScan(0L)
+  final protected def ensureNoFullScan(): Unit = ensureNoFullScan(0L, inputSplits.nonEmpty)
 
-  final private[spark] def ensureNoFullScan(externallyReadFiles: Long): Unit = {
+  final private[spark] def ensureNoFullScan(
+      externallyReadFiles: Long,
+      hasDataSplits: => Boolean = true): Unit = {
     if (OptionUtils.readAllowFullScan()) {
       return
     }
@@ -198,7 +255,7 @@ abstract class PaimonBaseScan(table: InnerTable)
         val skippedFiles = paimonMetricsRegistry.buildSparkScanMetrics().collectFirst {
           case m: PaimonSkippedTableFilesTaskMetric => m.value
         }
-        if (skippedFiles.exists(_ <= externallyReadFiles)) {
+        if (skippedFiles.exists(_ <= externallyReadFiles) && hasDataSplits) {
           throw new RuntimeException("Full scan is not supported.")
         }
       case _ =>
@@ -208,19 +265,62 @@ abstract class PaimonBaseScan(table: InnerTable)
 
 object PaimonBaseScan {
 
+  private case class SearchResult(result: GlobalIndexResult, snapshot: Snapshot)
+
+  private[spark] def withSearchResult(
+      scan: InnerTableScan,
+      result: GlobalIndexResult,
+      snapshot: Snapshot): InnerTableScan = scan match {
+    case dataEvolution: DataEvolutionBatchScan =>
+      dataEvolution.withGlobalIndexResult(result, snapshot)
+    case _ => scan.withGlobalIndexResult(result)
+  }
+
+  private[spark] def requireSingleSnapshotForIndexSearch(options: CoreOptions): Unit = {
+    require(
+      !options
+        .dataEvolutionEnabled() || options.startupMode() != CoreOptions.StartupMode.INCREMENTAL,
+      "Spark index search requires a single snapshot for Data Evolution tables."
+    )
+  }
+
+  /**
+   * Distance-range searches scan every partition the filters admit, and their projections may be
+   * served without a regular table scan. Check the full-scan setting up front so that every entry
+   * point and projection obeys it.
+   */
+  private[spark] def requireFullScanForDistanceRange(table: InnerTable, entry: String): Unit = {
+    require(
+      table.partitionKeys().isEmpty || OptionUtils.readAllowFullScan(),
+      s"$entry on partitioned tables requires spark.paimon.read.allow.fullScan=true.")
+  }
+
   private[spark] def evalVectorSearch(
       table: InnerTable,
       vectorSearch: VectorSearch,
       pushedPartitionFilters: Seq[PartitionPredicate],
       pushedDataFilters: Seq[Predicate]): GlobalIndexResult = {
+    requireSingleSnapshotForIndexSearch(CoreOptions.fromMap(table.options()))
+    evalVectorSearchWithSnapshot(
+      table,
+      vectorSearch,
+      pushedPartitionFilters,
+      pushedDataFilters).result
+  }
+
+  private def evalVectorSearchWithSnapshot(
+      table: InnerTable,
+      vectorSearch: VectorSearch,
+      pushedPartitionFilters: Seq[PartitionPredicate],
+      pushedDataFilters: Seq[Predicate]): SearchResult = {
+    val distributed = CoreOptions.fromMap(table.options).vectorSearchDistributeEnabled()
     val vectorSearchBuilder =
-      if (CoreOptions.fromMap(table.options).vectorSearchDistributeEnabled()) {
+      if (distributed) {
         new SparkVectorSearchBuilderImpl(table)
       } else {
         table.newVectorSearchBuilder()
       }
     val vectorBuilder = vectorSearchBuilder
-      .withVector(vectorSearch.vector())
       .withVectorColumn(vectorSearch.fieldName())
       .withLimit(vectorSearch.limit())
       .withOptions(vectorSearch.options())
@@ -230,6 +330,69 @@ object PaimonBaseScan {
     if (pushedDataFilters.nonEmpty) {
       vectorBuilder.withFilter(PredicateBuilder.and(pushedDataFilters.asJava))
     }
-    vectorBuilder.newVectorRead().read(vectorBuilder.newVectorScan().scan())
+    if (vectorSearch.distanceRange() != null) {
+      requireFullScanForDistanceRange(table, "vector_search with distance bounds")
+      val rangeRead = vectorBuilder.newVectorRangeRead(vectorSearch.distanceRange())
+      val query = vectorSearch.vector()
+      return if (distributed) {
+        searchRangeTopKInSpark(rangeRead, query, vectorSearch.limit())
+      } else {
+        val topK = rangeRead.searchTopK(Array(query))
+        SearchResult(topK.results().get(0), topK.snapshot())
+      }
+    }
+    val matrix = vectorSearch.multiVector()
+    if (matrix == null) {
+      vectorBuilder.withVector(vectorSearch.vector())
+    } else {
+      vectorBuilder.withMultiVector(matrix)
+    }
+    readVectorSearch(vectorBuilder)
+  }
+
+  /**
+   * Searches each planned range task in its own Spark task and merges the per-task top-k on the
+   * driver. The plan assigns each row ID to exactly one task, so the merged result equals a local
+   * search, including the higher-score-first and smaller-row-ID tie-breaking order.
+   */
+  private def searchRangeTopKInSpark(
+      rangeRead: VectorRangeRead,
+      query: Array[Float],
+      limit: Int): SearchResult = {
+    val tasks = rangeRead.plan()
+    if (tasks.size() <= 1) {
+      val topK = rangeRead.searchTopK(tasks, Array(query))
+      return SearchResult(topK.results().get(0), topK.snapshot())
+    }
+    // Tasks use Java serialization even when the RDD uses Kryo.
+    val encodedTasks = tasks.asScala.map(task => InstantiationUtil.serializeObject(task)).toVector
+    val remoteResults = SparkSession.active.sparkContext
+      .parallelize(encodedTasks, encodedTasks.size)
+      .map {
+        bytes =>
+          val task = InstantiationUtil.deserializeObject[VectorRangeRead.Task](
+            bytes,
+            Thread.currentThread().getContextClassLoader)
+          val result =
+            rangeRead.searchTopK(Collections.singletonList(task), Array(query)).results().get(0)
+          if (result.results().isEmpty) null
+          else new GlobalIndexResultSerializer().serialize(result)
+      }
+      .collect()
+    val serializer = new GlobalIndexResultSerializer()
+    val results = remoteResults.filter(_ != null).map(bytes => serializer.deserialize(bytes)).toSeq
+    SearchResult(ScoredGlobalIndexResult.merge(results.asJava).topK(limit), tasks.get(0).snapshot())
+  }
+
+  private def readVectorSearch(builder: VectorSearchBuilder): SearchResult = {
+    val reader = builder.newVectorRead()
+    val plan = builder.newVectorScan().scan()
+    SearchResult(reader.read(plan), plan.snapshot())
+  }
+
+  private def readFullTextSearch(builder: FullTextSearchBuilder): SearchResult = {
+    val reader = builder.newFullTextRead()
+    val plan = builder.newFullTextScan().scan()
+    SearchResult(reader.read(plan), plan.snapshot())
   }
 }

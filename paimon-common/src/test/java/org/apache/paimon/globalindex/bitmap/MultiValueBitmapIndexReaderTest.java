@@ -20,10 +20,12 @@ package org.apache.paimon.globalindex.bitmap;
 
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -31,17 +33,20 @@ import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
+import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
+import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.InstantiationUtil;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -49,6 +54,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -80,18 +86,271 @@ class MultiValueBitmapIndexReaderTest {
         fileWriter =
                 new GlobalIndexFileWriter() {
                     @Override
-                    public String newFileName(String prefix) {
-                        return prefix + "-" + UUID.randomUUID() + ".index";
+                    public String newFilePath(String prefix) {
+                        return new Path(basePath, prefix + "-" + UUID.randomUUID() + ".index")
+                                .toString();
                     }
 
                     @Override
-                    public PositionOutputStream newOutputStream(String fileName)
+                    public PositionOutputStream newOutputStream(String filePath)
                             throws IOException {
-                        return fileIO.newOutputStream(new Path(basePath, fileName), true);
+                        return fileIO.newOutputStream(new Path(filePath), true);
                     }
                 };
         fileReader = meta -> fileIO.newInputStream(meta.filePath());
         globalIndexer = new MultiValueGlobalIndexer(dataField, new Options());
+    }
+
+    @Test
+    void rowExtractorPreservesFieldPositionsAfterSerialization() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataField(20, "unused", DataTypes.INT()),
+                        new DataField(5, "id", DataTypes.INT()),
+                        new DataField(42, "name", DataTypes.STRING()));
+        GlobalIndexKeyExtractor extractor =
+                new MultiValueGlobalIndexer(
+                                new DataField(1, "tags", DataTypes.ARRAY(rowType)),
+                                new Options(
+                                        Collections.singletonMap(
+                                                "fields.tags.index-options",
+                                                "{\"fields\":\"name,id\"}")))
+                        .keyExtractor();
+        GenericArray values =
+                new GenericArray(
+                        new Object[] {
+                            null,
+                            GenericRow.of(99, 7, str("kitchen")),
+                            GenericRow.of(88, null, str("room"))
+                        });
+        List<Object> expected =
+                Arrays.asList(
+                        MultiValueGlobalIndexer.fieldKey(
+                                42, KeySerializer.create(DataTypes.STRING()), str("kitchen")),
+                        MultiValueGlobalIndexer.fieldKey(
+                                5, KeySerializer.create(DataTypes.INT()), 7),
+                        MultiValueGlobalIndexer.fieldKey(
+                                42, KeySerializer.create(DataTypes.STRING()), str("room")));
+        GlobalIndexKeyExtractor coldCopy = InstantiationUtil.clone(extractor);
+        for (GlobalIndexKeyExtractor candidate : Arrays.asList(extractor, coldCopy)) {
+            for (int i = 0; i < 2; i++) {
+                List<Object> keys = new ArrayList<>();
+                candidate.extract(values, keys::add);
+                assertThat(keys).hasSize(expected.size());
+                for (int j = 0; j < keys.size(); j++) {
+                    assertThat((byte[]) keys.get(j)).isEqualTo((byte[]) expected.get(j));
+                }
+            }
+        }
+        List<Object> restoredKeys = new ArrayList<>();
+        InstantiationUtil.clone(extractor).extract(values, restoredKeys::add);
+        assertThat(restoredKeys).hasSize(expected.size());
+        for (int i = 0; i < restoredKeys.size(); i++) {
+            assertThat((byte[]) restoredKeys.get(i)).isEqualTo((byte[]) expected.get(i));
+        }
+    }
+
+    @Test
+    void testRowFieldsRequireColumnIndexOptions() throws Exception {
+        DataField field =
+                new DataField(
+                        1,
+                        "tags",
+                        DataTypes.ARRAY(
+                                RowType.of(
+                                        new DataField(10, "id", DataTypes.INT()),
+                                        new DataField(11, "other", DataTypes.INT()))));
+        List<DataField> indexFields = Collections.singletonList(field);
+        Options options = new Options();
+        options.setString("fields.tags.pk-multivalue.index.options", "{\"fields\":\"id\"}");
+        assertThatThrownBy(() -> GlobalIndexer.create("multivalue", indexFields, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.tags.index-options must select fields");
+
+        options.setString("multivalue-index.fields", "id");
+        options.setString("fields.tags.index-options", "{\"fields\":\"other\"}");
+        SortedGlobalIndexer indexer =
+                (SortedGlobalIndexer) GlobalIndexer.create("multivalue", indexFields, options);
+        List<Object> keys = new ArrayList<>();
+        indexer.keyExtractor()
+                .extract(new GenericArray(new Object[] {GenericRow.of(7, 9)}), keys::add);
+        assertThat(keys).hasSize(1);
+        assertThat((byte[]) keys.get(0))
+                .isEqualTo(
+                        MultiValueGlobalIndexer.fieldKey(
+                                11, KeySerializer.create(DataTypes.INT()), 9));
+        assertThat(options.get("multivalue-index.fields")).isEqualTo("id");
+    }
+
+    @Test
+    void testSelectedRowFieldsAreRecordedInMetadata() throws Exception {
+        DataField field =
+                new DataField(
+                        1,
+                        "tags",
+                        DataTypes.ARRAY(
+                                RowType.of(
+                                        new DataField(10, "id", DataTypes.INT()),
+                                        new DataField(11, "other", DataTypes.INT()),
+                                        new DataField(
+                                                12, "nested", DataTypes.ARRAY(DataTypes.INT())))));
+        for (String invalid : new String[] {"", "missing", "id,id", "id,"}) {
+            assertThatThrownBy(
+                            () ->
+                                    new MultiValueGlobalIndexer(
+                                            field,
+                                            new Options(
+                                                    Collections.singletonMap(
+                                                            "fields.tags.index-options",
+                                                            "{\"fields\":\"" + invalid + "\"}"))))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        MultiValueGlobalIndexer indexer =
+                new MultiValueGlobalIndexer(
+                        field,
+                        new Options(
+                                Collections.singletonMap(
+                                        "fields.tags.index-options", "{\"fields\":\"id\"}")));
+        GlobalIndexKeyExtractor extractor = indexer.keyExtractor();
+        assertThat(extractor.keyType()).isEqualTo(DataTypes.BYTES());
+        List<Object> keys = new ArrayList<>();
+        extractor.extract(
+                new GenericArray(
+                        new Object[] {
+                            null,
+                            GenericRow.of(1, 99, null),
+                            GenericRow.of(2, 99, new GenericArray(new int[] {3}))
+                        }),
+                keys::add);
+        assertThat(keys).hasSize(2);
+        KeySerializer serializer = new MultiValueGlobalIndexer.BinarySerializer();
+        keys.sort((a, b) -> serializer.createComparator().compare((byte[]) a, (byte[]) b));
+        GlobalIndexSingleColumnWriter writer = indexer.createWriter(fileWriter);
+        for (Object key : keys) {
+            writer.write(key, 0);
+        }
+        ResultEntry entry = writer.finish(2).get(0);
+        MultiValueIndexFileMeta meta = MultiValueIndexFileMeta.deserialize(entry.meta());
+        assertThat(meta.indexedChildFieldIds()).containsExactly(10);
+        assertThat(SortedIndexFileMeta.deserialize(meta.bounds()).firstKey())
+                .isEqualTo((byte[]) keys.get(0));
+        Path path = new Path(entry.filePath());
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(path, fileIO.getFileSize(path), entry.meta());
+        assertThatThrownBy(
+                        () ->
+                                indexer.createReader(
+                                        fileReader,
+                                        Collections.singletonList(file),
+                                        2,
+                                        null,
+                                        newDirectExecutorService()))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("ARRAY<ROW>");
+        try (GlobalIndexReader reader =
+                new LazyFilteredBitmapReader(
+                        fileReader,
+                        Collections.singletonList(
+                                new GlobalIndexIOMeta(
+                                        path, fileIO.getFileSize(path), meta.bounds())),
+                        serializer,
+                        0,
+                        2,
+                        newDirectExecutorService(),
+                        null)) {
+            FieldRef normalized = new FieldRef(0, "key", DataTypes.BYTES());
+            assertRows(reader.visitEqual(normalized, keys.get(0)).join(), 0L);
+            assertRows(reader.visitEqual(normalized, keys.get(1)).join(), 0L);
+        }
+        ResultEntry empty = indexer.createWriter(fileWriter).finish(2).get(0);
+        assertThat(empty.rowCount()).isEqualTo(2);
+        assertThat(MultiValueIndexFileMeta.deserialize(empty.meta()).indexedChildFieldIds())
+                .containsExactly(10);
+    }
+
+    @Test
+    void testBinaryChildKeys() throws Exception {
+        KeySerializer serializer = new MultiValueGlobalIndexer.BinarySerializer();
+        byte[][] keys = {{}, {1}, {1, 0}, {127}, {(byte) 128}, {(byte) 255}};
+        for (int i = 0; i < keys.length; i++) {
+            byte[] bytes = serializer.serialize(keys[i]);
+            assertThat((byte[]) serializer.deserialize(MemorySlice.wrap(bytes))).isEqualTo(keys[i]);
+            if (i > 0) {
+                assertThat(serializer.createComparator().compare(keys[i - 1], keys[i]))
+                        .isNegative();
+            }
+        }
+        for (DataType type : Arrays.asList(DataTypes.BINARY(1), DataTypes.BYTES())) {
+            assertThatThrownBy(() -> KeySerializer.create(type))
+                    .isInstanceOf(UnsupportedOperationException.class);
+        }
+        DataField tags =
+                new DataField(
+                        1,
+                        "tags",
+                        DataTypes.ARRAY(
+                                RowType.of(
+                                        new DataField(8, "fixed", DataTypes.BINARY(1)),
+                                        new DataField(3, "variable", DataTypes.BYTES()))));
+        Options options = new Options();
+        options.setString("fields.tags.index-options", "{\"fields\":\"fixed,variable\"}");
+        MultiValueGlobalIndexer indexer = new MultiValueGlobalIndexer(tags, options);
+        List<Object> extracted = new ArrayList<>();
+        indexer.keyExtractor()
+                .extract(
+                        new GenericArray(new Object[] {GenericRow.of(keys[4], keys[0])}),
+                        extracted::add);
+        assertThat((byte[]) extracted.get(0)).containsExactly(0, 0, 0, 8, -128);
+        assertThat((byte[]) extracted.get(1)).containsExactly(0, 0, 0, 3);
+        ResultEntry entry = indexer.createWriter(fileWriter).finish(1).get(0);
+        assertThat(MultiValueIndexFileMeta.deserialize(entry.meta()).indexedChildFieldIds())
+                .containsExactly(3, 8);
+    }
+
+    @Test
+    void testInvalidRowMetadata() {
+        assertThatThrownBy(() -> MultiValueIndexFileMeta.deserialize(null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Truncated multivalue metadata");
+        byte[] bounds = new SortedIndexFileMeta(null, null, false).serialize();
+        byte[] data = new MultiValueIndexFileMeta(new int[] {10, 12}, bounds).serialize();
+        for (int length = 0; length <= data.length - bounds.length; length++) {
+            byte[] truncated = Arrays.copyOf(data, length);
+            assertThatThrownBy(() -> MultiValueIndexFileMeta.deserialize(truncated))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        data[0]++;
+        assertThatThrownBy(() -> MultiValueIndexFileMeta.deserialize(data))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testCatalogCacheReusesDictionaryAndBitmap() throws Exception {
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter) globalIndexer.createWriter(fileWriter);
+        writer.write(str("A"), 0);
+        writer.write(str("B"), 1);
+        ResultEntry result = writer.finish(2).get(0);
+        Path path = new Path(result.filePath());
+        GlobalIndexIOMeta meta =
+                new GlobalIndexIOMeta(path, fileIO.getFileSize(path), result.meta());
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
+        for (int scan = 0; scan < 2; scan++) {
+            try (GlobalIndexReader reader =
+                    globalIndexer.createReader(
+                            fileReader,
+                            Collections.singletonList(meta),
+                            2,
+                            null,
+                            newDirectExecutorService(),
+                            cache)) {
+                assertRows(reader.visitArrayContains(fieldRef, str("A")).join(), 0L);
+            }
+            fileReader =
+                    ignored -> {
+                        throw new AssertionError("Reopened cached index");
+                    };
+        }
     }
 
     @Test
@@ -106,7 +365,7 @@ class MultiValueBitmapIndexReaderTest {
 
         ResultEntry result = writer.finish(5).get(0);
         assertThat(result.rowCount()).isEqualTo(5);
-        Path path = new Path(basePath, result.fileName());
+        Path path = new Path(result.filePath());
         GlobalIndexIOMeta meta =
                 new GlobalIndexIOMeta(path, fileIO.getFileSize(path), result.meta());
         assertThat(result.meta())
@@ -126,27 +385,23 @@ class MultiValueBitmapIndexReaderTest {
             assertRows(
                     reader.visitArraysOverlap(
                                     fieldRef,
-                                    java.util.Arrays.asList(
-                                            str("missing"), null, str("B"), str("B")))
+                                    Arrays.asList(str("missing"), null, str("B"), str("B")))
                             .join(),
                     0L,
                     3L);
             assertRows(
-                    reader.visitArraysOverlap(
-                                    fieldRef, java.util.Arrays.asList(str("missing"), null))
+                    reader.visitArraysOverlap(fieldRef, Arrays.asList(str("missing"), null))
                             .join());
             assertRows(
                     reader.visitArrayContainsAll(
-                                    fieldRef, java.util.Arrays.asList(str("A"), str("B"), str("A")))
+                                    fieldRef, Arrays.asList(str("A"), str("B"), str("A")))
                             .join(),
                     0L);
             assertRows(
-                    reader.visitArrayContainsAll(
-                                    fieldRef, java.util.Arrays.asList(str("A"), str("C")))
+                    reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("A"), str("C")))
                             .join());
             assertRows(
-                    reader.visitArrayContainsAll(fieldRef, java.util.Arrays.asList(str("A"), null))
-                            .join());
+                    reader.visitArrayContainsAll(fieldRef, Arrays.asList(str("A"), null)).join());
             assertThat(reader.visitArrayContainsAll(fieldRef, Collections.emptyList()).join())
                     .isEmpty();
             assertThat(reader.visitIsNull(fieldRef).join()).isEmpty();
@@ -164,7 +419,7 @@ class MultiValueBitmapIndexReaderTest {
 
         ResultEntry result = writer.finish(3).get(0);
         assertThat(result.rowCount()).isEqualTo(3);
-        Path path = new Path(basePath, result.fileName());
+        Path path = new Path(result.filePath());
         GlobalIndexIOMeta meta =
                 new GlobalIndexIOMeta(path, fileIO.getFileSize(path), result.meta());
         try (GlobalIndexReader reader =
@@ -191,7 +446,7 @@ class MultiValueBitmapIndexReaderTest {
         writer.write(1, 1);
 
         ResultEntry result = writer.finish(2).get(0);
-        Path path = new Path(basePath, result.fileName());
+        Path path = new Path(result.filePath());
         GlobalIndexIOMeta meta =
                 new GlobalIndexIOMeta(path, fileIO.getFileSize(path), result.meta());
         try (GlobalIndexReader reader =
@@ -236,8 +491,8 @@ class MultiValueBitmapIndexReaderTest {
                                                                         "value",
                                                                         DataTypes.INT())))),
                                         new Options()))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("not supported by global index");
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("must select fields for ARRAY<ROW>");
     }
 
     @Test

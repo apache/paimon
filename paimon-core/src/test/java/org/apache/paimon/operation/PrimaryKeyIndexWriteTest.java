@@ -35,6 +35,8 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -123,12 +125,15 @@ class PrimaryKeyIndexWriteTest {
         options.put(CoreOptions.GLOBAL_INDEX_BITMAP_INDEX_COLUMNS.key(), "comment,state");
         options.put("pk-vector.index.columns", "embedding");
         options.put("fields.embedding.pk-vector.index.type", "hnsw");
+        options.put(CoreOptions.GLOBAL_INDEX_FULL_TEXT_INDEX_COLUMNS.key(), "full_text");
+        options.put(CoreOptions.PK_INDEX_BUILD_PARALLELISM.key(), "2");
 
         List<DataField> fields =
                 new ArrayList<>(TestKeyValueGenerator.DEFAULT_ROW_TYPE.getFields());
         fields.add(new DataField(7, "score", DataTypes.BIGINT()));
         fields.add(new DataField(8, "state", DataTypes.INT()));
         fields.add(new DataField(9, "embedding", DataTypes.VECTOR(3, DataTypes.FLOAT())));
+        fields.add(new DataField(10, "full_text", DataTypes.STRING()));
         TestFileStore store = createStore(options, new RowType(fields));
         KeyValueFileStoreWrite write = (KeyValueFileStoreWrite) store.newWrite();
         write.withIOManager(ioManager);
@@ -138,11 +143,26 @@ class PrimaryKeyIndexWriteTest {
         AbstractFileStoreWrite.WriterContainer<KeyValue> container =
                 write.createWriterContainer(generator.getPartition(record), 1);
 
-        Object vectorMaintainer =
-                readField(container.primaryKeyIndexMaintainer, "vectorMaintainer");
-        assertThat(vectorMaintainer).isNotNull();
+        List<?> vectorMaintainers =
+                (List<?>) readField(container.primaryKeyIndexMaintainer, "vectorMaintainers");
+        assertThat(vectorMaintainers).hasSize(1);
+        Object vectorMaintainer = vectorMaintainers.get(0);
         assertThat((List<?>) readField(container.primaryKeyIndexMaintainer, "sortedMaintainers"))
                 .hasSize(4);
+
+        Object executor = readField(vectorMaintainer, "executor");
+        Object fullText = readField(container.primaryKeyIndexMaintainer, "fullTextMaintainer");
+        assertThat(readField(fullText, "executor")).isSameAs(executor);
+        for (Object sorted :
+                (List<?>) readField(container.primaryKeyIndexMaintainer, "sortedMaintainers")) {
+            assertThat(readField(sorted, "executor")).isSameAs(executor);
+        }
+        AbstractFileStoreWrite.WriterContainer<KeyValue> otherBucket =
+                write.createWriterContainer(generator.getPartition(record), 2);
+        Object otherVector =
+                ((List<?>) readField(otherBucket.primaryKeyIndexMaintainer, "vectorMaintainers"))
+                        .get(0);
+        assertThat(readField(otherVector, "executor")).isSameAs(executor);
 
         BitmapDeletionVector deletionVector = new BitmapDeletionVector();
         deletionVector.delete(1);
@@ -209,6 +229,72 @@ class PrimaryKeyIndexWriteTest {
 
         assertThat(compactContainer.primaryKeyIndexMaintainer).isNotNull();
         compactWrite.close();
+    }
+
+    @Test
+    void testWriteOnlySkipsPrimaryKeyIndexCoordinator() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "10");
+        options.put(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
+        options.put(CoreOptions.GLOBAL_INDEX_BTREE_INDEX_COLUMNS.key(), "itemId");
+        options.put(CoreOptions.GLOBAL_INDEX_BITMAP_INDEX_COLUMNS.key(), "comment");
+        options.put(CoreOptions.WRITE_ONLY.key(), "true");
+        TableSchema schema = createSchema(options, TestKeyValueGenerator.DEFAULT_ROW_TYPE);
+        TestKeyValueGenerator generator = new TestKeyValueGenerator();
+        KeyValue record = generator.next();
+
+        TestFileStore writeOnlyStore =
+                createStore(schema, TestKeyValueGenerator.DEFAULT_ROW_TYPE, 10);
+        KeyValueFileStoreWrite writeOnlyWrite = (KeyValueFileStoreWrite) writeOnlyStore.newWrite();
+        writeOnlyWrite.withIOManager(ioManager);
+        AbstractFileStoreWrite.WriterContainer<KeyValue> writeOnlyContainer =
+                writeOnlyWrite.createWriterContainer(generator.getPartition(record), 1);
+
+        assertThat(writeOnlyContainer.primaryKeyIndexMaintainer).isNull();
+        writeOnlyWrite.write(generator.getPartition(record), 1, record);
+        for (CommitMessage message : writeOnlyWrite.prepareCommit(true, 0)) {
+            CommitMessageImpl changes = (CommitMessageImpl) message;
+            assertThat(changes.newFilesIncrement().newIndexFiles()).isEmpty();
+            assertThat(changes.newFilesIncrement().deletedIndexFiles()).isEmpty();
+            assertThat(changes.compactIncrement().newIndexFiles()).isEmpty();
+            assertThat(changes.compactIncrement().deletedIndexFiles()).isEmpty();
+        }
+        writeOnlyWrite.close();
+
+        // Dedicated compaction disables write-only on the same schema and retains index
+        // maintenance.
+        Map<String, String> compactOptions = new HashMap<>(schema.options());
+        compactOptions.put(CoreOptions.WRITE_ONLY.key(), "false");
+        TableSchema compactSchema = schema.copy(compactOptions);
+        TestFileStore compactStore =
+                createStore(compactSchema, TestKeyValueGenerator.DEFAULT_ROW_TYPE, 10);
+        KeyValueFileStoreWrite compactWrite = (KeyValueFileStoreWrite) compactStore.newWrite();
+        compactWrite.withIOManager(ioManager);
+        AbstractFileStoreWrite.WriterContainer<KeyValue> compactContainer =
+                compactWrite.createWriterContainer(generator.getPartition(record), 1);
+
+        assertThat(compactContainer.primaryKeyIndexMaintainer).isNotNull();
+        compactWrite.close();
+    }
+
+    @Test
+    void testPostponeFixedBucketWriteSkipsPrimaryKeyIndexCoordinator() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), String.valueOf(BucketMode.POSTPONE_BUCKET));
+        options.put(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
+        options.put(CoreOptions.GLOBAL_INDEX_BTREE_INDEX_COLUMNS.key(), "itemId");
+        TableSchema schema = createSchema(options, TestKeyValueGenerator.DEFAULT_ROW_TYPE);
+        TestKeyValueGenerator generator = new TestKeyValueGenerator();
+        KeyValue record = generator.next();
+
+        TestFileStore store = createStore(schema, TestKeyValueGenerator.DEFAULT_ROW_TYPE, 1);
+        AbstractFileStoreWrite<KeyValue> fixedWrite = store.newPostponeFixedBucketWrite("user");
+        fixedWrite.withIOManager(ioManager);
+        AbstractFileStoreWrite.WriterContainer<KeyValue> container =
+                fixedWrite.createWriterContainer(generator.getPartition(record), 0);
+
+        assertThat(container.primaryKeyIndexMaintainer).isNull();
+        fixedWrite.close();
     }
 
     private TestFileStore createStore(Map<String, String> options) throws Exception {

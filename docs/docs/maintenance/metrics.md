@@ -28,6 +28,11 @@ Paimon has built a metrics system to measure the behaviours of reading and writi
 
 In Paimon's metrics system, metrics are updated and reported at table granularity.
 
+Table metrics include the `database` and `table` labels. The database name comes from the
+table's catalog identifier, or from its location for tables opened directly by path. If
+the database cannot be determined, `database` is `unknown`. Tables with the same name in
+different databases have separate metrics.
+
 There are three types of metrics provided in the Paimon metric system, `Gauge`, `Counter`, `Histogram`.
 - `Gauge`: Provides a value of any type at a point in time.
 - `Counter`: Used to count values by incrementing and decrementing.
@@ -41,13 +46,18 @@ Paimon has implemented bridging metrics to Flink's metrics system, which can be 
 
 Please join the `<scope>.<infix>.<metric_name>` to get the complete metric identifier when using Flink to access Paimon, `metric_name` can be got from [Metric List](./metrics#metrics-list).
 
-For example, the identifier of metric `lastPartitionsWritten` for table `word_count` in Flink job named `insert_word_count` is:
+For example, the identifier of metric `lastPartitionsWritten` for table `my_database.word_count` in Flink job named `insert_word_count` is:
 
-`localhost.taskmanager.localhost:60340-775a20.insert_word_count.Global Committer : word_count.0.paimon.table.word_count.commit.lastPartitionsWritten`.
+`localhost.taskmanager.localhost:60340-775a20.insert_word_count.Global Committer : word_count.0.paimon.database.my_database.table.word_count.commit.lastPartitionsWritten`.
 
 From Flink Web-UI, go to the committer operator's metrics, it's shown as:
 
-`0.Global_Committer___word_count.paimon.table.word_count.commit.lastPartitionsWritten`.
+`0.Global_Committer___word_count.paimon.database.my_database.table.word_count.commit.lastPartitionsWritten`.
+
+With Flink's Prometheus reporter, the database and table names are exported as labels.
+For example, a TaskManager commit metric is named
+`flink_taskmanager_job_task_operator_paimon_database_table_commit_lastCommitDuration`
+with labels including `database="my_database"` and `table="word_count"`.
 
 :::info
 
@@ -68,37 +78,37 @@ From Flink Web-UI, go to the committer operator's metrics, it's shown as:
         <tr>
             <td>Scan Metrics</td>
             <td>&lt;host&gt;.jobmanager.&lt;job_name&gt;</td>
-            <td>&lt;source_operator_name&gt;.coordinator. enumerator.paimon.table.&lt;table_name&gt;.scan</td>
+            <td>&lt;source_operator_name&gt;.coordinator. enumerator.paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.scan</td>
         </tr>
         <tr>
             <td>Lookup Metrics</td>
             <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;lookup_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.table.&lt;table_name&gt;.lookup</td>
+            <td>paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.lookup</td>
         </tr>
         <tr>
             <td>Commit Metrics</td>
             <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;committer_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.table.&lt;table_name&gt;.commit</td>
+            <td>paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.commit</td>
         </tr>
         <tr>
             <td>Write Metrics</td>
             <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.table.&lt;table_name&gt;.partition.&lt;partition_string&gt;.bucket.&lt;bucket_index&gt;.writer</td>
+            <td>paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.partition.&lt;partition_string&gt;.bucket.&lt;bucket_index&gt;.writer</td>
         </tr>
         <tr>
             <td>Write Buffer Metrics</td>
             <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.table.&lt;table_name&gt;.writeBuffer</td>
+            <td>paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.writerBuffer</td>
         </tr>
         <tr>
             <td>Blob Fetch Metrics</td>
             <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.table.&lt;table_name&gt;.blobFetch</td>
+            <td>paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.blobFetch</td>
         </tr>
         <tr>
             <td>Compaction Metrics</td>
             <td>&lt;host&gt;.taskmanager.&lt;tm_id&gt;.&lt;job_name&gt;.&lt;writer_operator_name&gt;.&lt;subtask_index&gt;</td>
-            <td>paimon.table.&lt;table_name&gt;.partition.&lt;partition_string&gt;.bucket.&lt;bucket_index&gt;.compaction</td>
+            <td>paimon.database.&lt;database_name&gt;.table.&lt;table_name&gt;.partition.&lt;partition_string&gt;.bucket.&lt;bucket_index&gt;.compaction</td>
         </tr>
         <tr>
             <td>Flink Source Metrics</td>
@@ -112,6 +122,97 @@ From Flink Web-UI, go to the committer operator's metrics, it's shown as:
         </tr>
     </tbody>
 </table>
+
+### Upgrade Existing Metrics Consumers
+
+Full Flink metric identifiers gain `.database.<database_name>` after `.paimon`.
+Logical scopes change from `...paimon.table.<group>` to `...paimon.database.table.<group>`.
+
+#### Update Flink Reporter Filters
+
+Flink's [reporter filters](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/deployment/metric_reporters/)
+match logical scope separately from metric name and type. In
+`metrics.reporter.<name>.filter.includes` and `metrics.reporter.<name>.filter.excludes`,
+replace `*.paimon.table.*` with `*.paimon.database.table.*`. Old includes can drop
+metrics; old excludes can start allowing them. Accept both scopes during rollout:
+
+```yaml
+metrics.reporter.my_reporter.filter.includes: '*.paimon.table.*:*:*;*.paimon.database.table.*:*:*'
+```
+
+Use the configured reporter name and retain existing name/type restrictions and other
+filter entries. Remove the old scope after all jobs are upgraded.
+
+#### Preserve Prometheus Label Values
+
+Flink 1.20.1's default Prometheus and PrometheusPushGateway label filtering maps
+`test-db` and `test_db` to `test_db`. Same-named tables sharing an operator can overwrite
+each other's metrics; closing one metric group can remove the other's series.
+Before relabeling, set this for each affected reporter and restart the affected
+JobManagers and TaskManagers:
+
+```yaml
+metrics.reporter.my_reporter.filterLabelValueCharacters: false
+```
+
+This preserves all reporter label values, including job, operator, and table labels.
+Review queries expecting sanitized values and check the
+[Prometheus label requirements](https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels).
+
+#### Preserve Prometheus Metric Names During an Upgrade
+
+Prometheus metric names change from
+`flink_..._paimon_table_...` to `flink_..._paimon_database_table_...`.
+To preserve old names, add this
+[metric relabeling](https://prometheus.io/docs/prometheus/latest/configuration/configuration/#metric_relabel_configs)
+rule to existing `scrape_configs` jobs scraping Flink JobManagers, TaskManagers, or
+the Pushgateway receiving Flink metrics:
+
+```yaml
+metric_relabel_configs:
+  - source_labels: [__name__]
+    regex: '(flink_.+_paimon)_database_table_(.+)'
+    target_label: __name__
+    replacement: '${1}_table_${2}'
+    action: replace
+```
+
+Place it before rules filtering on old names; adapt the regex for customized scopes.
+It retains `database` and supports old and upgraded jobs. Relabeling cannot recover
+metrics dropped or merged inside Flink.
+
+1. Apply the Flink reporter settings above, validate Prometheus configuration with
+   `promtool check config prometheus.yml`, and [reload Prometheus](https://prometheus.io/docs/prometheus/latest/configuration/configuration/).
+2. Upgrade connectors; verify expected metric names, distinct database labels, and
+   successful scrapes.
+3. Keep the rule until dashboards, recording rules, and alerts use the new names.
+
+The added `database` label and changed label values create
+[new time series](https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels).
+Review label-sensitive joins and rules: `rate()` needs fresh samples and alert `for`
+timers may restart. Retain `database` to distinguish same-named tables.
+
+#### Update Other Flink Reporters
+
+InfluxDB measurement names, JMX domains, and OpenTelemetry metric names gain a
+`database` scope component, with database values in tags, properties, or attributes.
+Graphite paths and Slf4j identifiers gain `.database.<database_name>` after `.paimon`.
+Update backend queries and exporter mappings; Prometheus relabeling only affects
+Prometheus ingestion.
+
+## Bridging To Spark
+
+Spark publishes Paimon's table metrics through the `paimon` metrics source and JMX domain.
+Metric names include both the database and table:
+
+`<group>.database.<database_name>.table.<table_name>.<metric_name>`
+
+For example, the commit metric `lastPartitionsWritten` for `my_database.word_count` is
+`commit.database.my_database.table.word_count.lastPartitionsWritten`.
+
+The database segment also changes existing JMX metric names. Update JMX consumers
+or exporter mappings before upgrading Spark jobs; the Flink relabeling rule above
+only matches Flink metric names.
 
 ## Choose Metrics for a Task
 
@@ -304,6 +405,11 @@ Lookup metrics are available for local partial lookup. They are reported at look
             <td>Gauge</td>
             <td>The snapshot ID created by the last commit. -1 if no commit has occurred.</td>
         </tr>
+        <tr>
+            <td>lastCommittedSchemaId</td>
+            <td>Gauge</td>
+            <td>The schema ID recorded in the snapshot created by the last successful commit from this committer. -1 until this committer successfully commits a snapshot. Schema changes are reflected after the next successful snapshot commit.</td>
+        </tr>
     </tbody>
 </table>
 
@@ -342,6 +448,11 @@ Lookup metrics are available for local partial lookup. They are reported at look
 </table>
 
 ### Blob Fetch Metrics
+
+The existing fetch outcome counters are always registered when the Blob writer has a metric
+registry. Setting `blob-transfer-metrics.enabled=true` adds the five counters listed at the end
+of this table to the same `paimon.database.<database_name>.table.<table_name>.blobFetch` group. The option defaults to
+`false` and does not change the existing fetch outcomes or successful-byte accounting.
 
 <table class="table table-bordered">
     <thead>
@@ -417,8 +528,53 @@ Lookup metrics are available for local partial lookup. They are reported at look
             <td>Counter</td>
             <td>Total number of blob fetch failures that are not classified as HTTP status or invalid URI failures.</td>
         </tr>
+        <tr>
+            <td>blobFetchTransferTimedCount</td>
+            <td>Counter</td>
+            <td>Number of timed payload copy attempts, including empty payloads and failed copies.</td>
+        </tr>
+        <tr>
+            <td>blobFetchTransferDurationNanos</td>
+            <td>Counter</td>
+            <td>Cumulative payload copy duration in nanoseconds.</td>
+        </tr>
+        <tr>
+            <td>blobFetchFailedReadBytes</td>
+            <td>Counter</td>
+            <td>Payload bytes returned by successful read calls before a copy failed.</td>
+        </tr>
+        <tr>
+            <td>blobFetchFailedWrittenBytes</td>
+            <td>Counter</td>
+            <td>Payload bytes passed to normally returning write calls before a copy failed.</td>
+        </tr>
+        <tr>
+            <td>blobFetchHttp503</td>
+            <td>Counter</td>
+            <td>Terminal blob fetch failures classified as HTTP 503, including failures written as NULL. A subset of blobFetchHttpServerError.</td>
+        </tr>
     </tbody>
 </table>
+
+Copy timing covers payload reads and writes, excluding source open, seek, and cleanup. NULL
+values and failures before copying are not timed; an empty payload that reaches copying is
+timed. Divide the duration-counter delta by the timed-count delta for the mean copy duration.
+
+Failed-copy bytes exclude framing, checksums, and protocol overhead. A throwing write may have
+unknown side effects: only preceding, normally returning writes contribute to
+`blobFetchFailedWrittenBytes`. These bytes are not storage acknowledgments or committed data.
+Successful payload bytes remain solely in `blobFetchSuccessBytes`. The failed-byte counters
+cover failures inside the copy loop only. Later source-close, footer, or consumer-callback
+failures do not reclassify a completed copy. Therefore, successful bytes and failed-copy bytes
+are not an exhaustive traffic partition and must not be added together as total traffic.
+
+`blobFetchHttp503` classifies the logical fetch's terminal error. It does not count every HTTP
+response, hidden client retry, or redirect, and HTTP 503 alone does not prove rate limiting.
+
+Compute counter rates only when the exporter preserves each producer's identity and resets.
+The existing Spark adapter shares registry keys for same-table writers in one JVM; later
+registrations may replace exported gauges. Such series do not establish concurrent-writer
+totals or per-writer rates. This option does not change that adapter behavior.
 
 ### Compaction Metrics
 

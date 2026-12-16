@@ -198,7 +198,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         Preconditions.checkArgument(
                 formatVersion == IcebergMetadata.FORMAT_VERSION_V2
                         || formatVersion == IcebergMetadata.FORMAT_VERSION_V3,
-                "Unsupported iceberg format version! Only version 2 or version 3 is valid, but current version is ",
+                "Unsupported iceberg format version! Only version 2 or version 3 is valid, but current version is %s",
                 formatVersion);
 
         this.indexFileHandler = table.store().newIndexFileHandler();
@@ -698,7 +698,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                 Preconditions.checkState(
                         deletionFile.cardinality() != null,
                         "cardinality in DeletionFile is null, stop generating dv for iceberg. "
-                                + "dataFile path is {}, deletionFile is {}",
+                                + "dataFile path is %s, deletionFile is %s",
                         rawFile.path(),
                         deletionFile);
 
@@ -1204,17 +1204,16 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                         snapshotFirstRowId,
                         addedRows));
 
-        // all snapshots in this list, except the last one, need to expire
-        List<IcebergSnapshot> toExpireExceptLast = new ArrayList<>();
-        for (int i = 0; i + 1 < snapshots.size(); i++) {
-            toExpireExceptLast.add(snapshots.get(i));
-            // commit callback is called before expire, so we cannot use current earliest snapshot
-            // and have to check expire condition by ourselves
-            if (!shouldExpire(snapshots.get(i), snapshotId)) {
-                snapshots = snapshots.subList(i, snapshots.size());
-                break;
-            }
+        // The new snapshot is always retained, even when every prior snapshot expires.
+        int firstRetained = 0;
+        while (firstRetained + 1 < snapshots.size()
+                && shouldExpire(snapshots.get(firstRetained), snapshotId)) {
+            firstRetained++;
         }
+        // Manifest cleanup compares each expired snapshot to its immediate successor.
+        List<IcebergSnapshot> snapshotsThroughFirstRetained =
+                snapshots.subList(0, firstRetained + 1);
+        snapshots = snapshots.subList(firstRetained, snapshots.size());
 
         // Tags can only be included in Iceberg if they point to an Iceberg snapshot that
         // exists. Otherwise an Iceberg client fails to parse the metadata and all reads fail.
@@ -1283,10 +1282,11 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
             // cleanup only after the catalog serves the new head: a skipped or failed
             // publication must not delete files an external pointer still references
             deleteApplicableMetadataFiles(snapshotId);
-            for (int i = 0; i + 1 < toExpireExceptLast.size(); i++) {
+            for (int i = 0; i + 1 < snapshotsThroughFirstRetained.size(); i++) {
                 expireManifestList(
-                        new Path(toExpireExceptLast.get(i).manifestList()).getName(),
-                        new Path(toExpireExceptLast.get(i + 1).manifestList()).getName());
+                        new Path(snapshotsThroughFirstRetained.get(i).manifestList()).getName(),
+                        new Path(snapshotsThroughFirstRetained.get(i + 1).manifestList())
+                                .getName());
             }
         }
     }
@@ -1881,7 +1881,7 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
                     Preconditions.checkState(
                             dvMeta.cardinality() != null,
                             "cardinality in DeletionVector is null, stop generate dv for iceberg. "
-                                    + "dataFile path is {}, indexFile path is {}",
+                                    + "dataFile path is %s, indexFile path is %s",
                             new Path(bucketPath, dvMeta.dataFileName()),
                             indexFileHandler.filePath(entry).toString());
 
@@ -2087,8 +2087,10 @@ public class IcebergCommitCallback implements CommitCallback, TagCallback {
         if (baseFormatVersion != formatVersion) {
             Preconditions.checkArgument(
                     formatVersion > baseFormatVersion,
-                    "format version in base metadata is {}, and it's bigger than the current format version {}, "
-                            + "this is not allowed!");
+                    "format version in base metadata is %s, and it's bigger than the current format version %s, "
+                            + "this is not allowed!",
+                    baseFormatVersion,
+                    formatVersion);
 
             LOG.info(
                     "format version in base metadata is {}, and it's different from the current format version {}. "

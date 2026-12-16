@@ -24,6 +24,8 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
@@ -36,7 +38,9 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.SimpleFileEntry;
 import org.apache.paimon.manifest.SimpleFileEntryWithDV;
 import org.apache.paimon.operation.commit.RetryCommitResult.CommitFailRetryResult;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.IntType;
@@ -47,9 +51,17 @@ import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SnapshotManager;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
@@ -67,6 +79,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.apache.paimon.data.BinaryRow.EMPTY_ROW;
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
@@ -253,6 +266,129 @@ class ConflictDetectionTest {
         assertThat(exceptions.getLeft())
                 .hasMessageContaining("Base entries are:\n" + entry + "\n" + entryWithDV)
                 .hasCause(cause);
+    }
+
+    @Test
+    void testConflictMessageLeadsWithSummary() {
+        // The first lines must say what conflicted and where, before the long entry lists.
+        ConflictDetection detection = createConflictDetection(null, false, false);
+        List<SimpleFileEntry> baseEntries =
+                new ArrayList<>(Collections.nCopies(60, createFileEntry("base", ADD)));
+        List<SimpleFileEntry> changes =
+                Arrays.asList(createFileEntry("gone-1", DELETE), createFileEntry("gone-2", DELETE));
+        RuntimeException cause = new RuntimeException("Trying to delete file gone-1");
+
+        RuntimeException exception =
+                detection.conflict(
+                        "File deletion conflicts detected! Give up committing.",
+                        snapshot(7),
+                        Snapshot.CommitKind.COMPACT,
+                        baseEntries,
+                        changes,
+                        cause);
+
+        assertThat(exception.getMessage())
+                .startsWith(
+                        "File deletion conflicts detected! Give up committing.\n"
+                                + "Conflict summary: commit kind COMPACT, latest snapshot 7, "
+                                + "base commit user commit-user, current commit user test-user, "
+                                + "60 base entries, 2 changes.\n"
+                                + "Cause: Trying to delete file gone-1\n\n")
+                .contains("not fully displayed");
+        assertThat(exception).hasCause(cause);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testConflictLogsSingleLineWarnAndFullEntriesOnlyAtDebug(boolean debug) {
+        // Line-based WARN filters must keep the whole summary; full lists are a DEBUG concern.
+        ConflictDetection detection = createConflictDetection(null, false, true);
+        List<SimpleFileEntry> baseEntries = new ArrayList<>();
+        for (int i = 0; i < 60; i++) {
+            baseEntries.add(createFileEntry("base-" + i, ADD));
+        }
+        List<SimpleFileEntry> changes = Collections.singletonList(createFileEntry("gone", DELETE));
+
+        try (CapturedLogs logs = new CapturedLogs(debug ? Level.DEBUG : Level.WARN)) {
+            RuntimeException exception =
+                    detection.conflict(
+                            "LSM conflicts detected! Give up committing. Conflict files are:\na\nb",
+                            snapshot(7),
+                            Snapshot.CommitKind.COMPACT,
+                            baseEntries,
+                            changes,
+                            new RuntimeException("first\nsecond"));
+
+            assertThat(exception)
+                    .hasMessageContaining("fileName=base-49")
+                    .hasMessageNotContaining("fileName=base-50")
+                    .hasMessageContaining(
+                            "Enable DEBUG logging for " + ConflictDetection.class.getName());
+            assertThat(logs.events(Level.WARN))
+                    .singleElement()
+                    .satisfies(
+                            warn -> {
+                                assertThat(warn.getMessage().getFormattedMessage())
+                                        .isEqualTo(
+                                                "LSM conflicts detected! Give up committing. "
+                                                        + "Conflict files are: a b "
+                                                        + "Conflict summary: commit kind COMPACT, latest snapshot 7, "
+                                                        + "base commit user commit-user, current commit user test-user, "
+                                                        + "60 base entries, 1 changes. Cause: first second");
+                                assertThat(warn.getThrown()).isNull();
+                            });
+            if (debug) {
+                assertThat(logs.events(Level.DEBUG))
+                        .singleElement()
+                        .satisfies(
+                                e ->
+                                        assertThat(e.getThrown())
+                                                .hasMessageContaining("fileName=base-59")
+                                                .hasMessageNotContaining("not fully displayed"));
+            } else {
+                assertThat(logs.events(Level.DEBUG)).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void testDeletionVectorConflictReportsLatestSnapshotCommitUser() {
+        // A failure while enriching DV entries must name the latest snapshot's user as the base.
+        ConflictDetection detection =
+                ConflictDetection.create(
+                        "test-table",
+                        "test-user",
+                        RowType.of(),
+                        null,
+                        null,
+                        BucketMode.BUCKET_UNAWARE,
+                        true,
+                        false,
+                        false,
+                        false,
+                        null,
+                        null,
+                        null);
+
+        Optional<RuntimeException> exception =
+                detection.checkConflicts(
+                        snapshot(3),
+                        Collections.emptyList(),
+                        Collections.singletonList(createFileEntry("f1", DELETE)),
+                        Arrays.asList(
+                                createDvIndexEntry("dv1", ADD, Collections.singletonList("f1")),
+                                createDvIndexEntry("dv2", ADD, Collections.singletonList("f1"))),
+                        null,
+                        Snapshot.CommitKind.COMPACT);
+
+        assertThat(exception)
+                .hasValueSatisfying(
+                        e ->
+                                assertThat(e)
+                                        .hasMessageContaining(
+                                                "base commit user commit-user, current commit user test-user")
+                                        .hasMessageContaining(
+                                                "Cause: Delta entry only can have one dv file"));
     }
 
     @Test
@@ -1211,6 +1347,59 @@ class ConflictDetectionTest {
                 .hasMessageContaining("Row ID existence conflict");
     }
 
+    @ParameterizedTest
+    @EnumSource(
+            value = Snapshot.CommitKind.class,
+            names = {"APPEND", "OVERWRITE"})
+    void testMaterializedTableRefreshImportsRowIds(Snapshot.CommitKind kind) {
+        DataEvolutionConflictDetection detection = createConflictDetection();
+        Snapshot latest = mock(Snapshot.class);
+        when(latest.commitUser()).thenReturn("previous-writer");
+        when(latest.nextRowId()).thenReturn(20L);
+        List<SimpleFileEntry> base =
+                Collections.singletonList(createFileEntryWithRowId("current", ADD, 10L, 10L));
+        SimpleFileEntry imported = createFileEntryWithRowId("imported", ADD, 0L, 10L);
+        List<SimpleFileEntry> additions = Collections.singletonList(imported);
+
+        assertThat(
+                        detection.checkConflicts(
+                                latest, base, additions, Collections.emptyList(), null, kind))
+                .hasValueSatisfying(
+                        e -> assertThat(e).isInstanceOf(RowIdExistenceConflictException.class));
+
+        detection.setMaterializedTableRefresh(true);
+        assertThat(
+                        detection.checkConflicts(
+                                latest, base, additions, Collections.emptyList(), null, kind))
+                .isEmpty();
+        assertThat(
+                        detection.checkConflicts(
+                                latest,
+                                base,
+                                additions,
+                                Collections.emptyList(),
+                                null,
+                                Snapshot.CommitKind.COMPACT))
+                .hasValueSatisfying(
+                        e -> assertThat(e).isInstanceOf(RowIdExistenceConflictException.class));
+
+        assertThat(
+                        detection.checkConflicts(
+                                latest,
+                                base,
+                                Arrays.asList(
+                                        imported,
+                                        createFileEntryWithRowId("overlapping", ADD, 5L, 10L)),
+                                Collections.emptyList(),
+                                null,
+                                kind))
+                .hasValueSatisfying(
+                        e ->
+                                assertThat(e)
+                                        .isInstanceOf(
+                                                DataEvolutionRowRangeConflictException.class));
+    }
+
     @Test
     void testCheckRowIdExistenceBaseFileRewritten() {
         DataEvolutionConflictDetection detection = createConflictDetection();
@@ -1735,6 +1924,144 @@ class ConflictDetectionTest {
     }
 
     @Test
+    void testCentroidIndexChecksContiguousSourceRange() {
+        byte[] meta = CentroidIndexMeta.router(new ResultEntry("model", 0, null), 2).meta();
+        IndexManifestEntry index = centroidRouter("first", 10, 19, 1, meta);
+        List<SimpleFileEntry> data =
+                Arrays.asList(
+                        createFileEntryWithRowId("a", ADD, 10L, 10L),
+                        createFileEntryWithRowId("b", ADD, 100L, 10L));
+        assertThat(
+                        createConflictDetection()
+                                .checkConflicts(
+                                        snapshot(1),
+                                        data,
+                                        Collections.emptyList(),
+                                        Collections.singletonList(index),
+                                        null,
+                                        Snapshot.CommitKind.APPEND))
+                .isNotPresent();
+        assertThat(
+                        createConflictDetection()
+                                .checkConflicts(
+                                        snapshot(1),
+                                        data.subList(1, 2),
+                                        Collections.emptyList(),
+                                        Collections.singletonList(index),
+                                        null,
+                                        Snapshot.CommitKind.APPEND))
+                .isPresent();
+
+        Snapshot concurrent = snapshot(2);
+        SnapshotManager snapshots = mock(SnapshotManager.class);
+        when(snapshots.snapshot(2)).thenReturn(concurrent);
+        CommitScanner scanner = mock(CommitScanner.class);
+        TableSchema schema =
+                TableSchema.create(
+                        0,
+                        new Schema.Builder()
+                                .column("label", new IntType())
+                                .column("v", new IntType())
+                                .build());
+        when(scanner.schema(0)).thenReturn(schema);
+        ManifestEntry updated = manifestEntry(ADD, "updated", 10L, new Range(10, 19));
+        when(updated.partition()).thenReturn(BinaryRow.EMPTY_ROW);
+        when(updated.file().writeCols()).thenReturn(Collections.singletonList("v"));
+        when(scanner.readIncrementalEntries(
+                        concurrent, Collections.singletonList(BinaryRow.EMPTY_ROW)))
+                .thenReturn(Collections.singletonList(updated));
+        ConflictDetection detection =
+                createConflictDetection(scanner, true, false, false, snapshots);
+        assertThat(
+                        detection.checkConflicts(
+                                concurrent,
+                                data,
+                                Collections.emptyList(),
+                                Collections.singletonList(index),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .hasValueSatisfying(
+                        error -> assertThat(error).hasMessageContaining("source rows changed"));
+        when(updated.file().writeCols()).thenReturn(Collections.singletonList("label"));
+        assertThat(
+                        detection.checkConflicts(
+                                concurrent,
+                                data,
+                                Collections.emptyList(),
+                                Collections.singletonList(index),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .isEmpty();
+        IndexManifestEntry bitmapIndex = centroidRouter("first", 10, 19, 1, meta, 0);
+        assertThat(
+                        detection.checkConflicts(
+                                concurrent,
+                                data,
+                                Collections.emptyList(),
+                                Collections.singletonList(bitmapIndex),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .hasValueSatisfying(
+                        error -> assertThat(error).hasMessageContaining("source rows changed"));
+        // A second router starts at snapshot 2. The change in its interval in that
+        // snapshot is already included in its training data. Both are active in snapshot 3.
+        IndexManifestEntry second = centroidRouter("second", 100, 109, 2, meta);
+        ManifestEntry appended = manifestEntry(ADD, "appended", 100L, new Range(100, 109));
+        when(appended.partition()).thenReturn(BinaryRow.EMPTY_ROW);
+        when(appended.file().writeCols()).thenReturn(null);
+        List<BinaryRow> partitions = Collections.singletonList(BinaryRow.EMPTY_ROW);
+        when(scanner.readIncrementalEntries(concurrent, partitions))
+                .thenReturn(Collections.singletonList(appended));
+        Snapshot latest = snapshot(3);
+        when(snapshots.snapshot(3)).thenReturn(latest);
+        assertThat(
+                        detection.checkConflicts(
+                                latest,
+                                data,
+                                Collections.emptyList(),
+                                Arrays.asList(index, second),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .isNotPresent();
+        verify(scanner, times(4)).readIncrementalEntries(concurrent, partitions);
+        verify(scanner).readIncrementalEntries(latest, partitions);
+
+        when(scanner.readIncrementalEntries(latest, partitions))
+                .thenReturn(Collections.singletonList(appended));
+        assertThat(
+                        detection.checkConflicts(
+                                latest,
+                                data,
+                                Collections.emptyList(),
+                                Arrays.asList(index, second),
+                                null,
+                                Snapshot.CommitKind.APPEND))
+                .hasValueSatisfying(
+                        error -> assertThat(error).hasMessageContaining("source rows changed"));
+    }
+
+    private IndexManifestEntry centroidRouter(
+            String name, long from, long to, long snapshot, byte[] meta, int... extraFields) {
+        IndexFileMeta file =
+                new IndexFileMeta(
+                        "ivf-pq",
+                        name,
+                        100,
+                        0,
+                        null,
+                        null,
+                        new GlobalIndexMeta(
+                                from,
+                                to,
+                                1,
+                                extraFields.length == 0 ? null : extraFields,
+                                meta,
+                                new org.apache.paimon.index.DataEvolutionIndexSourceMeta(snapshot)
+                                        .serialize()));
+        return new IndexManifestEntry(ADD, BinaryRow.EMPTY_ROW, 0, file);
+    }
+
+    @Test
     void testCheckGlobalIndexRowIdExistenceBaseFileRemoved() {
         DataEvolutionConflictDetection detection = createConflictDetection();
 
@@ -2159,6 +2486,43 @@ class ConflictDetectionTest {
                 null,
                 null,
                 null,
+                null,
                 null);
+    }
+
+    /** Captures the events {@link ConflictDetection} logs at or above the given level. */
+    private static class CapturedLogs extends AbstractAppender implements AutoCloseable {
+
+        private final Logger logger = (Logger) LogManager.getLogger(ConflictDetection.class);
+        private final Level previousLevel = logger.getLevel();
+        private final List<LogEvent> events = new ArrayList<>();
+
+        private CapturedLogs(Level level) {
+            super(
+                    "conflict-detection-logs",
+                    null,
+                    PatternLayout.createDefaultLayout(),
+                    false,
+                    Property.EMPTY_ARRAY);
+            start();
+            logger.addAppender(this);
+            logger.setLevel(level);
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            events.add(event.toImmutable());
+        }
+
+        private List<LogEvent> events(Level level) {
+            return events.stream().filter(e -> e.getLevel() == level).collect(Collectors.toList());
+        }
+
+        @Override
+        public void close() {
+            logger.removeAppender(this);
+            logger.setLevel(previousLevel);
+            stop();
+        }
     }
 }

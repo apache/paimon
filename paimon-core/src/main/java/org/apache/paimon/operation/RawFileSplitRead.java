@@ -35,6 +35,7 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.DataFileRecordReader;
 import org.apache.paimon.io.FileIndexEvaluator;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.mergetree.compact.ConcatRecordReader;
 import org.apache.paimon.partition.PartitionUtils;
 import org.apache.paimon.predicate.Predicate;
@@ -66,6 +67,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -74,6 +76,7 @@ import java.util.function.Function;
 import static org.apache.paimon.predicate.PredicateBuilder.excludePredicateReferencingFields;
 import static org.apache.paimon.predicate.PredicateBuilder.splitAnd;
 import static org.apache.paimon.table.SpecialFields.ROW_TRACKING_FIELD_NAMES;
+import static org.apache.paimon.table.SpecialFields.SEQUENCE_NUMBER;
 
 /** A {@link SplitRead} to read raw file directly from {@link DataSplit}. */
 public class RawFileSplitRead implements SplitRead<InternalRow> {
@@ -101,6 +104,7 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
     @Nullable private TopN topN;
     @Nullable private Long limit;
     @Nullable private ReadBatchSizer readBatchSizer;
+    @Nullable private FileReadCache fileFormatMetadataCache;
 
     public RawFileSplitRead(
             FileIO fileIO,
@@ -170,6 +174,11 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
     @Override
     public SplitRead<InternalRow> withLimit(@Nullable Long limit) {
         this.limit = limit;
+        return this;
+    }
+
+    public RawFileSplitRead withFileFormatMetadataCache(@Nullable FileReadCache cache) {
+        this.fileFormatMetadataCache = cache;
         return this;
     }
 
@@ -378,7 +387,14 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
                         dataFilePathFactory.toPath(file),
                         file.fileSize(),
                         selection,
-                        readBatchSizer);
+                        readBatchSizer,
+                        fileFormatMetadataCache);
+        if (rowTrackingEnabled) {
+            formatReaderContext.withFallbackFields(
+                    file.firstRowId() == null
+                            ? Collections.singleton(SEQUENCE_NUMBER.name())
+                            : ROW_TRACKING_FIELD_NAMES);
+        }
         FileRecordReader<InternalRow> fileRecordReader =
                 new DataFileRecordReader(
                         outputRowType,

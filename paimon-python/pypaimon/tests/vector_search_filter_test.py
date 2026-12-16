@@ -27,13 +27,14 @@ import struct
 import sys
 import types
 import unittest
-from typing import List
+from typing import Iterator, List, Optional, Tuple
 from unittest import mock
 
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.read.split import Split
 from pypaimon.execution.python.globalindex.btree.btree_index_meta import BTreeIndexMeta
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta, GlobalIndexMeta
 from pypaimon.execution.python.globalindex.global_index_evaluator import GlobalIndexEvaluation
@@ -219,7 +220,7 @@ def _install_raw_vector_read_builder(table, vector_column_name, row_id_to_vector
         def _new_arrow_batch_reader(self, splits):
             table = self.to_arrow(splits)
             batches = (batch for batch in table.to_batches(max_chunksize=2))
-            return pa.RecordBatchReader.from_batches(table.schema, batches), batches
+            return pa.ipc.RecordBatchReader.from_batches(table.schema, batches), batches
 
     class _Builder:
         def with_partition_filter(self, predicate):
@@ -1080,15 +1081,17 @@ class VectorSearchFilterTest(unittest.TestCase):
                                      [f.file_name for f in raw[0].scalar_index_files])
 
     def test_read_threads_prefilter_bitmap_as_include_row_ids(self):
-        """preFilter bitmap from scanner.scan(filter) must reach each split's
-        VectorSearch, offset-rebased to local coords by OffsetGlobalIndexReader.
-        Also: the vector reader's io_meta carries external_path."""
+        for first_id, expected in ((5, None), (6, [1, 2, 3, 4])):
+            with self.subTest(first_id=first_id):
+                self._check_prefilter_bitmap_as_include_row_ids(first_id, expected)
+
+    def _check_prefilter_bitmap_as_include_row_ids(self, first_id, expected):
         filter_pred = Predicate(method="greaterOrEqual", index=0, field="id",
-                                literals=[5])
+                                literals=[first_id])
         scan_plan = self._builder(filter_pred).new_vector_search_scan().scan()
 
         bitmap = RoaringBitmap64()
-        for rid in range(5, 10):
+        for rid in range(first_id, 10):
             bitmap.add(rid)
         scanner = mock.MagicMock()
         scanner.scan.return_value = GlobalIndexResult.create(bitmap)
@@ -1135,22 +1138,16 @@ class VectorSearchFilterTest(unittest.TestCase):
         self.assertEqual(1, scanner.scan.call_count)
         self.assertIs(filter_pred, scanner.scan.call_args[0][0])
 
-        # [0,4] sees empty local bitmap; [5,9] is fully included and stays None.
-        include_summary = sorted(
-            ("all", None)
-            if vs.include_row_ids is None
-            else ("bitmap", vs.include_row_ids.cardinality())
-            for vs in captured_searches
-        )
-        self.assertEqual([("all", None), ("bitmap", 0)], include_summary)
+        # Skip [0,4] and pass no bitmap when [5,9] is fully included.
+        self.assertEqual(1, len(captured_searches))
+        include = captured_searches[0].include_row_ids
+        self.assertEqual(expected, None if include is None else include.to_list())
 
         # Vector reader io_meta carries external_path from IndexFileMeta.
         seen_paths = {meta.external_path
                       for metas in captured_io_metas
                       for meta in metas}
-        self.assertEqual(
-            {"oss://bucket/vec-0.index", "oss://bucket/vec-1.index"},
-            seen_paths)
+        self.assertEqual({"oss://bucket/vec-1.index"}, seen_paths)
 
     def test_indexed_vector_search_filters_deleted_rows(self):
         from pypaimon.globalindex.vector_search_result import (
@@ -1825,10 +1822,10 @@ class VectorSearchFilterTest(unittest.TestCase):
                 GlobalIndexResult,
                 "from_ranges",
                 side_effect=AssertionError("row ranges entered a bitmap")):
-            result = reader._read_raw_arrow(ranges, include_filter=True)
+            result = reader._read_raw_search(ranges, None, reader._query_vector)
 
         self.assertEqual(ranges, calls["global_index_ranges"])
-        self.assertEqual(1, result.num_rows)
+        self.assertEqual([10], result.results().to_list())
 
     def test_scan_threads_builder_options_to_raw_split_index_type(self):
         from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
@@ -2103,7 +2100,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
         self.assertEqual([1], sorted(evaluation.result.results()))
         self.assertEqual([Range(5, 9)], fallback)
 
-    def test_extra_field_groups_union_matches_without_padding(self):
+    def test_scalar_reader_uses_only_the_primary_field(self):
         from pypaimon.globalindex.global_index_reader import GlobalIndexReader
         from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
             DataEvolutionGlobalIndexScanner,
@@ -2113,15 +2110,13 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
         b_field = _field(1, "b")
         c_field = _field(2, "c")
 
-        # Mocked non-BTree readers exercise shared extra-field reader grouping.
         short = _entry(None, field_id=0, index_type="bitmap",
                        file_name="a-c.index",
                        row_range_start=0, row_range_end=4).index_file
         short.global_index_meta.extra_field_ids = [2]
-        long = _entry(None, field_id=1, index_type="bitmap",
-                      file_name="b-c.index",
+        long = _entry(None, field_id=2, index_type="bitmap",
+                      file_name="c.index",
                       row_range_start=0, row_range_end=9).index_file
-        long.global_index_meta.extra_field_ids = [2]
 
         class _StubReader(GlobalIndexReader):
             def __init__(self_inner, file_name):
@@ -2162,12 +2157,10 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
                 scanner.close()
 
         self.assertIsNotNone(result)
-        # Java unions both groups: row 4 survives from the short group. Rows
-        # 5, 6 and 9 were not returned by either index and must not be added.
-        self.assertEqual([1, 3, 4, 7, 8], sorted(list(result.results())))
+        self.assertEqual([1, 3, 7, 8], sorted(list(result.results())))
         self.assertTrue(result.is_exact())
 
-    def test_extra_field_groups_do_not_turn_missing_coverage_into_hits(self):
+    def test_scalar_reader_unions_disjoint_primary_field_shards(self):
         from pypaimon.globalindex.global_index_reader import GlobalIndexReader
         from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
             DataEvolutionGlobalIndexScanner,
@@ -2177,15 +2170,12 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
         b_field = _field(1, "b")
         c_field = _field(2, "c")
 
-        # Reader stubs exercise disjoint coverage independently of BTree support.
-        a_early = _entry(None, field_id=0, index_type="bitmap",
-                         file_name="a-c-early.index",
+        c_early = _entry(None, field_id=2, index_type="bitmap",
+                         file_name="c-early.index",
                          row_range_start=2, row_range_end=3).index_file
-        a_early.global_index_meta.extra_field_ids = [2]
-        a_late = _entry(None, field_id=0, index_type="bitmap",
-                        file_name="a-c-late.index",
+        c_late = _entry(None, field_id=2, index_type="bitmap",
+                        file_name="c-late.index",
                         row_range_start=7, row_range_end=9).index_file
-        a_late.global_index_meta.extra_field_ids = [2]
         b_full = _entry(None, field_id=1, index_type="bitmap",
                         file_name="b-c-full.index",
                         row_range_start=0, row_range_end=9).index_file
@@ -2197,9 +2187,9 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
             def visit_equal(self_inner, field_ref, literal):
                 bm = RoaringBitmap64()
-                if self_inner._file_name == "a-c-early.index":
+                if self_inner._file_name == "c-early.index":
                     bm.add(0)  # global 2 after offset
-                elif self_inner._file_name == "a-c-late.index":
+                elif self_inner._file_name == "c-late.index":
                     for row_id in [0, 1]:  # global 7, 8 after offset
                         bm.add(row_id)
                 else:
@@ -2222,7 +2212,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
                 fields=[a_field, b_field, c_field],
                 file_io=object(),
                 index_path="/unused",
-                index_files=[a_early, a_late, b_full],
+                index_files=[c_early, c_late, b_full],
             )
             try:
                 result = scanner.scan(
@@ -2232,12 +2222,10 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
                 scanner.close()
 
         self.assertIsNotNone(result)
-        # Coverage gaps in the first group are not matches. Only real hits
-        # from either group participate in the union, as in Java.
-        self.assertEqual([1, 2, 5, 7, 8], sorted(list(result.results())))
+        self.assertEqual([2, 7, 8], sorted(list(result.results())))
         self.assertTrue(result.is_exact())
 
-    def test_extra_field_groups_preserve_unknown_results(self):
+    def test_scalar_shards_preserve_unknown_results(self):
         from pypaimon.globalindex.global_index_reader import GlobalIndexReader
         from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
             DataEvolutionGlobalIndexScanner,
@@ -2247,14 +2235,12 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
         b_field = _field(1, "b", "STRING")
         c_field = _field(2, "c", "STRING")
 
-        short = _entry(None, field_id=0, index_type="bitmap",
-                       file_name="a-c.index",
+        short = _entry(None, field_id=2, index_type="bitmap",
+                       file_name="c-short.index",
                        row_range_start=0, row_range_end=4).index_file
-        short.global_index_meta.extra_field_ids = [2]
-        long = _entry(None, field_id=1, index_type="bitmap",
-                      file_name="b-c.index",
-                      row_range_start=0, row_range_end=9).index_file
-        long.global_index_meta.extra_field_ids = [2]
+        long = _entry(None, field_id=2, index_type="bitmap",
+                      file_name="c-long.index",
+                      row_range_start=5, row_range_end=9).index_file
 
         class _StubReader(GlobalIndexReader):
             def visit_contains(self_inner, field_ref, literal):
@@ -2430,7 +2416,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         self.assertEqual([Range(5, 9)], result.results().to_range_list())
 
-    def test_scanner_create_excludes_composite_btree_extra_fields(self):
+    def test_scanner_create_does_not_match_extra_fields(self):
         from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
             DataEvolutionGlobalIndexScanner,
         )
@@ -2451,15 +2437,15 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
         )
         _patch_snapshot(self, table._entries)
 
-        with mock.patch(
-                "pypaimon.execution.python.globalindex.data_evolution_global_index_scanner."
-                "_create_inner_readers") as create_readers:
-            scanner = DataEvolutionGlobalIndexScanner.create(
-                table,
-                predicate=Predicate(method="equal", index=1, field="id", literals=[3]),
-            )
-            self.assertIsNone(scanner)
-            create_readers.assert_not_called()
+        predicate = Predicate(method="equal", index=1, field="id", literals=[3])
+        for index_type in ("btree", "bitmap"):
+            with self.subTest(index_type=index_type):
+                multi.index_type = index_type
+                scanner = DataEvolutionGlobalIndexScanner.create(
+                    table, predicate=predicate, allow_composite=True)
+                if scanner is not None:
+                    scanner.close()
+                self.assertIsNone(scanner)
 
 
 class VectorSearchPartitionedFilterTest(unittest.TestCase):
@@ -2924,7 +2910,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
             class _FakeReader:
                 def visit_vector_search(self_inner, vs):
                     return _completed_future(
-                        DictBasedScoredIndexResult({1: 0.1}))
+                        DictBasedScoredIndexResult({0: float("nan"), 1: float("-inf")}))
 
                 def close(self_inner):
                     pass
@@ -2952,6 +2938,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
 
         raw_read.assert_called_once()
         self.assertEqual([1, 8], sorted(list(result.results())))
+        self.assertEqual(float("-inf"), result.score_getter()(1))
 
     def test_batch_merges_raw_search_results(self):
         from pypaimon.globalindex.global_index_reader import GlobalIndexReader
@@ -3070,6 +3057,16 @@ class VectorSearchManySplitsTest(unittest.TestCase):
                     "embedding": pa.array([[1.0], [0.0]]),
                     "_ROW_ID": pa.array([5, 6], type=pa.int64()),
                 })
+
+            def _resolve_parallelism(self, parallelism: Optional[int], num_splits: int) -> int:
+                return 1
+
+            def _new_arrow_batch_reader(
+                    self, splits: List[Split]
+            ) -> Tuple[pa.ipc.RecordBatchReader, Iterator[pa.RecordBatch]]:
+                table = self.to_arrow(splits)
+                batches = iter(table.to_batches())
+                return pa.ipc.RecordBatchReader.from_batches(table.schema, batches), batches
 
         class _Builder:
             def with_partition_filter(self_inner, predicate):

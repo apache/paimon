@@ -25,10 +25,13 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.DataEvolutionBatchScan;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.io.DataOutputView;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.options.Options;
@@ -49,11 +52,14 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.SplitSerializer;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.table.source.TableScan;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
+import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SegmentsCache;
 import org.apache.paimon.utils.TypeUtils;
 
@@ -88,6 +94,8 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
 
     private static final Logger LOG = LoggerFactory.getLogger(FallbackReadFileStoreTable.class);
 
+    private static final long EMPTY_BRANCH_SNAPSHOT_ID = -1;
+
     private final FileStoreTable other;
     private final boolean wrappedFirst;
 
@@ -121,9 +129,29 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
 
     @Override
     public FileStoreTable copy(TableSchema newTableSchema) {
+        Map<String, String> otherOptions = new HashMap<>(newTableSchema.options());
+        String snapshotKey = CoreOptions.SCAN_SNAPSHOT_ID.key();
+        String versionKey = CoreOptions.SCAN_VERSION.key();
+        if (!coreOptions().isChainTable()
+                && wrapped.coreOptions().scanSnapshotId() != null
+                && other.coreOptions().scanSnapshotId() != null
+                && Objects.equals(otherOptions.get(snapshotKey), wrapped.options().get(snapshotKey))
+                && Objects.equals(
+                        otherOptions.get(versionKey), wrapped.options().get(versionKey))) {
+            // A schema copy with the same selector keeps the already resolved branch snapshot.
+            otherOptions.remove(snapshotKey);
+            otherOptions.remove(versionKey);
+            otherOptions = rewriteOtherOptions(otherOptions);
+            otherOptions.put(snapshotKey, other.options().get(snapshotKey));
+        } else {
+            otherOptions = rewriteOtherOptions(otherOptions);
+        }
+        if (!coreOptions().isChainTable()) {
+            otherOptions.put(CoreOptions.BRANCH.key(), other.coreOptions().branch());
+        }
         return new FallbackReadFileStoreTable(
                 wrapped.copy(newTableSchema),
-                other.copy(newTableSchema.copy(rewriteOtherOptions(newTableSchema.options()))),
+                other.copy(newTableSchema.copy(otherOptions)),
                 wrappedFirst);
     }
 
@@ -151,6 +179,18 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
     public FileStoreTable switchToBranch(String branchName) {
         return new FallbackReadFileStoreTable(
                 switchWrappedToBranch(branchName), other, wrappedFirst);
+    }
+
+    @Override
+    public void setFileFormatMetadataCache(FileReadCache cache) {
+        super.setFileFormatMetadataCache(cache);
+        other.setFileFormatMetadataCache(cache);
+    }
+
+    @Override
+    public void setGlobalIndexCache(GlobalIndexCache cache) {
+        super.setGlobalIndexCache(cache);
+        other.setGlobalIndexCache(cache);
     }
 
     @Override
@@ -213,22 +253,30 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         String scanVersion = options.get(scanVersionOptionKey);
         if (scanSnapshotId == null
                 && scanVersion != null
-                && scanVersion.chars().allMatch(Character::isDigit)
-                && !wrapped.tagManager().tagExists(scanVersion)) {
-            scanSnapshotId = scanVersion;
+                && scanVersion.chars().allMatch(Character::isDigit)) {
             result.remove(scanVersionOptionKey);
+            // Preserve the meaning of a forwarded numeric version across branches.
+            if (wrapped.tagManager().tagExists(scanVersion)) {
+                result.put(CoreOptions.SCAN_TAG_NAME.key(), scanVersion);
+            } else {
+                scanSnapshotId = scanVersion;
+            }
         }
         if (scanSnapshotId != null) {
             long id = Long.parseLong(scanSnapshotId);
             long millis = wrapped.snapshotManager().snapshot(id).timeMillis();
-            Snapshot otherSnapshot = other.snapshotManager().earlierOrEqualTimeMills(millis);
-            long otherId;
+            Snapshot otherSnapshot = otherSnapshotAt(millis);
             if (otherSnapshot == null) {
-                otherId = Snapshot.FIRST_SNAPSHOT_ID;
+                // Preserve the original snapshot-1 fallback for chain tables.
+                result.put(
+                        scanSnapshotIdOptionKey,
+                        String.valueOf(
+                                coreOptions().isChainTable()
+                                        ? Snapshot.FIRST_SNAPSHOT_ID
+                                        : EMPTY_BRANCH_SNAPSHOT_ID));
             } else {
-                otherId = otherSnapshot.id();
+                result.put(scanSnapshotIdOptionKey, String.valueOf(otherSnapshot.id()));
             }
-            result.put(scanSnapshotIdOptionKey, String.valueOf(otherId));
         }
 
         // bucket number of main branch and other branch are very likely different,
@@ -236,6 +284,82 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         result.remove(CoreOptions.BUCKET.key());
 
         return result;
+    }
+
+    @Nullable
+    private Snapshot otherSnapshotAt(long millis) {
+        Snapshot snapshot = other.snapshotManager().earlierOrEqualTimeMills(millis);
+        return snapshot == null && !coreOptions().isChainTable()
+                ? other.snapshotManager().earliestSnapshot()
+                : snapshot;
+    }
+
+    /** Resolve both branches once for data reads and partition listing. */
+    public FileStoreTable pinBranchSnapshots(Snapshot current) {
+        // A fixed snapshot on one branch does not pin the other branch.
+        if (coreOptions().isChainTable()
+                || (coreOptions().scanSnapshotId() != null
+                        && other.coreOptions().scanSnapshotId() != null)) {
+            return this;
+        }
+        return new PinnedBranchTable(this, current);
+    }
+
+    private static final class PinnedBranchTable extends FallbackReadFileStoreTable {
+        private final Snapshot current;
+        @Nullable private final Snapshot pinned;
+        @Nullable private final RuntimeException failure;
+
+        private PinnedBranchTable(FallbackReadFileStoreTable table, Snapshot current) {
+            super(table.wrapped, table.other, table.wrappedFirst);
+            this.current = current;
+            Snapshot resolved = null;
+            RuntimeException error = null;
+            try {
+                resolved = table.resolveOtherSnapshot(current);
+            } catch (RuntimeException e) {
+                // An exact index match never needs to open the branch.
+                error = e;
+            }
+            this.pinned = resolved;
+            this.failure = error;
+        }
+
+        @Override
+        public DataTableScan newFallbackScan(Function<FileStoreTable, DataTableScan> scanCreator) {
+            if (failure != null) {
+                throw failure;
+            }
+            return super.createFallbackScan(
+                    pinned == null,
+                    branch -> {
+                        DataTableScan scan = scanCreator.apply(branch);
+                        DataEvolutionBatchScan.pinStartingSnapshot(
+                                scan, branch == other() ? pinned : current);
+                        return scan;
+                    });
+        }
+    }
+
+    @Nullable
+    private Snapshot resolveOtherSnapshot(Snapshot current) {
+        if (other.snapshotManager().latestSnapshotId() == null) {
+            return null;
+        }
+        CoreOptions options = other.coreOptions();
+        String tag = coreOptions().scanTagName();
+        // Align by time only when there is no selector or the shared tag is missing.
+        if (!TimeTravelUtil.hasTimeTravelOptions(options.toConfiguration())
+                || (tag != null
+                        && (tag.equals(options.scanTagName()) || tag.equals(options.scanVersion()))
+                        && !other.tagManager().tagExists(tag))) {
+            Snapshot snapshot = otherSnapshotAt(current.timeMillis());
+            if (snapshot != null) {
+                validateSnapshotTime(current, snapshot);
+            }
+            return snapshot;
+        }
+        return TimeTravelUtil.tryTravelToSnapshot(other).orElse(null);
     }
 
     @Override
@@ -249,10 +373,105 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
     }
 
     public DataTableScan newFallbackScan(Function<FileStoreTable, DataTableScan> scanCreator) {
-        validateSchema();
+        boolean otherIsEmpty =
+                !coreOptions().isChainTable()
+                        && Objects.equals(
+                                other.coreOptions().scanSnapshotId(), EMPTY_BRANCH_SNAPSHOT_ID);
+        return createFallbackScan(otherIsEmpty, scanCreator);
+    }
+
+    private DataTableScan createFallbackScan(
+            boolean otherIsEmpty, Function<FileStoreTable, DataTableScan> scanCreator) {
+        if (!otherIsEmpty) {
+            validateSchema();
+        }
         FileStoreTable first = wrappedFirst ? wrapped : other;
         FileStoreTable second = wrappedFirst ? other : wrapped;
-        return new FallbackReadScan(first, second, wrapped.schema(), scanCreator);
+        if (coreOptions().isChainTable()) {
+            return new FallbackReadScan(first, second, wrapped.schema(), scanCreator);
+        }
+        if (otherIsEmpty) {
+            LOG.warn(
+                    "Skipping branch '{}' because it was empty when resolving this read of branch '{}'.",
+                    other.coreOptions().branch(),
+                    wrapped.coreOptions().branch());
+        } else {
+            validateSnapshotTime();
+        }
+        return new FallbackReadScan(
+                first,
+                second,
+                wrapped.schema(),
+                table -> {
+                    if (table == other && otherIsEmpty) {
+                        return new EmptyBranchScan();
+                    }
+                    return scanCreator.apply(table);
+                });
+    }
+
+    private void validateSnapshotTime() {
+        Long mainId = wrapped.coreOptions().scanSnapshotId();
+        Long otherId = other.coreOptions().scanSnapshotId();
+        if (mainId == null || otherId == null) {
+            return;
+        }
+        validateSnapshotTime(
+                wrapped.snapshotManager().snapshot(mainId),
+                other.snapshotManager().snapshot(otherId));
+    }
+
+    private void validateSnapshotTime(Snapshot mainSnapshot, Snapshot otherSnapshot) {
+        if (otherSnapshot.timeMillis() <= mainSnapshot.timeMillis()) {
+            return;
+        }
+        Preconditions.checkArgument(
+                coreOptions()
+                        .toConfiguration()
+                        .get(CoreOptions.SCAN_FALLBACK_BRANCH_ALLOW_EARLIEST_SNAPSHOT),
+                "Snapshot %s (time %s) of branch '%s' is later than the requested snapshot %s (time %s). "
+                        + "Set '%s' to true to allow reading it.",
+                otherSnapshot.id(),
+                otherSnapshot.timeMillis(),
+                other.coreOptions().branch(),
+                mainSnapshot.id(),
+                mainSnapshot.timeMillis(),
+                CoreOptions.SCAN_FALLBACK_BRANCH_ALLOW_EARLIEST_SNAPSHOT.key());
+        LOG.warn(
+                "Reading snapshot {} (time {}) of branch '{}' after the requested time {} because '{}' is enabled.",
+                otherSnapshot.id(),
+                otherSnapshot.timeMillis(),
+                other.coreOptions().branch(),
+                mainSnapshot.timeMillis(),
+                CoreOptions.SCAN_FALLBACK_BRANCH_ALLOW_EARLIEST_SNAPSHOT.key());
+    }
+
+    private static class EmptyBranchScan implements DataTableScan {
+
+        @Override
+        public DataTableScan withShard(int indexOfThisSubtask, int numberOfParallelSubtasks) {
+            return this;
+        }
+
+        @Override
+        public InnerTableScan withFilter(Predicate predicate) {
+            return this;
+        }
+
+        @Override
+        public InnerTableScan withInternalPartitionFilter(PartitionPredicate partitionPredicate) {
+            return this;
+        }
+
+        @Override
+        public Plan plan() {
+            return new DataFilePlan<>(Collections.emptyList());
+        }
+
+        @Override
+        public List<PartitionEntry> listPartitionEntries() {
+            return Collections.emptyList();
+        }
     }
 
     protected void validateSchema() {
@@ -478,6 +697,20 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
             this.readType = readType;
             mainScan.withReadType(readType);
             fallbackScan.withReadType(readType);
+            return this;
+        }
+
+        @Override
+        public FallbackReadScan withRowRanges(List<Range> ranges) {
+            mainScan.withRowRanges(ranges);
+            fallbackScan.withRowRanges(ranges);
+            return this;
+        }
+
+        @Override
+        public FallbackReadScan withRowRangeIndex(RowRangeIndex index) {
+            mainScan.withRowRangeIndex(index);
+            fallbackScan.withRowRangeIndex(index);
             return this;
         }
 

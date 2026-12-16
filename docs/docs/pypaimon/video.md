@@ -156,9 +156,10 @@ video = pm.BlobDescriptor(
 frames.add_video(video, episode_43_rows)
 ```
 
-PyAV indexes supported ISO BMFF videos (e.g. MP4); other decodable videos fall back
-to scanning. Index generation uses temporary disk; readers cache up to 1 MiB of
-entry pages per index and 4,096 ordinal lookups per search view.
+Readers derive frame locations from ordinary MP4 sample tables and cache them per
+video in each process. Unsupported containers use the decoder's scan path.
+The writer records moov locations while copying video bytes; no separate keyframe
+index is generated.
 
 The writer deduplicates exact payload descriptor identity inside each `.video`
 file. Its video grouping policy coordinates normal, BLOB, and vector rolling
@@ -212,6 +213,71 @@ The generic `update()` API rejects assignments to the configured
 `video-frame-field`; use `replace_video()` so Paimon can preserve the complete
 video payload and its embedded row-to-frame mapping.
 
+### Create a temporary URL for a video clip
+
+With `pypaimon[oss]`, use `table.videos()` when each key identifies one
+complete MP4 BLOB. It uses the same key lookup as `table.blobs()`.
+
+```python
+from datetime import timedelta
+
+store = table.videos(column="content", key_column="id")
+with store.get_object(key="video_001", range="frames=48-95") as video:
+    url = video.to_presigned_url(validity=timedelta(minutes=30))
+    # Wait for the consumer to finish reading the URL inside the block.
+```
+
+Frame numbers start at zero, follow presentation order and include both
+endpoints. The example selects 48 frames. Use `frames=48-` for all remaining
+frames or omit `range` for the whole video. Use `table.blobs()` for byte
+ranges. A byte range passed to `VideoClip.from_blob` must itself contain a
+complete MP4.
+
+For tables with one row per frame, read the column with
+`blob-as-descriptor=true` and order the frames by presentation index.
+
+```python
+from datetime import timedelta
+from pypaimon.multimodal import VideoClip
+
+with VideoClip.from_frames(table, ordered_frames) as clip:
+    url = clip.to_presigned_url(timedelta(minutes=15))
+    # The consumer must finish reading the URL before leaving this block.
+```
+
+`MultimodalTable.video_clip(ordered_frames)` is the equivalent table method.
+Both `table.videos()` and `VideoClip.from_blob()` reject frame rows, including
+rows with a byte range. To select the underlying MP4 explicitly, pass
+`row.descriptor.payload_descriptor` for a frame row returned by `table.blobs()`.
+To select frames within a complete MP4 BLOB use
+`VideoClip.from_blob(table, blob, start_frame=0, frame_count=120)`.
+`clip.plan()` inspects the MP4 index and the initial sample headers without
+writing objects or decoding frames. The plan reports the byte offset, byte
+length, output frame count and native dimensions.
+
+The reader requires a non-fragmented MP4 with one video track and a readable
+sample index. For the full frame range, OSS copies the exact MP4 payload,
+preserving variable frame timing and any audio tracks. For a subrange, the
+reader uploads a small MP4 header and copies encoded packets with UploadPartCopy.
+Subranges require a single constant-rate AVC or HEVC track, no other tracks,
+a decodable IDR start and contiguous samples. A cut that would add or omit
+frames raises `VideoClipError`. No re-encoding or automatic resizing occurs.
+
+The default placement is a unique `_videourl_*.mp4` object beside the source.
+Use `staging_prefix="oss://my-bucket/tmp/video/"` to choose another private
+same-region prefix. Credentials must allow source reads, target writes, reads
+and deletion. The signed HTTPS endpoint is public by default. Set
+`internal=True` when the consumer has OSS intranet access.
+
+Context exit or `clip.close()` attempts to delete each temporary copy using
+current credentials. If multipart completion times out, the reader checks
+the destination's upload marker before deleting it. If ownership cannot be
+verified, the reader leaves the object in place. Versioned destinations
+require `oss:DeleteObjectVersion` on the staging prefix for cleanup.
+URL expiration alone does not remove objects. Configure a lifecycle rule
+for abandoned copies, including noncurrent versions when applicable.
+Do not log or persist signed URLs.
+
 ### Read with PyTorch DataLoader
 
 Install the PyTorch extra, then convert the multimodal scan directly. Unlike a
@@ -245,6 +311,34 @@ bytes. `VideoFrameCollator` owns a bounded, process-local LRU cache keyed by the
 physical video range, so different frame descriptors reuse one decoder session
 in each DataLoader worker. `decoder_factory(stream)` opens any codec library;
 `decode_fn(decoder, frame_index, row)` receives the embedded frame ordinal.
+
+Set `read.video.max-cached-files` on the table to reuse Arrow S3/OSS input
+handles across MP4 payloads in a `.video` file (per collator, default: 0).
+Collators in one process can share parsed MP4 indexes when they use the same
+FileIO and `metadata_cache` instance with a cache-aware decoder. The sequential
+decoder below opens its own MP4 container.
+
+For the built-in indexed reader, pass one cache to LeRobot datasets using the
+same table/FileIO. This also applies to `PaimonDatasetReader` and its temporal
+windows through `video_metadata_cache`:
+
+```python
+import pypaimon.multimodal as pm
+
+cache = pm.VideoMetadataCache()
+first = pm.PaimonLeRobotDataset(table, video_backend="pyav", video_metadata_cache=cache)
+second = pm.PaimonLeRobotDataset(table, video_backend="pyav", video_metadata_cache=cache)
+try:
+    a = first[0]
+    b = second[0]  # Reuses the first reader's parsed MP4 index.
+finally:
+    first.close()
+    second.close()
+```
+
+Caches are process-local. Create shared caches inside each worker; using a cache
+inherited through fork raises an error, including through an inherited collator.
+Create the collators and their shared cache inside the worker.
 
 ```python
 import av
@@ -287,6 +381,7 @@ collator = pm.VideoFrameCollator(
     decode_fn=decode_frame,
     output_column="frame",
     max_open_videos=4,
+    decode_parallelism=4,
 )
 
 loader = DataLoader(
@@ -338,3 +433,8 @@ for batch in loader:
 Install `pypaimon[torch,video]` for the PyAV path, or install TorchCodec
 separately. Omit `video_backend` to select an available decoder. The decoder
 and range cache stay local to each DataLoader worker.
+
+Set `decode_parallelism` to decode distinct videos concurrently within a batch.
+It defaults to `1`; callbacks sharing mutable state must be thread-safe before
+increasing it. Concurrency is capped by `max_open_videos`, and input row order
+is preserved. Decoder creation remains sequential.

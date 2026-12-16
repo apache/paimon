@@ -21,6 +21,7 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.VectorDistanceRange;
 
 import java.io.Serializable;
 import java.util.Map;
@@ -43,6 +44,12 @@ public interface VectorSearchBuilder extends Serializable {
     /** The vector to search. */
     VectorSearchBuilder withVector(float[] vector);
 
+    /** Rank each multivector row once using the sum of its best cosine matches. */
+    default VectorSearchBuilder withMultiVector(float[][] vectors) {
+        throw new UnsupportedOperationException(
+                "Multivector queries are not supported by this builder.");
+    }
+
     /** Option for vector indexes. */
     default VectorSearchBuilder withOption(String key, String value) {
         throw new UnsupportedOperationException(
@@ -60,6 +67,21 @@ public interface VectorSearchBuilder extends Serializable {
 
     /** Create vector read to read index files. */
     VectorRead newVectorRead();
+
+    /**
+     * Creates a range read for a Data Evolution or primary-key table. Bounds are inclusive.
+     * Distances are squared L2, one minus cosine similarity, or negative inner product, depending
+     * on the index metric. Quantized indexes use estimated distances. Search options can restrict
+     * probing.
+     *
+     * <p>Pass query vectors at execution time. Use {@code searchBatch} with a {@link
+     * VectorRangeRead.ResultConsumer} to stream matches on either table type, or set a positive
+     * {@link #withLimit(int)} and use {@link VectorRangeRead#searchTopK} to select the best matches
+     * per query across all tasks.
+     */
+    default VectorRangeRead newVectorRangeRead(VectorDistanceRange distanceRange) {
+        throw new UnsupportedOperationException("This table does not support vector range search.");
+    }
 
     /** Execute vector index search in local. */
     default GlobalIndexResult executeLocal() {

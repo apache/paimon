@@ -84,6 +84,10 @@ public class CoreOptions implements Serializable {
     public static final String AGG_FUNCTION = "aggregate-function";
     public static final String DEFAULT_AGG_FUNCTION = "default-aggregate-function";
 
+    public static final String SUM_FAIL_ON_OVERFLOW = "sum.fail-on-overflow";
+
+    public static final String PRODUCT_FAIL_ON_OVERFLOW = "product.fail-on-overflow";
+
     public static final String IGNORE_RETRACT = "ignore-retract";
 
     public static final String NESTED_KEY = "nested-key";
@@ -99,6 +103,8 @@ public class CoreOptions implements Serializable {
     public static final String LIST_AGG_DELIMITER = "list-agg-delimiter";
 
     public static final String MERGE_MAP_TS_FIELD = "ts-field";
+
+    public static final String MERGE_MAP_OVERWRITE_ON_EQUAL_TS = "overwrite-on-equal-ts";
 
     public static final String MAP_STORAGE_LAYOUT = "map.storage-layout";
 
@@ -282,6 +288,18 @@ public class CoreOptions implements Serializable {
     @ExcludeFromDocumentation("Avoid using deprecated options")
     public static final ConfigOption<String> BRANCH =
             key("branch").stringType().defaultValue("main").withDescription("Specify branch name.");
+
+    public static final ConfigOption<Boolean> LAKE_STREAM_ENABLED =
+            key("lakestream.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to enable lake-stream mode. When enabled, regular writes are "
+                                    + "routed to the Lakestream Store. The Lakestream Store's tiering "
+                                    + "service asynchronously writes data to Paimon. Reads from the "
+                                    + "original table name access only Paimon, while reads from the "
+                                    + "'$rt'-suffixed table name combine Paimon and Lakestream Store "
+                                    + "data.");
 
     public static final ConfigOption<Boolean> CHAIN_TABLE_ENABLED =
             key("chain-table.enabled")
@@ -961,11 +979,11 @@ public class CoreOptions implements Serializable {
                                             "Whether to consider blob file size as a factor when performing scan splitting.")
                                     .build());
 
-    // Keep this default in sync with BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE (= 4 * 1024).
+    // Keep this default in sync with BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE.
     public static final ConfigOption<MemorySize> BLOB_COPY_BUFFER_SIZE =
             key("blob.copy-buffer-size")
                     .memoryType()
-                    .defaultValue(MemorySize.parse("4 kb"))
+                    .defaultValue(MemorySize.parse("256 kb"))
                     .withDescription(
                             "Buffer size used when copying BLOB payloads into BLOB files.");
 
@@ -1012,15 +1030,16 @@ public class CoreOptions implements Serializable {
                     .defaultValue(false)
                     .withDescription(
                             "Enable the REST catalog's server-side table commit lease capability. "
-                                    + "Writers acquire a lease only when rest.commit.acquire-lock is enabled.");
+                                    + "Writers acquire a lease only when rest.commit.retry-acquire-lock is enabled.");
 
-    public static final ConfigOption<Boolean> REST_COMMIT_ACQUIRE_LOCK =
-            key("rest.commit.acquire-lock")
+    public static final ConfigOption<Boolean> REST_COMMIT_RETRY_ACQUIRE_LOCK =
+            key("rest.commit.retry-acquire-lock")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Whether this writer acquires a REST commit lease for each publication "
-                                    + "attempt. Can be set dynamically for a writer and requires "
+                            "Whether this writer acquires a REST commit lease when retrying a conflicting publication. "
+                                    + "The first attempt is optimistic for retryable operations. Rollback as latest and "
+                                    + "manifest repair acquire the lease before preparing their single attempt. Can be set dynamically for a writer and requires "
                                     + "rest.commit.lock-enabled on the server-side table.");
 
     public static final ConfigOption<Duration> COMMIT_TIMEOUT =
@@ -1062,7 +1081,10 @@ public class CoreOptions implements Serializable {
                     .defaultValue(200)
                     .withDescription(
                             "The size amplification is defined as the amount (in percentage) of additional storage "
-                                    + "needed to store a single byte of data in the merge tree for changelog mode table.");
+                                    + "needed to store a single byte of data in the merge tree for changelog mode table. "
+                                    + "For incremental data-evolution compaction, this limits fully superseded "
+                                    + "file bytes relative to files still supplying current columns. "
+                                    + "Files with row-level fallbacks count as live.");
 
     public static final ConfigOption<Boolean> COMPACTION_FORCE_UP_LEVEL_0 =
             key("compaction.force-up-level-0")
@@ -1078,7 +1100,8 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Percentage flexibility while comparing sorted run size for changelog mode table. If the candidate sorted run(s) "
                                     + "size is 1% smaller than the next sorted run's size, then include next sorted run "
-                                    + "into this candidate set.");
+                                    + "into this candidate set. Also applies to newest-first column-file "
+                                    + "version selection in incremental data-evolution compaction.");
 
     public static final ConfigOption<Integer> COMPACT_OFFPEAK_START_HOUR =
             key("compaction.offpeak.start.hour")
@@ -1257,15 +1280,20 @@ public class CoreOptions implements Serializable {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Whether to remove the whole row in aggregation engine when -D records are received.");
+                            "Whether to remove the whole row in aggregation engine when -D records are received. "
+                                    + "Records after a -D start a new aggregate only if the -D is merged together "
+                                    + "with the older records of the same key. If the -D and later records are "
+                                    + "merged without them first, for example when written in the same commit, "
+                                    + "the older aggregate is kept.");
 
-    @Immutable
     public static final ConfigOption<Boolean> PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE =
             key("partial-update.remove-record-on-delete")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Whether to remove the whole row in partial-update engine when -D records are received.");
+                            "Whether to remove the whole row in partial-update engine when -D records are received. "
+                                    + "It can be changed from false to true on an existing table through ALTER TABLE, "
+                                    + "but not back to false, and not through dynamic options.");
 
     @Immutable
     public static final ConfigOption<String> PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP =
@@ -1707,6 +1735,16 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Level threshold of lookup to generate remote lookup files. "
                                     + "Level files below this threshold will not generate remote lookup files.");
+
+    public static final ConfigOption<Boolean> LOOKUP_REMOTE_POSITION_AND_SEQUENCE_ENABLED =
+            key("lookup.remote-file.position-and-sequence.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Store only sequence-field values alongside row positions in compaction remote lookup files. "
+                                    + "Applies to deduplicate tables with deletion vectors, configured sequence fields, "
+                                    + "no lookup changelog and no record-level expiration. "
+                                    + "This option is to avoid invalidating old remote lookup files for existing tables.");
 
     public static final ConfigOption<Integer> READ_BATCH_SIZE =
             key("read.batch-size")
@@ -2400,6 +2438,17 @@ public class CoreOptions implements Serializable {
                                     + "falls through to the current branch, which can mask data issues. "
                                     + "Set this to true to surface fallback branch errors to the caller instead.");
 
+    public static final ConfigOption<Boolean> SCAN_FALLBACK_BRANCH_ALLOW_EARLIEST_SNAPSHOT =
+            key("scan.fallback-branch.allow-earliest-snapshot")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to allow reading the earliest available snapshot of a fallback or primary branch "
+                                    + "when no snapshot exists at or before the current branch's requested snapshot time. "
+                                    + "This applies to snapshot-ID time travel, including numeric scan.version. "
+                                    + "By default, such reads fail unless the other branch has no snapshots. "
+                                    + "Enabling this option may read data committed after the requested time.");
+
     public static final ConfigOption<String> SCAN_PRIMARY_BRANCH =
             key("scan.primary-branch")
                     .stringType()
@@ -2454,60 +2503,6 @@ public class CoreOptions implements Serializable {
                     .noDefaultValue()
                     .withDescription(
                             "The definition query text of materialized table, text is expanded in contrast to the original SQL.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_INTERVAL_FRESHNESS =
-            key("materialized-table.interval-freshness")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription(
-                            "the freshness interval of materialized table which is used to determine the physical refresh mode.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableIntervalFreshnessTimeUnit>
-            MATERIALIZED_TABLE_INTERVAL_FRESHNESS_TIME_UNIT =
-                    key("materialized-table.interval-freshness.time-unit")
-                            .enumType(MaterializedTableIntervalFreshnessTimeUnit.class)
-                            .noDefaultValue()
-                            .withDescription("The time unit of freshness interval.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableRefreshMode>
-            MATERIALIZED_TABLE_LOGICAL_REFRESH_MODE =
-                    key("materialized-table.logical-refresh-mode")
-                            .enumType(MaterializedTableRefreshMode.class)
-                            .noDefaultValue()
-                            .withDescription("the logical refresh mode of materialized table.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableRefreshMode> MATERIALIZED_TABLE_REFRESH_MODE =
-            key("materialized-table.refresh-mode")
-                    .enumType(MaterializedTableRefreshMode.class)
-                    .noDefaultValue()
-                    .withDescription("the physical refresh mode of materialized table.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<MaterializedTableRefreshStatus>
-            MATERIALIZED_TABLE_REFRESH_STATUS =
-                    key("materialized-table.refresh-status")
-                            .enumType(MaterializedTableRefreshStatus.class)
-                            .noDefaultValue()
-                            .withDescription("the refresh status of materialized table.");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_REFRESH_HANDLER_DESCRIPTION =
-            key("materialized-table.refresh-handler-description")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription(
-                            "The summary description of materialized table's refresh handler");
-
-    @ExcludeFromDocumentation("Only used internally to support materialized table")
-    public static final ConfigOption<String> MATERIALIZED_TABLE_REFRESH_HANDLER_BYTES =
-            key("materialized-table.refresh-handler-bytes")
-                    .stringType()
-                    .noDefaultValue()
-                    .withDescription("The serialized refresh handler of materialized table.");
 
     public static final ConfigOption<Boolean> DISABLE_ALTER_COLUMN_NULL_TO_NOT_NULL =
             ConfigOptions.key("alter-column-null-to-not-null.disabled")
@@ -2734,6 +2729,21 @@ public class CoreOptions implements Serializable {
                                     + "selected row count is no more than "
                                     + "data-evolution.row-sidecar.max-selected-rows.");
 
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_DATA_FILE_DV_PUSHDOWN_ENABLED =
+            key("data-evolution.data-file-dv-pushdown.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to prune a contiguous deletion span from data file reads. "
+                                    + "When the deletions of a Parquet data file form one "
+                                    + "contiguous span of physical rows covering at least half "
+                                    + "of the file, the scan skips that span and reads the "
+                                    + "remaining rows as ranges. This applies only when the "
+                                    + "scan has no other row-range or file-index selection; "
+                                    + "scattered deletions also keep the regular read path. "
+                                    + "The deletion vector is still applied on top, so results "
+                                    + "never change.");
+
     public static final ConfigOption<Boolean> DATA_EVOLUTION_MERGED_READ_STATS_PUSHDOWN_ENABLED =
             key("data-evolution.merged-read.stats-pushdown.enabled")
                     .booleanType()
@@ -2764,6 +2774,30 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Whether to persist source when process merge into action on data evolution table.");
 
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_MERGE_INTO_JOIN_REUSE =
+            key("data-evolution.merge-into.join-reuse")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to reuse a disk-persisted match result between deterministic "
+                                    + "UPDATE and INSERT actions on data evolution tables without "
+                                    + "DELETE actions or dedicated BLOB/VECTOR columns. This replaces "
+                                    + "the two action joins with a full outer join and trades repeated "
+                                    + "target scans for shuffle and executor-local disk storage. "
+                                    + "Requires Spark adaptive query execution and adaptive partition "
+                                    + "coalescing; otherwise the original join path is used.");
+
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_MERGE_INTO_NARROW_SOURCE =
+            key("data-evolution.merge-into.join-reuse.narrow-source.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether Spark MERGE join reuse excludes INSERT-only source columns from "
+                                    + "the shared result and reads them again from a pinned source snapshot. "
+                                    + "Requires join reuse, a simple Paimon append source and an INT or BIGINT "
+                                    + "equality key. It reduces shared shuffle and cache size at the cost of "
+                                    + "another source scan. Unsupported sources use the original shared result.");
+
     public static final ConfigOption<Boolean> DATA_EVOLUTION_COMPACTION_SPLIT_LARGE_FILES =
             key("data-evolution.compaction.split-large-files")
                     .booleanType()
@@ -2777,6 +2811,21 @@ public class CoreOptions implements Serializable {
                                     + "BLOB or VECTOR file range. Actual output sizes may differ from the target. "
                                     + "Row IDs and logical deletions are preserved, and associated "
                                     + "BLOB and VECTOR files are not rewritten by this option.");
+
+    public static final ConfigOption<Boolean> DATA_EVOLUTION_COMPACTION_INCREMENTAL_ENABLED =
+            key("data-evolution.compaction.incremental.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Compact a newest-first prefix of column-file versions within "
+                                    + "one row-ID range, writing only their columns and retaining "
+                                    + "older files. Applies to normal, BLOB and VECTOR files when their "
+                                    + "compaction is enabled. Uses compaction.min.file-num for normal/VECTOR "
+                                    + "files and the existing two-file trigger for BLOB files, plus "
+                                    + "compaction.size-ratio and compaction.max-size-amplification-percent. "
+                                    + "Nested ROW columns are projected by written leaf field IDs. "
+                                    + "Partial normal rewrites keep their complete row-ID range. Eligible "
+                                    + "oversized normal files select all normal versions for splitting.");
 
     public static final ConfigOption<Boolean> DATA_EVOLUTION_COMPACTION_DISCARD_CONFLICTING_TASKS =
             key("data-evolution.compaction.discard-conflicting-tasks")
@@ -2830,12 +2879,14 @@ public class CoreOptions implements Serializable {
                     .defaultValue(false)
                     .withDescription("Whether index file in data file directory.");
 
-    public static final ConfigOption<String> GLOBAL_INDEX_EXTERNAL_PATH =
-            key("global-index.external-path")
+    public static final ConfigOption<String> GLOBAL_INDEX_EXTERNAL_PATHS =
+            key("global-index.external-paths")
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "Global index root directory, if not set, the global index files will be stored under the <table-root-directory>/index.");
+                            "Comma-separated global index root directories. "
+                                    + "New index files are distributed in round-robin order. "
+                                    + "An empty value uses <table-root-directory>/index.");
 
     public static final ConfigOption<GlobalIndexColumnUpdateAction>
             GLOBAL_INDEX_COLUMN_UPDATE_ACTION =
@@ -2876,6 +2927,15 @@ public class CoreOptions implements Serializable {
                     .noDefaultValue()
                     .withFallbackKeys(FILE_COMPRESSION.key())
                     .withDescription("Format table file compression.");
+
+    public static final ConfigOption<Boolean> FORMAT_TABLE_FILE_SUFFIX_ENABLED =
+            key("format-table.file.suffix.enabled")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Whether to include the file format suffix in data file names written "
+                                    + "by the Paimon implementation of a format table. Compression "
+                                    + "suffixes are unaffected.");
 
     public static final ConfigOption<String> FORMAT_TABLE_COMMIT_HIVE_SYNC_URI =
             ConfigOptions.key("format-table.commit-hive-sync-url")
@@ -3002,6 +3062,14 @@ public class CoreOptions implements Serializable {
                                     + "HTTP 404 is handled by 'blob-write-null-on-missing-file'. "
                                     + "When false, the write fails when the descriptor is read.");
 
+    public static final ConfigOption<Boolean> BLOB_TRANSFER_METRICS_ENABLED =
+            key("blob-transfer-metrics.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Collect additional Blob copy duration, failed-copy payload bytes and "
+                                    + "terminal HTTP 503 metrics when a metric registry is provided.");
+
     public static final ConfigOption<Boolean> COMMIT_DISCARD_DUPLICATE_FILES =
             key("commit.discard-duplicate-files")
                     .booleanType()
@@ -3107,8 +3175,32 @@ public class CoreOptions implements Serializable {
     public static final ConfigOption<GlobalIndexSearchMode> SCALAR_INDEX_SEARCH_MODE =
             key("scalar-index.search-mode")
                     .enumType(GlobalIndexSearchMode.class)
+                    .defaultValue(GlobalIndexSearchMode.FULL)
+                    .withDescription(
+                            "Search mode for ordinary Data Evolution scalar batch scans. An explicit "
+                                    + "setting also serves as a fallback for scalar prefilters.");
+
+    public static final ConfigOption<Integer> DATA_EVOLUTION_SCALAR_INDEX_MAX_SELECTION_RANGES =
+            key("data-evolution.scalar-index.max-selection-ranges")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Maximum number of disjoint candidate row-ID ranges when scalar global index "
+                                    + "results are evaluated during planning for Data Evolution batch scans. "
+                                    + "If the selection exceeds the limit, use ordinary data splits. "
+                                    + "Full and detail can prune file groups after building the ordinary scan plan. "
+                                    + "Fast uses the original scan, which can include matching rows outside index coverage. "
+                                    + "Start with 100000 when fragmented candidate ranges slow planning. "
+                                    + "An unset value or 0 disables the limit.");
+
+    public static final ConfigOption<GlobalIndexSearchMode> SCALAR_INDEX_PREFILTER_SEARCH_MODE =
+            key("scalar-index.prefilter.search-mode")
+                    .enumType(GlobalIndexSearchMode.class)
                     .defaultValue(GlobalIndexSearchMode.FAST)
-                    .withDescription("Search mode for scalar index queries.");
+                    .withDescription(
+                            "Search mode for scalar prefilters in vector and full-text search. If "
+                                    + "unset, use an explicit scalar-index.search-mode, then an "
+                                    + "explicit global-index.search-mode, then fast.");
 
     public static final ConfigOption<GlobalIndexSearchMode> VECTOR_INDEX_SEARCH_MODE =
             key("vector-index.search-mode")
@@ -3121,6 +3213,18 @@ public class CoreOptions implements Serializable {
                     .enumType(GlobalIndexSearchMode.class)
                     .defaultValue(GlobalIndexSearchMode.FAST)
                     .withDescription("Search mode for full-text index queries.");
+
+    public static final ConfigOption<Integer> VECTOR_INDEX_POST_FILTER_CANDIDATES_FACTOR =
+            key("vector-index.post-filter.candidates-factor")
+                    .intType()
+                    .defaultValue(10)
+                    .withDescription(
+                            "Positive multiplier of the original Top-K for a single ANN query "
+                                    + "when scalar indexes cannot evaluate a DE vector search filter. "
+                                    + "The candidate count is at least the reranking limit and capped by "
+                                    + "the shard size and integer limit. Candidates are checked against "
+                                    + "the pinned data; fewer than Top-K matches are returned without retry "
+                                    + "or raw scoring of indexed ranges.");
 
     public static final ConfigOption<Boolean> GLOBAL_INDEX_FILTER_REFINE_FROM_DATA =
             key("global-index.filter.refine-from-data")
@@ -3223,6 +3327,16 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "The batch size for lateral vector search. Each batch executes vector "
                                     + "topK search and table lookup for multiple query vectors.");
+
+    public static final ConfigOption<Integer> PK_INDEX_BUILD_PARALLELISM =
+            key("pk-index.build.parallelism")
+                    .intType()
+                    .defaultValue(1)
+                    .withDescription(
+                            "The maximum number of concurrent primary-key index build tasks per "
+                                    + "writer instance, shared by its index columns and buckets. "
+                                    + "Must be greater than zero. Increasing this value may increase "
+                                    + "memory and I/O usage.");
 
     public static final ConfigOption<String> GLOBAL_INDEX_BTREE_INDEX_COLUMNS =
             key("global-index.btree.index-columns")
@@ -3520,14 +3634,14 @@ public class CoreOptions implements Serializable {
 
     public boolean fieldSumAggFailOnOverflow(String fieldName) {
         return options.get(
-                key(FIELDS_PREFIX + "." + fieldName + ".sum.fail-on-overflow")
+                key(FIELDS_PREFIX + "." + fieldName + "." + SUM_FAIL_ON_OVERFLOW)
                         .booleanType()
                         .defaultValue(false));
     }
 
     public boolean fieldProductAggFailOnOverflow(String fieldName) {
         return options.get(
-                key(FIELDS_PREFIX + "." + fieldName + ".product.fail-on-overflow")
+                key(FIELDS_PREFIX + "." + fieldName + "." + PRODUCT_FAIL_ON_OVERFLOW)
                         .booleanType()
                         .defaultValue(false));
     }
@@ -3835,6 +3949,10 @@ public class CoreOptions implements Serializable {
         return options.get(LOOKUP_REMOTE_LEVEL_THRESHOLD);
     }
 
+    public boolean lookupRemotePositionAndSequenceEnabled() {
+        return options.get(LOOKUP_REMOTE_POSITION_AND_SEQUENCE_ENABLED);
+    }
+
     public double lookupCacheHighPrioPoolRatio() {
         return options.get(LOOKUP_CACHE_HIGH_PRIO_POOL_RATIO);
     }
@@ -3994,8 +4112,8 @@ public class CoreOptions implements Serializable {
         return options.get(REST_COMMIT_LOCK_ENABLED);
     }
 
-    public boolean restCommitAcquireLock() {
-        return options.get(REST_COMMIT_ACQUIRE_LOCK);
+    public boolean restCommitRetryAcquireLock() {
+        return options.get(REST_COMMIT_RETRY_ACQUIRE_LOCK);
     }
 
     public long commitTimeout() {
@@ -4084,17 +4202,24 @@ public class CoreOptions implements Serializable {
         return options.get(INDEX_FILE_IN_DATA_FILE_DIR);
     }
 
-    public Path globalIndexExternalPath() {
-        String pathString = options.get(GLOBAL_INDEX_EXTERNAL_PATH);
+    public List<Path> globalIndexExternalPaths() {
+        boolean multiple = options.contains(GLOBAL_INDEX_EXTERNAL_PATHS);
+        String pathString =
+                multiple
+                        ? options.get(GLOBAL_INDEX_EXTERNAL_PATHS)
+                        : options.get("global-index.external-path");
         if (pathString == null || pathString.isEmpty()) {
-            return null;
+            return Collections.emptyList();
         }
-        Path path = new Path(pathString);
-        String scheme = path.toUri().getScheme();
-        if (scheme == null) {
-            throw new IllegalArgumentException("scheme should not be null: " + path);
+        String[] values = multiple ? pathString.split(",") : new String[] {pathString};
+        List<Path> paths = new ArrayList<>();
+        for (String value : values) {
+            Path path = new Path(multiple ? value.trim() : value);
+            checkArgument(path.toUri().getScheme() != null, "scheme should not be null: %s", path);
+            paths.add(path);
         }
-        return path;
+        checkArgument(!paths.isEmpty(), "global index external paths is empty");
+        return paths;
     }
 
     public GlobalIndexColumnUpdateAction globalIndexColumnUpdateAction() {
@@ -4369,6 +4494,49 @@ public class CoreOptions implements Serializable {
         return options.get(DATA_FILE_EXTERNAL_PATHS);
     }
 
+    /** Returns all configured external data paths without applying the write strategy. */
+    public List<Path> dataFileExternalPathList() {
+        String externalPaths = dataFileExternalPaths();
+        if (externalPaths == null || externalPaths.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Path> paths = new ArrayList<>();
+        for (String pathString : externalPaths.split(",")) {
+            paths.add(new Path(pathString.trim()));
+        }
+        return paths;
+    }
+
+    /** Returns external data paths eligible for writing under the configured strategy. */
+    public List<Path> createExternalPaths() {
+        String externalPaths = dataFileExternalPaths();
+        ExternalPathStrategy strategy = externalPathStrategy();
+        if (externalPaths == null
+                || externalPaths.isEmpty()
+                || strategy == ExternalPathStrategy.NONE) {
+            return Collections.emptyList();
+        }
+
+        String specificFS = externalSpecificFS();
+        List<Path> paths = new ArrayList<>();
+        for (Path path : dataFileExternalPathList()) {
+            String scheme = path.toUri().getScheme();
+            checkArgument(scheme != null, "scheme should not be null: %s", path);
+            if (strategy == ExternalPathStrategy.SPECIFIC_FS) {
+                checkArgument(
+                        specificFS != null,
+                        "External path specificFS should not be null when strategy is specificFS.");
+                if (scheme.equalsIgnoreCase(specificFS)) {
+                    paths.add(path);
+                }
+            } else {
+                paths.add(path);
+            }
+        }
+        checkArgument(!paths.isEmpty(), "External paths should not be empty");
+        return paths;
+    }
+
     public ExternalPathStrategy externalPathStrategy() {
         return options.get(DATA_FILE_EXTERNAL_PATHS_STRATEGY);
     }
@@ -4423,6 +4591,7 @@ public class CoreOptions implements Serializable {
 
     public Set<PartitionMarkDoneAction> partitionMarkDoneActions() {
         return Arrays.stream(options.get(PARTITION_MARK_DONE_ACTION).split(","))
+                .map(String::trim)
                 .map(
                         x ->
                                 PartitionMarkDoneAction.valueOf(
@@ -4602,6 +4771,10 @@ public class CoreOptions implements Serializable {
         return options.get(DELETION_VECTORS_MERGE_ON_READ);
     }
 
+    public boolean pkClusteringMergeOnRead() {
+        return pkClusteringOverride() && deletionVectorsEnabled() && deletionVectorsMergeOnRead();
+    }
+
     public boolean batchScanSkipLevel0() {
         if (deletionVectorsEnabled()) {
             return !deletionVectorsMergeOnRead();
@@ -4619,6 +4792,10 @@ public class CoreOptions implements Serializable {
 
     public boolean dataEvolutionCompactionSplitLargeFiles() {
         return options.get(DATA_EVOLUTION_COMPACTION_SPLIT_LARGE_FILES);
+    }
+
+    public boolean dataEvolutionCompactionIncrementalEnabled() {
+        return options.get(DATA_EVOLUTION_COMPACTION_INCREMENTAL_ENABLED);
     }
 
     public double dataEvolutionCompactionLargeFileRatio() {
@@ -4738,12 +4915,24 @@ public class CoreOptions implements Serializable {
         return maxSelectionRatio;
     }
 
+    public boolean dataEvolutionDataFileDvPushdownEnabled() {
+        return options.get(DATA_EVOLUTION_DATA_FILE_DV_PUSHDOWN_ENABLED);
+    }
+
     public boolean dataEvolutionMergeIntoFilePruning() {
         return options.get(DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING);
     }
 
     public boolean dataEvolutionMergeIntoSourcePersist() {
         return options.get(DATA_EVOLUTION_MERGE_INTO_SOURCE_PERSIST);
+    }
+
+    public boolean dataEvolutionMergeIntoJoinReuse() {
+        return options.get(DATA_EVOLUTION_MERGE_INTO_JOIN_REUSE);
+    }
+
+    public boolean dataEvolutionMergeIntoNarrowSource() {
+        return options.get(DATA_EVOLUTION_MERGE_INTO_NARROW_SOURCE);
     }
 
     public boolean blobCompactionEnabled() {
@@ -4966,7 +5155,20 @@ public class CoreOptions implements Serializable {
     }
 
     public GlobalIndexSearchMode scalarIndexSearchMode() {
+        return indexSearchMode(SCALAR_INDEX_SEARCH_MODE, GlobalIndexSearchMode.FAST);
+    }
+
+    public GlobalIndexSearchMode scalarScanSearchMode() {
         return indexSearchMode(SCALAR_INDEX_SEARCH_MODE);
+    }
+
+    public GlobalIndexSearchMode scalarPrefilterSearchMode() {
+        return options.getOptional(SCALAR_INDEX_PREFILTER_SEARCH_MODE)
+                .orElseGet(
+                        () ->
+                                indexSearchMode(
+                                        SCALAR_INDEX_SEARCH_MODE,
+                                        SCALAR_INDEX_PREFILTER_SEARCH_MODE.defaultValue()));
     }
 
     public boolean globalIndexFilterRefineFromData() {
@@ -4983,11 +5185,14 @@ public class CoreOptions implements Serializable {
 
     private GlobalIndexSearchMode indexSearchMode(
             ConfigOption<GlobalIndexSearchMode> familySearchMode) {
-        if (options.contains(familySearchMode)) {
-            return options.get(familySearchMode);
-        }
-        return options.getOptional(GLOBAL_INDEX_SEARCH_MODE)
-                .orElseGet(() -> options.get(familySearchMode));
+        return indexSearchMode(familySearchMode, familySearchMode.defaultValue());
+    }
+
+    private GlobalIndexSearchMode indexSearchMode(
+            ConfigOption<GlobalIndexSearchMode> familySearchMode,
+            GlobalIndexSearchMode defaultMode) {
+        return options.getOptional(familySearchMode)
+                .orElseGet(() -> options.getOptional(GLOBAL_INDEX_SEARCH_MODE).orElse(defaultMode));
     }
 
     public Integer globalIndexThreadNum() {
@@ -5018,6 +5223,12 @@ public class CoreOptions implements Serializable {
         return options.contains(VECTOR_FILE_FORMAT);
     }
 
+    /**
+     * Returns {@link #VECTOR_FIELD} names without trimming each name.
+     *
+     * @deprecated Use {@link #vectorField(List)}.
+     */
+    @Deprecated
     public Set<String> vectorField() {
         String vectorFields = options.get(CoreOptions.VECTOR_FIELD);
         if (vectorFields == null || vectorFields.trim().isEmpty()) {
@@ -5026,12 +5237,61 @@ public class CoreOptions implements Serializable {
         return Arrays.stream(vectorFields.trim().split(",")).collect(Collectors.toSet());
     }
 
+    /**
+     * Returns {@link #VECTOR_FIELD} names without trimming each name.
+     *
+     * @deprecated Use {@link #vectorField(Map, List)}.
+     */
+    @Deprecated
     public static Set<String> vectorField(Map<String, String> options) {
         String vectorFields = options.getOrDefault(CoreOptions.VECTOR_FIELD.key(), null);
         if (vectorFields == null || vectorFields.trim().isEmpty()) {
             return Collections.emptySet();
         }
         return Arrays.stream(vectorFields.trim().split(",")).collect(Collectors.toSet());
+    }
+
+    /** Resolves {@link #VECTOR_FIELD} against the given field names. */
+    public Set<String> vectorField(List<String> fieldNames) {
+        return new HashSet<>(resolveVectorFields(options.get(VECTOR_FIELD), fieldNames));
+    }
+
+    /** Resolves {@link #VECTOR_FIELD} against the given field names. */
+    public static Set<String> vectorField(Map<String, String> options, List<String> fieldNames) {
+        return new HashSet<>(resolveVectorFields(options.get(VECTOR_FIELD.key()), fieldNames));
+    }
+
+    /**
+     * Rewrites a {@link #VECTOR_FIELD} value as the field names it resolves to, so that adding a
+     * field later cannot change which fields the stored value refers to. A value that names unknown
+     * fields, or that would refer to other fields once rewritten, is returned unchanged.
+     */
+    public static String normalizeVectorField(String vectorFields, List<String> fieldNames) {
+        List<String> names = resolveVectorFields(vectorFields, fieldNames);
+        String normalized = String.join(",", names);
+        return fieldNames.containsAll(names)
+                        && resolveVectorFields(normalized, fieldNames).equals(names)
+                ? normalized
+                : vectorFields;
+    }
+
+    /**
+     * Uses a name exactly as written when a field has that name, which keeps existing tables with
+     * spaces in field names working, and its trimmed form otherwise.
+     */
+    private static List<String> resolveVectorFields(
+            @Nullable String vectorFields, List<String> fieldNames) {
+        List<String> fields = new ArrayList<>();
+        if (vectorFields == null) {
+            return fields;
+        }
+        for (String field : vectorFields.trim().split(",")) {
+            String name = fieldNames.contains(field) ? field : field.trim();
+            if (!name.isEmpty()) {
+                fields.add(name);
+            }
+        }
+        return fields;
     }
 
     public long vectorTargetFileSize() {
@@ -5052,12 +5312,35 @@ public class CoreOptions implements Serializable {
         return options.get(VECTOR_SEARCH_LATERAL_JOIN_BATCH_SIZE);
     }
 
+    public int primaryKeyIndexBuildParallelism() {
+        int parallelism = options.get(PK_INDEX_BUILD_PARALLELISM);
+        checkArgument(
+                parallelism > 0,
+                "%s must be greater than zero, but is %s.",
+                PK_INDEX_BUILD_PARALLELISM.key(),
+                parallelism);
+        return parallelism;
+    }
+
     public boolean fullTextIndexEnabled() {
         return !fullTextIndexColumns().isEmpty();
     }
 
     public boolean fmIndexEnabled() {
         return !fmIndexColumns().isEmpty();
+    }
+
+    /**
+     * Whether any source-backed primary-key index (vector, full-text, FM, BTree, bitmap,
+     * multivalue) is configured.
+     */
+    public boolean primaryKeyIndexEnabled() {
+        return !VectorIndexOptions.columns(options).isEmpty()
+                || fullTextIndexEnabled()
+                || fmIndexEnabled()
+                || !btreeIndexColumns().isEmpty()
+                || !bitmapIndexColumns().isEmpty()
+                || !multiValueIndexColumns().isEmpty();
     }
 
     public List<String> btreeIndexColumns() {
@@ -5101,7 +5384,8 @@ public class CoreOptions implements Serializable {
     }
 
     public static boolean isVectorIndexType(String type) {
-        return !Arrays.asList("btree", "bitmap", "multivalue", "full-text", "fm").contains(type);
+        return !Arrays.asList("btree", "bitmap", "multivalue", "full-text", "fm", "rtree")
+                .contains(type);
     }
 
     public List<String> globalIndexColumns(String type) {
@@ -5138,7 +5422,8 @@ public class CoreOptions implements Serializable {
      * Resolves implementation defaults and field overrides for either table mode.
      *
      * <p>The shared field JSON object takes precedence over the legacy JSON object. Short keys are
-     * qualified with the implementation's existing option prefix.
+     * qualified with the implementation's existing option prefix. Fully qualified sorted index
+     * options in the shared field JSON keep their {@code sorted-index.} prefix.
      */
     public Options globalIndexOptions(@Nullable String type, String column) {
         Options resolved = new Options(options.toMap(), options);
@@ -5167,7 +5452,11 @@ public class CoreOptions implements Serializable {
                 checkArgument(
                         value != null, "%s value for key %s must not be null.", optionKey, key);
                 String qualified =
-                        key.startsWith(prefix) || key.startsWith("fields.") ? key : prefix + key;
+                        key.startsWith(prefix)
+                                        || key.startsWith("fields.")
+                                        || (shared && key.startsWith("sorted-index."))
+                                ? key
+                                : prefix + key;
                 String previous = resolved.get(qualified);
                 checkArgument(
                         shared || previous == null || previous.equals(value),
@@ -5265,6 +5554,8 @@ public class CoreOptions implements Serializable {
         DEDUPLICATE("deduplicate", "De-duplicate and keep the last row."),
 
         PARTIAL_UPDATE("partial-update", "Partial update non-null fields."),
+
+        SPARSE_UPDATE("sparse-update", "Update supplied fields, including explicit nulls."),
 
         AGGREGATE("aggregation", "Aggregate fields with same primary key."),
 
@@ -5824,7 +6115,16 @@ public class CoreOptions implements Serializable {
 
         ENTROPY_INJECT(
                 "entropy-inject",
-                "When writing a new file, a path is chosen based on the hash value of the file's content."),
+                "When writing a new file, a path is chosen from data-file.external-paths in turn, "
+                        + "and hash directories computed from the file name are added under the bucket directory "
+                        + "to spread object storage prefixes."),
+
+        ENTROPY_INJECT_TEMPLATE(
+                "entropy-inject-template",
+                "Uses a single path template in data-file.external-paths containing a '{hash}' placeholder. "
+                        + "The placeholder is replaced in place by hash directories computed from the file name. "
+                        + "Place '{hash}' before the database and table directories to share object storage prefixes across tables. "
+                        + "This strategy cannot be enabled or disabled on an existing table."),
 
         WEIGHTED(
                 "weight-robin",
@@ -5848,36 +6148,6 @@ public class CoreOptions implements Serializable {
         public InlineElement getDescription() {
             return text(description);
         }
-    }
-
-    /** The time unit of materialized table freshness. */
-    public enum MaterializedTableIntervalFreshnessTimeUnit {
-        SECOND,
-        MINUTE,
-        HOUR,
-        DAY
-    }
-
-    /** The refresh mode of materialized table. */
-    public enum MaterializedTableRefreshMode {
-        /** The refresh pipeline will be executed in continuous mode. */
-        CONTINUOUS,
-
-        /** The refresh pipeline will be executed in full mode. */
-        FULL,
-
-        /**
-         * The refresh pipeline mode is determined by freshness of materialized table, either {@link
-         * #FULL} or {@link #CONTINUOUS}.
-         */
-        AUTOMATIC
-    }
-
-    /** The refresh status of materialized table. */
-    public enum MaterializedTableRefreshStatus {
-        INITIALIZING,
-        ACTIVATED,
-        SUSPENDED
     }
 
     /** Partition mark done actions. */
@@ -6020,6 +6290,17 @@ public class CoreOptions implements Serializable {
                 key(FIELDS_PREFIX + "." + fieldName + "." + MERGE_MAP_TS_FIELD)
                         .stringType()
                         .noDefaultValue());
+    }
+
+    public boolean fieldMergeMapOverwriteOnEqualTs(String fieldName) {
+        return options.get(
+                key(FIELDS_PREFIX + "." + fieldName + "." + MERGE_MAP_OVERWRITE_ON_EQUAL_TS)
+                        .booleanType()
+                        .defaultValue(false)
+                        .withDescription(
+                                "For merge_map_with_keytime, overwrite the accumulated ROW with "
+                                        + "the input ROW when their timestamps are equal. "
+                                        + "This follows merge order, not wall-clock arrival order."));
     }
 
     public MapStorageLayout mapStorageLayout(String fieldName) {

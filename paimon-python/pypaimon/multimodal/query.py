@@ -65,14 +65,17 @@ class ScanQuery:
         self._limit = limit
         return self
 
-    def to_arrow(self):
+    def to_arrow(self, *, blob_parallelism=None):
+        """Collect a scan, optionally limiting per-split BLOB read concurrency."""
         if self._result_factory is not None:
+            if blob_parallelism is not None:
+                raise TypeError("blob_parallelism is only supported on scan(), not search queries.")
             return self._read_global_index_result(self._result_factory(self))
 
         read_builder = self._configured_read_builder()
         scan = read_builder.new_scan()
         plan = scan.plan()
-        return read_builder.new_read().to_arrow(plan.splits())
+        return read_builder.new_read().to_arrow(plan.splits(), blob_parallelism=blob_parallelism)
 
     def to_arrow_batch_reader(self, *, blob_parallelism=None):
         """Stream this scan as Arrow batches without collecting a table."""
@@ -399,8 +402,13 @@ class ScanQuery:
         if self._predicate is not None:
             read_builder = read_builder.with_filter(self._predicate)
         projection = self._blob_read_projection(blob_cols)
-        if projection is not None:
-            read_builder = read_builder.with_projection(projection)
+        unique_projection = list(dict.fromkeys(projection))
+        # _scalar_columns restores repeated top-level selections. Nested
+        # aliases depend on earlier duplicates in the projection.
+        if len(unique_projection) < len(projection) and all(
+                len(path) == 1 for path in read_builder._resolve_projection_paths(unique_projection)):
+            projection = unique_projection
+        read_builder = read_builder.with_projection(projection)
         if self._limit is not None:
             read_builder = read_builder.with_limit(self._limit)
         return read_builder, read_table.file_io
@@ -597,7 +605,12 @@ class _PreFilterQuery(ScanQuery):
                     raise ValueError("Score column name conflicts with a projected column: %s" % self._score_column)
                 table = table.append_column(self._score_column, pa.array(scores, type=pa.float64()))
             if self._sort_by_score:
-                order = sorted(range(len(row_ids)), key=lambda i: (-scores[i], row_ids[i]))
+                if isinstance(self, VectorQuery):
+                    from pypaimon.globalindex.vector_search_result import vector_score_order
+
+                    order = sorted(range(len(row_ids)), key=lambda i: vector_score_order((row_ids[i], scores[i])))
+                else:
+                    order = sorted(range(len(row_ids)), key=lambda i: (-scores[i], row_ids[i]))
                 table = table.take(pa.array(order, type=pa.int64()))
         if added_row_id:
             table = table.select([i for i, name in enumerate(table.column_names) if name != SpecialFields.ROW_ID.name])
@@ -623,10 +636,13 @@ class _PreFilterQuery(ScanQuery):
                override_num_blocks=None):
         """Return search rows as a Ray Dataset, with BLOB descriptors.
 
-        Search resolves candidates eagerly on one snapshot. Projected row data
-        is fetched lazily by Ray workers on that same snapshot. Retain its files
-        until the Dataset has finished executing.
+        ``execution`` selects where candidate search runs. Projected rows are
+        always fetched lazily by Ray workers on the search snapshot. Retain
+        that snapshot's files until the Dataset has finished executing.
         """
+        if isinstance(self, _RayTextQuery) and not self._table.options.data_evolution_enabled():
+            raise NotImplementedError("Ray Dataset output for text and hybrid search requires a data-evolution table.")
+
         from pypaimon.ray.search_result import read_search_result
         from pypaimon.ray.search_execution import execution_options
 
@@ -947,7 +963,12 @@ class BatchVectorQuery(_PreFilterQuery):
 
     def to_ray(self, *, execution="ray", concurrency=None, ray_remote_args=None,
                override_num_blocks=None):
-        """Return one lazy Ray Dataset per query, with distributed row lookup."""
+        """Return one lazy Ray Dataset per query, with distributed row lookup.
+
+        ``execution`` selects where candidate search runs. The Datasets share
+        that search snapshot and execute their lookups independently when
+        consumed. Retain its files until the Datasets have finished executing.
+        """
         from pypaimon.ray.batch_vector_search import _execute_batch_vector_search
         from pypaimon.ray.search_result import read_search_result
         from pypaimon.ray.search_execution import execution_options
@@ -971,6 +992,11 @@ class BatchVectorQuery(_PreFilterQuery):
         from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
         projection = self._effective_projection()
+        if len(results) > 1 and self._table.is_primary_key_table:
+            from pypaimon.multimodal.primary_key_batch_lookup import read_primary_key_batch
+            shared = read_primary_key_batch(self, results)
+            if shared is not None:
+                return shared
         if (len(results) <= 1 or any(isinstance(result, GlobalIndexSplitResult) for result in results)
                 or self._metadata_only_result()
                 or (projection and not self._configured_read_builder()._output_fields())):

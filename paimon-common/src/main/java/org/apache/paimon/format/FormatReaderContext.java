@@ -20,11 +20,16 @@ package org.apache.paimon.format;
 
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.utils.RoaringBitmap32;
 
 import javax.annotation.Nullable;
+
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 
 /** the context for creating RecordReader {@link RecordReader}. */
 public class FormatReaderContext implements FormatReaderFactory.Context {
@@ -34,7 +39,8 @@ public class FormatReaderContext implements FormatReaderFactory.Context {
     private final long fileSize;
     @Nullable private final RoaringBitmap32 selection;
     @Nullable private final ReadBatchSizer readBatchSizer;
-    @Nullable private final FileMetadataCache metadataCache;
+    @Nullable private final FileReadCache metadataCache;
+    private Set<String> fallbackFields = Collections.emptySet();
 
     public FormatReaderContext(
             FileIO fileIO,
@@ -51,7 +57,7 @@ public class FormatReaderContext implements FormatReaderFactory.Context {
             long fileSize,
             @Nullable RoaringBitmap32 selection,
             @Nullable ReadBatchSizer readBatchSizer,
-            @Nullable FileMetadataCache metadataCache) {
+            @Nullable FileReadCache metadataCache) {
         this.fileIO = fileIO;
         this.file = file;
         this.fileSize = fileSize;
@@ -63,6 +69,16 @@ public class FormatReaderContext implements FormatReaderFactory.Context {
     @Override
     public FileIO fileIO() {
         return fileIO;
+    }
+
+    public FormatReaderContext withFallbackFields(Set<String> fields) {
+        this.fallbackFields = Collections.unmodifiableSet(new HashSet<>(fields));
+        return this;
+    }
+
+    @Override
+    public Set<String> fallbackFields() {
+        return fallbackFields;
     }
 
     @Override
@@ -89,7 +105,7 @@ public class FormatReaderContext implements FormatReaderFactory.Context {
 
     @Nullable
     @Override
-    public FileMetadataCache metadataCache() {
+    public FileReadCache metadataCache() {
         return metadataCache;
     }
 }

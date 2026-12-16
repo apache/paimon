@@ -27,6 +27,7 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.io.KeyValueFileReaderFactory;
 import org.apache.paimon.io.KeyValueFileWriterFactory;
+import org.apache.paimon.io.RecordLevelExpire;
 import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.SchemaManager;
@@ -37,9 +38,11 @@ import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.concurrent.ExecutorService;
@@ -106,10 +109,28 @@ public class MergeTreeCompactManagerFactoryTest {
         verify(delegate).close();
     }
 
-    @Test
-    public void testLookupValueProjection() throws Exception {
+    @ParameterizedTest
+    @CsvSource({
+        "false, false, NONE",
+        "true, false, NONE",
+        "true, true, NONE",
+        "true, false, LOOKUP"
+    })
+    public void testLookupValueProjection(
+            boolean withSequence,
+            boolean withExpiration,
+            CoreOptions.ChangelogProducer changelogProducer)
+            throws Exception {
         Options options = new Options();
         options.set(DELETION_VECTORS_ENABLED, true);
+        options.set(CoreOptions.CHANGELOG_PRODUCER, changelogProducer);
+        if (withSequence) {
+            options.set(CoreOptions.SEQUENCE_FIELD, "value");
+        }
+        if (withExpiration) {
+            options.set(CoreOptions.RECORD_LEVEL_EXPIRE_TIME, Duration.ofDays(1));
+            options.set(CoreOptions.RECORD_LEVEL_TIME_FIELD, "key");
+        }
         CoreOptions coreOptions = new CoreOptions(options);
 
         KeyValueFileReaderFactory.Builder readerBuilder =
@@ -138,6 +159,7 @@ public class MergeTreeCompactManagerFactoryTest {
                         Collections.singletonList("key"),
                         Collections.emptyMap(),
                         null);
+        SchemaManager schemaManager = mock(SchemaManager.class);
         MergeTreeCompactManagerFactory factory =
                 new MergeTreeCompactManagerFactory(
                         readerBuilder,
@@ -155,9 +177,9 @@ public class MergeTreeCompactManagerFactoryTest {
                         VALUE_TYPE,
                         RowType.of(),
                         mock(FileIO.class),
-                        mock(SchemaManager.class),
+                        schemaManager,
                         schema,
-                        null,
+                        RecordLevelExpire.create(coreOptions, schema, schemaManager),
                         mock(CacheManager.class));
         factory.withIOManager(mock(IOManager.class));
 
@@ -170,11 +192,16 @@ public class MergeTreeCompactManagerFactoryTest {
                         mock(BucketedDvMaintainer.class),
                         false);
         try {
-            verify(readerBuilder).copyWithoutProjection();
             verify(readerBuilder, never()).withReadValueType(any(RowType.class));
-            verify(lookupReaderBuilder).withReadValueType(RowType.of());
-            verify(lookupReaderBuilder)
-                    .build(any(BinaryRow.class), anyInt(), any(DeletionVector.Factory.class));
+            if (withExpiration || changelogProducer == CoreOptions.ChangelogProducer.LOOKUP) {
+                verify(readerBuilder, never()).copyWithoutProjection();
+            } else {
+                verify(lookupReaderBuilder)
+                        .withReadValueType(
+                                withSequence ? VALUE_TYPE.project("value") : RowType.of());
+                verify(lookupReaderBuilder)
+                        .build(any(BinaryRow.class), anyInt(), any(DeletionVector.Factory.class));
+            }
         } finally {
             manager.close();
             factory.close();

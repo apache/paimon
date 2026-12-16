@@ -87,6 +87,11 @@ public class CachingFileIO implements FileIO {
         this.cacheNamespace = cacheNamespace;
     }
 
+    /** The {@link FileIO} whose files are cached. */
+    public FileIO delegate() {
+        return delegate;
+    }
+
     /**
      * Wraps the given {@link FileIO} with caching if local cache is enabled in the catalog context.
      *
@@ -162,6 +167,11 @@ public class CachingFileIO implements FileIO {
     }
 
     @Override
+    public RemoteIterator<FileStatus> listStatusIterative(Path path) throws IOException {
+        return delegate.listStatusIterative(path);
+    }
+
+    @Override
     public boolean exists(Path path) throws IOException {
         return delegate.exists(path);
     }
@@ -179,6 +189,16 @@ public class CachingFileIO implements FileIO {
     @Override
     public boolean rename(Path src, Path dst) throws IOException {
         return delegate.rename(src, dst);
+    }
+
+    @Override
+    public void overwriteFileUtf8(Path path, String content) throws IOException {
+        delegate.overwriteFileUtf8(path, content);
+    }
+
+    @Override
+    public void overwriteHintFile(Path path, String content) throws IOException {
+        delegate.overwriteHintFile(path, content);
     }
 
     @Override

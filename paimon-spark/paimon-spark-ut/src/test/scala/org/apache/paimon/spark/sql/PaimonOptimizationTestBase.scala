@@ -105,6 +105,27 @@ abstract class PaimonOptimizationTestBase extends PaimonSparkTestBase with Expre
     }
   }
 
+  test("Paimon Optimization: merge scalar subqueries over a query-auth table") {
+    // Only the plan is checked, so no catalog has to authorize the scans.
+    def scanColumns(props: String): Seq[Seq[String]] = {
+      var columns: Seq[Seq[String]] = Seq.empty
+      withTable("T") {
+        sql(s"CREATE TABLE T (a INT, b INT) $props")
+        columns =
+          sql("SELECT (SELECT sum(a) FROM T), (SELECT sum(b) FROM T)").queryExecution.optimizedPlan
+            .collectWithSubqueries {
+              case r: DataSourceV2ScanRelation => r.scan.readSchema().fieldNames.toSeq.sorted
+            }
+            // The optimizer inlines a merged subquery at each of its references.
+            .distinct
+            .sortBy(_.mkString(","))
+      }
+      columns
+    }
+    assert(scanColumns("") == Seq(Seq("a", "b")))
+    assert(scanColumns("TBLPROPERTIES ('query-auth.enabled' = 'true')") == Seq(Seq("a"), Seq("b")))
+  }
+
   test("Paimon Optimization: paimon scan equals") {
     withTable("T") {
       spark.sql(s"CREATE TABLE T (id INT, name STRING, pt STRING) PARTITIONED BY (pt)")
@@ -172,6 +193,56 @@ abstract class PaimonOptimizationTestBase extends PaimonSparkTestBase with Expre
           checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(2, "b", 2)))
         }
       }
+    }
+  }
+
+  test("Paimon Optimization: metadata only delete of partitions whose names do not parse back") {
+    withTable("t") {
+      sql("CREATE TABLE t (a INT, p STRING) PARTITIONED BY (p)")
+      sql("INSERT INTO t VALUES (1, ' '), (2, NULL), (3, 'a')")
+      // A blank value's partition name is the null partition's.
+      val df = sql("DELETE FROM t WHERE p = ' '")
+      checkTruncatePaimonTable(df)
+      checkAnswer(sql("SELECT a FROM t"), Seq(Row(2), Row(3)))
+    }
+    withTable("t") {
+      sql("CREATE TABLE t (a INT, p1 STRING, p2 BINARY) PARTITIONED BY (p1, p2)")
+      sql(
+        "INSERT INTO t VALUES (1, 'x', CAST(' ' AS BINARY)), (2, 'x', NULL), (3, 'y', NULL), " +
+          "(4, 'x', X'FF')")
+      // X'FF' is not valid UTF-8, so its partition name holds other bytes.
+      val df = sql("DELETE FROM t WHERE p1 = 'x'")
+      checkTruncatePaimonTable(df)
+      checkAnswer(sql("SELECT a FROM t"), Seq(Row(3)))
+    }
+  }
+
+  test("Paimon Optimization: metadata only delete of a timestamp partition off UTC") {
+    withTimeZone("Asia/Shanghai") {
+      withTable("t") {
+        sql("CREATE TABLE t (a INT, p TIMESTAMP) PARTITIONED BY (p)")
+        // The legacy name of 10:30:00 is its UTC wall clock, which parses back as 02:30:00 here.
+        sql(
+          "INSERT INTO t VALUES (1, CAST('2024-06-01 10:30:00' AS TIMESTAMP)), " +
+            "(2, CAST('2024-06-01 02:30:00' AS TIMESTAMP))")
+        val df = sql("DELETE FROM t WHERE p = TIMESTAMP '2024-06-01 10:30:00'")
+        checkTruncatePaimonTable(df)
+        checkAnswer(sql("SELECT a FROM t"), Seq(Row(2)))
+      }
+    }
+  }
+
+  test("Paimon Optimization: metadata only delete leaves expired partitions alone") {
+    withTable("t") {
+      sql("CREATE TABLE t (a INT, dt STRING) PARTITIONED BY (dt)")
+      sql("INSERT INTO t VALUES (1, '2020-01-01'), (2, '2099-01-01')")
+      sql(
+        "ALTER TABLE t SET TBLPROPERTIES ('partition.expiration-time' = '7 d', " +
+          "'partition.expiration-check-interval' = '0 s', " +
+          "'partition.timestamp-pattern' = '$dt', 'partition.timestamp-formatter' = 'yyyy-MM-dd')")
+      val df = sql("DELETE FROM t WHERE dt = '2099-01-01'")
+      checkTruncatePaimonTable(df)
+      checkAnswer(sql("SELECT a FROM t"), Seq(Row(1)))
     }
   }
 

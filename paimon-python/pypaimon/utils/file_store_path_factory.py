@@ -16,6 +16,7 @@
 # under the License.
 
 from datetime import date, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 from pypaimon.utils.numeric_utils import java_floating_string
@@ -68,17 +69,20 @@ def _escape_partition_component(value: str) -> str:
 
 def canonical_data_file_path(table, partition, bucket, file_name):
     """Locate a file in Java's escaped partition directory."""
-    bucket_path = table.path_factory().bucket_path(
+    factory = table.path_factory()
+    bucket_path = factory.bucket_path(
         tuple(partition), bucket, canonical_partition=True)
     path = f"{bucket_path.rstrip('/')}/{file_name}"
-    root = resolve_path(table.path_factory().data_file_path(), '.').rstrip('/')
-    if (root.startswith('file:') and path.startswith(root + '/')
-            and '%' in path[len(root) + 1:]):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
-
-        # File I/O wrappers eventually decode %2F in file URIs. Rust stores
-        # the literal escaped component, so use its physical local path.
-        return str(LocalFileIO()._to_file(root) / path[len(root) + 1:])
+    data_root = factory.data_file_path()
+    root = resolve_path(data_root, '.').rstrip('/')
+    if not root.startswith('file:') or not path.startswith(root + '/'):
+        return path
+    relative_path = path[len(root) + 1:]
+    if any(char in relative_path for char in '%?#'):
+        # Resolve the original URI through the table's FileIO to honor FUSE mounts.
+        # Append the literal suffix afterwards so URI parsing cannot decode %2F
+        # or truncate a file name at '?' or '#'.
+        return str(Path(table.file_io.to_filesystem_path(data_root)) / relative_path)
     return path
 
 
@@ -112,7 +116,7 @@ class FileStorePathFactory:
         external_path_strategy: str = "round-robin",
         external_path_weights: Optional[List[int]] = None,
         index_file_in_data_file_dir: bool = False,
-        global_index_external_path: Optional[str] = None,
+        global_index_external_paths: Optional[List[str]] = None,
         partition_types: Optional[List[DataType]] = None,
     ):
         self._root = root.rstrip('/')
@@ -132,9 +136,8 @@ class FileStorePathFactory:
         self.external_path_weights = external_path_weights
         self.index_file_in_data_file_dir = index_file_in_data_file_dir
         self.legacy_partition_name = legacy_partition_name
-        self.global_index_external_path = (
-            global_index_external_path.rstrip('/')
-            if global_index_external_path else None)
+        self._global_index_path_factory = IndexPathFactory(
+            self.index_path(), global_index_external_paths)
 
     def root(self) -> str:
         return self._root
@@ -144,9 +147,6 @@ class FileStorePathFactory:
 
     def index_path(self) -> str:
         return f"{self._root}/{self.INDEX_PATH}"
-
-    def global_index_root_path(self) -> str:
-        return self.global_index_external_path or self.index_path()
 
     def statistics_path(self) -> str:
         return f"{self._root}/{self.STATISTICS_PATH}"
@@ -261,11 +261,7 @@ class FileStorePathFactory:
         )
 
     def global_index_path_factory(self) -> 'IndexPathFactory':
-        return IndexPathFactory(
-            self.index_path(),
-            self.global_index_root_path(),
-            self.global_index_external_path is not None,
-        )
+        return self._global_index_path_factory
 
     def new_bucket_index_path(self, partition: Tuple, bucket: int, file_name: str) -> Tuple[str, bool]:
         """Return a new bucket index's path and whether to persist its external location."""
@@ -278,7 +274,7 @@ class FileStorePathFactory:
             # when a configured ExternalPathProvider selected it.
             return to_file_io_path(path), False
         factory = self.global_index_path_factory()
-        return factory.to_path(file_name), factory.is_external_path()
+        return factory.new_path_from_name(file_name), factory.is_external_path()
 
     def bucket_index_path(self, partition: Tuple, bucket: int, index_file) -> str:
         """Resolve a bucket index using Java partition paths and explicit locations."""
@@ -294,12 +290,14 @@ class IndexPathFactory:
     def __init__(
         self,
         index_path: str,
-        global_index_root_path: Optional[str] = None,
-        external_path: bool = False,
+        external_paths: Optional[List[str]] = None,
     ):
+        from pypaimon.common.external_path_provider import RoundRobinExternalPathProvider
+
         self._index_path = index_path
-        self._global_index_root_path = global_index_root_path or index_path
-        self._external_path = external_path
+        self._external_paths = [path.rstrip('/') for path in external_paths or []]
+        self._provider = (RoundRobinExternalPathProvider(self._external_paths)
+                          if len(self._external_paths) > 1 else None)
         self._file_count = 0
 
     def index_path(self) -> str:
@@ -307,20 +305,27 @@ class IndexPathFactory:
         return self._index_path
 
     def global_index_root_path(self) -> str:
-        """Return the root path for newly written global index files."""
-        return self._global_index_root_path
+        """Return the default root for the single-directory layout."""
+        return self._external_paths[0] if self._external_paths else self._index_path
+
+    def new_root_path(self) -> str:
+        """Allocate the directory for one new index file."""
+        return self._provider.next_root() if self._provider else self.global_index_root_path()
+
+    def new_path_from_name(self, file_name: str) -> str:
+        return f"{self.new_root_path()}/{file_name}"
 
     def to_path(self, file_name: str) -> str:
-        """Convert a file name to a full path."""
-        return f"{self._global_index_root_path}/{file_name}"
+        """Resolve an existing file whose metadata has no external path."""
+        return f"{self._index_path}/{file_name}"
 
     def new_path(self, prefix: str = "index-") -> str:
         """Create a new unique index file path."""
         import uuid
         unique_id = str(uuid.uuid4())
         self._file_count += 1
-        return self.to_path(f"{prefix}{unique_id}-{self._file_count}")
+        return self.new_path_from_name(f"{prefix}{unique_id}-{self._file_count}")
 
     def is_external_path(self) -> bool:
         """Return whether this is an external path."""
-        return self._external_path
+        return bool(self._external_paths)

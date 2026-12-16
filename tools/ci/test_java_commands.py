@@ -55,14 +55,23 @@ class MavenCommandsTest(unittest.TestCase):
 
     def test_spark_retains_all_connector_versions_and_scala_variants(self):
         for scala in ('2.12', '2.13'):
-            test = self.commands('spark3', scala)[1]
-            for version in ('ut', '3.2', '3.3', '3.4', '3.5'):
-                self.assertIn('org.apache.paimon:paimon-spark-' + version + '_' + scala,
-                              self.modules(test))
-            self.assertIn('-Pflink1,spark3,scala-' + scala, test)
-        self.assertEqual(self.modules(self.commands('spark4', '2.13', 17)[1]),
-                         {'org.apache.paimon:paimon-spark-' + version + '_2.13'
-                          for version in ('ut', '4.0', '4.1')})
+            halves = [self.commands(suite, scala)[1] for suite in ('spark3-a', 'spark3-b')]
+            # Every module runs exactly once across the split suites.
+            self.assertCountEqual([module for test in halves for module in self.modules(test)],
+                                  ['org.apache.paimon:paimon-spark-' + version + '_' + scala
+                                   for version in ('ut', '3.2', '3.3', '3.4', '3.5')])
+            for test in halves:
+                self.assertIn('-Pflink1,spark3,scala-' + scala, test)
+        halves = [self.commands(suite, '2.13', 17)[1] for suite in ('spark4-a', 'spark4-b')]
+        self.assertCountEqual([module for test in halves for module in self.modules(test)],
+                              ['org.apache.paimon:paimon-spark-' + version + '_2.13'
+                               for version in ('ut', '4.0', '4.1')])
+        spark42 = self.commands('spark42', '2.13', 17)[1]
+        self.assertEqual(self.modules(spark42), {'org.apache.paimon:paimon-spark-4.2_2.13'})
+        self.assertIn('-Pflink1,spark42', spark42)
+        spark43 = self.commands('spark43', '2.13', 17)[1]
+        self.assertEqual(self.modules(spark43), {'org.apache.paimon:paimon-spark-4.3_2.13'})
+        self.assertIn('-Pflink1,spark43', spark43)
 
     def test_core_keeps_common_and_docs_tests_and_existing_jdk11_exclusion(self):
         for java in (8, 11):

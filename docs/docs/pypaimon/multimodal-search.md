@@ -46,9 +46,38 @@ Use `create_index` to create the global indexes used by search APIs. The
 index implementation. Use `full-text` for full-text indexes.
 
 ```python
-docs.create_index("embedding", index_type="ivf-pq")
+docs.create_index("embedding", index_type="ivf-flat")
 docs.create_index("content", index_type="full-text")
 ```
+
+### Centroid shards and Bitmap filters
+
+On a Parquet Data Evolution append table, use `ivf-flat.sharding=centroid`
+to train a router and build a vector shard for each populated centroid.
+Use `extra_fields` to map scalar column names to `bitmap`. For each row-ID range
+with indexed vectors, Paimon writes one Bitmap per configured scalar column.
+Searches can use these Bitmaps for equality, `IN`, null checks, and their `AND`
+and `OR` combinations before ranking.
+Building with `extra_fields` requires `global-index.column-update-action` to
+be `THROW_ERROR` (the default) or `DROP_PARTITION_INDEX`.
+
+```python
+docs.create_index(
+    "embedding", index_type="ivf-flat",
+    options={"ivf-flat.sharding": "centroid", "ivf-flat.centroid.nlist": "16"},
+    extra_fields={"category": "bitmap"},
+)
+neighbors = docs.search([0.1, 0.2, 0.3], column="embedding",
+                        pre_filter="category = 'lake'").limit(10).to_arrow()
+```
+
+Builds and searches use native execution on local filesystem and supported REST tables.
+Use a `pypaimon-rust` build that supports the 30-byte centroid descriptor and MultiVector APIs.
+The source is available on the [paimon-rust main branch](https://github.com/apache/paimon-rust/tree/main/bindings/python).
+When a search selects both range and centroid indexes of the same type, it uses
+native planning for all selected ranges. With a scalar predicate and no
+applicable scalar index, the search filters the ANN candidates returned by the probes.
+Probe options and rebuild behavior are described in the [Centroid Vector Index guide](../multimodal-table/global-index/centroid-vector).
 
 ### Build vector indexes with Ray
 
@@ -63,17 +92,17 @@ docs.create_index(
 )
 ```
 
-The driver plans uncovered row ranges from one snapshot. Workers build files;
-the driver publishes their index entries in one commit after all shards succeed.
-`concurrency` bounds running shards; `global-index.build.parallelism` controls
-only local thread-based builds. Install the same `pypaimon[ray,vindex]`
-dependencies on every worker and use storage accessible to the entire cluster.
+The driver plans row ranges from one snapshot. Range builds skip existing index
+coverage. Centroid builds replace the prior indexes for the selected partitions.
+Workers build files and the driver commits the additions and replacements after
+all shards succeed. `concurrency` bounds running shards.
+`global-index.build.parallelism` controls local thread-based builds.
+Install the same Python dependencies and native runtime on every worker and use
+storage accessible to the entire cluster.
 
-Write tasks require `max_retries=0` and `retry_exceptions=False` (set by default).
-On a task failure, the driver stops submissions, waits for dispatched tasks,
-and removes their uncommitted output files. Rerun the build after the failure;
-already committed index coverage is skipped. Driver/cluster termination can
-still leave orphan files for normal orphan-file maintenance. Retain the source
+Write tasks require `max_retries=0` and `retry_exceptions=False` by default.
+On a task failure, the driver stops submissions and waits for dispatched tasks.
+Uncommitted outputs can remain for orphan-file maintenance. Retain the source
 snapshot's files until the build and its commit finish.
 
 ## Search
@@ -165,6 +194,12 @@ column and `order_by_score()` to sort by descending score, with ascending
 the existing result order, and `order_by_score()` does not require projecting
 scores. Without either method, result behavior is unchanged.
 
+For local single-vector searches on data-evolution tables with the Python read
+backend, NaN scores rank after all numeric scores. A NaN row can appear in the
+top K only when fewer than K candidates have numeric scores. Ties, including
+ties between NaNs, favor the smaller row ID. Returned NaN scores retain their
+original value.
+
 ```python
 neighbors = (
     docs.search([0.1, 0.2, 0.3], column="embedding")
@@ -218,9 +253,9 @@ Full-text and hybrid queries are described below.
 
 For primary-key tables, enable the Python read backend with
 `read.native.enabled=false` and `scan.native-plan.enabled=false`. Search
-parallelism is limited by the number of matching buckets; refinement and result
-lookup run on the driver. Primary-key vector queries do not support Native Ray
-execution, Ray Dataset results (`to_ray()`), `with_score()`, or `order_by_score()`.
+parallelism is limited by the number of matching buckets. Refinement and Arrow
+result lookup run on the driver. To fetch projected rows on Ray workers, use
+[`to_ray()`](#return-search-rows-as-a-ray-dataset).
 
 Install the same PyPaimon and index dependencies on the driver and workers:
 
@@ -249,10 +284,11 @@ neighbors = (
 )
 ```
 
-`execution` defaults to `"local"`. `concurrency` is a positive integer limiting
-the number of in-flight Ray tasks, with a default of 4. `ray_remote_args` supplies
-Ray task options, including resources and retry settings; `num_returns` is
-managed by PyPaimon. These two arguments require `execution="ray"`.
+For `to_arrow()`, `execution` defaults to `"local"`. `concurrency` is a positive
+integer limiting the number of in-flight Ray tasks, with a default of 4.
+`ray_remote_args` supplies Ray task options, including resources and retry
+settings. PyPaimon manages `num_returns`. These two arguments require
+`execution="ray"`.
 
 Ray schedules tasks from the selected search backend. With Native reads enabled
 on a supported REST table, Rust performs the query, filtering and ranking on the
@@ -324,7 +360,7 @@ Each index task searches one shard, while its native index I/O settings still
 apply. Raw-scan parallelism is limited by the number of planned read splits,
 controlled by the table's `source.split.target-size` option. For data-evolution
 tables, refinement also uses planned read splits; workers return scores for merging.
-Final row lookup runs on the driver. Candidate traffic grows
+For Arrow results, final row lookup runs on the driver. Candidate traffic grows
 with the number of index shards and the configured refinement budget, so Ray
 execution is most useful when shard search or raw scanning outweighs scheduling
 and transfer costs. Small queries can be faster locally.
@@ -487,13 +523,41 @@ hybrid = docs.search_hybrid(
 
 Dictionary vector routes also accept `anns_field`, `data`, and `param` aliases.
 
+## Search a list of embeddings with MultiVector
+
+On a Data Evolution append table, a row can store multiple embeddings in an
+`ARRAY<VECTOR<FLOAT, d>>` or `ARRAY<ARRAY<FLOAT>>` column. Build a range-sharded
+vector index with the cosine metric. For variable-length inner arrays, set the
+embedding dimension when building the index.
+
+`with_multi_vector()` ranks each row by the sum of the best cosine match for
+each query vector. The matrix produces one top-K result.
+
+```python
+table = docs.raw_table
+table.create_global_index("chunks", "ivf-flat", options={"ivf-flat.dimension": "3"})
+result = (
+    table.new_vector_search_builder()
+    .with_vector_column("chunks")
+    .with_multi_vector([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    .with_limit(10)
+    .execute_local()
+)
+read = table.new_read_builder().with_projection(["id"])
+plan = read.new_scan().with_global_index_result(result).plan()
+rows = read.new_read().to_arrow(plan.splits())
+```
+
 ## Search Vectors
 
 Use `search_vectors` for multiple query vectors against one vector column. It
 returns one result set for each input vector, preserving input order.
-Batch results share a lookup of their combined row IDs, so overlapping results
-do not require reading the same row separately for each query. The limit and
-post-filter still apply to each query's result set.
+For Arrow results on data-evolution tables, batch queries can share a lookup
+of their combined row IDs. On primary-key tables using the Python read backend,
+eligible queries that hit the same data file can share reads of the selected
+physical row positions. When each file is selected by at most one query, each
+query uses its own lookup and can read its files in parallel. The limit and
+post-filter apply to each query's result set.
 
 ```python
 batch_neighbors = (
@@ -512,27 +576,29 @@ batch_neighbors = (
 
 ## Return search rows as a Ray Dataset
 
-Vector queries support `to_ray()` to run candidate search on Ray and fetch the
-selected columns on workers. Single queries return one Dataset; `search_vectors`
-returns one Dataset per input vector. Candidate IDs and scores are merged on the
-driver, while projected row data stays in Ray blocks.
+Vector queries on data-evolution tables and primary-key tables using the Python
+read backend can return a Ray Dataset with `to_ray()`. The `execution` option
+selects where candidate search runs. It defaults to `"ray"`. Use `"local"` to
+search for candidates on the driver. With either option, Ray workers fetch the
+projected rows when you consume the Dataset.
 
 ```python
 ds = (docs.search([0.1, 0.2, 0.3], column="embedding")
-      .select(["content", "image"])
-      .with_score().order_by_score().limit(100)
-      .to_ray(concurrency=4, override_num_blocks=4))
+      .select(["id", "content"])
+      .limit(100)
+      .to_ray(execution="ray", concurrency=4, override_num_blocks=4))
 ```
 
-Search runs eagerly; row lookup is lazy and uses the same captured snapshot.
-Retain that snapshot's files until downstream Dataset actions finish. `where`
-filters the candidates during lookup without refilling top-k. `order_by_score`
-performs a distributed global sort, breaking ties by ascending row ID. Empty
-results retain their output schema, including the score column.
+Search runs eagerly. Row lookup is lazy and uses the snapshot captured during
+search. Retain that snapshot's files until downstream Dataset actions finish.
+`search_vectors(...).to_ray()` returns one Dataset per input vector, in input
+order. Each Dataset runs its own lazy lookup on the shared snapshot when consumed.
+
+`where()` filters the candidates during lookup without refilling top-k. On
+data-evolution tables, `with_score()` adds scores and `order_by_score()` performs
+a distributed global sort, breaking ties by ascending row ID. Empty results
+retain their output schema, including the score column when requested.
 
 BLOB values are serialized descriptors, as with `scan().to_ray()`. Pass the
 Dataset to `docs.map_with_blobs(...)` to resolve payloads on workers. Projections
-must be nonempty and have unique names. This API requires data evolution;
-`execution="local"` selects local candidate search while keeping distributed
-lookup. Batch queries share candidate-search work but have separate lazy lookup
-pipelines for each query.
+must be nonempty and have unique names.

@@ -683,6 +683,8 @@ class TorchReadTest(unittest.TestCase):
             dataset,
             batch_size=2,
             num_workers=2,
+            # Native row reads use Polars pools, which cannot be inherited through fork.
+            multiprocessing_context='spawn',
             shuffle=False
         )
 
@@ -714,6 +716,50 @@ class TorchReadTest(unittest.TestCase):
             self.assertIsInstance(dataset._data, pa.Table)
 
         print(f"✓ Test passed: Successfully read {len(all_user_ids)} rows with correct data")
+
+    @parameterized.expand([("materialized", False), ("lazy", True)])
+    def test_map_blob_parallelism(self, name, lazy):
+        from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
+
+        schema = Schema(fields=[
+            DataField(0, 'id', AtomicType('INT')), DataField(1, 'image', AtomicType('BLOB'))
+        ], options={'bucket': '-1', 'data-evolution.enabled': 'true',
+                    'row-tracking.enabled': 'true', 'file.format': 'parquet',
+                    'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
+                    'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+        identifier = 'default.test_torch_blob_budget_' + name
+        self.catalog.create_table(identifier, schema, False)
+        table = self.catalog.get_table(identifier)
+        rows = [{'id': i, 'image': ('image-%d' % i).encode()} for i in range(3)]
+        write = table.new_batch_write_builder()
+        writer, commit = write.new_write(), write.new_commit()
+        try:
+            writer.write_arrow(pa.Table.from_pylist(
+                rows, schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+        splits = table.new_read_builder().new_scan().plan().splits()
+        # Row-kind projections use the materialized Dataset path.
+        read = TableRead(table, None, table.fields, include_row_kind=not lazy)
+        original = TableRead.to_arrow
+        for workers in (None, 1, 8):
+            with self.subTest(workers=workers), patch.object(
+                    TableRead, 'to_arrow', autospec=True, side_effect=original) as arrow:
+                dataset = read.to_torch(splits, blob_parallelism=workers)
+                self.assertEqual(0 if lazy else 1, arrow.call_count)
+                positions = [-1, 0, -1]
+                result = dataset.__getitems__(positions)
+                self.assertEqual([rows[i] for i in positions],
+                                 [{'id': row['id'], 'image': row['image']} for row in result])
+                self.assertEqual(1, arrow.call_count)
+                self.assertEqual(workers, arrow.call_args.kwargs.get('blob_parallelism'))
+        for invalid in (0, -1, True, 2.5):
+            with self.assertRaisesRegex(ValueError, 'blob_parallelism'):
+                read.to_torch(splits, blob_parallelism=invalid)
+        with self.assertRaisesRegex(ValueError, 'streaming'):
+            read.to_torch(splits, streaming=True, blob_parallelism=2)
 
     @parameterized.expand([("materialized", False), ("lazy", True)])
     def test_map_style_batch_sampling_preserves_order_and_replacement(self, name, lazy):
@@ -799,6 +845,7 @@ class TorchReadTest(unittest.TestCase):
             dataset,
             batch_size=3,
             num_workers=2,
+            multiprocessing_context='spawn',
             shuffle=True,
             generator=torch.Generator().manual_seed(7),
         )
@@ -1038,6 +1085,7 @@ class TorchReadTest(unittest.TestCase):
             dataset,
             batch_size=None,
             num_workers=2,
+            multiprocessing_context='spawn',
             shuffle=False,
         )
 
@@ -1145,7 +1193,7 @@ class TorchReadTest(unittest.TestCase):
             [],
         )
         batches = list(DataLoader(
-            dataset, batch_size=None, num_workers=2
+            dataset, batch_size=None, num_workers=2, multiprocessing_context='spawn'
         ))
         user_ids = [
             value
@@ -1549,7 +1597,7 @@ class TorchReadTest(unittest.TestCase):
         ]).to_torch(streaming=True)
         rows = []
         for batch in DataLoader(
-                dataset, batch_size=2, num_workers=2, shuffle=False):
+                dataset, batch_size=2, num_workers=2, shuffle=False, multiprocessing_context='spawn'):
             rows.extend(zip(
                 batch['episode_id'].tolist(),
                 batch['video'],
@@ -1590,6 +1638,7 @@ class TorchReadTest(unittest.TestCase):
             dataset,
             batch_size=2,
             num_workers=3,
+            multiprocessing_context='spawn',
             shuffle=False
         )
 
@@ -1673,6 +1722,7 @@ class TorchReadTest(unittest.TestCase):
             dataset,
             batch_size=1000,
             num_workers=4,
+            multiprocessing_context='spawn',
             shuffle=False
         )
 
@@ -1765,6 +1815,7 @@ class TorchReadTest(unittest.TestCase):
             dataset,
             batch_size=1000,
             num_workers=8,
+            multiprocessing_context='spawn',
             shuffle=False
         )
 
@@ -2140,6 +2191,7 @@ class TorchReadTest(unittest.TestCase):
             dataset,
             batch_size=8,
             num_workers=2,
+            multiprocessing_context='spawn',
             persistent_workers=True,
             shuffle=False,
         )
@@ -2316,6 +2368,7 @@ class TorchReadTest(unittest.TestCase):
             dataset,
             batch_size=8,
             num_workers=num_workers,
+            multiprocessing_context='spawn' if num_workers else None,
             shuffle=False,
         )
         all_user_ids = []

@@ -105,7 +105,8 @@ Vector additionally requires:
 - `deletion-vectors.enabled = true`, except for `first-row`, where it must be `false`.
 - The configured ANN implementation on every writer and reader classpath.
 
-Exactly one vector column is currently supported per table.
+Multiple `VECTOR` columns can be indexed in one table. Each column keeps its own index
+definition and coverage, and a vector search targets one column at a time.
 
 </TabItem>
 
@@ -261,10 +262,37 @@ TBLPROPERTIES (
 
 </details>
 
+### Index Multiple Vector Columns
+
+List the vector columns in `global-index.<type>.index-columns` and configure field overrides
+with `fields.<column>.index-options`. For example, this Flink table indexes image and text
+embeddings independently:
+
+```sql
+CREATE TABLE multimodal_items (
+    id BIGINT,
+    image_embedding ARRAY<FLOAT> COMMENT '__VECTOR_FIELD;512',
+    text_embedding ARRAY<FLOAT> COMMENT '__VECTOR_FIELD;768',
+    PRIMARY KEY (id) NOT ENFORCED
+) WITH (
+    'bucket' = '8',
+    'deletion-vectors.enabled' = 'true',
+    'global-index.ivf-flat.index-columns' = 'image_embedding,text_embedding',
+    'fields.image_embedding.index-options' = '{"nlist":256,"distance.metric":"cosine"}',
+    'fields.text_embedding.index-options' = '{"nlist":512,"distance.metric":"inner_product"}'
+);
+```
+
+Each vector search selects one column and uses that column's index, dimension, and distance
+metric. Listing multiple columns does not combine their vectors or define a fused ranking.
+Index coverage is tracked separately for each column, so an index on `image_embedding` does
+not cover a query on `text_embedding`. VECTOR columns outside the index list remain unindexed.
+
 ### Options
 
 | Option | Default | Description |
 |---|---|---|
+| `pk-index.build.parallelism` | `1` | Maximum concurrent primary-key index build tasks per writer instance. Must be positive. |
 | `global-index.<type>.index-columns` | Not set | Comma-separated columns, each owning an independent index. Types include `btree`, `bitmap`, `multivalue`, `fm`, `full-text`, and actual ANN implementations such as `ivf-flat`, `ivf-pq`, `ivf-sq`, `ivf-rq`, or `diskann`. |
 | `fields.<column>.index-options` | Not set | JSON object of field overrides. Short keys are scoped to the selected implementation; for example, `{"nlist":64,"distance.metric":"cosine"}` for IVF-PQ. |
 | `<type>.dimension` | Implementation default | Vector dimension for the selected ANN implementation. A fixed-length `VECTOR` column also carries its dimension in the schema. |
@@ -273,7 +301,7 @@ TBLPROPERTIES (
 | `multivalue-index.compression` | `none` | Dictionary-block compression algorithm. |
 | `multivalue-index.compression-level` | `1` | Dictionary-block compression level. |
 | `global-index.search-mode` | Not set | Legacy fallback search mode. Family-specific options take precedence. |
-| `vector-index.search-mode` | `fast` | Search mode for primary-key Vector queries. `full` and `detail` search uncovered files exactly. |
+| `vector-index.search-mode` | `fast` for ordinary Top-K, `detail` for range search | `full` and `detail` search eligible uncovered files exactly. |
 | `full-text-index.search-mode` | `fast` | Search mode for primary-key Full Text queries. Only `fast` is currently supported. |
 
 The plural `index-columns` spelling takes precedence over the singular
@@ -300,6 +328,18 @@ For algorithm-specific options, see the corresponding
 in the [`paimon-full-text` README](https://github.com/apache/paimon/blob/master/paimon-full-text/README.md).
 
 ## Maintenance and Coverage
+
+Set `pk-index.build.parallelism` to `2`, for example, to allow two primary-key index build tasks
+to run concurrently within one writer instance. The default is `1`. Vector, Full Text, BTree,
+Bitmap, Multivalue, and FM indexes share this limit across that writer's columns and buckets.
+It is not the Flink or Spark job parallelism.
+
+Blocking commits start all configured indexes before waiting for their results. Non-blocking
+commits start builds and collect finished results without waiting; outstanding builds are
+collected by later commits. If an index fails during preparation, the coordinator rolls back
+that preparation, cancels outstanding builds, and cleans up uncommitted outputs. Previously
+committed snapshots remain valid. More concurrent builds can increase memory and I/O usage;
+each index implementation may also use its own internal threads.
 
 Paimon builds primary-key indexes from complete `COMPACT` data files above Level 0. An index group
 stores the source file names and row counts required to map index results back to physical rows.
@@ -338,8 +378,8 @@ scan can read, then check which of those files have an active index group.
 | Query | Indexed files | Files without an active index group |
 | --- | --- | --- |
 | BTree, Bitmap, Multivalue, or FM predicate | Prune using the index; apply predicates and deletion vectors | Read through the ordinary data path |
-| Vector, `fast` (default) | Search the ANN index | Omitted |
-| Vector, `full` or `detail` | Search the ANN index | Evaluate vectors exactly and merge the candidates |
+| Vector, `fast` (default for ordinary Top-K) | Search the ANN index | Omitted |
+| Vector, `full` or `detail` (default for range search) | Search the ANN index | Evaluate vectors exactly and merge the candidates |
 | Full Text, `fast` (default and only supported mode) | Search the persistent text index | Omitted |
 
 ![For files visible to a batch scan, scalar indexes fall back to scanning uncovered files, Vector fast and Full Text omit them, and Vector full or detail evaluates them exactly.](/img/primary-key-index-coverage.svg)
@@ -471,6 +511,85 @@ try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(plan)
 </TabItem>
 
 </Tabs>
+
+### Distance Range Search (Java)
+
+Use `newVectorRangeRead` on a configured single-vector column. The same Java API works on
+[Data Evolution tables](../multimodal-table/global-index/vector). On a primary-key table,
+`plan()` selects a snapshot and creates one task per partition and bucket. Each match keeps its
+data file and row position, so the reader can fetch the correct row after a concurrent commit.
+
+Pass one or more queries at execution time. All queries share the same range and filters.
+Without a limit, run `searchBatch` for each task. The callback receives the zero-based query
+index and up to 4,096 matches in unspecified order. Process each chunk before returning to
+keep memory bounded.
+
+```java
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.predicate.VectorDistanceRange;
+import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.table.source.VectorRangeRead;
+import org.apache.paimon.types.RowType;
+
+import java.util.Collections;
+
+float[][] queries = {{1, 0, 0}, {0, 1, 0}};
+VectorDistanceRange range = VectorDistanceRange.closed(0.05, 0.2);
+RowType projection = table.rowType().project(Collections.singletonList("id"));
+VectorRangeRead read = table.newVectorSearchBuilder()
+        .withVectorColumn("embedding")
+        .newVectorRangeRead(range);
+
+for (VectorRangeRead.Task task : read.plan()) {
+    read.searchBatch(task, queries, (queryIndex, chunk) -> {
+        try (RecordReader<InternalRow> rows = read.createBatchReader(task, chunk, projection)) {
+            rows.forEachRemaining(row -> System.out.println(queryIndex + " " + row.getLong(0)));
+        }
+    });
+}
+```
+
+Set a positive limit to keep the best K matches **within** the range across all files, buckets
+and partitions. For squared distances 0, 1, 4 and 9, the best two in `[1, 9]` are 1 and 4.
+`searchTopK` searches all tasks locally. This example reads the rows for the first query.
+
+```java
+VectorRangeRead limited = table.newVectorSearchBuilder()
+        .withVectorColumn("embedding")
+        .withLimit(2)
+        .newVectorRangeRead(range);
+VectorRangeRead.TopKResult topK = limited.searchTopK(queries);
+try (RecordReader<InternalRow> rows = limited.createTopKReader(topK, 0, projection)) {
+    rows.forEachRemaining(row -> System.out.println(row.getLong(0)));
+}
+```
+
+- `atMost(max)`, `atLeast(min)` and `closed(min, max)` include their endpoints. Use finite bounds
+  in the index metric's units. L2 is squared Euclidean distance, cosine is one minus cosine
+  similarity, and inner product is the negative dot product.
+- Top-K keeps a bounded heap per query. It orders positions by increasing distance, then
+  partition bytes, bucket, file name and row position. Two distances can round to the same
+  float score. [Data Evolution](../multimodal-table/global-index/vector) ranks by decreasing
+  score and breaks ties by global row ID. Both readers return rows in unspecified order.
+  Use `ScoreRecordIterator.returnedScore()` after each `next()` to get the current row's score.
+  For physical positions, each primary-key chunk and each entry in `topK.results()` is a
+  `PrimaryKeyScoredResult` with a `positions()` method. The three-argument callback that supplies
+  global row IDs is specific to Data Evolution.
+- Partition and scalar filters and deletion vectors apply before the limit. The default
+  `detail` mode also checks eligible compacted files without an active index. Use
+  `withOption("vector-index.search-mode", "fast")` to search only indexed files.
+  [File eligibility](#maintenance-and-coverage) is the same as for ordinary Top-K.
+- Native range search probes all IVF lists or runs exhaustive DiskANN by default. Setting
+  `ivf.nprobe` or `diskann.l_search` can reduce recall. IVF-SQ, IVF-PQ and IVF-RQ use
+  estimated distances. Range search does not rerank these hits from original vectors.
+- Membership compares Float32 distances directly with the original double bounds. Uncovered
+  rows follow IVF-Flat's Float32 cosine normalization and accumulation order on common AVX2
+  and NEON platforms. CPU-specific rounding can still affect a hit at a boundary, for example
+  when the native library uses a scalar kernel on an x86 CPU without AVX2. Bounds are never
+  widened by a tolerance.
+- For cosine search, IVF-Flat and uncovered files treat a finite stored vector whose squared
+  norm overflows Float32 as a zero vector (distance 1, score 0). A query vector with the same
+  overflow is rejected.
 
 ### Exact Rerank
 
@@ -611,7 +730,6 @@ create a table with the desired definition and migrate the data.
 - Multivalue supports arrays of scalar element types accepted by the global-index key serializer.
   Null elements are not indexed. Higher array and element cardinality increases the expanded-sort
   I/O and index-file size.
-- Exactly one vector index column is currently supported per table.
 - Exactly one full-text index column is currently supported per table.
 - Only `FLOAT` vectors are supported.
 - Indexes are built from eligible compact output, not directly from Level-0 appends.

@@ -42,12 +42,13 @@ public class MultiValueBitmapIndexWriter implements GlobalIndexSingleColumnWrite
 
     private final GlobalIndexFileWriter fileWriter;
     private final KeySerializer keySerializer;
+    private final int[] indexedChildFieldIds;
     private final Comparator<Object> comparator;
     private final int dictionaryBlockSize;
     @Nullable private final BlockCompressionFactory compressionFactory;
     private final RoaringNavigableMap64 currentBitmap = new RoaringNavigableMap64();
 
-    private String fileName;
+    private String filePath;
     private PositionOutputStream outputStream;
     private BitmapGlobalIndexFormat.StreamingWriter streamingWriter;
     private BitmapGlobalIndexFormat.SerializedKey currentKey;
@@ -59,8 +60,10 @@ public class MultiValueBitmapIndexWriter implements GlobalIndexSingleColumnWrite
             GlobalIndexFileWriter fileWriter,
             KeySerializer keySerializer,
             int dictionaryBlockSize,
-            @Nullable BlockCompressionFactory compressionFactory) {
+            @Nullable BlockCompressionFactory compressionFactory,
+            int[] indexedChildFieldIds) {
         this.fileWriter = fileWriter;
+        this.indexedChildFieldIds = indexedChildFieldIds;
         this.keySerializer = keySerializer;
         this.comparator = keySerializer.createComparator();
         this.dictionaryBlockSize = dictionaryBlockSize;
@@ -122,7 +125,10 @@ public class MultiValueBitmapIndexWriter implements GlobalIndexSingleColumnWrite
         }
 
         byte[] meta = new SortedIndexFileMeta(firstKey, lastKey, false).serialize();
-        return Collections.singletonList(new ResultEntry(fileName, sourceRowCount, meta));
+        if (indexedChildFieldIds != null) {
+            meta = new MultiValueIndexFileMeta(indexedChildFieldIds, meta).serialize();
+        }
+        return Collections.singletonList(new ResultEntry(filePath, sourceRowCount, meta));
     }
 
     @Override
@@ -150,8 +156,8 @@ public class MultiValueBitmapIndexWriter implements GlobalIndexSingleColumnWrite
 
     private BitmapGlobalIndexFormat.StreamingWriter streamingWriter() throws IOException {
         if (streamingWriter == null) {
-            fileName = fileWriter.newFileName(MultiValueGlobalIndexerFactory.IDENTIFIER);
-            outputStream = fileWriter.newOutputStream(fileName);
+            filePath = fileWriter.newFilePath(MultiValueGlobalIndexerFactory.IDENTIFIER);
+            outputStream = fileWriter.newOutputStream(filePath);
             streamingWriter =
                     new BitmapGlobalIndexFormat.StreamingWriter(
                             outputStream, dictionaryBlockSize, compressionFactory);

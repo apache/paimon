@@ -79,15 +79,13 @@ public class QueryExecutorOperator extends AbstractStreamOperator<InternalRow>
                                 .getEnvironment()
                                 .getIOManager()
                                 .getSpillingDirectoriesPaths());
+        FileStoreTable fileStoreTable = (FileStoreTable) table;
         PartialLookupMetrics metrics =
                 new PartialLookupMetrics(
                         new FlinkMetricRegistry(getRuntimeContext().getMetricGroup()),
-                        table.name());
+                        fileStoreTable.identifier());
         this.query =
-                ((FileStoreTable) table)
-                        .newLocalTableQuery()
-                        .withIOManager(ioManager)
-                        .withMetrics(metrics);
+                fileStoreTable.newLocalTableQuery().withIOManager(ioManager).withMetrics(metrics);
         this.server =
                 new KvQueryServer(
                         RuntimeContextUtils.getIndexOfThisSubtask(getRuntimeContext()),

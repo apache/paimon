@@ -27,6 +27,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.format.HadoopCompressionType;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.ResolvingFileIO;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.ConfigOption;
@@ -1086,21 +1087,28 @@ public abstract class CatalogTestBase {
         assertThatCode(() -> catalog.dropTable(nonExistingTable, true)).doesNotThrowAnyException();
     }
 
-    @Test
-    public void testDropTableWithExternalPaths() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"%s,%s", " %s , %s ", "%s,%s,", "%s,%s,,"})
+    public void testDropTableWithExternalPaths(String pathFormat) throws Exception {
         catalog.createDatabase("test_db", false);
         Identifier identifier = Identifier.create("test_db", "table_with_external_paths");
         java.nio.file.Path dataExternalPath = tempFile.resolve("data-external-path");
+        java.nio.file.Path secondDataPath = tempFile.resolve("data-external-path-2");
         java.nio.file.Path globalIndexExternalPath = tempFile.resolve("global-index-external-path");
+        java.nio.file.Path secondIndexPath = tempFile.resolve("global-index-external-path-2");
         Files.createDirectories(dataExternalPath.resolve("data"));
+        Files.createDirectories(secondDataPath.resolve("data"));
         Files.createDirectories(globalIndexExternalPath.resolve("index"));
+        Files.createDirectories(secondIndexPath.resolve("index"));
 
         Map<String, String> options = new HashMap<>();
         options.put(
-                CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(), dataExternalPath.toUri().toString());
+                CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(),
+                String.format(pathFormat, dataExternalPath.toUri(), secondDataPath.toUri()));
         options.put(
-                CoreOptions.GLOBAL_INDEX_EXTERNAL_PATH.key(),
-                globalIndexExternalPath.toUri().toString());
+                CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS.key(),
+                String.format(
+                        pathFormat, globalIndexExternalPath.toUri(), secondIndexPath.toUri()));
         Schema schema =
                 new Schema(
                         Lists.newArrayList(
@@ -1112,10 +1120,21 @@ public abstract class CatalogTestBase {
                         "");
 
         catalog.createTable(identifier, schema, false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.coreOptions().dataFileExternalPathList())
+                .containsExactly(
+                        new Path(dataExternalPath.toUri().toString()),
+                        new Path(secondDataPath.toUri().toString()));
+        assertThat(table.coreOptions().globalIndexExternalPaths())
+                .containsExactly(
+                        new Path(globalIndexExternalPath.toUri().toString()),
+                        new Path(secondIndexPath.toUri().toString()));
         catalog.dropTable(identifier, false);
 
         assertThat(Files.exists(dataExternalPath)).isFalse();
+        assertThat(Files.exists(secondDataPath)).isFalse();
         assertThat(Files.exists(globalIndexExternalPath)).isFalse();
+        assertThat(Files.exists(secondIndexPath)).isFalse();
     }
 
     @Test
@@ -1161,6 +1180,143 @@ public abstract class CatalogTestBase {
                                         Identifier.create("test_db", "new_table"),
                                         false))
                 .withMessage("Table test_db.non_existing_table does not exist.");
+    }
+
+    @Test
+    public void testRenameLakeStreamTableIsRejected() throws Exception {
+        catalog.createDatabase("lake_stream_db", true);
+        Identifier fromTable = Identifier.create("lake_stream_db", "orders");
+        catalog.createTable(
+                fromTable,
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.STRING())
+                        .option("lakestream.enabled", "true")
+                        .build(),
+                false);
+
+        Identifier toTable = Identifier.create("lake_stream_db", "orders_renamed");
+        assertThatExceptionOfType(IllegalArgumentException.class)
+                .isThrownBy(() -> catalog.renameTable(fromTable, toTable, false))
+                .withMessageContaining("lake-stream");
+
+        // rejected before changing any metadata: the original name still resolves and the
+        // target name was never created
+        assertThat(catalog.getTable(fromTable)).isNotNull();
+        assertThatExceptionOfType(Catalog.TableNotExistException.class)
+                .isThrownBy(() -> catalog.getTable(toTable));
+    }
+
+    @Test
+    public void testRenameTableWithLakeStreamDisabledIsAllowed() throws Exception {
+        catalog.createDatabase("lake_stream_off_db", true);
+        Identifier fromTable = Identifier.create("lake_stream_off_db", "orders");
+        catalog.createTable(
+                fromTable,
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.STRING())
+                        .option("lakestream.enabled", "false")
+                        .build(),
+                false);
+
+        Identifier toTable = Identifier.create("lake_stream_off_db", "orders_renamed");
+        catalog.renameTable(fromTable, toTable, false);
+        assertThat(catalog.getTable(toTable)).isNotNull();
+    }
+
+    @Test
+    public void testAlterLakeStreamTableColumnIsAllowed() throws Exception {
+        catalog.createDatabase("lake_stream_alter_db", true);
+        Identifier identifier = Identifier.create("lake_stream_alter_db", "orders");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.STRING())
+                        .option("lakestream.enabled", "true")
+                        .build(),
+                false);
+
+        // column changes are permitted and applied to Paimon only
+        catalog.alterTable(identifier, SchemaChange.addColumn("col2", DataTypes.STRING()), false);
+        assertThat(catalog.getTable(identifier).rowType().getFieldNames())
+                .containsExactly("pk", "col1", "col2");
+    }
+
+    @Test
+    public void testReplaceLakeStreamTableIsRejected() throws Exception {
+        if (!supportsReplaceTable()) {
+            return;
+        }
+        catalog.createDatabase("lake_stream_replace_db", true);
+        Identifier identifier = Identifier.create("lake_stream_replace_db", "orders");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.STRING())
+                        .option("lakestream.enabled", "true")
+                        .build(),
+                false);
+
+        Schema newSchema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.STRING())
+                        .build();
+        assertThatExceptionOfType(IllegalArgumentException.class)
+                .isThrownBy(() -> catalog.replaceTable(identifier, newSchema, false))
+                .withMessageContaining("lake-stream");
+
+        // rejected before changing any metadata: the mode is still on
+        assertThat(catalog.getTable(identifier).options())
+                .containsEntry("lakestream.enabled", "true");
+    }
+
+    @Test
+    public void testDropLakeStreamTableIsAllowed() throws Exception {
+        catalog.createDatabase("lake_stream_drop_db", true);
+        Identifier identifier = Identifier.create("lake_stream_drop_db", "orders");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.STRING())
+                        .option("lakestream.enabled", "true")
+                        .build(),
+                false);
+
+        // a mis-configured lake-stream table must stay correctable: dropping it never consults
+        // the Lakestream Store, so it works even when no store table exists
+        catalog.dropTable(identifier, false);
+        assertThatExceptionOfType(Catalog.TableNotExistException.class)
+                .isThrownBy(() -> catalog.getTable(identifier));
+    }
+
+    @Test
+    public void testDisableLakeStreamModeThenRenameIsAllowed() throws Exception {
+        catalog.createDatabase("lake_stream_disable_db", true);
+        Identifier fromTable = Identifier.create("lake_stream_disable_db", "orders");
+        catalog.createTable(
+                fromTable,
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.STRING())
+                        .option("lakestream.enabled", "true")
+                        .build(),
+                false);
+
+        Identifier toTable = Identifier.create("lake_stream_disable_db", "orders_renamed");
+        assertThatExceptionOfType(IllegalArgumentException.class)
+                .isThrownBy(() -> catalog.renameTable(fromTable, toTable, false));
+
+        catalog.alterTable(fromTable, SchemaChange.setOption("lakestream.enabled", "false"), false);
+        assertThat(catalog.getTable(fromTable).options())
+                .containsEntry("lakestream.enabled", "false");
+
+        catalog.renameTable(fromTable, toTable, false);
+        assertThat(catalog.getTable(toTable)).isNotNull();
     }
 
     @Test

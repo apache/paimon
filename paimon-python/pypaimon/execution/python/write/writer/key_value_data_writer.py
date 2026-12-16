@@ -23,7 +23,10 @@ import pyarrow.compute as pc
 
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.reader.deduplicate_merge_function import (DeduplicateMergeFunction)
-from pypaimon.common.options.core_options import ChangelogProducer
+from pypaimon.execution.python.read.reader.sparse_update_merge_function import sparse_update_metadata
+from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
+from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.schema.default_value import convert_default_value
 from pypaimon.table.row.key_value import KeyValue
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.execution.python.write.writer.data_writer import DataWriter
@@ -51,6 +54,8 @@ class KeyValueDataWriter(DataWriter):
         # paths that don't go through FileStoreWrite) don't accidentally
         # skip the merge step entirely.
         self._merge_function = merge_function or DeduplicateMergeFunction()
+        self._sparse_value_schema = (PyarrowFieldParser.from_paimon_schema(table.fields)
+                                     if self.options.merge_engine() == MergeEngine.SPARSE_UPDATE else None)
         # Java's INPUT producer records every accepted input before the merge
         # engine folds equal keys. Changelog files have their own rolling and
         # metadata, independent of the data files produced by that fold.
@@ -150,12 +155,8 @@ class KeyValueDataWriter(DataWriter):
             split_row = data.num_rows
             if data.nbytes > self.target_file_size:
                 split_row = max(1, self._find_optimal_split_point(data, self.target_file_size))
-            logical_data = data.slice(0, split_row)
-            statistics = self._data_file_statistics(logical_data)
-            physical_data = (self._apply_variant_shredding(logical_data)
-                             if self._variant_shredding else logical_data)
             meta = self._write_changelog_file(
-                physical_data, is_external=self.external_path_provider is not None, **statistics)
+                data.slice(0, split_row), is_external=self.external_path_provider is not None)
             self.committed_changelog_files.append(meta)
             # Advance only after file and metadata are complete. A data-file
             # failure later must neither lose inputs nor write their logs twice.
@@ -216,7 +217,7 @@ class KeyValueDataWriter(DataWriter):
         pypaimon.
         """
         n = data.num_rows
-        if n < 2:
+        if n < 2 and self._sparse_value_schema is None:
             # Single-row buffer cannot have duplicates; sidestep the
             # row-by-row pyarrow round-trip in the common streaming case.
             return data
@@ -296,8 +297,12 @@ class KeyValueDataWriter(DataWriter):
 
     def _add_system_fields(self, data: pa.RecordBatch) -> pa.RecordBatch:
         """Add system fields: _KEY_{pk_key}, _SEQUENCE_NUMBER, _VALUE_KIND."""
+        from pypaimon.write.row_kind import row_kinds, write_value_schema
+
+        value_kind_column = row_kinds(self.options, data)
+        if self._sparse_value_schema is not None:
+            data = self._expand_sparse_values(data)
         num_rows = data.num_rows
-        from pypaimon.write.row_kind import write_value_schema
         value_schema = write_value_schema(self.table, data.schema)
 
         new_arrays = []
@@ -314,9 +319,6 @@ class KeyValueDataWriter(DataWriter):
         new_arrays.append(sequence_column)
         new_fields.append(pa.field('_SEQUENCE_NUMBER', pa.int64(), nullable=False))
 
-        from pypaimon.write.row_kind import row_kinds
-
-        value_kind_column = row_kinds(self.options, data)
         new_arrays.append(value_kind_column)
         new_fields.append(
             pa.field(SpecialFields.VALUE_KIND.name, pa.int8(), nullable=False)
@@ -329,6 +331,25 @@ class KeyValueDataWriter(DataWriter):
             new_fields.append(value_schema.field(i))
 
         return pa.RecordBatch.from_arrays(new_arrays, schema=pa.schema(new_fields))
+
+    def _expand_sparse_values(self, data: pa.RecordBatch) -> pa.RecordBatch:
+        supplied = set(data.schema.names)
+        arrays = []
+        field_ids = []
+        for field, arrow_field in zip(self.table.fields, self._sparse_value_schema):
+            if field.name in supplied:
+                field_ids.append(field.id)
+                column = data.column(field.name)
+                arrays.append(column if column.type == arrow_field.type else column.cast(arrow_field.type))
+            else:
+                default = convert_default_value(field.type, field.default_value)
+                if default is None and not arrow_field.nullable:
+                    raise ValueError('Cannot write null to non-null column(%s)' % field.name)
+                arrays.append(pa.repeat(pa.scalar(default, type=arrow_field.type), data.num_rows))
+        metadata_field = PyarrowFieldParser.from_paimon_field(SpecialFields.SPARSE_UPDATE)
+        metadata = sparse_update_metadata(field_ids)
+        arrays.append(pa.repeat(pa.scalar(metadata, type=metadata_field.type), data.num_rows))
+        return pa.RecordBatch.from_arrays(arrays, schema=self._sparse_value_schema.append(metadata_field))
 
     def _sort_by_primary_key(
         self, data: Union[pa.RecordBatch, pa.Table]

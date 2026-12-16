@@ -21,11 +21,18 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
+import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
+import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
+import org.apache.paimon.index.GlobalIndexMeta;
+import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Contains;
 import org.apache.paimon.predicate.EndsWith;
+import org.apache.paimon.predicate.GeometryIntersectsTransform;
 import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Like;
@@ -44,7 +51,9 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -83,30 +92,92 @@ class FilteredRowIdReader {
      * non-exact answer through {@link #matchingRowIds} first.
      */
     static boolean isExact(
-            RowType rowType, Predicate filter, GlobalIndexEvaluator.Evaluation evaluation) {
-        Set<Integer> filterFieldIds = collectFieldIds(rowType, filter);
-        if (!evaluation.contributingFieldIds().containsAll(filterFieldIds)) {
+            RowType rowType,
+            Predicate filter,
+            GlobalIndexEvaluator.Evaluation evaluation,
+            Set<IndexFileMeta> indexFiles,
+            DataEvolutionIndexSchema schema) {
+        // A proven-empty AND branch needs no other fields to decide its enclosing OR.
+        // Completeness accounts for that proof; contributing fields only describe index usage.
+        // Geometry predicates may have been lowered to bounding boxes during index planning.
+        if (!evaluation.allPredicatesEvaluated() || hasSpatialFilter(filter)) {
             return false;
         }
-        return !hasCandidateOnlyLeaf(filter);
+        RoaringNavigableMap64 matches = evaluation.result().results();
+        Map<Integer, Set<String>> indexTypes = new HashMap<>();
+        for (IndexFileMeta file : indexFiles) {
+            GlobalIndexMeta meta = file.globalIndexMeta();
+            // Only single-column indexes covering surviving rows can contribute candidates.
+            if ((meta.extraFieldIds() == null || meta.extraFieldIds().length == 0)
+                    && (matches.contains(meta.rowRangeEnd())
+                            || matches.intersects(meta.rowRangeStart(), meta.rowRangeEnd()))
+                    && schema.isCompatible(file)) {
+                indexTypes
+                        .computeIfAbsent(meta.indexFieldId(), id -> new HashSet<>())
+                        .add(file.indexType());
+            }
+        }
+        return evaluation.evaluatedPredicates().stream()
+                .noneMatch(predicate -> hasCandidateOnlyLeaf(predicate, rowType, indexTypes));
     }
 
-    private static boolean hasCandidateOnlyLeaf(Predicate predicate) {
+    /** An envelope can prune spatial matches, but exact geometry must decide ranked slots. */
+    static boolean shouldRefine(FileStoreTable table, Predicate predicate) {
+        return table.coreOptions().globalIndexFilterRefineFromData() || hasSpatialFilter(predicate);
+    }
+
+    private static boolean hasSpatialFilter(Predicate predicate) {
+        if (predicate instanceof CompoundPredicate) {
+            return ((CompoundPredicate) predicate)
+                    .children().stream().anyMatch(FilteredRowIdReader::hasSpatialFilter);
+        }
+        return predicate instanceof LeafPredicate
+                && ((LeafPredicate) predicate).transform() instanceof GeometryIntersectsTransform;
+    }
+
+    private static boolean hasCandidateOnlyLeaf(
+            Predicate predicate, RowType rowType, Map<Integer, Set<String>> indexTypes) {
         if (predicate instanceof CompoundPredicate) {
             for (Predicate child : ((CompoundPredicate) predicate).children()) {
-                if (hasCandidateOnlyLeaf(child)) {
+                if (hasCandidateOnlyLeaf(child, rowType, indexTypes)) {
                     return true;
                 }
             }
             return false;
         }
         if (predicate instanceof LeafPredicate) {
-            LeafFunction function = ((LeafPredicate) predicate).function();
-            return function instanceof Contains
+            LeafPredicate leaf = (LeafPredicate) predicate;
+            LeafFunction function = leaf.function();
+            if (function instanceof Contains
                     || function instanceof EndsWith
-                    || function instanceof Like;
+                    || function instanceof Like) {
+                // Readers on the same field are unioned. One lossy reader makes the union lossy.
+                Set<String> types =
+                        leaf.fieldRefOptional()
+                                .map(ref -> indexTypes.get(rowType.getField(ref.name()).id()))
+                                .orElse(Collections.emptySet());
+                return types.isEmpty()
+                        || !types.stream().allMatch(type -> isExactStringMatch(type, function));
+            }
+            // A bbox on this field may have supplied candidates for a sibling geometry comparison.
+            if (leaf.transform() instanceof GeometryIntersectsTransform) {
+                return true;
+            }
+            for (int id : collectFieldIds(rowType, leaf)) {
+                Set<String> types = indexTypes.getOrDefault(id, Collections.emptySet());
+                if (types.contains(RTreeGlobalIndexerFactory.IDENTIFIER)
+                        && !RTreeGlobalIndexerFactory.canEvaluate(
+                                Collections.singletonList(rowType.getField(id)), leaf)) {
+                    return true;
+                }
+            }
         }
         return false;
+    }
+
+    private static boolean isExactStringMatch(String type, LeafFunction function) {
+        return BitmapGlobalIndexerFactory.IDENTIFIER.equals(type)
+                || (FMGlobalIndexerFactory.IDENTIFIER.equals(type) && function instanceof Contains);
     }
 
     /** Logs that a candidate-only index answer was dropped because refinement is disabled. */
@@ -124,18 +195,33 @@ class FilteredRowIdReader {
 
     /** The subset of {@code rows} whose data satisfies the filter. */
     RoaringNavigableMap64 matchingRowIds(RoaringNavigableMap64 rows) {
+        return matchingRowIds(rows, null);
+    }
+
+    RoaringNavigableMap64 matchingRowIds(
+            RoaringNavigableMap64 rows, @Nullable List<Split> candidateSplits) {
         RoaringNavigableMap64 matching = new RoaringNavigableMap64();
         if (rows.isEmpty()) {
             return matching;
         }
-        List<Range> rowRanges = Range.sortAndMergeOverlap(rows.toRangeList(), true);
         RowType readType = readType();
         int rowIdIndex = readType.getFieldIndex(SpecialFields.ROW_ID.name());
+        FileStoreTable readTable = candidateSplits == null ? readTable() : table;
 
-        TableScan.Plan plan =
-                readBuilder(readType, false).withRowRanges(rowRanges).newScan().plan();
+        if (candidateSplits == null) {
+            List<Range> rowRanges = Range.sortAndMergeOverlap(rows.toRangeList(), true);
+            candidateSplits =
+                    readBuilder(readTable, readType, false)
+                            .withRowRanges(rowRanges)
+                            .newScan()
+                            .plan()
+                            .splits();
+        }
         try (RecordReader<InternalRow> reader =
-                readBuilder(readType, true).newRead().executeFilter().createReader(plan)) {
+                readBuilder(readTable, readType, true)
+                        .newRead()
+                        .executeFilter()
+                        .createReader(candidateSplits)) {
             reader.forEachRemaining(
                     row -> {
                         long rowId = row.getLong(rowIdIndex);
@@ -149,7 +235,7 @@ class FilteredRowIdReader {
         return matching;
     }
 
-    private RowType readType() {
+    RowType readType() {
         RowType tableRowType = table.rowType();
         Set<String> filterFields = PredicateVisitor.collectFieldNames(filter);
         List<String> readFields = new ArrayList<>();
@@ -161,8 +247,9 @@ class FilteredRowIdReader {
         return SpecialFields.rowTypeWithRowId(tableRowType.project(readFields));
     }
 
-    private ReadBuilder readBuilder(RowType readType, boolean withFilter) {
-        ReadBuilder readBuilder = readTable().newReadBuilder().withReadType(readType);
+    private ReadBuilder readBuilder(
+            FileStoreTable readTable, RowType readType, boolean withFilter) {
+        ReadBuilder readBuilder = readTable.newReadBuilder().withReadType(readType);
         if (partitionFilter != null) {
             readBuilder.withPartitionFilter(partitionFilter);
         }

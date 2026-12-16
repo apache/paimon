@@ -39,8 +39,10 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -48,11 +50,69 @@ import java.util.concurrent.locks.ReentrantLock;
 import static org.apache.paimon.utils.Preconditions.checkState;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** Test static methods and methods with default implementations of {@link FileIO}. */
 public class FileIOTest {
 
     @TempDir java.nio.file.Path tempDir;
+
+    @Test
+    public void testAtomicWritePreservesFlushFailure() throws IOException {
+        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        Path target = new Path(tempDir.resolve("target").toUri());
+        PositionOutputStream out = Mockito.mock(PositionOutputStream.class);
+        IOException failure = new IOException("flush failed");
+        Mockito.doReturn(out).when(fileIO).newOutputStream(Mockito.any(), Mockito.eq(false));
+        Mockito.doThrow(failure).when(out).flush();
+        Mockito.doThrow(failure).when(out).close();
+
+        assertThatThrownBy(() -> fileIO.tryToWriteAtomic(target, "content")).isSameAs(failure);
+        Mockito.verify(out).close();
+        Mockito.verify(fileIO, Mockito.never()).rename(Mockito.any(), Mockito.any());
+        assertThat(fileIO.exists(target)).isFalse();
+    }
+
+    @Test
+    public void testWriteFileWithNullOutputStream() throws IOException {
+        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        Path target = new Path(tempDir.resolve("target").toUri());
+        Mockito.doReturn(null).when(fileIO).newOutputStream(target, false);
+
+        assertThatThrownBy(() -> fileIO.writeFile(target, "content", false))
+                .isInstanceOf(NullPointerException.class)
+                .satisfies(e -> assertThat(e.getSuppressed()).isEmpty());
+    }
+
+    @Test
+    public void testDefaultOverwritePreservesFlushFailure() throws IOException {
+        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        Path target = new Path(tempDir.resolve("target").toUri());
+        PositionOutputStream out = Mockito.mock(PositionOutputStream.class);
+        IOException failure = new IOException("flush failed");
+        Mockito.doReturn(out).when(fileIO).newOutputStream(target, true);
+        Mockito.doThrow(failure).when(out).flush();
+        Mockito.doThrow(failure).when(out).close();
+
+        assertThatThrownBy(() -> fileIO.overwriteFileUtf8(target, "content")).isSameAs(failure);
+        Mockito.verify(out).close();
+    }
+
+    @Test
+    public void testWriteFileSuppressesDistinctCloseFailure() throws IOException {
+        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        Path target = new Path(tempDir.resolve("target").toUri());
+        PositionOutputStream out = Mockito.mock(PositionOutputStream.class);
+        IOException failure = new IOException("flush failed");
+        IOException closeFailure = new IOException("close failed");
+        Mockito.doReturn(out).when(fileIO).newOutputStream(target, false);
+        Mockito.doThrow(failure).when(out).flush();
+        Mockito.doThrow(closeFailure).when(out).close();
+
+        assertThatThrownBy(() -> fileIO.writeFile(target, "content", false))
+                .isSameAs(failure)
+                .satisfies(e -> assertThat(e.getSuppressed()).containsExactly(closeFailure));
+    }
 
     @Test
     public void testReadFileUtf8PropagatesInterruptedRead() throws IOException {
@@ -268,6 +328,23 @@ public class FileIOTest {
         readThread.join();
 
         assertThat(exception.get()).isNull();
+    }
+
+    @Test
+    public void testListStatusIterative() throws IOException {
+        Files.createFile(tempDir.resolve("file"));
+        Files.createFile(Files.createDirectory(tempDir.resolve("dir")).resolve("nested"));
+
+        RemoteIterator<FileStatus> entries =
+                LocalFileIO.create().listStatusIterative(new Path(tempDir.toUri()));
+        List<FileStatus> statuses = new ArrayList<>();
+        while (entries.hasNext()) {
+            statuses.add(entries.next());
+        }
+        assertThat(statuses)
+                .extracting(
+                        s -> s.getPath().getName(), FileStatus::isDir, FileStatus::getStorageClass)
+                .containsExactlyInAnyOrder(tuple("file", false, null), tuple("dir", true, null));
     }
 
     @Test

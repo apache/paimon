@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -29,6 +30,7 @@ import org.apache.paimon.globalindex.GlobalIndexResultSerializer;
 import org.apache.paimon.globalindex.GlobalIndexWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.GlobalIndexerFactory;
+import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.VectorGlobalIndexer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
@@ -141,18 +143,21 @@ public class SparkDataEvolutionVectorReadTest {
                 null,
                 null,
                 null,
+                null,
                 null);
     }
 
     @Test
     public void testRawSearchSplitsRangesAcrossSparkTasks() {
         RecordingSparkVectorRead read = new RecordingSparkVectorRead();
-        RawVectorSearchSplit rawSplit =
-                new RawVectorSearchSplit(
-                        Collections.singletonList(new Range(0, 63)), Collections.emptyList(), null);
-
-        ScoredGlobalIndexResult result =
-                read.readRawSplitsInSpark(Collections.singletonList(rawSplit), null, null);
+        GlobalIndexResult result =
+                read.read(
+                        () ->
+                                Collections.singletonList(
+                                        new RawVectorSearchSplit(
+                                                Collections.singletonList(new Range(0, 63)),
+                                                Collections.emptyList(),
+                                                null)));
 
         assertThat(read.rawSearchRanges).containsExactly(new Range(0, 31), new Range(32, 63));
         assertThat(read.sparkParallelism).isEqualTo(2);
@@ -164,7 +169,7 @@ public class SparkDataEvolutionVectorReadTest {
         DistributedRefineSparkVectorRead read = new DistributedRefineSparkVectorRead();
 
         ScoredGlobalIndexResult result =
-                read.readIndexSplitsInSpark(indexSplits("test-vector-ann", 4), new L2Indexer());
+                read.readIndexed(indexSplits("test-vector-ann", 4), new L2Indexer());
 
         assertThat(read.sparkParallelism).isEqualTo(2);
         assertThat(read.rawSearchCandidateRows).containsExactly(0L, 2L);
@@ -178,8 +183,7 @@ public class SparkDataEvolutionVectorReadTest {
         SingleTaskSparkVectorRead read = new SingleTaskSparkVectorRead(createTable());
 
         ScoredGlobalIndexResult result =
-                read.readIndexSplitsInSpark(
-                        indexSplits("test-vector-ann", splitCount), new L2Indexer());
+                read.readIndexed(indexSplits("test-vector-ann", splitCount), new L2Indexer());
 
         assertThat(read.sparkParallelism).isEqualTo(1);
         assertThat(read.scoreCalls).hasValue(splitCount);
@@ -201,11 +205,44 @@ public class SparkDataEvolutionVectorReadTest {
         SingleTaskSparkVectorRead read =
                 new SingleTaskSparkVectorRead(createTable(options), "cosine");
 
-        ScoredGlobalIndexResult result =
-                read.readIndexSplitsInSpark(indexSplits("test-shared-vector", splitCount), null);
+        GlobalIndexResult result =
+                read.read(
+                        () ->
+                                new java.util.ArrayList<>(
+                                        indexSplits("test-shared-vector", splitCount)));
 
         assertThat(read.evaluatedSplits).hasValue(splitCount);
         assertThat(result.results()).contains(splitCount - 1L);
+    }
+
+    @Test
+    public void testDistributedIndexCallsForReadForCentroidWrappedSplits() throws Exception {
+        FileStoreTable table = createTable();
+        SingleTaskSparkVectorRead read = new SingleTaskSparkVectorRead(table);
+        byte[] centroidMeta =
+                CentroidIndexMeta.router(new ResultEntry("index-0", 1L, new byte[0]), 1).meta();
+        List<IndexVectorSearchSplit> splits =
+                indexSplits("test-split-aware-vector", 2, null, centroidMeta);
+
+        GlobalIndexResult result = read.read(() -> new ArrayList<>(splits));
+
+        assertThat(read.evaluatedSplits).hasValue(2);
+        assertThat(read.forReadCalls).hasValue(2);
+        assertThat(result.results()).contains(1L);
+    }
+
+    @Test
+    public void testDistributedIndexResolvesExtraFieldsForMultiColumnMeta() throws Exception {
+        FileStoreTable table = createTwoColumnTable();
+        SingleTaskSparkVectorRead read = new SingleTaskSparkVectorRead(table);
+        List<IndexVectorSearchSplit> splits =
+                indexSplits("test-split-aware-vector", 2, new int[] {1}, new byte[0]);
+
+        GlobalIndexResult result = read.read(() -> new ArrayList<>(splits));
+
+        assertThat(read.evaluatedSplits).hasValue(2);
+        assertThat(read.observedFieldCounts).containsExactly(2, 2);
+        assertThat(result.results()).contains(1L);
     }
 
     private FileStoreTable createTable() throws Exception {
@@ -213,26 +250,44 @@ public class SparkDataEvolutionVectorReadTest {
     }
 
     private FileStoreTable createTable(Map<String, String> additionalOptions) throws Exception {
+        return createTable(additionalOptions, false);
+    }
+
+    private FileStoreTable createTwoColumnTable() throws Exception {
+        return createTable(Collections.emptyMap(), true);
+    }
+
+    private FileStoreTable createTable(Map<String, String> additionalOptions, boolean withTag)
+            throws Exception {
         Path tablePath = new Path(tempDir.toUri());
         Options options = new Options(additionalOptions);
         options.set(CoreOptions.PATH, tablePath.toString());
         options.set(CoreOptions.FILE_FORMAT, "avro");
         options.set(CoreOptions.GLOBAL_INDEX_THREAD_NUM, 1);
-        Schema schema =
+        Schema.Builder builder =
                 Schema.newBuilder()
                         .column("vec", new ArrayType(DataTypes.FLOAT()))
-                        .options(options.toMap())
-                        .build();
+                        .options(options.toMap());
+        if (withTag) {
+            builder.column("tag", DataTypes.STRING());
+        }
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(
-                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath), schema);
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath),
+                        builder.build());
         return FileStoreTableFactory.create(LocalFileIO.create(), tablePath, tableSchema);
     }
 
     private static List<IndexVectorSearchSplit> indexSplits(String indexType, int count) {
+        return indexSplits(indexType, count, null, new byte[0]);
+    }
+
+    private static List<IndexVectorSearchSplit> indexSplits(
+            String indexType, int count, @Nullable int[] extraFieldIds, byte[] indexMeta) {
         List<IndexVectorSearchSplit> splits = new ArrayList<>();
         for (int i = 0; i < count; i++) {
-            GlobalIndexMeta globalIndexMeta = new GlobalIndexMeta(i, i, 0, null, new byte[0]);
+            GlobalIndexMeta globalIndexMeta =
+                    new GlobalIndexMeta(i, i, 0, extraFieldIds, indexMeta);
             IndexFileMeta indexFile =
                     new IndexFileMeta(indexType, "index-" + i, 1L, 1L, globalIndexMeta, null);
             splits.add(
@@ -262,23 +317,19 @@ public class SparkDataEvolutionVectorReadTest {
         }
 
         @Override
-        protected GlobalIndexResult readSplits(List<? extends VectorSearchSplit> splits) {
-            throw new AssertionError("Raw search should not fall back to local vector read.");
-        }
-
-        @Override
-        protected ScoredGlobalIndexResult readIndexSplitsInSpark(
+        protected ScoredGlobalIndexResult readIndexed(
                 List<IndexVectorSearchSplit> splits, @Nullable GlobalIndexer globalIndexer) {
             throw new AssertionError("Index search is not part of this test.");
         }
 
         @Override
-        protected ScoredGlobalIndexResult readRawSplitsInSpark(
-                List<RawVectorSearchSplit> splits,
+        protected ScoredGlobalIndexResult readRawSearch(
+                List<Range> ranges,
+                @Nullable RoaringNavigableMap64 preFilter,
                 @Nullable GlobalIndexer globalIndexer,
-                @Nullable RoaringNavigableMap64 preFilter) {
+                float[] queryVector) {
             rawSparkPathUsed = true;
-            assertThat(splits).hasSize(1);
+            assertThat(ranges).containsExactly(new Range(42, 42));
             assertThat(globalIndexer).isNull();
             assertThat(preFilter).isNull();
 
@@ -362,6 +413,9 @@ public class SparkDataEvolutionVectorReadTest {
 
         private final AtomicInteger scoreCalls = new AtomicInteger();
         private final AtomicInteger evaluatedSplits = new AtomicInteger();
+        private final AtomicInteger forReadCalls = new AtomicInteger();
+        private final List<Integer> observedFieldCounts =
+                Collections.synchronizedList(new ArrayList<>());
         private final String expectedMetric;
         private int sparkParallelism;
 
@@ -406,6 +460,13 @@ public class SparkDataEvolutionVectorReadTest {
                 @Nullable RoaringNavigableMap64 includeRowIds,
                 ExecutorService executor) {
             evaluatedSplits.incrementAndGet();
+            if (globalIndexer instanceof SplitAwareVectorIndexer) {
+                SplitAwareVectorIndexer splitIndexer = (SplitAwareVectorIndexer) globalIndexer;
+                observedFieldCounts.add(splitIndexer.fields.size());
+                if (splitIndexer.forReadCalled) {
+                    forReadCalls.incrementAndGet();
+                }
+            }
             if (expectedMetric != null) {
                 assertThat(((VectorGlobalIndexer) globalIndexer).metric())
                         .isEqualTo(expectedMetric);
@@ -472,6 +533,38 @@ public class SparkDataEvolutionVectorReadTest {
                 rows.addRange(range);
             }
             return ScoredGlobalIndexResult.create(rows, rowId -> scoreBase + (float) rowId);
+        }
+    }
+
+    /** Factory recording indexed fields and {@link VectorGlobalIndexer#forRead} calls. */
+    public static class SplitAwareVectorIndexerFactory implements GlobalIndexerFactory {
+
+        @Override
+        public String identifier() {
+            return "test-split-aware-vector";
+        }
+
+        @Override
+        public GlobalIndexer create(List<DataField> fields, Options options) {
+            return new SplitAwareVectorIndexer(fields, false);
+        }
+    }
+
+    private static class SplitAwareVectorIndexer extends L2Indexer {
+
+        private final List<DataField> fields;
+        private final boolean forReadCalled;
+
+        private SplitAwareVectorIndexer(List<DataField> fields, boolean forReadCalled) {
+            this.fields = fields;
+            this.forReadCalled = forReadCalled;
+        }
+
+        @Override
+        public VectorGlobalIndexer forRead(
+                GlobalIndexFileReader reader, List<GlobalIndexIOMeta> files) {
+            checkArgument(!files.isEmpty(), "Expected split vector index files.");
+            return new SplitAwareVectorIndexer(fields, true);
         }
     }
 

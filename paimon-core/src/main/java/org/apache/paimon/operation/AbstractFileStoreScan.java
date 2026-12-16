@@ -81,6 +81,7 @@ public abstract class AbstractFileStoreScan implements FileStoreScan {
     private final SnapshotManager snapshotManager;
     private final ManifestFile.Factory manifestFileFactory;
     private final Integer parallelism;
+    private final String tableName;
 
     private final ConcurrentMap<Long, TableSchema> tableSchemas;
     private final SchemaManager schemaManager;
@@ -94,10 +95,10 @@ public abstract class AbstractFileStoreScan implements FileStoreScan {
     protected ScanMode scanMode = ScanMode.ALL;
     private Integer specifiedLevel = null;
     private Filter<Integer> levelFilter = null;
-    private Filter<ManifestEntry> manifestEntryFilter = null;
-    private Filter<String> fileNameFilter = null;
+    protected Filter<ManifestEntry> manifestEntryFilter = null;
+    protected Filter<String> fileNameFilter = null;
 
-    private ScanMetrics scanMetrics = null;
+    protected ScanMetrics scanMetrics = null;
     private boolean dropStats;
     @Nullable protected RowRangeIndex rowRangeIndex = null;
     @Nullable protected Long limit;
@@ -108,7 +109,8 @@ public abstract class AbstractFileStoreScan implements FileStoreScan {
             SchemaManager schemaManager,
             TableSchema schema,
             ManifestFile.Factory manifestFileFactory,
-            @Nullable Integer parallelism) {
+            @Nullable Integer parallelism,
+            String tableName) {
         this.manifestsReader = manifestsReader;
         this.snapshotManager = snapshotManager;
         this.schemaManager = schemaManager;
@@ -116,6 +118,7 @@ public abstract class AbstractFileStoreScan implements FileStoreScan {
         this.manifestFileFactory = manifestFileFactory;
         this.tableSchemas = new ConcurrentHashMap<>();
         this.parallelism = parallelism;
+        this.tableName = tableName;
         this.dropStats = false;
     }
 
@@ -299,6 +302,10 @@ public abstract class AbstractFileStoreScan implements FileStoreScan {
 
     @Override
     public Plan plan() {
+        return plan(true);
+    }
+
+    protected Plan plan(boolean reportMetrics) {
         long started = System.nanoTime();
         ManifestsReader.Result manifestsResult = readManifests();
         Snapshot snapshot = manifestsResult.snapshot;
@@ -314,11 +321,8 @@ public abstract class AbstractFileStoreScan implements FileStoreScan {
         List<ManifestEntry> result = files;
 
         long scanDuration = (System.nanoTime() - started) / 1_000_000;
-        LOG.info(
-                "File store scan plan completed in {} ms. Files size : {}",
-                scanDuration,
-                result.size());
-        if (scanMetrics != null) {
+        LOG.info("File store scan plan completed in {} ms for table {}", scanDuration, tableName);
+        if (reportMetrics && scanMetrics != null) {
             long allDataFiles =
                     manifestsResult.allManifests.stream()
                             .mapToLong(f -> f.numAddedFiles() - f.numDeletedFiles())

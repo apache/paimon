@@ -19,6 +19,7 @@
 package org.apache.paimon.table.source;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.predicate.Predicate;
@@ -27,9 +28,13 @@ import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
+import org.apache.paimon.table.source.snapshot.FullStartingScanner;
+import org.apache.paimon.table.source.snapshot.IncrementalDiffStartingScanner;
+import org.apache.paimon.table.source.snapshot.ReadPlanStartingScanner;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.table.source.snapshot.StartingScanner;
 import org.apache.paimon.table.source.snapshot.StartingScanner.ScannedResult;
+import org.apache.paimon.table.source.snapshot.StaticFromSnapshotStartingScanner;
 import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.utils.SnapshotManager;
@@ -109,6 +114,23 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         return this;
     }
 
+    /** Selects the snapshot for a single-snapshot scan before planning its data splits. */
+    @Nullable
+    public Snapshot prepareSnapshot() {
+        StartingScanner scanner = startingScanner();
+        if (!(scanner instanceof ReadPlanStartingScanner)) {
+            return null;
+        }
+
+        SnapshotReader configured = ((ReadPlanStartingScanner) scanner).prepareRead(snapshotReader);
+        return configured == null ? null : configured.specifiedSnapshot();
+    }
+
+    /** Uses an already resolved snapshot for a full batch read. */
+    public void withStartingSnapshot(Snapshot snapshot) {
+        startingScanner = new FullStartingScanner(snapshotReader.snapshotManager(), snapshot);
+    }
+
     @Override
     protected final TableScan.Plan planWithoutAuth() {
         if (!hasNext) {
@@ -121,9 +143,7 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
             return preProcessedPlan;
         }
 
-        if (startingScanner == null) {
-            startingScanner = createStartingScanner(false);
-        }
+        StartingScanner scanner = startingScanner();
 
         StartingScanner.Result result;
         Optional<StartingScanner.Result> pushed = applyPushDownLimit();
@@ -131,7 +151,7 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
             result = pushed.get();
         } else {
             pushed = applyPushDownTopN();
-            result = pushed.orElseGet(() -> startingScanner.scan(snapshotReader));
+            result = pushed.orElseGet(() -> scanner.scan(snapshotReader));
         }
 
         if (result instanceof ScannedResult) {
@@ -156,16 +176,29 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         // it would report partitions the caller cannot read, and pushing a filter on a masked
         // column against raw partition values would drop partitions the query matches
         applyAuthRules();
-        if (startingScanner == null) {
-            startingScanner = createStartingScanner(false);
-        }
-        return startingScanner.scanPartitions(snapshotReader);
+        return startingScanner().scanPartitions(snapshotReader);
     }
 
     @Override
     public List<BinaryRow> topNPartitions(int num, int partitionFieldCount) {
         return PartitionTopNUtils.topNFileStorePartitions(
                 listPartitionEntries(), schema.logicalPartitionType(), num, partitionFieldCount);
+    }
+
+    /** Whether the resolved starting scanner implements an incremental DIFF. */
+    public boolean usesSnapshotDiff() {
+        StartingScanner scanner = startingScanner();
+        return scanner instanceof IncrementalDiffStartingScanner
+                // A timestamp DIFF starting before snapshot 1 reads the end snapshot directly.
+                || (scanner instanceof StaticFromSnapshotStartingScanner
+                        && options().startupMode() == CoreOptions.StartupMode.INCREMENTAL);
+    }
+
+    private StartingScanner startingScanner() {
+        if (startingScanner == null) {
+            startingScanner = createStartingScanner(false);
+        }
+        return startingScanner;
     }
 
     private Optional<StartingScanner.Result> applyPushDownLimit() {

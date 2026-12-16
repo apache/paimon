@@ -37,6 +37,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.data.variant.GenericVariantBuilder;
@@ -85,6 +86,7 @@ import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -97,6 +99,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -107,6 +111,7 @@ import java.nio.file.Paths;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -705,6 +710,44 @@ public class JavaPyE2ETest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"bound", "other"})
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testReadPythonRenamedSequenceField(String scenario) throws Exception {
+        Table table = catalog.getTable(identifier("renamed_sequence_field_" + scenario));
+        ReadBuilder builder =
+                table.newReadBuilder()
+                        .withProjection(new int[] {table.rowType().getFieldIndex("amount")});
+        assertThat(
+                        getResult(
+                                builder.newRead(),
+                                builder.newScan().plan().splits(),
+                                row -> String.valueOf(row.getInt(0))))
+                .containsExactly("100");
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testReadPythonBucketedAppendOrder() throws Exception {
+        FileStoreTable table =
+                (FileStoreTable)
+                        catalog.getTable(identifier("bucketed_append_order_python_to_java"));
+        // The bucket already holds six files, so this write compacts it.
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(1, 6));
+            commit.commit(write.prepareCommit());
+        }
+
+        List<String> result =
+                getResult(
+                        table.newRead(),
+                        table.newScan().plan().splits(),
+                        row -> String.valueOf(row.getInt(1)));
+        assertThat(result).containsExactly("0", "1", "2", "3", "4", "5", "6");
+    }
+
     @Test
     @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
     public void testReadPythonDynamicBucketHashIndex() throws Exception {
@@ -730,6 +773,72 @@ public class JavaPyE2ETest {
         assertThat(result)
                 .containsExactlyInAnyOrder(
                         "hello-java, 42, java-new", "python-only, 7, python-only");
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testReadPythonColumnDefaultValues() throws Exception {
+        FileStoreTable table =
+                (FileStoreTable) catalog.getTable(identifier("column_defaults_python_to_java"));
+        assertThat(table.rowType().getFields())
+                .extracting(DataField::defaultValue)
+                .containsExactly(
+                        null,
+                        "12:30+01",
+                        "2024-02-31 24:00:00",
+                        "+12345-01-01",
+                        "2024-01-01T24:00",
+                        "0e-2147483645",
+                        "12345678901",
+                        "1700000000000",
+                        "''",
+                        "١.٢");
+
+        // Opening the writer casts every default; null fields take their default.
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(1, null, null, null, null, null, null, null, null, null));
+            commit.commit(write.prepareCommit());
+        }
+
+        List<String> result =
+                getResult(
+                        table.newRead(),
+                        table.newScan().plan().splits(),
+                        row ->
+                                row.getInt(0)
+                                        + ", "
+                                        + row.getInt(1)
+                                        + ", "
+                                        + row.getTimestamp(2, 3)
+                                        + ", "
+                                        + row.getTimestamp(3, 3)
+                                        + ", "
+                                        + row.getTimestamp(4, 3)
+                                        + ", "
+                                        + row.getDecimal(5, 10, 2)
+                                        + ", "
+                                        + row.isNullAt(6)
+                                        + ", "
+                                        + row.getTimestamp(7, 3)
+                                        + ", ["
+                                        + row.getString(8)
+                                        + "], "
+                                        + row.getDecimal(9, 10, 2));
+        Timestamp nextLocalMidnight =
+                Timestamp.fromInstant(
+                        LocalDateTime.of(2024, 1, 2, 0, 0)
+                                .atZone(ZoneId.systemDefault())
+                                .toInstant());
+        // parseTime adds a '+hh' offset to the hour, so 12:30+01 is 13:30.
+        assertThat(result)
+                .containsExactly(
+                        "1, "
+                                + (13 * 3600 + 30 * 60) * 1000
+                                + ", 2024-03-01T00:00, +12345-01-01T00:00, "
+                                + nextLocalMidnight
+                                + ", 0.00, true, 2023-11-14T22:13:20, [], 1.20");
     }
 
     private int assignDynamicBucket(FileStoreTable table, InternalRow row) {

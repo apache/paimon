@@ -20,11 +20,14 @@ package org.apache.paimon.table.source.snapshot;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.codegen.CodeGenUtils;
 import org.apache.paimon.codegen.RecordComparator;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.deletionvectors.DeletionVectorsIndexFile;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
@@ -35,14 +38,17 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.metrics.MetricRegistry;
+import org.apache.paimon.operation.DataEvolutionFileStoreScan;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.operation.ManifestsReader;
 import org.apache.paimon.operation.metrics.CacheMetrics;
 import org.apache.paimon.operation.metrics.ScanMetrics;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.postpone.PostponeBucketFileStoreWrite;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.IncrementalSplit;
@@ -59,6 +65,7 @@ import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RangeHelper;
 import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
 
@@ -72,6 +79,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -96,12 +104,14 @@ public class SnapshotReaderImpl implements SnapshotReader {
     private final SplitGenerator splitGenerator;
     private final BiConsumer<FileStoreScan, Predicate> nonPartitionFilterConsumer;
     private final FileStorePathFactory pathFactory;
-    private final String tableName;
+    private final Identifier tableIdentifier;
     private final IndexFileHandler indexFileHandler;
     @Nullable private final DVMetaCache dvMetaCache;
 
     private ScanMode scanMode = ScanMode.ALL;
+    @Nullable private Snapshot specifiedSnapshot;
     private boolean hasNonPartitionFilter;
+    @Nullable private RowRangeIndex rowRangeIndex;
     private RecordComparator lazyPartitionComparator;
     private CacheMetrics dvMetaCacheMetrics;
 
@@ -114,7 +124,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
             SplitGenerator splitGenerator,
             BiConsumer<FileStoreScan, Predicate> nonPartitionFilterConsumer,
             FileStorePathFactory pathFactory,
-            String tableName,
+            Identifier tableIdentifier,
             IndexFileHandler indexFileHandler,
             @Nullable DVMetaCache dvMetaCache) {
         this.scan = scan;
@@ -132,7 +142,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
         this.nonPartitionFilterConsumer = nonPartitionFilterConsumer;
         this.pathFactory = pathFactory;
 
-        this.tableName = tableName;
+        this.tableIdentifier = tableIdentifier;
         this.indexFileHandler = indexFileHandler;
         this.dvMetaCache = dvMetaCache;
     }
@@ -183,13 +193,19 @@ public class SnapshotReaderImpl implements SnapshotReader {
     }
 
     @Override
+    @Nullable
+    public Snapshot specifiedSnapshot() {
+        return specifiedSnapshot;
+    }
+
+    @Override
     public SnapshotReader withSnapshot(long snapshotId) {
-        scan.withSnapshot(snapshotId);
-        return this;
+        return withSnapshot(snapshotManager.snapshot(snapshotId));
     }
 
     @Override
     public SnapshotReader withSnapshot(Snapshot snapshot) {
+        specifiedSnapshot = snapshot;
         scan.withSnapshot(snapshot);
         return this;
     }
@@ -322,7 +338,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
 
     @Override
     public SnapshotReader withMetricRegistry(MetricRegistry registry) {
-        ScanMetrics scanMetrics = new ScanMetrics(registry, tableName);
+        ScanMetrics scanMetrics = new ScanMetrics(registry, tableIdentifier);
         dvMetaCacheMetrics = scanMetrics.getDvMetaCacheMetrics();
         scan.withMetrics(scanMetrics);
         return this;
@@ -330,12 +346,15 @@ public class SnapshotReaderImpl implements SnapshotReader {
 
     @Override
     public SnapshotReader withRowRanges(List<Range> sortedPushdownRowRanges) {
-        scan.withRowRanges(sortedPushdownRowRanges);
-        return this;
+        return withRowRangeIndex(
+                sortedPushdownRowRanges == null
+                        ? null
+                        : RowRangeIndex.create(sortedPushdownRowRanges));
     }
 
     @Override
     public SnapshotReader withRowRangeIndex(RowRangeIndex rowRangeIndex) {
+        this.rowRangeIndex = rowRangeIndex;
         scan.withRowRangeIndex(rowRangeIndex);
         return this;
     }
@@ -382,6 +401,11 @@ public class SnapshotReaderImpl implements SnapshotReader {
                     file ->
                             Math.abs(file.hashCode() % numberOfParallelSubtasks)
                                     == indexOfThisSubtask);
+        } else if (options.pkClusteringMergeOnRead()) {
+            // Keep the files of each bucket together, including the negative postpone bucket.
+            withBucketFilter(
+                    bucket ->
+                            Math.floorMod(bucket, numberOfParallelSubtasks) == indexOfThisSubtask);
         } else {
             withBucketFilter(bucket -> bucket % numberOfParallelSubtasks == indexOfThisSubtask);
         }
@@ -440,10 +464,29 @@ public class SnapshotReaderImpl implements SnapshotReader {
                                 .withBucket(bucket)
                                 .withTotalBuckets(bucketEntry.getValue().get(0).totalBuckets())
                                 .isStreaming(isStreaming);
-                List<SplitGenerator.SplitGroup> splitGroups =
-                        isStreaming
-                                ? splitGenerator.splitForStreaming(bucketFiles)
-                                : splitGenerator.splitForBatch(bucketFiles);
+                List<SplitGenerator.SplitGroup> splitGroups;
+                if (isStreaming) {
+                    if (bucket == BucketMode.POSTPONE_BUCKET) {
+                        // files from the same writer must keep their scan order
+                        Map<String, List<DataFileMeta>> filesByWriter = new LinkedHashMap<>();
+                        for (DataFileMeta file : bucketFiles) {
+                            filesByWriter
+                                    .computeIfAbsent(
+                                            PostponeBucketFileStoreWrite.getWriterPrefix(
+                                                    file.fileName()),
+                                            ignored -> new ArrayList<>())
+                                    .add(file);
+                        }
+                        splitGroups = new ArrayList<>();
+                        for (List<DataFileMeta> files : filesByWriter.values()) {
+                            splitGroups.addAll(splitGenerator.splitForStreaming(files));
+                        }
+                    } else {
+                        splitGroups = splitGenerator.splitForStreaming(bucketFiles);
+                    }
+                } else {
+                    splitGroups = splitGenerator.splitForBatch(bucketFiles);
+                }
 
                 // Calculate bucketPath once per bucket to avoid repeated computation
                 String bucketPath = pathFactory.bucketPath(partition, bucket).toString();
@@ -552,8 +595,28 @@ public class SnapshotReaderImpl implements SnapshotReader {
                     totalBuckets = beforeEntries.get(0).totalBuckets();
                 }
 
-                // deduplicate: remove entries common to both lists
-                deduplicate(beforeEntries, dataEntries);
+                Map<String, DeletionFile> beforeVectors =
+                        beforeDeletionFilesMap == null
+                                ? Collections.emptyMap()
+                                : beforeDeletionFilesMap.getOrDefault(
+                                        Pair.of(part, bucket), Collections.emptyMap());
+                Map<String, DeletionFile> afterVectors =
+                        afterDeletionFilesMap == null
+                                ? Collections.emptyMap()
+                                : afterDeletionFilesMap.getOrDefault(
+                                        Pair.of(part, bucket), Collections.emptyMap());
+                // A primary-key diff must read both versions of a shared file when its visible
+                // rows changed. Append diffs only read newly added files.
+                deduplicate(
+                        beforeEntries,
+                        dataEntries,
+                        file ->
+                                tableSchema.primaryKeys().isEmpty()
+                                        || sameDeletionVector(
+                                                part,
+                                                bucket,
+                                                beforeVectors.get(file),
+                                                afterVectors.get(file)));
 
                 List<DataFileMeta> before =
                         beforeEntries.stream()
@@ -564,20 +627,12 @@ public class SnapshotReaderImpl implements SnapshotReader {
 
                 List<DeletionFile> beforeDeletionFiles = null;
                 if (deletionVectors && beforeDeletionFilesMap != null) {
-                    beforeDeletionFiles =
-                            getDeletionFiles(
-                                    before,
-                                    beforeDeletionFilesMap.getOrDefault(
-                                            Pair.of(part, bucket), Collections.emptyMap()));
+                    beforeDeletionFiles = getDeletionFiles(before, beforeVectors);
                 }
 
                 List<DeletionFile> afterDeletionFiles = null;
                 if (deletionVectors && afterDeletionFilesMap != null) {
-                    afterDeletionFiles =
-                            getDeletionFiles(
-                                    after,
-                                    afterDeletionFilesMap.getOrDefault(
-                                            Pair.of(part, bucket), Collections.emptyMap()));
+                    afterDeletionFiles = getDeletionFiles(after, afterVectors);
                 }
 
                 IncrementalSplit split =
@@ -606,13 +661,17 @@ public class SnapshotReaderImpl implements SnapshotReader {
     @Override
     public Plan readIncrementalDiff(Snapshot before) {
         withMode(ScanMode.ALL);
-        FileStoreScan.Plan plan = scan.plan();
+        FileStoreScan.Plan plan = planForIncrementalDiff(true);
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> afterFiles =
                 groupByPartFiles(plan.files(FileKind.ADD));
+        scan.withSnapshot(before);
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> beforeFiles =
-                groupByPartFiles(scan.withSnapshot(before).plan().files(FileKind.ADD));
+                groupByPartFiles(planForIncrementalDiff(false).files(FileKind.ADD));
         TimeTravelUtil.checkRescaleBucketForIncrementalDiffQuery(
                 tableSchema, before, beforeFiles, plan.snapshot(), afterFiles);
+        if (options.dataEvolutionEnabled()) {
+            return toDataEvolutionIncrementalPlan(beforeFiles, plan, afterFiles);
+        }
         return toIncrementalPlan(
                 false,
                 new LazyField<>(() -> before),
@@ -620,6 +679,91 @@ public class SnapshotReaderImpl implements SnapshotReader {
                 plan.snapshot(),
                 plan.watermark(),
                 afterFiles);
+    }
+
+    private FileStoreScan.Plan planForIncrementalDiff(boolean reportMetrics) {
+        return options.dataEvolutionEnabled()
+                ? ((DataEvolutionFileStoreScan) scan).planForIncrementalDiff(reportMetrics)
+                : scan.plan();
+    }
+
+    private Plan toDataEvolutionIncrementalPlan(
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> beforeFiles,
+            FileStoreScan.Plan afterPlan,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> afterFiles) {
+        DataEvolutionFileStoreScan evolutionScan = (DataEvolutionFileStoreScan) scan;
+        Map<BinaryRow, Map<Integer, List<ManifestEntry>>> selected = new HashMap<>();
+        Map<Pair<BinaryRow, Integer>, RowRangeIndex> changedRanges = new HashMap<>();
+        long skippedFiles = 0;
+        RangeHelper<ManifestEntry> ranges =
+                new RangeHelper<>(entry -> entry.file().nonNullRowIdRange());
+        for (Map.Entry<BinaryRow, Map<Integer, List<ManifestEntry>>> part : afterFiles.entrySet()) {
+            for (Map.Entry<Integer, List<ManifestEntry>> bucket : part.getValue().entrySet()) {
+                Set<ManifestEntry> oldFiles =
+                        new HashSet<>(
+                                beforeFiles
+                                        .getOrDefault(part.getKey(), Collections.emptyMap())
+                                        .getOrDefault(bucket.getKey(), Collections.emptyList()));
+                List<Range> addedRanges = new ArrayList<>();
+                List<ManifestEntry> dependencies = new ArrayList<>();
+                for (List<ManifestEntry> group : ranges.mergeOverlappingRanges(bucket.getValue())) {
+                    int firstAddedRange = addedRanges.size();
+                    boolean changed = false;
+                    for (ManifestEntry entry : group) {
+                        if (!oldFiles.contains(entry)
+                                && evolutionScan.matchesIncrementalDiffFile(entry)) {
+                            changed = true;
+                            Range range = entry.file().nonNullRowIdRange();
+                            if (rowRangeIndex == null) {
+                                addedRanges.add(range);
+                            } else {
+                                addedRanges.addAll(
+                                        rowRangeIndex.intersectedRanges(range.from, range.to));
+                            }
+                        }
+                    }
+                    if (!changed) {
+                        continue;
+                    }
+                    if (firstAddedRange == addedRanges.size()
+                            || !evolutionScan.matchesIncrementalDiffStats(group)) {
+                        skippedFiles += group.size();
+                        addedRanges.subList(firstAddedRange, addedRanges.size()).clear();
+                    } else {
+                        dependencies.addAll(evolutionScan.pruneIncrementalDiffDependencies(group));
+                    }
+                }
+                if (!dependencies.isEmpty()) {
+                    selected.computeIfAbsent(part.getKey(), ignored -> new HashMap<>())
+                            .put(bucket.getKey(), dependencies);
+                    changedRanges.put(
+                            Pair.of(part.getKey(), bucket.getKey()),
+                            RowRangeIndex.create(addedRanges));
+                }
+            }
+        }
+        List<Split> splits = new ArrayList<>();
+        long resultedFiles = 0;
+        for (DataSplit split :
+                generateSplits(afterPlan.snapshot(), false, splitGenerator, selected)) {
+            List<Range> splitRanges =
+                    Range.sortAndMergeOverlap(
+                            split.dataFiles().stream()
+                                    .map(DataFileMeta::nonNullRowIdRange)
+                                    .collect(Collectors.toList()));
+            RowRangeIndex changed = changedRanges.get(Pair.of(split.partition(), split.bucket()));
+            List<Range> selectedRanges = new ArrayList<>();
+            for (Range splitRange : splitRanges) {
+                selectedRanges.addAll(changed.intersectedRanges(splitRange.from, splitRange.to));
+            }
+            if (!selectedRanges.isEmpty()) {
+                splits.add(new IndexedSplit(split, selectedRanges, null));
+                resultedFiles += split.dataFiles().size();
+            }
+        }
+        evolutionScan.reportIncrementalDiffFileCounts(skippedFiles, resultedFiles);
+        return new PlanImpl(
+                afterPlan.watermark(), afterPlan.snapshot().id(), afterPlan.snapshot(), splits);
     }
 
     private RecordComparator partitionComparator() {
@@ -744,16 +888,41 @@ public class SnapshotReaderImpl implements SnapshotReader {
     }
 
     /**
-     * Remove entries common to both lists using HashSet for O(n+m) complexity instead of O(n*m)
-     * with List.remove().
+     * A changed deletion vector rewrites every vector of its bucket into a new index file, so
+     * different descriptors may still hold the same bitmap.
+     */
+    private boolean sameDeletionVector(
+            BinaryRow partition,
+            int bucket,
+            @Nullable DeletionFile before,
+            @Nullable DeletionFile after) {
+        if (Objects.equals(before, after)) {
+            return true;
+        }
+        if (before == null
+                || after == null
+                || (before.cardinality() != null
+                        && after.cardinality() != null
+                        && !before.cardinality().equals(after.cardinality()))) {
+            return false;
+        }
+        DeletionVectorsIndexFile dvIndex = indexFileHandler.dvIndex(partition, bucket);
+        return dvIndex.readDeletionVector(before).equals(dvIndex.readDeletionVector(after));
+    }
+
+    /**
+     * Remove unchanged entries common to both lists using HashSet for O(n+m) complexity instead of
+     * O(n*m) with List.remove().
      */
     private static void deduplicate(
-            List<ManifestEntry> beforeEntries, List<ManifestEntry> dataEntries) {
+            List<ManifestEntry> beforeEntries,
+            List<ManifestEntry> dataEntries,
+            Filter<String> unchangedFile) {
         Set<ManifestEntry> afterSet = new HashSet<>(dataEntries);
         Set<ManifestEntry> commonEntries = new HashSet<>();
         beforeEntries.removeIf(
                 entry -> {
-                    if (afterSet.contains(entry)) {
+                    if (afterSet.contains(entry) && unchangedFile.test(entry.file().fileName())) {
                         commonEntries.add(entry);
                         return true;
                     }

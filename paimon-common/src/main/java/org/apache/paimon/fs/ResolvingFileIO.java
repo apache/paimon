@@ -89,6 +89,11 @@ public class ResolvingFileIO implements FileIO {
     }
 
     @Override
+    public RemoteIterator<FileStatus> listStatusIterative(Path path) throws IOException {
+        return wrap(() -> fileIO(path).listStatusIterative(path));
+    }
+
+    @Override
     public boolean exists(Path path) throws IOException {
         return wrap(() -> fileIO(path).exists(path));
     }
@@ -106,6 +111,24 @@ public class ResolvingFileIO implements FileIO {
     @Override
     public boolean rename(Path src, Path dst) throws IOException {
         return wrap(() -> fileIO(src).rename(src, dst));
+    }
+
+    @Override
+    public void overwriteFileUtf8(Path path, String content) throws IOException {
+        wrap(
+                () -> {
+                    fileIO(path).overwriteFileUtf8(path, content);
+                    return null;
+                });
+    }
+
+    @Override
+    public void overwriteHintFile(Path path, String content) throws IOException {
+        wrap(
+                () -> {
+                    fileIO(path).overwriteHintFile(path, content);
+                    return null;
+                });
     }
 
     @Override

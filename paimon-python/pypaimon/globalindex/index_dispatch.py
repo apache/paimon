@@ -83,6 +83,13 @@ class _VindexReaderExecution:
 
 
 def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
+    if partition_filter is not None:
+        constant = partition_filter.constant_value()
+        if constant is False:
+            return []
+        if constant is True:
+            partition_filter = None
+
     if request._table.options.native_write_enabled():
         from pypaimon.execution.native.write.native_index_build import build_native_global_index
         messages = build_native_global_index(
@@ -90,6 +97,11 @@ def build_global_index(request, partition_filter, *, execution="local", concurre
             ray_remote_args=ray_remote_args)
         if messages is not None:
             return messages
+    if request._centroid_sharding or request._multi_vector:
+        feature = 'Centroid-sharded vector indexes' if request._centroid_sharding else 'MultiVector indexes'
+        raise NotImplementedError(
+            '%s require write.native.enabled and a supported pypaimon-rust runtime and table.'
+            % feature)
     from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
     return PythonGlobalIndexBuilder(request).build(
         partition_filter, execution=execution, concurrency=concurrency,
@@ -97,6 +109,13 @@ def build_global_index(request, partition_filter, *, execution="local", concurre
 
 
 def build_global_index_drop(request, partition_filter):
+    if partition_filter is not None:
+        constant = partition_filter.constant_value()
+        if constant is False:
+            return []
+        if constant is True:
+            partition_filter = None
+
     if request._table.options.native_write_enabled():
         from pypaimon.execution.native.write.native_index_drop import build_native_global_index_drop
         messages = build_native_global_index_drop(request, partition_filter)

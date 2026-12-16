@@ -157,12 +157,15 @@ class BlobWriter(AppendOnlyDataWriter):
         )
 
     def should_roll_before_group(self, row_count: int) -> bool:
+        # A logical group (for example an Episode) may still reference the
+        # current physical video. Its size-triggered roll must wait for the
+        # payload change in _roll_before_video_group, retaining payload reuse.
+        # Explicit row limits still roll before the next logical group.
         return (
             self._video_group_policy is not None
             and self.current_writer is not None
             and (
-                self._video_group_policy.pending_roll
-                or self.current_writer.row_count + row_count
+                self.current_writer.row_count + row_count
                 > self.target_file_row_num
             )
         )
@@ -251,8 +254,13 @@ class BlobWriter(AppendOnlyDataWriter):
             max_value_stats = [None]
             value_null_counts = [0]
 
-        min_seq = self.sequence_generator.current - row_count
-        max_seq = self.sequence_generator.current - 1
+        if self.options.data_evolution_enabled(False):
+            # Like Java, every rolled file starts at 0, so commit assigns the
+            # snapshot id to all of them.
+            min_seq, max_seq = self._append_file_sequence_range(row_count)
+        else:
+            min_seq = self.sequence_generator.current - row_count
+            max_seq = self.sequence_generator.current - 1
         self.sequence_generator.start = self.sequence_generator.current
 
         self.committed_files.append(DataFileMeta.create(

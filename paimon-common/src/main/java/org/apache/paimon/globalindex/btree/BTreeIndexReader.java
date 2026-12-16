@@ -19,8 +19,9 @@
 package org.apache.paimon.globalindex.btree;
 
 import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.LazySeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
@@ -28,8 +29,6 @@ import org.apache.paimon.globalindex.SortedFileMetaSelector;
 import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.TopNGlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
-import org.apache.paimon.io.cache.CacheManager;
-import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.memory.MemorySliceInput;
 import org.apache.paimon.predicate.SortValue;
@@ -37,6 +36,8 @@ import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.sst.BlockCache;
 import org.apache.paimon.sst.BlockHandle;
 import org.apache.paimon.sst.BlockIterator;
+import org.apache.paimon.sst.BlockTrailer;
+import org.apache.paimon.sst.BloomFilterHandle;
 import org.apache.paimon.sst.ReverseBlockIterator;
 import org.apache.paimon.sst.SstFileReader;
 import org.apache.paimon.utils.FileBasedBloomFilter;
@@ -143,7 +144,7 @@ public class BTreeIndexReader implements Closeable {
             KeySerializer keySerializer,
             GlobalIndexFileReader fileReader,
             GlobalIndexIOMeta globalIndexIOMeta,
-            CacheManager cacheManager,
+            GlobalIndexCache cache,
             @Nullable RoaringNavigableMap64 rowIdFilter)
             throws IOException {
         this.keySerializer = keySerializer;
@@ -151,55 +152,102 @@ public class BTreeIndexReader implements Closeable {
         this.rowIdFilter = rowIdFilter;
         SortedIndexFileMeta indexMeta =
                 SortedIndexFileMeta.deserialize(globalIndexIOMeta.metadata());
-        if (indexMeta.getFirstKey() != null) {
-            this.minKey = keySerializer.deserialize(MemorySlice.wrap(indexMeta.getFirstKey()));
-            this.maxKey = keySerializer.deserialize(MemorySlice.wrap(indexMeta.getLastKey()));
-        } else {
-            // this is possible if this btree index file only stores nulls.
-            this.minKey = null;
-            this.maxKey = null;
-        }
-        this.input = fileReader.getInputStream(globalIndexIOMeta);
+        this.input =
+                new LazySeekableInputStream(() -> fileReader.getInputStream(globalIndexIOMeta));
         try {
             // prepare file footer
             long fileSize = globalIndexIOMeta.fileSize();
-            Path filePath = globalIndexIOMeta.filePath();
-            BlockCache blockCache = new BlockCache(filePath, input, cacheManager);
-            BTreeFileFooter footer = readFooter(blockCache, fileSize);
-            this.fileVersion = footer.getVersion();
+            BlockCache blockCache =
+                    new BlockCache(
+                            globalIndexIOMeta.filePath(),
+                            fileSize,
+                            input,
+                            cache.metadata(),
+                            cache.content());
+            int length = BTreeFileFooter.ENCODED_LENGTH;
             Preconditions.checkArgument(
-                    fileVersion >= BTreeFileFooter.VERSION_1
-                            && fileVersion <= BTreeFileFooter.MAX_SUPPORTED_VERSION,
-                    "Unsupported BTree index version: %s",
-                    fileVersion);
+                    fileSize >= length, "File too small for BTree footer: %s", fileSize);
+            BTreeFileFooter footer =
+                    blockCache.readMetadata(
+                            fileSize - length,
+                            length,
+                            BTreeFileFooter.class,
+                            128L,
+                            bytes -> decodeFooter(MemorySlice.wrap(bytes), fileSize));
+            this.fileVersion = footer.getVersion();
 
             // prepare nullBitmap and SstFileReader
             this.nullBitmap =
                     new LazyField<>(() -> readNullBitmap(blockCache, footer.getNullBitmapHandle()));
             FileBasedBloomFilter bloomFilter =
-                    FileBasedBloomFilter.create(
-                            input, filePath, cacheManager, footer.getBloomFilterHandle());
+                    FileBasedBloomFilter.create(blockCache, footer.getBloomFilterHandle());
             this.reader =
                     new SstFileReader(
                             keySerializer.createSliceComparator(),
                             blockCache,
                             footer.getIndexBlockHandle(),
                             bloomFilter);
-        } catch (RuntimeException e) {
-            // nothing else holds a reference to input yet, so this is the only chance to release it
+            if (indexMeta.hasAmbiguousNullBounds()) {
+                // Both legacy bounds have zero length. If the SST has a non-null key, it is the
+                // empty key and is both bounds; otherwise this really is an all-null file.
+                BlockIterator firstBlock = reader.createIterator().readBatch();
+                this.minKey =
+                        firstBlock == null
+                                ? null
+                                : keySerializer.deserialize(firstBlock.next().getKey());
+                this.maxKey = minKey;
+            } else if (indexMeta.getFirstKey() != null) {
+                this.minKey = keySerializer.deserialize(MemorySlice.wrap(indexMeta.getFirstKey()));
+                this.maxKey = keySerializer.deserialize(MemorySlice.wrap(indexMeta.getLastKey()));
+            } else {
+                // this is possible if this btree index file only stores nulls.
+                this.minKey = null;
+                this.maxKey = null;
+            }
+        } catch (IOException | RuntimeException e) {
+            // Bound recovery can fail after the SST reader has been opened.
             IOUtils.closeQuietly(input);
             throw e;
         }
     }
 
-    private BTreeFileFooter readFooter(BlockCache blockCache, long fileSize) {
-        MemorySegment footerEncodings =
-                blockCache.getBlock(
-                        fileSize - BTreeFileFooter.ENCODED_LENGTH,
-                        BTreeFileFooter.ENCODED_LENGTH,
-                        b -> b,
-                        true);
-        return BTreeFileFooter.readFooter(MemorySlice.wrap(footerEncodings).toInput());
+    /** Decodes the footer and rejects every field a later read of this file would trip over. */
+    private static BTreeFileFooter decodeFooter(MemorySlice encoded, long fileSize) {
+        BTreeFileFooter footer = BTreeFileFooter.readFooter(encoded.toInput());
+        int version = footer.getVersion();
+        Preconditions.checkArgument(
+                version >= BTreeFileFooter.VERSION_1
+                        && version <= BTreeFileFooter.MAX_SUPPORTED_VERSION,
+                "Unsupported BTree index version: %s",
+                version);
+        long dataEnd = fileSize - BTreeFileFooter.ENCODED_LENGTH;
+        BlockHandle index = footer.getIndexBlockHandle();
+        checkRange(
+                "index block", index.offset(), index.size(), BlockTrailer.ENCODED_LENGTH, dataEnd);
+        BlockHandle nullBitmap = footer.getNullBitmapHandle();
+        if (nullBitmap != null) {
+            // the bitmap is followed by its crc
+            checkRange("null bitmap", nullBitmap.offset(), nullBitmap.size(), 4, dataEnd);
+        }
+        BloomFilterHandle bloomFilter = footer.getBloomFilterHandle();
+        if (bloomFilter != null) {
+            Preconditions.checkArgument(
+                    bloomFilter.expectedEntries() > 0,
+                    "Invalid BTree bloom filter entry count: %s",
+                    bloomFilter.expectedEntries());
+            checkRange("bloom filter", bloomFilter.offset(), bloomFilter.size(), 0, dataEnd);
+        }
+        return footer;
+    }
+
+    private static void checkRange(String name, long offset, int size, int trailer, long end) {
+        Preconditions.checkArgument(
+                offset >= 0 && size >= 0 && offset + size + trailer <= end,
+                "Invalid BTree %s range: offset %s, size %s, data ends at %s",
+                name,
+                offset,
+                size,
+                end);
     }
 
     private RoaringNavigableMap64 readNullBitmap(
@@ -209,24 +257,25 @@ public class BTreeIndexReader implements Closeable {
             return nullBitmap;
         }
 
-        CRC32 crc32c = new CRC32();
-        // read bytes and crc value
-        MemorySliceInput sliceInput =
+        int size = blockHandle.size();
+        // check the crc before admission, so a shared cache never keeps a corrupt bitmap
+        byte[] nullBitmapEncodings =
                 MemorySlice.wrap(
                                 cache.getBlock(
                                         blockHandle.offset(),
-                                        blockHandle.size() + 4,
-                                        b -> b,
+                                        size + 4,
+                                        b -> {
+                                            CRC32 crc32c = new CRC32();
+                                            crc32c.update(b, 0, size);
+                                            Preconditions.checkState(
+                                                    (int) crc32c.getValue()
+                                                            == MemorySlice.wrap(b).readInt(size),
+                                                    "Crc check failure during decoding null bitmap.");
+                                            return b;
+                                        },
                                         false))
-                        .toInput();
-        byte[] nullBitmapEncodings = sliceInput.readSlice(blockHandle.size()).copyBytes();
-
-        // check crc value
-        crc32c.update(nullBitmapEncodings, 0, nullBitmapEncodings.length);
-        int expectedCrcValue = sliceInput.readInt();
-        Preconditions.checkState(
-                (int) crc32c.getValue() == expectedCrcValue,
-                "Crc check failure during decoding null bitmap.");
+                        .slice(0, size)
+                        .copyBytes();
 
         try {
             nullBitmap.deserialize(nullBitmapEncodings);
@@ -242,15 +291,7 @@ public class BTreeIndexReader implements Closeable {
 
     @Override
     public void close() throws IOException {
-        // input is this reader's own handle, so it has to be released even when the reader
-        // itself fails to close. Rethrow the original failure rather than a wrapper.
-        try {
-            IOUtils.closeAll(reader, input);
-        } catch (IOException | RuntimeException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IOException(e);
-        }
+        input.close();
     }
 
     /** Returns a sequential iterator over all non-null key entries in this index file. */
@@ -549,6 +590,9 @@ public class BTreeIndexReader implements Closeable {
      */
     private RoaringNavigableMap64 rangeQuery(
             Object from, Object to, boolean fromInclusive, boolean toInclusive) throws IOException {
+        if (minKey == null) {
+            return new RoaringNavigableMap64();
+        }
         SstFileReader.SstFileIterator fileIter = reader.createIterator();
         fileIter.seekTo(keySerializer.serialize(from));
 

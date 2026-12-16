@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.data.BinaryRow;
@@ -32,6 +33,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.manifest.FileSource;
+import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.LeafPredicateExtractor;
 import org.apache.paimon.predicate.Predicate;
@@ -41,6 +43,7 @@ import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStatsEvolution;
 import org.apache.paimon.stats.SimpleStatsEvolutions;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.ReadonlyTable;
 import org.apache.paimon.table.Table;
@@ -70,6 +73,7 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Iterators;
 
 import javax.annotation.Nullable;
 
+import java.time.DateTimeException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -204,10 +208,67 @@ public class FilesTable implements ReadonlyTable {
                 return Collections::emptyList;
             }
 
-            return () ->
-                    snapshotReader.partitions().stream()
+            List<Split> splits =
+                    listPartitions(snapshotReader).stream()
                             .map(p -> new FilesSplit(p, bucketPredicate, levelPredicate))
                             .collect(Collectors.toList());
+            return () -> splits;
+        }
+
+        private List<BinaryRow> listPartitions(SnapshotReader latest) {
+            if (fileStoreTable instanceof FallbackReadFileStoreTable) {
+                // A fallback scan can also list partitions from another branch.
+                return latest.partitions();
+            }
+
+            CoreOptions options = fileStoreTable.coreOptions();
+            try {
+                // A dedicated stream scan overrides the startup mode (e.g. file monitoring
+                // always uses the latest snapshot).
+                if (usesHistoricalSnapshot(options)
+                        && options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE)
+                                == CoreOptions.StreamScanMode.NONE) {
+                    // Match FilesSplit's startup rules without planning all data splits.
+                    InnerTableScan scan = fileStoreTable.newScan();
+                    scan.withLevelFilter(level -> true);
+                    PartitionPredicate filter = latest.manifestsReader().partitionFilter();
+                    if (filter != null) {
+                        scan.withPartitionFilter(filter);
+                    }
+                    return scan.listPartitions();
+                }
+            } catch (RuntimeException e) {
+                // Previously scan options were validated only when reading a matching split.
+                // A missing watermark is reported as a plain RuntimeException.
+                boolean invalidScan =
+                        e instanceof IllegalArgumentException
+                                || e instanceof DateTimeException
+                                || (e.getClass() == RuntimeException.class
+                                        && e.getCause() == null
+                                        && options.scanWatermark() != null);
+                if (invalidScan && latest.partitions().isEmpty()) {
+                    return Collections.emptyList();
+                }
+                throw e;
+            }
+            return latest.partitions();
+        }
+
+        private static boolean usesHistoricalSnapshot(CoreOptions options) {
+            switch (options.startupMode()) {
+                case FROM_SNAPSHOT:
+                case FROM_SNAPSHOT_FULL:
+                case FROM_TIMESTAMP:
+                    return true;
+                case FROM_CREATION_TIMESTAMP:
+                    // Leave a missing timestamp to the split reader.
+                    return options.scanCreationTimeMills() != null;
+                case COMPACTED_FULL:
+                    // Zero is invalid only if the reader encounters a COMPACT snapshot.
+                    return !Integer.valueOf(0).equals(options.fullCompactionDeltaCommits());
+                default:
+                    return false;
+            }
         }
     }
 
@@ -281,17 +342,36 @@ public class FilesTable implements ReadonlyTable {
         }
     }
 
+    private static final Set<String> SCAN_PUSHDOWN_FIELDS = scanPushdownFields();
+
+    private static Set<String> scanPushdownFields() {
+        Set<String> fields = new HashSet<>();
+        fields.add("partition");
+        fields.add("bucket");
+        fields.add("level");
+        return Collections.unmodifiableSet(fields);
+    }
+
+    /**
+     * Returns the conjuncts that the scan does not push down. The scan only pushes top-level leaves
+     * on a plain partition, bucket or level field, so transforms and OR predicates on these fields
+     * must still be evaluated on the rows.
+     */
+    static List<Predicate> scanResidualPredicates(Predicate predicate) {
+        return PredicateBuilder.splitAnd(predicate).stream()
+                .filter(p -> !isScanPushdown(p))
+                .collect(Collectors.toList());
+    }
+
+    private static boolean isScanPushdown(Predicate predicate) {
+        return predicate instanceof LeafPredicate
+                && ((LeafPredicate) predicate)
+                        .fieldRefOptional()
+                        .filter(ref -> SCAN_PUSHDOWN_FIELDS.contains(ref.name()))
+                        .isPresent();
+    }
+
     private static class FilesRead implements InnerTableRead {
-
-        private static final Set<String> SCAN_PUSHDOWN_FIELDS = scanPushdownFields();
-
-        private static Set<String> scanPushdownFields() {
-            Set<String> fields = new HashSet<>();
-            fields.add("partition");
-            fields.add("bucket");
-            fields.add("level");
-            return Collections.unmodifiableSet(fields);
-        }
 
         private final SchemaManager schemaManager;
 
@@ -312,9 +392,7 @@ public class FilesTable implements ReadonlyTable {
                 this.predicate = null;
                 return this;
             }
-            List<Predicate> remaining =
-                    PredicateBuilder.excludePredicateWithFields(
-                            PredicateBuilder.splitAnd(predicate), SCAN_PUSHDOWN_FIELDS);
+            List<Predicate> remaining = scanResidualPredicates(predicate);
             this.predicate = remaining.isEmpty() ? null : PredicateBuilder.and(remaining);
             return this;
         }

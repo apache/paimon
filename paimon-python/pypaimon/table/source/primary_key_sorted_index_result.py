@@ -40,9 +40,8 @@ class PrimaryKeySortedIndexResult(GlobalIndexSplitResult):
                     preserved.add(id(source))
                     converted.append(source)
                 continue
-            single = _single_file_split(file_plan)
             if evaluated.result is None:
-                converted.append(single)
+                converted.append(_single_file_split(file_plan, raw_convertible=True))
                 continue
             positions = evaluated.result.results()
             if positions.is_empty():
@@ -51,9 +50,10 @@ class PrimaryKeySortedIndexResult(GlobalIndexSplitResult):
             if ranges is None:
                 LOG.warning("Invalid primary-key sorted-index positions for %s; using raw scan.",
                             file_plan.data_file.file_name)
-                converted.append(single)
+                converted.append(_single_file_split(file_plan, raw_convertible=True))
             else:
-                converted.append(IndexedSplit(single, ranges, None))
+                converted.append(
+                    IndexedSplit(_single_file_split(file_plan, raw_convertible=False), ranges, None))
         self._splits = tuple(converted)
 
     @property
@@ -85,7 +85,7 @@ class PrimaryKeySortedIndexResult(GlobalIndexSplitResult):
         return ranges
 
 
-def _single_file_split(file_plan):
+def _single_file_split(file_plan, raw_convertible=False):
     source = file_plan.source_split
     deletion_files = None
     if source.data_deletion_files is not None:
@@ -94,7 +94,7 @@ def _single_file_split(file_plan):
         files=[file_plan.data_file],
         partition=source.partition,
         bucket=source.bucket,
-        raw_convertible=False,
+        raw_convertible=raw_convertible,
         data_deletion_files=deletion_files,
         snapshot_id=getattr(source, "snapshot_id", None),
         is_streaming=getattr(source, "is_streaming", False),

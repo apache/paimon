@@ -33,6 +33,9 @@ public final class Scan implements Iterator<Partition>, AutoCloseable {
     private boolean primed;
 
     private Scan(Session session, long pointer) {
+        if (pointer == 0 || pointer == -1) {
+            throw new IllegalArgumentException("invalid scan pointer");
+        }
         this.session = session;
         this.pointer = pointer;
     }
@@ -42,17 +45,19 @@ public final class Scan implements Iterator<Partition>, AutoCloseable {
     }
 
     @Override
-    public boolean hasNext() {
-        if (primed) {
-            return nextPartitionPointer != 0;
+    public synchronized boolean hasNext() {
+        if (pointer == 0) {
+            throw new IllegalStateException("scan already closed");
         }
-        nextPartitionPointer = NativeScan.nextPartition(pointer);
-        primed = true;
-        return nextPartitionPointer != 0;
+        if (!primed) {
+            nextPartitionPointer = NativeScan.nextPartition(pointer);
+            primed = true;
+        }
+        return nextPartitionPointer != 0 && nextPartitionPointer != -1;
     }
 
     @Override
-    public Partition next() {
+    public synchronized Partition next() {
         if (!hasNext()) {
             throw new NoSuchElementException();
         }
@@ -63,7 +68,7 @@ public final class Scan implements Iterator<Partition>, AutoCloseable {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         if (nextPartitionPointer != 0) {
             NativePartition.free(nextPartitionPointer);
             nextPartitionPointer = 0;

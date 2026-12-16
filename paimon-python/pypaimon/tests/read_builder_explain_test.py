@@ -131,6 +131,10 @@ class ReadBuilderExplainTest(unittest.TestCase):
         self.assertIsNone(result.file_skipping)
         self.assertIsNone(result.predicate)
 
+        read = rb.with_projection(['val', 'id']).new_read()
+        self.assertIsNone(read.output_projection)
+        self.assertEqual(['val', 'id'], rb.explain().projection)
+
     # ---- 2. PK + partition + bucket pruning ----------------------------
 
     @pytest.mark.python_plan
@@ -181,6 +185,9 @@ class ReadBuilderExplainTest(unittest.TestCase):
 
         is_null = Predicate(method='isNull', index=0, field='val', literals=None)
         self.assertEqual(render_predicate(is_null), "val IS NULL")
+
+        self.assertEqual(render_predicate(Predicate('isNaN', 0, 'score')), "is_nan(score)")
+        self.assertEqual(render_predicate(Predicate('notLike', 0, 'name', ['pro-%'])), "name NOT LIKE 'pro-%'")
 
         and_p = Predicate(method='and', index=None, field=None, literals=[eq, in_p])
         self.assertEqual(

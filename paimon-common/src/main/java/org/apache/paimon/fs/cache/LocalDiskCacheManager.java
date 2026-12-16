@@ -28,6 +28,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -162,12 +163,26 @@ public class LocalDiskCacheManager implements LocalCacheManager {
             }
         }
         for (Map.Entry<String, Long> entry : toDelete) {
-            if (!new File(entry.getKey()).delete()) {
+            if (!deleteCacheFile(new File(entry.getKey()))) {
                 synchronized (lock) {
-                    entryIndex.put(entry.getKey(), entry.getValue());
-                    currentSize += entry.getValue();
+                    if (entryIndex.putIfAbsent(entry.getKey(), entry.getValue()) == null) {
+                        currentSize += entry.getValue();
+                    }
                 }
             }
+        }
+    }
+
+    private static boolean deleteCacheFile(File file) {
+        if (file.delete()) {
+            return true;
+        }
+        try {
+            // Another manager using this directory may already have evicted the block.
+            return Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS);
+        } catch (SecurityException ignored) {
+            // Keep the entry charged if its absence cannot be confirmed.
+            return false;
         }
     }
 

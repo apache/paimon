@@ -23,20 +23,65 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class LeafPredicateTest {
+
+    @Test
+    void testBinaryLiteralsRetainEqualityAndCacheIdentityAfterSerialization() throws Exception {
+        for (DataType type : new DataType[] {DataTypes.BYTES(), DataTypes.BINARY(3)}) {
+            PredicateBuilder builder =
+                    new PredicateBuilder(RowType.of(type, DataTypes.ARRAY(type)));
+            byte[] value = {0, (byte) 255, 127};
+            for (Predicate predicate :
+                    Arrays.asList(
+                            builder.equal(0, value),
+                            builder.in(0, Arrays.asList(new byte[] {1, 2, 3}, value, null)),
+                            builder.arrayContains(1, value))) {
+                Map<Predicate, String> cache = new HashMap<>();
+                cache.put(predicate, "match");
+                Set<Predicate> unique = new HashSet<>();
+                unique.add(predicate);
+                for (Predicate restored :
+                        Arrays.asList(
+                                JsonSerdeUtil.fromJson(
+                                        JsonSerdeUtil.toJson(predicate), Predicate.class),
+                                JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.convertValue(
+                                        predicate, Predicate.class),
+                                InstantiationUtil.clone(predicate))) {
+                    assertThat(restored).isEqualTo(predicate);
+                    assertThat(predicate).isEqualTo(restored);
+                    assertThat(restored.hashCode()).isEqualTo(predicate.hashCode());
+                    assertThat(cache.get(restored)).isEqualTo("match");
+                    assertThat(unique.add(restored)).isFalse();
+                    assertThat(restored.toString()).isEqualTo(predicate.toString());
+                    assertThat(restored.toString()).doesNotContain("[B@");
+                }
+            }
+            assertThat(builder.equal(0, value)).isEqualTo(builder.equal(0, value.clone()));
+            assertThat(builder.equal(0, value))
+                    .isNotEqualTo(builder.equal(0, new byte[] {1, 2, 3}));
+        }
+    }
 
     @Test
     public void testReturnTrue() {
@@ -149,6 +194,43 @@ class LeafPredicateTest {
         assertThat(PredicateBuilder.and(first, second).test(1, bounds, bounds, nullCounts))
                 .isFalse();
         assertThat(PredicateBuilder.or(first, second).test(1, bounds, bounds, nullCounts)).isTrue();
+    }
+
+    @Test
+    public void testNullComparisonLiteralWithUnknownNullCount() {
+        PredicateBuilder builder = new PredicateBuilder(RowType.of(DataTypes.INT()));
+        for (Predicate predicate :
+                Arrays.asList(
+                        builder.equal(0, null),
+                        builder.notEqual(0, null),
+                        builder.lessThan(0, null),
+                        builder.lessOrEqual(0, null),
+                        builder.greaterThan(0, null),
+                        builder.greaterOrEqual(0, null))) {
+            assertNullLiteralDoesNotMatchStats(predicate);
+        }
+    }
+
+    @Test
+    public void testNullBetweenBoundsWithUnknownNullCount() {
+        PredicateBuilder builder = new PredicateBuilder(RowType.of(DataTypes.INT()));
+        for (Predicate predicate :
+                Arrays.asList(
+                        builder.between(0, null, 3),
+                        builder.between(0, 1, null),
+                        builder.between(0, null, null))) {
+            assertNullLiteralDoesNotMatchStats(predicate);
+        }
+    }
+
+    private void assertNullLiteralDoesNotMatchStats(Predicate predicate) {
+        for (InternalArray nullCounts :
+                Arrays.asList(
+                        BinaryArray.fromLongArray(new Long[0]),
+                        BinaryArray.fromLongArray(new Long[] {null}),
+                        BinaryArray.fromLongArray(new Long[] {0L}))) {
+            assertThat(predicate.test(3, GenericRow.of(1), GenericRow.of(3), nullCounts)).isFalse();
+        }
     }
 
     private LeafPredicate create() {

@@ -22,9 +22,13 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.PagedList;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.TableType;
+import org.apache.paimon.catalog.CachingCatalog;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.catalog.Model;
+import org.apache.paimon.catalog.ModelField;
+import org.apache.paimon.catalog.ProviderModelDefinition;
 import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -56,6 +60,7 @@ import org.apache.paimon.rest.exceptions.BadRequestException;
 import org.apache.paimon.rest.exceptions.NoSuchResourceException;
 import org.apache.paimon.rest.exceptions.NotAuthorizedException;
 import org.apache.paimon.rest.exceptions.NotImplementedException;
+import org.apache.paimon.rest.exceptions.RESTException;
 import org.apache.paimon.rest.requests.CreatePartitionsRequest;
 import org.apache.paimon.rest.responses.ConfigResponse;
 import org.apache.paimon.rest.responses.ErrorResponse;
@@ -77,6 +82,8 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableMap;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
 
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.SocketPolicy;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -148,6 +155,109 @@ class MockRESTCatalogTest extends RESTCatalogTest {
         if (restCatalogServer != null) {
             restCatalogServer.shutdown();
         }
+    }
+
+    @Test
+    void testCachingCatalogReloadsSchemaAfterBranchRecreation() throws Exception {
+        Options cacheOptions = new Options();
+        cacheOptions.set(CatalogOptions.CACHE_PARTITION_MAX_NUM, 100L);
+        for (String outcome :
+                new String[] {"success", "missing", "lost_response", "timeout", "delayed_drop"}) {
+            boolean delayedDrop = "delayed_drop".equals(outcome);
+            CachingCatalog cached = new CachingCatalog(restCatalog, cacheOptions);
+            Identifier main = new Identifier("branch_cache_" + outcome, "orders");
+            Identifier audit = new Identifier(main.getDatabaseName(), "orders", "audit");
+            cached.createDatabase(main.getDatabaseName(), false);
+            cached.createTable(
+                    main,
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .option("bucket", "-1")
+                            .build(),
+                    false);
+            cached.createBranch(main, "audit", null);
+            cached.alterTable(main, SchemaChange.addColumn("region", DataTypes.STRING()), false);
+            FileStoreTable oldTable = (FileStoreTable) cached.getTable(audit);
+            assertThat(oldTable.rowType().getFieldNames()).containsExactly("id");
+            cached.listPartitions(audit);
+
+            if ("missing".equals(outcome)) {
+                restCatalog.dropBranch(main, "audit");
+                assertThatThrownBy(() -> cached.dropBranch(main, "audit"))
+                        .isInstanceOf(Catalog.BranchNotExistException.class);
+            } else if (!"success".equals(outcome)) {
+                boolean lostResponse = "lost_response".equals(outcome);
+                MockResponse response =
+                        lostResponse
+                                ? new MockResponse()
+                                        .setBody("Branch deleted")
+                                        .setSocketPolicy(
+                                                SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                                : new MockResponse().setResponseCode(504);
+                restCatalogServer.setNextBranchDropResponse(response, !delayedDrop);
+                assertThatThrownBy(() -> cached.dropBranch(main, "audit"))
+                        .isInstanceOf(RESTException.class)
+                        .hasMessageContaining(lostResponse ? "DELETE" : "HTTP 504");
+            } else {
+                cached.dropBranch(main, "audit");
+            }
+            if (delayedDrop) {
+                assertThat(cached.getTable(audit).rowType().getFieldNames()).containsExactly("id");
+                cached.listPartitions(audit);
+                // Complete the timed-out deletion after the old branch has been cached again.
+                restCatalog.dropBranch(main, "audit");
+            } else {
+                assertThatThrownBy(() -> cached.getTable(audit))
+                        .isInstanceOf(Catalog.TableNotExistException.class);
+                assertThatThrownBy(() -> cached.listPartitions(audit))
+                        .isInstanceOf(Catalog.TableNotExistException.class);
+            }
+            cached.createBranch(main, "audit", null);
+
+            FileStoreTable recreated = (FileStoreTable) restCatalog.getTable(audit);
+            FileStoreTable reloaded = (FileStoreTable) cached.getTable(audit);
+            assertThat(recreated.rowType().getFieldNames()).containsExactly("id", "region");
+            assertThat(reloaded).isNotSameAs(oldTable);
+            assertThat(reloaded.rowType()).isEqualTo(recreated.rowType());
+            assertThat(reloaded.schema().id()).isEqualTo(recreated.schema().id());
+        }
+    }
+
+    @Test
+    void testModelCrudRoundTrip() throws Exception {
+        String database = "model_round_trip";
+        Identifier identifier = Identifier.create(database, "qwen_vl");
+        catalog.createDatabase(database, false);
+
+        ProviderModelDefinition definition =
+                new ProviderModelDefinition(
+                        "bailian",
+                        "qwen3.8-flash",
+                        Collections.singletonList(new ModelField("video", "BLOB", "video")),
+                        Collections.singletonList(new ModelField("result", "STRING", null)),
+                        Collections.singletonMap("enable_thinking", "false"));
+        Model metadata = new Model(identifier, "Video quality model", definition);
+
+        Model created = catalog.createModel(identifier, metadata, false);
+        assertThat(created.fullName()).isEqualTo(identifier.getFullName());
+        ProviderModelDefinition persisted =
+                (ProviderModelDefinition) catalog.getModel(identifier).definition();
+        assertThat(persisted.options()).containsEntry("enable_thinking", "false");
+        assertThat(catalog.listModels(database)).extracting(Model::name).containsExactly("qwen_vl");
+
+        assertThatThrownBy(() -> catalog.createModel(identifier, metadata, false))
+                .isInstanceOf(Catalog.ModelAlreadyExistException.class);
+        assertThat(catalog.createModel(identifier, metadata, true).fullName())
+                .isEqualTo(identifier.getFullName());
+
+        catalog.dropModel(identifier, false);
+        assertThatThrownBy(() -> catalog.getModel(identifier))
+                .isInstanceOf(Catalog.ModelNotExistException.class);
+        catalog.dropModel(identifier, true);
+
+        catalog.dropDatabase(database, false, false);
+        assertThatThrownBy(() -> catalog.getModel(identifier))
+                .isInstanceOf(Catalog.DatabaseNotExistException.class);
     }
 
     @Test

@@ -794,6 +794,19 @@ public class LocalKvDbTest {
     }
 
     @Test
+    public void testCloseWithoutFlushingDiscardsMemTable() throws IOException {
+        try (LocalKvDb db = createDb()) {
+            putString(db, "key", "value");
+            Assertions.assertTrue(db.getMemTableSize() > 0);
+
+            db.closeWithoutFlushing();
+
+            Assertions.assertEquals(0, db.getMemTableSize());
+            Assertions.assertEquals(0, db.getSstFileCount());
+        }
+    }
+
+    @Test
     public void testWithCompression() throws IOException {
         LocalKvDb db =
                 LocalKvDb.builder(new File(tempDir.toFile(), "compressed-db"))

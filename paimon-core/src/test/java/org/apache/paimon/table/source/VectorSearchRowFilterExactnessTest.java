@@ -19,23 +19,33 @@
 package org.apache.paimon.table.source;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
+import org.apache.paimon.globalindex.GlobalIndexer;
+import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testvector.TestVectorGlobalIndexerFactory;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -46,6 +56,7 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
@@ -53,11 +64,19 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 /**
  * Vector search with a row filter must rank an exact match set: candidate-only scalar index answers
@@ -66,9 +85,885 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 public class VectorSearchRowFilterExactnessTest extends TableTestBase {
 
+    @ParameterizedTest
+    @CsvSource({
+        "fast,false",
+        "full,false",
+        "detail,false",
+        "fast,true",
+        "full,true",
+        "detail,true"
+    })
+    void testCompositeScanRetainsUncoveredConjunct(String mode, boolean deleted) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "uncovered_composite_" + mode + deleted,
+                        schemaBuilder(true)
+                                .column("category", DataTypes.STRING())
+                                .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode)
+                                .option(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "fast")
+                                .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"));
+        String[] names = {"alpha", "beta"};
+        float[][] vectors = {{1, 0}, {0, 1}};
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int i = 0; i < names.length; i++) {
+                write.write(
+                        GenericRow.of(
+                                i,
+                                BinaryString.fromString(names[i]),
+                                new GenericArray(vectors[i]),
+                                BinaryString.fromString("a")));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        buildAndCommitVectorIndex(table, vectors, new Range(0, deleted ? 1 : 0));
+        buildAndCommitNameBTreeIndex(table, names);
+        buildAndCommitIdBTreeIndex(table, new Range(1, 1));
+        if (deleted) {
+            DeletionVectorTestUtils.commitDeletionVectors(table, 1L);
+        }
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate filter =
+                PredicateBuilder.and(
+                        b.equal(0, 0),
+                        b.equal(1, BinaryString.fromString("alpha")),
+                        b.equal(3, BinaryString.fromString("a")));
+        assertThat(search(table, filter, 1)).containsExactly(0L);
+
+        List<DataField> fields =
+                Arrays.asList(
+                        table.rowType().getField("name"), table.rowType().getField("category"));
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter)
+                        GlobalIndexBuilderUtils.createIndexWriter(
+                                table, "btree", fields, table.coreOptions().toConfiguration());
+        for (int i = 0; i < names.length; i++) {
+            writer.write(
+                    GenericRow.of(BinaryString.fromString(names[i]), BinaryString.fromString("a")),
+                    i);
+        }
+        commitIndex(
+                table,
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                        table.fileIO(),
+                        table.coreOptions(),
+                        new Range(0, 1),
+                        fields,
+                        "btree",
+                        writer.finish(),
+                        null));
+        try (DataEvolutionGlobalIndexScanner scanner =
+                DataEvolutionGlobalIndexScanner.create(table, null, filter).get()) {
+            GlobalIndexEvaluator.Evaluation evaluation =
+                    scanner.scanWithCoverage(
+                                    filter, GlobalIndexResult.fromRange(new Range(0, 0)).results())
+                            .get();
+            assertThat(evaluation.result().results()).containsExactly(0L);
+            assertThat(evaluation.allPredicatesEvaluated()).isFalse();
+            assertThat(
+                            new FilteredRowIdReader(
+                                            table, table.latestSnapshot().get(), null, filter)
+                                    .matchingRowIds(evaluation.result().results()))
+                    .containsExactly(0L);
+        }
+        assertThat(search(table, filter, 1)).containsExactly(0L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "fast,false",
+        "full,false",
+        "detail,false",
+        "fast,true",
+        "full,true",
+        "detail,true"
+    })
+    void testDeclinedLiveShardIsNotHiddenByEmptyShard(String mode, boolean deleted)
+            throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "declined_empty_" + mode + deleted,
+                        schemaBuilder(false)
+                                .column("category", DataTypes.STRING())
+                                .column("tag", DataTypes.STRING())
+                                .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode)
+                                .option(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "fast")
+                                .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"));
+        String[] names = new String[20];
+        float[][] vectors = new float[20][2];
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int i = 0; i < names.length; i++) {
+                names[i] = i == 5 ? "beta" : "alpha";
+                vectors[i] =
+                        i == 5
+                                ? new float[] {1, 0}
+                                : i == 0 ? new float[] {0, 1} : new float[] {-1, 0};
+                write.write(
+                        GenericRow.of(
+                                i,
+                                BinaryString.fromString(names[i]),
+                                new GenericArray(vectors[i]),
+                                BinaryString.fromString(i == 0 ? "a" : "c"),
+                                BinaryString.fromString("b")));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        List<DataField> fields =
+                Arrays.asList(
+                        table.rowType().getField("category"), table.rowType().getField("tag"));
+        for (int start : new int[] {0, 10}) {
+            Range range = new Range(start, start + 9);
+            buildAndCommitNameBTreeIndex(table, names, range);
+            GlobalIndexSingleColumnWriter writer =
+                    (GlobalIndexSingleColumnWriter)
+                            GlobalIndexBuilderUtils.createIndexWriter(
+                                    table, "btree", fields, table.coreOptions().toConfiguration());
+            for (int i = start; i <= range.to; i++) {
+                writer.write(
+                        GenericRow.of(
+                                BinaryString.fromString(i == 0 ? "a" : "c"),
+                                BinaryString.fromString("b")),
+                        i - start);
+            }
+            commitIndex(
+                    table,
+                    GlobalIndexBuilderUtils.toIndexFileMetas(
+                            table.fileIO(),
+                            table.coreOptions(),
+                            range,
+                            fields,
+                            "btree",
+                            writer.finish(),
+                            null));
+            if (deleted || start == 0) {
+                buildAndCommitVectorIndex(table, vectors, range);
+            }
+        }
+        if (deleted) {
+            DeletionVectorTestUtils.commitDeletionVectors(
+                    table, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19);
+        }
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate declined = b.contains(1, BinaryString.fromString("alpha")).negate().get();
+        Predicate exact =
+                PredicateBuilder.and(
+                        b.equal(3, BinaryString.fromString("a")),
+                        b.equal(4, BinaryString.fromString("b")));
+        assertThat(search(table, declined, 1)).containsExactly(5L);
+        assertThat(search(table, exact, 1)).containsExactly(0L);
+        for (Predicate filter :
+                Arrays.asList(
+                        PredicateBuilder.or(declined, exact),
+                        PredicateBuilder.or(exact, declined))) {
+            assertThat(search(table, filter, 1)).containsExactly(5L);
+            List<GlobalIndexResult> batch =
+                    table.newBatchVectorSearchBuilder()
+                            .withVectors(new float[][] {{1, 0}, {1, 0}})
+                            .withVectorColumn("vec")
+                            .withLimit(1)
+                            .withFilter(filter)
+                            .executeBatchLocal();
+            assertThat(batch).hasSize(2);
+            for (GlobalIndexResult result : batch) {
+                assertThat(result.results()).containsExactly(5L);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "fast,false",
+        "full,false",
+        "detail,false",
+        "fast,true",
+        "full,true",
+        "detail,true"
+    })
+    void testMixedIndexRangeOutsideRankingRows(String mode, boolean deleted) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "mixed_range_" + mode + deleted,
+                        schemaBuilder(false)
+                                .column("category", DataTypes.STRING())
+                                .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode)
+                                .option(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "fast")
+                                .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"));
+        String[] names = {"alpha", "beta", "gamma"};
+        float[][] vectors = {{1, 0}, {0, 1}, {-1, 0}};
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int i = 0; i < names.length; i++) {
+                write.write(
+                        GenericRow.of(
+                                i,
+                                BinaryString.fromString(names[i]),
+                                new GenericArray(vectors[i]),
+                                BinaryString.fromString("b")));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        buildAndCommitVectorIndex(table, vectors, new Range(0, deleted ? 2 : 0));
+        List<DataField> fields =
+                Arrays.asList(
+                        table.rowType().getField("name"), table.rowType().getField("category"));
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter)
+                        GlobalIndexBuilderUtils.createIndexWriter(
+                                table, "btree", fields, table.coreOptions().toConfiguration());
+        for (int i = 0; i < names.length; i++) {
+            writer.write(
+                    GenericRow.of(BinaryString.fromString(names[i]), BinaryString.fromString("b")),
+                    i);
+        }
+        commitIndex(
+                table,
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                        table.fileIO(),
+                        table.coreOptions(),
+                        new Range(0, 2),
+                        fields,
+                        "btree",
+                        writer.finish(),
+                        null));
+        long budget = buildAndCommitIdBitmapIndex(table, new int[][] {{1, 2}, {0}});
+        if (deleted) {
+            DeletionVectorTestUtils.commitDeletionVectors(table, 1L, 2L);
+        }
+        table =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size", budget + " b"));
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate range =
+                new CompoundPredicate(
+                        And.INSTANCE, Arrays.asList(b.greaterOrEqual(0, 1), b.lessOrEqual(0, 1)));
+        Predicate exact =
+                PredicateBuilder.and(
+                        b.equal(1, BinaryString.fromString("alpha")),
+                        b.equal(3, BinaryString.fromString("b")));
+        assertThat(search(table, exact, 1)).containsExactly(0L);
+        for (Predicate filter :
+                Arrays.asList(
+                        PredicateBuilder.or(range, exact), PredicateBuilder.or(exact, range))) {
+            assertThat(search(table, filter, 1)).containsExactly(0L);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false", "true,true", "false,false", "false,true"})
+    void testLiveRowFilterReusesDeletionVector(boolean indexed, boolean batch) throws Exception {
+        FileStoreTable original =
+                createTable(
+                        "dv_reuse_" + indexed + batch,
+                        schemaBuilder(false)
+                                .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"));
+        String[] names = {"alpha", "beta"};
+        float[][] vectors = {{1, 0}, {0, 1}};
+        write(original, names, vectors);
+        buildAndCommitVectorIndex(original, vectors);
+        if (indexed) {
+            buildAndCommitIdBTreeIndex(original, names.length);
+        }
+        DeletionVectorTestUtils.commitDeletionVectors(original, 1L);
+        Set<Path> deletionPaths = new HashSet<>();
+        for (Split split : original.newReadBuilder().newScan().plan().splits()) {
+            for (DeletionFile file : ((DataSplit) split).deletionFiles().get()) {
+                if (file != null) {
+                    deletionPaths.add(new Path(file.path()));
+                }
+            }
+        }
+        assertThat(deletionPaths).hasSize(1);
+        AtomicInteger opens = new AtomicInteger();
+        FileIO fileIO = spy(original.fileIO());
+        doAnswer(
+                        invocation -> {
+                            if (deletionPaths.contains(invocation.<Path>getArgument(0))) {
+                                opens.incrementAndGet();
+                            }
+                            return invocation.callRealMethod();
+                        })
+                .when(fileIO)
+                .newInputStream(any(Path.class));
+        FileStoreTable table =
+                new AppendOnlyFileStoreTable(
+                        fileIO,
+                        original.location(),
+                        original.schema(),
+                        original.catalogEnvironment());
+        Predicate filter = new PredicateBuilder(table.rowType()).equal(0, 0);
+        if (batch) {
+            List<GlobalIndexResult> results =
+                    table.newBatchVectorSearchBuilder()
+                            .withVectors(new float[][] {vectors[0]})
+                            .withVectorColumn("vec")
+                            .withLimit(1)
+                            .withFilter(filter)
+                            .executeBatchLocal();
+            assertThat(results).hasSize(1);
+            assertThat(results.get(0).results()).containsExactly(0L);
+        } else {
+            assertThat(search(table, filter, 1)).containsExactly(0L);
+        }
+        // Without a scalar index, exact candidate filtering also reads the data's DV.
+        assertThat(opens).hasValue(indexed ? 1 : 2);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "fast,false",
+        "full,false",
+        "detail,false",
+        "fast,true",
+        "full,true",
+        "detail,true"
+    })
+    void testDeletedScalarBranchDoesNotExcludeLiveOrMatches(String mode, boolean refine)
+            throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "scalar_deleted_or_" + mode + refine,
+                        schemaBuilder(refine)
+                                .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode)
+                                .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"));
+        String[] names = {"alpha", "beta"};
+        float[][] vectors = {{1, 0}, {0, 1}};
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitIdBTreeIndex(table, names.length);
+        buildAndCommitNameBTreeIndex(table, names);
+        DeletionVectorTestUtils.commitDeletionVectors(table, 1L);
+
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate exact = b.equal(0, 0);
+        assertThat(search(table, exact, 1)).containsExactly(0L);
+        Predicate deleted =
+                PredicateBuilder.and(b.equal(0, 1), b.contains(1, BinaryString.fromString("beta")));
+        for (Predicate filter :
+                Arrays.asList(
+                        PredicateBuilder.or(deleted, exact), PredicateBuilder.or(exact, deleted))) {
+            assertThat(search(table, filter, 1)).containsExactly(0L);
+        }
+
+        Predicate filter = PredicateBuilder.or(deleted, exact);
+        VectorSearchBuilder single =
+                table.newVectorSearchBuilder()
+                        .withVector(vectors[0])
+                        .withVectorColumn("vec")
+                        .withLimit(1)
+                        .withFilter(filter);
+        BatchVectorSearchBuilder batch =
+                table.newBatchVectorSearchBuilder()
+                        .withVectors(vectors)
+                        .withVectorColumn("vec")
+                        .withLimit(1)
+                        .withFilter(filter);
+        VectorScan.Plan singlePlan = transportPlan(single.newVectorScan().scan());
+        VectorScan.Plan batchPlan = transportPlan(batch.newVectorScan().scan());
+        DeletionVectorTestUtils.commitDeletionVectors(table, 0L, 1L);
+        VectorRead reader = single.newVectorRead();
+        assertThat(reader.read(singlePlan).results()).containsExactly(0L);
+        for (GlobalIndexResult result : batch.newBatchVectorRead().readBatch(batchPlan)) {
+            assertThat(result.results()).containsExactly(0L);
+        }
+        assertThat(reader.read(single.newVectorScan().scan()).results()).isEmpty();
+        assertThat(reader.read(singlePlan).results()).containsExactly(0L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testDeclinedRangeBoundIsRefinedBeforeRanking(String mode) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "scalar_range_bound_" + mode,
+                        schemaBuilder(true)
+                                .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode));
+        String[] names = {"alpha", "beta", "gamma"};
+        float[][] vectors = {{1, 0}, {0, 1}, {-1, 0}};
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitNameBTreeIndex(table, names);
+        long budget = buildAndCommitIdBitmapIndex(table);
+        table =
+                table.copy(
+                        Collections.singletonMap(
+                                "bitmap-index.fallback-scan-max-size", budget + " b"));
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate range = PredicateBuilder.and(b.greaterOrEqual(0, 1), b.lessOrEqual(0, 1));
+        Predicate empty =
+                PredicateBuilder.and(b.equal(0, 8), b.contains(1, BinaryString.fromString("beta")));
+        assertThat(search(table, PredicateBuilder.or(range, empty), 1)).containsExactly(1L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testOrBranchOutsideRankingRange(String mode) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "scalar_or_outside_" + mode,
+                        schemaBuilder(false)
+                                .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode)
+                                .option(CoreOptions.VECTOR_INDEX_SEARCH_MODE.key(), "fast"));
+        String[] names = {"alpha", "beta"};
+        float[][] vectors = {{1, 0}, {0, 1}};
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors, new Range(0, 0));
+        buildAndCommitIdBTreeIndex(table, names.length);
+        buildAndCommitNameBTreeIndex(table, names);
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate outside =
+                PredicateBuilder.and(b.equal(0, 1), b.contains(1, BinaryString.fromString("beta")));
+        for (Predicate filter :
+                Arrays.asList(
+                        PredicateBuilder.or(outside, b.equal(0, 0)),
+                        PredicateBuilder.or(b.equal(0, 0), outside))) {
+            assertThat(search(table, filter, 1)).containsExactly(0L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    void testEmptyScalarBranchDoesNotExcludeExactOrMatches(String mode) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "scalar_empty_or_" + mode,
+                        schemaBuilder(false)
+                                .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode));
+        String[] names = {"alpha", "beta"};
+        float[][] vectors = {{0, 0}, {1, 0}};
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitIdBTreeIndex(table, names.length);
+        buildAndCommitNameBTreeIndex(table, names);
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate empty = b.equal(0, 8);
+        Predicate exact = b.equal(0, 0);
+        for (Predicate sibling :
+                Arrays.asList(
+                        b.equal(1, BinaryString.fromString(names[1])),
+                        b.contains(1, BinaryString.fromString("beta")),
+                        b.endsWith(1, BinaryString.fromString("beta")),
+                        b.like(1, BinaryString.fromString("%beta")))) {
+            for (Predicate dead :
+                    Arrays.asList(
+                            PredicateBuilder.and(empty, sibling),
+                            PredicateBuilder.and(sibling, empty))) {
+                for (Predicate filter :
+                        Arrays.asList(
+                                PredicateBuilder.or(dead, exact),
+                                PredicateBuilder.or(exact, dead))) {
+                    assertThat(
+                                    table.newVectorSearchBuilder()
+                                            .withVector(new float[] {0, 0})
+                                            .withVectorColumn("vec")
+                                            .withLimit(1)
+                                            .withFilter(filter)
+                                            .executeLocal()
+                                            .results())
+                            .containsExactly(0L);
+                }
+            }
+        }
+        Predicate candidate = b.contains(1, BinaryString.fromString("beta"));
+        Predicate live =
+                PredicateBuilder.or(PredicateBuilder.and(b.greaterOrEqual(0, 0), candidate), empty);
+        FileStoreTable refined =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(), "true"));
+        for (Predicate needsRefinement :
+                Arrays.asList(
+                        live,
+                        PredicateBuilder.and(
+                                b.greaterOrEqual(1, BinaryString.fromString("a")),
+                                b.contains(1, BinaryString.fromString("alpha")).negate().get()))) {
+            assertThat(
+                            table.newVectorSearchBuilder()
+                                    .withVector(new float[] {0, 0})
+                                    .withVectorColumn("vec")
+                                    .withLimit(1)
+                                    .withFilter(needsRefinement)
+                                    .executeLocal()
+                                    .results())
+                    .isEmpty();
+            assertThat(
+                            refined.newVectorSearchBuilder()
+                                    .withVector(new float[] {0, 0})
+                                    .withVectorColumn("vec")
+                                    .withLimit(1)
+                                    .withFilter(needsRefinement)
+                                    .executeLocal()
+                                    .results())
+                    .containsExactly(1L);
+        }
+    }
+
+    @Test
+    public void testPostFilterKeepsIndexedRangesOffRawPath() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        String[] names = new String[128];
+        float[][] vectors = new float[128][2];
+        for (int i = 0; i < names.length; i++) {
+            names[i] = i >= 8 ? "match" : "other";
+            vectors[i][0] = i;
+        }
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        Predicate filter =
+                new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("match"));
+        VectorScan.Plan plan =
+                table.newVectorSearchBuilder()
+                        .withVector(new float[] {0, 0})
+                        .withVectorColumn("vec")
+                        .withLimit(2)
+                        .withFilter(filter)
+                        .newVectorScan()
+                        .scan();
+        DataEvolutionVectorRead read =
+                new DataEvolutionVectorRead(
+                        table,
+                        null,
+                        filter,
+                        2,
+                        table.rowType().getField("vec"),
+                        new float[] {0, 0},
+                        Collections.emptyMap()) {
+                    @Override
+                    protected ScoredGlobalIndexResult readRawSearch(
+                            List<Range> ranges,
+                            org.apache.paimon.utils.RoaringNavigableMap64 include,
+                            GlobalIndexer indexer,
+                            float[] query) {
+                        throw new AssertionError(
+                                "Indexed candidates must be filtered without raw scoring");
+                    }
+                };
+        assertThat(read.read(plan).results()).containsExactly(8L, 9L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    public void testPostFilterFactorAllowsShortResultsWithoutRawRecovery(String scalarMode)
+            throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "post_filter_" + scalarMode,
+                        schemaBuilder(true)
+                                .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), scalarMode)
+                                .option(
+                                        CoreOptions.VECTOR_INDEX_POST_FILTER_CANDIDATES_FACTOR
+                                                .key(),
+                                        "64"));
+        String[] names = new String[128];
+        float[][] vectors = new float[128][2];
+        for (int i = 0; i < names.length; i++) {
+            names[i] = i > 90 ? "match" : "other";
+            vectors[i][0] = i;
+        }
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitIdBTreeIndex(table, names.length);
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        // One indexed arm and one unindexed arm make the whole OR unevaluable.
+        Predicate filter =
+                PredicateBuilder.or(
+                        predicates.lessThan(0, 0),
+                        predicates.equal(1, BinaryString.fromString("match")));
+        for (String factor : Arrays.asList("2", "64")) {
+            BatchVectorSearchBuilder builder =
+                    table.newBatchVectorSearchBuilder()
+                            .withVectors(new float[][] {{0, 0}, {127, 0}})
+                            .withVectorColumn("vec")
+                            .withLimit(2)
+                            .withFilter(filter)
+                            .withOption(
+                                    CoreOptions.VECTOR_INDEX_POST_FILTER_CANDIDATES_FACTOR.key(),
+                                    factor);
+            VectorScan.Plan captured = builder.newVectorScan().scan();
+            assertThat(captured.splits()).noneMatch(split -> split instanceof RawVectorSearchSplit);
+            List<VectorSearchSplit> transported = new ArrayList<>();
+            for (VectorSearchSplit split : captured.splits()) {
+                transported.add(
+                        InstantiationUtil.deserializeObject(
+                                InstantiationUtil.serializeObject(split),
+                                getClass().getClassLoader()));
+            }
+            VectorScan.Plan restored =
+                    new VectorScan.Plan() {
+                        @Override
+                        public List<VectorSearchSplit> splits() {
+                            return transported;
+                        }
+
+                        @Override
+                        public Snapshot snapshot() {
+                            return captured.snapshot();
+                        }
+                    };
+            List<GlobalIndexResult> results = builder.newBatchVectorRead().readBatch(restored);
+            assertThat(results.get(0).results())
+                    .containsExactly(factor.equals("2") ? new Long[0] : new Long[] {91L, 92L});
+            assertThat(results.get(1).results()).containsExactlyInAnyOrder(127L, 126L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    public void testUnsupportedOrWithPartialScalarCoveragePlansNoRaw(String scalarMode)
+            throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "unsupported_partial_or_" + scalarMode,
+                        schemaBuilder(true)
+                                .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), scalarMode));
+        String[] names = {"other", "other", "other", "other", "other", "other", "match", "other"};
+        float[][] vectors = linearVectors(names.length);
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitIdBTreeIndex(table, new Range(0, 3));
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        Predicate filter =
+                PredicateBuilder.or(
+                        predicates.lessThan(0, 0),
+                        predicates.equal(1, BinaryString.fromString("match")));
+        VectorSearchBuilder builder =
+                table.newVectorSearchBuilder()
+                        .withVector(new float[] {0, 0})
+                        .withVectorColumn("vec")
+                        .withLimit(1)
+                        .withFilter(filter)
+                        .withOption(
+                                CoreOptions.VECTOR_INDEX_POST_FILTER_CANDIDATES_FACTOR.key(), "1");
+        VectorScan.Plan plan = builder.newVectorScan().scan();
+        assertThat(rawRanges(plan)).isEmpty();
+        assertThat(builder.newVectorRead().read(plan).results()).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fast", "full", "detail"})
+    public void testPartialScalarAndUsesContributingCoverageAndQueryMode(String scalarMode)
+            throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "partial_scalar_and_" + scalarMode,
+                        schemaBuilder(true)
+                                .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "fast"));
+        String[] names = {"other", "match", "other", "other", "other", "other", "match", "other"};
+        float[][] vectors = linearVectors(names.length);
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitIdBTreeIndex(table, new Range(0, 3));
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        Predicate filter =
+                PredicateBuilder.and(
+                        predicates.greaterOrEqual(0, 0),
+                        predicates.equal(1, BinaryString.fromString("match")));
+        VectorSearchBuilder builder =
+                table.newVectorSearchBuilder()
+                        .withVector(new float[] {6, 0})
+                        .withVectorColumn("vec")
+                        .withLimit(1)
+                        .withFilter(filter)
+                        .withOption(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), scalarMode);
+        VectorScan.Plan plan = transportPlan(builder.newVectorScan().scan());
+        if (scalarMode.equals("fast")) {
+            assertThat(rawRanges(plan)).isEmpty();
+            assertThat(builder.newVectorRead().read(plan).results()).containsExactly(1L);
+        } else {
+            assertThat(rawRanges(plan)).containsExactly(new Range(4, 7));
+            assertThat(builder.newVectorRead().read(plan).results()).containsExactly(6L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"full", "detail"})
+    public void testEmptyScalarMatchesStillPlanUncoveredRows(String scalarMode) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "empty_partial_scalar_" + scalarMode,
+                        schemaBuilder(true)
+                                .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "fast"));
+        String[] names = {"other", "other", "other", "other", "other", "other", "match", "other"};
+        float[][] vectors = linearVectors(names.length);
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitIdBTreeIndex(table, new Range(0, 3));
+        Predicate filter = new PredicateBuilder(table.rowType()).greaterOrEqual(0, 6);
+        VectorSearchBuilder builder =
+                table.newVectorSearchBuilder()
+                        .withVector(new float[] {6, 0})
+                        .withVectorColumn("vec")
+                        .withLimit(1)
+                        .withFilter(filter)
+                        .withOption(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), scalarMode);
+        VectorScan.Plan plan = builder.newVectorScan().scan();
+        assertThat(rawRanges(plan)).containsExactly(new Range(4, 7));
+        assertThat(builder.newVectorRead().read(plan).results()).containsExactly(6L);
+    }
+
+    @Test
+    public void testDeclinedPartialScalarOperatorPlansNoRaw() throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "declined_partial_scalar",
+                        schemaBuilder(true)
+                                .option(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "full")
+                                .option("btree-index.fallback-scan-max-size", "0"));
+        String[] names = {
+            "other-0", "other-1", "other-2", "other-3", "other-4", "other-5", "match", "other-7"
+        };
+        float[][] vectors = linearVectors(names.length);
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitNameBTreeIndex(table, names, new Range(0, 3));
+        Predicate filter =
+                new PredicateBuilder(table.rowType()).contains(1, BinaryString.fromString("match"));
+        VectorSearchBuilder builder =
+                table.newVectorSearchBuilder()
+                        .withVector(new float[] {0, 0})
+                        .withVectorColumn("vec")
+                        .withLimit(1)
+                        .withFilter(filter)
+                        .withOption(
+                                CoreOptions.VECTOR_INDEX_POST_FILTER_CANDIDATES_FACTOR.key(), "1");
+        VectorScan.Plan plan = builder.newVectorScan().scan();
+        assertThat(rawRanges(plan)).isEmpty();
+        assertThat(builder.newVectorRead().read(plan).results()).isEmpty();
+    }
+
+    @Test
+    public void testExplicitRawSourceRetainsScoringDuringPostFilter() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        String[] names = {"other", "other", "match"};
+        float[][] vectors = linearVectors(names.length);
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        Predicate filter =
+                new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("match"));
+        VectorSearchBuilder builder =
+                table.newVectorSearchBuilder()
+                        .withVector(new float[] {0, 0})
+                        .withVectorColumn("vec")
+                        .withLimit(1)
+                        .withFilter(filter)
+                        .withOption(
+                                CoreOptions.VECTOR_INDEX_POST_FILTER_CANDIDATES_FACTOR.key(), "1");
+        VectorScan.Plan captured = builder.newVectorScan().scan();
+        List<VectorSearchSplit> splits = new ArrayList<>(captured.splits());
+        splits.add(
+                new RawVectorSearchSplit(
+                        Collections.singletonList(new Range(2, 2)),
+                        Collections.emptyList(),
+                        TestVectorGlobalIndexerFactory.IDENTIFIER));
+        VectorScan.Plan plan =
+                new VectorScan.Plan() {
+                    @Override
+                    public List<VectorSearchSplit> splits() {
+                        return splits;
+                    }
+
+                    @Override
+                    public Snapshot snapshot() {
+                        return captured.snapshot();
+                    }
+                };
+        assertThat(builder.newVectorRead().read(transportPlan(plan)).results()).containsExactly(2L);
+    }
+
+    private VectorScan.Plan transportPlan(VectorScan.Plan captured) throws Exception {
+        List<VectorSearchSplit> splits = new ArrayList<>();
+        for (VectorSearchSplit split : captured.splits()) {
+            splits.add(
+                    InstantiationUtil.deserializeObject(
+                            InstantiationUtil.serializeObject(split), getClass().getClassLoader()));
+        }
+        return new VectorScan.Plan() {
+            @Override
+            public List<VectorSearchSplit> splits() {
+                return splits;
+            }
+
+            @Override
+            public Snapshot snapshot() {
+                return captured.snapshot();
+            }
+        };
+    }
+
+    private static float[][] linearVectors(int count) {
+        float[][] vectors = new float[count][2];
+        for (int i = 0; i < count; i++) {
+            vectors[i][0] = i;
+        }
+        return vectors;
+    }
+
+    private static List<Range> rawRanges(VectorScan.Plan plan) {
+        List<Range> ranges = new ArrayList<>();
+        for (VectorSearchSplit split : plan.splits()) {
+            if (split instanceof RawVectorSearchSplit) {
+                ranges.addAll(((RawVectorSearchSplit) split).rowRanges());
+            }
+        }
+        return Range.sortAndMergeOverlap(ranges, true);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "-1", "bad", "2147483648"})
+    public void testPostFilterRejectsInvalidCandidateFactor(String value) throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        assertThatThrownBy(
+                        () ->
+                                table.newVectorSearchBuilder()
+                                        .withVector(new float[] {0, 0})
+                                        .withVectorColumn("vec")
+                                        .withLimit(2)
+                                        .withOption(
+                                                CoreOptions
+                                                        .VECTOR_INDEX_POST_FILTER_CANDIDATES_FACTOR
+                                                        .key(),
+                                                value)
+                                        .newVectorRead())
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Override
     protected Schema schemaDefault() {
         return schemaBuilder(true).build();
+    }
+
+    @Test
+    public void testPostFilterPinsCandidateReadsAndDeletionVectorsToPlanSnapshot()
+            throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "post_filter_snapshot",
+                        schemaBuilder(true)
+                                .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"));
+        String[] names = {"other", "match", "match"};
+        float[][] vectors = {{0, 0}, {1, 0}, {2, 0}};
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        Predicate filter =
+                new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("match"));
+        VectorSearchBuilder builder =
+                table.newVectorSearchBuilder()
+                        .withVector(new float[] {0, 0})
+                        .withVectorColumn("vec")
+                        .withLimit(1)
+                        .withFilter(filter);
+        VectorScan.Plan oldPlan = builder.newVectorScan().scan();
+        DeletionVectorTestUtils.commitDeletionVectors(table, 1L);
+        assertThat(builder.newVectorRead().read(oldPlan).results()).containsExactly(1L);
+        assertThat(builder.executeLocal().results()).containsExactly(2L);
     }
 
     /**
@@ -158,7 +1053,6 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
                 table,
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         new Range(0, 1),
                         fields,
@@ -520,7 +1414,6 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
                 table,
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
                         rowRange,
                         vectorField.id(),
@@ -529,6 +1422,11 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
     }
 
     private void buildAndCommitNameBTreeIndex(FileStoreTable table, String[] names)
+            throws Exception {
+        buildAndCommitNameBTreeIndex(table, names, new Range(0, names.length - 1));
+    }
+
+    private void buildAndCommitNameBTreeIndex(FileStoreTable table, String[] names, Range rowRange)
             throws Exception {
         Options options = table.coreOptions().toConfiguration();
         DataField nameField = table.rowType().getField("name");
@@ -540,27 +1438,75 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
                                 Collections.singletonList(nameField),
                                 options);
         // The btree writer needs sorted keys.
-        Integer[] order = new Integer[names.length];
-        for (int i = 0; i < names.length; i++) {
-            order[i] = i;
+        Integer[] order = new Integer[(int) rowRange.count()];
+        for (int i = 0; i < order.length; i++) {
+            order[i] = (int) rowRange.from + i;
         }
         Arrays.sort(order, (a, b) -> names[a].compareTo(names[b]));
         for (int rowId : order) {
-            writer.write(BinaryString.fromString(names[rowId]), rowId);
+            writer.write(BinaryString.fromString(names[rowId]), rowId - rowRange.from);
         }
         commitIndex(
                 table,
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
-                        new Range(0, names.length - 1),
+                        rowRange,
                         nameField.id(),
                         BTreeGlobalIndexerFactory.IDENTIFIER,
                         writer.finish()));
     }
 
+    private long buildAndCommitIdBitmapIndex(FileStoreTable table) throws Exception {
+        return buildAndCommitIdBitmapIndex(table, new int[][] {{0, 1}, {2}});
+    }
+
+    private long buildAndCommitIdBitmapIndex(FileStoreTable table, int[][] parts) throws Exception {
+        DataField field = table.rowType().getField("id");
+        List<IndexFileMeta> files = new ArrayList<>();
+        long firstFileSize = 0;
+        for (int[] values : parts) {
+            GlobalIndexSingleColumnWriter writer =
+                    (GlobalIndexSingleColumnWriter)
+                            GlobalIndexBuilderUtils.createIndexWriter(
+                                    table,
+                                    "bitmap",
+                                    Collections.singletonList(field),
+                                    table.coreOptions().toConfiguration());
+            for (int value : values) {
+                writer.write(value, value);
+            }
+            List<IndexFileMeta> part =
+                    GlobalIndexBuilderUtils.toIndexFileMetas(
+                            table.fileIO(),
+                            table.coreOptions(),
+                            new Range(0, 2),
+                            field.id(),
+                            "bitmap",
+                            writer.finish());
+            if (files.isEmpty()) {
+                firstFileSize = part.get(0).fileSize();
+            }
+            files.addAll(part);
+        }
+        CommitMessage message =
+                new CommitMessageImpl(
+                        BinaryRow.EMPTY_ROW,
+                        0,
+                        null,
+                        DataIncrement.indexIncrement(files),
+                        CompactIncrement.emptyIncrement());
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(Collections.singletonList(message));
+        }
+        return firstFileSize;
+    }
+
     private void buildAndCommitIdBTreeIndex(FileStoreTable table, int rowCount) throws Exception {
+        buildAndCommitIdBTreeIndex(table, new Range(0, rowCount - 1));
+    }
+
+    private void buildAndCommitIdBTreeIndex(FileStoreTable table, Range rowRange) throws Exception {
         Options options = table.coreOptions().toConfiguration();
         DataField idField = table.rowType().getField("id");
         GlobalIndexSingleColumnWriter writer =
@@ -570,16 +1516,15 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
                                 BTreeGlobalIndexerFactory.IDENTIFIER,
                                 Collections.singletonList(idField),
                                 options);
-        for (int i = 0; i < rowCount; i++) {
-            writer.write(i, i);
+        for (long rowId = rowRange.from; rowId <= rowRange.to; rowId++) {
+            writer.write((int) rowId, rowId - rowRange.from);
         }
         commitIndex(
                 table,
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
-                        table.store().pathFactory().globalIndexFileFactory(),
                         table.coreOptions(),
-                        new Range(0, rowCount - 1),
+                        rowRange,
                         idField.id(),
                         BTreeGlobalIndexerFactory.IDENTIFIER,
                         writer.finish()));

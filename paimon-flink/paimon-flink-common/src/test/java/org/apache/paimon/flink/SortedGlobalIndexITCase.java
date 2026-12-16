@@ -20,11 +20,15 @@ package org.apache.paimon.flink;
 
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.globalindex.SortedIndexTopoBuilder;
 import org.apache.paimon.globalindex.IndexedSplit;
+import org.apache.paimon.globalindex.bitmap.MultiValueIndexFileMeta;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
+import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
+import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
@@ -42,6 +46,7 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.TableScan;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.InternalRowUtils;
@@ -52,6 +57,8 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.config.TableConfigOptions;
 import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.Closeable;
 import java.io.FileNotFoundException;
@@ -69,9 +76,232 @@ import java.util.stream.IntStream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /** Test case for sorted global indexes. */
 public class SortedGlobalIndexITCase extends CatalogITCaseBase {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testBTreeNullBitmapShuffleSqlOnOff(boolean enabled) throws Exception {
+        checkNullBitmapShuffleSqlOnOff("btree", enabled);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testBitmapNullBitmapShuffleSqlOnOff(boolean enabled) throws Exception {
+        checkNullBitmapShuffleSqlOnOff("bitmap", enabled);
+    }
+
+    private void checkNullBitmapShuffleSqlOnOff(String indexType, boolean enabled)
+            throws Exception {
+        sql(
+                "CREATE TABLE T_NULL_SHUFFLE (id INT, idx INT) WITH ("
+                        + "'bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true', 'global-index.enabled' = 'true', "
+                        + "'scalar-index.search-mode' = 'fast', "
+                        + "'sorted-index.null-bitmap-shuffle.enabled' = '"
+                        + !enabled
+                        + "')");
+        FileStoreTable table = paimonTable("T_NULL_SHUFFLE");
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int i = 0; i < 1024; i++) {
+                write.write(GenericRow.of(i, i % 10 == 0 ? i : null));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        // Procedure options must override the opposite value in the table configuration.
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.T_NULL_SHUFFLE', "
+                        + "index_column => 'idx', index_type => '"
+                        + indexType
+                        + "', options => 'sorted-index.null-bitmap-shuffle.enabled="
+                        + enabled
+                        + ";sorted-index.build.max-parallelism=2;sorted-index.records-per-file=20000')");
+        List<IndexManifestEntry> entries = indexEntries(table, indexType);
+        assertThat(entries).hasSize(1);
+        assertThat(entries.get(0).indexFile().rowCount()).isEqualTo(1024);
+        assertThat(entries.get(0).indexFile().globalIndexMeta().getIndexedFieldIds())
+                .containsExactly(1);
+        assertThat(sql("SELECT id FROM T_NULL_SHUFFLE WHERE idx = 400"))
+                .containsExactly(Row.of(400));
+        assertThat(sql("SELECT id FROM T_NULL_SHUFFLE WHERE idx >= 1000"))
+                .containsExactlyInAnyOrder(Row.of(1000), Row.of(1010), Row.of(1020));
+        assertThat(sql("SELECT id FROM T_NULL_SHUFFLE WHERE idx IS NULL"))
+                .containsExactlyInAnyOrderElementsOf(
+                        IntStream.range(0, 1024)
+                                .filter(i -> i % 10 != 0)
+                                .mapToObj(Row::of)
+                                .collect(Collectors.toList()));
+        assertThat(sql("SELECT id FROM T_NULL_SHUFFLE WHERE idx IS NOT NULL"))
+                .containsExactlyInAnyOrderElementsOf(
+                        IntStream.range(0, 1024)
+                                .filter(i -> i % 10 == 0)
+                                .mapToObj(Row::of)
+                                .collect(Collectors.toList()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"btree", "bitmap"})
+    public void testSortedIndexRespectsDeletionVectorsAcrossRowIdGaps(String indexType)
+            throws Exception {
+        sql(
+                "CREATE TABLE T_DV_INDEX (id INT, idx INT, p INT) PARTITIONED BY (p) WITH ("
+                        + "'bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true', "
+                        + "'global-index.enabled' = 'true', 'scalar-index.search-mode' = 'fast')");
+        sql("INSERT INTO T_DV_INDEX VALUES (1, 1, 0), (2, CAST(NULL AS INT), 0)");
+        sql("INSERT INTO T_DV_INDEX VALUES (3, 3, 1)");
+        sql("INSERT INTO T_DV_INDEX VALUES (4, 4, 0), (5, CAST(NULL AS INT), 0)");
+        sql("DELETE FROM T_DV_INDEX WHERE p = 0 AND id IN (1, 5)");
+
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.T_DV_INDEX', index_column => 'idx', "
+                        + "index_type => '"
+                        + indexType
+                        + "', partitions => 'p=0')");
+        FileStoreTable table = paimonTable("T_DV_INDEX");
+        assertThat(indexEntries(table, indexType))
+                .extracting(entry -> entry.indexFile().rowCount())
+                .containsExactlyInAnyOrder(1L, 1L);
+        assertThat(sql("SELECT id FROM T_DV_INDEX WHERE p = 0 AND idx IS NULL"))
+                .containsExactly(Row.of(2));
+        assertThat(sql("SELECT id FROM T_DV_INDEX WHERE p = 0 AND idx >= 1"))
+                .containsExactly(Row.of(4));
+    }
+
+    @Test
+    public void testCompressedScalarNullBitmapShuffleAndQueries() throws Exception {
+        checkCompressedScalarNullBitmap(20000, "btree", false);
+    }
+
+    @Test
+    public void testCompressedScalarNullBitmapParallelShuffleAndRotation() throws Exception {
+        checkCompressedScalarNullBitmap(4000, "btree", false);
+    }
+
+    @Test
+    public void testCompressedBitmapNullShuffleAndQueries() throws Exception {
+        checkCompressedScalarNullBitmap(4000, "bitmap", false);
+    }
+
+    @Test
+    public void testCompressedBTreeAllNullBatchesShareOneFile() throws Exception {
+        checkCompressedScalarNullBitmap(20000, "btree", true);
+    }
+
+    @Test
+    public void testCompressedBitmapAllNullBatchesShareOneFile() throws Exception {
+        checkCompressedScalarNullBitmap(20000, "bitmap", true);
+    }
+
+    @Test
+    public void testCompressedBTreeHotKeyShuffleAndQueries() throws Exception {
+        checkCompressedScalarNullBitmap(4000, "btree", false, true);
+    }
+
+    @Test
+    public void testCompressedBitmapHotKeyShuffleAndQueries() throws Exception {
+        checkCompressedScalarNullBitmap(4000, "bitmap", false, true);
+    }
+
+    @Test
+    public void testCompressedBTreeSingleWriterRotation() throws Exception {
+        checkCompressedScalarNullBitmap(4000, "btree", false, false, 1);
+    }
+
+    @Test
+    public void testCompressedBitmapSingleWriterRotation() throws Exception {
+        checkCompressedScalarNullBitmap(4000, "bitmap", false, false, 1);
+    }
+
+    private void checkCompressedScalarNullBitmap(
+            int recordsPerFile, String indexType, boolean allNull) throws Exception {
+        checkCompressedScalarNullBitmap(recordsPerFile, indexType, allNull, false);
+    }
+
+    private void checkCompressedScalarNullBitmap(
+            int recordsPerFile, String indexType, boolean allNull, boolean hotKey)
+            throws Exception {
+        checkCompressedScalarNullBitmap(recordsPerFile, indexType, allNull, hotKey, 2);
+    }
+
+    private void checkCompressedScalarNullBitmap(
+            int recordsPerFile,
+            String indexType,
+            boolean allNull,
+            boolean hotKey,
+            int maxParallelism)
+            throws Exception {
+        sql(
+                "CREATE TABLE T_NULL_BITMAP (id INT, idx INT) WITH ("
+                        + "'bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true', "
+                        + "'sorted-index.records-per-file' = '"
+                        + recordsPerFile
+                        + "', "
+                        + "'scalar-index.search-mode' = 'fast')");
+        FileStoreTable table = paimonTable("T_NULL_BITMAP");
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int i = 0; i < 9000; i++) {
+                Integer value = null;
+                if (!allNull && (hotKey ? i % 2 == 0 : i % 1000 == 0)) {
+                    value = hotKey ? 7 : i;
+                }
+                write.write(GenericRow.of(i, value));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        Options options = new Options(table.options());
+        options.set(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM, maxParallelism);
+        options.set(SortedIndexOptions.SORTED_INDEX_NULL_BITMAP_SHUFFLE_ENABLED, true);
+        SortedIndexTopoBuilder.buildIndexAndExecute(
+                streamExecutionEnvironmentBuilder().batchMode().parallelism(2).build(),
+                table,
+                Collections.singletonList(Collections.singletonList("idx")),
+                indexType,
+                null,
+                options);
+        List<IndexManifestEntry> entries = indexEntries(table, indexType);
+        if (recordsPerFile == 20000) {
+            assertThat(entries).hasSize(1);
+        } else {
+            // Use the actual rotation threshold, including the writer's floating allowance.
+            long threshold =
+                    new SortedGlobalIndexWriter(table, indexType, options).recordsPerRange();
+            int minimumFiles = (int) ((9000L + threshold - 1) / threshold);
+            assertThat(entries.size()).isBetween(minimumFiles, minimumFiles + maxParallelism - 1);
+        }
+        assertThat(entries.stream().mapToLong(entry -> entry.indexFile().rowCount()).sum())
+                .isEqualTo(9000L);
+        assertThat(sql("SELECT COUNT(*) FROM T_NULL_BITMAP WHERE idx IS NULL"))
+                .containsExactly(Row.of(allNull ? 9000L : hotKey ? 4500L : 8991L));
+        assertThat(sql("SELECT COUNT(*) FROM T_NULL_BITMAP WHERE idx IS NOT NULL"))
+                .containsExactly(Row.of(allNull ? 0L : hotKey ? 4500L : 9L));
+        if (hotKey) {
+            assertThat(sql("SELECT COUNT(*) FROM T_NULL_BITMAP WHERE idx = 7"))
+                    .containsExactly(Row.of(4500L));
+            assertThat(sql("SELECT COUNT(*) FROM T_NULL_BITMAP WHERE idx >= 7"))
+                    .containsExactly(Row.of(4500L));
+            assertThat(sql("SELECT id FROM T_NULL_BITMAP WHERE idx = 4000")).isEmpty();
+        } else if (allNull) {
+            assertThat(sql("SELECT id FROM T_NULL_BITMAP WHERE idx = 4000")).isEmpty();
+            assertThat(sql("SELECT id FROM T_NULL_BITMAP WHERE idx >= 7000")).isEmpty();
+        } else {
+            assertThat(sql("SELECT id FROM T_NULL_BITMAP WHERE idx = 4000"))
+                    .containsExactly(Row.of(4000));
+            assertThat(sql("SELECT id FROM T_NULL_BITMAP WHERE idx >= 7000"))
+                    .containsExactlyInAnyOrder(Row.of(7000), Row.of(8000));
+        }
+    }
 
     @Test
     public void testBTreeIndex() throws Catalog.TableNotExistException {
@@ -203,14 +433,14 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
                                                         .size()
                                                 == 2)
                         .collect(Collectors.toList());
-        assertThat(compositeEntries).isNotEmpty();
         assertThat(compositeEntries)
+                .hasSizeGreaterThan(1)
                 .allSatisfy(
                         entry -> {
                             assertThat(entry.indexFile().globalIndexMeta().getIndexedFieldIds())
                                     .containsExactly(2, 1);
-                            assertThat(entry.indexFile().globalIndexMeta().rowRange().count())
-                                    .isLessThanOrEqualTo(13);
+                            assertThat(entry.indexFile().globalIndexMeta().rowRange())
+                                    .isEqualTo(new Range(0, 41));
                         });
         assertThat(compositeEntries.stream().mapToLong(entry -> entry.indexFile().rowCount()).sum())
                 .isEqualTo(42);
@@ -455,6 +685,119 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
                 .containsOnly(Row.of(100, "name_100"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testMultiValueIndexRefreshSkipsFullyDeletedShard(boolean bitmap64)
+            throws Exception {
+        tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        sql(
+                "CREATE TABLE T_DV_SHARD (id INT, tags ARRAY<STRING>) WITH ("
+                        + "'bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true', "
+                        + "'sorted-index.records-per-file' = '2', 'write-only' = 'true', "
+                        + "'deletion-vectors.bitmap64' = '"
+                        + bitmap64
+                        + "')");
+        sql("INSERT INTO T_DV_SHARD VALUES (0, ARRAY['tag'])");
+        FileStoreTable table = paimonTable("T_DV_SHARD");
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        GenericArray tags = new GenericArray(new Object[] {BinaryString.fromString("tag")});
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int id = 1; id <= 4; id++) {
+                write.write(GenericRow.of(id, tags));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        sql("DELETE FROM T_DV_SHARD WHERE id BETWEEN 2 AND 3");
+        assertThat(table.newSnapshotReader().read().dataSplits())
+                .flatExtracting(split -> split.dataFiles())
+                .extracting(DataFileMeta::nonNullRowIdRange)
+                .containsExactlyInAnyOrder(new Range(0, 0), new Range(1, 4));
+
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.T_DV_SHARD', "
+                        + "index_column => 'tags', index_type => 'multivalue')");
+        assertThat(indexEntries(table, "multivalue"))
+                .extracting(entry -> entry.indexFile().globalIndexMeta().rowRange())
+                .containsExactlyInAnyOrder(new Range(0, 1), new Range(4, 4));
+
+        StreamExecutionEnvironment env =
+                spy(streamExecutionEnvironmentBuilder().batchMode().parallelism(2).build());
+        SortedIndexTopoBuilder.buildIndexAndExecute(
+                env,
+                table,
+                Collections.singletonList(Collections.singletonList("tags")),
+                "multivalue",
+                null,
+                new Options(table.options()));
+        verify(env, never()).execute(anyString());
+    }
+
+    @Test
+    public void testClipTagRowMultiValueIndexBuild() throws Exception {
+        tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        String tagsType =
+                "ARRAY<ROW<tag_id BIGINT, tag_key STRING, tag_value STRING, ignored ARRAY<INT>>>";
+        sql(
+                "CREATE TABLE T_CLIP_TAGS (clip_id STRING, data_revision BIGINT, tags "
+                        + tagsType
+                        + ") WITH ('bucket'='-1', 'global-index.enabled'='true', "
+                        + "'row-tracking.enabled'='true', 'data-evolution.enabled'='true', "
+                        + "'fields.tags.index-options'='{\"fields\":\"tag_id,tag_key,tag_value\"}')");
+        sql(
+                "INSERT INTO T_CLIP_TAGS VALUES "
+                        + "('clip-a', 1, ARRAY[ROW(CAST(10 AS BIGINT), 'scene', 'kitchen', ARRAY[1]), "
+                        + "ROW(CAST(20 AS BIGINT), 'scene', 'office', ARRAY[2])]), "
+                        + "('clip-b', 1, ARRAY[ROW(CAST(20 AS BIGINT), 'room', 'kitchen', ARRAY[3])]), "
+                        + "('clip-b', 2, CAST(NULL AS "
+                        + tagsType
+                        + ")), ('clip-c', 1, ARRAY[CAST(NULL AS "
+                        + "ROW<tag_id BIGINT, tag_key STRING, tag_value STRING, ignored ARRAY<INT>>)])");
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.T_CLIP_TAGS', "
+                        + "index_column => 'tags', index_type => 'multivalue', "
+                        + "options => 'sorted-index.records-per-file=2')");
+
+        FileStoreTable table = paimonTable("T_CLIP_TAGS");
+        RowType children =
+                (RowType) ((ArrayType) table.rowType().getField("tags").type()).getElementType();
+        List<IndexFileMeta> files =
+                table.store().newIndexFileHandler().scanEntries().stream()
+                        .map(IndexManifestEntry::indexFile)
+                        .filter(file -> "multivalue".equals(file.indexType()))
+                        .collect(Collectors.toList());
+        assertThat(files).hasSize(2);
+        assertThat(files.stream().mapToLong(IndexFileMeta::rowCount).sum()).isEqualTo(4);
+        assertThat(files)
+                .allSatisfy(
+                        file ->
+                                assertThat(
+                                                MultiValueIndexFileMeta.deserialize(
+                                                                file.globalIndexMeta().indexMeta())
+                                                        .indexedChildFieldIds())
+                                        .containsExactly(
+                                                children.getField("tag_id").id(),
+                                                children.getField("tag_key").id(),
+                                                children.getField("tag_value").id()));
+        // Building the index must preserve the existing row-filtering semantics.
+        ReadBuilder read =
+                table.newReadBuilder()
+                        .withFilter(
+                                new PredicateBuilder(table.rowType())
+                                        .arrayContains("tags.tag_id", 10L));
+        List<String> clips = new java.util.ArrayList<>();
+        read.newRead()
+                .executeFilter()
+                .createReader(read.newScan().plan())
+                .forEachRemaining(row -> clips.add(row.getString(0).toString()));
+        assertThat(clips).containsExactly("clip-a");
+
+        sql("ALTER TABLE T_CLIP_TAGS RESET ('fields.tags.index-options')");
+        assertThat(sql("SELECT clip_id, data_revision FROM T_CLIP_TAGS WHERE tags IS NULL"))
+                .containsExactly(Row.of("clip-b", 2L));
+    }
+
     @Test
     public void testMultiValueIndex() throws Exception {
         tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
@@ -596,6 +939,38 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
                                                         .scanSnapshotId())
                                         .isEqualTo(updateSnapshotId));
         assertThat(sql("SELECT id FROM T_BITMAP_REFRESH WHERE idx = 1001")).containsOnly(Row.of(1));
+    }
+
+    @Test
+    public void testBTreeBuildRejectsConcurrentOverwrite() throws Exception {
+        tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        sql(
+                "CREATE TABLE T_INDEX_OVERWRITE (idx INT) WITH ("
+                        + "'bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true')");
+        sql("INSERT INTO T_INDEX_OVERWRITE VALUES (1), (2)");
+        FileStoreTable table = paimonTable("T_INDEX_OVERWRITE");
+        StreamExecutionEnvironment env =
+                spy(streamExecutionEnvironmentBuilder().batchMode().parallelism(2).build());
+        doAnswer(
+                        invocation -> {
+                            sql("INSERT OVERWRITE T_INDEX_OVERWRITE VALUES (3)");
+                            return invocation.callRealMethod();
+                        })
+                .when(env)
+                .execute(anyString());
+
+        assertThatThrownBy(
+                        () ->
+                                SortedIndexTopoBuilder.buildIndexAndExecute(
+                                        env,
+                                        table,
+                                        Collections.singletonList(Collections.singletonList("idx")),
+                                        "btree",
+                                        null,
+                                        new Options(table.options())))
+                .hasStackTraceContaining("which modified the same partition");
+        assertThat(indexEntries(table, "btree")).isEmpty();
     }
 
     @Test

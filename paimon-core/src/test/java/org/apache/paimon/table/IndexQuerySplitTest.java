@@ -30,6 +30,7 @@ import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
@@ -73,6 +74,7 @@ import org.apache.paimon.utils.DataEvolutionUtils;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -256,6 +258,24 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
                 .allMatch(DataSplit.class::isInstance);
     }
 
+    @Test
+    public void testPlanningKeepsBlocksInTableGlobalIndexCache() throws Exception {
+        write(100);
+        createIndex("btree", "f1");
+        FileStoreTable table = getTableDefault();
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 8 << 20);
+        table.setGlobalIndexCache(cache);
+
+        Predicate predicate = new PredicateBuilder(table.rowType()).equal(1, str("a50"));
+        ReadBuilder read = table.newReadBuilder().withFilter(predicate);
+        List<Split> splits = read.newScan().plan().splits();
+        assertThat(splits).isNotEmpty().allMatch(IndexedSplit.class::isInstance);
+        // the readers are closed after planning; their blocks stay for the next scan
+        assertThat(cache.metadata().retainedBytes()).isPositive();
+        assertThat(cache.content().retainedBytes()).isPositive();
+        assertThat(read(read, splits)).containsExactly(50);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"btree", "bitmap"})
     public void testResultsAcrossModesAndPredicates(String indexType) throws Exception {
@@ -322,10 +342,54 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
         ReadBuilder read =
                 distributedTable(table).newReadBuilder().withFilter(b.startsWith(1, str("a")));
         List<Split> splits = read.newScan().plan().splits();
-        assertThat(splits).hasSize(2).allMatch(split -> split instanceof IndexQuerySplit);
+        assertThat(splits).hasSize(3).allMatch(split -> split instanceof IndexQuerySplit);
         // The first range still has both files needed for column merging.
         assertThat(((IndexQuerySplit) splits.get(0)).dataSplit().dataFiles()).hasSize(2);
-        assertThat(read(read, splits)).hasSize(200);
+        assertThat(read(read, splits)).hasSize(300);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"full", "detail"})
+    public void testEagerIndexQueryUsesDataSnapshotAfterConcurrentAppend(String mode)
+            throws Exception {
+        write(100);
+        createIndex("btree", "f1");
+        FileStoreTable table =
+                getTableDefault()
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode));
+        SnapshotReader snapshotReader = spy(table.newSnapshotReader());
+        SnapshotManager snapshotManager = spy(snapshotReader.snapshotManager());
+        doReturn(snapshotManager).when(snapshotReader).snapshotManager();
+        AtomicBoolean appended = new AtomicBoolean();
+        doAnswer(
+                        invocation -> {
+                            // Commit when the data scan selects its snapshot. The old eager path
+                            // has already evaluated the index by this point.
+                            if (appended.compareAndSet(false, true)) {
+                                appendRows(100, 200);
+                            }
+                            return invocation.callRealMethod();
+                        })
+                .when(snapshotManager)
+                .latestSnapshot();
+
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        Predicate predicate = predicates.in(1, Arrays.asList(str("a50"), str("a150")));
+        List<Split> splits =
+                table.newScan(ignored -> snapshotReader).withFilter(predicate).plan().splits();
+        long snapshotId = table.latestSnapshot().get().id();
+        assertThat(splits)
+                .isNotEmpty()
+                .allSatisfy(
+                        split -> {
+                            assertThat(split).isInstanceOf(IndexedSplit.class);
+                            assertThat(((IndexedSplit) split).dataSplit().snapshotId())
+                                    .isEqualTo(snapshotId);
+                        });
+        ReadBuilder read = table.newReadBuilder().withFilter(predicate);
+        assertThat(read(read, splits)).containsExactlyInAnyOrder(50, 150);
     }
 
     @ParameterizedTest
@@ -932,8 +996,8 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
             indexes.add(
                     new IndexFileMeta(
                             "fm",
-                            entry.fileName(),
-                            io.fileSize(entry.fileName()),
+                            new Path(entry.filePath()).getName(),
+                            io.fileSize(entry.filePath()),
                             entry.rowCount(),
                             new GlobalIndexMeta(
                                     100,
@@ -1063,8 +1127,8 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
             indexes.add(
                     new IndexFileMeta(
                             "fm",
-                            entry.fileName(),
-                            io.fileSize(entry.fileName()),
+                            new Path(entry.filePath()).getName(),
+                            io.fileSize(entry.filePath()),
                             entry.rowCount(),
                             new GlobalIndexMeta(
                                     0, 99, table.rowType().getField("f1").id(), null, entry.meta()),

@@ -18,6 +18,7 @@
 
 package org.apache.paimon;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
 import org.apache.paimon.deletionvectors.append.AppendDeleteFileMaintainer;
@@ -83,7 +84,7 @@ public class TestAppendFileStore extends AppendOnlyFileStore {
                 partitionType,
                 bucketType,
                 rowType,
-                tableName,
+                Identifier.create(Identifier.UNKNOWN_DATABASE, tableName),
                 CatalogEnvironment.empty());
 
         this.fileIO = fileIO;
@@ -203,7 +204,13 @@ public class TestAppendFileStore extends AppendOnlyFileStore {
 
     public static TestAppendFileStore createAppendStore(
             java.nio.file.Path tempDir, Map<String, String> options) throws Exception {
-        String root = TraceableFileIO.SCHEME + "://" + tempDir.toString();
+        return createAppendStore(tempDir, options, TraceableFileIO.SCHEME);
+    }
+
+    public static TestAppendFileStore createAppendStore(
+            java.nio.file.Path tempDir, Map<String, String> options, String scheme)
+            throws Exception {
+        String root = scheme + "://" + tempDir.toString();
         Path path = new Path(tempDir.toUri());
         FileIO fileIO = FileIOFinder.find(new Path(root));
         SchemaManager schemaManage = new FileSystemSchemaManager(new LocalFileIO(), path);

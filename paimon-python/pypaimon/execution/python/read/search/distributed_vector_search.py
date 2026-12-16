@@ -17,15 +17,16 @@
 
 """Python search tasks and global result coordination for distributed executors."""
 
-from collections import Counter
 import math
+from collections import Counter
+from itertools import chain
 
 from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.python.read.search.vector_search_read import (
-    BatchVectorSearchReadImpl, DataEvolutionVectorRead,
-    _filtered_raw_row_ranges, _offer_score, _scored_result, _split_search_splits,
+    AbstractVectorSearchReadImpl, BatchVectorSearchReadImpl, DataEvolutionVectorRead,
+    _filtered_raw_row_ranges, _offer_score, _scored_result, _split_search_splits, _top_vector_scores,
 )
 from pypaimon.execution.python.read.search import global_index_live_row_filter
 from pypaimon.execution.python.read.search.distributed_search import closing_task_results
@@ -46,6 +47,9 @@ class DistributedVectorSearchRead(DataEvolutionVectorRead):
     def _prepare_search_splits(self, splits, snapshot):
         # Scalar evaluation and candidate verification belong to the workers.
         return _split_search_splits(splits)
+
+    def _load_raw_search_metrics(self, splits):
+        _load_distributed_index_metrics(self, splits)
 
     def _search_index_splits(self, splits, query, search_limit, snapshot, batch=False):
         if not splits:
@@ -77,15 +81,12 @@ class DistributedVectorSearchRead(DataEvolutionVectorRead):
         table_read, splits = self._plan_raw_read(ranges, include_filter, snapshot)
         context = (table_read, self._vector_column, query_vector,
                    self._limit, self._search_metric(index_type))
-        heap = []
         # Keep each planned data split intact: its files may be vertical column
         # groups that must be read together to reconstruct a logical row.
         work = [SearchTask(_search_raw_split, context, split) for split in splits]
         with closing_task_results(self._executor.map(work)) as tasks:
-            for _, scores in tasks:
-                for row_id, score in scores.items():
-                    _offer_score(heap, self._limit, row_id, score)
-        return _scored_result(heap)
+            rows = chain.from_iterable(scores.items() for _, scores in tasks)
+            return _top_vector_scores(rows, self._limit)
 
 
 class DistributedBatchVectorSearchRead(BatchVectorSearchReadImpl):
@@ -98,6 +99,9 @@ class DistributedBatchVectorSearchRead(BatchVectorSearchReadImpl):
     def _prepare_search_splits(self, splits, snapshot):
         # Scalar evaluation and candidate verification belong to the workers.
         return _split_search_splits(splits)
+
+    def _load_raw_search_metrics(self, splits):
+        _load_distributed_index_metrics(self, splits)
 
     def _search_index_splits(self, splits, query, search_limit, snapshot, batch=False):
         if not splits:
@@ -152,6 +156,22 @@ class DistributedBatchVectorSearchRead(BatchVectorSearchReadImpl):
         return [_scored_result(heap) for heap in heaps]
 
 
+def _load_distributed_index_metrics(reader, splits):
+    context = (reader._table, reader._limit, reader._vector_column, reader._options)
+    work = [SearchTask(_read_index_metric, context, split) for split in splits]
+    with closing_task_results(reader._executor.map(work, ordered=True)) as tasks:
+        for _, metric in tasks:
+            if metric is not None:
+                reader._set_index_metric(metric)
+
+
+def _read_index_metric(context, split):
+    table, limit, column, options = context
+    reader = AbstractVectorSearchReadImpl(table, limit, column, options=options)
+    reader._load_index_metric(split)
+    return reader._index_metric
+
+
 def _search_index_split(context, split, scalar_filter=None):
     table, column, query, limit, options, filter_, partition_filter, snapshot = context
     # Explicit shard indexes are evaluated below. Candidate verification must
@@ -160,12 +180,13 @@ def _search_index_split(context, split, scalar_filter=None):
     reader = DataEvolutionVectorRead(
         table, limit, column, query, filter_, partition_filter, options)
     include = _worker_pre_filter(reader, split, snapshot, scalar_filter)
+    if include is not None and include.is_empty():
+        return None, {}
     result = reader._eval(
         split.row_range_start, split.row_range_end,
         split.vector_index_files, query, limit, include).result()
     # The reader closes its native resources before returning a completed result.
-    # Return metric even for zero hits, so inconsistent indexes cannot be hidden
-    # by a scalar filter and raw fallback uses the persisted index metric.
+    # Return the metric even for zero hits to validate searched shards and score raw rows.
     return reader._index_metric, _scores(result)
 
 
@@ -240,6 +261,8 @@ def _search_batch_index_split(context, split, scalar_filter=None):
     scorer = BatchVectorSearchReadImpl(
         table, limit, column, queries, filter_, partition_filter, options)
     include = _worker_pre_filter(scorer, split, snapshot, scalar_filter)
+    if include is not None and include.is_empty():
+        return None, [{} for _ in queries]
     reader, offset_reader = scorer._open_offset_reader(
         split.vector_index_files, split.row_range_start, split.row_range_end)
     try:
@@ -261,17 +284,19 @@ def _search_batch_raw_split(context, split):
 
     table_read, column, queries, limit, metric = context
     scorer = BatchVectorSearchReadImpl(table_read.table, limit, column, queries)
+    prepared = [scorer._scoring_query(q, metric) for q in queries]
     reader, batches = table_read._new_arrow_batch_reader([split])
     with _ClosableArrowBatchReader(reader, batches) as batch_reader:
-        return [_batch_scores(result) for result in scorer._score_raw_batch_queries(batch_reader, metric)]
+        return [_batch_scores(result) for result in scorer._score_raw_batch_queries(batch_reader, prepared)]
 
 
 def _search_batch_refine_split(context, split):
     table_read, column, queries, limit, metric, queries_by_row = context
     scorer = BatchVectorSearchReadImpl(table_read.table, limit, column, queries)
+    prepared = [scorer._scoring_query(q, metric) for q in queries]
     # Read the candidate union once, scoring each row only for its own queries.
     return [_batch_scores(result) for result in scorer._score_refine_splits(
-        table_read, [split], queries_by_row, queries, metric)]
+        table_read, [split], queries_by_row, prepared)]
 
 
 def _batch_scores(result):

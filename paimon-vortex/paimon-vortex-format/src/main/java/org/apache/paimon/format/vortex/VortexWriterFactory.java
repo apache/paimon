@@ -26,21 +26,39 @@ import org.apache.paimon.format.SupportsDirectWrite;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
-import org.apache.paimon.utils.Pair;
+
+import dev.vortex.api.Session;
 
 import java.io.IOException;
-import java.util.Map;
 import java.util.function.Supplier;
 
-import static org.apache.paimon.format.vortex.VortexUtils.toVortexSpecifiedForWriter;
-
-/** A factory to create Vortex {@link FormatWriter}. */
+/**
+ * A factory to create Vortex {@link FormatWriter}.
+ *
+ * <p>A direct write lets local and OSS files use a native storage client. A write to a stream goes
+ * through the stream, which its caller closes.
+ */
 public class VortexWriterFactory implements FormatWriterFactory, SupportsDirectWrite {
 
     private final Supplier<ArrowFormatCWriter> cWriterSupplier;
+    private final int workerThreads;
+    private final String edition;
+    private final boolean compact;
 
-    public VortexWriterFactory(Supplier<ArrowFormatCWriter> cWriterSupplier) {
+    public VortexWriterFactory(
+            Supplier<ArrowFormatCWriter> cWriterSupplier, int workerThreads, String edition) {
+        this(cWriterSupplier, workerThreads, edition, false);
+    }
+
+    public VortexWriterFactory(
+            Supplier<ArrowFormatCWriter> cWriterSupplier,
+            int workerThreads,
+            String edition,
+            boolean compact) {
         this.cWriterSupplier = cWriterSupplier;
+        this.workerThreads = workerThreads;
+        this.edition = edition;
+        this.compact = compact;
     }
 
     @VisibleForTesting
@@ -49,16 +67,19 @@ public class VortexWriterFactory implements FormatWriterFactory, SupportsDirectW
     }
 
     @Override
-    public FormatWriter create(PositionOutputStream positionOutputStream, String compression) {
-        throw new UnsupportedOperationException(
-                "VortexWriterFactory does not support PositionOutputStream, "
-                        + "please use create(FileIO fileIO, Path path, String compression) instead.");
+    public FormatWriter create(PositionOutputStream positionOutputStream, String compression)
+            throws IOException {
+        VortexSessions.ensureWorkerThreads(workerThreads);
+        Session session = VortexSessions.forWriting(edition);
+        return new VortexRecordsWriter(
+                cWriterSupplier, VortexOutput.of(positionOutputStream), session, compact);
     }
 
     @Override
     public FormatWriter create(FileIO fileIO, Path path, String compression) throws IOException {
-        Pair<Path, Map<String, String>> vortexSpecified = toVortexSpecifiedForWriter(fileIO, path);
+        VortexSessions.ensureWorkerThreads(workerThreads);
+        Session session = VortexSessions.forWriting(edition);
         return new VortexRecordsWriter(
-                cWriterSupplier, vortexSpecified.getLeft(), vortexSpecified.getRight());
+                cWriterSupplier, VortexOutput.of(fileIO, path), session, compact);
     }
 }

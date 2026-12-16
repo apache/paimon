@@ -63,6 +63,7 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.hive.common.FileUtils;
 import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.TableType;
@@ -334,7 +335,15 @@ public class HiveCatalog extends AbstractCatalog {
                                             client.tableExists(
                                                     identifier.getDatabaseName(),
                                                     identifier.getTableName()));
-            return inHms || super.tableExists(identifier);
+            if (inHms) {
+                return true;
+            }
+            // The table location is derived from the database location, which cannot be
+            // resolved when the database does not exist.
+            if (!databaseExists(identifier.getDatabaseName())) {
+                return false;
+            }
+            return super.tableExists(identifier);
         } catch (TException e) {
             throw new RuntimeException(
                     "Cannot determine if table " + identifier.getFullName() + " exists.", e);
@@ -342,6 +351,15 @@ public class HiveCatalog extends AbstractCatalog {
             Thread.currentThread().interrupt();
             throw new RuntimeException(
                     "Interrupted in call to tableExists " + identifier.getFullName(), e);
+        }
+    }
+
+    private boolean databaseExists(String databaseName) {
+        try {
+            getDatabase(databaseName);
+            return true;
+        } catch (DatabaseNotExistException e) {
+            return false;
         }
     }
 
@@ -597,52 +615,59 @@ public class HiveCatalog extends AbstractCatalog {
         TableSchema tableSchema = this.loadTableSchema(identifier);
         if (!tableSchema.partitionKeys().isEmpty()
                 && new CoreOptions(tableSchema.options()).partitionedTableInMetastore()) {
-            for (PartitionStatistics partition : partitions) {
-                Map<String, String> spec = partition.spec();
-                List<String> partitionValues =
-                        tableSchema.partitionKeys().stream()
-                                .map(spec::get)
-                                .collect(Collectors.toList());
-
-                Map<String, String> statistic = new HashMap<>();
-                statistic.put(NUM_FILES_PROP, String.valueOf(partition.fileCount()));
-                statistic.put(TOTAL_SIZE_PROP, String.valueOf(partition.fileSizeInBytes()));
-                statistic.put(NUM_ROWS_PROP, String.valueOf(partition.recordCount()));
-
-                String modifyTimeSeconds = String.valueOf(partition.lastFileCreationTime() / 1000);
-                statistic.put(LAST_UPDATE_TIME_PROP, modifyTimeSeconds);
-
-                statistic.put(TOTAL_BUCKETS, String.valueOf(partition.totalBuckets()));
-
-                // just for being compatible with hive metastore
-                statistic.put(HIVE_LAST_UPDATE_TIME_PROP, modifyTimeSeconds);
-
+            for (List<PartitionStatistics> batch :
+                    Lists.partition(partitions, getBatchGetTableSize())) {
                 try {
-                    Partition hivePartition =
-                            clients()
-                                    .run(
-                                            client ->
-                                                    client.getPartition(
-                                                            identifier.getDatabaseName(),
-                                                            identifier.getTableName(),
-                                                            partitionValues));
-                    hivePartition.setValues(partitionValues);
-                    hivePartition.setLastAccessTime(
-                            (int) (partition.lastFileCreationTime() / 1000));
-                    hivePartition.getParameters().putAll(statistic);
                     clients()
                             .execute(
                                     client ->
-                                            client.alter_partition(
-                                                    identifier.getDatabaseName(),
-                                                    identifier.getTableName(),
-                                                    hivePartition));
-                } catch (NoSuchObjectException e) {
-                    // do nothing if the partition not exists
+                                            alterPartitionStatistics(
+                                                    client,
+                                                    identifier,
+                                                    tableSchema.partitionKeys(),
+                                                    batch));
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
             }
+        }
+    }
+
+    private static void alterPartitionStatistics(
+            IMetaStoreClient client,
+            Identifier identifier,
+            List<String> keys,
+            List<PartitionStatistics> batch)
+            throws TException {
+        String database = identifier.getDatabaseName();
+        String table = identifier.getTableName();
+        Map<List<String>, PartitionStatistics> byValues = new LinkedHashMap<>();
+        for (PartitionStatistics statistics : batch) {
+            List<String> values =
+                    keys.stream().map(statistics.spec()::get).collect(Collectors.toList());
+            byValues.put(values, statistics);
+        }
+        List<String> names =
+                byValues.keySet().stream()
+                        .map(values -> FileUtils.makePartName(keys, values))
+                        .collect(Collectors.toList());
+
+        // HMS may omit missing partitions and return the others in any order.
+        List<Partition> existing = client.getPartitionsByNames(database, table, names);
+        for (Partition partition : existing) {
+            PartitionStatistics statistics = byValues.get(partition.getValues());
+            long seconds = statistics.lastFileCreationTime() / 1000;
+            partition.setLastAccessTime((int) seconds);
+            Map<String, String> parameters = partition.getParameters();
+            parameters.put(NUM_FILES_PROP, String.valueOf(statistics.fileCount()));
+            parameters.put(TOTAL_SIZE_PROP, String.valueOf(statistics.fileSizeInBytes()));
+            parameters.put(NUM_ROWS_PROP, String.valueOf(statistics.recordCount()));
+            parameters.put(LAST_UPDATE_TIME_PROP, String.valueOf(seconds));
+            parameters.put(TOTAL_BUCKETS, String.valueOf(statistics.totalBuckets()));
+            parameters.put(HIVE_LAST_UPDATE_TIME_PROP, String.valueOf(seconds));
+        }
+        if (!existing.isEmpty()) {
+            client.alter_partitions(database, table, existing);
         }
     }
 
@@ -1483,11 +1508,17 @@ public class HiveCatalog extends AbstractCatalog {
             throw new UnsupportedOperationException("Only data table support alter table.");
         }
 
-        SchemaManager schemaManager = schemaManager(identifier, getTableLocation(identifier));
+        boolean isMainBranch = DEFAULT_MAIN_BRANCH.equals(identifier.getBranchNameOrDefault());
+        FileSystemSchemaManager schemaManager =
+                schemaManager(identifier, getTableLocation(identifier));
         TableSchema schema;
         try {
             // first commit changes to underlying files
-            schema = runWithLock(identifier, () -> schemaManager.commitChanges(changes));
+            // Main-branch ALTERs need separate versions: a failed HMS update may delete this
+            // call's version after a concurrent ALTER has already completed successfully.
+            schema =
+                    runWithLock(
+                            identifier, () -> schemaManager.commitChanges(changes, !isMainBranch));
         } catch (TableNotExistException
                 | ColumnAlreadyExistException
                 | ColumnNotExistException
@@ -1498,7 +1529,7 @@ public class HiveCatalog extends AbstractCatalog {
         }
 
         // currently only changes to main branch affects metastore
-        if (!DEFAULT_MAIN_BRANCH.equals(identifier.getBranchNameOrDefault())) {
+        if (!isMainBranch) {
             return;
         }
 
@@ -1997,7 +2028,7 @@ public class HiveCatalog extends AbstractCatalog {
                 dataField.description());
     }
 
-    private SchemaManager schemaManager(Identifier identifier, Path location) {
+    private FileSystemSchemaManager schemaManager(Identifier identifier, Path location) {
         return new FileSystemSchemaManager(
                 fileIO(location), location, identifier.getBranchNameOrDefault());
     }

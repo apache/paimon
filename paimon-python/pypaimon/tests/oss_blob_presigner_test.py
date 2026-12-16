@@ -26,6 +26,7 @@ from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
 from pypaimon.filesystem.caching_file_io import CachingFileIO
+from pypaimon.filesystem import oss_blob_presigner
 from pypaimon.filesystem.oss_blob_presigner import create_presigned_url
 from pypaimon.filesystem.oss_file_io import OssFileIO
 from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
@@ -316,6 +317,39 @@ def test_legacy_oss_uri_strips_bucket_from_source_and_target_keys():
         "upload-id",
         1,
     )
+
+
+def test_copy_with_prefix_reserves_first_part_and_checks_source_etag(monkeypatch):
+    bucket = _bucket()
+    bucket.init_multipart_upload.return_value.upload_id = "upload"
+    bucket.upload_part.return_value.etag = "prefix"
+    bucket.upload_part_copy.side_effect = [SimpleNamespace(etag="a"), SimpleNamespace(etag="b")]
+    monkeypatch.setattr(oss_blob_presigner, "_BLOB_COPY_MIN_PART_SIZE", 1)
+    monkeypatch.setattr(oss_blob_presigner, "_MAX_MULTIPART_UPLOAD_PARTS", 3)
+    prefix = b"x" * (128 * 1024)
+    oss_blob_presigner._materialize(
+        bucket, "source", "target", _descriptor(offset=10, length=19), {},
+        prefix=prefix, source_bucket="source-bucket", source_etag='"v1"')
+
+    bucket.upload_part.assert_called_once_with("target", "upload", 1, prefix)
+    headers = {"x-oss-copy-source-if-match": '"v1"'}
+    assert bucket.upload_part_copy.call_args_list == [
+        mock.call("source-bucket", "source", (10, 19), "target", "upload", 2, headers=headers),
+        mock.call("source-bucket", "source", (20, 28), "target", "upload", 3, headers=headers),
+    ]
+    parts = bucket.complete_multipart_upload.call_args[0][2]
+    assert [(p.part_number, p.etag) for p in parts] == [(1, "prefix"), (2, "a"), (3, "b")]
+
+
+@pytest.mark.parametrize("failed_step", ["upload_part", "upload_part_copy", "complete_multipart_upload"])
+def test_prefixed_upload_aborts_on_failure(failed_step):
+    bucket = _bucket()
+    bucket.init_multipart_upload.return_value.upload_id = "upload"
+    getattr(bucket, failed_step).side_effect = OSError(failed_step)
+    with pytest.raises(OSError, match=failed_step):
+        oss_blob_presigner._materialize(
+            bucket, "source", "target", _descriptor(), {}, prefix=b"x" * (128 * 1024))
+    bucket.abort_multipart_upload.assert_called_once_with("target", "upload")
 
 
 def test_zero_length_descriptor_uses_put_object():

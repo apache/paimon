@@ -52,6 +52,38 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "If true, map Paimon TIMESTAMP to Spark TIMESTAMP instead of TIMESTAMP_NTZ.");
 
+    public static final ConfigOption<Boolean> OPTIMIZE_IN_SUBQUERY_ENABLED =
+            key("join.in-subquery.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to use a semi join inside a positive IN subquery that projects only the "
+                                    + "left key of an inner join on append tables.");
+
+    public static final ConfigOption<Boolean> DEDUPLICATE_SEMI_JOIN_KEYS_ENABLED =
+            key("join.deduplicate-semi-keys.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to group repeated build keys before a null-safe semi join over append "
+                                    + "tables.");
+
+    public static final ConfigOption<Boolean> PRUNE_EMPTY_JOINS_ENABLED =
+            key("join.prune-empty.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to prune an inner join when planning a filtered append scan proves that it "
+                                    + "has no input splits. This can require extra metadata reads.");
+
+    public static final ConfigOption<Boolean> FILTER_RANK_CANDIDATES_ENABLED =
+            key("rank.filter-candidates.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to discard rows that cannot qualify for a bounded rank before shuffling an "
+                                    + "append table. Spark still computes the final rank.");
+
     public static final ConfigOption<Integer> VECTOR_SEARCH_LATERAL_JOIN_PARALLELISM =
             key("vector-search.lateral-join.parallelism")
                     .intType()
@@ -88,12 +120,24 @@ public class SparkConnectorOptions {
                                     + "If true, also allow lossy type changes between compatible types "
                                     + "(e.g. BIGINT -> INT, STRING -> DATE).");
 
+    public static final ConfigOption<Integer> SINK_PARALLELISM =
+            key("sink.parallelism")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Defines a custom parallelism for the sink. "
+                                    + "By default, if this option is not defined, the planner will derive the parallelism "
+                                    + "for each statement individually by also considering the global configuration.");
+
     public static final ConfigOption<Boolean> USE_V2_WRITE =
             key("write.use-v2-write")
                     .booleanType()
-                    .defaultValue(false)
+                    .defaultValue(true)
                     .withDescription(
-                            "If true, v2 write will be used. Currently, only HASH_FIXED and BUCKET_UNAWARE bucket modes are supported. Will fall back to v1 write for other bucket modes. Currently, Spark V2 write does not support TableCapability.STREAMING_WRITE.");
+                            "If true, use DataSource V2 for batch writes. "
+                                    + "Path-based writes without a catalog and unsupported table configurations fall back to V1. "
+                                    + "Supports table, session and DataSource write options with the standard option precedence. "
+                                    + "Set to false to use V1 batch writes. Streaming writes use V1.");
 
     public static final ConfigOption<Boolean> HIVE_STYLE_DYNAMIC_PARTITION_ENABLED =
             key("write.hive-style-dynamic-partition.enabled")

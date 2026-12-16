@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import re
+from collections import Counter
 from typing import List, Optional
 
 from pypaimon.catalog.catalog_exception import (ColumnAlreadyExistException,
@@ -23,24 +25,35 @@ from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import CoreOptions, Options
+from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.schema.column_directive_utils import (
     apply_add_column_directive, apply_directives,
     remove_dropped_directive_options)
 from pypaimon.schema.data_type_casts import can_execute_cast, supports_cast
-from pypaimon.schema.data_types import (ArrayType, AtomicInteger, DataField,
+from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
                                         DataType, MapType, MultisetType, RowType,
+                                        VectorType,
                                         is_array_blob_type, is_blob_file_field,
                                         is_blob_file_type, is_blob_type,
                                         is_map_blob_type, reassign_field_id)
 from pypaimon.schema.schema import Schema
+from pypaimon.schema.default_value import validate_default_value
 from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
                                            RenameColumn, SchemaChange,
                                            SetOption, UpdateColumnComment,
+                                           UpdateColumnDefaultValue,
                                            UpdateColumnNullability,
                                            UpdateColumnPosition,
                                            UpdateColumnType, UpdateComment)
 from pypaimon.schema.table_schema import TableSchema
+from pypaimon.table.special_fields import SpecialFields
+
+
+# Python strips these control characters at field boundaries; the native reader keeps them.
+_PYTHON_ONLY_SEQUENCE_PADDING = re.compile(r"^\s*[\x1c-\x1f]|[\x1c-\x1f]\s*$")
+# Java's String.trim() removes characters up to U+0020.
+_JAVA_TRIM_CHARACTERS = "".join(chr(codepoint) for codepoint in range(0x21))
 
 
 def _find_field_index(fields: List[DataField], field_name: str) -> Optional[int]:
@@ -173,6 +186,18 @@ def _get_rename_mappings(changes: List[SchemaChange]) -> dict:
         if isinstance(change, RenameColumn) and len(change.field_names) == 1:
             rename_mappings[change.field_names[0]] = change.new_name
     return rename_mappings
+
+
+def _handle_update_column_default_value(
+    change: UpdateColumnDefaultValue, new_fields: List[DataField]
+):
+    def update_func(field: DataField, depth: int) -> DataField:
+        validate_default_value(field.type, change.new_default_value)
+        return DataField(
+            field.id, field.name, field.type, field.description,
+            change.new_default_value
+        )
+    _update_nested_column(new_fields, change.field_names, update_func)
 
 
 def _handle_update_column_comment(
@@ -388,8 +413,9 @@ def _check_alter_table_option(options: dict, key: str, old_value: Optional[str],
                     "this may result in data duplication. If you are confident, you can set table option "
                     "'deletion-vectors.modifiable' = 'true' to allow deletion vectors modification.")
 
-    if key in ("ignore-delete", "ignore-update-before"):
-        # The writers read ignore-update-before as the literal "true" only.
+    if key in ("ignore-delete", "ignore-update-before", "partial-update.remove-record-on-delete"):
+        # The writers read ignore-update-before and partial-update.remove-record-on-delete as the
+        # literal "true" only, like Java Boolean.parseBoolean.
         parse = _option_bool if key == "ignore-delete" else (lambda v: str(v).lower() == "true")
         old_ignore = parse(raw_old)
         new_ignore = parse(raw_new)
@@ -408,7 +434,7 @@ def _check_reset_table_option(options: dict, key: str):
         raise NotImplementedError(f"Cannot reset {key}.")
 
     if key in ("deletion-vectors.enabled", "data-evolution.nested-field.enabled",
-               "ignore-delete", "ignore-update-before"):
+               "ignore-delete", "ignore-update-before", "partial-update.remove-record-on-delete"):
         _check_alter_table_option(options, key, options.get(key), "false")
 
     if key == "clustering.columns" and "pk-clustering-override" in options:
@@ -627,6 +653,38 @@ def _validate_sequence_group_ordering_fields(
                 )
 
 
+def _validate_partial_update_delete_options(options: dict, primary_keys: List[str]):
+    """Mirror the delete checks in Java PartialUpdateMergeFunction.Factory, which Java runs on
+    every schema change through SchemaValidation#validateMergeFunction."""
+    from pypaimon.common.options.core_options import MergeEngine
+
+    core_options = CoreOptions(Options(options))
+    if not primary_keys or core_options.merge_engine() != MergeEngine.PARTIAL_UPDATE:
+        return
+
+    ignore_delete = core_options.ignore_delete()
+    remove_record_on_delete = _option_bool(options.get("partial-update.remove-record-on-delete"))
+    remove_record_on_sequence_group = options.get("partial-update.remove-record-on-sequence-group")
+    sequence_fields = set()
+    for option_key in options:
+        if (option_key.startswith("fields.") and option_key.endswith(".sequence-group")
+                and len(option_key) > len("fields..sequence-group")):
+            sequence_fields.update(option_key[len("fields."): -len(".sequence-group")].split(","))
+
+    conflict = "{} and {} have conflicting behavior so should not be enabled at the same time."
+    if remove_record_on_delete and ignore_delete:
+        raise ValueError(conflict.format("ignore-delete", "partial-update.remove-record-on-delete"))
+    if remove_record_on_sequence_group is not None and ignore_delete:
+        raise ValueError(conflict.format("ignore-delete", "partial-update.remove-record-on-sequence-group"))
+    if remove_record_on_delete and sequence_fields:
+        raise ValueError(conflict.format("sequence-group", "partial-update.remove-record-on-delete"))
+    if remove_record_on_sequence_group is not None and not sequence_fields.issuperset(
+            _option_text(remove_record_on_sequence_group).split(",")):
+        raise ValueError(
+            f"field '{_option_text(remove_record_on_sequence_group)}' defined in "
+            "'partial-update.remove-record-on-sequence-group' option must be part of sequence groups")
+
+
 def _validate_primary_key_blob_fields(
     fields: List[DataField],
     options: dict,
@@ -747,7 +805,51 @@ def _validate_primary_key_blob_fields(
         )
 
 
-def _validate_options(options: dict):
+def _duplicates(names: List[str]) -> List[str]:
+    return sorted(name for name, count in Counter(names).items() if count > 1)
+
+
+def _validate_columns_and_keys(schema: Schema):
+    """Java's Schema checks that column names are unique and that partition
+    and primary keys do not repeat and are columns. A key that is not a column
+    is persisted otherwise, and the table can then no longer be loaded."""
+    names = [field.name for field in schema.fields]
+    if _duplicates(names):
+        raise ValueError(
+            f"Table column {names} must not contain duplicate fields. "
+            f"Found: {_duplicates(names)}")
+    for constraint, included, keys in (
+            ("Partition key", "partition fields", schema.partition_keys),
+            ("Primary key", "primary key constraint", schema.primary_keys)):
+        if _duplicates(keys):
+            raise ValueError(
+                f"{constraint} constraint {keys} must not contain duplicate "
+                f"columns. Found: {_duplicates(keys)}")
+        if not set(keys) <= set(names):
+            raise ValueError(
+                f"Table column {names} should include all {included} {keys}")
+
+
+def _validate_sequence_field_option(value: Optional[str]) -> None:
+    if value == "":
+        raise ValueError(
+            f"Option '{CoreOptions.SEQUENCE_FIELD.key()}' must not be empty. "
+            "Omit or remove it to use the default record ordering."
+        )
+
+
+def _validate_options(options: dict, previous_options: Optional[dict] = None):
+    from pypaimon.common.options.core_options import MergeEngine
+
+    key = CoreOptions.MERGE_ENGINE.key()
+    # Older schemas may contain an enum member name. Allow unrelated schema changes on those tables.
+    previous_engine = (previous_options or {}).get(key, CoreOptions.MERGE_ENGINE.default_value())
+    if key in options and options[key] != previous_engine:
+        value = options[key]
+        valid_values = [engine.value for engine in MergeEngine]
+        if not isinstance(value, str) or value.lower() not in valid_values:
+            raise ValueError(f"Invalid value {value!r} for '{key}'. Expected one of {', '.join(valid_values)}.")
+
     core_options = CoreOptions(Options(options))
     target_file_row_num = core_options.target_file_row_num()
     max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
@@ -760,6 +862,26 @@ def _validate_options(options: dict):
             f"{CoreOptions.TARGET_FILE_ROW_NUM.key()} "
             f"should be at most {max_value}"
         )
+
+
+def _validate_sequence_group_sort_order(schema: TableSchema):
+    from pypaimon.common.options.core_options import MergeEngine, SortOrder
+
+    prefix = CoreOptions.FIELDS_PREFIX + "."
+    suffix = ".sequence-group.sort-order"
+    options = CoreOptions.from_dict(schema.options)
+    for key, value in schema.options.items():
+        if not (key.startswith(prefix) and key.endswith(suffix)):
+            continue
+        if not schema.primary_keys or options.merge_engine() != MergeEngine.PARTIAL_UPDATE:
+            raise ValueError(f"Option '{key}' requires a primary-key table with the partial-update merge engine.")
+        if not key[len(prefix):-len(suffix)]:
+            raise ValueError(f"Missing ordering field in option '{key}'.")
+        group = key[:-len(".sort-order")]
+        if group not in schema.options:
+            raise ValueError(f"Cannot set '{key}' without defining corresponding sequence group '{group}'.")
+        if not isinstance(value, str) or value.lower() not in (SortOrder.ASCENDING, SortOrder.DESCENDING):
+            raise ValueError(f"Invalid value '{value}' for '{key}': expected ascending or descending.")
 
 
 def _validate_row_tracking(options: dict, primary_keys: List[str]):
@@ -896,6 +1018,55 @@ def _handle_add_column(
     _modify_nested_column(new_fields, change.field_names, update_last)
 
 
+def _external_atomic_type_key(type_name: str):
+    """Canonical SQL aliases and parameters, following Java DataTypeJsonParser.
+
+    Keep aliases and defaults aligned with parseTypeByKeyword() and the type parsers in
+    paimon-api/src/main/java/org/apache/paimon/types/DataTypeJsonParser.java.
+    """
+    name = ' '.join(type_name.upper().split())
+    ltz = re.fullmatch(r'TIMESTAMP(?:\s*\(\s*(\d+)\s*\)\s*| )WITH LOCAL TIME ZONE', name)
+    if ltz:
+        name = 'TIMESTAMP_LTZ' + ('({})'.format(ltz.group(1)) if ltz.group(1) else '')
+    without_zone = re.fullmatch(r'(TIME(?:STAMP)?)(?:\s*\(\s*(\d+)\s*\)\s*| )WITHOUT TIME ZONE', name)
+    if without_zone:
+        name = without_zone.group(1) + ('({})'.format(without_zone.group(2)) if without_zone.group(2) else '')
+
+    parsed = re.fullmatch(r'([A-Z_]+(?: [A-Z_]+)*)(?:\s*\(\s*(\d+(?:\s*,\s*\d+)*)\s*\))?', name)
+    if parsed is None:
+        return name
+    root = {'INTEGER': 'INT', 'NUMERIC': 'DECIMAL', 'DEC': 'DECIMAL',
+            'DOUBLE PRECISION': 'DOUBLE'}.get(parsed.group(1), parsed.group(1))
+    parameters = tuple(int(value) for value in parsed.group(2).split(',')) if parsed.group(2) else ()
+    if not parameters and root in ('STRING', 'BYTES'):
+        return ('VARCHAR' if root == 'STRING' else 'VARBINARY'), (2147483647,)
+    if not parameters:
+        parameters = {'DECIMAL': (10, 0), 'TIME': (0,), 'TIMESTAMP': (6,), 'TIMESTAMP_LTZ': (6,),
+                      'CHAR': (1,), 'VARCHAR': (1,), 'BINARY': (1,), 'VARBINARY': (1,)}.get(root, ())
+    elif root == 'DECIMAL' and len(parameters) == 1:
+        parameters += (0,)
+    return root, parameters
+
+
+def _external_schema_type_key(data_type: DataType):
+    """Compare logical types and field metadata without depending on field IDs."""
+    if data_type is None:
+        return None
+    prefix = (type(data_type), data_type.nullable)
+    if isinstance(data_type, AtomicType):
+        return prefix + (_external_atomic_type_key(data_type.type),)
+    if isinstance(data_type, RowType):
+        return prefix + (tuple((field.name, _external_schema_type_key(field.type),
+                                field.description, field.default_value) for field in data_type.fields),)
+    if isinstance(data_type, (ArrayType, MultisetType)):
+        return prefix + (_external_schema_type_key(data_type.element),)
+    if isinstance(data_type, VectorType):
+        return prefix + (_external_schema_type_key(data_type.element), data_type.length)
+    if isinstance(data_type, MapType):
+        return prefix + (_external_schema_type_key(data_type.key), _external_schema_type_key(data_type.value))
+    return prefix + (data_type,)
+
+
 class SchemaManager:
 
     def __init__(self, file_io: FileIO, table_path: str, branch: str = DEFAULT_MAIN_BRANCH):
@@ -942,6 +1113,22 @@ class SchemaManager:
                 schemas.append(schema)
         return schemas
 
+    @staticmethod
+    def check_schema_for_external_table(existing: Schema, schema: Schema) -> None:
+        if schema.fields and (
+                _external_schema_type_key(RowType(True, schema.fields))
+                != _external_schema_type_key(RowType(True, existing.fields))):
+            raise ValueError("External table fields do not match the existing schema.")
+        for key in ('partition_keys', 'primary_keys'):
+            provided = getattr(schema, key)
+            if provided and provided != getattr(existing, key):
+                raise ValueError(
+                    "External table {} do not match the existing schema.".format(key.replace('_', ' ')))
+        for key, value in schema.options.items():
+            if key not in ('owner', CoreOptions.PATH.key()) and (
+                    key not in existing.options or existing.options[key] != value):
+                raise ValueError("External table option '{}' does not match the existing schema.".format(key))
+
     def create_table(self, schema: Schema) -> TableSchema:
         while True:
             latest = self.latest()
@@ -959,13 +1146,20 @@ class SchemaManager:
                 comment=schema.comment,
             )
 
+            _validate_columns_and_keys(schema)
+            _validate_sequence_field_option(schema.options.get(CoreOptions.SEQUENCE_FIELD.key()))
             table_schema = TableSchema.from_schema(schema_id=0, schema=schema)
             success = self.commit(table_schema)
             if success:
                 return table_schema
 
-    def commit(self, new_schema: TableSchema) -> bool:
-        _validate_options(new_schema.options)
+    def commit(self, new_schema: TableSchema, previous_options: Optional[dict] = None) -> bool:
+        _validate_options(new_schema.options, previous_options)
+        if (new_schema.primary_keys
+                and any(field.name == SpecialFields.SPARSE_UPDATE.name for field in new_schema.fields)
+                and CoreOptions.from_dict(new_schema.options).merge_engine() == MergeEngine.SPARSE_UPDATE):
+            raise ValueError("Column '_SPARSE_UPDATE' is reserved for sparse-update metadata.")
+        _validate_sequence_group_sort_order(new_schema)
         _validate_blob_fields(
             new_schema.fields,
             new_schema.options,
@@ -973,6 +1167,7 @@ class SchemaManager:
             new_schema.partition_keys,
         )
         _validate_row_tracking(new_schema.options, new_schema.primary_keys)
+        _validate_partial_update_delete_options(new_schema.options, new_schema.primary_keys)
         schema_path = self._to_schema_path(new_schema.id)
         try:
             result = self.file_io.try_to_write_atomic(schema_path, JSON.to_json(new_schema, indent=2))
@@ -1024,7 +1219,12 @@ class SchemaManager:
 
             new_table_schema = self._generate_table_schema(old_table_schema, changes)
             try:
-                success = self.commit(new_table_schema)
+                # Unrelated changes may retain an empty value from an older schema.
+                sequence_field_key = CoreOptions.SEQUENCE_FIELD.key()
+                for change in changes:
+                    if isinstance(change, SetOption) and change.key == sequence_field_key:
+                        _validate_sequence_field_option(change.value)
+                success = self.commit(new_table_schema, old_table_schema.options)
                 if success:
                     return new_table_schema
             except Exception as e:
@@ -1049,6 +1249,7 @@ class SchemaManager:
             ))
         highest_field_id = AtomicInteger(old_table_schema.highest_field_id)
         new_comment = old_table_schema.comment
+        sequence_option_fields = old_table_schema.fields
 
         # Get add_column_before_partition option
         add_column_before_partition = CoreOptions(Options(old_table_schema.options)).add_column_before_partition()
@@ -1093,6 +1294,9 @@ class SchemaManager:
                     _check_alter_table_option(
                         old_options, change.key, old_options.get(change.key), change.value)
                 new_options[change.key] = change.value
+                if change.key == CoreOptions.SEQUENCE_FIELD.key():
+                    # Bind the new value to the columns at this point in the batch.
+                    sequence_option_fields = list(new_fields)
             elif isinstance(change, RemoveOption):
                 if change.key == "type":
                     raise NotImplementedError(f"Change '{change.key}' is not supported yet.")
@@ -1134,6 +1338,8 @@ class SchemaManager:
                     change, new_fields, disable_null_to_not_null)
             elif isinstance(change, UpdateColumnComment):
                 _handle_update_column_comment(change, new_fields)
+            elif isinstance(change, UpdateColumnDefaultValue):
+                _handle_update_column_default_value(change, new_fields)
             elif isinstance(change, UpdateColumnPosition):
                 _apply_move(new_fields, None, change.move)
             else:
@@ -1143,7 +1349,9 @@ class SchemaManager:
         new_primary_keys = SchemaManager._apply_not_nested_column_rename(
             old_table_schema.primary_keys, rename_mappings
         )
-        new_options = SchemaManager._apply_rename_columns_to_options(new_options, rename_mappings)
+        new_options = SchemaManager._apply_rename_columns_to_options(
+            new_options, rename_mappings, sequence_option_fields, new_fields
+        )
 
         new_schema = Schema(
             fields=new_fields,
@@ -1152,6 +1360,9 @@ class SchemaManager:
             options=new_options,
             comment=new_comment
         )
+        # Java's Schema runs the same checks when an alter builds it, which
+        # rejects, for example, renaming a primary key twice in one alter.
+        _validate_columns_and_keys(new_schema)
 
         return TableSchema(
             version=old_table_schema.version,
@@ -1172,7 +1383,8 @@ class SchemaManager:
 
     @staticmethod
     def _apply_rename_columns_to_options(
-        options: dict, rename_mappings: dict
+        options: dict, rename_mappings: dict,
+        sequence_option_fields: List[DataField], new_fields: List[DataField]
     ) -> dict:
         if not rename_mappings:
             return options
@@ -1187,12 +1399,56 @@ class SchemaManager:
             )
             new_options[bucket_key] = ",".join(new_bucket_columns)
 
-        sequence_field = "sequence.field"
+        sequence_field = CoreOptions.SEQUENCE_FIELD.key()
         if sequence_field in new_options:
             sequence_fields = new_options[sequence_field].split(",")
-            new_sequence_fields = SchemaManager._apply_not_nested_column_rename(
-                sequence_fields, rename_mappings
-            )
-            new_options[sequence_field] = ",".join(new_sequence_fields)
+            parsed_names = CoreOptions.from_dict(new_options).sequence_field()
+            original_names = {field.name for field in sequence_option_fields}
+            final_names = {field.id: field.name for field in new_fields}
+            sequence_names = {
+                field.name: final_names[field.id] for field in sequence_option_fields
+                if field.id in final_names
+            }
+            # SQLContext can bind a single trailing empty entry to a real column.
+            if (len(sequence_fields) == len(parsed_names) + 1
+                    and "" not in parsed_names and sequence_names.get("")):
+                parsed_names.append("")
+
+            for i, old_name in enumerate(parsed_names):
+                entry = sequence_fields[i]
+                # Preserve Java bindings to column names with whitespace Python strips.
+                java_name = entry.strip(_JAVA_TRIM_CHARACTERS)
+                java_final_name = sequence_names.get(java_name)
+                if java_final_name is not None and java_name != java_name.strip():
+                    if java_final_name == java_name:
+                        continue
+                    if (not java_final_name or "," in java_final_name
+                            or java_final_name != java_final_name.strip(_JAVA_TRIM_CHARACTERS)):
+                        raise ValueError(
+                            f"Cannot preserve Java sequence.field binding for {java_name!r} "
+                            f"after rename to {java_final_name!r}"
+                        )
+                    # The final name of the original Python field follows its ID.
+                    if (old_name in original_names
+                            and java_final_name.strip() != sequence_names.get(old_name)):
+                        raise ValueError(
+                            f"Ambiguous sequence.field rename from {java_name!r} to {java_final_name!r} "
+                            f"would change the existing Python binding for {old_name!r}"
+                        )
+                    sequence_fields[i] = java_final_name
+                    continue
+
+                new_name = sequence_names.get(old_name)
+                if new_name is None or (old_name != entry and (
+                    _PYTHON_ONLY_SEQUENCE_PADDING.search(entry)
+                    or _PYTHON_ONLY_SEQUENCE_PADDING.search(new_name)
+                )):
+                    sequence_fields[i] = rename_mappings.get(entry, entry)
+                elif new_name != old_name and (
+                    old_name == entry or ("," not in new_name and new_name == new_name.strip())
+                ):
+                    # A space keeps an empty field name even at the end of the list.
+                    sequence_fields[i] = new_name or " "
+            new_options[sequence_field] = ",".join(sequence_fields)
 
         return new_options

@@ -21,6 +21,8 @@ package org.apache.paimon.catalog;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.GlobalIndexCache;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
@@ -46,10 +48,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
+import static org.apache.paimon.catalog.Identifier.SYSTEM_BRANCH_PREFIX;
+import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
 import static org.apache.paimon.options.CatalogOptions.CACHE_DV_MAX_NUM;
 import static org.apache.paimon.options.CatalogOptions.CACHE_ENABLED;
 import static org.apache.paimon.options.CatalogOptions.CACHE_EXPIRE_AFTER_ACCESS;
 import static org.apache.paimon.options.CatalogOptions.CACHE_EXPIRE_AFTER_WRITE;
+import static org.apache.paimon.options.CatalogOptions.CACHE_FILE_FORMAT_METADATA_MAX_SIZE;
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE;
+import static org.apache.paimon.options.CatalogOptions.CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_MAX_MEMORY;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SIDECAR_MAX_MEMORY;
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SMALL_FILE_MEMORY;
@@ -69,6 +77,11 @@ public class CachingCatalog extends DelegateCatalog {
     private final int snapshotMaxNumPerTable;
     private final long cachedPartitionMaxNum;
 
+    private final Object partitionCacheLock = new Object();
+    // In-flight loads keep their tokens alive; idle branch tokens can be collected.
+    private final Cache<Identifier, Object> partitionLoadTokens =
+            Caffeine.newBuilder().weakValues().executor(Runnable::run).build();
+
     protected Cache<String, Database> databaseCache;
     protected Cache<Identifier, Table> tableCache;
     @Nullable protected final SegmentsCache<Path> manifestCache;
@@ -76,6 +89,8 @@ public class CachingCatalog extends DelegateCatalog {
     // partition cache will affect data latency
     @Nullable protected Cache<Identifier, List<Partition>> partitionCache;
     @Nullable protected DVMetaCache dvMetaCache;
+    protected final FileReadCache fileFormatMetadataCache;
+    protected final GlobalIndexCache globalIndexCache;
 
     public CachingCatalog(Catalog wrapped, Options options) {
         super(wrapped);
@@ -127,6 +142,14 @@ public class CachingCatalog extends DelegateCatalog {
         if (cacheDvMaxNum > 0) {
             this.dvMetaCache = new DVMetaCache(cacheDvMaxNum);
         }
+
+        // Preserve explicit zero budgets so readers do not fall back to private caches.
+        this.fileFormatMetadataCache =
+                new FileReadCache(options.get(CACHE_FILE_FORMAT_METADATA_MAX_SIZE).getBytes());
+        this.globalIndexCache =
+                new GlobalIndexCache(
+                        options.get(CACHE_GLOBAL_INDEX_METADATA_MAX_SIZE).getBytes(),
+                        options.get(CACHE_GLOBAL_INDEX_CONTENT_MAX_SIZE).getBytes());
         init(Ticker.systemTicker());
     }
 
@@ -220,14 +243,74 @@ public class CachingCatalog extends DelegateCatalog {
     @Override
     public void dropTable(Identifier identifier, boolean ignoreIfNotExists)
             throws TableNotExistException {
-        super.dropTable(identifier, ignoreIfNotExists);
-        invalidateTable(identifier);
+        try {
+            super.dropTable(identifier, ignoreIfNotExists);
+        } finally {
+            // a failed drop may already have removed the table
+            invalidateTable(identifier);
+        }
 
         // clear all branch tables of this table
         for (Identifier i : tableCache.asMap().keySet()) {
             if (identifier.getTableName().equals(i.getTableName())
                     && identifier.getDatabaseName().equals(i.getDatabaseName())) {
                 tableCache.invalidate(i);
+            }
+        }
+    }
+
+    @Override
+    public void createBranch(Identifier identifier, String branch, @Nullable String fromTag)
+            throws TableNotExistException, BranchAlreadyExistException, TagNotExistException {
+        try {
+            super.createBranch(identifier, branch, fromTag);
+        } finally {
+            invalidateBranchCache(identifier, branch);
+        }
+    }
+
+    @Override
+    public void createBranch(
+            Identifier identifier, String branch, @Nullable String fromTag, boolean ignoreIfExists)
+            throws TableNotExistException, BranchAlreadyExistException, TagNotExistException {
+        try {
+            super.createBranch(identifier, branch, fromTag, ignoreIfExists);
+        } finally {
+            invalidateBranchCache(identifier, branch);
+        }
+    }
+
+    @Override
+    public void dropBranch(Identifier identifier, String branch) throws BranchNotExistException {
+        try {
+            super.dropBranch(identifier, branch);
+        } finally {
+            // The server may have dropped the branch even if the request failed.
+            invalidateBranchCache(identifier, branch);
+        }
+    }
+
+    private void invalidateBranchCache(Identifier identifier, String branch) {
+        if (branch == null || DEFAULT_MAIN_BRANCH.equals(branch)) {
+            return;
+        }
+
+        // Use the actual object name so a branch named MAIN has a separate key.
+        invalidateCache(
+                new Identifier(
+                        identifier.getDatabaseName(),
+                        identifier.getTableName()
+                                + SYSTEM_TABLE_SPLITTER
+                                + SYSTEM_BRANCH_PREFIX
+                                + branch));
+    }
+
+    private void invalidateCache(Identifier identifier) {
+        tableCache.invalidate(identifier);
+        if (partitionCache != null) {
+            synchronized (partitionCacheLock) {
+                partitionLoadTokens.invalidate(identifier);
+                partitionCache.invalidate(identifier);
             }
         }
     }
@@ -318,6 +401,8 @@ public class CachingCatalog extends DelegateCatalog {
             if (dvMetaCache != null) {
                 storeTable.setDVMetaCache(dvMetaCache);
             }
+            storeTable.setFileFormatMetadataCache(fileFormatMetadataCache);
+            storeTable.setGlobalIndexCache(globalIndexCache);
         }
 
         return table;
@@ -344,9 +429,19 @@ public class CachingCatalog extends DelegateCatalog {
         }
 
         List<Partition> result = partitionCache.getIfPresent(identifier);
-        if (result == null) {
-            result = wrapped.listPartitions(identifier);
-            partitionCache.put(identifier, result);
+        return result == null ? loadPartitions(identifier) : result;
+    }
+
+    private List<Partition> loadPartitions(Identifier identifier) throws TableNotExistException {
+        Object token;
+        synchronized (partitionCacheLock) {
+            token = partitionLoadTokens.get(identifier, ignored -> new Object());
+        }
+        List<Partition> result = wrapped.listPartitions(identifier);
+        synchronized (partitionCacheLock) {
+            if (partitionLoadTokens.getIfPresent(identifier) == token) {
+                partitionCache.put(identifier, result);
+            }
         }
         return result;
     }
@@ -401,10 +496,7 @@ public class CachingCatalog extends DelegateCatalog {
 
     @Override
     public void invalidateTable(Identifier identifier) {
-        tableCache.invalidate(identifier);
-        if (partitionCache != null) {
-            partitionCache.invalidate(identifier);
-        }
+        invalidateCache(identifier);
         // clear all branches of this table
         for (Identifier i : tableCache.asMap().keySet()) {
             if (identifier.getTableName().equals(i.getTableName())
@@ -412,6 +504,7 @@ public class CachingCatalog extends DelegateCatalog {
                 tableCache.invalidate(i);
             }
         }
+        super.invalidateTable(identifier);
     }
 
     // ================================== Cache Public API
@@ -423,8 +516,7 @@ public class CachingCatalog extends DelegateCatalog {
      */
     public void refreshPartitions(Identifier identifier) throws TableNotExistException {
         if (partitionCache != null) {
-            List<Partition> result = wrapped.listPartitions(identifier);
-            partitionCache.put(identifier, result);
+            loadPartitions(identifier);
         }
     }
 

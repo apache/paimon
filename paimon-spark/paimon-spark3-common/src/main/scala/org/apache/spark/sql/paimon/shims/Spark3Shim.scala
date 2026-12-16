@@ -282,6 +282,13 @@ class Spark3Shim extends SparkShim {
     relation.copy(table = table, output = output)
   }
 
+  override def copyDataSourceV2Relation(
+      relation: DataSourceV2Relation,
+      catalog: CatalogPlugin,
+      identifier: Identifier): DataSourceV2Relation = {
+    relation.copy(catalog = Some(catalog), identifier = Some(identifier))
+  }
+
   override def createDataSourceV2Relation(
       table: Table,
       catalog: Option[CatalogPlugin],
@@ -294,6 +301,10 @@ class Spark3Shim extends SparkShim {
       scan: Scan,
       output: Seq[AttributeReference]): DataSourceV2ScanRelation = {
     MinorVersionShim.createDataSourceV2ScanRelation(relation, scan, output)
+  }
+
+  override def columnStatsOptimizerRule(): Option[Rule[LogicalPlan]] = {
+    MinorVersionShim.columnStatsOptimizerRule()
   }
 
   override def createClusteredDistribution(

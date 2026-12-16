@@ -65,7 +65,7 @@ public class MockRestVirtualFileSystemTest extends VirtualFileSystemTest {
     @Override
     public void setUp() throws Exception {
         super.setUp();
-        dataPath = warehouse;
+        dataPath = dataLocation();
         this.authProvider = new BearTokenAuthProvider(initToken);
         this.authMap =
                 ImmutableMap.of(
@@ -85,6 +85,10 @@ public class MockRestVirtualFileSystemTest extends VirtualFileSystemTest {
     @AfterEach
     public void tearDown() throws Exception {
         restCatalogServer.shutdown();
+    }
+
+    protected String dataLocation() {
+        return warehouse;
     }
 
     private RESTCatalog initCatalog(boolean enableDataToken) throws IOException {

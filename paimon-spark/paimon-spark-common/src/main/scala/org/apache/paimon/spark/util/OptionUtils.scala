@@ -29,7 +29,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.internal.StaticSQLConf
 
-import java.util.{HashMap => JHashMap, Map => JMap}
+import java.util.{Collections, HashMap => JHashMap, Map => JMap}
 import java.util.regex.Pattern
 
 import scala.collection.JavaConverters._
@@ -52,21 +52,6 @@ object OptionUtils extends SQLConfHelper with Logging {
     conf.getConfString(s"$PAIMON_OPTION_PREFIX${option.key()}", option.defaultValue().toString)
   }
 
-  private def getSparkVersionSpecificDefault(option: ConfigOption[_]): String = {
-    val sparkVersion = org.apache.spark.SPARK_VERSION
-
-    option.key() match {
-      case key if key == SparkConnectorOptions.USE_V2_WRITE.key() =>
-        if (sparkVersion >= "3.4") {
-          "false"
-        } else {
-          option.defaultValue().toString
-        }
-      case _ =>
-        option.defaultValue().toString
-    }
-  }
-
   private def requiredSparkConfsCheckEnabled(sparkSession: SparkSession): Boolean = {
     sparkSession.sessionState.conf
       .getConfString(
@@ -86,24 +71,18 @@ object OptionUtils extends SQLConfHelper with Logging {
     }
   }
 
-  def useV2Write(): Boolean = {
-    val defaultValue = getSparkVersionSpecificDefault(SparkConnectorOptions.USE_V2_WRITE)
-    val configuredValue = conf
-      .getConfString(
-        s"$PAIMON_OPTION_PREFIX${SparkConnectorOptions.USE_V2_WRITE.key()}",
-        defaultValue
-      )
+  def useV2Write(options: JMap[String, String] = Collections.emptyMap()): Boolean = {
+    // Catalog and source loading already merge session and operation options into table options.
+    // Reading the session flag again as a veto would discard more specific overrides.
+    Option(options.get(SparkConnectorOptions.USE_V2_WRITE.key()))
+      .getOrElse(getOptionString(SparkConnectorOptions.USE_V2_WRITE))
       .toBoolean
+  }
 
-    val sparkVersion = org.apache.spark.SPARK_VERSION
-    val isVersionSupported = sparkVersion >= "3.4"
-
-    if (configuredValue && !isVersionSupported) {
-      logWarning(
-        "DataSourceV2 write is not supported in Spark versions prior to 3.4. Falling back to DataSourceV1.")
-    }
-
-    configuredValue && isVersionSupported
+  def writeParallelism(options: CoreOptions): Option[Int] = {
+    Option(options.toConfiguration.get(SparkConnectorOptions.SINK_PARALLELISM))
+      .map(_.intValue())
+      .filter(_ > 0)
   }
 
   def writeMergeSchemaEnabled(): Boolean = {
@@ -135,7 +114,9 @@ object OptionUtils extends SQLConfHelper with Logging {
   }
 
   def v1FunctionEnabled(): Boolean = {
-    getOptionString(SparkCatalogOptions.V1FUNCTION_ENABLED).toBoolean
+    // Aligned with the Spark version gate in SparkCatalog#initialize.
+    getOptionString(SparkCatalogOptions.V1FUNCTION_ENABLED).toBoolean &&
+    org.apache.spark.SPARK_VERSION >= "3.4"
   }
 
   def readAllowFullScan(): Boolean = {
@@ -173,11 +154,12 @@ object OptionUtils extends SQLConfHelper with Logging {
       catalogName: String,
       ident: Identifier): JMap[String, String] = {
     val tableOptionsTemplate = String.format(
-      "(%s)(%s|\\*)\\.(%s|\\*)\\.(%s|\\*)\\.(.+)",
-      PAIMON_OPTION_PREFIX,
-      catalogName,
-      ident.getDatabaseName,
-      ident.getObjectName)
+      "^(%s)(%s|\\*)\\.(%s|\\*)\\.(%s|\\*)\\.(.+)",
+      Pattern.quote(PAIMON_OPTION_PREFIX),
+      Pattern.quote(catalogName),
+      Pattern.quote(ident.getDatabaseName),
+      Pattern.quote(ident.getObjectName)
+    )
     val tableOptionsPattern = Pattern.compile(tableOptionsTemplate)
     val mergedOptions = org.apache.paimon.options.OptionsUtils
       .convertToDynamicTableProperties(
@@ -185,6 +167,25 @@ object OptionUtils extends SQLConfHelper with Logging {
         PAIMON_OPTION_PREFIX,
         tableOptionsPattern,
         5)
+    if (
+      extraOptions.containsKey(CoreOptions.SCAN_VERSION.key()) ||
+      extraOptions.containsKey(CoreOptions.SCAN_TIMESTAMP_MILLIS.key())
+    ) {
+      // VERSION AS OF and TIMESTAMP AS OF replace the session's time travel selection.
+      Seq(
+        CoreOptions.SCAN_MODE,
+        CoreOptions.SCAN_VERSION,
+        CoreOptions.SCAN_SNAPSHOT_ID,
+        CoreOptions.SCAN_TAG_NAME,
+        CoreOptions.SCAN_WATERMARK,
+        CoreOptions.SCAN_TIMESTAMP,
+        CoreOptions.SCAN_TIMESTAMP_MILLIS
+      ).foreach {
+        option =>
+          mergedOptions.remove(option.key())
+          option.fallbackKeys().asScala.foreach(key => mergedOptions.remove(key.getKey))
+      }
+    }
     mergedOptions.putAll(extraOptions)
     mergedOptions
   }
@@ -202,7 +203,7 @@ object OptionUtils extends SQLConfHelper with Logging {
     }
   }
 
-  private def getMergedOptions(
+  def getMergedOptions(
       catalogName: String = null,
       ident: Identifier = null,
       extraOptions: JMap[String, String] = new JHashMap[String, String]()): JMap[String, String] = {
@@ -230,17 +231,31 @@ object OptionUtils extends SQLConfHelper with Logging {
       identifier: Identifier = null,
       extraOptions: JMap[String, String] = new JHashMap[String, String]()
   ): Identifier = {
-    if (identifier != null && !identifier.isSystemTable) {
+    if (identifier != null) {
       val branch =
         getMergedOptions(catalogName, identifier, extraOptions).get(CoreOptions.BRANCH.key)
-      if (branch != null && identifier.getBranchName == null) {
-        logWarning(
-          s"Using deprecated 'spark.paimon.branch=$branch' to access table '${identifier.getTableName}'. " +
-            s"Please migrate to '${identifier.getTableName}$$branch_$branch' syntax, as 'spark.paimon.branch' " +
-            s"will be removed in a future version.")
-        return new Identifier(identifier.getDatabaseName, identifier.getTableName, branch)
-      }
+      withBranch(identifier, branch)
+    } else {
+      identifier
     }
-    identifier
+  }
+
+  def withBranch(identifier: Identifier, branch: String): Identifier = {
+    if (
+      branch != null && branch != Identifier.DEFAULT_MAIN_BRANCH && identifier.getBranchName == null
+    ) {
+      val resolved = new Identifier(
+        identifier.getDatabaseName,
+        identifier.getTableName,
+        branch,
+        identifier.getSystemTableName)
+      logWarning(
+        s"Using deprecated 'spark.paimon.branch=$branch' to access table '${identifier.getObjectName}'. " +
+          s"Please migrate to '${resolved.getObjectName}' syntax, as 'spark.paimon.branch' " +
+          s"will be removed in a future version.")
+      resolved
+    } else {
+      identifier
+    }
   }
 }

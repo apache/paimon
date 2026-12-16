@@ -20,9 +20,10 @@
 import json
 
 from pypaimon.common.json_util import JSON
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.table import (
-    _catalog_context_options, _catalog_metastore, _option_value_to_string, _options_to_native,
+    _catalog_metastore, _catalog_options, _native_write_options, _option_value_to_string, _options_to_native,
     _resolved_schema_file_io_options)
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.write.commit_message_serializer import (
@@ -30,11 +31,22 @@ from pypaimon.write.commit_message_serializer import (
 )
 
 
-def native_messages_supported(table, messages) -> bool:
+def native_messages_supported(table, messages, *, for_commit=False) -> bool:
     for message in messages:
         if (message.compact_before or message.compact_after
                 or message.compact_changelog_files
                 or message.compact_index_adds or message.compact_index_deletes):
+            return False
+        # Python checks retained field IDs and centroid groups against each
+        # publication attempt for changes to existing Data Evolution rows.
+        if (for_commit and table.options.data_evolution_enabled()
+                and any(file.first_row_id is not None for file in message.new_files + message.deleted_files)):
+            return False
+        if for_commit and any(entry.index_file.global_index_meta is not None
+                              and entry.index_file.global_index_meta.is_centroid_index()
+                              for entry in message.index_adds + message.index_deletes):
+            # Java checks intervening COMPACT snapshots and complete centroid
+            # groups during publication. Keep those checks on each Python CAS attempt.
             return False
         partition = tuple(message.partition)
         for file in message.new_files + message.changelog_files:
@@ -112,8 +124,7 @@ def _native_rest_table(table, schema_json):
     from pypaimon.execution.native.table import _native_table, _validate_native_fuse_binding
 
     identifier = _validate_native_fuse_binding(table) or table.identifier
-    catalog_options = _catalog_context_options(table)
-    catalog_options['metastore'] = 'rest'
+    catalog_options = _native_write_options(table, _catalog_options(table))
     native_table = NativeCatalog(catalog_options, config_required=False).get_table((
         identifier.get_database_name(), identifier.get_object_name()))
     if (native_table.location() != table.table_path
@@ -129,7 +140,7 @@ def _native_rest_table(table, schema_json):
         # REST response and captured view instead of attaching its fields to a
         # newly loaded schema, which core correctly treats as an assembled table.
         # The fresh lookup above still refuses a replaced table or FileIO route.
-        native_table = _native_table(table)
+        native_table = _native_table(table, for_write=True)
         if (native_table.location() != table.table_path
                 or native_table.rest_table_uuid() != _rest_source_uuid(table)
                 or native_table.branch() != table.current_branch()):
@@ -154,6 +165,9 @@ def create_native_write_table(table):
     # Preserve the resolved schema and all effective table options, including
     # copy() overrides. Do not inject scan options or reload catalog schemas.
     options = _options_to_native(table.table_schema.options)
+    # Apply the Python default when the native runtime has an older default.
+    copy_buffer_size = CoreOptions.BLOB_COPY_BUFFER_SIZE
+    options.setdefault(copy_buffer_size.key(), str(copy_buffer_size.default_value().get_bytes()))
     # Python accepts boolean spellings such as "off"; pass the parsed value.
     options['dynamic-partition-overwrite'] = _option_value_to_string(
         table.options.dynamic_partition_overwrite())
@@ -165,7 +179,7 @@ def create_native_write_table(table):
         table.options.data_evolution_row_sidecar_enabled())
     options['query-auth.enabled'] = _option_value_to_string(table.options.query_auth_enabled)
     schema_json = JSON.to_json(table.table_schema.copy(new_options=options))
-    if environment.supports_version_management:
+    if environment.catalog_loader is not None and environment.supports_version_management:
         if not _rest_catalog_supported(table):
             return None
         return _native_rest_table(table, schema_json)
@@ -178,7 +192,7 @@ def create_native_write_table(table):
         table.table_path, schema_json,
         database=table.identifier.get_database_name(),
         table=table.identifier.get_table_name(), branch=table.current_branch(),
-        options=file_io_options)
+        options=_native_write_options(table, file_io_options))
 
 
 def to_native_commit_messages(table, messages):
