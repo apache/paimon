@@ -83,6 +83,22 @@ public class RoaringBitmap32 {
                 == endExclusive - startInclusive;
     }
 
+    /** Returns the number of set positions in the given non-negative, half-open range. */
+    public long rangeCardinality(long startInclusive, long endExclusive) {
+        if (startInclusive >= endExclusive) {
+            return 0L;
+        }
+        long clampedStart = Math.max(0L, startInclusive);
+        long maxExclusive = (long) MAX_VALUE + 1L;
+        if (clampedStart >= maxExclusive) {
+            return 0L;
+        }
+        long clampedEnd = Math.min(endExclusive, maxExclusive);
+        return clampedStart >= clampedEnd
+                ? 0L
+                : roaringBitmap.rangeCardinality(clampedStart, clampedEnd);
+    }
+
     public boolean isEmpty() {
         return roaringBitmap.isEmpty();
     }

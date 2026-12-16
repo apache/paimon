@@ -241,6 +241,24 @@ class CompactCandidateRangeCollectorTest {
         assertThat(finish(unknownDv)).containsExactly("0-99:2");
     }
 
+    @Test
+    void testSpanningBlobWidensCandidateRangeForDvTracking() {
+        // Without DV tracking, two large normal files with a single spanning blob emit no range.
+        CompactCandidateRangeCollector noDv = collector(100L, 100L, 1L, 5L);
+        noDv.add(0, NORMAL_FILE, 0L, 10L, 200L);
+        noDv.add(0, 3, 5L, 10L, 200L);
+        noDv.add(0, NORMAL_FILE, 10L, 10L, 200L);
+        assertThat(finish(noDv)).isEmpty();
+
+        // With DV tracking, the spanning blob widens the candidate range to cover the spanned
+        // normal file [10, 19] so Phase 2 loads anchor DVs for both normal files.
+        CompactCandidateRangeCollector withDv = dvCollector(0.3d);
+        withDv.add(0, NORMAL_FILE, 0L, 10L, 200L, 0L);
+        withDv.add(0, 3, 5L, 10L, 200L, 0L);
+        withDv.add(0, NORMAL_FILE, 10L, 10L, 200L, 5L);
+        assertThat(finish(withDv)).containsExactly("0-14:2");
+    }
+
     private CompactCandidateRangeCollector dvCollector(double deletionRatio) {
         return new CompactCandidateRangeCollector(
                 16, 100L, 100L, 1L, 5L, Long.MAX_VALUE, true, deletionRatio);

@@ -24,6 +24,10 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.deletionvectors.BitmapDeletionVector;
+import org.apache.paimon.deletionvectors.DeletionVector;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataInputDeserializer;
 import org.apache.paimon.io.DataOutputSerializer;
@@ -51,6 +55,7 @@ import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -1550,6 +1555,22 @@ public class DataEvolutionCompactCoordinatorTest {
             Map<String, DeletionFile> partitionDeletionFiles,
             double blobDeletionRatio,
             RowType currentRowType) {
+        return blobDvPlanner(
+                blobTargetFileSize,
+                compactMinFileNum,
+                partitionDeletionFiles,
+                blobDeletionRatio,
+                currentRowType,
+                null);
+    }
+
+    private DataEvolutionCompactCoordinator.CompactPlanner blobDvPlanner(
+            long blobTargetFileSize,
+            long compactMinFileNum,
+            Map<String, DeletionFile> partitionDeletionFiles,
+            double blobDeletionRatio,
+            RowType currentRowType,
+            FileIO fileIO) {
         return new DataEvolutionCompactCoordinator.CompactPlanner(
                 true,
                 false,
@@ -1565,7 +1586,67 @@ public class DataEvolutionCompactCoordinatorTest {
                 null,
                 Collections.singletonMap(BinaryRow.EMPTY_ROW, partitionDeletionFiles),
                 blobDeletionRatio,
-                null);
+                fileIO);
+    }
+
+    @Test
+    public void testSpanningBlobSeesDeletionVectorsFromAllSpannedNormalFiles(
+            @TempDir java.nio.file.Path tempDir) throws IOException {
+        RowType blobRowType = rowType(new DataField(1, "pic", DataTypes.BLOB()));
+        FileIO fileIO = LocalFileIO.create();
+        DeletionFile dv1 = writeDvFile(tempDir.resolve("dv1"), 6L, 8L);
+        DeletionFile dv2 = writeDvFile(tempDir.resolve("dv2"), 0L, 2L, 4L);
+
+        // Two oversized normal files (compactMinFileNum = 5 -> triggerNormalFile == false) with
+        // one blob file [5, 14] spanning both normal files.
+        List<ManifestEntry> entries =
+                Arrays.asList(
+                        makeEntry("n1.parquet", 0L, 10L, 20_000),
+                        makeEntry("n2.parquet", 10L, 10L, 20_000),
+                        makeBlobEntry("span.blob", 5L, 10L, 600, "pic"));
+
+        // Case 1: DVs on BOTH spanned normal files (2 in n1 + 3 in n2 = 5/10 >= 30%).
+        Map<String, DeletionFile> bothDvs = new HashMap<>();
+        bothDvs.put("n1.parquet", dv1);
+        bothDvs.put("n2.parquet", dv2);
+        List<DataEvolutionCompactTask> tasks1 =
+                blobTasksOnly(
+                        blobDvPlanner(512, 5, bothDvs, 0.3d, blobRowType, fileIO)
+                                .compactPlan(entries));
+        assertThat(tasks1).hasSize(1);
+        DataEvolutionBlobCompactTask blobTask1 = (DataEvolutionBlobCompactTask) tasks1.get(0);
+        assertThat(blobTask1.compactBefore()).containsExactly(entries.get(2).file());
+        assertThat(blobTask1.deletionFiles())
+                .containsExactly(
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(new Range(0L, 9L), dv1),
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                new Range(10L, 19L), dv2));
+
+        // Case 2: DV ONLY on the second spanned normal file (0 in n1 + 3 in n2 = 3/10 >= 30%).
+        Map<String, DeletionFile> secondOnlyDv = Collections.singletonMap("n2.parquet", dv2);
+        List<DataEvolutionCompactTask> tasks2 =
+                blobTasksOnly(
+                        blobDvPlanner(512, 5, secondOnlyDv, 0.3d, blobRowType, fileIO)
+                                .compactPlan(entries));
+        assertThat(tasks2).hasSize(1);
+        DataEvolutionBlobCompactTask blobTask2 = (DataEvolutionBlobCompactTask) tasks2.get(0);
+        assertThat(blobTask2.compactBefore()).containsExactly(entries.get(2).file());
+        assertThat(blobTask2.deletionFiles())
+                .containsExactly(
+                        new DataEvolutionBlobCompactTask.AnchorDeletionFile(
+                                new Range(10L, 19L), dv2));
+    }
+
+    private static DeletionFile writeDvFile(java.nio.file.Path path, long... deletedPositions)
+            throws IOException {
+        BitmapDeletionVector dv = new BitmapDeletionVector();
+        for (long pos : deletedPositions) {
+            dv.delete(pos);
+        }
+        byte[] bytes = DeletionVector.serializeToBytes(dv);
+        java.nio.file.Files.write(path, bytes);
+        return new DeletionFile(
+                path.toString(), 0L, bytes.length - 8L, (long) deletedPositions.length);
     }
 
     private static List<DataEvolutionCompactTask> blobTasksOnly(

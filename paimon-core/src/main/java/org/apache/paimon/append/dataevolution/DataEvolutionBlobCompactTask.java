@@ -63,6 +63,7 @@ import static org.apache.paimon.types.BlobType.fieldNamesInBlobFile;
 import static org.apache.paimon.utils.DataEvolutionUtils.checkContiguousRowRange;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
+import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** Compacts dedicated blob files of a data evolution table. */
 public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
@@ -152,6 +153,12 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
                     writer.write(row);
                 }
             }
+            checkState(
+                    currentRowId == compactBeforeRange.to + 1,
+                    "Expected %s rows for blob compaction range %s, but read %s.",
+                    compactBeforeRange.count(),
+                    compactBeforeRange,
+                    currentRowId - compactBeforeRange.from);
             writer.close();
         } catch (Exception e) {
             writer.abort();

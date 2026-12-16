@@ -191,6 +191,7 @@ final class CompactCandidateRangeCollector {
                             openFileCost,
                             compactMinFileNum,
                             largeFileThreshold,
+                            trackDeletionCounts,
                             blobDeletionRatio,
                             consumer);
             if (chunks.size() == 1) {
@@ -464,6 +465,7 @@ final class CompactCandidateRangeCollector {
         private final long openFileCost;
         private final long compactMinFileNum;
         private final long largeFileThreshold;
+        private final boolean trackDeletionCounts;
         private final double blobDeletionRatio;
         private final CandidateRangeConsumer consumer;
         private final CandidateBin bin = new CandidateBin();
@@ -473,6 +475,7 @@ final class CompactCandidateRangeCollector {
         private boolean hasComponent;
         private long normalStart;
         private long normalEnd;
+        private long maxSpanningBlobEnd;
         private long normalFileCount;
         private long normalWeight;
         private long normalDeletionCount;
@@ -489,6 +492,7 @@ final class CompactCandidateRangeCollector {
                 long openFileCost,
                 long compactMinFileNum,
                 long largeFileThreshold,
+                boolean trackDeletionCounts,
                 double blobDeletionRatio,
                 CandidateRangeConsumer consumer) {
             this.targetFileSize = targetFileSize;
@@ -496,6 +500,7 @@ final class CompactCandidateRangeCollector {
             this.openFileCost = openFileCost;
             this.compactMinFileNum = compactMinFileNum;
             this.largeFileThreshold = largeFileThreshold;
+            this.trackDeletionCounts = trackDeletionCounts;
             this.blobDeletionRatio = blobDeletionRatio;
             this.consumer = consumer;
         }
@@ -530,6 +535,7 @@ final class CompactCandidateRangeCollector {
         private void startComponent(long start, long end, long fileSize, long deletionCount) {
             normalStart = start;
             normalEnd = end;
+            maxSpanningBlobEnd = end;
             normalFileCount = 1L;
             normalWeight = Math.max(fileSize, openFileCost);
             normalDeletionCount = deletionCount > 0L ? deletionCount : 0L;
@@ -575,6 +581,9 @@ final class CompactCandidateRangeCollector {
             if (fileKind == VECTOR_FILE) {
                 vectorFileCount = Math.addExact(vectorFileCount, 1L);
             } else if (fileKind >= 0) {
+                if (end > maxSpanningBlobEnd) {
+                    maxSpanningBlobEnd = end;
+                }
                 blobFields
                         .computeIfAbsent(
                                 fileKind, ignored -> new BlobFieldAccumulator(blobTargetFileSize))
@@ -587,7 +596,9 @@ final class CompactCandidateRangeCollector {
                 return;
             }
 
-            boolean dedicatedCandidate = vectorFileCount >= compactMinFileNum;
+            boolean dedicatedCandidate =
+                    vectorFileCount >= compactMinFileNum
+                            || (trackDeletionCounts && maxSpanningBlobEnd > normalEnd);
             if (!dedicatedCandidate) {
                 for (BlobFieldAccumulator blobField : blobFields.values()) {
                     if (blobField.hasCandidate(
@@ -604,10 +615,14 @@ final class CompactCandidateRangeCollector {
                 flushBin();
             }
 
+            // When DV tracking is enabled and a blob file spans beyond this normal file, widen the
+            // emitted range so Phase 2 also loads the spanned normal files and their anchor DVs.
+            long emitEnd =
+                    trackDeletionCounts ? Math.max(normalEnd, maxSpanningBlobEnd) : normalEnd;
             Component component =
                     new Component(
                             normalStart,
-                            normalEnd,
+                            emitEnd,
                             componentFileCount,
                             normalFileCount,
                             normalWeight,
@@ -693,8 +708,10 @@ final class CompactCandidateRangeCollector {
         private void add(Component component) {
             if (fileCount == 0) {
                 start = component.start;
+                end = component.end;
+            } else {
+                end = Math.max(end, component.end);
             }
-            end = component.end;
             fileCount = Math.addExact(fileCount, component.fileCount);
             normalFileCount = Math.addExact(normalFileCount, component.normalFileCount);
             normalWeight = Math.addExact(normalWeight, component.normalWeight);

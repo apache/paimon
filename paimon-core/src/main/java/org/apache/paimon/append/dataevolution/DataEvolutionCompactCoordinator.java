@@ -205,7 +205,7 @@ public class DataEvolutionCompactCoordinator {
             IndexFileHandler indexFileHandler,
             Snapshot snapshot,
             @Nullable PartitionPredicate partitionPredicate) {
-        Map<BinaryRow, Map<String, DeletionFile>> result = new LinkedHashMap<>();
+        Map<BinaryRow, Map<String, DeletionFile>> result = new HashMap<>();
         for (IndexManifestEntry entry :
                 indexFileHandler.scan(
                         snapshot,
@@ -222,11 +222,15 @@ public class DataEvolutionCompactCoordinator {
                     indexFileHandler
                             .dvIndex(partition, UNAWARE_BUCKET)
                             .toDeletionFiles(Collections.singletonList(entry.indexFile()));
-            Map<String, DeletionFile> partitionFiles =
-                    result.computeIfAbsent(partition, ignored -> new LinkedHashMap<>());
             for (Map.Entry<String, DeletionFile> file : files.entrySet()) {
+                DeletionFile deletionFile = file.getValue();
+                if (deletionFile.cardinality() != null && deletionFile.cardinality() == 0L) {
+                    continue;
+                }
+                Map<String, DeletionFile> partitionFiles =
+                        result.computeIfAbsent(partition, ignored -> new HashMap<>());
                 checkState(
-                        partitionFiles.put(file.getKey(), file.getValue()) == null,
+                        partitionFiles.put(file.getKey(), deletionFile) == null,
                         "Duplicate deletion vector for data file '%s'.",
                         file.getKey());
             }
@@ -452,14 +456,12 @@ public class DataEvolutionCompactCoordinator {
                         .add(entry.file());
             }
 
-            Map<AnchorDeletionFile, DeletionVector> dvCache = new HashMap<>();
             for (Map.Entry<BinaryRow, List<DataFileMeta>> partitionFiles :
                     partitionedFiles.entrySet()) {
                 BinaryRow partition = partitionFiles.getKey();
                 List<DataFileMeta> files = partitionFiles.getValue();
                 Map<String, DeletionFile> partitionDeletionFiles =
                         deletionFilesByPartition.getOrDefault(partition, Collections.emptyMap());
-                Map<Range, AnchorDeletionFile> rangeToAnchorDeletionFile = new HashMap<>();
                 List<DataFileMeta> dataFiles = new ArrayList<>();
                 List<DataFileMeta> blobFiles = new ArrayList<>();
                 List<DataFileMeta> vectorStoreFiles = new ArrayList<>();
@@ -474,6 +476,29 @@ public class DataEvolutionCompactCoordinator {
                     } else {
                         treeMap.put(file.nonNullFirstRowId(), file);
                         dataFiles.add(file);
+                    }
+                }
+
+                // Populate all partition anchor DVs upfront so blob files spanning adjacent normal
+                // files can see every overlapping anchor DV even when normal files are not merged.
+                TreeMap<Long, AnchorDeletionFile> partitionAnchorDvs = new TreeMap<>();
+                if (!partitionDeletionFiles.isEmpty()) {
+                    RangeHelper<DataFileMeta> anchorRangeHelper =
+                            new RangeHelper<>(DataFileMeta::nonNullRowIdRange);
+                    for (List<DataFileMeta> fileGroup :
+                            anchorRangeHelper.mergeOverlappingRanges(dataFiles)) {
+                        checkArgument(
+                                anchorRangeHelper.areAllRangesSame(fileGroup),
+                                "Data files %s should be all row id ranges same.",
+                                dataFiles);
+                        DataFileMeta anchor = retrieveAnchorFile(fileGroup, file -> file);
+                        DeletionFile deletionFile = partitionDeletionFiles.get(anchor.fileName());
+                        if (deletionFile != null) {
+                            Range groupRange = anchor.nonNullRowIdRange();
+                            partitionAnchorDvs.put(
+                                    groupRange.from,
+                                    new AnchorDeletionFile(groupRange, deletionFile));
+                        }
                     }
                 }
 
@@ -503,17 +528,6 @@ public class DataEvolutionCompactCoordinator {
                                 logicalRangeHelper.areAllRangesSame(fileGroup),
                                 "Data files %s should be all row id ranges same.",
                                 continuousDataFiles);
-                        if (!partitionDeletionFiles.isEmpty()) {
-                            DataFileMeta anchor = retrieveAnchorFile(fileGroup, file -> file);
-                            DeletionFile deletionFile =
-                                    partitionDeletionFiles.get(anchor.fileName());
-                            if (deletionFile != null) {
-                                Range groupRange = anchor.nonNullRowIdRange();
-                                rangeToAnchorDeletionFile.put(
-                                        groupRange,
-                                        new AnchorDeletionFile(groupRange, deletionFile));
-                            }
-                        }
                         long groupWeight = groupWeight(fileGroup);
                         if (incrementalPlanner != null && fileGroup.size() > 1) {
                             tasks.addAll(
@@ -522,8 +536,7 @@ public class DataEvolutionCompactCoordinator {
                                             partition,
                                             dataFileToBlobFiles,
                                             dataFileToVectorStoreFiles,
-                                            rangeToAnchorDeletionFile,
-                                            dvCache));
+                                            partitionAnchorDvs));
                             // Retained normal versions forbid merging this range with its
                             // neighbours.
                             tasks.addAll(
@@ -532,8 +545,7 @@ public class DataEvolutionCompactCoordinator {
                                             partition,
                                             dataFileToBlobFiles,
                                             dataFileToVectorStoreFiles,
-                                            rangeToAnchorDeletionFile,
-                                            dvCache));
+                                            partitionAnchorDvs));
                             continue;
                         }
                         if (groupWeight > targetFileSize) {
@@ -543,8 +555,7 @@ public class DataEvolutionCompactCoordinator {
                                             partition,
                                             dataFileToBlobFiles,
                                             dataFileToVectorStoreFiles,
-                                            rangeToAnchorDeletionFile,
-                                            dvCache));
+                                            partitionAnchorDvs));
                             // compact current file group to merge field files
                             tasks.addAll(
                                     triggerTask(
@@ -552,8 +563,7 @@ public class DataEvolutionCompactCoordinator {
                                             partition,
                                             dataFileToBlobFiles,
                                             dataFileToVectorStoreFiles,
-                                            rangeToAnchorDeletionFile,
-                                            dvCache));
+                                            partitionAnchorDvs));
                         } else {
                             compactBin.add(fileGroup, groupWeight);
                             if (compactBin.enoughContent()) {
@@ -563,8 +573,7 @@ public class DataEvolutionCompactCoordinator {
                                                 partition,
                                                 dataFileToBlobFiles,
                                                 dataFileToVectorStoreFiles,
-                                                rangeToAnchorDeletionFile,
-                                                dvCache));
+                                                partitionAnchorDvs));
                             }
                         }
                     }
@@ -574,8 +583,7 @@ public class DataEvolutionCompactCoordinator {
                                     partition,
                                     dataFileToBlobFiles,
                                     dataFileToVectorStoreFiles,
-                                    rangeToAnchorDeletionFile,
-                                    dvCache));
+                                    partitionAnchorDvs));
                 }
             }
             return tasks;
@@ -604,8 +612,7 @@ public class DataEvolutionCompactCoordinator {
                 BinaryRow partition,
                 Map<DataFileMeta, List<DataFileMeta>> dataFileToBlobFiles,
                 Map<DataFileMeta, List<DataFileMeta>> dataFileToVectorStoreFiles,
-                Map<Range, AnchorDeletionFile> rangeToAnchorDeletionFile,
-                Map<AnchorDeletionFile, DeletionVector> dvCache) {
+                TreeMap<Long, AnchorDeletionFile> partitionAnchorDvs) {
             if (compactBin.isEmpty()) {
                 return Collections.emptyList();
             }
@@ -640,25 +647,21 @@ public class DataEvolutionCompactCoordinator {
             if (compactBlob) {
                 if (triggerNormalFile) {
                     List<DataFileMeta> blobFiles = new ArrayList<>();
-                    TreeMap<Long, AnchorDeletionFile> binAnchorDvs = new TreeMap<>();
                     for (DataFileMeta dataFile : dataFiles) {
                         blobFiles.addAll(
                                 dataFileToBlobFiles.getOrDefault(
                                         dataFile, Collections.emptyList()));
-                        AnchorDeletionFile anchorDv =
-                                rangeToAnchorDeletionFile.get(dataFile.nonNullRowIdRange());
-                        if (anchorDv != null) {
-                            binAnchorDvs.put(anchorDv.rowIdRange().from, anchorDv);
-                        }
                     }
+                    Map<AnchorDeletionFile, DeletionVector> binDvCache = new HashMap<>();
                     for (List<DataFileMeta> blobFilesToCompact :
-                            blobFileGroupsToCompact(blobFiles, binAnchorDvs, dvCache)) {
+                            blobFileGroupsToCompact(blobFiles, partitionAnchorDvs, binDvCache)) {
                         Range taskRange = checkContiguousRowRange(blobFilesToCompact);
                         tasks.add(
                                 new DataEvolutionBlobCompactTask(
                                         partition,
                                         blobFilesToCompact,
-                                        overlappingAnchorDeletionFiles(taskRange, binAnchorDvs)));
+                                        overlappingAnchorDeletionFiles(
+                                                taskRange, partitionAnchorDvs)));
                     }
                 } else {
                     for (DataFileMeta dataFile : dataFiles) {
@@ -667,21 +670,17 @@ public class DataEvolutionCompactCoordinator {
                         if (fileBlobFiles.isEmpty()) {
                             continue;
                         }
-                        TreeMap<Long, AnchorDeletionFile> fileAnchorDvs = new TreeMap<>();
-                        AnchorDeletionFile anchorDv =
-                                rangeToAnchorDeletionFile.get(dataFile.nonNullRowIdRange());
-                        if (anchorDv != null) {
-                            fileAnchorDvs.put(anchorDv.rowIdRange().from, anchorDv);
-                        }
+                        Map<AnchorDeletionFile, DeletionVector> fileDvCache = new HashMap<>();
                         for (List<DataFileMeta> blobFilesToCompact :
-                                blobFileGroupsToCompact(fileBlobFiles, fileAnchorDvs, dvCache)) {
+                                blobFileGroupsToCompact(
+                                        fileBlobFiles, partitionAnchorDvs, fileDvCache)) {
                             Range taskRange = checkContiguousRowRange(blobFilesToCompact);
                             tasks.add(
                                     new DataEvolutionBlobCompactTask(
                                             partition,
                                             blobFilesToCompact,
                                             overlappingAnchorDeletionFiles(
-                                                    taskRange, fileAnchorDvs)));
+                                                    taskRange, partitionAnchorDvs)));
                         }
                     }
                 }
@@ -1080,15 +1079,8 @@ public class DataEvolutionCompactCoordinator {
                         totalDeleted += dv.getCardinality();
                     } else {
                         long startOffset = intersection.from - anchorRange.from;
-                        long endOffset = intersection.to - anchorRange.from;
-                        long[] count = new long[] {0L};
-                        dv.forEachDeletedPosition(
-                                pos -> {
-                                    if (pos >= startOffset && pos <= endOffset) {
-                                        count[0]++;
-                                    }
-                                });
-                        totalDeleted += count[0];
+                        long endExclusive = intersection.to - anchorRange.from + 1L;
+                        totalDeleted += dv.rangeCardinality(startOffset, endExclusive);
                     }
                 }
             }
