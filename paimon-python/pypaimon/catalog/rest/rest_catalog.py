@@ -433,12 +433,24 @@ class RESTCatalog(Catalog):
         if not partitions:
             raise ValueError("Partitions list cannot be empty.")
         table = self.get_table(identifier)
+        # As in Java, only catalog-managed Format Tables unregister metadata.
+        # FileStore tables must truncate through a commit to remove the data.
+        if (isinstance(table, FormatTable)
+                and table.options().get('metastore.partitioned-table', '').lower() == 'true'):
+            # The legacy Python transport has no metadata drop endpoint.
+            drop_partitions = getattr(self._api, 'drop_partitions', None)
+            if drop_partitions is not None:
+                try:
+                    return drop_partitions(identifier, partitions)
+                except NoSuchResourceException as e:
+                    raise TableNotExistException(identifier) from e
+                except ForbiddenException as e:
+                    raise TableNoPermissionException(identifier) from e
+                except BadRequestException as e:
+                    raise IllegalArgumentError(str(e)) from e
         if isinstance(table, (FormatTable, IcebergTable, ObjectTable)):
             unsupported_type = type(table).__name__
-            raise ValueError(
-                f"drop_partitions is not supported for table type '{unsupported_type}'. "
-                "Only Paimon (FileStore) tables support this operation."
-            )
+            raise ValueError(f"drop_partitions is not supported for table type '{unsupported_type}'.")
         commit = table.new_batch_write_builder().new_commit()
         try:
             commit.truncate_partitions(partitions)

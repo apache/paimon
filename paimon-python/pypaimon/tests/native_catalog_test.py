@@ -145,6 +145,24 @@ def test_rest_table_uses_one_metadata_response(rest_catalog):  # noqa: F811
         assert cat._rest_api is None
 
 
+@pytest.mark.parametrize('managed', [True, False])
+def test_rest_drop_format_partitions(rest_catalog, managed):  # noqa: F811
+    cat, _ = rest_catalog
+    cat.create_table('default.t', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64()), ('dt', pa.string())]), partition_keys=['dt'],
+        options={'type': 'format-table', 'file.format': 'parquet',
+                 'metastore.partitioned-table': str(managed).lower()}), False)
+    first, second = {'dt': 'a'}, {'dt': 'b'}
+    if managed:
+        cat.create_partitions('default.t', [first, second])
+        cat.drop_partitions('default.t', [first, {'dt': 'missing'}])
+        assert [p.spec for p in cat.list_partitions_paged('default.t').elements] == [second]
+    else:
+        with pytest.raises(ValueError, match='FormatTable'):
+            cat.drop_partitions('default.t', [first])
+    assert cat._rest_api is None
+
+
 def test_filesystem_rejects_partition_only_primary_key(tmp_path):
     cat = CatalogFactory.create({'warehouse': str(tmp_path)})
     assert cat.catalog_context.native_catalog('filesystem') is not None

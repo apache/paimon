@@ -139,6 +139,9 @@ class NativeRESTApi:
     def create_partitions(self, identifier, partitions, ignore_if_exists):
         return self._call(self.catalog.create_partitions, identifier_pair(identifier), partitions, ignore_if_exists)
 
+    def drop_partitions(self, identifier, partitions):
+        return self._call(self.catalog.drop_partitions, identifier_pair(identifier), partitions)
+
     def list_partitions_paged(self, identifier, *args):
         rows, token = self._call(self.catalog.list_partitions_paged, identifier_pair(identifier), *args)
         return PagedList(partition_rows(rows), token)

@@ -1316,6 +1316,15 @@ class RESTCatalogServer:
                 return self._branches_handle(method, data, lookup_identifier)
             else:
                 return self._mock_response(ErrorResponse(None, None, "Not Found", 404), 404)
+        elif method == "POST" and path_parts[3:] == [ResourcePaths.PARTITIONS, "drop"]:
+            request = json.loads(data)
+            store = self.table_partitions_store.setdefault(lookup_identifier.get_full_name(), [])
+            specs = request["partitionSpecs"]
+            existing = [p.spec for p in store]
+            if not request["ignoreIfNotExists"] and any(spec not in existing for spec in specs):
+                return self._mock_response(ErrorResponse(None, None, "Missing partition", 404), 404)
+            store[:] = [p for p in store if p.spec not in specs]
+            return self._mock_response("{}", 200)
         elif len(path_parts) == 5 and path_parts[3] == ResourcePaths.TAGS:
             tag_name = RESTUtil.decode_string(path_parts[4])
             return self._tag_handle(method, lookup_identifier, tag_name, branch_part)
