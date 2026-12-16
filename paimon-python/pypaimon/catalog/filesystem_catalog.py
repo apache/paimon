@@ -40,7 +40,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.common.time_utils import (duration_to_iso8601,
                                         local_datetime_to_system_zone_millis)
-from pypaimon.execution.native.catalog import (
+from pypaimon.catalog.native_catalog import (
     filesystem_call, filesystem_catalog, identifier_pair, json_array, native_changes,
     schema_json, validate_tag_retention,
 )

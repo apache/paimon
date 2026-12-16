@@ -65,6 +65,9 @@ class FileStoreTable(Table):
 
     def _native_metadata_table(self, *, filesystem_only=False):
         """Use the same native table for metadata operations and reads."""
+        context = self.catalog_environment.catalog_context()
+        if context is None or not context.native_catalog_enabled():
+            return None
         from pypaimon.execution.native.table import _catalog_metastore, _table_catalog
 
         loader = self.catalog_environment.catalog_loader
@@ -168,7 +171,7 @@ class FileStoreTable(Table):
         """
         native = self._native_metadata_table(filesystem_only=True)
         if native is not None:
-            from pypaimon.execution.native.catalog import table_call
+            from pypaimon.catalog.native_catalog import table_call
             return table_call(native.rename_branch, from_branch, to_branch)
         branch_mgr = self.branch_manager()
         branch_mgr.rename_branch(from_branch, to_branch)
@@ -196,7 +199,7 @@ class FileStoreTable(Table):
 
         native = self._native_metadata_table()
         if native is not None:
-            from pypaimon.execution.native.catalog import table_call, validate_tag_retention
+            from pypaimon.catalog.native_catalog import table_call, validate_tag_retention
             validate_tag_retention(time_retained)
             return table_call(native.create_tag, tag_name, snapshot_id, ignore_if_exists, time_retained)
         snapshot_mgr = self.snapshot_manager()
@@ -225,7 +228,7 @@ class FileStoreTable(Table):
         """
         native = self._native_metadata_table()
         if native is not None:
-            from pypaimon.execution.native.catalog import table_call
+            from pypaimon.catalog.native_catalog import table_call
             return table_call(native.delete_tag, tag_name)
         tag_mgr = self.tag_manager()
         return tag_mgr.delete_tag(tag_name)
@@ -334,7 +337,7 @@ class FileStoreTable(Table):
         """
         native = self._native_metadata_table()
         if native is not None:
-            from pypaimon.execution.native.catalog import table_call
+            from pypaimon.catalog.native_catalog import table_call
             return table_call(native.rename_tag, old_name, new_name)
         tag_mgr = self.tag_manager()
         tag_mgr.rename_tag(old_name, new_name)
@@ -360,7 +363,7 @@ class FileStoreTable(Table):
         """
         native = self._native_metadata_table()
         if native is not None:
-            from pypaimon.execution.native.catalog import table_call, validate_tag_retention
+            from pypaimon.catalog.native_catalog import table_call, validate_tag_retention
             validate_tag_retention(time_retained)
             return table_call(native.replace_tag, tag_name, snapshot_id, time_retained)
         if snapshot_id is None:

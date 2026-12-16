@@ -24,7 +24,26 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from pypaimon.common.json_util import JSON
-from pypaimon.execution.native.table import _options_to_native
+from pypaimon.common.options.options_utils import OptionsUtils
+
+
+def _option_value_to_string(value) -> str:
+    """Stringify an option value for the Rust catalog.
+
+    Python bools stringify to ``'True'``/``'False'``; Rust parses booleans
+    case-sensitively, so emit lowercase ``'true'``/``'false'`` instead.
+    """
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (list, tuple, dict)):
+        return json.dumps(value)
+    return OptionsUtils.convert_to_string(value)
+
+
+def _options_to_native(options) -> dict:
+    """Encode all effective options for Rust; None represents an unset option."""
+    return {str(key): _option_value_to_string(value)
+            for key, value in options.items() if value is not None}
 
 
 class _CatalogHandles:

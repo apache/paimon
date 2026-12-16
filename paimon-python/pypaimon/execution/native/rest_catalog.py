@@ -32,7 +32,7 @@ from pypaimon.api.rest_exception import (
     ServiceUnavailableException,
 )
 from pypaimon.common.json_util import JSON
-from pypaimon.execution.native.catalog import identifier_pair, json_array, native_changes, schema_json
+from pypaimon.catalog.native_catalog import identifier_pair, json_array, native_changes, schema_json
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.instant import SnapshotInstant, TagInstant
 

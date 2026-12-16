@@ -87,7 +87,7 @@ class RESTCatalog(Catalog):
         self.warehouse = context.options.get(CatalogOptions.WAREHOUSE)
         resolved = None
         if type(self) is RESTCatalog:
-            from pypaimon.execution.native.catalog import configure_rest_catalog
+            from pypaimon.catalog.native_catalog import configure_rest_catalog
             resolved = configure_rest_catalog(context, config_required)
         self._rest_api = None
         if resolved is None:

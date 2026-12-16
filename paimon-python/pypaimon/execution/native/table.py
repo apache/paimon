@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from typing import Optional
 from urllib.parse import urlsplit
 
+from pypaimon.catalog.native_catalog import _option_value_to_string, _options_to_native
 from pypaimon.common.options.config import CatalogOptions, FuseOptions, OssOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 
@@ -88,25 +89,6 @@ def _filesystem_vector_table_supported(table):
     return (type(environment) is CatalogEnvironment
             and _catalog_metastore(environment.catalog_loader) == 'filesystem'
             and table.options.file_format() == 'parquet')
-
-
-def _option_value_to_string(value) -> str:
-    """Stringify an option value for the Rust catalog.
-
-    Python bools stringify to ``'True'``/``'False'``; Rust parses booleans
-    case-sensitively, so emit lowercase ``'true'``/``'false'`` instead.
-    """
-    if isinstance(value, bool):
-        return 'true' if value else 'false'
-    if isinstance(value, (list, tuple, dict)):
-        return json.dumps(value)
-    return OptionsUtils.convert_to_string(value)
-
-
-def _options_to_native(options) -> dict:
-    """Encode all effective options for Rust; None represents an unset option."""
-    return {str(key): _option_value_to_string(value)
-            for key, value in options.items() if value is not None}
 
 
 def _catalog_options(table) -> dict:
@@ -398,7 +380,7 @@ def _table_catalog(table, options):
     if type(context) is not CatalogContext:
         return None
     if metastore == 'filesystem':
-        from pypaimon.execution.native.catalog import filesystem_catalog
+        from pypaimon.catalog.native_catalog import filesystem_catalog
         return filesystem_catalog(context, table.file_io, options)
     return context.native_catalog(metastore, options)
 

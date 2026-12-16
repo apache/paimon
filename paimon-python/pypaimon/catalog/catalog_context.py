@@ -68,9 +68,12 @@ class CatalogContext:
             cache,
         )
 
+    def native_catalog_enabled(self):
+        return self.options is not None and self.options.get(CatalogOptions.NATIVE_ENABLED)
+
     def native_catalog(self, metastore, options=None):
         """Resolve lazily so catalog construction also works without the extension."""
-        if self.options is None or not self.options.get(CatalogOptions.NATIVE_ENABLED):
+        if not self.native_catalog_enabled():
             return None
-        from pypaimon.execution.native.catalog import native_catalog
+        from pypaimon.catalog.native_catalog import native_catalog
         return native_catalog(self, metastore, options)
