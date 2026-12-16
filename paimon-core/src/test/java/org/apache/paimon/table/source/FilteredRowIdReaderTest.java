@@ -19,6 +19,7 @@
 package org.apache.paimon.table.source;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -54,6 +55,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -293,23 +295,50 @@ public class FilteredRowIdReaderTest extends TableTestBase {
                         .copy(
                                 Collections.singletonMap(
                                         CoreOptions.GLOBAL_INDEX_THREAD_NUM.key(), "2"));
+        Snapshot snapshot = table.latestSnapshot().get();
         Predicate filter =
                 new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("target"));
         RoaringNavigableMap64 candidates = new RoaringNavigableMap64();
         candidates.addRange(new Range(0, 23));
 
+        // Saturate every thread of a bounded pool simultaneously before either caller submits
+        // helper tasks back into the same pool.
+        ExecutorService saturatedPool = Executors.newFixedThreadPool(2);
+        try {
+            CountDownLatch bothEntered = new CountDownLatch(2);
+            Future<RoaringNavigableMap64> first =
+                    saturatedPool.submit(
+                            () -> {
+                                bothEntered.countDown();
+                                assertThat(bothEntered.await(10, TimeUnit.SECONDS)).isTrue();
+                                return new FilteredRowIdReader(table, snapshot, null, filter)
+                                        .matchingRowIds(candidates, null, saturatedPool);
+                            });
+            Future<RoaringNavigableMap64> second =
+                    saturatedPool.submit(
+                            () -> {
+                                bothEntered.countDown();
+                                assertThat(bothEntered.await(10, TimeUnit.SECONDS)).isTrue();
+                                return new FilteredRowIdReader(table, snapshot, null, filter)
+                                        .matchingRowIds(candidates, null, saturatedPool);
+                            });
+
+            assertThat(first.get(15, TimeUnit.SECONDS).getLongCardinality()).isEqualTo(12L);
+            assertThat(second.get(15, TimeUnit.SECONDS).getLongCardinality()).isEqualTo(12L);
+        } finally {
+            saturatedPool.shutdownNow();
+        }
+
         ExecutorService pool = GlobalIndexReadThreadPool.getExecutorService(2);
         Future<RoaringNavigableMap64> first =
                 pool.submit(
                         () ->
-                                new FilteredRowIdReader(
-                                                table, table.latestSnapshot().get(), null, filter)
+                                new FilteredRowIdReader(table, snapshot, null, filter)
                                         .matchingRowIds(candidates));
         Future<RoaringNavigableMap64> second =
                 pool.submit(
                         () ->
-                                new FilteredRowIdReader(
-                                                table, table.latestSnapshot().get(), null, filter)
+                                new FilteredRowIdReader(table, snapshot, null, filter)
                                         .matchingRowIds(candidates));
 
         assertThat(first.get(15, TimeUnit.SECONDS).getLongCardinality()).isEqualTo(12L);
