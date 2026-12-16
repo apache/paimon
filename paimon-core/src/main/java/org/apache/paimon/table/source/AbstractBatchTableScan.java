@@ -51,10 +51,12 @@ import javax.annotation.Nullable;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
+import java.util.function.Function;
 
 import static org.apache.paimon.table.source.PushDownUtils.minmaxAvailable;
 
@@ -195,27 +197,37 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
     }
 
     /** Resolve both endpoints once, then read the changed ranges from the same end snapshot. */
-    public List<Range> prepareRowDiff(FileStoreTable table, @Nullable RowRangeIndex selection) {
+    public Plan planRowDiff(
+            FileStoreTable table,
+            @Nullable RowRangeIndex selection,
+            Function<List<Range>, Plan> endPlan) {
         checkHasNext();
         StartingScanner scanner = startingScanner();
         if (scanner instanceof EmptyResultStartingScanner) {
-            return Collections.emptyList();
+            return plan();
         }
         if (!(scanner instanceof IncrementalDiffStartingScanner)) {
             throw new IllegalStateException("row-diff requires an incremental snapshot interval.");
         }
         IncrementalDiffStartingScanner diff = (IncrementalDiffStartingScanner) scanner;
+        Set<Integer> fields = new HashSet<>();
         List<Range> changes =
-                new DataEvolutionChangePlanner(table).changedRanges(diff.start(), diff.end());
+                new DataEvolutionChangePlanner(table)
+                        .candidateRanges(diff.start(), diff.end(), fields);
         if (selection != null) {
             changes = Range.and(changes, selection.ranges());
         }
         if (changes.isEmpty()) {
             startingScanner = new EmptyResultStartingScanner(snapshotReader.snapshotManager());
-        } else {
-            withStartingSnapshot(diff.end());
+            return plan();
         }
-        return changes;
+        withStartingSnapshot(diff.end());
+        // Keep dependencies of the comparison even when the caller projects only a key.
+        if (!fields.isEmpty()) {
+            withReadType(null);
+        }
+        Plan result = endPlan.apply(changes);
+        return RowDiffSplit.attach(table, diff.start(), changes, fields, result);
     }
 
     /** Whether the resolved starting scanner implements an incremental DIFF. */

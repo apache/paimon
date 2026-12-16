@@ -5848,7 +5848,7 @@ public class CoreOptions implements Serializable {
         DIFF("diff", "Get diff by comparing data of end snapshot with data of start snapshot."),
         ROW_DIFF(
                 "row-diff",
-                "Read live rows inserted or rewritten between Data Evolution snapshots, skipping ordinary compaction.");
+                "Read rows added or changed between two Data Evolution snapshots, excluding deletions.");
 
         private final String value;
         private final String description;

@@ -1,0 +1,268 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.table.source;
+
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.globalindex.DataEvolutionBatchScan;
+import org.apache.paimon.globalindex.IndexedSplit;
+import org.apache.paimon.io.DataInputView;
+import org.apache.paimon.io.DataOutputView;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.CloseableIterator;
+import org.apache.paimon.utils.InternalRowUtils;
+import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
+import org.apache.paimon.utils.RowRangeIndex;
+
+import org.apache.paimon.shade.guava30.com.google.common.io.ByteStreams;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.NavigableMap;
+import java.util.OptionalLong;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
+
+import static org.apache.paimon.utils.Preconditions.checkState;
+
+/** End-snapshot candidates with the matching start-snapshot files for worker-side comparison. */
+final class RowDiffSplit extends IndexedSplit {
+    private static final long serialVersionUID = 1L;
+    private final List<Split> before;
+    private final int[] projection;
+
+    private RowDiffSplit(IndexedSplit end, List<Split> before, int[] projection) {
+        super(end.dataSplit(), end.rowRanges(), null);
+        this.before = before;
+        this.projection = projection;
+    }
+
+    @Override
+    public OptionalLong mergedRowCount() {
+        // Candidate counts are not exact until the two versions have been compared.
+        return OptionalLong.empty();
+    }
+
+    private static TableScan.Plan scan(
+            FileStoreTable table, Snapshot snapshot, List<Range> ranges) {
+        RowRangeIndex index = RowRangeIndex.create(ranges);
+        List<Split> splits =
+                table.newSnapshotReader()
+                        .withMode(ScanMode.ALL)
+                        .withSnapshot(snapshot)
+                        .withRowRangeIndex(index)
+                        .read()
+                        .splits();
+        return DataEvolutionBatchScan.wrapToIndexSplits(splits, index, null);
+    }
+
+    static TableScan.Plan attach(
+            FileStoreTable table,
+            Snapshot start,
+            List<Range> candidates,
+            Set<Integer> fields,
+            TableScan.Plan end) {
+        if (fields.isEmpty() || end.splits().isEmpty()) {
+            return end;
+        }
+        checkState(
+                !table.coreOptions().queryAuthEnabled(),
+                "Row diff cannot compare masked columns with query authorization.");
+        RowType type = table.rowType();
+        int[] projection =
+                IntStream.range(0, type.getFieldCount())
+                        .filter(i -> fields.contains(type.getFields().get(i).id()))
+                        .toArray();
+        // Compaction can change file boundaries. Match intervals by row ID, not by file name.
+        NavigableMap<Long, IndexedSplit> starts = new TreeMap<>();
+        for (Split split : scan(table, start, candidates).splits()) {
+            IndexedSplit indexed = (IndexedSplit) split;
+            for (Range r : indexed.rowRanges()) {
+                starts.put(
+                        r.from,
+                        new IndexedSplit(indexed.dataSplit(), Collections.singletonList(r), null));
+            }
+        }
+        List<Split> result = new ArrayList<>();
+        for (Split split : end.splits()) {
+            IndexedSplit indexed = (IndexedSplit) split;
+            List<Split> before = new ArrayList<>();
+            for (Range r : indexed.rowRanges()) {
+                Map.Entry<Long, IndexedSplit> entry = starts.floorEntry(r.from);
+                if (entry == null) {
+                    entry = starts.ceilingEntry(r.from);
+                }
+                while (entry != null && entry.getKey() <= r.to) {
+                    IndexedSplit old = entry.getValue();
+                    Range overlap = Range.intersection(old.rowRanges().get(0), r);
+                    if (overlap != null) {
+                        DataSplit data =
+                                old.dataSplit()
+                                        .filterDataFile(
+                                                file ->
+                                                        Range.intersection(
+                                                                        file.nonNullRowIdRange(),
+                                                                        overlap)
+                                                                != null)
+                                        .get();
+                        before.add(
+                                new IndexedSplit(data, Collections.singletonList(overlap), null));
+                    }
+                    entry = starts.higherEntry(entry.getKey());
+                }
+            }
+            result.add(before.isEmpty() ? indexed : new RowDiffSplit(indexed, before, projection));
+        }
+        return () -> result;
+    }
+
+    static List<Range> changedRanges(
+            FileStoreTable table,
+            Snapshot start,
+            Snapshot end,
+            List<Range> candidates,
+            Set<Integer> fields) {
+        checkState(
+                !table.coreOptions().queryAuthEnabled(),
+                "Cannot expose raw changed row IDs with query authorization.");
+        RoaringNavigableMap64 changed =
+                GlobalIndexLiveRowFilter.snapshotRows(table, start, null, candidates);
+        changed.or(GlobalIndexLiveRowFilter.snapshotRows(table, end, null, candidates));
+        if (!fields.isEmpty()) {
+            for (Split split :
+                    attach(table, start, candidates, fields, scan(table, end, candidates))
+                            .splits()) {
+                if (split instanceof RowDiffSplit) {
+                    changed.andNot(
+                            ((RowDiffSplit) split).unchanged(table::newRead, table.rowType()));
+                }
+            }
+        }
+        return Range.and(candidates, changed.toRangeList());
+    }
+
+    IndexedSplit refine(Supplier<InnerTableRead> factory, RowType type) {
+        RoaringNavigableMap64 keep = new RoaringNavigableMap64();
+        rowRanges().forEach(keep::addRange);
+        keep.andNot(unchanged(factory, type));
+        return new IndexedSplit(dataSplit(), keep.toRangeList(), null);
+    }
+
+    private RoaringNavigableMap64 unchanged(Supplier<InnerTableRead> factory, RowType type) {
+        RowType readType = SpecialFields.rowTypeWithRowId(type.project(projection));
+        int id = readType.getFieldCount() - 1;
+        RoaringNavigableMap64 same = new RoaringNavigableMap64();
+        // The streams can differ due to inserts and deletion vectors. Compare only matching IDs.
+        try (CloseableIterator<InternalRow> left =
+                        factory.get()
+                                .withReadType(readType)
+                                .createReader(before)
+                                .toCloseableIterator();
+                CloseableIterator<InternalRow> right =
+                        factory.get()
+                                .withReadType(readType)
+                                .createReader(new IndexedSplit(dataSplit(), rowRanges(), null))
+                                .toCloseableIterator()) {
+            InternalRow old = left.hasNext() ? left.next() : null;
+            while (old != null && right.hasNext()) {
+                InternalRow row = right.next();
+                long rowId = row.getLong(id);
+                while (old != null && old.getLong(id) < rowId) {
+                    old = left.hasNext() ? left.next() : null;
+                }
+                if (old != null && old.getLong(id) == rowId && equalValues(old, row, readType)) {
+                    same.add(rowId);
+                }
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to compare Data Evolution snapshot rows", e);
+        }
+        return same;
+    }
+
+    private static boolean equalValues(InternalRow a, InternalRow b, RowType type)
+            throws IOException {
+        for (int i = 0; i < type.getFieldCount() - 1; i++) {
+            Object left = InternalRowUtils.get(a, i, type.getTypeAt(i));
+            Object right = InternalRowUtils.get(b, i, type.getTypeAt(i));
+            if (left instanceof Blob && right instanceof Blob) {
+                if (!left.equals(right) && !equalBlobs((Blob) left, (Blob) right)) {
+                    return false;
+                }
+            } else if (!InternalRowUtils.equals(left, right, type.getTypeAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean equalBlobs(Blob left, Blob right) throws IOException {
+        try (InputStream a = left.newInputStream();
+                InputStream b = right.newInputStream()) {
+            byte[] x = new byte[8192];
+            byte[] y = new byte[x.length];
+            while (true) {
+                int size = ByteStreams.read(a, x, 0, x.length);
+                if (size != ByteStreams.read(b, y, 0, y.length) || !Arrays.equals(x, y)) {
+                    return false;
+                }
+                if (size < x.length) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    void serializeDiff(DataOutputView out) throws IOException {
+        super.serialize(out);
+        out.writeInt(projection.length);
+        for (int field : projection) {
+            out.writeInt(field);
+        }
+        out.writeInt(before.size());
+        for (Split split : before) {
+            ((IndexedSplit) split).serialize(out);
+        }
+    }
+
+    static RowDiffSplit deserializeDiff(DataInputView in) throws IOException {
+        IndexedSplit end = IndexedSplit.deserialize(in);
+        int[] fields = new int[in.readInt()];
+        for (int i = 0; i < fields.length; i++) {
+            fields[i] = in.readInt();
+        }
+        int size = in.readInt();
+        List<Split> before = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            before.add(IndexedSplit.deserialize(in));
+        }
+        return new RowDiffSplit(end, before, fields);
+    }
+}

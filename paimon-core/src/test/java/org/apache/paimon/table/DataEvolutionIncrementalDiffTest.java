@@ -26,6 +26,8 @@ import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BlobData;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
@@ -68,6 +70,7 @@ import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.SplitSerializer;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataTypes;
@@ -792,6 +795,132 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                         Collections.singletonMap(
                                 CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT.key(), "true"));
         assertThat(collect(rowDiff(configured, "1,2"))).containsExactly(row(1, "b", "new"));
+    }
+
+    @Test
+    void testRowDiffSkipsCopiedRowsInPartialUpdate() throws Exception {
+        FileStoreTable table = create();
+        InternalRow[] original = new InternalRow[1000];
+        InternalRow[] updates = new InternalRow[1000];
+        for (int i = 0; i < original.length; i++) {
+            original[i] = row(i, "same", "old");
+            updates[i] = GenericRow.of(text(i % 100 == 0 ? "new" : "old"));
+        }
+        write(table, original);
+        update(table, new String[] {"f2"}, 0, updates);
+        ReadBuilder builder = rowDiff(table, "1,2").withProjection(new int[] {0});
+        List<Split> splits = new ArrayList<>();
+        for (Split split : builder.newScan().plan().splits()) {
+            splits.add(SplitSerializer.deserialize(SplitSerializer.serialize(split)));
+        }
+        assertThat(collect(builder, splits))
+                .extracting(r -> r.getInt(0))
+                .containsExactly(0, 100, 200, 300, 400, 500, 600, 700, 800, 900);
+        assertThat(collect(rowDiff(table, "1,2").withProjection(new int[0]))).hasSize(10);
+    }
+
+    @Test
+    void testRowDiffComparesEndpoints() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", null), row(2, "c", "same"));
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("new")),
+                GenericRow.of(text("new")),
+                GenericRow.of(text("same")));
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("old")),
+                GenericRow.of(text("new")),
+                GenericRow.of(text("same")));
+        assertThat(collect(rowDiff(table, "1,3"))).containsExactly(row(1, "b", "new"));
+        assertThat(collect(rowDiff(table, "2,3"))).containsExactly(row(0, "a", "old"));
+    }
+
+    @Test
+    void testRowDiffAcrossFilesAndDeletes() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        write(table, row(2, "c", "old"), row(3, "d", "old"));
+        deleteRows(table, 1);
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("old")),
+                GenericRow.of(text("new")));
+        update(
+                table,
+                new String[] {"f1"},
+                2,
+                GenericRow.of(text("changed")),
+                GenericRow.of(text("d")));
+        write(table, row(4, "added", "new"));
+        assertThat(collect(rowDiff(table, "2,6").withProjection(new int[] {0})))
+                .containsExactlyInAnyOrder(GenericRow.of(2), GenericRow.of(4));
+        DataEvolutionChangePlanner planner = new DataEvolutionChangePlanner(table);
+        assertThat(
+                        planner.changedRanges(
+                                table.snapshotManager().snapshot(2),
+                                table.snapshotManager().snapshot(6)))
+                .containsExactly(new Range(1, 2), new Range(4, 4));
+        assertThat(
+                        collect(
+                                rowDiff(table, "2,6")
+                                        .withRowRanges(
+                                                Arrays.asList(new Range(0, 0), new Range(3, 3)))))
+                .isEmpty();
+    }
+
+    @Test
+    void testRowDiffComparesBlobContents() throws Exception {
+        FileStoreTable table =
+                create().copy(
+                                Collections.singletonMap(
+                                        CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "128 mb"));
+        write(
+                table,
+                GenericRow.of(0, text("a"), null, new BlobData(new byte[] {1})),
+                GenericRow.of(1, text("b"), null, new BlobData(new byte[] {2})));
+        update(
+                table,
+                new String[] {"f3"},
+                0,
+                GenericRow.of(new BlobData(new byte[] {1})),
+                GenericRow.of(new BlobData(new byte[] {3})));
+        assertThat(collect(rowDiff(table, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(1));
+    }
+
+    @Test
+    void testRowDiffComparesNestedValues() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column(
+                                "metrics",
+                                DataTypes.MAP(DataTypes.STRING(), DataTypes.ARRAY(DataTypes.INT())))
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.WRITE_ONLY.key(), "true")
+                        .build();
+        catalog.createTable(identifier("nested"), schema, false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier("nested"));
+        GenericMap original =
+                new GenericMap(
+                        Collections.singletonMap(text("k"), new GenericArray(new int[] {1, 2})));
+        GenericMap changed =
+                new GenericMap(
+                        Collections.singletonMap(text("k"), new GenericArray(new int[] {1, 3})));
+        write(table, GenericRow.of(0, original), GenericRow.of(1, original));
+        update(table, new String[] {"metrics"}, 0, GenericRow.of(original), GenericRow.of(changed));
+        assertThat(collect(rowDiff(table, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(1));
     }
 
     @Test

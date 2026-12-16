@@ -90,13 +90,22 @@ public final class DataEvolutionChangePlanner {
         this.indexFileHandler = table.store().newIndexFileHandler();
     }
 
-    /** All written or removed row ranges, independent of the requested projection. */
+    /** Row IDs with different values or visibility at the two endpoints. */
     public List<Range> changedRanges(Snapshot start, Snapshot end) {
+        Set<Integer> fields = new HashSet<>();
+        List<Range> candidates = candidateRanges(start, end, fields);
+        if (candidates.isEmpty()) {
+            return candidates;
+        }
+        return RowDiffSplit.changedRanges(table, start, end, candidates, fields);
+    }
+
+    List<Range> candidateRanges(Snapshot start, Snapshot end, Set<Integer> fields) {
         checkState(
                 table.coreOptions().dataEvolutionEnabled(),
                 "Row diff requires a Data Evolution table.");
         try {
-            return plan(start, end, null)
+            return plan(start, end, null, fields)
                     .orElseThrow(
                             () ->
                                     new IllegalStateException(
@@ -115,7 +124,7 @@ public final class DataEvolutionChangePlanner {
         checkState(
                 !table.coreOptions().queryAuthEnabled(),
                 "Cannot expose raw deleted row IDs with query authorization.");
-        List<Range> ranges = changedRanges(start, end);
+        List<Range> ranges = candidateRanges(start, end, new HashSet<>());
         // IDs allocated after the starting snapshot cannot contribute a net deletion.
         if (start.nextRowId() != null && start.nextRowId() > 0) {
             ranges =
@@ -135,6 +144,15 @@ public final class DataEvolutionChangePlanner {
     /** An absent result requires a full refresh. A present empty list advances only the cursor. */
     public Optional<List<Range>> plan(
             Snapshot start, Snapshot end, @Nullable Set<Integer> dependencies) throws IOException {
+        return plan(start, end, dependencies, null);
+    }
+
+    private Optional<List<Range>> plan(
+            Snapshot start,
+            Snapshot end,
+            @Nullable Set<Integer> dependencies,
+            @Nullable Set<Integer> writtenFields)
+            throws IOException {
         if (start.id() > end.id()) {
             return Optional.empty();
         }
@@ -158,7 +176,12 @@ public final class DataEvolutionChangePlanner {
                             return Optional.empty();
                         }
                     } else if (!collectChanges(
-                            previous, next, delta.getRight(), dependencies, changes)) {
+                            previous,
+                            next,
+                            delta.getRight(),
+                            dependencies,
+                            changes,
+                            writtenFields)) {
                         return Optional.empty();
                     }
                     previous = next;
@@ -182,7 +205,8 @@ public final class DataEvolutionChangePlanner {
             Snapshot after,
             List<ManifestEntry> delta,
             @Nullable Set<Integer> dependencies,
-            List<Range> changes)
+            List<Range> changes,
+            @Nullable Set<Integer> writtenFields)
             throws IOException {
         Long oldNextRowId = before.nextRowId();
         Long newNextRowId = after.nextRowId();
@@ -221,6 +245,11 @@ public final class DataEvolutionChangePlanner {
                 return false;
             }
             Range range = file.nonNullRowIdRange();
+            if (writtenFields != null && range.from < oldNextRowId) {
+                TableSchema schema =
+                        schemas.computeIfAbsent(file.schemaId(), table.schemaManager()::schema);
+                writtenFields.addAll(DataEvolutionUtils.fileFieldIds(schema, file));
+            }
             if (entry.kind() == FileKind.DELETE) {
                 changes.add(range);
             } else if (range.from >= oldNextRowId) {

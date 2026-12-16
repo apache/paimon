@@ -63,6 +63,13 @@ public class DataEvolutionTableRead extends AppendTableRead {
     @Override
     public RecordReader<InternalRow> createReader(Split split) throws IOException {
         QueryAuthContext queryAuthContext = unwrapQueryAuthSplit(split);
+        if (queryAuthContext.split() instanceof RowDiffSplit) {
+            RowDiffSplit diff = (RowDiffSplit) queryAuthContext.split();
+            IndexedSplit selected = diff.refine(readFactory, schema().logicalRowType());
+            return selected.rowRanges().isEmpty()
+                    ? new EmptyRecordReader<>()
+                    : createSelectedReader(selected, queryAuthContext, executeFilter);
+        }
         if (queryAuthContext.split() instanceof IndexQuerySplit) {
             return createIndexQueryReader(
                     (IndexQuerySplit) queryAuthContext.split(), queryAuthContext);
