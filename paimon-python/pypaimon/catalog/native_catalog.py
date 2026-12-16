@@ -83,8 +83,7 @@ def _catalog_class():
         from pypaimon_rust.datafusion import PaimonCatalog
     except ImportError:
         return None
-    # Older companion wheels support direct table execution only.
-    return PaimonCatalog if 'table_from_rest_response' in vars(PaimonCatalog) else None
+    return PaimonCatalog
 
 
 def configure_rest_catalog(context, config_required):
@@ -156,6 +155,11 @@ def schema_json(schema):
 
 def json_array(records):
     return '[' + ','.join(JSON.to_json(record) for record in records) + ']'
+
+
+def partition_rows(rows):
+    from pypaimon.api.api_response import Partition
+    return [JSON.from_json(json.dumps(row), Partition) for row in json.loads(rows)]
 
 
 def native_changes(changes, *, load_schema=None):

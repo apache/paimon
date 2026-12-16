@@ -536,12 +536,6 @@ class CachingFileIO(FileIO):
 
     def invalidate_cache(self, paths) -> None:
         """Discard cached blocks and sizes before a non-concurrent metadata replacement."""
-        context = vars(self).get('catalog_context')
-        if context is not None:
-            paths = list(paths)
-            native = context.native_catalog('filesystem')
-            if native is not None:
-                native.invalidate_files(paths)
         if self._cache is not None:
             for path in paths:
                 self._cache.invalidate(path)

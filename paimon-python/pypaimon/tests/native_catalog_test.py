@@ -37,9 +37,7 @@ pytestmark = pytest.mark.native_plan
 
 @pytest.fixture(params=['filesystem', 'rest'])
 def catalog(request, tmp_path):
-    native = pytest.importorskip('pypaimon_rust.datafusion')
-    if not hasattr(native.PaimonCatalog, 'table_from_rest_response'):
-        pytest.skip('requires catalog bindings')
+    pytest.importorskip('pypaimon_rust.datafusion')
     if request.param == 'rest':
         return request.getfixturevalue('rest_catalog')[0]
     cat = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -136,13 +134,12 @@ def test_format_metadata_cache_spans_get_table_only_within_catalog(catalog, tmp_
 
 def test_rest_table_uses_one_metadata_response(rest_catalog):  # noqa: F811
     cat, server = rest_catalog
-    if cat.context.native_catalog('rest') is None:
-        pytest.skip('requires catalog bindings')
+    assert cat.context.native_catalog('rest') is not None
     _create(cat)
     assert cat._rest_api is None
     with patch.object(server, '_table_handle', wraps=server._table_handle) as calls:
         table = cat.get_table('default.t')
-        assert table._native_table().rest_table_uuid() == table.catalog_environment.uuid
+        assert table._native_table().uuid() == table.catalog_environment.uuid
         assert table.copy({'read.batch-size': '2'})._native_table().location() == table.table_path
         assert calls.call_count == 1
         assert cat._rest_api is None
@@ -150,14 +147,37 @@ def test_rest_table_uses_one_metadata_response(rest_catalog):  # noqa: F811
 
 def test_filesystem_rejects_partition_only_primary_key(tmp_path):
     cat = CatalogFactory.create({'warehouse': str(tmp_path)})
-    if cat.catalog_context.native_catalog('filesystem') is None:
-        pytest.skip('requires catalog bindings')
+    assert cat.catalog_context.native_catalog('filesystem') is not None
     cat.create_database('default', True)
     schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64()), ('v', pa.string())]),
                                         partition_keys=['id'], primary_keys=['id'], options={'bucket': '1'})
     with pytest.raises(ValueError, match='Primary key constraint'):
         cat.create_table('default.t', schema, False)
     assert cat.list_tables('default') == []
+
+
+def test_filesystem_fast_forward_replaces_cached_snapshot_on_a_retained_table(tmp_path):
+    from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
+
+    cat = CatalogFactory.create({'warehouse': str(tmp_path), 'local-cache.enabled': 'true',
+                                 'local-cache.dir': str(tmp_path / 'cache')})
+    cat.create_database('default', True)
+    _create(cat)
+    main = cat.get_table('default.t')
+    _write(main, [{'id': 1}])
+    main.create_tag('base')
+    cat.create_branch('default.t', 'dev', tag_name='base')
+    _write(cat.get_table('default.t$branch_dev'), [{'id': 2}])
+    _write(main, [{'id': 3}])
+    assert _read(main) == [1, 3]
+    handle = main._native_table()
+    with patch.object(FileSystemBranchManager, 'fast_forward', side_effect=AssertionError('unexpected Python copy')):
+        cat.fast_forward('default.t', 'dev')
+    assert main._native_table() is handle
+    assert _read(main) == [1, 2]
+    with patch('pypaimon.catalog.catalog_utils.list_partitions_from_file_system',
+               side_effect=AssertionError('unexpected Python manifest scan')):
+        assert sum(p.record_count for p in cat.list_partitions_paged('default.t').elements) == 2
 
 
 def test_table_tag_operations_share_the_read_handle(catalog):

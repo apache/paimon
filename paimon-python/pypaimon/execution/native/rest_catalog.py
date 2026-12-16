@@ -23,7 +23,7 @@ from pypaimon.api.api_request import CreateFunctionRequest
 from pypaimon.api.api_response import (
     AuthTableQueryResponse, GetDatabaseResponse, GetFunctionResponse,
     GetTableResponse, GetTableTokenResponse, GetTagResponse, ListPermissionsResponse, ListPoliciesResponse,
-    PagedList, Partition,
+    PagedList,
 )
 from pypaimon.api.rest_api import RESTApi
 from pypaimon.api.rest_exception import (
@@ -32,7 +32,7 @@ from pypaimon.api.rest_exception import (
     ServiceUnavailableException,
 )
 from pypaimon.common.json_util import JSON
-from pypaimon.catalog.native_catalog import identifier_pair, json_array, native_changes, schema_json
+from pypaimon.catalog.native_catalog import identifier_pair, json_array, native_changes, partition_rows, schema_json
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.instant import SnapshotInstant, TagInstant
 
@@ -141,7 +141,7 @@ class NativeRESTApi:
 
     def list_partitions_paged(self, identifier, *args):
         rows, token = self._call(self.catalog.list_partitions_paged, identifier_pair(identifier), *args)
-        return PagedList([JSON.from_json(json.dumps(row), Partition) for row in json.loads(rows)], token)
+        return PagedList(partition_rows(rows), token)
 
     def create_branch(self, identifier, branch, tag):
         return self._call(self.catalog.create_branch, identifier_pair(identifier), branch, tag)

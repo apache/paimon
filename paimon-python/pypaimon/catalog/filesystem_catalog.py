@@ -41,7 +41,7 @@ from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.common.time_utils import (duration_to_iso8601,
                                         local_datetime_to_system_zone_millis)
 from pypaimon.catalog.native_catalog import (
-    filesystem_call, filesystem_catalog, identifier_pair, json_array, native_changes,
+    filesystem_call, filesystem_catalog, identifier_pair, json_array, native_changes, partition_rows,
     schema_json, validate_tag_retention,
 )
 from pypaimon.filesystem.caching_file_io import CachingFileIO
@@ -72,8 +72,6 @@ class FileSystemCatalog(Catalog):
         self.file_io = CachingFileIO.wrap_with_caching_if_needed(
             FileIO.get(self.warehouse, self.catalog_options), self.catalog_options,
             self._cache_manager)
-        if type(self.file_io) is CachingFileIO:
-            self.file_io.catalog_context = self.catalog_context
 
     def list_databases(self) -> List[str]:
         native = self._native_catalog()
@@ -389,10 +387,23 @@ class FileSystemCatalog(Catalog):
             page_token: Optional[str] = None,
             partition_name_pattern: Optional[str] = None,
     ) -> PagedList[Partition]:
-        from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
+        from pypaimon.catalog.catalog_utils import _page_partitions, list_partitions_from_file_system
 
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
+
+        native = self._native_catalog()
+        if native is not None:
+            # Filesystem catalogs return all manifest partitions in a single page.
+            rows, _ = filesystem_call(native.list_partitions_paged, identifier=identifier)
+            partitions = partition_rows(rows)
+            if partitions and len(partitions[0].spec) > 1:
+                keys = self.get_table_schema(identifier).partition_keys
+                for part in partitions:
+                    part.spec = {key: part.spec[key] for key in keys}
+            # Preserve the binary-key order for colliding display names.
+            partitions.sort(key=lambda part: ','.join(f'{k}={v}' for k, v in sorted(part.spec.items())))
+            return _page_partitions(partitions, max_results, page_token, partition_name_pattern)
 
         table = self.get_table(identifier)
         return list_partitions_from_file_system(
@@ -652,6 +663,22 @@ class FileSystemCatalog(Catalog):
         check_not_system_table(identifier, "fast_forward")
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
             raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
+        native = self._native_catalog()
+        if native is not None:
+            if isinstance(self.file_io, CachingFileIO):
+                # Rust invalidates its own FileIO. Python snapshot and schema
+                # readers may also have cached files the fast-forward replaces.
+                from pypaimon.branch.branch_manager import BranchManager
+                root = BranchManager.branch_path(self.get_table_path(identifier),
+                                                 identifier.get_branch_name_or_default())
+                try:
+                    for directory in (f'{root}/snapshot', f'{root}/schema'):
+                        if self.file_io.exists(directory):
+                            self.file_io.invalidate_cache(entry.path for entry in self.file_io.list_status(directory))
+                except OSError as exc:
+                    raise RuntimeError(f"Failed to invalidate cached metadata for {identifier}") from exc
+            return filesystem_call(native.fast_forward, branch_name, identifier=identifier)
+
         table_path = self.get_table_path(identifier)
         current_branch = identifier.get_branch_name_or_default()
         schema_manager = SchemaManager(self.file_io, table_path, current_branch)
