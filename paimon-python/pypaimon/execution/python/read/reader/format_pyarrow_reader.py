@@ -404,7 +404,9 @@ class FormatPyArrowReader(RecordBatchReader):
                  row_ranges: Optional[List[Tuple[int, int]]] = None,
                  row_group_cache: Optional[_DecodedRowGroupCache] = None,
                  file_size: Optional[int] = None):
-        file_io = file_io._resolve_for_path(file_path)
+        resolve = getattr(file_io, '_resolve_for_path', None)
+        if callable(resolve):
+            file_io = resolve(file_path)
         self._predicate_field_names = predicate_field_names or set()
         file_path_for_pyarrow = file_io.to_filesystem_path(file_path)
         self._row_group_cache = row_group_cache
