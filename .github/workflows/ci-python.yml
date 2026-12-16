@@ -31,7 +31,7 @@ env:
 
 jobs:
   rust-backend:
-    name: Build paimon-rust main (e56883dd) with catalog fixes
+    name: Build paimon-rust main (009a0eb2)
     runs-on: ubuntu-latest
     container: rust:1.98.0-bookworm
     timeout-minutes: 50
@@ -43,23 +43,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: apache/paimon-rust
-          ref: e56883ddc92bb32dcc56668684c0012d76798dfc
+          ref: 009a0eb2171c53a97ece62d3f2bdfd3042372fb8
           persist-credentials: false
-      - name: Apply pinned catalog fixes pending the 0.6.0 release
-        shell: bash
-        run: |
-          # Checkout's temporary Git configuration ends before this container step.
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          fixes=(
-            0e64e82ac1ac589de0064cbc752fa40c637fb960  # apache/paimon-rust#1673
-            5a3508fceaddf70683a1c24c2f712d6243f0c63b  # apache/paimon-rust#1673
-            8627c81b1f40d278cb0cfa8aa004345101833628  # apache/paimon-rust#1672
-            d1b8b2d08eee9b8568f2a4868566c91d2d494eed  # apache/paimon-rust#1671
-            b95ab600b427a034f741eff9628610a174371d5d  # apache/paimon-rust#1670
-            b5f96c9c3aee10429b48112834bb408b25441e79  # apache/paimon-rust#1669
-          )
-          git fetch --no-tags --depth=2 origin "${fixes[@]}"
-          git cherry-pick --no-commit "${fixes[@]}"
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |
