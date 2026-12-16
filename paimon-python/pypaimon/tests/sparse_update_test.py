@@ -17,6 +17,7 @@
 from datetime import date, time
 from decimal import Decimal
 from struct import pack
+from unittest.mock import patch
 
 import pandas as pd
 import pyarrow as pa
@@ -30,14 +31,6 @@ from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.key_value import KeyValue
 from pypaimon.table.row.row_kind import RowKind
-
-
-pytestmark = [
-    pytest.mark.python_plan,
-    pytest.mark.python_read,
-    pytest.mark.python_write,
-    pytest.mark.python_commit,
-]
 
 
 def _create_table(tmp_path, options=None, partitioned=False):
@@ -149,8 +142,9 @@ def test_sparse_update_write_type_requires_routing_columns(tmp_path):
     builder = catalog.get_table(table_name).new_batch_write_builder()
     writer = builder.new_write()
     try:
-        with pytest.raises(ValueError, match=r"required columns: \['c', 'id', 'pt'\]"):
-            writer.with_write_type(['a'])
+        for missing in ('c', 'id', 'pt'):
+            with pytest.raises(ValueError, match=f"'{missing}'"):
+                writer.with_write_type([name for name in ('pt', 'id', 'c') if name != missing])
         writer.with_write_type(['pt', 'id', 'c'])
         with pytest.raises(ValueError, match=r'Cannot write null to non-null column\(c\)'):
             writer.write_row(GenericRow(['part', 1, None], None))
@@ -172,6 +166,29 @@ def test_sparse_update_named_row_validates_only_selected_columns(tmp_path):
         commit.close()
 
     assert _read(table.new_read_builder()).to_pydict() == {'id': [1], 'a': [21], 'b': [7], 'c': [8]}
+
+
+@pytest.mark.native_plan
+@pytest.mark.parametrize('postpone', [False, True])
+def test_native_sparse_update_keeps_one_writer_across_projections(tmp_path, postpone):
+    from pypaimon.write.write_dispatch import NativeTableWrite
+
+    _, table = _create_table(tmp_path, {'bucket': '-2' if postpone else '1', 'write.native.enabled': 'true'})
+    builder = (table.new_postpone_fixed_bucket_write_builder() if postpone else table.new_batch_write_builder())
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+        with patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python write selected')):
+            writer.with_write_type(['a', 'id']).write_row(GenericRow([11, 1], None))
+            writer.with_write_type(['id', 'b']).write_arrow_batch(_batch(id=[1], b=[None]))
+            writer.with_write_type(['c', 'b', 'id', 'a']).write_row(GenericRow([50, 40, 2, 30], None))
+            commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    assert _read(table.new_read_builder()).sort_by('id').to_pydict() == {
+        'id': [1, 2], 'a': [11, 30], 'b': [None, 40], 'c': [8, 50],
+    }
 
 
 def test_sparse_update_postpone_buffers_each_input_projection(tmp_path):

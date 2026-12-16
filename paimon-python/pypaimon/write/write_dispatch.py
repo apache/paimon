@@ -108,7 +108,7 @@ class NativeTableWrite:
             self._python_writer.with_write_type(names)
             return self
         full_names = self._execution._table_schema.names
-        if (self.table.is_primary_key_table
+        if (self.table.is_primary_key_table and not self._execution._sparse_update
                 and not (len(names) == len(full_names) and set(names) == set(full_names))):
             self._switch_to_python().with_write_type(names)
             return self

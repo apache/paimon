@@ -18,7 +18,7 @@
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import ChangelogProducer
+from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
@@ -87,6 +87,7 @@ class NativeTableWrite:
         self._written = False
         self._batch_committed = False
         self._table_schema = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
+        self._sparse_update = table.is_primary_key_table and table.options.merge_engine() == MergeEngine.SPARSE_UPDATE
         self._schema = self._table_schema
         self._write_cols = None
         self._blob_consumer = None
@@ -101,7 +102,7 @@ class NativeTableWrite:
 
     def with_write_type(self, write_cols):
         names = validate_write_columns(write_cols)
-        if self.table.is_primary_key_table:
+        if self.table.is_primary_key_table and not self._sparse_update:
             if len(names) == len(self._table_schema.names) and set(names) == set(self._table_schema.names):
                 # Python treats a complete PK write type as the unchanged table
                 # schema. It does not configure a PK column-subset writer.
@@ -201,12 +202,16 @@ class NativeTableWrite:
         # selection excludes video, so ordinary Parquet/BLOB writes do not roll.
 
     def write_row(self, row):
-        values = row_to_named_values(row, self.table.table_schema.fields)
         names = self._schema.names
+        fields = self.table.table_schema.fields
+        if self._sparse_update and self._write_cols is not None:
+            # Positional rows follow the current projection, including reordered keys.
+            fields = [self.table.field_dict[name] for name in names]
+        values = row_to_named_values(row, fields)
         full_row = set(values) == set(self._table_schema.names)
         require_columns(values, self.table.partition_keys, 'write_row')
         from pypaimon.write.row_kind import skip_write_row, with_row_kind
-        logical_columns = self._write_cols if full_row else list(values)
+        logical_columns = self._write_cols if full_row or self._sparse_update else list(values)
         if skip_write_row(self.table, values, row.get_row_kind(), logical_columns):
             return
         require_columns(values, names, 'write_row')
