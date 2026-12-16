@@ -23,6 +23,8 @@ from datetime import timedelta
 from typing import Optional
 from urllib.parse import urlsplit
 
+from pypaimon.common.file_io import FileIO, pread, supports_pread
+from pypaimon.filesystem.caching_file_io import CachingInputStream
 from pypaimon.filesystem.uri_utils import table_relative_path
 from pypaimon.multimodal._video_clip_mp4 import VideoClipError, build_plan
 from pypaimon.table.row.blob import BlobDescriptor, OffsetInputStream, VideoFrameDescriptor
@@ -134,6 +136,17 @@ class VideoClip:
         with self.file_io.new_input_stream(d.uri) as source:
             view = OffsetInputStream(source, d.offset, d.length)
             view.video_moov_range = (d.moov_offset, d.moov_length)
+            if isinstance(self.file_io, FileIO):
+                view.video_coalesce_limits = self.file_io._resolve_coalesce_limits
+            # Concurrent cache misses can each fetch the same full block.
+            # Use the serial seek/read path for cached streams only.
+            if d.uri.startswith("oss://") and not isinstance(source, CachingInputStream) and supports_pread(source):
+                def read_at(pos, size):
+                    if pos < 0 or size < 0 or pos + size > d.length:
+                        raise VideoClipError("bad_byte_extent")
+                    return pread(source, size, d.offset + pos)
+
+                view.video_read_at = read_at
             return build_plan(view, d, self.frame_count, width, height)
 
     def to_presigned_url(self, validity=timedelta(minutes=15), *,
