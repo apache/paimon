@@ -124,6 +124,7 @@ table = catalog.get_table('db.table')
 Hive catalog currently reads registered Paimon tables only. Writes and Kerberos/SASL
 Metastore authentication are not supported.
 For tables created with `location-in-properties=true`, pass that option here too.
+The HMS socket timeout defaults to `60s` and accepts `hive.metastore.client.socket.timeout`.
 
 </TabItem>
 

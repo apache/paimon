@@ -27,7 +27,9 @@ from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
+from pypaimon.common.time_utils import parse_duration
 from pypaimon.filesystem.caching_file_io import CachingFileIO
+from pypaimon.read.stream_read_builder import StreamReadBuilder
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.table.file_store_table import FileStoreTable
 
@@ -35,6 +37,7 @@ from pypaimon.table.file_store_table import FileStoreTable
 _INPUT_FORMAT = "org.apache.paimon.hive.mapred.PaimonInputFormat"
 _OUTPUT_FORMAT = "org.apache.paimon.hive.mapred.PaimonOutputFormat"
 _LOCATION_PROPERTY = "paimon_location"
+_SOCKET_TIMEOUT = "hive.metastore.client.socket.timeout"
 
 
 class HiveCatalog(Catalog):
@@ -56,10 +59,26 @@ class HiveCatalog(Catalog):
                     or parsed.password or parsed.path or parsed.query or parsed.fragment):
                 raise ValueError("Hive catalog URI must be thrift://host:port")
             self._endpoints.append((parsed.hostname, parsed.port or 9083))
+        timeout = str(catalog_options.to_map().get(_SOCKET_TIMEOUT, "60s")).strip()
+        self._socket_timeout_ms = int(timeout) * 1000 if timeout.isdigit() else parse_duration(timeout)
+        if self._socket_timeout_ms <= 0:
+            raise ValueError("Hive Metastore socket timeout must be positive")
         self._cache_manager = CachingFileIO.create_cache_manager(catalog_options)
 
-    def _metastore(self):
-        return _MetastoreConnection(self._endpoints)
+    def _metastore(self, endpoint):
+        return _MetastoreConnection(endpoint, self._socket_timeout_ms)
+
+    def _read_hms(self, operation):
+        from thrift.transport.TTransport import TTransportException
+
+        last_error = None
+        for endpoint in self._endpoints:
+            try:
+                with self._metastore(endpoint) as hms:
+                    return operation(hms)
+            except (OSError, TTransportException) as exc:
+                last_error = exc
+        raise OSError("Cannot read from any Hive Metastore URI") from last_error
 
     @staticmethod
     def _not_found():
@@ -81,8 +100,8 @@ class HiveCatalog(Catalog):
 
     def _hms_table(self, identifier: Identifier):
         try:
-            with self._metastore() as hms:
-                table = hms.get_table(identifier.get_database_name(), identifier.get_table_name())
+            table = self._read_hms(lambda hms: hms.get_table(
+                identifier.get_database_name(), identifier.get_table_name()))
         except self._not_found() as exc:
             raise TableNotExistException(identifier) from exc
         if not self._is_paimon(table):
@@ -101,27 +120,27 @@ class HiveCatalog(Catalog):
         return location
 
     def list_databases(self) -> List[str]:
-        with self._metastore() as hms:
-            return sorted(hms.get_all_databases())
+        return sorted(self._read_hms(lambda hms: hms.get_all_databases()))
 
     def get_database(self, name: str) -> Database:
         try:
-            with self._metastore() as hms:
-                database = hms.get_database(name)
+            database = self._read_hms(lambda hms: hms.get_database(name))
         except self._not_found() as exc:
             raise DatabaseNotExistException(name) from exc
         return Database(name, database.parameters or {}, database.description)
 
     def list_tables(self, database_name: str) -> List[str]:
+        def read(hms):
+            hms.get_database(database_name)
+            names = hms.get_all_tables(database_name)
+            tables = []
+            for start in range(0, len(names), 300):
+                batch = hms.get_table_objects_by_name(database_name, names[start:start + 300])
+                tables.extend(table.tableName for table in batch if self._is_paimon(table))
+            return sorted(tables)
+
         try:
-            with self._metastore() as hms:
-                hms.get_database(database_name)
-                names = hms.get_all_tables(database_name)
-                tables = []
-                for start in range(0, len(names), 300):
-                    batch = hms.get_table_objects_by_name(database_name, names[start:start + 300])
-                    tables.extend(table.tableName for table in batch if self._is_paimon(table))
-                return sorted(tables)
+            return self._read_hms(read)
         except self._not_found() as exc:
             raise DatabaseNotExistException(database_name) from exc
 
@@ -141,6 +160,7 @@ class HiveCatalog(Catalog):
         path = self._location(hms_table)
         file_io = CachingFileIO.wrap_with_caching_if_needed(
             FileIO.get(path, self.catalog_options), self.catalog_options, self._cache_manager)
+        file_io = HiveReadOnlyFileIO(file_io)
         schema = SchemaManager(file_io, path, branch=identifier.get_branch_name_or_default()).latest()
         if schema is None:
             raise TableNotExistException(identifier)
@@ -198,6 +218,78 @@ class HiveReadOnlyTable(FileStoreTable):
     create_global_index = _unsupported
     drop_global_index = _unsupported
 
+    def new_stream_read_builder(self):
+        return _HiveStreamReadBuilder(self)
+
+
+class _HiveStreamReadBuilder(StreamReadBuilder):
+    def with_consumer_id(self, consumer_id):
+        raise NotImplementedError("PyPaimon Hive catalog is read-only")
+
+
+class HiveReadOnlyFileIO(FileIO):
+    """Prevent managers reached through a Hive table from modifying its files."""
+
+    def __init__(self, delegate: FileIO):
+        self._delegate = delegate
+
+    def __getstate__(self):
+        return self.__dict__.copy()
+
+    def __getattr__(self, name):
+        delegate = self.__dict__.get('_delegate')
+        if delegate is None:
+            raise AttributeError(name)
+        return getattr(delegate, name)
+
+    def new_input_stream(self, path):
+        return self._delegate.new_input_stream(path)
+
+    def get_file_status(self, path):
+        return self._delegate.get_file_status(path)
+
+    def list_status(self, path):
+        return self._delegate.list_status(path)
+
+    def exists(self, path):
+        return self._delegate.exists(path)
+
+    def get_file_size(self, path):
+        return self._delegate.get_file_size(path)
+
+    def to_filesystem_path(self, path):
+        return self._delegate.to_filesystem_path(path)
+
+    def create_blob_presigned_url(self, *args, **kwargs):
+        return self._delegate.create_blob_presigned_url(*args, **kwargs)
+
+    def _presign_video_clip(self, *args, **kwargs):
+        return self._delegate._presign_video_clip(*args, **kwargs)
+
+    def close(self):
+        return self._delegate.close()
+
+    @staticmethod
+    def _unsupported(*args, **kwargs):
+        raise NotImplementedError("PyPaimon Hive catalog is read-only")
+
+    new_output_stream = _unsupported
+    try_to_write_atomic = _unsupported
+    delete = _unsupported
+    delete_quietly = _unsupported
+    delete_files_quietly = _unsupported
+    delete_directory_quietly = _unsupported
+    mkdirs = _unsupported
+    rename = _unsupported
+    write_file = _unsupported
+    overwrite_file_utf8 = _unsupported
+    copy_file = _unsupported
+    copy_files = _unsupported
+    write_parquet = _unsupported
+    write_orc = _unsupported
+    write_avro = _unsupported
+    write_mosaic = _unsupported
+
 
 class HiveCatalogEnvironment(CatalogEnvironment):
     def snapshot_loader(self):
@@ -213,28 +305,28 @@ class HiveCatalogEnvironment(CatalogEnvironment):
 
 
 class _MetastoreConnection:
-    def __init__(self, endpoints):
-        self.endpoints = endpoints
-        self.connection = None
+    def __init__(self, endpoint, timeout_ms):
+        self.endpoint = endpoint
+        self.timeout_ms = timeout_ms
+        self.transport = None
 
     def __enter__(self):
         try:
-            from pymetastore.metastore import HMS
-            from thrift.transport.TTransport import TTransportException
+            from pymetastore.hive_metastore import ThriftHiveMetastore
+            from thrift.protocol import TBinaryProtocol
+            from thrift.transport import TSocket, TTransport
         except ImportError as exc:
             raise ImportError("Hive catalog requires 'pypaimon[hive]'") from exc
-        last_error = None
-        for host, port in self.endpoints:
-            candidate = HMS.create(host=host, port=port)
-            try:
-                client = candidate.__enter__()
-            except (OSError, TTransportException) as exc:
-                last_error = exc
-                candidate.__exit__(None, None, None)
-                continue
-            self.connection = candidate
-            return client.client
-        raise OSError("Cannot connect to any Hive Metastore URI") from last_error
+        socket = TSocket.TSocket(*self.endpoint)
+        socket.setTimeout(self.timeout_ms)
+        self.transport = TTransport.TBufferedTransport(socket)
+        try:
+            self.transport.open()
+        except BaseException:
+            self.transport.close()
+            raise
+        protocol = TBinaryProtocol.TBinaryProtocol(self.transport)
+        return ThriftHiveMetastore.Client(protocol)
 
     def __exit__(self, exc_type, exc_value, traceback):
-        self.connection.__exit__(exc_type, exc_value, traceback)
+        self.transport.close()

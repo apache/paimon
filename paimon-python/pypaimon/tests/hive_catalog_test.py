@@ -31,7 +31,9 @@ from thrift.transport import TSocket, TTransport
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import DatabaseNotExistException, TableNotExistException
 from pypaimon.catalog.hive_catalog import HiveCatalog, HiveReadOnlyTable
+from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.native.runtime import native_runtime_available
+from pypaimon.schema.schema_change import SchemaChange
 
 
 class FakeMetastore:
@@ -73,7 +75,7 @@ class FakeMetastore:
         return [self.get_table(database, name) for name in names]
 
 
-def fake_connection(self):
+def fake_connection(self, endpoint):
     class Connection:
         def __enter__(connection):
             return self._test_metastore
@@ -85,11 +87,15 @@ def fake_connection(self):
 
 
 @pytest.mark.parametrize('properties_location', [False, True])
-def test_hive_catalog_reads_registered_table(tmp_path, properties_location):
+@pytest.mark.parametrize('cache_enabled', [False, True])
+@pytest.mark.parametrize('file_format', ['parquet', 'avro'])
+def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cache_enabled,
+                                             file_format):
     warehouse = str(tmp_path / 'warehouse')
     filesystem = CatalogFactory.create({'warehouse': warehouse})
     filesystem.create_database('db', False)
-    filesystem.create_table('db.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int32())])), False)
+    filesystem.create_table('db.t', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int32())]), options={'file.format': file_format}), False)
     source = filesystem.get_table('db.t')
     writer_builder = source.new_batch_write_builder()
     writer, committer = writer_builder.new_write(), writer_builder.new_commit()
@@ -102,6 +108,8 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location):
 
     options = {'metastore': 'hive', 'warehouse': str(tmp_path / 'unused'),
                'uri': 'thrift://localhost:9083'}
+    if cache_enabled:
+        options.update({'local-cache.enabled': 'true', 'local-cache.whitelist': 'structured-data'})
     if properties_location:
         options['location-in-properties'] = 'true'
     with patch.object(HiveCatalog, '_metastore', fake_connection):
@@ -116,6 +124,9 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location):
         assert table.table_path == source.table_path
         assert catalog.get_table_path('db.t') == source.table_path
         assert catalog.get_table_schema('db.t').fields[0].name == 'id'
+        if cache_enabled:
+            from pypaimon.execution.python.read.reader.format_pyarrow_reader import _uses_block_cache
+            assert _uses_block_cache(table.file_io, 'data-0.parquet')
         for native in (False, True):
             reader_table = table.copy({
                 'read.native.enabled': str(native).lower(),
@@ -126,6 +137,8 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location):
                 assert plan.stats().native_planned
             assert builder.new_read().to_arrow(plan.splits()).to_pydict() == {
                 'id': [1, 2]}
+        if cache_enabled:
+            assert catalog._cache_manager._cache
         with pytest.raises(TableNotExistException):
             catalog.get_table('db.other')
         with pytest.raises(TableNotExistException):
@@ -140,6 +153,21 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location):
         assert branch.schema().fields[0].name == 'id'
         with pytest.raises(NotImplementedError, match='read-only'):
             branch.copy({'read.batch-size': '1'}).new_stream_write_builder()
+        with pytest.raises(RuntimeError, match='create branch'):
+            table.branch_manager().create_branch('blocked')
+        with pytest.raises(RuntimeError, match='delete branch'):
+            table.branch_manager().drop_branch('dev')
+        assert source.branch_manager().branch_exists('dev')
+        assert not source.branch_manager().branch_exists('blocked')
+        schema_id = source.schema_manager.latest().id
+        with pytest.raises(RuntimeError, match='read-only'):
+            table.schema_manager.commit_changes([SchemaChange.set_option('probe.option', 'changed')])
+        assert source.schema_manager.latest().id == schema_id
+        with pytest.raises(NotImplementedError, match='read-only'):
+            table.consumer_manager().reset_consumer('probe', Consumer(2))
+        with pytest.raises(NotImplementedError, match='read-only'):
+            table.new_stream_read_builder().with_consumer_id('probe')
+        assert source.consumer_manager().consumer('probe') is None
         with pytest.raises(NotImplementedError, match='read-only'):
             catalog.create_table('db.new', Schema.from_pyarrow_schema(pa.schema([('v', pa.int32())])), False)
 
@@ -187,3 +215,48 @@ def test_hive_catalog_uses_thrift_and_fails_over(tmp_path):
     finally:
         thread.join(timeout=2)
         server.close()
+
+
+@pytest.mark.parametrize('failure', ['close', 'stall'])
+def test_hive_catalog_retries_failed_rpc(tmp_path, failure):
+    class Handler:
+        def get_all_databases(self):
+            return ['db']
+
+    bad = TSocket.TServerSocket(host='127.0.0.1', port=0)
+    good = TSocket.TServerSocket(host='127.0.0.1', port=0)
+    bad.listen()
+    good.listen()
+    release = threading.Event()
+
+    def fail_rpc():
+        client = bad.accept()
+        if failure == 'stall':
+            release.wait(timeout=2)
+        client.close()
+
+    def serve():
+        client = good.accept()
+        transport = TTransport.TBufferedTransport(client)
+        protocol = TBinaryProtocol.TBinaryProtocol(transport)
+        try:
+            ThriftHiveMetastore.Processor(Handler()).process(protocol, protocol)
+        finally:
+            client.close()
+
+    threads = [threading.Thread(target=fn, daemon=True) for fn in (fail_rpc, serve)]
+    for thread in threads:
+        thread.start()
+    try:
+        catalog = CatalogFactory.create({
+            'metastore': 'hive', 'warehouse': str(tmp_path),
+            'hive.metastore.client.socket.timeout': '100ms',
+            'uri': 'thrift://127.0.0.1:{},thrift://127.0.0.1:{}'.format(
+                bad.handle.getsockname()[1], good.handle.getsockname()[1])})
+        assert catalog.list_databases() == ['db']
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(timeout=2)
+        bad.close()
+        good.close()
