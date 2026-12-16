@@ -34,6 +34,8 @@ import java.util.Optional;
 /** Implementation of {@link SnapshotLoader}. */
 public class SnapshotLoaderImpl implements SnapshotLoader {
 
+    private static final long serialVersionUID = 5515546220307160245L;
+
     private final CatalogLoader catalogLoader;
     private final Identifier identifier;
     @Nullable private final String uuid;
@@ -50,6 +52,19 @@ public class SnapshotLoaderImpl implements SnapshotLoader {
         try (Catalog catalog = catalogLoader.load()) {
             return catalog.loadSnapshot(identifier).map(TableSnapshot::snapshot);
         } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public Optional<Snapshot> load(long snapshotId) throws IOException {
+        try (Catalog catalog = catalogLoader.load()) {
+            return catalog.loadSnapshot(identifier, Long.toString(snapshotId));
+        } catch (UnsupportedOperationException e) {
+            return Optional.empty();
+        } catch (IOException | RuntimeException e) {
             throw e;
         } catch (Exception e) {
             throw new RuntimeException(e);

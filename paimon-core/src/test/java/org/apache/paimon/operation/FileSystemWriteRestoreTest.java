@@ -82,7 +82,7 @@ class FileSystemWriteRestoreTest {
         Snapshot pinned = mock(Snapshot.class);
         Snapshot latest = mock(Snapshot.class);
         SnapshotManager snapshotManager = mock(SnapshotManager.class);
-        when(snapshotManager.snapshot(5L)).thenReturn(pinned);
+        when(snapshotManager.snapshotFromFileSystem(5L)).thenReturn(pinned);
         when(snapshotManager.latestSnapshotFromFileSystem()).thenReturn(latest);
 
         FileStoreScan scan = mock(FileStoreScan.class);

@@ -51,7 +51,7 @@ class ExpireSnapshotsInterruptStatusTest {
 
         when(snapshotManager.branch()).thenReturn("main");
         when(snapshotDeletion.fileExecutor()).thenReturn(executor);
-        when(snapshotManager.tryGetSnapshot(anyLong()))
+        when(snapshotManager.tryGetSnapshotFromFileSystem(anyLong()))
                 .thenAnswer(
                         ignored -> {
                             readStarted.countDown();
