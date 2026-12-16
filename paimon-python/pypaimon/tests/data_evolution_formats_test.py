@@ -26,6 +26,8 @@ import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -1415,13 +1417,21 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         commit(data.select(['embedding', 'image']), first_row_id=1)
 
         def check(window, expected):
+            from pypaimon.execution.native.runtime import native_runtime_available
+
             if partitioned:
                 expected['pt'] = ['x'] * len(expected['_ROW_ID'])
             delta = table.copy({'incremental-between': window})
             for columns in [list(expected), list(expected)[:2]] + [[col] for col in expected]:
                 with self.subTest(window=window, columns=columns):
                     rb = delta.new_read_builder().with_projection(columns)
-                    actual = rb.new_read().to_arrow(rb.new_scan().plan().splits())
+                    splits = rb.new_scan().plan().splits()
+                    guard = nullcontext()
+                    if delta.options.native_read_enabled() and native_runtime_available():
+                        guard = patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
+                                      side_effect=AssertionError('unexpected Python incremental reader'))
+                    with guard:
+                        actual = rb.new_read().to_arrow(splits)
                     self.assertEqual(actual.to_pydict(), {col: expected[col] for col in columns})
 
         check('2,3', {'_ROW_ID': [1, 2], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b']})

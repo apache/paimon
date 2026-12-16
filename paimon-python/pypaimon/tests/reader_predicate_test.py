@@ -167,6 +167,8 @@ def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_siz
     options = {'file.format': 'parquet', 'deletion-vectors.enabled': 'true',
                'deletion-vectors.merge-on-read': 'true', 'scan.native-plan.enabled': 'false',
                'read.batch-size': str(batch_size)}
+    # Install a DV against the writer's original data file.
+    options['write-only'] = 'true'
     if mode != 'append':
         options['bucket'] = '1'
     if mode == 'first-row':

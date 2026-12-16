@@ -313,6 +313,7 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         ])
         options = dict(self.de_options)
         options["target-file-row-num"] = "1"
+        options["write-only"] = "true"
         self.catalog.create_table(
             target,
             Schema.from_pyarrow_schema(schema, options=options),

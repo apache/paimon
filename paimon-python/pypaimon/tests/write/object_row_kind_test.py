@@ -88,8 +88,8 @@ def assert_backend(writer, native):
     assert isinstance(writer, NativeTableWrite) == native
     if native:
         assert writer._python_writer is None
-        assert writer._native_writer is not None
-        assert type(writer._native_writer).__module__ == 'pypaimon_rust.datafusion'
+        from pypaimon_rust import BatchTableWrite, StreamTableWrite
+        assert isinstance(writer._native_writer, (BatchTableWrite, StreamTableWrite))
 
 
 def physical_rows(table, messages):

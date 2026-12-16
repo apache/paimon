@@ -279,7 +279,7 @@ class PartialUpdateMergeEngineE2ETest(unittest.TestCase):
         raise) on both sides.
         """
         table = self._create_pk_table('first_row_supported',
-                                      merge_engine='first-row')
+                                      merge_engine='first-row', extra_options={'write-only': 'true'})
         self._write(table, [{'id': 1, 'a': 'first', 'b': None, 'c': None}])
         self._write(table, [{'id': 1, 'a': 'second', 'b': 'B', 'c': 'C'}])
 

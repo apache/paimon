@@ -34,7 +34,7 @@ def _initial_level_table(tmp_path, levels):
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'], options={
-            'bucket': '1', 'write.native.enabled': 'false',
+            'bucket': '1', 'write.native.enabled': 'false', 'write-only': 'true',
             'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
         }), False)
     table = catalog.get_table('db.t')

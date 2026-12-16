@@ -83,7 +83,7 @@ class ChangelogProducerTest(unittest.TestCase):
         for mode in ['full-compaction', 'lookup']:
             table = self._create_table(
                 f'test_no_changelog_{mode.replace("-", "_")}',
-                options={'changelog-producer': mode, 'bucket': '1'}
+                options={'changelog-producer': mode, 'bucket': '1', 'write-only': 'true'}
             )
             write_builder = table.new_batch_write_builder()
             table_write = write_builder.new_write()

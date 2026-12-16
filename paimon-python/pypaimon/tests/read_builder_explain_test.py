@@ -244,11 +244,9 @@ class ReadBuilderExplainTest(unittest.TestCase):
         self.assertIn(0, result.level_histogram)
         self.assertEqual(result.splits_all_above_l0, 0)
 
-        # DV-enabled PK table: pypaimon writes alone don't trigger compaction,
-        # so every file stays at L0. ``_filter_manifest_entry`` then drops
-        # them all, leaving an empty plan. The vacuous "all above L0"
-        # invariant (0 / 0) still has to hold.
+        # Verify the empty plan when a DV-enabled primary-key table has only L0 files.
         dv_table, dv_pa = self._pk_dv_table('explain_split_signals_dv', num_buckets=2)
+        dv_table = dv_table.copy({'write-only': 'true'})
         _write(dv_table, [{'id': i, 'val': i} for i in range(20)], dv_pa)
         _write(dv_table, [{'id': i, 'val': i * 10} for i in range(10)], dv_pa)
         dv_result = dv_table.new_read_builder().explain()

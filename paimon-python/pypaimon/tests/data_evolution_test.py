@@ -1191,6 +1191,10 @@ class DataEvolutionTest(unittest.TestCase):
         }, schema=pa.schema([('f2', pa.string())]))
         w1.write_arrow(d1)
         cmts1 = w1.prepare_commit()
+        # Overwrite the first range. An unassigned append starts after the reserved IDs.
+        for msg in cmts1:
+            for nf in msg.new_files:
+                nf.first_row_id = 0
         c1.commit(cmts1)
         w1.close()
         c1.close()

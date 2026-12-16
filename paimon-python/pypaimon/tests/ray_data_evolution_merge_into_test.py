@@ -2449,6 +2449,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(out['age'], [99, 99, 99])
         self.assertEqual(out['name'], ['a', 'b', 'c'])
 
+    @pytest.mark.python_commit  # Inject a failed CAS into RenamingSnapshotCommit.
     def test_self_merge_rejects_concurrent_row_id_reassignment(self):
         from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
@@ -3120,20 +3121,12 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
     def test_self_merge_missing_logical_snapshot_fails_closed(self):
         from pypaimon.ray import data_evolution_merge_into as merge_module
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))
         self._write(target, self._source(ids=(3, 4)))
         table = self.catalog.get_table(target)
         real_apply = merge_module.distributed_self_merge_update_apply
-        real_get_snapshot = SnapshotManager.get_snapshot_by_id
-        hidden_snapshot = {'id': None}
-
-        def get_snapshot_except_hidden(manager, snapshot_id):
-            if snapshot_id == hidden_snapshot['id']:
-                return None
-            return real_get_snapshot(manager, snapshot_id)
 
         def stage_then_update_and_compact(*args, **kwargs):
             result = real_apply(*args, **kwargs)
@@ -3144,7 +3137,11 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             write_builder.new_commit().commit(messages)
             logical_snapshot_id = self._snapshot_id(target)
             self._compact_all_data_files(table)
-            hidden_snapshot['id'] = logical_snapshot_id
+            # Expire the actual intermediate snapshot so both commit backends
+            # see the same gap in the logical history.
+            path = table.snapshot_manager().get_snapshot_path(logical_snapshot_id)
+            table.file_io.delete(path)
+            self.assertFalse(table.file_io.exists(path))
             return result
 
         def increment_age(rows):
@@ -3154,13 +3151,9 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
                 merge_module,
                 'distributed_self_merge_update_apply',
                 side_effect=stage_then_update_and_compact,
-        ), patch.object(
-                SnapshotManager,
-                'get_snapshot_by_id',
-                new=get_snapshot_except_hidden,
         ), self.assertRaisesRegex(
-                RuntimeError,
-                "snapshot .* cannot be found",
+                (RuntimeError, ValueError),
+                r"(?i)snapshot \d+ (cannot be found|does not exist)",
         ):
             merge_into(
                 target=target,

@@ -229,7 +229,7 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
     def test_pk_first_row_add_column(self):
         s0 = pa.schema([self._pk('id', pa.int64(), nullable=False),
                         ('v', pa.string())])
-        table = self._create('pk_first_row', s0, 'first-row')
+        table = self._create('pk_first_row', s0, 'first-row', extra={'write-only': 'true'})
         self._write(table, pa.Table.from_pydict(
             {'id': [1], 'v': ['first']}, schema=s0))
 
