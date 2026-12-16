@@ -59,7 +59,8 @@ def test_commit_lock_wire_format():
 def table(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
-    options = {'write.native.enabled': 'false', 'commit.native.enabled': 'true',
+    # The lease protocol unit tests inject a Python CatalogSnapshotCommit.
+    options = {'write.native.enabled': 'false', 'commit.native.enabled': 'false',
                'rest.commit.lock-enabled': 'true', 'rest.commit.retry-acquire-lock': 'true',
                'commit.max-retries': '2', 'commit.min-retry-wait': '1 ms'}
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
@@ -86,7 +87,8 @@ def publish(table, catalog, callback=None):
 
 
 @pytest.mark.execution_defaults
-def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
+@pytest.mark.parametrize('native', [False, True])
+def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch, native):
     from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
     catalog = native_rest_catalog
@@ -94,7 +96,8 @@ def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
         pa.schema([('id', pa.int64())]), options={
             'write.native.enabled': 'false', 'rest.commit.lock-enabled': 'true'}), False)
     table = catalog.get_table('default.t')
-    retrying = table.copy({'rest.commit.retry-acquire-lock': 'true'})
+    retrying = table.copy({'rest.commit.retry-acquire-lock': 'true',
+                           'commit.native.enabled': str(native).lower()})
     events = []
     handle = RESTCatalogServer._handle_table_resource
 
@@ -105,11 +108,19 @@ def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
             if len(path_parts) == 5:
                 return '', 204
             return server._mock_response(CommitLockResponse(True, body['commitUser'], 60000), 200)
+        if path_parts[3:4] == ['commit']:
+            snapshot_id = json.loads(data)['snapshot']['id']
+            if not events:
+                events.append(('first', snapshot_id))
+                concurrent = server._get_file_table(identifier).copy({'commit.native.enabled': 'false'})
+                write(concurrent, 2)
+            else:
+                events.append(('publish', snapshot_id))
+        if path_parts[3:4] == ['snapshot'] and events and events[-1][:2] == ('POST', 'commit-lock'):
+            events.append(('refresh',))
         return handle(server, method, path_parts, identifier, data, parameters)
 
     monkeypatch.setattr(RESTCatalogServer, '_handle_table_resource', handle_request)
-    transport = type(catalog._api)
-    original = transport.commit_snapshot
 
     def write(target, value):
         builder = target.new_batch_write_builder()
@@ -117,25 +128,18 @@ def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
         try:
             writer.write_arrow(pa.table({'id': [value]}))
             commit.commit(writer.prepare_commit())
+            if target is retrying:
+                assert (commit._native_commit is not None) == native
         finally:
             writer.close()
             commit.close()
 
-    def race(api, identifier, uuid, base, snapshot, statistics):
-        if not events:
-            events.append(('first', snapshot.id))
-            write(table.copy({'commit.native.enabled': 'false'}), 2)
-        else:
-            events.append(('publish', snapshot.id))
-        return original(api, identifier, uuid, base, snapshot, statistics)
-
-    monkeypatch.setattr(transport, 'commit_snapshot', race)
     write(retrying, 1)
     latest = table.snapshot_manager().get_latest_snapshot()
     assert latest.id == 2
     assert latest.total_record_count == 2
     body = {'tableId': table.catalog_environment.uuid, 'commitUser': latest.commit_user}
-    assert events == [('first', 1), ('publish', 1), ('POST', 'commit-lock', body),
+    assert events == [('first', 1), ('POST', 'commit-lock', body), ('refresh',),
                       ('publish', 2), ('POST', 'commit-lock/release', body)]
 
 
