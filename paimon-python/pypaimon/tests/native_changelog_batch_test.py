@@ -51,7 +51,8 @@ def catalog(tmp_path):
 def _table(catalog, options=None, schema=SCHEMA, partitions=None):
     config = {
         'bucket': '4', 'changelog-producer': 'input',
-        'write.native.enabled': 'false',
+        # Each input batch must have its own unmodified changelog snapshot.
+        'write.native.enabled': 'false', 'write-only': 'true',
         'source.split.target-size': '1mb', 'source.split.open-file-cost': '1b',
     }
     config.update(options or {})

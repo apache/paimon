@@ -24,7 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon import Schema
+from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
@@ -91,8 +91,16 @@ def _canonical(table, name):
 
 @pytest.mark.parametrize('name', sorted(_NATIVE_TABLES))
 @pytest.mark.parametrize('empty', [True, False])
-def test_rest_system_table_parity_and_no_python_materialization(source, name, empty):
-    catalog, table, _ = source
+@pytest.mark.parametrize('metastore', ['rest', 'filesystem'])
+def test_system_table_parity_and_no_python_materialization(request, tmp_path, metastore, name, empty):
+    if metastore == 'rest':
+        catalog, table, _ = request.getfixturevalue('source')
+    else:
+        catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'local-cache.enabled': 'true'})
+        catalog.create_database('default', True)
+        catalog.create_table('default.metadata', Schema.from_pyarrow_schema(
+            SCHEMA, partition_keys=['pt'], options={'metadata.stats-mode': 'full'}), False)
+        table = catalog.get_table('default.metadata')
     if not empty:
         _append(table, [{'id': 1, 'value': 'old', 'pt': 'a'},
                         {'id': 2, 'value': None, 'pt': None}])

@@ -28,7 +28,7 @@ from pypaimon.common.options import CoreOptions, Options
 from pypaimon.common.options.core_options import JAVA_TRIM_CHARACTERS, MergeEngine
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.schema.column_directive_utils import (
-    apply_add_column_directive, apply_directives,
+    apply_add_column_directive, apply_directives, parse_add_column_comment,
     remove_dropped_directive_options)
 from pypaimon.schema.data_type_casts import can_execute_cast, supports_cast
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
@@ -195,6 +195,10 @@ def _handle_update_column_default_value(
 def _handle_update_column_comment(
     change: UpdateColumnComment, new_fields: List[DataField]
 ):
+    if parse_add_column_comment(change.new_comment) is not None:
+        raise ValueError("Should not alter existing field's type through column directives: "
+                         + change.new_comment)
+
     def update_func(field: DataField, depth: int) -> DataField:
         return DataField(
             field.id, field.name, field.type, change.new_comment, field.default_value

@@ -737,7 +737,7 @@ def test_native_reader_setup_failure_falls_back_before_batches(ordered):
 
 def test_native_reader_qualifies_all_splits_before_starting_core():
     read = _table_read()
-    splits = [_Split(), _Split('unsupported.vortex')]
+    splits = [_Split(), _Split('data.unsupported')]
     for split in splits:
         split._native_split = object()
     with patch('pypaimon.execution.native.read.table_read.native_read') as native:
@@ -789,7 +789,7 @@ def test_native_read_failure_falls_back():
 
 def test_native_read_falls_back_for_unsupported_file_format():
     read = _table_read()
-    read.table.options.file_format.return_value = 'vortex'
+    read.table.options.file_format.return_value = 'unsupported'
     schema = pa.schema([('id', pa.int32())])
     split = _Split()
     split._native_split = object()
@@ -800,10 +800,11 @@ def test_native_read_falls_back_for_unsupported_file_format():
     native.assert_not_called()
 
 
-def test_native_avro_read_uses_native_path():
+@pytest.mark.parametrize('file_format', ['avro', 'vortex'])
+def test_native_format_read_uses_native_path(file_format):
     read = _table_read()
-    read.table.options.file_format.return_value = 'avro'
-    split = _Split('data.avro')
+    read.table.options.file_format.return_value = file_format
+    split = _Split('data.' + file_format)
     split._native_split = object()
 
     with patch('pypaimon.execution.native.read.table_read.native_read',
@@ -816,7 +817,7 @@ def test_native_avro_read_uses_native_path():
 
 
 @pytest.mark.parametrize('file_name', [
-    'camera.unsupported', 'data.vector.unsupported', 'data.vector.vortex'])
+    'camera.unsupported', 'data.vector.unsupported'])
 def test_native_read_falls_back_for_unsupported_dedicated_file(file_name):
     read = _table_read()
     schema = pa.schema([('id', pa.int32())])
@@ -829,7 +830,7 @@ def test_native_read_falls_back_for_unsupported_dedicated_file(file_name):
     native.assert_not_called()
 
 
-@pytest.mark.parametrize('file_name', ['picture.blob', 'camera.video', 'data.vector.parquet'])
+@pytest.mark.parametrize('file_name', ['picture.blob', 'camera.video', 'data.vector.parquet', 'data.vector.vortex'])
 def test_native_read_supports_dedicated_files_and_forwards_parallelism(file_name):
     read = _table_read()
     schema = pa.schema([('id', pa.int32())])

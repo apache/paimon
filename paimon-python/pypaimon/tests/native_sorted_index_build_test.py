@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Build Rust index files on REST tables and consume them through Python APIs."""
+"""Build Rust index files and consume them through Python APIs."""
 
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
@@ -25,7 +25,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon import Schema
+from pypaimon import CatalogFactory, Schema
 from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse, GetTableSnapshotResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
@@ -128,6 +128,23 @@ def _build(table, kind, column='name', **kwargs):
 def _delete(table, ids):
     builder = table.new_batch_write_builder()
     _commit(table, builder.new_update().delete_by_row_id(ids))
+
+
+@pytest.mark.parametrize('kind', ['btree', 'bitmap'])
+def test_filesystem_build_and_drop_without_python_execution(tmp_path, kind):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'local-cache.enabled': 'true'})
+    catalog.create_database('default', True)
+    table = _create(catalog, options={'commit.native.enabled': 'true', 'read.native.enabled': 'true'})
+    _append(table, ROWS)
+    with patch.object(PythonGlobalIndexBuilder, 'build', side_effect=AssertionError('Python build ran')), \
+            patch('pypaimon.execution.python.globalindex.drop_global_index.build_global_index_drop',
+                  side_effect=AssertionError('Python drop ran')):
+        count = table.create_global_index('id', index_type=kind)
+        assert count > 0
+        assert len(_files(table)) == count
+        assert table.drop_global_index('id', index_type=kind) == count
+        assert _files(table) == []
+    assert _ids(table) == [1, 2, 3, 4, 5]
 
 
 @pytest.mark.python_plan

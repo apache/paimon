@@ -29,6 +29,7 @@ import tempfile
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
+import pytest
 
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.globalindex.build_plan import (
@@ -228,6 +229,9 @@ class GlobalIndexBuildTest(
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
         'global-index.enabled': 'true',
+        # These tests exercise the Python index writers and their file layouts.
+        # Native builder tests override this option explicitly.
+        'write.native.enabled': 'false', 'write-only': 'true',
         'bucket': '-1',
         'file.format': 'parquet',
     }
@@ -369,7 +373,7 @@ class GlobalIndexBuildTest(
                 proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
                 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
                         patch.object(native_index_build, 'native_runtime_available', return_value=True), \
-                        patch.object(native_index_build, '_rest_catalog_supported', return_value=True), \
+                        patch.object(native_index_build, '_native_catalog_supported', return_value=True), \
                         patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
                         patch.object(native_index_build, 'from_native_commit_messages', return_value=[]):
                     self.assertEqual([], request.build())
@@ -431,7 +435,7 @@ class GlobalIndexBuildTest(
         proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
         with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
                 patch.object(native_index_build, 'native_runtime_available', return_value=True), \
-                patch.object(native_index_build, '_rest_catalog_supported', return_value=True), \
+                patch.object(native_index_build, '_native_catalog_supported', return_value=True), \
                 patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
                 patch.object(native_index_build, 'from_native_commit_messages',
                              side_effect=lambda table, messages: messages):
@@ -1002,6 +1006,7 @@ class GlobalIndexBuildTest(
             table.path_factory().global_index_path_factory().to_path(
                 entry.index_file.file_name)))
 
+    @pytest.mark.python_read
     def test_create_vindex_streaming_failure_cleans_resources(self):
 
         schema = pa.schema([('embedding', pa.list_(pa.float32()))])
@@ -1615,11 +1620,13 @@ class GlobalIndexBuildTest(
 
     def test_sorted_build_splits_omit_deletion_vectors_like_java(self):
         split = _FakeSplit([_FakeFile('a', 0, 2), _FakeFile('b', 4, 2)])
+        split.snapshot_id = 7
         deletion_files = [object(), object()]
         split.data_deletion_files = deletion_files
         splits = _split_one_by_contiguous_row_range(split)
         self.assertEqual([['a'], ['b']], [[file.file_name for file in s.files] for s in splits])
         self.assertTrue(all(s.data_deletion_files is None for s in splits))
+        self.assertEqual([7, 7], [s.snapshot_id for s in splits])
         # Planning a physical build must not alter the original query split.
         self.assertIs(split.data_deletion_files, deletion_files)
 
@@ -1631,6 +1638,7 @@ class GlobalIndexBuildTest(
         ])
 
         shards = _split_by_global_index_shard([split], 4)
+        self.assertTrue(all(shard.snapshot_id == 0 for shard, _ in shards))
 
         self.assertEqual(
             [
@@ -1649,9 +1657,11 @@ class GlobalIndexBuildTest(
         split = _FakeSplit([
             _FakeFile('a', 0, 100),
         ])
+        split.snapshot_id = 11
 
         shards = _split_by_global_index_shard(
             [split], 100, [Range(0, 9), Range(90, 99)])
+        self.assertEqual([11, 11], [shard.snapshot_id for shard, _ in shards])
 
         self.assertEqual(
             [

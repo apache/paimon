@@ -22,7 +22,7 @@ import pyarrow
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
+from pypaimon.execution.native.write.native_commit import _native_catalog_supported
 
 _NATIVE_TABLES = frozenset((
     'snapshots', 'schemas', 'options', 'manifests', 'files', 'buckets',
@@ -35,7 +35,7 @@ def try_read_native_system_table(system_table):
     name = system_table.system_table_name()
     if (name not in _NATIVE_TABLES or not base.options.native_read_enabled()
             or not native_runtime_available()
-            or not _rest_catalog_supported(base)):
+            or not _native_catalog_supported(base)):
         return None
     # Capture the full result for the existing in-memory SystemSplit. Reading
     # or pickling that split never recreates REST credentials or file IO.

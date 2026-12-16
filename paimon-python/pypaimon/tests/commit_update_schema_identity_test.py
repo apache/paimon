@@ -39,18 +39,12 @@ _ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mar
 def _commit(table, messages, native=False):
     commit = table.new_batch_write_builder().new_commit()
     try:
-        row_id_update = any(file.first_row_id is not None for message in messages for file in message.new_files)
-        if native and not row_id_update:
-            with patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit',
-                       side_effect=AssertionError('Python fallback')):
-                commit.commit(messages)
-        else:
-            with patch('pypaimon.execution.native.write.native_commit.create_native_commit',
-                       side_effect=AssertionError('Row-ID publication requires Python validation')):
-                commit.commit(messages)
-            if native:
-                assert commit._native_commit is None
-                assert commit._python_commit is not None
+        forbidden = ('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit'
+                     if native else 'pypaimon.execution.native.write.commit.NativeTableCommit.commit')
+        with patch(forbidden, side_effect=AssertionError('Unexpected publication backend')):
+            commit.commit(messages)
+        assert (commit._native_commit is not None) == native
+        assert (commit._python_commit is None) == native
     finally:
         commit.close()
 

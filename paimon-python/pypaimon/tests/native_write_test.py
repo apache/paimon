@@ -173,7 +173,7 @@ def test_native_vector_write_preserves_slices_and_nulls(
 
 @requires_native
 @pytest.mark.parametrize('streaming', [False, True])
-def test_unavailable_vector_format_falls_back_before_accepting_data(native_rest_catalog, streaming):
+def test_native_vortex_vector_write(native_rest_catalog, streaming):
     schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32(), 2))])
     native_rest_catalog.create_table('default.vectors', Schema.from_pyarrow_schema(schema, options={
         'write.native.enabled': 'true', 'row-tracking.enabled': 'true',
@@ -183,8 +183,18 @@ def test_unavailable_vector_format_falls_back_before_accepting_data(native_rest_
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer = builder.new_write()
     try:
-        assert not isinstance(writer, NativeTableWrite)
-        assert table.snapshot_manager().get_latest_snapshot() is None
+        assert isinstance(writer, NativeTableWrite)
+        data = pa.Table.from_pylist([{'id': 1, 'embedding': [1., 2.]}], schema=schema)
+        with patch.object(NativeTableWrite, '_switch_to_python', side_effect=AssertionError('Vortex fallback')):
+            writer.write_arrow(data)
+        messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
+        assert any(f.file_name.endswith('.vector.vortex') for msg in messages for f in msg.new_files)
+        commit = builder.new_commit()
+        try:
+            commit.commit(messages, 7) if streaming else commit.commit(messages)
+        finally:
+            commit.close()
+        assert _rows(table) == data.to_pylist()
     finally:
         writer.close()
 

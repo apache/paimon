@@ -37,8 +37,7 @@ def _native_full_text_builder(builder, require_limit=True):
             or table.options.file_format() != 'parquet'
             or not native_runtime_available()):
         return None
-    if not (_rest_catalog_supported(table) or (getattr(builder, '_native_hybrid_route', False)
-                                               and _filesystem_vector_search_supported(table))):
+    if not (_rest_catalog_supported(table) or _filesystem_vector_search_supported(table)):
         return None
     primary_key = builder._primary_key_full_text_definition() is not None
     if not primary_key and (not table.options.row_tracking_enabled()

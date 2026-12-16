@@ -160,6 +160,7 @@ def test_filters_use_historical_snapshot_and_deletions(docs, selector):
     assert docs.search("paimon", column="text", pre_filter="label = 'target'").limit(1).to_list() == []
 
 
+@pytest.mark.python_read
 def test_commit_during_filter_read_keeps_execution_snapshot(docs):
     search = docs.search("paimon", column="text", pre_filter="label = 'target'").select(["id"]).limit(1)
 
@@ -180,6 +181,7 @@ def test_hybrid_applies_data_filter_to_both_routes(docs):
     assert search.to_list() == [{"id": 2}]
 
 
+@pytest.mark.python_read
 def test_data_filter_does_not_project_vectors_or_text(docs):
     from pypaimon.read.table_read import TableRead
     original = TableRead._new_arrow_batch_reader

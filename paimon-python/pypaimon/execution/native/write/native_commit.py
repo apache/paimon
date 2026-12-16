@@ -31,22 +31,11 @@ from pypaimon.write.commit_message_serializer import (
 )
 
 
-def native_messages_supported(table, messages, *, for_commit=False) -> bool:
+def native_messages_supported(table, messages) -> bool:
     for message in messages:
         if (message.compact_before or message.compact_after
                 or message.compact_changelog_files
                 or message.compact_index_adds or message.compact_index_deletes):
-            return False
-        # Python checks retained field IDs and centroid groups against each
-        # publication attempt for changes to existing Data Evolution rows.
-        if (for_commit and table.options.data_evolution_enabled()
-                and any(file.first_row_id is not None for file in message.new_files + message.deleted_files)):
-            return False
-        if for_commit and any(entry.index_file.global_index_meta is not None
-                              and entry.index_file.global_index_meta.is_centroid_index()
-                              for entry in message.index_adds + message.index_deletes):
-            # Java checks intervening COMPACT snapshots and complete centroid
-            # groups during publication. Keep those checks on each Python CAS attempt.
             return False
         partition = tuple(message.partition)
         for file in message.new_files + message.changelog_files:
@@ -64,11 +53,8 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
     """Return a native committer only when its publication protocol matches Python."""
     if not native_runtime_available():
         return None
-    if not _rest_catalog_supported(table):
-        from pypaimon.execution.native.table import _table_catalog
-        loader = table.catalog_environment.catalog_loader
-        if _catalog_metastore(loader) != 'filesystem' or _table_catalog(table, None) is None:
-            return None
+    if not _native_catalog_supported(table):
+        return None
     native_table = create_native_write_table(table)
     if native_table is None:
         return None
@@ -80,6 +66,11 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
     # Append commits use the stream committer with the Python writer's identity;
     # Python enforces each mode's lifecycle and empty-commit rules.
     return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
+
+
+def _native_catalog_supported(table):
+    from pypaimon.execution.native.table import _filesystem_table_supported
+    return _rest_catalog_supported(table) or _filesystem_table_supported(table)
 
 
 def _rest_catalog_supported(table):

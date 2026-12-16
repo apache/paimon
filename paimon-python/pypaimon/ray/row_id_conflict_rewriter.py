@@ -449,13 +449,6 @@ def _validate_no_logical_conflict(
         base_snapshot,
 ) -> None:
     """Reject non-compaction changes before advancing the rewrite baseline."""
-    # The native checker requires identical snapshot schema IDs. Choose the
-    # Python read-only check for this unsupported case before dispatch, while
-    # leaving the actual commit backend unchanged. Native check failures must
-    # still propagate without retrying the check through another backend.
-    if (table.options.native_commit_enabled()
-            and base_snapshot.schema_id != latest_snapshot.schema_id):
-        table = table.copy({CoreOptions.COMMIT_NATIVE_ENABLED.key(): 'false'})
     check_row_id_conflicts(table, update_messages, latest_snapshot.id, base_snapshot.id)
 
 

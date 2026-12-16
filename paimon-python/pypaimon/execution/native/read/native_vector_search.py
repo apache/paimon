@@ -35,8 +35,8 @@ def _has_vector_layout_api():
 
 
 def _filesystem_vector_search_supported(table):
-    return (_filesystem_vector_table_supported(table) and table.options.data_evolution_enabled()
-            and native_runtime_available() and _has_vector_layout_api())
+    return (native_runtime_available() and _has_vector_layout_api()
+            and _filesystem_vector_table_supported(table) and table.options.data_evolution_enabled())
 
 
 def _multi_vector_requested(builder):
