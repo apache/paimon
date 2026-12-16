@@ -1678,7 +1678,7 @@ class TestVariantPaimonTable(unittest.TestCase):
             builder = table.new_batch_write_builder()
             writer = builder.new_write()
             self.assertEqual(type(writer).__name__,
-                             'NativeBatchTableWrite' if native and not shredded else 'BatchTableWrite')
+                             'NativeBatchTableWrite' if native else 'BatchTableWrite')
             commit = builder.new_commit()
             try:
                 for start in range(0, len(gvs), 3):

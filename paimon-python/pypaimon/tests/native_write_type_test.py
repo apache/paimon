@@ -63,11 +63,8 @@ def _rows(table):
 
 def _check_writer(stack, writer, use_native):
     assert writer.table.options.native_write_enabled() == use_native
-    # Rust 0.5.0 cannot retain bucketed append sequence ranges. Keep the
-    # Native preference enabled while verifying its pre-write Python selection.
-    native_selected = use_native and writer.table.options.bucket() == -1
-    assert isinstance(writer, NativeTableWrite) == native_selected
-    if native_selected:
+    assert isinstance(writer, NativeTableWrite) == use_native
+    if use_native:
         stack.enter_context(patch.object(writer, '_switch_to_python', side_effect=AssertionError('Python fallback')))
 
 

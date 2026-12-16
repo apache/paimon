@@ -257,7 +257,7 @@ def test_sidecars_store_logical_nested_map_and_variant_values(tmp_path, layout):
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     assert table.options.native_write_enabled()
-    assert isinstance(writer, NativeTableWrite) == (layout != 'variant')
+    assert isinstance(writer, NativeTableWrite)
     try:
         writer.write_arrow(data)
         messages = writer.prepare_commit()
