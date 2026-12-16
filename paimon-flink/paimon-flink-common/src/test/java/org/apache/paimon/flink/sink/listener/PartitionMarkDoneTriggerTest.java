@@ -18,11 +18,16 @@
 
 package org.apache.paimon.flink.sink.listener;
 
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.flink.FlinkConnectorOptions;
+import org.apache.paimon.flink.sink.state.OperatorBackendStateStore;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionTimeExtractor;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
+import org.apache.flink.streaming.api.operators.collect.utils.MockOperatorStateStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -217,6 +222,50 @@ class PartitionMarkDoneTriggerTest {
                         + 1;
         assertThat(compositeTrigger.donePartitions(false, compositeTriggerTime))
                 .containsOnly("dt=20148/hr=12/");
+
+        PartitionMarkDoneTrigger customDefaultTrigger =
+                new PartitionMarkDoneTrigger(
+                        state,
+                        extractor,
+                        partitionType,
+                        "0",
+                        timeInterval,
+                        idleTime,
+                        toEpochMillis("2025-03-01"),
+                        false);
+        assertThat(customDefaultTrigger.extractDateTime("dt=0/")).isEmpty();
+        assertThat(customDefaultTrigger.extractDateTime("dt=-1/"))
+                .contains(LocalDate.of(1969, 12, 31).atStartOfDay());
+        customDefaultTrigger.notifyPartition("dt=0/", toEpochMillis("2025-03-01"));
+        customDefaultTrigger.notifyPartition("dt=2025-03-01/", toEpochMillis("2025-03-01"));
+        assertThat(
+                        customDefaultTrigger.donePartitions(
+                                false, toEpochMillis("2025-03-02") + idleTime.toMillis() + 1))
+                .containsOnly("dt=2025-03-01/");
+
+        Options options = new Options();
+        options.set(CoreOptions.PARTITION_DEFAULT_NAME, "0");
+        options.set(CoreOptions.PARTITION_GENERATE_LEGACY_NAME, false);
+        options.set(CoreOptions.PARTITION_TIMESTAMP_PATTERN, "$dt");
+        options.set(CoreOptions.PARTITION_TIMESTAMP_FORMATTER, "yyyy-MM-dd");
+        options.set(FlinkConnectorOptions.PARTITION_TIME_INTERVAL, timeInterval);
+        options.set(FlinkConnectorOptions.PARTITION_IDLE_TIME_TO_DONE, idleTime);
+        options.set(CoreOptions.PARTITION_MARK_DONE_WHEN_END_INPUT, false);
+        PartitionMarkDoneTrigger createdTrigger =
+                PartitionMarkDoneTrigger.create(
+                        new CoreOptions(options),
+                        partitionType,
+                        false,
+                        new OperatorBackendStateStore(new MockOperatorStateStore()));
+        assertThat(createdTrigger.extractDateTime("dt=0/")).isEmpty();
+        assertThat(createdTrigger.extractDateTime("dt=-1/"))
+                .contains(LocalDate.of(1969, 12, 31).atStartOfDay());
+        createdTrigger.notifyPartition("dt=0/", toEpochMillis("2025-03-01"));
+        createdTrigger.notifyPartition("dt=2025-03-01/", toEpochMillis("2025-03-01"));
+        assertThat(
+                        createdTrigger.donePartitions(
+                                false, toEpochMillis("2025-03-02") + idleTime.toMillis() + 1))
+                .containsOnly("dt=2025-03-01/");
     }
 
     private long toEpochMillis(String dt) {

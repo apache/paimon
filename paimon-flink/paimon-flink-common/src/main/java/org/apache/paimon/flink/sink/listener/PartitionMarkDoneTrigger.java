@@ -71,6 +71,7 @@ public class PartitionMarkDoneTrigger {
     private final State state;
     private final PartitionTimeExtractor timeExtractor;
     private final Set<String> datePartitionKeys;
+    private final String defaultPartitionName;
     // can be null when markDoneWhenEndInput is true
     @Nullable private final Long timeInterval;
     // can be null when markDoneWhenEndInput is true
@@ -107,6 +108,27 @@ public class PartitionMarkDoneTrigger {
                 state,
                 timeExtractor,
                 partitionType,
+                CoreOptions.PARTITION_DEFAULT_NAME.defaultValue(),
+                timeInterval,
+                idleTime,
+                System.currentTimeMillis(),
+                markDoneWhenEndInput);
+    }
+
+    public PartitionMarkDoneTrigger(
+            State state,
+            PartitionTimeExtractor timeExtractor,
+            @Nullable RowType partitionType,
+            String defaultPartitionName,
+            @Nullable Duration timeInterval,
+            @Nullable Duration idleTime,
+            boolean markDoneWhenEndInput)
+            throws Exception {
+        this(
+                state,
+                timeExtractor,
+                partitionType,
+                defaultPartitionName,
                 timeInterval,
                 idleTime,
                 System.currentTimeMillis(),
@@ -125,6 +147,7 @@ public class PartitionMarkDoneTrigger {
                 state,
                 timeExtractor,
                 null,
+                CoreOptions.PARTITION_DEFAULT_NAME.defaultValue(),
                 timeInterval,
                 idleTime,
                 currentTimeMillis,
@@ -140,10 +163,32 @@ public class PartitionMarkDoneTrigger {
             long currentTimeMillis,
             boolean markDoneWhenEndInput)
             throws Exception {
+        this(
+                state,
+                timeExtractor,
+                partitionType,
+                CoreOptions.PARTITION_DEFAULT_NAME.defaultValue(),
+                timeInterval,
+                idleTime,
+                currentTimeMillis,
+                markDoneWhenEndInput);
+    }
+
+    public PartitionMarkDoneTrigger(
+            State state,
+            PartitionTimeExtractor timeExtractor,
+            @Nullable RowType partitionType,
+            String defaultPartitionName,
+            @Nullable Duration timeInterval,
+            @Nullable Duration idleTime,
+            long currentTimeMillis,
+            boolean markDoneWhenEndInput)
+            throws Exception {
         this.pendingPartitions = new HashMap<>();
         this.state = state;
         this.timeExtractor = timeExtractor;
         this.datePartitionKeys = extractDatePartitionKeys(partitionType);
+        this.defaultPartitionName = defaultPartitionName;
         this.timeInterval = timeInterval == null ? null : timeInterval.toMillis();
         this.idleTime = idleTime == null ? null : idleTime.toMillis();
         this.markDoneWhenEndInput = markDoneWhenEndInput;
@@ -284,13 +329,14 @@ public class PartitionMarkDoneTrigger {
     private void normalizeDatePartitionValues(LinkedHashMap<String, String> spec) {
         for (String dateKey : datePartitionKeys) {
             String value = spec.get(dateKey);
-            if (value != null) {
-                try {
-                    spec.put(dateKey, LocalDate.ofEpochDay(Integer.parseInt(value)).toString());
-                } catch (NumberFormatException ignored) {
-                    // Leave non-numeric values (e.g. yyyy-MM-dd when partition.legacy-name=false,
-                    // or default/invalid partition values) untouched.
-                }
+            if (value == null || value.equals(defaultPartitionName)) {
+                continue;
+            }
+            try {
+                spec.put(dateKey, LocalDate.ofEpochDay(Integer.parseInt(value)).toString());
+            } catch (NumberFormatException ignored) {
+                // Leave non-numeric values (e.g. yyyy-MM-dd when partition.legacy-name=false,
+                // or default/invalid partition values) untouched.
             }
         }
     }
@@ -354,6 +400,7 @@ public class PartitionMarkDoneTrigger {
                         coreOptions.partitionTimestampPattern(),
                         coreOptions.partitionTimestampFormatter()),
                 partitionType,
+                coreOptions.partitionDefaultName(),
                 options.get(PARTITION_TIME_INTERVAL),
                 options.get(PARTITION_IDLE_TIME_TO_DONE),
                 options.get(PARTITION_MARK_DONE_WHEN_END_INPUT));
