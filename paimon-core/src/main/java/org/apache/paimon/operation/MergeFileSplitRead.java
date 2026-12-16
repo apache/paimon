@@ -58,6 +58,7 @@ import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.NestedProjectedRow;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.ProjectedRow;
@@ -75,6 +76,8 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.MergeEngine.DEDUPLICATE;
@@ -100,12 +103,13 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
     private final KeyValueFileReaderFactory.Builder readerFactoryBuilder;
     private final Comparator<InternalRow> keyComparator;
     private final MergeFunctionFactory<KeyValue> mfFactory;
-    private final MergeSorter mergeSorter;
+    private MergeSorter mergeSorter;
     private final List<String> sequenceFields;
     private final boolean sequenceOrder;
 
     @Nullable private RowType readKeyType;
     @Nullable private RowType outerReadType;
+    @Nullable private RowType readTypeWithoutRetracts;
     @Nullable private IOManager ioManager;
 
     @Nullable private List<Predicate> filtersForKeys;
@@ -202,44 +206,55 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
 
     @Override
     public MergeFileSplitRead withReadType(RowType readType) {
-        RowType adjustedReadType = adjustReadType(readType);
+        RowType withSequence = withSequenceFields(readType);
+        RowType mergeType = mfFactory.adjustReadType(withSequence);
 
-        readerFactoryBuilder.withReadValueType(adjustedReadType);
+        // Resolve both layouts once per projection. Inspect file statistics only if they differ.
+        readTypeWithoutRetracts = null;
+        MergeFunctionFactory<KeyValue> unwrapped = unwrapLookup(mfFactory);
+        if (mergeType != withSequence && unwrapped instanceof AggregateMergeFunction.Factory) {
+            RowType pruned =
+                    ((AggregateMergeFunction.Factory) unwrapped)
+                            .adjustReadTypeWithoutRetracts(withSequence);
+            if (!pruned.equals(mergeType)) {
+                readTypeWithoutRetracts = pruned;
+            }
+        }
+        readerFactoryBuilder.withReadValueType(mergeType);
+        mergeSorter = sorterFor(mergeType);
+        outerReadType = mergeType == readType ? null : readType;
+        return this;
+    }
+
+    private MergeSorter sorterFor(RowType valueType) {
         // The clustering merge buffers key-only deletes that can omit projected values.
         RowType bufferType =
                 options.pkClusteringMergeOnRead()
-                        ? TypeUtils.withNullableFieldsFrom(adjustedReadType, physicalValueType)
-                        : adjustedReadType;
-        mergeSorter.setProjectedValueType(bufferType);
-
-        // reset rather than latch: this method may be called again
-        outerReadType = adjustedReadType != readType ? readType : null;
-
-        return this;
+                        ? TypeUtils.withNullableFieldsFrom(valueType, physicalValueType)
+                        : valueType;
+        // A previously created reader may still need its original spill serializer.
+        return bufferType.equals(mergeSorter.valueType())
+                ? mergeSorter
+                : new MergeSorter(
+                        CoreOptions.fromMap(tableSchema.options()), keyType, bufferType, ioManager);
     }
 
     /** Returns the value type required internally by the configured merge function. */
     public RowType adjustReadType(RowType readType) {
-        RowType tableRowType = tableSchema.logicalRowType();
-        RowType adjustedReadType = readType;
+        return mfFactory.adjustReadType(withSequenceFields(readType));
+    }
 
-        if (!sequenceFields.isEmpty()) {
-            // make sure actual readType contains sequence fields
-            List<String> readFieldNames = readType.getFieldNames();
-            List<DataField> extraFields = new ArrayList<>();
-            for (String seqField : sequenceFields) {
-                if (!readFieldNames.contains(seqField)) {
-                    extraFields.add(tableRowType.getField(seqField));
+    private RowType withSequenceFields(RowType readType) {
+        List<DataField> fields = null;
+        for (String name : sequenceFields) {
+            if (readType.getFieldIndex(name) < 0) {
+                if (fields == null) {
+                    fields = new ArrayList<>(readType.getFields());
                 }
-            }
-            if (!extraFields.isEmpty()) {
-                List<DataField> allFields = new ArrayList<>(readType.getFields());
-                allFields.addAll(extraFields);
-                adjustedReadType = new RowType(allFields);
+                fields.add(tableSchema.logicalRowType().getField(name));
             }
         }
-        adjustedReadType = mfFactory.adjustReadType(adjustedReadType);
-        return adjustedReadType;
+        return fields == null ? readType : readType.copy(fields);
     }
 
     @Override
@@ -447,26 +462,46 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
 
     public RecordReader<KeyValue> createChainReader(ChainSplit chainSplit) throws IOException {
         List<DataFileMeta> files = chainSplit.dataFiles();
+        List<DeletionFile> deletionFiles = chainSplit.deletionFiles().orElse(null);
         ChainReadContext chainReadContext =
                 new ChainReadContext.Builder()
                         .withLogicalPartition(chainSplit.logicalPartition())
                         .withFileBranchPathMapping(chainSplit.fileBranchMapping())
                         .withFileBucketPathMapping(chainSplit.fileBucketPathMapping())
                         .build();
-        DeletionVector.Factory dvFactory =
-                DeletionVector.factory(fileIO, files, chainSplit.deletionFiles().orElse(null));
-        ChainKeyValueFileReaderFactory.Builder builder =
-                ChainKeyValueFileReaderFactory.newBuilder(readerFactoryBuilder);
-        ChainKeyValueFileReaderFactory overlappedSectionFactory =
-                builder.build(null, dvFactory, false, filtersForKeys, chainReadContext);
-        ChainKeyValueFileReaderFactory nonOverlappedSectionFactory =
-                builder.build(null, dvFactory, false, filtersForAll, chainReadContext);
-        return createMergeReader(
-                files,
-                overlappedSectionFactory,
-                nonOverlappedSectionFactory,
-                forceKeepDelete,
-                new ReducerMergeFunctionWrapper(unwrapLookup(mfFactory).create(actualReadType())));
+        DeletionFile.Factory exposedDeletes = DeletionFile.factory(files, deletionFiles);
+        DeletionVector.Factory dvFactory = DeletionVector.factory(fileIO, exposedDeletes);
+        RecordReader<KeyValue> reader =
+                readSections(
+                        files,
+                        type ->
+                                ChainKeyValueFileReaderFactory.newBuilder(builderFor(type))
+                                        .build(
+                                                null,
+                                                dvFactory,
+                                                false,
+                                                filtersForKeys,
+                                                chainReadContext),
+                        () ->
+                                ChainKeyValueFileReaderFactory.newBuilder(builderFor(outerReadType))
+                                        .build(
+                                                null,
+                                                dvFactory,
+                                                false,
+                                                filtersForAll,
+                                                chainReadContext),
+                        type ->
+                                new ReducerMergeFunctionWrapper(
+                                        unwrapLookup(mfFactory).create(type)),
+                        exposedDeletes,
+                        outerReadType);
+        return filterAndProjectKey(reader, forceKeepDelete);
+    }
+
+    private KeyValueFileReaderFactory.Builder builderFor(@Nullable RowType type) {
+        return type == null || type.equals(actualReadType())
+                ? readerFactoryBuilder
+                : readerFactoryBuilder.copyWithoutProjection().withReadValueType(type);
     }
 
     public RecordReader<KeyValue> createMergeReader(
@@ -476,25 +511,28 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             @Nullable List<DeletionFile> deletionFiles,
             boolean keepDelete)
             throws IOException {
-        return finishMergeReader(readFiles(partition, bucket, files, deletionFiles), keepDelete);
+        RecordReader<KeyValue> reader =
+                readFiles(partition, bucket, files, deletionFiles, outerReadType);
+        return filterAndProjectKey(reader, keepDelete);
     }
 
     private RecordReader<KeyValue> readFiles(
             BinaryRow partition,
             int bucket,
             List<DataFileMeta> files,
-            @Nullable List<DeletionFile> deletionFiles)
+            @Nullable List<DeletionFile> deletionFiles,
+            @Nullable RowType outputType)
             throws IOException {
         DeletionVector.Factory dvFactory = DeletionVector.factory(fileIO, files, deletionFiles);
-        KeyValueFileReaderFactory overlappedSectionFactory =
-                readerFactoryBuilder.build(partition, bucket, dvFactory, false, filtersForKeys);
-        KeyValueFileReaderFactory nonOverlappedSectionFactory =
-                readerFactoryBuilder.build(partition, bucket, dvFactory, false, filtersForAll);
         return readSections(
                 files,
-                overlappedSectionFactory,
-                nonOverlappedSectionFactory,
-                new ReducerMergeFunctionWrapper(mfFactory.create(actualReadType())));
+                type -> builderFor(type).build(partition, bucket, dvFactory, false, filtersForKeys),
+                () ->
+                        builderFor(outputType)
+                                .build(partition, bucket, dvFactory, false, filtersForAll),
+                type -> new ReducerMergeFunctionWrapper(mfFactory.create(type)),
+                null,
+                outputType);
     }
 
     public RecordReader<KeyValue> createMergeReader(
@@ -504,36 +542,109 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             boolean keepDelete,
             MergeFunctionWrapper<KeyValue> mergeFuncWrapper)
             throws IOException {
-        return finishMergeReader(
+        RecordReader<KeyValue> reader =
                 readSections(
                         files,
-                        overlappedSectionFactory,
-                        nonOverlappedSectionFactory,
-                        mergeFuncWrapper),
-                keepDelete);
+                        type -> overlappedSectionFactory,
+                        () -> nonOverlappedSectionFactory,
+                        type -> mergeFuncWrapper,
+                        null,
+                        null);
+        return finishMergeReader(reader, keepDelete);
     }
 
     private RecordReader<KeyValue> readSections(
             List<DataFileMeta> files,
-            KeyValueFileReaderFactory overlappedSectionFactory,
-            KeyValueFileReaderFactory nonOverlappedSectionFactory,
-            MergeFunctionWrapper<KeyValue> mergeFuncWrapper)
+            Function<RowType, KeyValueFileReaderFactory> mergeFactory,
+            Supplier<KeyValueFileReaderFactory> singleRunFactory,
+            Function<RowType, MergeFunctionWrapper<KeyValue>> mergeFunction,
+            @Nullable DeletionFile.Factory exposedDeletes,
+            @Nullable RowType outputType)
             throws IOException {
-        List<ReaderSupplier<KeyValue>> sectionReaders = new ArrayList<>();
-        for (List<SortedRun> section : new IntervalPartition(files, keyComparator).partition()) {
-            sectionReaders.add(
-                    () ->
-                            MergeTreeReaders.readerForSection(
-                                    section,
-                                    section.size() > 1
-                                            ? overlappedSectionFactory
-                                            : nonOverlappedSectionFactory,
-                                    keyComparator,
-                                    createUdsComparator(),
-                                    mergeFuncWrapper,
-                                    mergeSorter));
+        // Sections are consumed sequentially. Build each merge layout at most once per split.
+        RowType inputType = actualReadType();
+        Function<RowType, SectionReader> merged =
+                type ->
+                        sectionReader(
+                                mergeFactory.apply(type),
+                                mergeFunction.apply(type),
+                                type,
+                                outputType);
+        LazyField<SectionReader> regular = new LazyField<>(() -> merged.apply(inputType));
+        // Only sections projected here can change their merge layout. DIFF compares both
+        // sides with the same serializer before applying its output projection.
+        RowType noRetractType = outputType == null ? null : readTypeWithoutRetracts;
+        LazyField<SectionReader> withoutRetracts =
+                noRetractType == null ? null : new LazyField<>(() -> merged.apply(noRetractType));
+        // Single runs have unique keys and already read the requested output fields.
+        LazyField<SectionReader> single =
+                new LazyField<>(
+                        () ->
+                                sectionReader(
+                                        singleRunFactory.get(),
+                                        mergeFunction.apply(inputType),
+                                        inputType,
+                                        null));
+
+        List<List<SortedRun>> sections = new IntervalPartition(files, keyComparator).partition();
+        List<ReaderSupplier<KeyValue>> sectionReaders = new ArrayList<>(sections.size());
+        for (List<SortedRun> section : sections) {
+            // Bind the layout now. The shared read may be reconfigured before the supplier runs.
+            SectionReader reader;
+            if (section.size() == 1) {
+                reader = single.get();
+            } else if (withoutRetracts != null && hasNoRetracts(section, exposedDeletes)) {
+                reader = withoutRetracts.get();
+            } else {
+                reader = regular.get();
+            }
+            sectionReaders.add(() -> reader.read(section));
         }
         return ConcatRecordReader.create(sectionReaders);
+    }
+
+    private static boolean hasNoRetracts(
+            List<SortedRun> section, @Nullable DeletionFile.Factory exposedDeletes)
+            throws IOException {
+        for (SortedRun run : section) {
+            for (DataFileMeta file : run.files()) {
+                // Unknown statistics cannot rule out DELETE or UPDATE_BEFORE.
+                if (file.deleteRowCount().orElse(-1L) != 0L) {
+                    return false;
+                }
+                // Ordinary reads filter deleted positions. Only chain reads expose them as
+                // DELETE rows, and only in the section containing the affected file.
+                if (exposedDeletes != null && exposedDeletes.create(file.fileName()).isPresent()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private SectionReader sectionReader(
+            KeyValueFileReaderFactory factory,
+            MergeFunctionWrapper<KeyValue> mergeFunction,
+            RowType inputType,
+            @Nullable RowType outputType) {
+        MergeSorter sorter = sorterFor(inputType);
+        UserDefinedSeqComparator comparator =
+                UserDefinedSeqComparator.create(inputType, sequenceFields, sequenceOrder);
+        NestedProjectedRow projection =
+                outputType == null
+                        ? null
+                        : NestedProjectedRow.create(inputType, outputType, this::isKnownProjection);
+        return section -> {
+            RecordReader<KeyValue> reader =
+                    MergeTreeReaders.readerForSection(
+                            section, factory, keyComparator, comparator, mergeFunction, sorter);
+            return projection == null ? reader : projectValues(reader, projection);
+        };
+    }
+
+    @FunctionalInterface
+    private interface SectionReader {
+        RecordReader<KeyValue> read(List<SortedRun> section) throws IOException;
     }
 
     /**
@@ -552,6 +663,13 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         RowType valueType = actualReadType();
         UserDefinedSeqComparator udsComparator = null;
         SortBufferWriteBuffer postponeBuffer = null;
+        // Prune the real bucket only if both the files and the buffered records exclude retracts.
+        boolean canPrune =
+                readTypeWithoutRetracts != null
+                        && !realFiles.isEmpty()
+                        && !requiresClusteringMerge(realFiles)
+                        && realFiles.stream()
+                                .allMatch(file -> file.deleteRowCount().orElse(-1L) == 0L);
         long nextSequenceNumber = -1L;
         try (RecordReader<KeyValue> records = postponeRecords) {
             RecordReader.RecordIterator<KeyValue> batch;
@@ -577,6 +695,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                                             options.spillCompressOptions(),
                                             ioManager);
                         }
+                        canPrune = canPrune && !record.valueKind().isRetract();
                         nextSequenceNumber = Math.addExact(nextSequenceNumber, 1L);
                         if (!postponeBuffer.put(
                                 nextSequenceNumber,
@@ -602,43 +721,52 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             return realSplit == null ? new EmptyRecordReader<>() : createReader(realSplit);
         }
 
-        final RecordReader<KeyValue> postponeReader;
+        final RecordReader<KeyValue> buffered;
         try {
-            postponeReader =
-                    postponeBuffer.createReader(keyComparator, mfFactory.create(valueType));
+            buffered = postponeBuffer.createReader(keyComparator, mfFactory.create(valueType));
         } catch (IOException | RuntimeException e) {
             postponeBuffer.clear();
             throw e;
         }
 
         if (realFiles.isEmpty()) {
-            return finishMergeReader(postponeReader, forceKeepDelete);
+            return finishMergeReader(buffered, forceKeepDelete);
         }
 
         // Postpone records make real-file value filters unsafe before the final merge.
+        RowType mergeType = canPrune ? readTypeWithoutRetracts : valueType;
+        RecordReader<KeyValue> postponeReader =
+                canPrune ? projectValues(buffered, mergeType) : buffered;
         final RecordReader<KeyValue> realBucketReader;
+        final MergeSorter sorter;
         try {
             if (requiresClusteringMerge(realFiles)) {
                 return createClusteringReader(realSplit, postponeReader);
+            }
+            sorter = sorterFor(mergeType);
+            if (canPrune) {
+                udsComparator =
+                        UserDefinedSeqComparator.create(mergeType, sequenceFields, sequenceOrder);
             }
             DeletionVector.Factory dvFactory =
                     DeletionVector.factory(
                             fileIO, realFiles, realSplit.deletionFiles().orElse(null));
             KeyValueFileReaderFactory realFileReaderFactory =
-                    readerFactoryBuilder.build(
-                            realSplit.partition(),
-                            realSplit.bucket(),
-                            dvFactory,
-                            false,
-                            filtersForKeys);
+                    builderFor(mergeType)
+                            .build(
+                                    realSplit.partition(),
+                                    realSplit.bucket(),
+                                    dvFactory,
+                                    false,
+                                    filtersForKeys);
             realBucketReader =
                     MergeTreeReaders.readerForMergeTree(
                             new IntervalPartition(realFiles, keyComparator).partition(),
                             realFileReaderFactory,
                             keyComparator,
                             udsComparator,
-                            new ReducerMergeFunctionWrapper(mfFactory.create(valueType)),
-                            mergeSorter);
+                            new ReducerMergeFunctionWrapper(mfFactory.create(mergeType)),
+                            sorter);
         } catch (IOException | RuntimeException e) {
             closeAndSuppress(postponeReader, e);
             throw e;
@@ -647,17 +775,18 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         RecordReader<KeyValue> reader;
         try {
             reader =
-                    mergeSorter.mergeSortNoSpill(
+                    sorter.mergeSortNoSpill(
                             Arrays.asList(() -> realBucketReader, () -> postponeReader),
                             keyComparator,
                             udsComparator,
-                            new ReducerMergeFunctionWrapper(mfFactory.create(valueType)));
+                            new ReducerMergeFunctionWrapper(mfFactory.create(mergeType)));
         } catch (IOException | RuntimeException e) {
             closeAndSuppress(realBucketReader, e);
             closeAndSuppress(postponeReader, e);
             throw e;
         }
-        return finishMergeReader(reader, forceKeepDelete);
+        return projectValues(
+                filterAndProjectKey(reader, forceKeepDelete), mergeType, outerReadType);
     }
 
     private static void closeAndSuppress(RecordReader<?> reader, Exception exception) {
@@ -671,11 +800,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
     private RecordReader<KeyValue> finishMergeReader(
             RecordReader<KeyValue> reader, boolean keepDelete) {
 
-        if (!keepDelete) {
-            reader = new DropDeleteReader(reader);
-        }
-
-        return projectValues(projectKey(reader), outerReadType);
+        return projectValues(filterAndProjectKey(reader, keepDelete), outerReadType);
     }
 
     public RecordReader<KeyValue> createNoMergeReader(
@@ -685,8 +810,20 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             @Nullable List<DeletionFile> deletionFiles,
             boolean onlyFilterKey)
             throws IOException {
+        // Concatenation needs no merge-only fields. Keep the merge builder intact for later splits.
+        KeyValueFileReaderFactory.Builder builder = readerFactoryBuilder;
+        if (outerReadType != null) {
+            builder =
+                    readerFactoryBuilder
+                            .copyWithoutProjection()
+                            .withReadKeyType(
+                                    readKeyType == null
+                                            ? readerFactoryBuilder.keyType()
+                                            : readKeyType)
+                            .withReadValueType(outerReadType);
+        }
         KeyValueFileReaderFactory readerFactory =
-                readerFactoryBuilder.build(
+                builder.build(
                         partition,
                         bucket,
                         DeletionVector.factory(fileIO, files, deletionFiles),
@@ -697,20 +834,23 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             suppliers.add(() -> readerFactory.createRecordReader(file));
         }
 
-        return projectValues(ConcatRecordReader.create(suppliers), outerReadType);
+        return ConcatRecordReader.create(suppliers);
     }
 
     /**
      * Returns the pushed read type if {@link #withReadType(RowType)} was called, else the default
-     * read type. This is the value layout the merge, comparator and serializer run on internally;
-     * when fields were added or expanded for merging, {@link #createMergeReader} projects its
-     * output back to {@code outerReadType}, so the emitted rows can be narrower than this type.
+     * read type. This includes fields required for merging. A snapshot split without retractions
+     * can use a narrower layout internally. The output is projected back to {@code outerReadType}.
      */
     public RowType actualReadType() {
         return readerFactoryBuilder.readValueType();
     }
 
-    private RecordReader<KeyValue> projectKey(RecordReader<KeyValue> reader) {
+    private RecordReader<KeyValue> filterAndProjectKey(
+            RecordReader<KeyValue> reader, boolean keepDelete) {
+        if (!keepDelete) {
+            reader = new DropDeleteReader(reader);
+        }
         if (readKeyType == null) {
             return reader;
         }
@@ -721,22 +861,23 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
 
     /** Projects the merged values after the last comparison. */
     public RecordReader<KeyValue> projectValues(
-            RecordReader<KeyValue> reader, @Nullable RowType outputType) {
+            RecordReader<KeyValue> reader, @Nullable RowType requested) {
+        return projectValues(reader, actualReadType(), requested);
+    }
+
+    private RecordReader<KeyValue> projectValues(
+            RecordReader<KeyValue> reader, RowType inputType, @Nullable RowType outputType) {
         if (outputType == null) {
             return reader;
         }
         NestedProjectedRow projection;
         try {
-            projection =
-                    NestedProjectedRow.create(
-                            actualReadType(), outputType, this::isKnownProjection);
+            projection = NestedProjectedRow.create(inputType, outputType, this::isKnownProjection);
         } catch (RuntimeException e) {
             closeAndSuppress(reader, e);
             throw e;
         }
-        return projection == null
-                ? reader
-                : reader.transform(kv -> kv.replaceValue(projection.replaceRow(kv.value())));
+        return projection == null ? reader : projectValues(reader, projection);
     }
 
     private boolean isKnownProjection(@Nullable DataField source, DataField field) {
@@ -775,6 +916,11 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             highestSchemaId = Math.max(highestSchemaId, id);
         }
         return true;
+    }
+
+    private static RecordReader<KeyValue> projectValues(
+            RecordReader<KeyValue> reader, NestedProjectedRow projection) {
+        return reader.transform(kv -> kv.replaceValue(projection.replaceRow(kv.value())));
     }
 
     @Nullable

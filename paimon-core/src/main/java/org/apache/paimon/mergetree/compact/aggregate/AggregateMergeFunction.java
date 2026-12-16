@@ -165,6 +165,12 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
             return AggregateReadType.adjust(readType, rowType, options, this::aggregateFunction);
         }
 
+        /** Resolves a projection for snapshots whose files have no DELETE or UPDATE_BEFORE rows. */
+        public RowType adjustReadTypeWithoutRetracts(RowType readType) {
+            return AggregateReadType.adjust(
+                    readType, rowType, options, this::aggregateFunction, false);
+        }
+
         /** Whether the projection changes the element layout of an aggregated array. */
         public boolean hasNestedProjection(RowType projection) {
             for (DataField field : projection.getFields()) {

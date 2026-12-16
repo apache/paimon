@@ -21,30 +21,43 @@ package org.apache.paimon.table;
 import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.data.shredding.MapSelectedKeysMetadataUtils;
 import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.data.variant.VariantMetadataUtils;
+import org.apache.paimon.deletionvectors.BucketedDvMaintainer;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStreamWrapper;
+import org.apache.paimon.io.CompactIncrement;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataFileMetaSerializer;
+import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.operation.MergeFileSplitRead;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.source.ChainSplit;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.IncrementalSplit;
 import org.apache.paimon.table.source.InnerTableRead;
+import org.apache.paimon.table.source.PostponeMergePlan;
+import org.apache.paimon.table.source.PostponeMergeRead;
+import org.apache.paimon.table.source.PostponeMergeReadBuilder;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.StreamTableScan;
@@ -60,17 +73,22 @@ import org.apache.paimon.utils.TraceableFileIO;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1038,6 +1056,43 @@ class NestedAggregationReadTest extends TableTestBase {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"collect", "nested_update"})
+    void testUnknownRetractCount(String function) throws Exception {
+        catalog.createTable(identifier(), aggregationSchema(pair(), function).build(), false);
+        FileStoreTable table = getTable(identifier());
+        write(table, items(1, GenericRow.of(1, 5), GenericRow.of(2, 9), GenericRow.of(3, 5)));
+        GenericRow before = items(1, GenericRow.of(3, 5));
+        before.setRowKind(RowKind.UPDATE_BEFORE);
+        write(table, before);
+        DataSplit split = singleSplit(table);
+
+        RowType projected = elementType(table).project("v");
+        FileStoreTable chain = asChainTable(table);
+        assertThat(readValues(chain, ChainSplit.from(split, "main"), projected))
+                .containsExactly(5, 9);
+
+        // Simulate a legacy file whose metadata does not record UPDATE_BEFORE counts.
+        split.dataFiles()
+                .replaceAll(
+                        file ->
+                                file.deleteRowCount().orElse(0L) == 0L
+                                        ? file
+                                        : withoutDeleteRowCount(file));
+        assertThat(split.dataFiles()).anyMatch(file -> !file.deleteRowCount().isPresent());
+
+        assertThat(readValues(table, split, projected)).containsExactly(5, 9);
+        assertThat(readValues(chain, ChainSplit.from(split, "main"), projected))
+                .containsExactly(5, 9);
+    }
+
+    private static DataFileMeta withoutDeleteRowCount(DataFileMeta file) {
+        DataFileMetaSerializer serializer = new DataFileMetaSerializer();
+        GenericRow row = (GenericRow) serializer.toRow(file);
+        row.setField(DataFileMeta.SCHEMA.getFieldIndex(DataFileMeta.DELETE_ROW_COUNT), null);
+        return serializer.fromRow(row);
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testCollectWithElementCast(boolean evolve) throws Exception {
         FileStoreTable table = createCollectTable(DataTypes.INT(), false);
@@ -1100,6 +1155,33 @@ class NestedAggregationReadTest extends TableTestBase {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testRetainReaderProjection(boolean executeFilter) throws Exception {
+        FileStoreTable table = createCollectTable(pair(), true);
+        write(table, items(1, GenericRow.of(1, 10)));
+        write(table, items(1, GenericRow.of(2, 20)));
+        write(table, items(2, GenericRow.of(3, 30)));
+        DataSplit split = singleSplit(table);
+        RowType full = elementType(table);
+        RowType projected = full.project("v");
+        InnerTableRead read = table.newRead().withReadType(itemsProjection(table, projected));
+        if (executeFilter) {
+            read.withFilter(new PredicateBuilder(table.rowType()).isNotNull(1));
+        }
+        // The first reader opens its sections only after the shared read has been reconfigured.
+        try (RecordReader<InternalRow> first = read.createReader(split);
+                RecordReader<InternalRow> second =
+                        executeFilter
+                                ? read.executeFilter().createReader(split)
+                                : read.withReadType(itemsProjection(table, full))
+                                        .createReader(split)) {
+            assertThat(readValues(second, executeFilter ? projected : full))
+                    .containsExactly(10, 20, 30);
+            assertThat(readValues(first, projected)).containsExactly(10, 20, 30);
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"collect", "nested_update", "nested_partial_update"})
     void testOnlyNewArrayField(String function) throws Exception {
         Schema.Builder schema =
@@ -1126,6 +1208,46 @@ class NestedAggregationReadTest extends TableTestBase {
                     });
         }
         assertThat(values).containsExactly(null, null, 30);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "lookup"})
+    void testMixedSectionsWithSpillAndSequenceField(String changelog) throws Exception {
+        Schema schema =
+                aggregationSchema(pair(), "collect")
+                        .column("seq", DataTypes.INT())
+                        .option("sequence.field", "seq")
+                        .option("changelog-producer", changelog)
+                        .option("sort-spill-threshold", "2")
+                        .build();
+        FileStoreTable table = createTable(schema);
+        // The first section spills without retractions. The second has just one run.
+        for (int seq : new int[] {3, 1, 2, 4}) {
+            GenericArray array = new GenericArray(new Object[] {GenericRow.of(seq, seq * 10)});
+            write(table, GenericRow.of(seq == 4 ? 2 : 1, array, seq));
+        }
+        // The third section also spills, but must keep k to retract the second 5.
+        GenericArray initial =
+                new GenericArray(
+                        new Object[] {
+                            GenericRow.of(1, 5), GenericRow.of(2, 9), GenericRow.of(3, 5)
+                        });
+        write(table, GenericRow.of(3, initial, 1));
+        GenericRow before =
+                GenericRow.of(3, new GenericArray(new Object[] {GenericRow.of(3, 5)}), 2);
+        before.setRowKind(RowKind.UPDATE_BEFORE);
+        write(table, before);
+        write(table, GenericRow.of(3, new GenericArray(new Object[] {GenericRow.of(3, 7)}), 3));
+        DataSplit split = singleSplit(table);
+        assertThat(split.dataFiles()).hasSize(7);
+        RowType projected = elementType(table).project("v");
+        try (RecordReader<InternalRow> reader =
+                table.newRead()
+                        .withReadType(itemsProjection(table, projected))
+                        .withIOManager(ioManager)
+                        .createReader(split)) {
+            assertThat(readValues(reader, projected)).containsExactly(10, 20, 30, 40, 5, 9, 7);
+        }
     }
 
     @Test
@@ -1208,6 +1330,355 @@ class NestedAggregationReadTest extends TableTestBase {
         assertThat(readValues(table, projected)).containsExactly(1, 2);
     }
 
+    private static Stream<Arguments> anchorFields() {
+        return Stream.of(
+                Arguments.of(DataTypes.INT(), 10),
+                Arguments.of(DataTypes.TIMESTAMP(6), Timestamp.fromEpochMillis(10)),
+                Arguments.of(
+                        DataTypes.DECIMAL(38, 0), Decimal.fromBigDecimal(BigDecimal.TEN, 38, 0)),
+                Arguments.of(DataTypes.BIGINT(), 1L),
+                Arguments.of(DataTypes.BINARY(8), new byte[8]),
+                Arguments.of(DataTypes.VARBINARY(32), new byte[8]),
+                Arguments.of(DataTypes.CHAR(8), BinaryString.fromString("abcdefgh")),
+                Arguments.of(DataTypes.VARCHAR(32), BinaryString.fromString("abcdefgh")));
+    }
+
+    @ParameterizedTest
+    @MethodSource("anchorFields")
+    void testPruneWhenNoElementFieldMatches(DataType key, Object value) throws Exception {
+        // Even a narrow array element may be repeated many times. Prefer the bounded leaf.
+        RowType small = DataTypes.ROW(DataTypes.FIELD(1, "k", key));
+        RowType type =
+                DataTypes.ROW(
+                        DataTypes.FIELD(0, "payload", DataTypes.BYTES()),
+                        DataTypes.FIELD(2, "small", small),
+                        DataTypes.FIELD(3, "huge", DataTypes.ARRAY(DataTypes.INT())));
+        FileStoreTable table = createCollectTable(type, false);
+        Random random = new Random(42);
+        for (int i = 0; i < 2; i++) {
+            byte[] payload = new byte[32768];
+            random.nextBytes(payload);
+            GenericArray huge = new GenericArray(random.ints(16384).toArray());
+            write(table, items(1, GenericRow.of(payload, GenericRow.of(value), huge)));
+        }
+        table = addElementField("v");
+        RowType element = elementType(table);
+        assertAnchorPruned(table, element.copy(Collections.emptyList()));
+        assertAnchorPruned(table, element.project("v"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testEmptyProjectionThroughCollection(boolean map) throws Exception {
+        DataType only =
+                map
+                        ? DataTypes.MAP(DataTypes.INT(), payloadType())
+                        : DataTypes.ARRAY(payloadType());
+        RowType type = DataTypes.ROW(DataTypes.FIELD(0, "only", only));
+        byte[] payload = new byte[32768];
+        new Random(42).nextBytes(payload);
+        GenericRow nested = GenericRow.of(1, 5, payload);
+        Object value = map ? mapItem(1, nested) : new GenericArray(new Object[] {nested});
+        FileStoreTable table = createCollectTable(type, false);
+        for (int i = 0; i < 2; i++) {
+            write(table, items(1, GenericRow.of(value)));
+        }
+        assertAnchorPruned(table, elementType(table).copy(Collections.emptyList()));
+    }
+
+    private void assertAnchorPruned(FileStoreTable table, RowType requested) throws Exception {
+        CountingFileIO io = new CountingFileIO();
+        table = FileStoreTableFactory.create(io, table.location());
+        List<Integer> sizes = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = readItems(table, requested)) {
+            reader.forEachRemaining(
+                    row -> {
+                        InternalArray array = row.getArray(0);
+                        sizes.add(array.size());
+                        for (int i = 0; i < array.size(); i++) {
+                            InternalRow item = array.getRow(i, requested.getFieldCount());
+                            assertThat(item.getFieldCount()).isEqualTo(requested.getFieldCount());
+                            if (requested.getFieldCount() > 0) {
+                                assertThat(item.isNullAt(0)).isTrue();
+                            }
+                        }
+                    });
+        }
+        assertThat(sizes).containsExactly(2);
+        assertThat(io.bytes).isBetween(1L, 32768L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"collect", "nested_update"})
+    void testPruneWithoutRetracts(String function) throws Exception {
+        assertSnapshotPruned(aggregationSchema(payloadType(), function), true, "v");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"collect", "nested_update"})
+    void testPostponePruningWithoutRetracts(String function) throws Exception {
+        FileStoreTable table = createPostponeTable(payloadType(), function);
+        FileStoreTable real = table.copy(Collections.singletonMap("bucket", "1"));
+        writeOverlappingFiles(real);
+        write(table, items(0, GenericRow.of(2, 7, new byte[0])));
+
+        CountingFileIO io = new CountingFileIO();
+        table = FileStoreTableFactory.create(io, table.location());
+        RowType element = elementType(table);
+        List<Integer> expected = readPostponeValues(table, element);
+        assertThat(expected).hasSize(129).containsOnlyOnce(7);
+        long full = io.bytes;
+        io.bytes = 0;
+        RowType projected = element.project("v");
+        assertThat(readPostponeValues(table, projected)).isEqualTo(expected);
+        assertThat(io.bytes).isBetween(1L, full / 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPostponeRetractNeedsFullElement(boolean retractInPostpone) throws Exception {
+        FileStoreTable table = createPostponeTable(pair(), "collect");
+        FileStoreTable real = table.copy(Collections.singletonMap("bucket", "1"));
+        write(real, items(1, GenericRow.of(1, 5), GenericRow.of(2, 9), GenericRow.of(3, 5)));
+        GenericRow before = items(1, GenericRow.of(3, 5));
+        before.setRowKind(RowKind.UPDATE_BEFORE);
+        write(retractInPostpone ? table : real, before);
+        write(retractInPostpone ? real : table, items(1, GenericRow.of(4, 7)));
+
+        RowType element = elementType(table);
+        assertThat(readPostponeValues(table, element.project("v"))).containsExactly(5, 9, 7);
+    }
+
+    private FileStoreTable createPostponeTable(DataType element, String function) throws Exception {
+        Schema schema =
+                aggregationSchema(element, function)
+                        .option("bucket", "-2")
+                        .option("postpone.merge-on-read", "true")
+                        .build();
+        return createTable(schema);
+    }
+
+    private List<Integer> readPostponeValues(FileStoreTable table, RowType requested)
+            throws Exception {
+        PostponeMergeReadBuilder builder =
+                PostponeMergeReadBuilder.create(table, null)
+                        .get()
+                        .withReadType(itemsProjection(table, requested));
+        PostponeMergePlan plan = builder.plan();
+        PostponeMergeRead read = builder.newRead();
+        read.withIOManager(ioManager);
+        try (RecordReader<InternalRow> reader =
+                read.createBucketMergeReader(
+                        plan.realSplits().get(0),
+                        read.createPostponeReader(plan.postponeSplits().get(0)))) {
+            return readValues(reader, requested);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"collect", "nested_update"})
+    void testStreamingOverwritePruning(String function) throws Exception {
+        Schema schema =
+                aggregationSchema(payloadType(), function)
+                        .option("streaming-read-overwrite", "true")
+                        .build();
+        FileStoreTable table = createTable(schema);
+        writeOverlappingFiles(table);
+        StreamTableScan scan = table.newReadBuilder().newStreamScan();
+        scan.plan();
+        overwriteRow(table, items(100, GenericRow.of(2, 5, new byte[0])));
+        List<Split> splits = scan.plan().splits();
+        assertThat(splits).hasSize(1);
+        IncrementalSplit split = (IncrementalSplit) splits.get(0);
+        assertThat(split.isStreaming()).isTrue();
+        assertThat(split.beforeFiles()).hasSize(2);
+        assertThat(split.afterFiles()).hasSize(1);
+        assertSplitPruned(table, split, new CountingFileIO(), 129, "v");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"collect, false", "nested_update, false", "collect, true", "nested_update, true"})
+    void testPruneWithDeletionVector(String function, boolean disjoint) throws Exception {
+        Schema schema =
+                aggregationSchema(payloadType(), function)
+                        .option("deletion-vectors.enabled", "true")
+                        .option("deletion-vectors.merge-on-read", "true")
+                        .build();
+        FileStoreTable table = createTable(schema);
+        writeOverlappingFiles(table);
+        if (disjoint) {
+            write(table, items(100, GenericRow.of(2, 5, new byte[0])));
+        }
+        DataSplit initial = singleSplit(table);
+        assertThat(initial.deletionFiles().get()).containsOnlyNulls();
+        assertSplitPruned(table, initial, new CountingFileIO(), disjoint ? 129 : 128, "v");
+        commitDeletionVector(table, initial);
+        DataSplit split = singleSplit(table);
+        assertThat(split.deletionFiles().get()).anyMatch(f -> f != null);
+        assertSplitPruned(table, split, new CountingFileIO(), disjoint ? 128 : 127, "v");
+        ChainSplit chain = ChainSplit.from(split, "main");
+        if (disjoint) {
+            assertSplitPruned(table, chain, new CountingFileIO(), 128, "v");
+        } else {
+            // The chain reader exposes the DV as a DELETE. Equal v values have different keys.
+            assertThat(readValues(asChainTable(table), chain, elementType(table).project("v")))
+                    .hasSize(127)
+                    .containsOnly(5);
+        }
+    }
+
+    private static void commitDeletionVector(FileStoreTable table, DataSplit split)
+            throws Exception {
+        // Delete the first row in the most recent file, either overlapping or disjoint.
+        DataFileMeta file =
+                split.dataFiles().stream()
+                        .max(Comparator.comparingLong(DataFileMeta::maxSequenceNumber))
+                        .get();
+        BucketedDvMaintainer dv =
+                BucketedDvMaintainer.factory(table.store().newIndexFileHandler())
+                        .create(split.partition(), split.bucket(), Collections.emptyList());
+        dv.notifyNewDeletion(file.fileName(), 0);
+        DataIncrement increment =
+                DataIncrement.indexIncrement(
+                        Collections.singletonList(dv.writeDeletionVectorsIndex().get()));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                    split.partition(),
+                                    split.bucket(),
+                                    1,
+                                    increment,
+                                    CompactIncrement.emptyIncrement())));
+        }
+    }
+
+    @Test
+    void testPruneLookupWithoutRetracts() throws Exception {
+        Schema.Builder schema =
+                aggregationSchema(payloadType(), "collect").option("changelog-producer", "lookup");
+        assertSnapshotPruned(schema, true, "v");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"collect, none", "collect, lookup", "nested_update, none"})
+    void testPruneWithDisjointDelete(String function, String changelog) throws Exception {
+        Schema schema =
+                aggregationSchema(payloadType(), function)
+                        .option("changelog-producer", changelog)
+                        .build();
+        FileStoreTable table = createTable(schema);
+        writeOverlappingFiles(table);
+        // A delete outside the overlapping key range [0, 63] cannot retract any of its elements.
+        GenericRow delete = GenericRow.of(105, null);
+        delete.setRowKind(RowKind.DELETE);
+        write(table, delete);
+        DataSplit split = singleSplit(table);
+        assertThat(split.dataFiles()).hasSize(3);
+        assertThat(split.dataFiles()).anyMatch(file -> file.deleteRowCount().orElse(0L) > 0);
+        assertPruned(table, Collections.emptyMap(), "v");
+        assertSplitPruned(table, ChainSplit.from(split, "main"), new CountingFileIO(), 128, "v");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"nested_update", "nested_partial_update"})
+    void testPruneWithNestedKey(String function) throws Exception {
+        Schema.Builder schema =
+                aggregationSchema(payloadType(), function).option("fields.items.nested-key", "k");
+        assertSnapshotPruned(schema, true, "k", "v");
+    }
+
+    @Test
+    void testPruneDisjointRuns() throws Exception {
+        Schema.Builder schema =
+                aggregationSchema(payloadType(), "collect").option("fields.items.distinct", "true");
+        assertSnapshotPruned(schema, false, "v");
+    }
+
+    @Test
+    void testPruneIgnoringRetracts() throws Exception {
+        Schema schema =
+                aggregationSchema(payloadType(), "collect")
+                        .option("fields.items.ignore-retract", "true")
+                        .build();
+        FileStoreTable table = createTable(schema);
+        writeOverlappingFiles(table);
+        // Exercise the explicit option even when the file statistics contain a retraction.
+        GenericRow before = items(0, GenericRow.of(1, 5, new byte[0]));
+        before.setRowKind(RowKind.UPDATE_BEFORE);
+        write(table, before);
+        assertThat(singleSplit(table).dataFiles())
+                .anyMatch(file -> file.deleteRowCount().orElse(0L) > 0);
+        assertPruned(table, Collections.emptyMap(), "v");
+    }
+
+    private void assertSnapshotPruned(Schema.Builder schema, boolean overlap, String... fields)
+            throws Exception {
+        FileStoreTable table = createTable(schema.build());
+        Random random = new Random(42);
+        writePayload(table, random, 0, 0);
+        writePayload(table, random, overlap ? 0 : 64, 1);
+        DataSplit split = singleSplit(table);
+        assertThat(split.rawConvertible()).isFalse();
+        assertThat(split.dataFiles()).hasSize(2);
+        assertThat(split.dataFiles())
+                .allSatisfy(file -> assertThat(file.deleteRowCount()).contains(0L));
+        assertPruned(table, Collections.emptyMap(), fields);
+        assertSplitPruned(table, ChainSplit.from(split, "main"), new CountingFileIO(), 128, fields);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testChainSnapshotPruning(boolean mixed) throws Exception {
+        FileStoreTable table = createCollectTable(payloadType(), true);
+        Random random = new Random(42);
+        if (mixed) {
+            // Equal v values must still be distinguished in the overlapping section.
+            writePayload(table, random, 0, 1);
+            writePayload(table, random, 0, 2);
+        }
+        writePayload(table, random, 64, 3);
+        DataSplit split = singleSplit(table);
+        CountingFileIO io = new CountingFileIO();
+        io.onlyFile =
+                split.dataFiles().stream()
+                        .filter(file -> file.minKey().getInt(0) == 64)
+                        .findFirst()
+                        .get()
+                        .fileName();
+        assertSplitPruned(table, ChainSplit.from(split, "main"), io, mixed ? 192 : 64, "v");
+    }
+
+    private static FileStoreTable asChainTable(FileStoreTable table) {
+        Map<String, String> options = new HashMap<>();
+        options.put("scan.fallback-snapshot-branch", "main");
+        options.put("scan.fallback-delta-branch", "delta");
+        return table.copy(options);
+    }
+
+    private void assertSplitPruned(
+            FileStoreTable table, Split split, CountingFileIO io, int expected, String... fields)
+            throws Exception {
+        table = FileStoreTableFactory.create(io, table.location());
+        if (split instanceof ChainSplit) {
+            table = asChainTable(table);
+        }
+        RowType element = elementType(table);
+        assertThat(readValues(table, split, element)).hasSize(expected);
+        long full = io.bytes;
+        io.bytes = 0;
+        assertThat(readValues(table, split, element.project(fields)))
+                .hasSize(expected)
+                .containsOnly(5);
+        assertThat(io.bytes).isBetween(1L, full / 2);
+    }
+
+    private void writeOverlappingFiles(FileStoreTable table) throws Exception {
+        Random random = new Random(42);
+        writePayload(table, random, 0, 0);
+        writePayload(table, random, 0, 1);
+    }
+
     private void writePayload(FileStoreTable table, Random random, int start, int key)
             throws Exception {
         InternalRow[] rows = new InternalRow[64];
@@ -1226,9 +1697,46 @@ class NestedAggregationReadTest extends TableTestBase {
                 DataTypes.FIELD(2, "payload", DataTypes.BYTES()));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"delta", "changelog"})
+    void testPruneArrayWithoutMerge(String mode) throws Exception {
+        Schema schema =
+                aggregationSchema(payloadType(), "collect")
+                        .option("changelog-producer", "input")
+                        .build();
+        FileStoreTable table = createTable(schema);
+        Random random = new Random(42);
+        InternalRow[] rows = new InternalRow[128];
+        for (int i = 0; i < rows.length; i++) {
+            byte[] payload = new byte[32 * 1024];
+            random.nextBytes(payload);
+            rows[i] = items(i, GenericRow.of(i, 5, payload));
+        }
+        write(table, rows);
+        Map<String, String> options = new HashMap<>();
+        options.put("incremental-between", "0,1");
+        options.put("incremental-between-scan-mode", mode);
+        assertPruned(table, options, "v");
+    }
+
+    private void assertPruned(FileStoreTable table, Map<String, String> options, String... fields)
+            throws Exception {
+        CountingFileIO io = new CountingFileIO();
+        table = FileStoreTableFactory.create(io, table.location()).copy(options);
+        RowType element = elementType(table);
+        assertThat(readValues(table, element)).hasSize(128);
+        long full = io.bytes;
+        io.bytes = 0;
+        assertThat(readValues(table, element.project(fields))).hasSize(128).containsOnly(5);
+        // A projected read should skip the incompressible payload column.
+        assertThat(full).isGreaterThan(0L);
+        assertThat(io.bytes).isBetween(1L, full / 2);
+    }
+
     private static class CountingFileIO extends TraceableFileIO {
         private long bytes;
         private int schemaOpens;
+        private String onlyFile;
 
         @Override
         public SeekableInputStream newInputStream(Path path) throws IOException {
@@ -1236,7 +1744,8 @@ class NestedAggregationReadTest extends TableTestBase {
             if (path.getName().startsWith("schema-")) {
                 schemaOpens++;
             }
-            if (!path.getName().endsWith(".parquet")) {
+            if (!path.getName().endsWith(".parquet")
+                    || (onlyFile != null && !onlyFile.equals(path.getName()))) {
                 return input;
             }
             return new SeekableInputStreamWrapper(input) {

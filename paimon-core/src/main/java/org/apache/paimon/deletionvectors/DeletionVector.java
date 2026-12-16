@@ -169,7 +169,10 @@ public interface DeletionVector extends DeletionVectorJudger {
 
     static Factory factory(
             FileIO fileIO, List<DataFileMeta> files, @Nullable List<DeletionFile> deletionFiles) {
-        DeletionFile.Factory factory = DeletionFile.factory(files, deletionFiles);
+        return factory(fileIO, DeletionFile.factory(files, deletionFiles));
+    }
+
+    static Factory factory(FileIO fileIO, DeletionFile.Factory factory) {
         return fileName -> {
             Optional<DeletionFile> deletionFile = factory.create(fileName);
             if (deletionFile.isPresent()) {
