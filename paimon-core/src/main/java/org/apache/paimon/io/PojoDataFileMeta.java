@@ -435,6 +435,11 @@ public class PojoDataFileMeta implements DataFileMeta {
 
     @Override
     public PojoDataFileMeta assignDeleteRowCount(long deleteRowCount) {
+        checkArgument(
+                deleteRowCount >= 0 && deleteRowCount <= rowCount,
+                "deleteRowCount %s must be between 0 and rowCount %s.",
+                deleteRowCount,
+                rowCount);
         return new PojoDataFileMeta(
                 fileName,
                 fileSize,

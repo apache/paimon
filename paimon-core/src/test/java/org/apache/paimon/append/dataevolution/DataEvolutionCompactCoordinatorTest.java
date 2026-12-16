@@ -1454,12 +1454,125 @@ public class DataEvolutionCompactCoordinatorTest {
 
     @ParameterizedTest
     @ValueSource(doubles = {0.0d, -0.1d, 1.1d, Double.NaN, Double.POSITIVE_INFINITY})
-    public void testBlobCompactionDeletionRatioValidation(double invalidRatio) {
+    public void testBlobCompactionDvReclaimRatioValidation(double invalidRatio) {
+        Options defaultOptions = new Options();
+        assertThat(new CoreOptions(defaultOptions).blobCompactionDvReclaimEnabled()).isFalse();
+        assertThat(new CoreOptions(defaultOptions).blobCompactionDvReclaimRatio()).isEqualTo(0.3d);
+
         Options options = new Options();
-        options.set(CoreOptions.BLOB_COMPACTION_DELETION_RATIO, invalidRatio);
-        assertThatThrownBy(() -> new CoreOptions(options).blobCompactionDeletionRatio())
+        options.set(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_RATIO, invalidRatio);
+        assertThatThrownBy(() -> new CoreOptions(options).blobCompactionDvReclaimRatio())
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(CoreOptions.BLOB_COMPACTION_DELETION_RATIO.key());
+                .hasMessageContaining(CoreOptions.BLOB_COMPACTION_DV_RECLAIM_RATIO.key());
+    }
+
+    @Test
+    public void testAssignDeleteRowCountValidation() {
+        DataFileMeta file = createDataFileMeta("file.blob", 0L, 100L, 0, 1024);
+        assertThat(file.assignDeleteRowCount(0L).deleteRowCount()).contains(0L);
+        assertThat(file.assignDeleteRowCount(100L).deleteRowCount()).contains(100L);
+        assertThatThrownBy(() -> file.assignDeleteRowCount(-1L))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> file.assignDeleteRowCount(101L))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testDvReclaimDoesNotDragLargeHealthyNeighborOverTargetSize() {
+        RowType blobRowType = rowType(new DataField(1, "pic", DataTypes.BLOB()));
+
+        // Case 1: healthy 490 before shrunk 600->360 (490+360 > 512) -> only D1 rewritten.
+        List<ManifestEntry> entries1 =
+                Arrays.asList(
+                        makeEntry("n1.parquet", 0L, 100L, 100),
+                        makeEntry("n2.parquet", 100L, 100L, 100),
+                        makeBlobEntry("h1.blob", 0L, 100L, 490, "pic"),
+                        makeBlobEntry("d1.blob", 100L, 100L, 600, "pic"));
+        Map<String, DeletionFile> dvs1 =
+                Collections.singletonMap("n2.parquet", new DeletionFile("dv-1", 0L, 16L, 40L));
+        List<DataEvolutionCompactTask> blobTasks1 =
+                blobTasksOnly(blobDvPlanner(512, 2, dvs1, 0.3d, blobRowType).compactPlan(entries1));
+        assertThat(blobTasks1).hasSize(1);
+        assertThat(blobTasks1.get(0).compactBefore()).containsExactly(entries1.get(3).file());
+
+        // Case 2: shrunk 600->360 before healthy 490 (360+490 > 512) -> only D1 rewritten.
+        List<ManifestEntry> entries2 =
+                Arrays.asList(
+                        makeEntry("n1.parquet", 0L, 100L, 100),
+                        makeEntry("n2.parquet", 100L, 100L, 100),
+                        makeBlobEntry("d1.blob", 0L, 100L, 600, "pic"),
+                        makeBlobEntry("h1.blob", 100L, 100L, 490, "pic"));
+        Map<String, DeletionFile> dvs2 =
+                Collections.singletonMap("n1.parquet", new DeletionFile("dv-2", 0L, 16L, 40L));
+        List<DataEvolutionCompactTask> blobTasks2 =
+                blobTasksOnly(blobDvPlanner(512, 2, dvs2, 0.3d, blobRowType).compactPlan(entries2));
+        assertThat(blobTasks2).hasSize(1);
+        assertThat(blobTasks2.get(0).compactBefore()).containsExactly(entries2.get(2).file());
+
+        // Case 3: healthy 490 + fully-deleted 600->0 + healthy 490 -> [H1, D1] flushed at 490,
+        // H2 is NOT dragged into a 980-byte output.
+        List<ManifestEntry> entries3 =
+                Arrays.asList(
+                        makeEntry("n1.parquet", 0L, 100L, 100),
+                        makeEntry("n2.parquet", 100L, 100L, 100),
+                        makeEntry("n3.parquet", 200L, 100L, 100),
+                        makeBlobEntry("h1.blob", 0L, 100L, 490, "pic"),
+                        makeBlobEntry("d1.blob", 100L, 100L, 600, "pic"),
+                        makeBlobEntry("h2.blob", 200L, 100L, 490, "pic"));
+        Map<String, DeletionFile> dvs3 =
+                Collections.singletonMap("n2.parquet", new DeletionFile("dv-3", 0L, 16L, 100L));
+        List<DataEvolutionCompactTask> blobTasks3 =
+                blobTasksOnly(blobDvPlanner(512, 2, dvs3, 0.3d, blobRowType).compactPlan(entries3));
+        assertThat(blobTasks3).hasSize(1);
+        assertThat(blobTasks3.get(0).compactBefore())
+                .containsExactly(entries3.get(3).file(), entries3.get(4).file());
+
+        // Case 4: two adjacent shrunk files (360 + 360) -> both need reclaim, merged in one pass.
+        List<ManifestEntry> entries4 =
+                Arrays.asList(
+                        makeEntry("n1.parquet", 0L, 100L, 100),
+                        makeEntry("n2.parquet", 100L, 100L, 100),
+                        makeBlobEntry("d1.blob", 0L, 100L, 600, "pic"),
+                        makeBlobEntry("d2.blob", 100L, 100L, 600, "pic"));
+        Map<String, DeletionFile> dvs4 = new HashMap<>();
+        dvs4.put("n1.parquet", new DeletionFile("dv-4a", 0L, 16L, 40L));
+        dvs4.put("n2.parquet", new DeletionFile("dv-4b", 0L, 16L, 40L));
+        List<DataEvolutionCompactTask> blobTasks4 =
+                blobTasksOnly(blobDvPlanner(512, 2, dvs4, 0.3d, blobRowType).compactPlan(entries4));
+        assertThat(blobTasks4).hasSize(1);
+        assertThat(blobTasks4.get(0).compactBefore())
+                .containsExactly(entries4.get(2).file(), entries4.get(3).file());
+    }
+
+    private DataEvolutionCompactCoordinator.CompactPlanner blobDvPlanner(
+            long blobTargetFileSize,
+            long compactMinFileNum,
+            Map<String, DeletionFile> partitionDeletionFiles,
+            double blobDeletionRatio,
+            RowType currentRowType) {
+        return new DataEvolutionCompactCoordinator.CompactPlanner(
+                true,
+                false,
+                Long.MAX_VALUE,
+                10_000L,
+                blobTargetFileSize,
+                1L,
+                compactMinFileNum,
+                schemaId -> currentRowType,
+                fieldIds(currentRowType),
+                10_000L,
+                null,
+                null,
+                Collections.singletonMap(BinaryRow.EMPTY_ROW, partitionDeletionFiles),
+                blobDeletionRatio,
+                null);
+    }
+
+    private static List<DataEvolutionCompactTask> blobTasksOnly(
+            List<DataEvolutionCompactTask> tasks) {
+        return tasks.stream()
+                .filter(task -> task.type() == DataEvolutionCompactTask.TaskType.BLOB)
+                .collect(Collectors.toList());
     }
 
     @Test

@@ -35,7 +35,7 @@ import org.apache.paimon.io.FileWriter;
 import org.apache.paimon.io.RollingFileWriter;
 import org.apache.paimon.io.RowDataFileWriter;
 import org.apache.paimon.manifest.FileSource;
-import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.statistics.NoneSimpleColStatsCollector;
 import org.apache.paimon.statistics.SimpleColStatsCollector;
 import org.apache.paimon.table.FileStoreTable;
@@ -126,11 +126,6 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
                         .withBucketPath(pathFactory.parent().toString())
                         .rawConvertible(false)
                         .build();
-        RecordReader<InternalRow> reader =
-                store.newDataEvolutionRead()
-                        .withKeepBlobPlaceholders()
-                        .withReadType(blobWriteType)
-                        .createReader(dataSplit);
         FileWriter<InternalRow, DataFileMeta> writer =
                 createBlobFileWriter(table, options, blobWriteType, blobField.name(), pathFactory);
 
@@ -139,24 +134,24 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
                 deletionFiles.isEmpty()
                         ? null
                         : new DeletionVectorCursor(table.fileIO(), deletionFiles);
-        long[] currentRowId = new long[] {compactBeforeRange.from};
-        long[] deletedRowCount = new long[] {0L};
-        try {
-            reader.forEachRemaining(
-                    row -> {
-                        try {
-                            long rowId = currentRowId[0]++;
-                            if (deletionVectorCursor != null
-                                    && deletionVectorCursor.isDeleted(rowId)) {
-                                deletedRowCount[0]++;
-                                writer.write(nullRow);
-                            } else {
-                                writer.write(row);
-                            }
-                        } catch (Exception e) {
-                            throw new RuntimeException(e);
-                        }
-                    });
+        long currentRowId = compactBeforeRange.from;
+        long deletedRowCount = 0L;
+        try (RecordReaderIterator<InternalRow> iterator =
+                new RecordReaderIterator<>(
+                        store.newDataEvolutionRead()
+                                .withKeepBlobPlaceholders()
+                                .withReadType(blobWriteType)
+                                .createReader(dataSplit))) {
+            while (iterator.hasNext()) {
+                InternalRow row = iterator.next();
+                long rowId = currentRowId++;
+                if (deletionVectorCursor != null && deletionVectorCursor.isDeleted(rowId)) {
+                    deletedRowCount++;
+                    writer.write(nullRow);
+                } else {
+                    writer.write(row);
+                }
+            }
             writer.close();
         } catch (Exception e) {
             writer.abort();
@@ -169,7 +164,7 @@ public class DataEvolutionBlobCompactTask extends DataEvolutionCompactTask {
                         .assignSequenceNumber(
                                 minSequenceId(sortedCompactBefore),
                                 maxSequenceId(sortedCompactBefore))
-                        .assignDeleteRowCount(deletedRowCount[0]);
+                        .assignDeleteRowCount(deletedRowCount);
         compactAfter.add(compactedFile);
         checkArgument(compactAfter.size() == 1, "Blob file compaction should produce one file.");
         checkSameRowRange("Blob compact files", sortedCompactBefore, compactAfter);

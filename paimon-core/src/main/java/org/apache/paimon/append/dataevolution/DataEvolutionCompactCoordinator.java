@@ -54,6 +54,7 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -139,12 +140,16 @@ public class DataEvolutionCompactCoordinator {
                         ? DataEvolutionVectorCompactTask.fieldIds(
                                 fieldsInVectorFile(table.rowType(), options.withVectorFormat()))
                         : null;
+        boolean reclaimBlobDeletionVectors =
+                compactBlob
+                        && options.deletionVectorsEnabled()
+                        && options.blobCompactionDvReclaimEnabled();
         Map<BinaryRow, Map<String, DeletionFile>> deletionFilesByPartition =
-                compactBlob && options.deletionVectorsEnabled()
+                reclaimBlobDeletionVectors
                         ? scanDeletionFiles(
                                 table.store().newIndexFileHandler(), snapshot, partitionPredicate)
                         : Collections.emptyMap();
-        double blobDeletionRatio = options.blobCompactionDeletionRatio();
+        double blobDeletionRatio = options.blobCompactionDvReclaimRatio();
         DataEvolutionCompactRangePlanner.CandidateOptions candidateOptions =
                 new DataEvolutionCompactRangePlanner.CandidateOptions(
                         compactBlob,
@@ -201,11 +206,15 @@ public class DataEvolutionCompactCoordinator {
             Snapshot snapshot,
             @Nullable PartitionPredicate partitionPredicate) {
         Map<BinaryRow, Map<String, DeletionFile>> result = new LinkedHashMap<>();
-        for (IndexManifestEntry entry : indexFileHandler.scan(snapshot, DELETION_VECTORS_INDEX)) {
+        for (IndexManifestEntry entry :
+                indexFileHandler.scan(
+                        snapshot,
+                        candidate ->
+                                candidate.indexFile().indexType().equals(DELETION_VECTORS_INDEX)
+                                        && (partitionPredicate == null
+                                                || partitionPredicate.test(
+                                                        candidate.partition())))) {
             BinaryRow partition = entry.partition();
-            if (partitionPredicate != null && !partitionPredicate.test(partition)) {
-                continue;
-            }
             checkArgument(
                     entry.bucket() == UNAWARE_BUCKET,
                     "Data evolution compaction deletion vectors only support unaware-bucket tables.");
@@ -849,16 +858,13 @@ public class DataEvolutionCompactCoordinator {
                                 .map(DataFileMeta::nonNullRowIdRange)
                                 .collect(Collectors.toList());
                 Range rowRange = Range.sortAndMergeOverlap(rowRanges).get(0);
-                boolean groupNeedsDvReclaim =
-                        rowRangeGroup.stream()
-                                .anyMatch(file -> reclaimInfoByFile.get(file).needsReclaim);
-                if (incrementalPlanner != null
-                        && rowRangeGroup.size() > 1
-                        && !groupNeedsDvReclaim) {
+                if (incrementalPlanner != null && rowRangeGroup.size() > 1) {
                     List<DataFileMeta> selected =
                             incrementalPlanner.selectFiles(
                                     rowRangeGroup, BLOB_COMPACT_MIN_FILE_NUM);
-                    if (selected.size() < rowRangeGroup.size()) {
+                    if (selected.size() < rowRangeGroup.size()
+                            && !retainedNeedsDvReclaim(
+                                    rowRangeGroup, selected, reclaimInfoByFile)) {
                         // Retained versions must not be bridged by adjacent-range compaction.
                         addFileGroupsToCompact(result, continuousOrOverlapFiles, reclaimInfoByFile);
                         continuousOrOverlapFiles.clear();
@@ -925,16 +931,50 @@ public class DataEvolutionCompactCoordinator {
                         taskHasDvReclaim = false;
                         continue;
                     }
+                    if (info.needsReclaim
+                            && !taskFiles.isEmpty()
+                            && !taskHasDvReclaim
+                            && taskFileSize + info.estimatedSize > blobTargetFileSize) {
+                        if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
+                            result.add(taskFiles);
+                        }
+                        taskFiles = new ArrayList<>();
+                        taskFileSize = 0L;
+                        taskHasDvReclaim = false;
+                    } else if (!info.needsReclaim
+                            && taskHasDvReclaim
+                            && taskFileSize + info.estimatedSize > blobTargetFileSize) {
+                        if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
+                            result.add(taskFiles);
+                        }
+                        taskFiles = new ArrayList<>();
+                        taskFileSize = 0L;
+                        taskHasDvReclaim = false;
+                    }
                     taskFiles.add(file);
                     taskFileSize += info.estimatedSize;
                     taskHasDvReclaim |= info.needsReclaim;
                 } else {
-                    taskFiles.addAll(fileGroup);
+                    long groupEstimatedSize = 0L;
+                    boolean groupHasDvReclaim = false;
                     for (DataFileMeta file : fileGroup) {
                         BlobReclaimInfo info = reclaimInfoByFile.get(file);
-                        taskFileSize += info.estimatedSize;
-                        taskHasDvReclaim |= info.needsReclaim;
+                        groupEstimatedSize += info.estimatedSize;
+                        groupHasDvReclaim |= info.needsReclaim;
                     }
+                    if (taskHasDvReclaim
+                            && !taskFiles.isEmpty()
+                            && taskFileSize + groupEstimatedSize > blobTargetFileSize) {
+                        if (shouldEmitBlobTask(taskFiles, taskHasDvReclaim)) {
+                            result.add(taskFiles);
+                        }
+                        taskFiles = new ArrayList<>();
+                        taskFileSize = 0L;
+                        taskHasDvReclaim = false;
+                    }
+                    taskFiles.addAll(fileGroup);
+                    taskFileSize += groupEstimatedSize;
+                    taskHasDvReclaim |= groupHasDvReclaim;
                 }
 
                 if (taskFileSize >= blobTargetFileSize
@@ -957,27 +997,61 @@ public class DataEvolutionCompactCoordinator {
                     || (taskHasDvReclaim && !taskFiles.isEmpty());
         }
 
+        private boolean retainedNeedsDvReclaim(
+                List<DataFileMeta> rowRangeGroup,
+                List<DataFileMeta> selected,
+                Map<DataFileMeta, BlobReclaimInfo> reclaimInfoByFile) {
+            Set<DataFileMeta> selectedSet = new HashSet<>(selected);
+            List<DataFileMeta> ordered = new ArrayList<>(rowRangeGroup);
+            ordered.sort(
+                    comparingLong(DataFileMeta::maxSequenceNumber)
+                            .thenComparingLong(file -> file.deleteRowCount().orElse(0L)));
+            long maxPurgedSoFar = 0L;
+            for (DataFileMeta file : ordered) {
+                long rowCount = file.rowCount();
+                long purged = Math.max(0L, Math.min(file.deleteRowCount().orElse(0L), rowCount));
+                // Newer same-range partial-update files inherit the purged baseline of older
+                // already-reclaimed versions so historical deletions do not defeat incremental
+                // compaction.
+                long effectivePurged = Math.max(purged, maxPurgedSoFar);
+                maxPurgedSoFar = effectivePurged;
+                if (!selectedSet.contains(file)) {
+                    BlobReclaimInfo info = reclaimInfoByFile.get(file);
+                    if (needsDvReclaim(rowCount, effectivePurged, info.currentDeleted)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         private BlobReclaimInfo evaluateBlobReclaim(
                 DataFileMeta blobFile,
                 TreeMap<Long, AnchorDeletionFile> anchorDvsByStart,
                 Map<AnchorDeletionFile, DeletionVector> dvCache) {
             if (anchorDvsByStart.isEmpty()) {
-                return new BlobReclaimInfo(false, blobFile.fileSize());
+                return new BlobReclaimInfo(false, blobFile.fileSize(), 0L);
             }
             long currentDeleted = currentDeletedCount(blobFile, anchorDvsByStart, dvCache);
             long rowCount = blobFile.rowCount();
             long purged = Math.max(0L, Math.min(blobFile.deleteRowCount().orElse(0L), rowCount));
+            if (!needsDvReclaim(rowCount, purged, currentDeleted)) {
+                return new BlobReclaimInfo(false, blobFile.fileSize(), currentDeleted);
+            }
             long liveBefore = rowCount - purged;
             long newDeleted = currentDeleted - purged;
-            if (liveBefore <= 0L
-                    || newDeleted <= 0L
-                    || (double) newDeleted / (double) liveBefore < blobDeletionRatio) {
-                return new BlobReclaimInfo(false, blobFile.fileSize());
-            }
             double remainingFraction =
                     Math.max(0.0d, 1.0d - (double) newDeleted / (double) liveBefore);
             long estimatedSize = Math.round(blobFile.fileSize() * remainingFraction);
-            return new BlobReclaimInfo(true, estimatedSize);
+            return new BlobReclaimInfo(true, estimatedSize, currentDeleted);
+        }
+
+        private boolean needsDvReclaim(long rowCount, long purged, long currentDeleted) {
+            long liveBefore = rowCount - purged;
+            long newDeleted = currentDeleted - purged;
+            return liveBefore > 0L
+                    && newDeleted > 0L
+                    && (double) newDeleted / (double) liveBefore >= blobDeletionRatio;
         }
 
         private long currentDeletedCount(
@@ -1075,10 +1149,12 @@ public class DataEvolutionCompactCoordinator {
 
         private final boolean needsReclaim;
         private final long estimatedSize;
+        private final long currentDeleted;
 
-        private BlobReclaimInfo(boolean needsReclaim, long estimatedSize) {
+        private BlobReclaimInfo(boolean needsReclaim, long estimatedSize, long currentDeleted) {
             this.needsReclaim = needsReclaim;
             this.estimatedSize = estimatedSize;
+            this.currentDeleted = currentDeleted;
         }
     }
 

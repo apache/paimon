@@ -849,6 +849,10 @@ final class CompactCandidateRangeCollector {
                 if (normalHasUnknownDeletion) {
                     candidate = true;
                 } else if (normalDeletionCount > 0L) {
+                    // Conservative upper bound across disjoint blob files under this normal range:
+                    // Phase 1 never drops a qualifying range, and Phase 2 checks exact per-file
+                    // DV counts. Skewed ranges with one nearly-empty blob file may trigger extra
+                    // Phase 2 DV reads without emitting compaction tasks.
                     long unpurged = normalDeletionCount - totalPurgedDeleteCount;
                     if (unpurged > 0L
                             && (double) Math.min(unpurged, minLiveBefore) / (double) minLiveBefore
