@@ -23,6 +23,7 @@ import org.apache.paimon.TableType;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.iceberg.IcebergOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -263,6 +264,50 @@ public class FileSystemCatalogTest extends CatalogTestBase {
         assertThat(read(repairedTable, null, null, null, null))
                 .extracting(row -> row.getInt(0), row -> row.getInt(1), row -> row.getInt(2))
                 .containsExactlyInAnyOrder(tuple(1, 10, 100), tuple(2, 20, 200));
+    }
+
+    @ParameterizedTest(name = "unchanged = {0}")
+    @ValueSource(booleans = {false, true})
+    public void testAlterTableValidatesHistoricalIcebergTypes(boolean unchanged) throws Exception {
+        catalog.createDatabase("test_db", false);
+        Identifier identifier = Identifier.create("test_db", "legacy_iceberg_table");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("payload", DataTypes.VECTOR(4, DataTypes.FLOAT()))
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.FILE_FORMAT.key(), "parquet")
+                        .build(),
+                false);
+        Path tablePath =
+                ((FileSystemCatalog) DelegateCatalog.rootCatalog(catalog))
+                        .getTableLocation(identifier);
+        FileSystemSchemaManager schemaManager = new FileSystemSchemaManager(fileIO, tablePath);
+        TableSchema original = schemaManager.latest().get();
+        catalog.alterTable(identifier, SchemaChange.dropColumn("payload"), false);
+        TableSchema updated = schemaManager.latest().get();
+
+        // Simulate a legacy table that enabled Iceberg metadata before historical type validation.
+        String icebergStorage = IcebergOptions.METADATA_ICEBERG_STORAGE.key();
+        for (TableSchema schema : Arrays.asList(original, updated)) {
+            Map<String, String> options = new HashMap<>(schema.options());
+            options.put(icebergStorage, "table-location");
+            writeLegacySchema(schemaManager, schema, schema.id(), options);
+        }
+        TableSchema latest = schemaManager.latest().get();
+        assertThat(latest.fieldNames()).containsExactly("id");
+
+        SchemaChange change =
+                unchanged
+                        ? SchemaChange.setOption(icebergStorage, "table-location")
+                        : SchemaChange.updateComment("changed");
+        assertThatThrownBy(() -> catalog.alterTable(identifier, change, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasStackTraceContaining("cannot be published as Iceberg metadata");
+        assertThat(schemaManager.latest().get()).isEqualTo(latest);
+        assertThat(schemaManager.listAllIds())
+                .containsExactlyInAnyOrder(original.id(), updated.id());
     }
 
     @ParameterizedTest

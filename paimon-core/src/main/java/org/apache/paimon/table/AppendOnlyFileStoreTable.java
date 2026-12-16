@@ -92,7 +92,7 @@ public class AppendOnlyFileStoreTable extends AbstractFileStoreTable {
                 runtimeSchema.logicalPartitionType(),
                 runtimeSchema.logicalBucketKeyType(),
                 runtimeSchema.logicalRowType().notNull(),
-                name(),
+                identifier(),
                 catalogEnvironment);
     }
 

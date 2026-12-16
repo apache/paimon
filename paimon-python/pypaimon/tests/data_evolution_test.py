@@ -383,7 +383,7 @@ class DataEvolutionTest(unittest.TestCase):
             tw.close()
             tc.close()
 
-        rb: ReadBuilder = table.new_read_builder()
+        rb = table.new_read_builder()
         full_splits = rb.new_scan().plan().splits()
         full_result = rb.new_read().to_pandas(full_splits)
         self.assertEqual(
@@ -666,6 +666,11 @@ class DataEvolutionTest(unittest.TestCase):
         w1.close()
         c1.close()
         return table
+
+    def test_empty_projection_after_partial_write(self):
+        table = self._create_filter_test_table("default.empty_projection")
+        rb = table.copy({"read.native.enabled": "false"}).new_read_builder().with_projection([])
+        self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).shape, (3, 0))
 
     def test_with_filter(self):
         table = self._create_filter_test_table("default.test_filter_on_evolved_column")

@@ -24,6 +24,7 @@ import org.apache.paimon.spark.{SparkConnectorOptions, SparkTable, SparkTypeUtil
 import org.apache.paimon.spark.catalyst.analysis.PaimonOutputResolver
 import org.apache.paimon.spark.schema.SparkSystemColumns
 import org.apache.paimon.spark.util.OptionUtils
+import org.apache.paimon.spark.write.SparseUpdateSparkWrite
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.types.RowType
 
@@ -226,7 +227,7 @@ private[spark] object SchemaEvolutionHelper {
   /**
    * Compute the resolver's expected attributes for a catalog write. When type widening is enabled
    * with `byName` resolution, returns the post-evolution attrs so the resolver can cast incoming
-   * data to the widened target types; otherwise returns `table.output` unchanged.
+   * data to the widened target types. Sparse updates align only the supplied columns.
    */
   def expectedAttrsForCatalogWrite(
       table: DataSourceV2Relation,
@@ -235,15 +236,21 @@ private[spark] object SchemaEvolutionHelper {
       isByName: Boolean,
       sparkSession: SparkSession): Seq[Attribute] = {
     val flags = readFlags(sparkSession, options)
-    if (!isByName || !mergeSchemaEnabled(options) || !flags.typeWidening) return table.output
+    if (!isByName) return table.output
 
-    table.table.asInstanceOf[SparkTable].getTable match {
-      case fst: FileStoreTable =>
+    val sparkTable = table.table.asInstanceOf[SparkTable]
+    val expected = sparkTable.getTable match {
+      case fst: FileStoreTable if mergeSchemaEnabled(options) && flags.typeWidening =>
         computeMergedSchema(fst, querySchema, flags)
           .map(s => PaimonUtils.toAttributes(SparkTypeUtils.fromPaimonRowType(s.logicalRowType())))
           .getOrElse(table.output)
       case _ => table.output
     }
+    SparseUpdateSparkWrite.expectedOutput(
+      sparkTable,
+      querySchema,
+      expected,
+      sparkSession.sessionState.conf.resolver)
   }
 
   /** Resolve schema evolution flags from write options and session conf. */

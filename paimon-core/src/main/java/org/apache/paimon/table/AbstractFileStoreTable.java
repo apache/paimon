@@ -25,8 +25,10 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.iceberg.IcebergCommitCallback;
 import org.apache.paimon.iceberg.IcebergOptions;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
@@ -94,6 +96,7 @@ import java.util.SortedMap;
 import java.util.function.BiConsumer;
 import java.util.function.LongConsumer;
 
+import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PATH;
 import static org.apache.paimon.CoreOptions.QUERY_AUTH_ENABLED;
 
@@ -119,6 +122,8 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     @Nullable protected transient Cache<Path, Snapshot> snapshotCache;
     @Nullable protected transient Cache<String, Statistics> statsCache;
     @Nullable protected transient DVMetaCache dvmetaCache;
+    @Nullable protected transient FileReadCache fileFormatMetadataCache;
+    @Nullable protected transient GlobalIndexCache globalIndexCache;
 
     protected AbstractFileStoreTable(
             FileIO fileIO,
@@ -188,6 +193,31 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     }
 
     @Override
+    public synchronized void setFileFormatMetadataCache(FileReadCache cache) {
+        this.fileFormatMetadataCache = cache;
+        if (lazyStore != null) {
+            lazyStore.setFileFormatMetadataCache(cache);
+        }
+    }
+
+    @Nullable
+    @Override
+    public FileReadCache fileFormatMetadataCache() {
+        return fileFormatMetadataCache;
+    }
+
+    @Override
+    public void setGlobalIndexCache(GlobalIndexCache cache) {
+        this.globalIndexCache = cache;
+    }
+
+    @Nullable
+    @Override
+    public GlobalIndexCache globalIndexCache() {
+        return globalIndexCache;
+    }
+
+    @Override
     public Optional<Snapshot> latestSnapshot() {
         Snapshot snapshot = store().snapshotManager().latestSnapshot();
         return Optional.ofNullable(snapshot);
@@ -223,13 +253,6 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         return identifier().getFullName();
     }
 
-    public Identifier identifier() {
-        Identifier identifier = catalogEnvironment.identifier();
-        return identifier == null
-                ? SchemaManager.identifierFromPath(location().toString(), true, currentBranch())
-                : identifier;
-    }
-
     @Override
     public String uuid() {
         if (catalogEnvironment.uuid() != null) {
@@ -241,7 +264,11 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     @Override
     public Optional<Statistics> statistics() {
-        Snapshot snapshot = TimeTravelUtil.tryTravelOrLatest(this);
+        return statistics(TimeTravelUtil.tryTravelOrLatest(this));
+    }
+
+    @Override
+    public Optional<Statistics> statistics(@Nullable Snapshot snapshot) {
         if (snapshot != null) {
             String file = snapshot.statistics();
             if (file == null) {
@@ -335,7 +362,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                 splitGenerator(),
                 nonPartitionFilterConsumer(),
                 store().pathFactory(),
-                name(),
+                identifier(),
                 store().newIndexFileHandler(),
                 dvmetaCache);
     }
@@ -390,6 +417,9 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                     if (snapshotCache != null) {
                         store.setSnapshotCache(snapshotCache);
                     }
+                    if (fileFormatMetadataCache != null) {
+                        store.setFileFormatMetadataCache(fileFormatMetadataCache);
+                    }
                     lazyStore = store;
                 }
             }
@@ -432,6 +462,18 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                     if (!Objects.equals(oldValue, newValue)
                             && !SchemaManager.isUnchangedNormalizedKey(
                                     k, oldValue, newValue, tableSchema)) {
+                        // Every reader and writer must agree on it, otherwise -D records written
+                        // by one job make the merge of the others fail.
+                        if (PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE.key().equals(k)) {
+                            if (Boolean.parseBoolean(oldValue) != Boolean.parseBoolean(newValue)) {
+                                throw new UnsupportedOperationException(
+                                        String.format(
+                                                "Option '%s' cannot be changed by dynamic options, "
+                                                        + "please use ALTER TABLE instead.",
+                                                k));
+                            }
+                            return;
+                        }
                         SchemaManager.checkAlterTableOption(oldOptions, k, oldValue, newValue);
                     }
                 });
@@ -536,6 +578,12 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         if (dvmetaCache != null) {
             copied.setDVMetaCache(dvmetaCache);
         }
+        if (fileFormatMetadataCache != null) {
+            copied.setFileFormatMetadataCache(fileFormatMetadataCache);
+        }
+        if (globalIndexCache != null) {
+            copied.setGlobalIndexCache(globalIndexCache);
+        }
         return copied;
     }
 
@@ -639,7 +687,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                 options.writeOnly() ? null : CoreOptions.fromMap(options()).consumerExpireTime(),
                 new ConsumerManager(fileIO, path, snapshotManager().branch()),
                 options.snapshotExpireExecutionMode(),
-                name(),
+                identifier(),
                 options.forceCreatingSnapshot(),
                 options.fileOperationThreadNum());
     }

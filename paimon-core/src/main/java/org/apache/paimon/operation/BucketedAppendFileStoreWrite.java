@@ -21,6 +21,7 @@ package org.apache.paimon.operation;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.append.BucketedAppendCompactManager;
 import org.apache.paimon.append.cluster.BucketedAppendClusterManager;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.compact.CompactManager;
 import org.apache.paimon.compact.NoopCompactManager;
 import org.apache.paimon.data.BinaryRow;
@@ -58,7 +59,7 @@ public class BucketedAppendFileStoreWrite extends BaseAppendFileStoreWrite {
             FileStoreScan scan,
             CoreOptions options,
             @Nullable BucketedDvMaintainer.Factory dvMaintainerFactory,
-            String tableName,
+            Identifier tableIdentifier,
             SchemaManager schemaManager) {
         super(
                 fileIO,
@@ -71,7 +72,7 @@ public class BucketedAppendFileStoreWrite extends BaseAppendFileStoreWrite {
                 scan,
                 options,
                 dvMaintainerFactory,
-                tableName);
+                tableIdentifier);
         if (!options.bucketAppendOrdered()) {
             super.withIgnorePreviousFiles(options.writeOnly());
         }

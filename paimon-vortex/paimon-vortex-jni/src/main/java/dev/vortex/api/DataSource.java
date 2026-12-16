@@ -22,6 +22,13 @@ import dev.vortex.io.NativeReadable;
 import dev.vortex.jni.NativeDataSource;
 import dev.vortex.jni.NativeScan;
 
+import org.apache.arrow.c.ArrowSchema;
+import org.apache.arrow.c.NativeUtil;
+import org.apache.arrow.memory.BufferAllocator;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 
@@ -40,7 +47,7 @@ public final class DataSource implements AutoCloseable {
         long ptr =
                 NativeDataSource.open(
                         session.nativePointer(), new String[] {uri}, options);
-        if (ptr == 0) {
+        if (ptr == 0 || ptr == -1) {
             throw new RuntimeException("Failed to open Vortex data source: " + uri);
         }
         return new DataSource(session, ptr);
@@ -60,13 +67,43 @@ public final class DataSource implements AutoCloseable {
                         new String[] {readable.name()},
                         new long[] {readable.length()},
                         readConcurrency);
-        if (ptr == 0) {
+        if (ptr == 0 || ptr == -1) {
             throw new RuntimeException("Failed to open Vortex data source: " + readable.name());
         }
         return new DataSource(session, ptr);
     }
 
-    public long rowCount() {
+    /**
+     * Returns the top-level field names of this data source without importing Arrow data types, so
+     * files containing view types are also supported under Arrow Java 15.
+     */
+    public synchronized List<String> fieldNames(BufferAllocator allocator) {
+        checkOpen();
+        try (ArrowSchema cSchema = ArrowSchema.allocateNew(allocator)) {
+            NativeDataSource.arrowSchema(
+                    session.nativePointer(), pointer, cSchema.memoryAddress());
+            try {
+                ArrowSchema.Snapshot root = cSchema.snapshot();
+                if (root.n_children <= 0 || root.children == 0) {
+                    return Collections.emptyList();
+                }
+                long[] children = NativeUtil.toJavaArray(root.children, (int) root.n_children);
+                List<String> names = new ArrayList<>(children.length);
+                for (long childAddr : children) {
+                    ArrowSchema.Snapshot child = ArrowSchema.wrap(childAddr).snapshot();
+                    names.add(child.name == 0 ? "" : NativeUtil.toJavaString(child.name));
+                }
+                return names;
+            } finally {
+                if (cSchema.snapshot().release != 0) {
+                    cSchema.release();
+                }
+            }
+        }
+    }
+
+    public synchronized long rowCount() {
+        checkOpen();
         long[] out = new long[2];
         NativeDataSource.rowCount(pointer, out);
         // out[1]: 2=exact, 1=estimate, other=unknown
@@ -76,15 +113,16 @@ public final class DataSource implements AutoCloseable {
         return -1;
     }
 
-    public Scan scan(ScanOptions options) {
+    public synchronized Scan scan(ScanOptions options) {
+        checkOpen();
         long projectionPtr =
                 options.projection().isPresent()
                         ? options.projection().get().nativePointer()
                         : 0;
         long filterPtr =
                 options.filter().isPresent() ? options.filter().get().nativePointer() : 0;
-        long rangeBegin = optionalLongOrZero(options.rowRangeBegin());
-        long rangeEnd = optionalLongOrZero(options.rowRangeEnd());
+        OptionalLong rangeBegin = options.rowRangeBegin();
+        OptionalLong rangeEnd = options.rowRangeEnd();
         long[] selectionIndices =
                 options.selectionIndices().isPresent()
                         ? options.selectionIndices().get()
@@ -94,7 +132,7 @@ public final class DataSource implements AutoCloseable {
                         ? options.selectionRoaringBitmap().get()
                         : null;
         byte selectionMode = options.selectionMode().code();
-        long limit = optionalLongOrZero(options.limit());
+        OptionalLong limit = options.limit();
         boolean ordered = options.ordered();
 
         long scanPtr =
@@ -102,25 +140,31 @@ public final class DataSource implements AutoCloseable {
                         pointer,
                         projectionPtr,
                         filterPtr,
-                        rangeBegin,
-                        rangeEnd,
+                        rangeBegin.isPresent(),
+                        rangeBegin.orElse(0),
+                        rangeEnd.isPresent(),
+                        rangeEnd.orElse(0),
                         selectionIndices,
                         selectionRoaringBitmap,
                         selectionMode,
-                        limit,
-                        ordered);
+                        limit.isPresent(),
+                        limit.orElse(0),
+                        ordered,
+                        0);
         return Scan.fromPointer(session, scanPtr);
     }
 
+    private void checkOpen() {
+        if (pointer == 0) {
+            throw new IllegalStateException("data source already closed");
+        }
+    }
+
     @Override
-    public void close() {
+    public synchronized void close() {
         if (pointer != 0) {
             NativeDataSource.free(pointer);
             pointer = 0;
         }
-    }
-
-    private static long optionalLongOrZero(OptionalLong opt) {
-        return opt.isPresent() ? opt.getAsLong() : 0;
     }
 }

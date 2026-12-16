@@ -26,11 +26,53 @@ import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class NullBitmapShuffleSerializerTest {
+    @Test
+    void testTaskIdShuffleKeepsEachShardInItsAssignedPartition() {
+        SparkSession spark =
+                SparkSession.builder()
+                        .master("local[2]")
+                        .appName("bitmap-shard-shuffle")
+                        .config("spark.ui.enabled", "false")
+                        .getOrCreate();
+        try {
+            Dataset<Row> input =
+                    spark.range(0, 80, 1, 4)
+                            .selectExpr(
+                                    "id % 4 AS task_id",
+                                    "CASE WHEN id < 72 THEN NULL ELSE id END AS index_key",
+                                    "id AS `" + SpecialFields.ROW_ID.name() + "`");
+            for (boolean compress : new boolean[] {false, true}) {
+                assertThat(
+                                NullBitmapShuffle.sortByTaskId(input, 4, compress)
+                                        .javaRDD()
+                                        .mapPartitionsWithIndex(
+                                                (partition, rows) -> {
+                                                    int count = 0;
+                                                    while (rows.hasNext()) {
+                                                        assertThat(rows.next().getLong(0))
+                                                                .isEqualTo(partition.longValue());
+                                                        count++;
+                                                    }
+                                                    return Collections.singletonList(count)
+                                                            .iterator();
+                                                },
+                                                true)
+                                        .collect())
+                        .isEqualTo(Arrays.asList(20, 20, 20, 20));
+            }
+        } finally {
+            spark.stop();
+            SparkSession.clearActiveSession();
+            SparkSession.clearDefaultSession();
+        }
+    }
+
     @Test
     void testTransportDoesNotRequireApplicationKryoRegistrations() {
         for (String serializer :

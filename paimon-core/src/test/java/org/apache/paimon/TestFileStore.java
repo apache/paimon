@@ -18,6 +18,7 @@
 
 package org.apache.paimon;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.FileIO;
@@ -138,7 +139,7 @@ public class TestFileStore extends KeyValueFileStore {
                 valueType,
                 keyValueFieldsExtractor,
                 mfFactory,
-                (new Path(root)).getName(),
+                Identifier.create(Identifier.UNKNOWN_DATABASE, (new Path(root)).getName()),
                 CatalogEnvironment.empty());
         this.root = root;
         this.fileIO = FileIOFinder.find(new Path(root));

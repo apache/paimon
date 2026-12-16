@@ -27,29 +27,27 @@ import java.util.Arrays;
 import java.util.zip.CRC32;
 
 /**
- * An 80-byte big-endian header is followed by fixed-size checksummed pages and two row-ID lists. V1
- * checksums each list independently.
- *
- * <p>Pages are written bottom-up; the root is the final page. Empty geometries are non-null rows
- * without leaf entries. The header is also stored as container metadata.
+ * The R-tree file codec for fixed-size tree pages, two row-ID bitmaps, and a footer. See {@link
+ * RTreeIndexWriter} for the block layout and traversal.
  */
 final class RTreeIndexFile {
 
     static final int MAGIC = 0x50525431;
     static final int VERSION = 1;
-    static final int HEADER_SIZE = 80;
-    static final int MAX_PARTITION_ROWS = 1048576;
+    static final int FOOTER_SIZE = 104;
+    static final int PAGE_OVERHEAD_BYTES = 12;
+    static final int ENTRY_BYTES = 40;
 
     private RTreeIndexFile() {}
 
     static int pageBytes(int pageSize) {
-        return 12 + 40 * pageSize;
+        return PAGE_OVERHEAD_BYTES + ENTRY_BYTES * pageSize;
     }
 
-    static int pageCount(int items, int pageSize) {
-        int pages = 0;
+    private static long pageCount(long items, int pageSize) {
+        long pages = 0;
         while (items > 0) {
-            items = (items + pageSize - 1) / pageSize;
+            items = 1 + (items - 1) / pageSize;
             pages += items;
             if (items == 1) {
                 break;
@@ -58,19 +56,17 @@ final class RTreeIndexFile {
         return pages;
     }
 
-    private static int[] levelStarts(int items, int pageSize) {
-        int[] starts = new int[Integer.SIZE]; // The row ceiling bounds the depth to 20 levels.
+    private static long[] levelCounts(long items, int pageSize) {
+        long[] counts = new long[Long.SIZE];
         int levels = 0;
-        int start = 0;
         while (items > 0) {
-            starts[levels++] = start;
-            items = (items + pageSize - 1) / pageSize;
-            start += items;
+            items = 1 + (items - 1) / pageSize;
+            counts[levels++] = items;
             if (items == 1) {
                 break;
             }
         }
-        return Arrays.copyOf(starts, levels);
+        return Arrays.copyOf(counts, levels);
     }
 
     static void putBox(ByteBuffer buffer, BoundingBox box) {
@@ -109,51 +105,58 @@ final class RTreeIndexFile {
 
     static final class Metadata {
         final int pageSize;
-        final int items;
-        final int pages;
-        final int[] levelStarts;
-        final int nulls;
-        final int nonNulls;
+        final long items;
+        final long pages;
+        final long[] levelCounts;
+        final long nulls;
+        final long nonNulls;
         final long firstRow;
         final long lastRow;
         final BoundingBox bounds;
+        final int nullsSize;
+        final int nonNullsSize;
         final byte[] bytes;
 
         Metadata(
                 int pageSize,
-                int items,
-                int nulls,
-                int nonNulls,
+                long items,
+                long nulls,
+                long nonNulls,
                 long firstRow,
                 long lastRow,
-                BoundingBox bounds) {
+                BoundingBox bounds,
+                int nullsSize,
+                int nonNullsSize) {
             this.pageSize = pageSize;
             this.items = items;
             this.pages = pageCount(items, pageSize);
-            this.levelStarts = levelStarts(items, pageSize);
+            this.levelCounts = levelCounts(items, pageSize);
             this.nulls = nulls;
             this.nonNulls = nonNulls;
             this.firstRow = firstRow;
             this.lastRow = lastRow;
             this.bounds = bounds;
-            bytes = new byte[HEADER_SIZE];
+            this.nullsSize = nullsSize;
+            this.nonNullsSize = nonNullsSize;
+            bytes = new byte[FOOTER_SIZE];
             ByteBuffer buffer = ByteBuffer.wrap(bytes);
             buffer.putInt(MAGIC)
                     .putInt(VERSION)
                     .putInt(pageSize)
-                    .putInt(items)
-                    .putInt(pages)
-                    .putInt(nulls)
-                    .putInt(nonNulls)
+                    .putLong(items)
+                    .putLong(pages)
+                    .putLong(nulls)
+                    .putLong(nonNulls)
                     .putLong(firstRow)
                     .putLong(lastRow);
             putBox(buffer, bounds);
+            buffer.putInt(nullsSize).putInt(nonNullsSize);
             checksum(bytes);
         }
 
         private Metadata(byte[] bytes) throws IOException {
-            if (bytes == null || bytes.length != HEADER_SIZE) {
-                throw new IOException("Missing or invalid R-tree header.");
+            if (bytes == null || bytes.length != FOOTER_SIZE) {
+                throw new IOException("Missing or invalid R-tree footer.");
             }
             verify(bytes);
             ByteBuffer buffer = ByteBuffer.wrap(bytes);
@@ -163,28 +166,28 @@ final class RTreeIndexFile {
                 throw new IOException("Unsupported R-tree file format.");
             }
             pageSize = buffer.getInt();
-            items = buffer.getInt();
-            pages = buffer.getInt();
-            nulls = buffer.getInt();
-            nonNulls = buffer.getInt();
+            items = buffer.getLong();
+            pages = buffer.getLong();
+            nulls = buffer.getLong();
+            nonNulls = buffer.getLong();
             firstRow = buffer.getLong();
             lastRow = buffer.getLong();
             if (pageSize < 2
-                    || pageSize > 4096
+                    || pageSize > (Integer.MAX_VALUE - PAGE_OVERHEAD_BYTES) / ENTRY_BYTES
                     || nulls < 0
                     || nonNulls < 0
-                    || (long) nulls + nonNulls > MAX_PARTITION_ROWS
+                    || nulls > Long.MAX_VALUE - nonNulls
                     || nulls + nonNulls == 0
                     || items < 0
                     || items > nonNulls
                     || firstRow < 0
                     || lastRow < firstRow
-                    || (long) nulls + nonNulls - 1 > lastRow - firstRow
+                    || rowCount() - 1 > lastRow - firstRow
                     || (nulls + nonNulls == 1 && firstRow != lastRow)
                     || pages != pageCount(items, pageSize)) {
-                throw new IOException("Invalid R-tree header counts or row range.");
+                throw new IOException("Invalid R-tree footer counts or row range.");
             }
-            levelStarts = levelStarts(items, pageSize);
+            levelCounts = levelCounts(items, pageSize);
             if (items == 0) {
                 double minX = buffer.getDouble();
                 double minY = buffer.getDouble();
@@ -200,7 +203,21 @@ final class RTreeIndexFile {
             } else {
                 bounds = getBox(buffer);
             }
+            nullsSize = buffer.getInt();
+            nonNullsSize = buffer.getInt();
+            if (!validBitmapSize(nulls, nullsSize) || !validBitmapSize(nonNulls, nonNullsSize)) {
+                throw new IOException("Invalid R-tree bitmap block size.");
+            }
+            if (pages
+                    > (Long.MAX_VALUE - nullsSize - nonNullsSize - FOOTER_SIZE)
+                            / pageBytes(pageSize)) {
+                throw new IOException("R-tree file size exceeds the signed 64-bit range.");
+            }
             this.bytes = Arrays.copyOf(bytes, bytes.length);
+        }
+
+        private static boolean validBitmapSize(long rows, int bytes) {
+            return rows == 0 ? bytes == 0 : bytes > Integer.BYTES;
         }
 
         static Metadata read(GlobalIndexIOMeta file, long totalRowCount) {
@@ -218,16 +235,16 @@ final class RTreeIndexFile {
             }
         }
 
-        int rowCount() {
+        long rowCount() {
             return nulls + nonNulls;
         }
 
         long rowsOffset() {
-            return HEADER_SIZE + (long) pages * pageBytes(pageSize);
+            return pages * pageBytes(pageSize);
         }
 
         long fileSize() {
-            return rowsOffset() + (long) rowCount() * Long.BYTES + 8;
+            return rowsOffset() + nullsSize + nonNullsSize + FOOTER_SIZE;
         }
     }
 

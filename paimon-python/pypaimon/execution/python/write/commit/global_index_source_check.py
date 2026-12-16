@@ -30,7 +30,7 @@ def check_global_index_sources(detection, latest_snapshot, merged_entries, delta
     for entry in detection.global_index_file_additions(index_entries):
         meta = entry.index_file.global_index_meta
         if meta.is_centroid_index() and not meta.is_centroid_router():
-            # The manifest validates common source metadata and row ranges for the group.
+            # The manifest requires the router's source snapshot to be the group's earliest.
             continue
         if not DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta):
             continue

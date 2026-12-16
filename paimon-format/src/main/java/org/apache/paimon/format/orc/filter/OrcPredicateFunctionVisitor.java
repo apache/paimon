@@ -42,6 +42,12 @@ public class OrcPredicateFunctionVisitor
         implements FunctionVisitor<Optional<OrcFilters.Predicate>> {
     public static final OrcPredicateFunctionVisitor VISITOR = new OrcPredicateFunctionVisitor();
 
+    /**
+     * 1582-10-15, the first day after the Julian/Gregorian switchover, as a proleptic epoch day.
+     */
+    private static final long GREGORIAN_SWITCHOVER_EPOCH_DAY =
+            LocalDate.of(1582, 10, 15).toEpochDay();
+
     private OrcPredicateFunctionVisitor() {}
 
     @Override
@@ -192,7 +198,8 @@ public class OrcPredicateFunctionVisitor
             return Optional.empty();
         }
         for (Object literal : literals) {
-            if (signedZeroPushdown(colType, literal)) {
+            if (signedZeroPushdown(colType, literal)
+                    || beforeGregorianSwitchover(colType, literal)) {
                 return Optional.empty();
             }
         }
@@ -249,7 +256,9 @@ public class OrcPredicateFunctionVisitor
             Object literal,
             TriFunction<String, PredicateLeaf.Type, Serializable, OrcFilters.Predicate> func) {
         PredicateLeaf.Type litType = toOrcType(fieldRef.type());
-        if (litType == null || signedZeroPushdown(litType, literal)) {
+        if (litType == null
+                || signedZeroPushdown(litType, literal)
+                || beforeGregorianSwitchover(litType, literal)) {
             return Optional.empty();
         }
         // fetch literal and ensure it is serializable
@@ -279,6 +288,20 @@ public class OrcPredicateFunctionVisitor
             return bits == Float.floatToRawIntBits(0.0f) || bits == Float.floatToRawIntBits(-0.0f);
         }
         return false;
+    }
+
+    /**
+     * paimon stores DATE values as proleptic Gregorian epoch days, but ORC files carry no calendar
+     * marker, so ORC reads a file's DATE statistics on the hybrid Julian/Gregorian calendar. Before
+     * the switchover (1582-10-15) the two calendars disagree by a few days and a pushed-down
+     * literal then prunes a row group that holds matching rows. Leave those predicates for the
+     * engine.
+     */
+    private static boolean beforeGregorianSwitchover(PredicateLeaf.Type litType, Object literal) {
+        if (litType != PredicateLeaf.Type.DATE || !(literal instanceof Number)) {
+            return false;
+        }
+        return ((Number) literal).longValue() < GREGORIAN_SWITCHOVER_EPOCH_DAY;
     }
 
     @Nullable

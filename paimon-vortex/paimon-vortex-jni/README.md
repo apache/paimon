@@ -1,16 +1,16 @@
 # Paimon Vortex JNI
 
-This module provides Java JNI bindings for the [Vortex](https://github.com/spiraldb/vortex) columnar file format.
+This module provides Java JNI bindings for the [Vortex](https://github.com/vortex-data/vortex) columnar file format.
 
 ## Source Code Origin
 
 The Java source code under `src/main/java/dev/vortex/` is adapted from the upstream
-[vortex-jni](https://github.com/spiraldb/vortex/tree/develop/java/vortex-jni) module
+[vortex-jni](https://github.com/vortex-data/vortex/tree/0.97.0/lang/java/vortex-jni) module
 (Apache License 2.0). The `dev.vortex.jni` package name is preserved to match the JNI
 native method signatures in the pre-compiled Rust library.
 
 The Java declarations must match the JNI signatures of the native library version in
-`vortex.jni.version` (currently 0.93.0). A signature that differs still links, and then fails at
+`vortex.jni.version` (currently 0.97.0). A signature that differs still links, and then fails at
 run time, so update both together.
 
 Key adaptations from upstream:
@@ -44,12 +44,14 @@ No Rust toolchain or manual build is required.
 ## Verification
 
 ```bash
-mvn test -pl paimon-vortex/paimon-vortex-jni,paimon-vortex/paimon-vortex-format \
-    -Dcheckstyle.skip=true -Dspotless.check.skip=true
+# Package the code generator used by primary-key table tests.
+mvn -pl paimon-codegen-loader -am -DskipTests package
+mvn -pl paimon-vortex/paimon-vortex-format -am -DwildcardSuites=none \
+    -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
+    -Dtest='org.apache.paimon.format.vortex.*Test,dev.vortex.api.*Test' test
 ```
 
-Tests that require the native library use `assumeTrue` to check availability at runtime.
-If the library is not found, those tests will be skipped rather than fail.
+Run these tests on a supported platform. The JNI tests load the native library directly.
 
 ## Troubleshooting
 
