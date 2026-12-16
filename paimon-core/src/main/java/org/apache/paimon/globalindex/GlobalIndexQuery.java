@@ -686,7 +686,7 @@ class GlobalIndexQuery {
                             new Evaluation(
                                     result, fields, coverage, complete, evaluatedPredicates));
         }
-        GlobalIndexResult result = GlobalIndexResult.createEmpty();
+        RoaringNavigableMap64 result = new RoaringNavigableMap64();
         Set<Integer> fields = new HashSet<>();
         List<Range> coverage = new ArrayList<>();
         boolean evaluated = false;
@@ -750,8 +750,8 @@ class GlobalIndexQuery {
                 evaluated = true;
                 fields.addAll(collectFieldIds(new RowType(group.indexFields()), predicate));
                 coverage.add(group.range);
-                // Clip in index-local coordinates before offset() iterates the retained rows.
-                result = result.or(splitRows.and(matches.get()).offset(group.range.from));
+                // Clip in index-local coordinates and add the shifted rows to the shared bitmap.
+                result.orWithOffset(splitRows.and(matches.get()).results(), group.range.from);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while evaluating index query split", e);
@@ -766,13 +766,13 @@ class GlobalIndexQuery {
         return evaluated || !declined
                 ? Optional.of(
                         new Evaluation(
-                                result,
+                                GlobalIndexResult.create(result),
                                 fields,
                                 Range.and(
                                         Range.sortAndMergeOverlap(coverage, true),
                                         Range.sortAndMergeOverlap(ranges, true)),
                                 complete,
-                                result.results().isEmpty()
+                                result.isEmpty()
                                         ? Collections.emptyList()
                                         : Collections.singletonList(predicate)))
                 : Optional.empty();

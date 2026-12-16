@@ -50,6 +50,8 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
 
     private static final int RANGE_LIST_SELECT_SAMPLE_SIZE = 64;
 
+    private static final int MAX_CONSECUTIVE_SHORT_RUNS = 8;
+
     private static final long ROARING_CONTAINER_SPAN = 1L << 16;
 
     private static final long SCOPE_BATCH_SPAN = 256 * ROARING_CONTAINER_SPAN;
@@ -252,6 +254,75 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
     public void or(RoaringNavigableMap64 other) {
         roaring64NavigableMap.or(other.roaring64NavigableMap);
         resetBitmapCaches(roaring64NavigableMap);
+    }
+
+    /** Adds the shifted values of a different bitmap directly to this bitmap. */
+    public void orWithOffset(RoaringNavigableMap64 other, long offset) {
+        if (offset == 0) {
+            if (other != this) {
+                or(other);
+            }
+            return;
+        }
+        Preconditions.checkArgument(other != this, "Cannot shift a bitmap into itself.");
+        if (other.isEmpty()) {
+            return;
+        }
+
+        long first = other.roaring64NavigableMap.first();
+        long last = other.last();
+        if (offset > 0 && first >= 0 && last >= 0 && last <= Long.MAX_VALUE - offset) {
+            long count = other.getLongCardinality();
+            if (last - first == count - 1) {
+                addInclusiveRange(first + offset, last + offset);
+                return;
+            }
+            if (other.shouldUseSelectRanges(count)) {
+                addShiftedRuns(other, offset, count, last);
+                return;
+            }
+        }
+
+        // Iterate sparse hits directly, even after a dense prefix. Point-wise addition also
+        // preserves the original behavior for signed values and overflow.
+        other.roaring64NavigableMap.forEach(rowId -> roaring64NavigableMap.addLong(rowId + offset));
+    }
+
+    private void addShiftedRuns(RoaringNavigableMap64 source, long offset, long count, long last) {
+        long index = 0;
+        int shortRuns = 0;
+        while (index < count) {
+            long start = source.roaring64NavigableMap.select(index);
+            // Sampling can miss sparse regions between dense runs. Iterate one bounded window
+            // directly, then resume at the next run without revisiting the dense prefix.
+            if (shortRuns >= MAX_CONSECUTIVE_SHORT_RUNS) {
+                long end = source.batchWindowEnd(index, count, start, last);
+                if (end >= start) {
+                    RoaringNavigableMap64 window = source.intersectScope(new Range(start, end));
+                    window.roaring64NavigableMap.forEach(
+                            rowId -> roaring64NavigableMap.addLong(rowId + offset));
+                    index += window.getLongCardinality();
+                    shortRuns = 0;
+                    continue;
+                }
+            }
+            long endIndex = source.findRangeEndIndex(index, count, start);
+            long rangeOffset = endIndex - index;
+            addInclusiveRange(start + offset, start + offset + rangeOffset);
+            shortRuns = rangeOffset < RANGE_LIST_SELECT_SAMPLE_SIZE ? shortRuns + 1 : 0;
+            index = endIndex + 1;
+        }
+    }
+
+    private void addInclusiveRange(long start, long end) {
+        if (start == end) {
+            add(start);
+        } else if (end == Long.MAX_VALUE) {
+            roaring64NavigableMap.addRange(start, end);
+            add(end);
+        } else {
+            roaring64NavigableMap.addRange(start, end + 1);
+        }
     }
 
     public void and(RoaringNavigableMap64 other) {
