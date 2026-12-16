@@ -18,13 +18,13 @@
 
 package org.apache.paimon.globalindex.btree;
 
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.SortedFileGlobalIndexReader;
 import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
@@ -53,8 +53,7 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
 
     private final KeySerializer keySerializer;
     private final List<DataField> indexFields;
-    private final CacheManager cacheManager;
-    private final boolean sharedCache;
+    private final GlobalIndexCache cache;
     private final GlobalIndexFileReader fileReader;
     @Nullable private final RoaringNavigableMap64 rowIdFilter;
     private final Comparator<Object> comparator;
@@ -68,42 +67,13 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
             List<DataField> indexFields,
             KeySerializer keySerializer,
             GlobalIndexFileReader fileReader,
-            CacheManager cacheManager,
-            long fallbackScanMaxSize,
-            long totalRowCount,
-            @Nullable List<Range> rowRanges,
-            ExecutorService executor) {
-        this(
-                files,
-                indexFields,
-                keySerializer,
-                fileReader,
-                cacheManager,
-                false,
-                fallbackScanMaxSize,
-                totalRowCount,
-                rowRanges,
-                executor);
-    }
-
-    /**
-     * @param sharedCache whether {@code cacheManager} is shared beyond this reader, in which case
-     *     cached blocks are kept when file readers are closed.
-     */
-    public LazyFilteredBTreeReader(
-            List<GlobalIndexIOMeta> files,
-            List<DataField> indexFields,
-            KeySerializer keySerializer,
-            GlobalIndexFileReader fileReader,
-            CacheManager cacheManager,
-            boolean sharedCache,
+            GlobalIndexCache cache,
             long fallbackScanMaxSize,
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
         super(files, keySerializer, fallbackScanMaxSize, totalRowCount, executor);
-        this.cacheManager = cacheManager;
-        this.sharedCache = sharedCache;
+        this.cache = cache;
         this.fileReader = fileReader;
         this.keySerializer = keySerializer;
         this.indexFields = indexFields;
@@ -332,8 +302,7 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
     @Override
     protected BTreeIndexReader openReader(GlobalIndexIOMeta meta) {
         try {
-            return new BTreeIndexReader(
-                    keySerializer, fileReader, meta, cacheManager, sharedCache, rowIdFilter);
+            return new BTreeIndexReader(keySerializer, fileReader, meta, cache, rowIdFilter);
         } catch (IOException e) {
             throw new RuntimeException("Can't create BTree index reader for " + meta.filePath(), e);
         }
