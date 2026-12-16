@@ -24,7 +24,6 @@ import pandas
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
-import polars
 
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimestampLiterals, _timestamp_literal_in_field_units
 from pypaimon.read.push_down_utils import has_array_predicate, predicate_field_names, predicate_supports_arrow_filter
@@ -282,6 +281,8 @@ class FilterRecordBatchReader(RecordBatchReader):
         for index in timestamp_indices:
             field = table.schema.field(index)
             table = table.set_column(index, field.with_type(pa.int64()), table.column(index).cast(pa.int64()))
+        import polars
+
         df = polars.from_arrow(table)
         iterator = InternalRowWrapperIterator(
             self._iter_df_rows(df),
