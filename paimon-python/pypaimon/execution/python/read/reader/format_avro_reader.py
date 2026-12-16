@@ -37,6 +37,7 @@ class FormatAvroReader(RecordBatchReader):
     def __init__(self, file_io: FileIO, file_path: str, read_fields: List[str], full_fields: List[DataField],
                  push_down_predicate: Any, batch_size: int = 1024,
                  nested_name_paths: Optional[List[List[str]]] = None):
+        file_io = file_io._resolve_for_path(file_path)
         is_cacheable = getattr(file_io, '_is_cacheable', None)
         if callable(is_cacheable) and is_cacheable(file_path):
             self._file = file_io.new_input_stream(file_path)

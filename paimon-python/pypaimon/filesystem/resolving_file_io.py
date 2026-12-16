@@ -52,6 +52,9 @@ class ResolvingFileIO(FileIO):
             self._fileio_cache[cache_key] = fileio
         return fileio
 
+    def _resolve_for_path(self, path: str) -> FileIO:
+        return self._get_fileio(path)
+
     @property
     def properties(self):
         return self._options

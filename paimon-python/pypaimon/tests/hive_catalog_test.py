@@ -89,8 +89,9 @@ def fake_connection(self, endpoint):
 @pytest.mark.parametrize('properties_location', [False, True])
 @pytest.mark.parametrize('cache_enabled', [False, True])
 @pytest.mark.parametrize('file_format', ['parquet', 'avro'])
+@pytest.mark.parametrize('resolving_enabled', [False, True])
 def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cache_enabled,
-                                             file_format):
+                                             file_format, resolving_enabled):
     warehouse = str(tmp_path / 'warehouse')
     filesystem = CatalogFactory.create({'warehouse': warehouse})
     filesystem.create_database('db', False)
@@ -110,6 +111,8 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
                'uri': 'thrift://localhost:9083'}
     if cache_enabled:
         options.update({'local-cache.enabled': 'true', 'local-cache.whitelist': 'structured-data'})
+    if resolving_enabled:
+        options['resolving-file-io.enabled'] = 'true'
     if properties_location:
         options['location-in-properties'] = 'true'
     with patch.object(HiveCatalog, '_metastore', fake_connection):
@@ -124,6 +127,12 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
         assert table.table_path == source.table_path
         assert catalog.get_table_path('db.t') == source.table_path
         assert catalog.get_table_schema('db.t').fields[0].name == 'id'
+        if resolving_enabled:
+            data_path = source.table_path + '/data/check.' + file_format
+            resolved = table.file_io._resolve_for_path(data_path)
+            assert resolved is table.file_io._resolve_for_path(data_path)
+            with pytest.raises(NotImplementedError, match='read-only'):
+                resolved.new_output_stream(data_path)
         if cache_enabled:
             from pypaimon.execution.python.read.reader.format_pyarrow_reader import _uses_block_cache
             assert _uses_block_cache(table.file_io, 'data-0.parquet')

@@ -463,6 +463,15 @@ class CachingFileIO(FileIO):
         else:
             self._whitelist = whitelist
 
+    def _resolve_for_path(self, path: str) -> FileIO:
+        delegate = self._delegate._resolve_for_path(path)
+        if delegate is self._delegate:
+            return self
+        resolved = self.__dict__.setdefault('_resolved_file_ios', {})
+        if delegate not in resolved:
+            resolved[delegate] = CachingFileIO(delegate, self._cache, self._whitelist)
+        return resolved[delegate]
+
     def __getstate__(self):
         # Python 3.10 otherwise finds the delegate's hook through __getattr__.
         return self.__dict__.copy()
