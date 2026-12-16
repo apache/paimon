@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import json
 import os
 import unittest
 
@@ -97,17 +98,26 @@ class SQLContextTest(unittest.TestCase):
         self.assertEqual(table.column("cnt").to_pylist(), [3])
 
 
-def _create_sequence_field_table(tmp_path, sequence_fields, other_column="other_ts", sequence_column="ts"):
+def _create_sequence_field_table(tmp_path, sequence_fields, other_column="other_ts", *, legacy_empty_name=False):
     options = {"warehouse": str(tmp_path)}
     catalog = CatalogFactory.create(options)
     catalog.create_database("db", False)
     ctx = SQLContext()
     ctx.register_catalog("paimon", options)
     ctx.sql(
-        f'CREATE TABLE paimon.db.t (id INT, t0 INT, "{sequence_column}" INT, "{other_column}" INT, amount INT, '
+        f'CREATE TABLE paimon.db.t (id INT, t0 INT, ts INT, "{other_column}" INT, amount INT, '
         "PRIMARY KEY (id)) "
         f"WITH ('bucket'='1', 'merge-engine'='partial-update', 'sequence.field'='{sequence_fields}')"
     )
+    if legacy_empty_name:
+        # Reproduce a legacy schema. Java and recent Rust catalogs reject empty names on CREATE.
+        path = tmp_path / "db.db" / "t" / "schema" / "schema-0"
+        schema = json.loads(path.read_text(encoding="utf-8"))
+        next(field for field in schema["fields"] if field["name"] == "ts")["name"] = ""
+        schema["options"]["sequence.field"] = "t0,"
+        path.write_text(json.dumps(schema), encoding="utf-8")
+        ctx = SQLContext()
+        ctx.register_catalog("paimon", options)
     ctx.sql("INSERT INTO paimon.db.t VALUES (1, 5, 10, 1, 100)")
     ctx.sql("INSERT INTO paimon.db.t VALUES (1, 5, 9, 99, 900)")
     return catalog, options
@@ -133,7 +143,8 @@ def test_rename_sequence_field(tmp_path, sequence_fields, reuse_old_name):
 
 
 def test_rename_trailing_empty_sequence_field(tmp_path):
-    catalog, options = _create_sequence_field_table(tmp_path, "t0,", sequence_column="")
+    catalog, options = _create_sequence_field_table(tmp_path, "t0,ts", legacy_empty_name=True)
+    assert catalog.get_table("db.t").field_names == ["id", "t0", "", "other_ts", "amount"]
     catalog.alter_table("db.t", [SchemaChange.rename_column("", "stamp")])
     assert _read_sequence_field_table(options, "stamp") == [{"stamp": 10, "amount": 100}]
     assert catalog.get_table("db.t").table_schema.options["sequence.field"] == "t0,stamp"
