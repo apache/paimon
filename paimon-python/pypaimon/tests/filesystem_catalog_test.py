@@ -523,11 +523,12 @@ class FileSystemCatalogTest(unittest.TestCase):
         catalog.create_table(identifier, schema, False)
 
         # TIME precision changes have no executor in either reader backend.
-        with self.assertRaisesRegex(RuntimeError, "no executable cast"):
+        with self.assertRaisesRegex(RuntimeError, r"Column type t\[.*\] cannot be converted to"):
             catalog.alter_table(
                 identifier,
                 [SchemaChange.update_column_type("t", AtomicType("TIME(1)"))],
                 False)
+        self.assertEqual(catalog.get_table(identifier).fields[1].type.type, "TIME(3)")
 
         # INT -> DECIMAL(12, 2) is executable in both reader backends.
         catalog.alter_table(
