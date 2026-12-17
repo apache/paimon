@@ -88,6 +88,7 @@ import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -131,9 +132,12 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     // Track explicit copy() keys, including removals, separately from persisted schema options.
     @Nullable private Set<String> appliedDynamicOptionKeys;
 
-    // Track restored column functions across snapshot changes. True means the value
-    // came from a table default and must follow a later explicit default override.
-    @Nullable private Map<String, Boolean> restoredArrayFunctions;
+    // An intermediate snapshot may itself have inherited the sequence from a previous copy.
+    @Nullable private List<String> sequenceBeforeOverride;
+
+    // Track changed columns across snapshot copies. A non-null value is the inherited
+    // aggregate to use when the column is not part of the effective sequence.
+    @Nullable private Map<String, String> restoredArrayFunctions;
 
     // Runtime option mutations, like the store, do not survive table serialization.
     @Nullable private transient volatile CoreOptions lazyOptions;
@@ -455,22 +459,44 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                     runtimeKeys.contains(fallback)
                             || !Objects.equals(
                                     values.get(fallback), tableSchema.options().get(fallback));
-            List<String> sequence = options.sequenceField();
-            // Keep inherited functions on the table. A later copy may remove the sequence
-            // override, in which case the original default applies again.
-            if (overrideDefault || !sequence.isEmpty()) {
-                values = new HashMap<>(values);
-                for (Map.Entry<String, Boolean> entry : restoredArrayFunctions.entrySet()) {
-                    String key = aggregateFunctionKey(entry.getKey());
-                    if (entry.getValue()
-                            && !runtimeKeys.contains(key)
-                            && (overrideDefault || sequence.contains(entry.getKey()))) {
-                        values.remove(key);
+            String sequence = CoreOptions.SEQUENCE_FIELD.key();
+            if (overrideDefault
+                    || values.containsKey(sequence)
+                    || tableSchema.options().containsKey(sequence)) {
+                // Options.dynamicOptions() omits keys removed at runtime.
+                for (String name : restoredArrayFunctions.keySet()) {
+                    String key = aggregateFunctionKey(name);
+                    if (tableSchema.options().containsKey(key) && !values.containsKey(key)) {
+                        runtimeKeys.add(key);
                     }
                 }
+                values = new HashMap<>(values);
+                applyInheritedFunctions(
+                        values, restoredArrayFunctions, runtimeKeys, overrideDefault);
             }
         }
         return tableSchema.copy(values);
+    }
+
+    private static void applyInheritedFunctions(
+            Map<String, String> options,
+            Map<String, String> restored,
+            Set<String> explicitKeys,
+            boolean overrideDefault) {
+        List<String> sequence = CoreOptions.fromMap(options).sequenceField();
+        restored.forEach(
+                (name, function) -> {
+                    String key = aggregateFunctionKey(name);
+                    if (function != null && !explicitKeys.contains(key)) {
+                        // Sequence fields cannot have an aggregate. Keep the inherited function
+                        // in the copy in case a later reader removes the sequence.
+                        if (overrideDefault || sequence.contains(name)) {
+                            options.remove(key);
+                        } else {
+                            options.put(key, function);
+                        }
+                    }
+                });
     }
 
     protected abstract FileStore<?> createStore(TableSchema runtimeSchema);
@@ -529,19 +555,21 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             Map<String, String> dynamicOptions, boolean tryTimeTravel) {
         Map<String, String> options = new HashMap<>(tableSchema.options());
 
-        Map<String, Boolean> restored = new HashMap<>();
+        Map<String, String> restored = new HashMap<>();
         if (restoredArrayFunctions != null) {
             boolean overrideDefault =
                     dynamicOptions.containsKey(CoreOptions.FIELDS_DEFAULT_AGG_FUNC.key());
             restoredArrayFunctions.forEach(
                     (name, inherited) -> {
                         String key = aggregateFunctionKey(name);
-                        if (inherited && overrideDefault) {
+                        if (inherited != null && overrideDefault) {
                             options.remove(key);
                         }
                         restored.put(
                                 name,
-                                inherited && !overrideDefault && !dynamicOptions.containsKey(key));
+                                overrideDefault || dynamicOptions.containsKey(key)
+                                        ? null
+                                        : inherited);
                     });
         }
 
@@ -595,11 +623,19 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     private FileStoreTable copyWithOptions(
             TableSchema newTableSchema,
             Set<String> dynamicOptionKeys,
-            Map<String, Boolean> restored) {
+            Map<String, String> restored) {
+        if (!restored.isEmpty()) {
+            applyInheritedFunctions(newTableSchema.options(), restored, dynamicOptionKeys, false);
+        }
         FileStoreTable copied = copy(newTableSchema);
         if (copied instanceof AbstractFileStoreTable) {
             AbstractFileStoreTable result = (AbstractFileStoreTable) copied;
             result.appliedDynamicOptionKeys = dynamicOptionKeys;
+            if (result.sequenceBeforeOverride == null
+                    && dynamicOptionKeys.contains(CoreOptions.SEQUENCE_FIELD.key())) {
+                result.sequenceBeforeOverride =
+                        CoreOptions.fromMap(tableSchema.options()).sequenceField();
+            }
             result.restoredArrayFunctions = restored.isEmpty() ? null : restored;
         }
         return copied;
@@ -614,7 +650,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             mergedOptions.putAll(tableSchema.options());
             TableSchema newTableSchema = latestSchema.copy(mergedOptions);
             if (tableSchema.id() != latestSchema.id()) {
-                Map<String, Boolean> restored =
+                Map<String, String> restored =
                         restoredArrayFunctions == null
                                 ? new HashMap<>()
                                 : new HashMap<>(restoredArrayFunctions);
@@ -646,7 +682,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             restoredArrayFunctions.forEach(
                     (name, inherited) -> {
                         String key = aggregateFunctionKey(name);
-                        if (inherited
+                        if (inherited != null
                                 && !dynamicOptionKeys.contains(key)
                                 && (name.contains(".")
                                         || name.contains(CoreOptions.FIELDS_SEPARATOR))) {
@@ -666,6 +702,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                         : new PrimaryKeyFileStoreTable(
                                 fileIO, path, newTableSchema, catalogEnvironment);
         copied.appliedDynamicOptionKeys = appliedDynamicOptionKeys;
+        copied.sequenceBeforeOverride = sequenceBeforeOverride;
         if (restoredArrayFunctions != null && tableSchema.id() == newTableSchema.id()) {
             copied.restoredArrayFunctions = new HashMap<>(restoredArrayFunctions);
             copied.restoredArrayFunctions
@@ -841,7 +878,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             Map<String, String> options,
             Set<String> dynamicOptionKeys,
             Map<String, String> dynamicValues,
-            Map<String, Boolean> restored) {
+            Map<String, String> restored) {
         CoreOptions targetOptions = CoreOptions.fromMap(schema.options());
         if (targetOptions.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE) {
             return;
@@ -856,16 +893,17 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             return;
         }
 
-        // A replacement can be a sequence column. Such columns cannot have a field aggregate.
-        List<String> sequence = CoreOptions.fromMap(options).sequenceField();
-        if (sequence.stream().anyMatch(restored::containsKey)
-                || targetOptions.sequenceField().stream().anyMatch(restored::containsKey)) {
-            // Restore the whole sequence so a companion column cannot keep an
-            // aggregate that conflicts with its role in the target schema.
-            if (!dynamicOptionKeys.contains(CoreOptions.SEQUENCE_FIELD.key())) {
-                sequence.forEach(name -> restored.put(name, false));
-                targetOptions.sequenceField().forEach(name -> restored.put(name, false));
-            }
+        // A reader can remove or replace the sequence, but its companion columns still
+        // need their aggregates from the target schema.
+        List<String> sourceSequence =
+                sequenceBeforeOverride == null
+                        ? CoreOptions.fromMap(tableSchema.options()).sequenceField()
+                        : sequenceBeforeOverride;
+        List<String> targetSequence = targetOptions.sequenceField();
+        if (sourceSequence.stream().anyMatch(restored::containsKey)
+                || targetSequence.stream().anyMatch(restored::containsKey)) {
+            sourceSequence.forEach(name -> restored.put(name, null));
+            targetSequence.forEach(name -> restored.put(name, null));
             for (String key :
                     Arrays.asList(
                             CoreOptions.SEQUENCE_FIELD.key(),
@@ -879,7 +917,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         if (dynamicOptionKeys.contains(fallback)) {
             options.compute(fallback, (key, value) -> dynamicValues.get(key));
         }
-        for (Map.Entry<String, Boolean> entry : restored.entrySet()) {
+        for (Map.Entry<String, String> entry : restored.entrySet()) {
             String name = entry.getKey();
             boolean present = target.containsField(name);
             String prefix = CoreOptions.FIELDS_PREFIX + "." + name + ".";
@@ -896,34 +934,31 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             String function = aggregateFunctionKey(name);
             boolean inherited =
                     present
-                            && !targetOptions.sequenceField().contains(name)
                             && !options.containsKey(function)
                             && !dynamicOptionKeys.contains(function)
                             && !dynamicOptionKeys.contains(fallback)
                             && !Objects.equals(
                                     options.get(fallback), schema.options().get(fallback));
-            if (inherited) {
-                options.put(
-                        function,
-                        AggregateMergeFunction.getAggFuncName(
-                                name,
-                                targetOptions,
-                                schema.primaryKeys(),
-                                targetOptions.sequenceField()));
-            }
-            entry.setValue(inherited);
+            entry.setValue(
+                    inherited
+                            ? AggregateMergeFunction.getAggFuncName(
+                                    name,
+                                    targetOptions,
+                                    schema.primaryKeys(),
+                                    Collections.emptyList())
+                            : null);
         }
     }
 
     private static void trackChangedArrays(
-            RowType source, RowType target, Map<String, Boolean> restored) {
+            RowType source, RowType target, Map<String, String> restored) {
         for (DataField field : source.getFields()) {
             DataType type = field.type();
             if (type instanceof ArrayType
                     && ((ArrayType) type).getElementType() instanceof RowType
                     && (!target.containsField(field.name())
                             || target.getField(field.name()).id() != field.id())) {
-                restored.put(field.name(), false);
+                restored.put(field.name(), null);
             }
         }
     }
@@ -933,7 +968,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     }
 
     private Optional<TableSchema> tryTimeTravel(
-            Options options, Set<String> dynamicOptionKeys, Map<String, Boolean> restored) {
+            Options options, Set<String> dynamicOptionKeys, Map<String, String> restored) {
         Snapshot snapshot;
         try {
             snapshot =

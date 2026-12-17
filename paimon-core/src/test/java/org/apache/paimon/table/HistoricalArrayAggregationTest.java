@@ -145,6 +145,13 @@ class HistoricalArrayAggregationTest extends TableTestBase {
                     .set(CoreOptions.FIELDS_DEFAULT_AGG_FUNC, "first_value");
             explicitRuntime.coreOptions().toConfiguration().setString(aggregate, "last_value");
             assertThat(values(explicitRuntime)).containsExactly(20);
+
+            FileStoreTable ordered =
+                    historical.copy(Collections.singletonMap("sequence.field", "id"));
+            assertThat(values(ordered.copy(Collections.singletonMap(aggregate, null))))
+                    .containsExactly(20);
+            ordered.coreOptions().toConfiguration().remove(aggregate);
+            assertThat(values(ordered)).containsExactly(20);
         } else {
             assertThat(values(chained)).containsExactlyInAnyOrder(10, 20);
         }
@@ -211,11 +218,18 @@ class HistoricalArrayAggregationTest extends TableTestBase {
         write(
                 table,
                 GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(1, 10)}), null, 1));
+        write(
+                table,
+                GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(2, 20)}), null, 2));
         List<SchemaChange> changes = new ArrayList<>();
         changes.add(SchemaChange.dropColumn("items"));
         changes.add(SchemaChange.renameColumn("spare", "items"));
         if (sequence) {
             changes.add(SchemaChange.removeOption(function));
+            catalog.alterTable(identifier(), changes, false);
+            // Snapshot 3 has the replacement scalar but no sequence yet.
+            write(getTable(identifier()), GenericRow.of(1, 4, 1));
+            changes = new ArrayList<>();
             changes.add(SchemaChange.removeOption(rankFunction));
             changes.add(SchemaChange.setOption("sequence.field", "items,rank"));
             changes.add(SchemaChange.setOption("fields.default-aggregate-function", "first_value"));
@@ -227,13 +241,37 @@ class HistoricalArrayAggregationTest extends TableTestBase {
         write(current, GenericRow.of(1, 5, 1));
         write(current, GenericRow.of(1, 6, 1));
 
-        FileStoreTable old = current.copy(Collections.singletonMap("scan.snapshot-id", "1"));
+        Map<String, String> historical = Collections.singletonMap("scan.snapshot-id", "2");
+        FileStoreTable old = current.copy(historical);
         assertThat(old.options().get(function)).isEqualTo("collect");
         assertThat(old.options())
                 .containsEntry(rankFunction, "sum")
                 .doesNotContainKey("sequence.field");
-        assertThat(read(old).get(0).getArray(1).size()).isEqualTo(1);
-        Map<String, String> snapshot = Collections.singletonMap("scan.snapshot-id", "3");
+        assertThat(read(old).get(0).getArray(1).size()).isEqualTo(2);
+        if (sequence) {
+            Map<String, String> removal = Collections.singletonMap("sequence.field", null);
+            Map<String, String> together = new HashMap<>(historical);
+            together.putAll(removal);
+            Map<String, String> intermediate = Collections.singletonMap("scan.snapshot-id", "3");
+            FileStoreTable scalar = current.copy(intermediate);
+            for (FileStoreTable copy :
+                    Arrays.asList(
+                            old.copy(removal),
+                            current.copy(together),
+                            current.copy(removal).copy(historical),
+                            scalar.copy(together),
+                            scalar.copy(removal).copy(historical),
+                            current.copy(removal).copy(intermediate).copy(historical))) {
+                assertThat(read(copy).get(0).getInt(3)).isEqualTo(3);
+                assertThat(copy.options())
+                        .containsEntry(rankFunction, "sum")
+                        .doesNotContainKey("sequence.field");
+                assertThat(copy.copyWithLatestSchema().options())
+                        .doesNotContainKeys("sequence.field", rankFunction, function);
+            }
+        }
+        Map<String, String> snapshot =
+                Collections.singletonMap("scan.snapshot-id", sequence ? "5" : "4");
         for (FileStoreTable back :
                 Arrays.asList(
                         old.copy(snapshot),
@@ -318,12 +356,12 @@ class HistoricalArrayAggregationTest extends TableTestBase {
         assertThat(read(overridden).get(0).getArray(1).getRow(0, 1).getInt(0)).isEqualTo(6);
     }
 
-    @Test
-    void testSequenceOverrideOnInheritedFunction() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSequenceOverrideOnInheritedFunction(boolean persistedSequence) throws Exception {
         String defaultFunction = "fields.default-aggregate-function";
         RowType element = DataTypes.ROW(DataTypes.FIELD(0, "k", DataTypes.INT()));
-        catalog.createTable(
-                identifier(),
+        Schema.Builder schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
                         .column("items", DataTypes.INT())
@@ -332,28 +370,58 @@ class HistoricalArrayAggregationTest extends TableTestBase {
                         .option("bucket", "1")
                         .option("write-only", "true")
                         .option("merge-engine", "aggregation")
-                        .option(defaultFunction, "first_value")
-                        .build(),
-                false);
+                        .option(defaultFunction, "first_value");
+        if (persistedSequence) {
+            schema.option("sequence.field", "items");
+        }
+        catalog.createTable(identifier(), schema.build(), false);
         FileStoreTable original = getTable(identifier());
         write(original, GenericRow.of(1, 1, null));
         write(original, GenericRow.of(1, 2, null));
-        catalog.alterTable(
-                identifier(),
-                Arrays.asList(
-                        SchemaChange.dropColumn("items"),
-                        SchemaChange.renameColumn("spare", "items"),
-                        SchemaChange.setOption(defaultFunction, "last_value")),
-                false);
+        Map<String, String> removal = Collections.singletonMap("sequence.field", null);
+        assertThat(read(original.copy(removal)).get(0).getInt(1)).isEqualTo(1);
+        List<SchemaChange> changes = new ArrayList<>();
+        if (persistedSequence) {
+            changes.add(SchemaChange.removeOption("sequence.field"));
+        }
+        changes.add(SchemaChange.dropColumn("items"));
+        changes.add(SchemaChange.renameColumn("spare", "items"));
+        changes.add(SchemaChange.setOption(defaultFunction, "last_value"));
+        if (persistedSequence) {
+            changes.add(SchemaChange.setOption("fields.items.aggregate-function", "first_value"));
+        }
+        catalog.alterTable(identifier(), changes, false);
         FileStoreTable current = getTable(identifier());
         Map<String, String> snapshot = Collections.singletonMap("scan.snapshot-id", "2");
+        FileStoreTable historical = current.copy(snapshot);
+        if (persistedSequence) {
+            assertThat(historical.options()).doesNotContainKey("fields.items.aggregate-function");
+            assertThat(read(historical).get(0).getInt(1)).isEqualTo(2);
+            FileStoreTable runtime = current.copy(snapshot);
+            runtime.coreOptions().toConfiguration().remove(CoreOptions.SEQUENCE_FIELD);
+            ReadBuilder builder = runtime.newReadBuilder();
+            List<Integer> items = new ArrayList<>();
+            builder.newRead()
+                    .createReader(builder.newScan().plan())
+                    .forEachRemaining(row -> items.add(row.getInt(1)));
+            assertThat(items).containsExactly(1);
+        }
+        Map<String, String> withoutSequence = new HashMap<>(snapshot);
+        withoutSequence.putAll(removal);
+        for (FileStoreTable table :
+                Arrays.asList(
+                        current.copy(withoutSequence),
+                        historical.copy(removal),
+                        current.copy(removal).copy(snapshot))) {
+            assertThat(read(table).get(0).getInt(1)).isEqualTo(1);
+        }
         Map<String, String> sequence = Collections.singletonMap("sequence.field", "items");
         Map<String, String> together = new HashMap<>(snapshot);
         together.putAll(sequence);
         for (FileStoreTable table :
                 Arrays.asList(current.copy(together), current.copy(snapshot).copy(sequence))) {
             assertThat(read(table).get(0).getInt(1)).isEqualTo(2);
-            FileStoreTable reset = table.copy(Collections.singletonMap("sequence.field", null));
+            FileStoreTable reset = table.copy(removal);
             assertThat(read(reset).get(0).getInt(1)).isEqualTo(1);
         }
     }
