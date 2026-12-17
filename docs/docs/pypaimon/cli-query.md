@@ -78,6 +78,10 @@ The `--where` option supports SQL-like filter expressions:
 | `BETWEEN ... AND ...` | `age BETWEEN 20 AND 30` |
 | `LIKE` | `name LIKE 'A%'` |
 
+An unquoted `NULL` is case-insensitive and represents a null value. Use `name IS NULL` to find
+missing names and `name = 'NULL'` to match the text `NULL`. The filter `name IN ('Alice', NULL)`
+matches only Alice, and `name NOT IN ('Alice', NULL)` matches no rows.
+
 Multiple conditions can be combined with `AND` and `OR` (AND has higher precedence). Parentheses are supported for grouping:
 
 ```shell
