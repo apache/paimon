@@ -84,12 +84,18 @@ public class PaimonInternalRowObjectInspector extends StructObjectInspector {
 
     @Override
     public Object getStructFieldData(Object o, StructField structField) {
+        if (o == null) {
+            return null;
+        }
         InternalRow internalRow = (InternalRow) o;
         return ((PaimonStructField) structField).fieldGetter.getFieldOrNull(internalRow);
     }
 
     @Override
     public List<Object> getStructFieldsDataAsList(Object o) {
+        if (o == null) {
+            return null;
+        }
         InternalRow internalRow = (InternalRow) o;
         return structFields.stream()
                 .map(f -> f.fieldGetter.getFieldOrNull(internalRow))
