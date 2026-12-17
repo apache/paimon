@@ -29,10 +29,13 @@ import org.apache.spark.sql.connector.catalog.StagingTableCatalog;
 import org.apache.spark.sql.connector.catalog.SupportsNamespaces;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.catalog.TableCatalogCapability;
+import org.apache.spark.sql.connector.expressions.Transform;
+import org.apache.spark.sql.types.StructType;
 
 import javax.annotation.Nullable;
 
 import java.util.Collections;
+import java.util.Map;
 import java.util.Set;
 
 import static org.apache.paimon.catalog.Catalog.SYSTEM_DATABASE_NAME;
@@ -56,6 +59,12 @@ public abstract class SparkBaseCatalog
     public Set<TableCatalogCapability> capabilities() {
         return Collections.singleton(SUPPORT_COLUMN_DEFAULT_VALUE);
     }
+
+    public void validateTargetSchemaForDropAndCreate(
+            Identifier ident,
+            StructType schema,
+            Transform[] partitions,
+            Map<String, String> properties) {}
 
     @Override
     public Procedure loadProcedure(Identifier identifier) throws NoSuchProcedureException {

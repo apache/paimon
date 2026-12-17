@@ -715,6 +715,61 @@ public class FileSystemCatalogTest extends CatalogTestBase {
         table = (FileStoreTable) catalog.getTable(identifier);
         assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
         assertThat(readIds(table)).containsExactly(7);
+
+        Schema formatTableTarget =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("type", "format-table")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, formatTableTarget, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("does not support format table");
+
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        assertThat(readIds(table)).containsExactly(7);
+
+        Schema objectTableTarget =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("type", "object-table")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, objectTableTarget, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("does not support object table");
+
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        assertThat(readIds(table)).containsExactly(7);
+
+        for (String unsupportedType : Arrays.asList("lance-table", "iceberg-table")) {
+            Schema unsupportedTypeTarget =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .option("type", unsupportedType)
+                            .build();
+            assertThatThrownBy(() -> catalog.replaceTable(identifier, unsupportedTypeTarget, false))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining(unsupportedType);
+
+            table = (FileStoreTable) catalog.getTable(identifier);
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+            assertThat(readIds(table)).containsExactly(7);
+        }
+
+        Schema invalidMaterializedTarget =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("type", "materialized-table")
+                        .option("changelog-producer", "input")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, invalidMaterializedTarget, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("changelog-producer");
+
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshotId);
+        assertThat(readIds(table)).containsExactly(7);
     }
 
     private List<Integer> readIds(FileStoreTable table) throws Exception {

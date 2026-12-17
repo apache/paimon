@@ -19,7 +19,6 @@
 package org.apache.paimon.spark;
 
 import org.apache.paimon.CoreOptions;
-import org.apache.paimon.TableType;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
@@ -29,11 +28,8 @@ import org.apache.paimon.function.Function;
 import org.apache.paimon.function.FunctionDefinition;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.rest.RESTCatalog;
-import org.apache.paimon.schema.ColumnDirectiveUtils;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
-import org.apache.paimon.schema.SchemaValidation;
-import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.spark.catalog.FormatTableCatalog;
 import org.apache.paimon.spark.catalog.SparkBaseCatalog;
 import org.apache.paimon.spark.catalog.SupportV1Function;
@@ -594,22 +590,26 @@ public class SparkCatalog extends SparkBaseCatalog
         }
     }
 
+    @Override
     public void validateTargetSchemaForDropAndCreate(
-            StructType schema, Transform[] partitions, Map<String, String> properties) {
-        validateTargetSchemaForDropAndCreate(toInitialSchema(schema, partitions, properties));
+            Identifier ident,
+            StructType schema,
+            Transform[] partitions,
+            Map<String, String> properties) {
+        validateTargetSchemaForDropAndCreate(
+                toIdentifier(ident, catalogName), toInitialSchema(schema, partitions, properties));
     }
 
-    private void validateTargetSchemaForDropAndCreate(Schema targetSchema) {
-        if (Options.fromMap(targetSchema.options()).get(CoreOptions.TYPE) == TableType.TABLE) {
-            SchemaValidation.validateCreateTableSchema(
-                    TableSchema.create(0, ColumnDirectiveUtils.applyDirectives(targetSchema)));
-        }
+    private void validateTargetSchemaForDropAndCreate(
+            org.apache.paimon.catalog.Identifier tableIdent, Schema targetSchema) {
+        org.apache.paimon.catalog.CatalogUtils.validateCreateTableTarget(
+                catalog, tableIdent, targetSchema);
     }
 
     private StagedTable stageReplaceByDropAndCreate(
             Identifier ident, org.apache.paimon.catalog.Identifier tableIdent, Schema targetSchema)
             throws NoSuchTableException, NoSuchNamespaceException {
-        validateTargetSchemaForDropAndCreate(targetSchema);
+        validateTargetSchemaForDropAndCreate(tableIdent, targetSchema);
         try {
             catalog.dropTable(tableIdent, false);
         } catch (Catalog.TableNotExistException e) {

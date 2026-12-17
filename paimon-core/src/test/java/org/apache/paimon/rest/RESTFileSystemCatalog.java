@@ -52,6 +52,9 @@ public class RESTFileSystemCatalog extends FileSystemCatalog {
     }
 
     @Override
+    protected void validateCreateFormatTable(Identifier identifier, Schema schema) {}
+
+    @Override
     public void createFormatTable(Identifier identifier, Schema schema) {
         try {
             runWithLock(

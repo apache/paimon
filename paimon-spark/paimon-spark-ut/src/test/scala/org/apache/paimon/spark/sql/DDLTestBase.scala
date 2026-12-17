@@ -457,6 +457,63 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
         checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
         Assertions.assertEquals(oldSnapshotId, loadTable("t").snapshotManager().latestSnapshotId())
 
+        def assertOriginalTableIntact(): Unit = {
+          Assertions.assertTrue(spark.catalog.tableExists("t"))
+          checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
+          Assertions.assertEquals(
+            oldSnapshotId,
+            loadTable("t").snapshotManager().latestSnapshotId())
+        }
+
+        val formatTableError = intercept[UnsupportedOperationException] {
+          sql("REPLACE TABLE t (id INT) TBLPROPERTIES ('type' = 'format-table')")
+        }
+        Assertions.assertTrue(formatTableError.getMessage.contains("does not support format table"))
+        assertOriginalTableIntact()
+
+        val parquetProviderError = intercept[UnsupportedOperationException] {
+          sql("REPLACE TABLE t (id INT) USING parquet")
+        }
+        Assertions.assertTrue(
+          parquetProviderError.getMessage.contains("does not support format table"))
+        assertOriginalTableIntact()
+
+        val objectTableError = intercept[UnsupportedOperationException] {
+          sql("REPLACE TABLE t (id INT) TBLPROPERTIES ('type' = 'object-table')")
+        }
+        Assertions.assertTrue(objectTableError.getMessage.contains("does not support object table"))
+        assertOriginalTableIntact()
+
+        val lanceTableError = intercept[UnsupportedOperationException] {
+          sql("REPLACE TABLE t (id INT) TBLPROPERTIES ('type' = 'lance-table')")
+        }
+        Assertions.assertTrue(lanceTableError.getMessage.contains("lance-table"))
+        assertOriginalTableIntact()
+
+        val materializedError = intercept[UnsupportedOperationException] {
+          sql(
+            "REPLACE TABLE t (id INT) TBLPROPERTIES ('type' = 'materialized-table', 'changelog-producer' = 'input')")
+        }
+        Assertions.assertTrue(materializedError.getMessage.contains("changelog-producer"))
+        assertOriginalTableIntact()
+
+        // Also cover direct stageReplace fallback (used when catalog.replaceTable throws
+        // UnsupportedOperationException).
+        val stagingCatalog = spark.sessionState.catalogManager
+          .catalog("paimon")
+          .asInstanceOf[org.apache.spark.sql.connector.catalog.StagingTableCatalog]
+        val stageFormatError = intercept[UnsupportedOperationException] {
+          stagingCatalog.stageReplace(
+            org.apache.spark.sql.connector.catalog.Identifier.of(Array("test"), "t"),
+            new org.apache.spark.sql.types.StructType()
+              .add("id", org.apache.spark.sql.types.IntegerType),
+            Array.empty[org.apache.spark.sql.connector.expressions.Transform],
+            java.util.Collections.singletonMap("type", "format-table")
+          )
+        }
+        Assertions.assertTrue(stageFormatError.getMessage.contains("does not support format table"))
+        assertOriginalTableIntact()
+
         withTable("non_existent_t") {
           val missingError = intercept[AnalysisException] {
             sql("""

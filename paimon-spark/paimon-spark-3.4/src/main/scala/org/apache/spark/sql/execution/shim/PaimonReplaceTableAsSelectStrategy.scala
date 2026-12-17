@@ -96,13 +96,12 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession)
           )) :: Nil
       } else {
         checkNonAtomicSelfReference(catalog, ident, analyzedQuery.get)
-        catalog match {
-          case sparkCatalog: SparkCatalog if orCreate || sparkCatalog.tableExists(ident) =>
-            sparkCatalog.validateTargetSchemaForDropAndCreate(
-              analyzedQuery.get.schema,
-              parts.toArray,
-              CatalogV2Util.convertTableProperties(qualifiedSpec).asJava)
-          case _ =>
+        if (catalog.tableExists(ident)) {
+          catalog.validateTargetSchemaForDropAndCreate(
+            ident,
+            analyzedQuery.get.schema,
+            parts.toArray,
+            CatalogV2Util.convertTableProperties(qualifiedSpec).asJava)
         }
         PaimonTableAsSelectWriteExec.prepare(
           ReplaceTableAsSelectExec(
@@ -156,13 +155,12 @@ case class PaimonReplaceTableStrategy(spark: SparkSession)
           qualifiedSpec,
           orCreate = orCreate) :: Nil
       } else {
-        catalog match {
-          case sparkCatalog: SparkCatalog if orCreate || sparkCatalog.tableExists(ident) =>
-            sparkCatalog.validateTargetSchemaForDropAndCreate(
-              replace.tableSchema,
-              parts.toArray,
-              CatalogV2Util.convertTableProperties(qualifiedSpec).asJava)
-          case _ =>
+        if (catalog.tableExists(ident)) {
+          catalog.validateTargetSchemaForDropAndCreate(
+            ident,
+            replace.tableSchema,
+            parts.toArray,
+            CatalogV2Util.convertTableProperties(qualifiedSpec).asJava)
         }
         SparkShimLoader.shim.createReplaceTableExec(
           catalog,
