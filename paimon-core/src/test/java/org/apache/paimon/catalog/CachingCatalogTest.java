@@ -24,8 +24,12 @@ import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.cache.CachingFileIO;
 import org.apache.paimon.fs.cache.LocalMemoryCacheManager;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestSidecar;
 import org.apache.paimon.options.MemorySize;
@@ -33,6 +37,8 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.partition.PartitionStatistics;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.rest.exceptions.BadRequestException;
 import org.apache.paimon.rest.exceptions.RESTException;
 import org.apache.paimon.schema.Schema;
@@ -43,6 +49,8 @@ import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.TableRead;
@@ -69,18 +77,29 @@ import org.mockito.Mockito;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.io.UncheckedIOException;
+import java.net.SocketTimeoutException;
+import java.nio.channels.AsynchronousCloseException;
+import java.nio.channels.ClosedByInterruptException;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.InterruptedByTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.singletonList;
@@ -97,6 +116,7 @@ import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SMALL_FILE
 import static org.apache.paimon.options.CatalogOptions.CACHE_MANIFEST_SOFT_VALUES;
 import static org.apache.paimon.options.CatalogOptions.CACHE_PARTITION_MAX_NUM;
 import static org.apache.paimon.options.CatalogOptions.CACHE_SNAPSHOT_MAX_NUM_PER_TABLE;
+import static org.apache.paimon.utils.CommonTestUtils.waitUtil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doNothing;
@@ -876,6 +896,553 @@ class CachingCatalogTest extends CatalogTestBase {
                 assertThat(caching.fileFormatMetadataCache.retainedBytes()).isEqualTo(bytes);
             }
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void testCancelledSharedParquetMetadataLoadDoesNotAffectOtherReaders(
+            boolean ignoreCorrupt, boolean plainIOExceptionWithInterrupt) throws Exception {
+        AtomicReference<Path> targetPath = new AtomicReference<>();
+        AtomicBoolean interceptFirstOpen = new AtomicBoolean(false);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        if (path.equals(targetPath.get())
+                                && interceptFirstOpen.compareAndSet(true, false)) {
+                            started.countDown();
+                            try {
+                                assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                if (plainIOExceptionWithInterrupt) {
+                                    throw new IOException("Aborted stream");
+                                }
+                                throw new InterruptedIOException("Cancelled Parquet read");
+                            }
+                        }
+                        return super.newInputStream(path);
+                    }
+                };
+        FileStoreTable table = createPrimaryKeyParquetTable(io, ignoreCorrupt);
+        DataSplit split = (DataSplit) table.newScan().plan().splits().get(0);
+        DataFileMeta latest =
+                split.dataFiles().stream().filter(f -> f.rowCount() == 2).findFirst().get();
+        Path path = new Path(split.bucketPath(), latest.fileName());
+        targetPath.set(path);
+        interceptFirstOpen.set(true);
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            AtomicReference<Thread> ownerThread = new AtomicReference<>();
+            Future<List<GenericRow>> owner =
+                    pool.submit(
+                            () -> {
+                                ownerThread.set(Thread.currentThread());
+                                return readKeyValueRows(table, split);
+                            });
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+            Future<List<GenericRow>> waiter = pool.submit(() -> readKeyValueRows(table, split));
+            waitUtil(
+                    () -> table.fileFormatMetadataCache().waitingReaders(path) == 1,
+                    Duration.ofSeconds(10),
+                    Duration.ofMillis(5));
+            ownerThread.get().interrupt();
+            assertThatThrownBy(() -> owner.get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(
+                            plainIOExceptionWithInterrupt
+                                    ? IOException.class
+                                    : InterruptedIOException.class);
+            assertThat(waiter.get(10, TimeUnit.SECONDS))
+                    .containsExactlyInAnyOrder(GenericRow.of(1, 2), GenericRow.of(2, 2));
+            assertThat(readKeyValueRows(table, split))
+                    .containsExactlyInAnyOrder(GenericRow.of(1, 2), GenericRow.of(2, 2));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSharedMetadataTimeoutDoesNotReturnStaleRows(boolean ignoreCorrupt) throws Exception {
+        AtomicReference<Path> targetPath = new AtomicReference<>();
+        AtomicBoolean interceptFirstOpen = new AtomicBoolean(false);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        if (path.equals(targetPath.get())
+                                && interceptFirstOpen.compareAndSet(true, false)) {
+                            started.countDown();
+                            try {
+                                assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+                            } catch (InterruptedException e) {
+                                throw new InterruptedIOException();
+                            }
+                            throw new SocketTimeoutException("Simulated timeout");
+                        }
+                        return super.newInputStream(path);
+                    }
+                };
+        FileStoreTable table = createPrimaryKeyParquetTable(io, ignoreCorrupt);
+        DataSplit split = (DataSplit) table.newScan().plan().splits().get(0);
+        DataFileMeta latest =
+                split.dataFiles().stream().filter(f -> f.rowCount() == 2).findFirst().get();
+        Path path = new Path(split.bucketPath(), latest.fileName());
+        targetPath.set(path);
+        interceptFirstOpen.set(true);
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<List<GenericRow>> owner = pool.submit(() -> readKeyValueRows(table, split));
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+            Future<List<GenericRow>> waiter = pool.submit(() -> readKeyValueRows(table, split));
+            waitUtil(
+                    () -> table.fileFormatMetadataCache().waitingReaders(path) == 1,
+                    Duration.ofSeconds(10),
+                    Duration.ofMillis(5));
+            release.countDown();
+            assertThatThrownBy(() -> owner.get(10, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(SocketTimeoutException.class);
+            assertThatThrownBy(() -> waiter.get(10, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(SocketTimeoutException.class);
+            assertThat(readKeyValueRows(table, split))
+                    .containsExactlyInAnyOrder(GenericRow.of(1, 2), GenericRow.of(2, 2));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testInterruptedMetadataWaiterFailsEvenWhenIgnoringCorruptFiles(boolean ignoreCorrupt)
+            throws Exception {
+        AtomicReference<Path> targetPath = new AtomicReference<>();
+        AtomicBoolean interceptFirstOpen = new AtomicBoolean(false);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        if (path.equals(targetPath.get())
+                                && interceptFirstOpen.compareAndSet(true, false)) {
+                            started.countDown();
+                            try {
+                                assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+                            } catch (InterruptedException e) {
+                                throw new InterruptedIOException();
+                            }
+                        }
+                        return super.newInputStream(path);
+                    }
+                };
+        FileStoreTable table = createPrimaryKeyParquetTable(io, ignoreCorrupt);
+        DataSplit split = (DataSplit) table.newScan().plan().splits().get(0);
+        DataFileMeta latest =
+                split.dataFiles().stream().filter(f -> f.rowCount() == 2).findFirst().get();
+        Path path = new Path(split.bucketPath(), latest.fileName());
+        targetPath.set(path);
+        interceptFirstOpen.set(true);
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<List<GenericRow>> owner = pool.submit(() -> readKeyValueRows(table, split));
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+            AtomicReference<Thread> waiterThread = new AtomicReference<>();
+            AtomicBoolean interruptedAfterFailure = new AtomicBoolean(false);
+            Future<List<GenericRow>> waiter =
+                    pool.submit(
+                            () -> {
+                                waiterThread.set(Thread.currentThread());
+                                try {
+                                    return readKeyValueRows(table, split);
+                                } catch (IOException e) {
+                                    interruptedAfterFailure.set(
+                                            Thread.currentThread().isInterrupted());
+                                    throw e;
+                                }
+                            });
+            waitUtil(
+                    () -> table.fileFormatMetadataCache().waitingReaders(path) == 1,
+                    Duration.ofSeconds(10),
+                    Duration.ofMillis(5));
+            waiterThread.get().interrupt();
+            assertThatThrownBy(() -> waiter.get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(InterruptedIOException.class);
+            assertThat(interruptedAfterFailure).isTrue();
+            release.countDown();
+            assertThat(owner.get(10, TimeUnit.SECONDS))
+                    .containsExactlyInAnyOrder(GenericRow.of(1, 2), GenericRow.of(2, 2));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testInterruptedByTimeoutDoesNotReturnStaleRows(boolean warmCache) throws Exception {
+        AtomicReference<Path> targetPath = new AtomicReference<>();
+        AtomicBoolean failNextOpen = new AtomicBoolean(false);
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        if (path.equals(targetPath.get())
+                                && failNextOpen.compareAndSet(true, false)) {
+                            throw new InterruptedByTimeoutException();
+                        }
+                        return super.newInputStream(path);
+                    }
+                };
+        FileStoreTable table = createPrimaryKeyParquetTable(io, true);
+        DataSplit split = (DataSplit) table.newScan().plan().splits().get(0);
+        DataFileMeta latest =
+                split.dataFiles().stream().filter(f -> f.rowCount() == 2).findFirst().get();
+        Path path = new Path(split.bucketPath(), latest.fileName());
+        if (warmCache) {
+            assertThat(readKeyValueRows(table, split))
+                    .containsExactlyInAnyOrder(GenericRow.of(1, 2), GenericRow.of(2, 2));
+            assertThat(table.fileFormatMetadataCache().retainedBytes()).isPositive();
+        }
+        targetPath.set(path);
+        failNextOpen.set(true);
+        if (warmCache) {
+            assertThatThrownBy(() -> readKeyValueRows(table, split))
+                    .hasRootCauseInstanceOf(InterruptedByTimeoutException.class);
+        } else {
+            assertThatThrownBy(() -> readKeyValueRows(table, split))
+                    .isInstanceOf(InterruptedByTimeoutException.class);
+        }
+        assertThat(readKeyValueRows(table, split))
+                .containsExactlyInAnyOrder(GenericRow.of(1, 2), GenericRow.of(2, 2));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "false,wrapped-timeout",
+        "true,wrapped-timeout",
+        "false,cancellation",
+        "true,cancellation"
+    })
+    void testWrappedTimeoutDoesNotLeakOpenedStreamsInPrimaryKeyTable(
+            boolean ignoreCorrupt, String failureType) throws Exception {
+        RuntimeException failure =
+                "wrapped-timeout".equals(failureType)
+                        ? new UncheckedIOException(new SocketTimeoutException("wrapped timeout"))
+                        : new CancellationException("cancelled");
+        AtomicInteger parquetOpens = new AtomicInteger();
+        AtomicReference<RuntimeException> injected = new AtomicReference<>();
+        AtomicInteger openStreams = new AtomicInteger();
+        AtomicInteger closedStreams = new AtomicInteger();
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        if (path.getName().endsWith(".parquet")
+                                && injected.get() != null
+                                && parquetOpens.incrementAndGet() == 2) {
+                            throw injected.getAndSet(null);
+                        }
+                        SeekableInputStream delegate = super.newInputStream(path);
+                        if (path.getName().endsWith(".parquet")) {
+                            openStreams.incrementAndGet();
+                            return new SeekableInputStreamWrapper(delegate) {
+                                private final AtomicBoolean closed = new AtomicBoolean(false);
+
+                                @Override
+                                public void close() throws IOException {
+                                    if (closed.compareAndSet(false, true)) {
+                                        closedStreams.incrementAndGet();
+                                    }
+                                    super.close();
+                                }
+                            };
+                        }
+                        return delegate;
+                    }
+                };
+        FileStoreTable table = createPrimaryKeyParquetTable(io, ignoreCorrupt);
+        DataSplit split = (DataSplit) table.newScan().plan().splits().get(0);
+        injected.set(failure);
+        assertThatThrownBy(() -> readKeyValueRows(table, split)).isSameAs(failure);
+        assertThat(openStreams.get()).isPositive();
+        assertThat(closedStreams.get()).isEqualTo(openStreams.get());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "false,socket-timeout",
+        "true,socket-timeout",
+        "false,wrapped-timeout",
+        "true,wrapped-timeout"
+    })
+    void testTimeoutDoesNotLeakOpenedStreamsInDataEvolutionTable(
+            boolean ignoreCorrupt, String failureType) throws Exception {
+        Throwable failure =
+                "socket-timeout".equals(failureType)
+                        ? new SocketTimeoutException("timed out")
+                        : new UncheckedIOException(new SocketTimeoutException("wrapped timeout"));
+        AtomicInteger parquetOpens = new AtomicInteger();
+        AtomicReference<Throwable> injected = new AtomicReference<>();
+        AtomicInteger openStreams = new AtomicInteger();
+        AtomicInteger closedStreams = new AtomicInteger();
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        if (path.getName().endsWith(".parquet")
+                                && injected.get() != null
+                                && parquetOpens.incrementAndGet() == 2) {
+                            Throwable toThrow = injected.getAndSet(null);
+                            if (toThrow instanceof IOException) {
+                                throw (IOException) toThrow;
+                            }
+                            throw (RuntimeException) toThrow;
+                        }
+                        SeekableInputStream delegate = super.newInputStream(path);
+                        if (path.getName().endsWith(".parquet")) {
+                            openStreams.incrementAndGet();
+                            return new SeekableInputStreamWrapper(delegate) {
+                                private final AtomicBoolean closed = new AtomicBoolean(false);
+
+                                @Override
+                                public void close() throws IOException {
+                                    if (closed.compareAndSet(false, true)) {
+                                        closedStreams.incrementAndGet();
+                                    }
+                                    super.close();
+                                }
+                            };
+                        }
+                        return delegate;
+                    }
+                };
+        FileStoreTable readTable = createDataEvolutionParquetTable(io, ignoreCorrupt);
+        DataSplit split = (DataSplit) readTable.newScan().plan().splits().get(0);
+        assertThat(split.dataFiles()).hasSize(2);
+        injected.set(failure);
+        assertThatThrownBy(
+                        () ->
+                                readTable
+                                        .newReadBuilder()
+                                        .newRead()
+                                        .createReader(split)
+                                        .forEachRemaining(row -> {}))
+                .isSameAs(failure);
+        assertThat(openStreams.get()).isPositive();
+        assertThat(closedStreams.get()).isEqualTo(openStreams.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"closed-by-interrupt", "async-close", "closed-channel"})
+    void testClosedChannelSharedMetadataLoadDoesNotAffectOtherReaders(String failureType)
+            throws Exception {
+        IOException failure =
+                "closed-by-interrupt".equals(failureType)
+                        ? new ClosedByInterruptException()
+                        : "async-close".equals(failureType)
+                                ? new AsynchronousCloseException()
+                                : new ClosedChannelException();
+        AtomicReference<Path> targetPath = new AtomicReference<>();
+        AtomicBoolean interceptFirstOpen = new AtomicBoolean(false);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        if (path.equals(targetPath.get())
+                                && interceptFirstOpen.compareAndSet(true, false)) {
+                            started.countDown();
+                            try {
+                                assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+                            } catch (InterruptedException e) {
+                                throw new InterruptedIOException();
+                            }
+                            throw failure;
+                        }
+                        return super.newInputStream(path);
+                    }
+                };
+        FileStoreTable table = createPrimaryKeyParquetTable(io, true);
+        DataSplit split = (DataSplit) table.newScan().plan().splits().get(0);
+        DataFileMeta latest =
+                split.dataFiles().stream().filter(f -> f.rowCount() == 2).findFirst().get();
+        Path path = new Path(split.bucketPath(), latest.fileName());
+        targetPath.set(path);
+        interceptFirstOpen.set(true);
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<List<GenericRow>> owner = pool.submit(() -> readKeyValueRows(table, split));
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+            Future<List<GenericRow>> waiter = pool.submit(() -> readKeyValueRows(table, split));
+            waitUtil(
+                    () -> table.fileFormatMetadataCache().waitingReaders(path) == 1,
+                    Duration.ofSeconds(10),
+                    Duration.ofMillis(5));
+            release.countDown();
+            assertThatThrownBy(() -> owner.get(10, TimeUnit.SECONDS)).hasCause(failure);
+            assertThat(waiter.get(10, TimeUnit.SECONDS))
+                    .containsExactlyInAnyOrder(GenericRow.of(1, 2), GenericRow.of(2, 2));
+            assertThat(readKeyValueRows(table, split))
+                    .containsExactlyInAnyOrder(GenericRow.of(1, 2), GenericRow.of(2, 2));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cancellation", "interrupted-io", "async-close"})
+    void testDataEvolutionStatsPruningPropagatesCancellation(String failureType) throws Exception {
+        Throwable failure =
+                "cancellation".equals(failureType)
+                        ? new CancellationException("cancelled")
+                        : "interrupted-io".equals(failureType)
+                                ? new InterruptedIOException("interrupted")
+                                : new AsynchronousCloseException();
+        AtomicReference<Throwable> injected = new AtomicReference<>();
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        if (path.getName().endsWith(".parquet")) {
+                            Throwable toThrow = injected.getAndSet(null);
+                            if (toThrow instanceof IOException) {
+                                throw (IOException) toThrow;
+                            }
+                            if (toThrow instanceof RuntimeException) {
+                                throw (RuntimeException) toThrow;
+                            }
+                        }
+                        return super.newInputStream(path);
+                    }
+                };
+        FileStoreTable readTable = createDataEvolutionParquetTable(io, true);
+        DataSplit split = (DataSplit) readTable.newScan().plan().splits().get(0);
+        assertThat(split.dataFiles()).hasSize(2);
+        Predicate filter = new PredicateBuilder(readTable.rowType()).equal(2, 200);
+
+        injected.set(failure);
+        assertThatThrownBy(
+                        () ->
+                                readTable
+                                        .newReadBuilder()
+                                        .withFilter(filter)
+                                        .newRead()
+                                        .createReader(split)
+                                        .forEachRemaining(row -> {}))
+                .isSameAs(failure);
+
+        List<GenericRow> recovered = new ArrayList<>();
+        readTable
+                .newReadBuilder()
+                .withFilter(filter)
+                .newRead()
+                .createReader(split)
+                .forEachRemaining(
+                        row ->
+                                recovered.add(
+                                        GenericRow.of(
+                                                row.getInt(0), row.getInt(1), row.getInt(2))));
+        assertThat(recovered).containsExactly(GenericRow.of(1, 10, 200));
+    }
+
+    private FileStoreTable createDataEvolutionParquetTable(FileIO io, boolean ignoreCorrupt)
+            throws Exception {
+        CachingCatalog caching =
+                new CachingCatalog(new FileSystemCatalog(io, new Path(warehouse)), new Options());
+        Identifier id = Identifier.create("db", "data_evolution_cache");
+        caching.createTable(
+                id,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .option("file.format", "parquet")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) caching.getTable(id);
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(1, 10, 100));
+            commit.commit(write.prepareCommit());
+        }
+        // Write a second column file updating only column "b" aligned to firstRowId=0.
+        RowType partialType = table.rowType().project(Collections.singletonList("b"));
+        try (BatchTableWrite write = builder.newWrite().withWriteType(partialType);
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(200));
+            List<CommitMessage> messages = write.prepareCommit();
+            for (CommitMessage message : messages) {
+                CommitMessageImpl impl = (CommitMessageImpl) message;
+                List<DataFileMeta> updated =
+                        impl.newFilesIncrement().newFiles().stream()
+                                .map(f -> f.assignFirstRowId(0L))
+                                .collect(Collectors.toList());
+                impl.newFilesIncrement().newFiles().clear();
+                impl.newFilesIncrement().newFiles().addAll(updated);
+            }
+            commit.commit(messages);
+        }
+        return table.copy(
+                singletonMap(
+                        CoreOptions.SCAN_IGNORE_CORRUPT_FILE.key(), String.valueOf(ignoreCorrupt)));
+    }
+
+    private FileStoreTable createPrimaryKeyParquetTable(FileIO io, boolean ignoreCorrupt)
+            throws Exception {
+        CachingCatalog caching =
+                new CachingCatalog(new FileSystemCatalog(io, new Path(warehouse)), new Options());
+        Identifier id = Identifier.create("db", "pk_parquet_cache");
+        caching.createTable(
+                id,
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("k")
+                        .option("bucket", "1")
+                        .option("file.format", "parquet")
+                        .option("write-only", "true")
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) caching.getTable(id);
+        for (int version = 1; version <= 2; version++) {
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite();
+                    BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(1, version));
+                if (version == 2) {
+                    write.write(GenericRow.of(2, version));
+                }
+                commit.commit(write.prepareCommit());
+            }
+        }
+        return table.copy(
+                singletonMap(
+                        CoreOptions.SCAN_IGNORE_CORRUPT_FILE.key(), String.valueOf(ignoreCorrupt)));
+    }
+
+    private static List<GenericRow> readKeyValueRows(Table table, DataSplit split)
+            throws IOException {
+        List<GenericRow> rows = new ArrayList<>();
+        table.newReadBuilder()
+                .newRead()
+                .createReader(split)
+                .forEachRemaining(row -> rows.add(GenericRow.of(row.getInt(0), row.getInt(1))));
+        return rows;
     }
 
     @ParameterizedTest

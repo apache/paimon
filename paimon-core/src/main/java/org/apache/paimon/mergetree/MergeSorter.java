@@ -43,6 +43,7 @@ import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.RecordReader.RecordIterator;
 import org.apache.paimon.reader.SizedReaderSupplier;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.FieldsComparator;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.KeyValueWithLevelNoReusingSerializer;
@@ -131,18 +132,19 @@ public class MergeSorter {
             MergeFunctionWrapper<T> mergeFunction)
             throws IOException {
         List<RecordReader<KeyValue>> readers = new ArrayList<>(lazyReaders.size());
-        for (ReaderSupplier<KeyValue> supplier : lazyReaders) {
-            try {
+        try {
+            for (ReaderSupplier<KeyValue> supplier : lazyReaders) {
                 readers.add(supplier.get());
-            } catch (IOException e) {
-                // if one of the readers creating failed, we need to close them all.
-                readers.forEach(IOUtils::closeQuietly);
-                throw e;
             }
-        }
 
-        return SortMergeReader.createSortMergeReader(
-                readers, keyComparator, userDefinedSeqComparator, mergeFunction, sortEngine);
+            return SortMergeReader.createSortMergeReader(
+                    readers, keyComparator, userDefinedSeqComparator, mergeFunction, sortEngine);
+        } catch (Throwable t) {
+            // If creating any reader or the sort-merge reader fails, close all opened readers.
+            readers.forEach(IOUtils::closeQuietly);
+            ExceptionUtils.rethrowIOException(t);
+            throw new AssertionError("Unreachable");
+        }
     }
 
     private <T> RecordReader<T> spillMergeSort(
