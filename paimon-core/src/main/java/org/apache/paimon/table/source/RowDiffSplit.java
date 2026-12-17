@@ -209,14 +209,18 @@ public final class RowDiffSplit extends IndexedSplit {
         rowRanges().forEach(keep::addRange);
         FileStoreTable comparison =
                 table.schema().id() == schemaId ? table : table.copyWithHistoricalSchema(schemaId);
-        RowType readType = SpecialFields.rowTypeWithRowId(comparison.rowType().project(projection));
+        RowType columns = comparison.rowType().project(projection);
+        RowType readType = SpecialFields.rowTypeWithRowId(columns);
         if (auth != null && comparison != table) {
             auth.validateReadableWithoutRename(table.rowType(), comparison.rowType());
-            // Keep the historical projection, but let the reader supply later rule columns.
+            // Rebind by name because the current schema may reorder or widen columns.
             for (String name : ReadTransform.requiredFields(readType, null, auth)) {
                 if (!comparison.rowType().containsField(name)
                         && table.rowType().containsField(name)) {
                     comparison = table;
+                    readType =
+                            SpecialFields.rowTypeWithRowId(
+                                    table.rowType().project(columns.getFieldNames()));
                     break;
                 }
             }

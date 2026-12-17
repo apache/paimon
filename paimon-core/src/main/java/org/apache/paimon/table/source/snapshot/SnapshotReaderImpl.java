@@ -890,12 +890,11 @@ public class SnapshotReaderImpl implements SnapshotReader {
                         retained = evolutionScan.dropIncrementalDiffStats(retained);
                         files.addAll(retained);
                         if (!fields.isEmpty() && retained.size() > 1) {
-                            // Use the same projection, filter and deletion-vector rules for the
-                            // final read as a scan without the extra comparison columns.
+                            // Select the output anchor from files present in the split.
                             Set<String> output =
                                     evolutionScan
                                             .pruneIncrementalDiffDependencies(
-                                                    group, Collections.emptySet())
+                                                    retained, Collections.emptySet())
                                             .stream()
                                             .map(ManifestEntry::fileName)
                                             .collect(Collectors.toSet());

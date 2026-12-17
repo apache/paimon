@@ -125,6 +125,10 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
 
     @Override
     protected Schema schemaDefault() {
+        return schemaDefault(true);
+    }
+
+    private Schema schemaDefault(boolean deletionVectors) {
         return Schema.newBuilder()
                 .column("f0", DataTypes.INT())
                 .column("f1", DataTypes.STRING())
@@ -133,7 +137,9 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .option(CoreOptions.BUCKET.key(), "-1")
                 .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
-                .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true")
+                .option(
+                        CoreOptions.DELETION_VECTORS_ENABLED.key(),
+                        Boolean.toString(deletionVectors))
                 .option(CoreOptions.WRITE_ONLY.key(), "true")
                 .option(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "1 b")
                 .build();
@@ -1318,6 +1324,63 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         assertThat(collect(diff(latest, "2,3").withProjection(new int[] {0}))).isEmpty();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testDiffRetainsOutputAnchorWithoutDeletionVectors(boolean blob) throws Exception {
+        catalog.createTable(identifier(), schemaDefault(false), false);
+        FileStoreTable table = getTableDefault();
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite writer =
+                        builder.newWrite().withWriteType(table.rowType().project(new int[] {0}));
+                BatchTableCommit commit = builder.newCommit()) {
+            writer.write(GenericRow.of(0));
+            writer.write(GenericRow.of(1));
+            commit.commit(writer.prepareCommit());
+        }
+        if (blob) {
+            update(table, new String[] {"f3"}, 0, GenericRow.of(new BlobData(new byte[] {1})));
+        } else {
+            update(
+                    table,
+                    new String[] {"f1"},
+                    0,
+                    GenericRow.of((Object) null),
+                    GenericRow.of(text("new")));
+        }
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of((Object) null),
+                GenericRow.of(text("new")));
+        if (!blob) {
+            table.schemaManager().commitChanges(SchemaChange.addColumn("extra", DataTypes.INT()));
+            table = table.copyWithLatestSchema();
+        }
+        ReadBuilder query =
+                diff(table, blob ? "2,3" : "1,3").withProjection(new int[] {blob ? 3 : 4});
+        assertThat(collect(query)).containsExactly(GenericRow.of((Object) null));
+    }
+
+    @Test
+    void testDiffQueryAuthWithWidenedColumn() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        update(table, new String[] {"f0"}, 0, GenericRow.of(2), GenericRow.of(1));
+        table.schemaManager()
+                .commitChanges(
+                        SchemaChange.updateColumnType("f0", DataTypes.BIGINT()),
+                        SchemaChange.addColumn(
+                                "tenant",
+                                DataTypes.STRING(),
+                                null,
+                                SchemaChange.Move.first("tenant")));
+        FileStoreTable latest = authorizedTable(table.copyWithLatestSchema(), "widened");
+        int output = latest.rowType().getFieldIndex("f1");
+        assertThat(collect(diff(latest, "1,2").withProjection(new int[] {output})))
+                .containsExactly(GenericRow.of(text("a")));
+    }
+
     @Test
     void testDiffQueryAuthDropStats() throws Exception {
         FileStoreTable table = create();
@@ -1407,7 +1470,14 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
         List<String> filters = null;
         Map<String, String> masks = null;
-        if (rule.equals("filter") || rule.equals("tenant")) {
+        if (rule.equals("widened")) {
+            filters =
+                    Arrays.asList(
+                            JsonSerdeUtil.toFlatJson(
+                                    builder.isNull(table.rowType().getFieldIndex("tenant"))),
+                            JsonSerdeUtil.toFlatJson(
+                                    builder.isNotNull(table.rowType().getFieldIndex("f0"))));
+        } else if (rule.equals("filter") || rule.equals("tenant")) {
             filters =
                     Collections.singletonList(
                             JsonSerdeUtil.toFlatJson(
