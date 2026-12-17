@@ -34,36 +34,35 @@ import java.util.Optional;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
- * A selected resource version with one replaceable current file and a non-negative number,
- * including zero. New versions are created using ResourceFileSpec and a separate alias.
+ * A selected resource version with a non-negative version number, an optional alias, and one
+ * current file.
+ *
+ * <p>Equality is based on the version number, alias, and resource metadata at the time the version
+ * was retrieved.
  *
  * @since 2.2.0
  */
 @Public
 public class ResourceVersion implements Resource {
     private static final long serialVersionUID = 1L;
-    private final Identifier identifier;
     private final int version;
     @Nullable private final String alias;
     private final Resource resource;
 
-    public ResourceVersion(
-            Identifier identifier, int version, @Nullable String alias, Resource resource) {
+    public ResourceVersion(int version, @Nullable String alias, Resource resource) {
         checkArgument(version >= 0, "Resource version must be non-negative.");
         checkArgument(resource != null, "Resource version requires an uploaded file.");
         checkArgument(
-                identifier.getFullName().equals(resource.fullName())
-                        && Objects.equals(identifier.getObjectName(), resource.name()),
-                "Resource version file must belong to the same resource.");
-        this.identifier = identifier;
+                resource.identifier() != null, "Resource version identifier must not be null.");
         this.version = version;
         this.alias = alias;
         this.resource = resource;
     }
 
     @JsonIgnore
+    @Override
     public Identifier identifier() {
-        return identifier;
+        return resource.identifier();
     }
 
     @JsonGetter("version")
@@ -77,20 +76,20 @@ public class ResourceVersion implements Resource {
 
     @JsonGetter("alias")
     @Nullable
-    public String aliasOrNull() {
+    private String aliasOrNull() {
         return alias;
     }
 
     @JsonGetter("name")
     @Override
     public String name() {
-        return identifier.getObjectName();
+        return resource.name();
     }
 
     @JsonGetter("fullName")
     @Override
     public String fullName() {
-        return identifier.getFullName();
+        return resource.fullName();
     }
 
     @Override
@@ -100,7 +99,7 @@ public class ResourceVersion implements Resource {
 
     @JsonGetter("comment")
     @Nullable
-    public String commentOrNull() {
+    private String commentOrNull() {
         return comment().orElse(null);
     }
 
@@ -128,7 +127,7 @@ public class ResourceVersion implements Resource {
     }
 
     @JsonGetter("resourceType")
-    public String resourceTypeValue() {
+    private String resourceTypeValue() {
         return resourceType().getValue();
     }
 
@@ -140,5 +139,24 @@ public class ResourceVersion implements Resource {
     @Override
     public SeekableInputStream newInputStream() throws IOException {
         return resource.newInputStream();
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null || getClass() != o.getClass()) {
+            return false;
+        }
+        ResourceVersion that = (ResourceVersion) o;
+        return version == that.version
+                && Objects.equals(alias, that.alias)
+                && Objects.equals(resource, that.resource);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(version, alias, resource);
     }
 }

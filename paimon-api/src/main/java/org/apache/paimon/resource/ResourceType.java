@@ -20,6 +20,8 @@ package org.apache.paimon.resource;
 
 import org.apache.paimon.annotation.Public;
 
+import static org.apache.paimon.utils.Preconditions.checkArgument;
+
 /**
  * Enumeration of resource types supported by Paimon.
  *
@@ -52,6 +54,7 @@ public enum ResourceType {
 
     /** Validates the name suffix required by this resource type. */
     public void validateName(String name) {
+        checkArgument(name != null, "Resource name must not be null.");
         if (this == JAR && !name.endsWith(".jar")) {
             throw new IllegalArgumentException(
                     "JAR resource name must end with '.jar', but got: " + name);

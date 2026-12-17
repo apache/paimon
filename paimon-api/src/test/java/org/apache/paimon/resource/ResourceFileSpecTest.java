@@ -38,10 +38,16 @@ class ResourceFileSpecTest {
                 }) {
             ResourceFileSpec copy =
                     JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(spec), ResourceFileSpec.class);
+            assertThat(copy).isEqualTo(spec);
+            assertThat(copy.hashCode()).isEqualTo(spec.hashCode());
             assertThat(copy.uri()).isEqualTo(spec.uri());
             assertThat(copy.size()).isEqualTo(spec.size());
             assertThat(copy.lastModifiedTime()).isEqualTo(spec.lastModifiedTime());
         }
+        ResourceFileSpec base = new ResourceFileSpec("/a", 10L, 20L);
+        assertThat(base).isNotEqualTo(new ResourceFileSpec("/b", 10L, 20L));
+        assertThat(base).isNotEqualTo(new ResourceFileSpec("/a", 11L, 20L));
+        assertThat(base).isNotEqualTo(new ResourceFileSpec("/a", 10L, 21L));
     }
 
     @Test

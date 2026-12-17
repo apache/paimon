@@ -33,14 +33,16 @@ import java.util.Optional;
  * A resource provides basic abstraction for external resources managed by Paimon, such as files,
  * archives, JARs, and Python scripts.
  *
- * <p>Replacing a file at the same URI does not invalidate content caches. Subsequent jobs must use
- * a new or cleared content cache. Fetching resource metadata again, or restarting a process while
- * reusing its disk cache directory, does not guarantee that cached bytes are refreshed.
+ * <p>Replacing a file at the same URI does not guarantee that cached content is refreshed. Use a
+ * new URI or invalidate the content cache when replacing a file.
  *
  * @since 2.2.0
  */
 @Public
 public interface Resource extends Serializable {
+
+    /** Identifier of this resource. */
+    Identifier identifier();
 
     /** A name to identify this resource. */
     String name();
@@ -70,32 +72,13 @@ public interface Resource extends Serializable {
     SeekableInputStream newInputStream() throws IOException;
 
     /**
-     * Creates a metadata-only Resource without a FileIO. The returned Resource cannot read its
-     * contents.
-     *
-     * @deprecated Resource version registration accepts {@link ResourceFileSpec} instead of a
-     *     Resource. Retrieve readable resources through a Catalog, or use {@link
-     *     #toResource(ResourceType, Identifier, String, String, long, long, FileIO)} with a FileIO.
-     *     This overload is retained for existing metadata-construction callers.
-     */
-    @Deprecated
-    static Resource toResource(
-            ResourceType resourceType,
-            Identifier identifier,
-            @Nullable String comment,
-            String uri,
-            long size,
-            long lastModifiedTime) {
-        return toResource(resourceType, identifier, comment, uri, size, lastModifiedTime, null);
-    }
-
-    /**
      * Creates a {@link Resource} instance based on the given {@link ResourceType}.
      *
      * @param resourceType the type of resource to create
      * @param identifier the identifier of the resource
      * @param comment optional comment describing the resource
-     * @param uri the URI pointing to the resource location
+     * @param uri the URI pointing to the resource location; URI strings must use standard
+     *     percent-encoding, and plain local file paths are also supported
      * @param size the size of the resource in bytes
      * @param lastModifiedTime the last modified time in milliseconds since epoch
      * @param fileIO the {@link FileIO} used to read the resource URI

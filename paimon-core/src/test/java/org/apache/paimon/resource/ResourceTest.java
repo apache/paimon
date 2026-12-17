@@ -20,12 +20,16 @@ package org.apache.paimon.resource;
 
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.fs.ByteArraySeekableStream;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.ResolvingFileIO;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.JsonSerdeUtil;
+
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -34,11 +38,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests for {@link Resource}. */
+/** Tests for {@link Resource} and {@link ResourceVersion}. */
 public class ResourceTest {
 
     @TempDir Path tempDir;
@@ -57,6 +62,7 @@ public class ResourceTest {
                     Resource.toResource(type, identifier, "weights", "/file", 10L, 20L, null);
             Resource same = new ResourceImpl(type, identifier, "weights", "/file", 10L, 20L, null);
             assertThat(resource.resourceType()).isEqualTo(type);
+            assertThat(resource.identifier()).isEqualTo(identifier);
             assertThat(resource.name()).isEqualTo(name);
             assertThat(resource.fullName()).isEqualTo(identifier.getFullName());
             assertThat(resource.comment()).contains("weights");
@@ -85,7 +91,7 @@ public class ResourceTest {
     }
 
     @Test
-    void testConstructionRejectsMissingTypeOrIdentifier() {
+    void testConstructionRejectsInvalidMetadata() {
         Identifier identifier = Identifier.create("demo", "weights.bin");
         assertThatThrownBy(() -> Resource.toResource(null, identifier, null, "/file", 1L, 1L, null))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -96,10 +102,44 @@ public class ResourceTest {
                                         ResourceType.FILE, null, null, "/file", 1L, 1L, null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Resource identifier must not be null.");
+        for (String uri : new String[] {null, "", " "}) {
+            assertThatThrownBy(
+                            () ->
+                                    Resource.toResource(
+                                            ResourceType.FILE, identifier, null, uri, 0L, 0L, null))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(
+                        () ->
+                                Resource.toResource(
+                                        ResourceType.FILE,
+                                        identifier,
+                                        null,
+                                        "/file",
+                                        -2L,
+                                        0L,
+                                        null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(
+                        () ->
+                                Resource.toResource(
+                                        ResourceType.FILE,
+                                        identifier,
+                                        null,
+                                        "/file",
+                                        0L,
+                                        -2L,
+                                        null))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
-    void testTypedConstructionRejectsWrongSuffixes() {
+    void testTypedConstructionRejectsNullAndWrongSuffixes() {
+        for (ResourceType type : ResourceType.values()) {
+            assertThatThrownBy(() -> type.validateName(null))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("Resource name must not be null.");
+        }
         for (ResourceType type : new ResourceType[] {ResourceType.JAR, ResourceType.PY}) {
             for (String name : new String[] {"library", "library.bin", "library." + type.name()}) {
                 Identifier identifier = Identifier.create("demo", name);
@@ -152,8 +192,10 @@ public class ResourceTest {
                             10L,
                             LocalFileIO.create());
 
-            ResourceVersion version =
-                    InstantiationUtil.clone(new ResourceVersion(id, number, alias, resource));
+            ResourceVersion original = new ResourceVersion(number, alias, resource);
+            ResourceVersion version = InstantiationUtil.clone(original);
+            assertThat(version).isEqualTo(original);
+            assertThat(version.hashCode()).isEqualTo(original.hashCode());
             assertThat(version.identifier()).isEqualTo(id);
             assertThat(version.version()).isEqualTo(number);
             assertThat(version.alias().orElse(null)).isEqualTo(alias);
@@ -176,12 +218,55 @@ public class ResourceTest {
         Identifier id = Identifier.create("demo", "weights.bin");
         Resource file =
                 Resource.toResource(ResourceType.FILE, id, null, "/weights.bin", 1L, 1L, null);
-        assertThatThrownBy(() -> new ResourceVersion(id, -1, null, file))
+        assertThatThrownBy(() -> new ResourceVersion(-1, null, file))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("non-negative");
-        assertThatThrownBy(() -> new ResourceVersion(id, 0, null, null))
+        assertThatThrownBy(() -> new ResourceVersion(0, null, null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("requires an uploaded file");
+    }
+
+    @Test
+    void testJsonSerializationExcludesFileIOAndInternalFields() {
+        Identifier id = Identifier.create("demo", "weights.bin");
+        Resource resource =
+                Resource.toResource(
+                        ResourceType.FILE,
+                        id,
+                        "weights",
+                        "file:///weights.bin",
+                        42L,
+                        10L,
+                        LocalFileIO.create());
+        JsonNode resourceNode =
+                JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(resource), JsonNode.class);
+        assertThat(resourceNode.get("name").textValue()).isEqualTo("weights.bin");
+        assertThat(resourceNode.get("fullName").textValue()).isEqualTo("demo.weights.bin");
+        assertThat(resourceNode.get("comment").textValue()).isEqualTo("weights");
+        assertThat(resourceNode.get("uri").textValue()).isEqualTo("file:///weights.bin");
+        assertThat(resourceNode.get("size").longValue()).isEqualTo(42L);
+        assertThat(resourceNode.get("lastModifiedTime").longValue()).isEqualTo(10L);
+        assertThat(resourceNode.get("resourceType").textValue()).isEqualTo("file");
+        assertThat(resourceNode.has("fileIO")).isFalse();
+        assertThat(resourceNode.has("identifier")).isFalse();
+
+        for (String alias : new String[] {null, "stable"}) {
+            ResourceVersion version = new ResourceVersion(0, alias, resource);
+            JsonNode versionNode =
+                    JsonSerdeUtil.fromJson(JsonSerdeUtil.toJson(version), JsonNode.class);
+            assertThat(versionNode.get("version").intValue()).isZero();
+            if (alias == null) {
+                assertThat(versionNode.get("alias").isNull()).isTrue();
+            } else {
+                assertThat(versionNode.get("alias").textValue()).isEqualTo(alias);
+            }
+            assertThat(versionNode.get("name").textValue()).isEqualTo("weights.bin");
+            assertThat(versionNode.get("comment").textValue()).isEqualTo("weights");
+            assertThat(versionNode.get("resourceType").textValue()).isEqualTo("file");
+            assertThat(versionNode.has("fileIO")).isFalse();
+            assertThat(versionNode.has("identifier")).isFalse();
+            assertThat(versionNode.has("resource")).isFalse();
+        }
     }
 
     @Test
@@ -209,8 +294,7 @@ public class ResourceTest {
     }
 
     @Test
-    @SuppressWarnings("deprecation")
-    public void testMetadataFactoryWithoutFileIO() {
+    public void testResourceWithoutFileIOCannotRead() {
         Resource resource =
                 Resource.toResource(
                         ResourceType.FILE,
@@ -218,7 +302,8 @@ public class ResourceTest {
                         "weights",
                         "/weights.bin",
                         42L,
-                        10L);
+                        10L,
+                        null);
         assertThat(resource.uri()).isEqualTo("/weights.bin");
         assertThat(resource.size()).isEqualTo(42L);
         assertThatThrownBy(resource::toBytes)
@@ -251,17 +336,57 @@ public class ResourceTest {
     }
 
     @Test
-    public void testVersionRejectsFullNameCollision() {
-        Identifier target = Identifier.create("demo", "weights.bin");
-        Identifier source = Identifier.create("unknown", "demo.weights.bin");
-        assertThat(target).isNotEqualTo(source);
-        assertThat(target.getFullName()).isEqualTo(source.getFullName());
-        Resource resource =
-                Resource.toResource(ResourceType.FILE, source, null, "/weights.bin", 1L, 1L, null);
-
-        assertThatThrownBy(() -> new ResourceVersion(target, 0, null, resource))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Resource version file must belong to the same resource");
+    void testSchemeUrisAreNotDoubleEncoded() {
+        AtomicReference<org.apache.paimon.fs.Path> openedPath = new AtomicReference<>();
+        FileIO recordingFileIO =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(org.apache.paimon.fs.Path path) {
+                        openedPath.set(path);
+                        return new ByteArraySeekableStream("ok".getBytes(StandardCharsets.UTF_8));
+                    }
+                };
+        String[][] cases = {
+            {"s3://bucket/dir/my%20file.bin", "/dir/my file.bin", "s3://bucket/dir/my%20file.bin"},
+            {
+                "s3://bucket/dir/my%2520file.bin",
+                "/dir/my%20file.bin",
+                "s3://bucket/dir/my%2520file.bin"
+            },
+            {"x://bucket/my%20file.bin", "/my file.bin", "x://bucket/my%20file.bin"},
+            {"file:///tmp/query?part", "/tmp/query?part", "file:///tmp/query%3Fpart"},
+            {
+                "oss://bucket/dir/with space#1?v=2.bin",
+                "/dir/with space#1?v=2.bin",
+                "oss://bucket/dir/with%20space%231%3Fv=2.bin"
+            }
+        };
+        for (String[] spec : cases) {
+            Resource resource =
+                    Resource.toResource(
+                            ResourceType.FILE,
+                            Identifier.create("demo", "weights.bin"),
+                            null,
+                            spec[0],
+                            2L,
+                            0L,
+                            recordingFileIO);
+            assertThat(resource.toBytes()).isEqualTo("ok".getBytes(StandardCharsets.UTF_8));
+            assertThat(openedPath.get().toUri().getPath()).isEqualTo(spec[1]);
+            assertThat(openedPath.get().toUri().toASCIIString()).isEqualTo(spec[2]);
+        }
+        Resource windowsDrive =
+                Resource.toResource(
+                        ResourceType.FILE,
+                        Identifier.create("demo", "weights.bin"),
+                        null,
+                        "C:/tmp/percent%20.bin",
+                        2L,
+                        0L,
+                        recordingFileIO);
+        assertThat(windowsDrive.toBytes()).isEqualTo("ok".getBytes(StandardCharsets.UTF_8));
+        assertThat(openedPath.get())
+                .isEqualTo(new org.apache.paimon.fs.Path("C:/tmp/percent%20.bin"));
     }
 
     @Test

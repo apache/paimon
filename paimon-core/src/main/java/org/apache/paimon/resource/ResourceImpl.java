@@ -33,6 +33,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -40,13 +41,12 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 public class ResourceImpl implements Resource {
 
     private static final long serialVersionUID = 1L;
+    private static final Pattern URI_SCHEME = Pattern.compile("^[A-Za-z][A-Za-z0-9+.-]*:");
 
     private final ResourceType resourceType;
     private final Identifier identifier;
     @Nullable private final String comment;
-    private final String uri;
-    private final long size;
-    private final long lastModifiedTime;
+    private final ResourceFileSpec fileSpec;
     @Nullable private final FileIO fileIO;
 
     public ResourceImpl(
@@ -63,9 +63,7 @@ public class ResourceImpl implements Resource {
         this.resourceType = resourceType;
         this.identifier = identifier;
         this.comment = comment;
-        this.uri = uri;
-        this.size = size;
-        this.lastModifiedTime = lastModifiedTime;
+        this.fileSpec = new ResourceFileSpec(uri, size, lastModifiedTime);
         this.fileIO = fileIO;
     }
 
@@ -82,12 +80,14 @@ public class ResourceImpl implements Resource {
     }
 
     @JsonIgnore
+    @Override
     public Identifier identifier() {
         return identifier;
     }
 
     @JsonGetter("comment")
-    public @Nullable String commentOrNull() {
+    @Nullable
+    private String commentOrNull() {
         return comment;
     }
 
@@ -99,23 +99,23 @@ public class ResourceImpl implements Resource {
     @JsonGetter("uri")
     @Override
     public String uri() {
-        return uri;
+        return fileSpec.uri();
     }
 
     @JsonGetter("size")
     @Override
     public long size() {
-        return size;
+        return fileSpec.size();
     }
 
     @JsonGetter("lastModifiedTime")
     @Override
     public long lastModifiedTime() {
-        return lastModifiedTime;
+        return fileSpec.lastModifiedTime();
     }
 
     @JsonGetter("resourceType")
-    public String resourceTypeValue() {
+    private String resourceTypeValue() {
         return resourceType().getValue();
     }
 
@@ -141,22 +141,17 @@ public class ResourceImpl implements Resource {
                             + fullName()
                             + " has no FileIO. Retrieve it through a Catalog before reading.");
         }
-        return fileIO.newInputStream(toResourcePath(uri, true));
+        return fileIO.newInputStream(toResourcePath(fileSpec.uri()));
     }
 
-    /**
-     * Converts a Resource URI to a Paimon {@link Path} for {@link FileIO} selection without failing
-     * metadata queries on unsupported local authorities.
-     */
-    public static Path toFileIOPath(String uri) {
-        return toResourcePath(uri, false);
-    }
-
-    private static Path toResourcePath(String uri, boolean validateAuthority) {
-        // Paimon Path.toString() historically leaves spaces and '#' unescaped.
-        // Percent escapes in Resource file URIs retain their standard URI meaning.
-        if (uri.regionMatches(true, 0, "file:", 0, 5)) {
-            URI parsed = URI.create(uri.replace(" ", "%20").replace("#", "%23"));
+    private static Path toResourcePath(String uri) {
+        if (!hasUriScheme(uri)) {
+            return new Path(uri);
+        }
+        // Paimon Path.toString() historically leaves spaces, '#', and '?' unescaped.
+        // Parsing through URI preserves standard percent-escapes without double-encoding.
+        URI parsed = URI.create(uri.replace(" ", "%20").replace("#", "%23").replace("?", "%3F"));
+        if ("file".equalsIgnoreCase(parsed.getScheme())) {
             String authority = parsed.getAuthority();
             if (authority != null && !authority.isEmpty()) {
                 if ("localhost".equalsIgnoreCase(authority)) {
@@ -164,18 +159,28 @@ public class ResourceImpl implements Resource {
                     if (rawPath != null && rawPath.startsWith("/")) {
                         return new Path(URI.create("file://" + rawPath));
                     }
-                    if (validateAuthority) {
-                        throw new IllegalArgumentException(
-                                "Invalid local resource file URI: " + uri);
-                    }
-                } else if (validateAuthority) {
-                    throw new IllegalArgumentException(
-                            "Unsupported authority in resource file URI: " + authority);
+                    throw new IllegalArgumentException("Invalid local resource file URI: " + uri);
                 }
+                throw new IllegalArgumentException(
+                        "Unsupported authority in resource file URI: " + authority);
             }
-            return new Path(parsed);
         }
-        return new Path(uri);
+        return new Path(parsed);
+    }
+
+    private static boolean hasUriScheme(String uri) {
+        return URI_SCHEME.matcher(uri).lookingAt() && !isWindowsDrive(uri);
+    }
+
+    private static boolean isWindowsDrive(String uri) {
+        if (uri.length() < 2 || uri.charAt(1) != ':') {
+            return false;
+        }
+        if (uri.length() == 2) {
+            return true;
+        }
+        char third = uri.charAt(2);
+        return third == '\\' || (third == '/' && (uri.length() == 3 || uri.charAt(3) != '/'));
     }
 
     @Override
@@ -188,15 +193,13 @@ public class ResourceImpl implements Resource {
         }
         ResourceImpl that = (ResourceImpl) o;
         return resourceType == that.resourceType
-                && size == that.size
-                && lastModifiedTime == that.lastModifiedTime
                 && Objects.equals(identifier, that.identifier)
                 && Objects.equals(comment, that.comment)
-                && Objects.equals(uri, that.uri);
+                && Objects.equals(fileSpec, that.fileSpec);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(resourceType, identifier, comment, uri, size, lastModifiedTime);
+        return Objects.hash(resourceType, identifier, comment, fileSpec);
     }
 }

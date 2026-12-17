@@ -26,11 +26,13 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonPro
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 
 import java.io.Serializable;
+import java.util.Objects;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
- * The current file of a resource version. A value of -1 denotes an unknown size or time.
+ * The current file of a resource version. A value of -1 denotes an unknown size or time. URI
+ * strings must use standard percent-encoding; plain local file paths are also supported.
  *
  * @since 2.2.0
  */
@@ -83,5 +85,24 @@ public class ResourceFileSpec implements Serializable {
     @JsonGetter("lastModifiedTime")
     public long lastModifiedTime() {
         return lastModifiedTime;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null || getClass() != o.getClass()) {
+            return false;
+        }
+        ResourceFileSpec that = (ResourceFileSpec) o;
+        return size == that.size
+                && lastModifiedTime == that.lastModifiedTime
+                && Objects.equals(uri, that.uri);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(uri, size, lastModifiedTime);
     }
 }
