@@ -382,7 +382,8 @@ class BlobDescriptorSerde:
 
 
 class BlobViewStruct:
-    CURRENT_VERSION = 1
+    LEGACY_VERSION = 1
+    CURRENT_VERSION = 2
     MAGIC = 0x424C4F4256494557  # "BLOBVIEW"
 
     def __init__(self, identifier: Union[Identifier, str], field_id: int, row_id: int):
@@ -469,14 +470,18 @@ class BlobViewStruct:
         return self._row_id
 
     def serialize(self) -> bytes:
-        identifier_bytes = self._identifier.get_full_name().encode('utf-8')
-        data = struct.pack('<B', self.CURRENT_VERSION)
-        data += struct.pack('<Q', self.MAGIC)
-        data += struct.pack('<I', len(identifier_bytes))
-        data += identifier_bytes
-        data += struct.pack('<i', self._field_id)
-        data += struct.pack('<q', self._row_id)
-        return data
+        # V1 has a single database.object string. Only nested databases require V2.
+        if '.' in self.identifier.database:
+            version = self.CURRENT_VERSION
+            parts = (self.identifier.database, self.identifier.object)
+        else:
+            version = self.LEGACY_VERSION
+            parts = (self.identifier.get_full_name(),)
+        data = struct.pack('<BQ', version, self.MAGIC)
+        for part in parts:
+            encoded = part.encode('utf-8')
+            data += struct.pack('<I', len(encoded)) + encoded
+        return data + struct.pack('<iq', self.field_id, self.row_id)
 
     @classmethod
     def deserialize(cls, data: bytes) -> 'BlobViewStruct':
@@ -486,9 +491,9 @@ class BlobViewStruct:
         offset = 0
         version = struct.unpack('<B', data[offset:offset + 1])[0]
         offset += 1
-        if version != cls.CURRENT_VERSION:
+        if version not in (cls.LEGACY_VERSION, cls.CURRENT_VERSION):
             raise ValueError(
-                f"Expecting BlobViewStruct version to be {cls.CURRENT_VERSION}, "
+                f"Expecting BlobViewStruct version to be 1 or {cls.CURRENT_VERSION}, "
                 f"but found {version}."
             )
 
@@ -500,21 +505,27 @@ class BlobViewStruct:
                 f"{cls.MAGIC}, but found: {magic}"
             )
 
-        identifier_length = struct.unpack('<I', data[offset:offset + 4])[0]
-        offset += 4
-        if offset + identifier_length + 12 > len(data):
-            raise ValueError("Invalid BlobViewStruct data: identifier length exceeds data size")
-
-        identifier = data[offset:offset + identifier_length].decode('utf-8')
-        offset += identifier_length
-        field_id = struct.unpack('<i', data[offset:offset + 4])[0]
-        offset += 4
-        row_id = struct.unpack('<q', data[offset:offset + 8])[0]
-        offset += 8
-        if offset != len(data):
+        parts = []
+        for _ in range(1 if version == cls.LEGACY_VERSION else 2):
+            if offset + 4 > len(data):
+                raise ValueError("Invalid BlobViewStruct data: too short")
+            length = struct.unpack_from('<I', data, offset)[0]
+            offset += 4
+            if offset + length + 12 > len(data):
+                raise ValueError("Invalid BlobViewStruct data: identifier length exceeds data size")
+            parts.append(data[offset:offset + length].decode('utf-8'))
+            offset += length
+        if version == cls.LEGACY_VERSION:
+            # The wire value contains literal names, not SQL-quoted identifiers.
+            parts = parts[0].split('.', 1)
+            if len(parts) != 2:
+                raise ValueError("Invalid BlobViewStruct data: missing database")
+        identifier = Identifier(*parts)
+        field_id, row_id = struct.unpack_from('<iq', data, offset)
+        if offset + 12 != len(data):
             raise ValueError("Invalid BlobViewStruct data: trailing bytes")
 
-        return cls(Identifier.from_string(identifier), field_id, row_id)
+        return cls(identifier, field_id, row_id)
 
     @classmethod
     def is_blob_view_struct(cls, data: bytes) -> bool:
@@ -524,7 +535,7 @@ class BlobViewStruct:
         if len(raw) < 9:
             return False
         version = raw[0]
-        if version != cls.CURRENT_VERSION:
+        if version not in (cls.LEGACY_VERSION, cls.CURRENT_VERSION):
             return False
         try:
             magic = struct.unpack('<Q', raw[1:9])[0]
@@ -540,7 +551,7 @@ class BlobViewStruct:
                 and self._row_id == other._row_id)
 
     def __hash__(self) -> int:
-        return hash((self._identifier.get_full_name(), self._field_id, self._row_id))
+        return hash((self._identifier, self._field_id, self._row_id))
 
     def __str__(self) -> str:
         return (

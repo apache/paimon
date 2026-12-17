@@ -97,7 +97,7 @@ final class Spark4MaterializedViewPlanner extends SparkMaterializedViewPlanner {
     val session = spark.sessionState
     val resolver = session.conf.resolver
     val names = mutable.ArrayBuffer.empty[Seq[String]]
-    val qualified = qualifySource(parsed, catalog, namespace, resolver, Nil, names)
+    val qualified = qualifySource(spark, parsed, catalog, namespace, resolver, Nil, names)
     foreachPlan(qualified) {
       node =>
         // QueryPlan.expressions does not traverse the map of named window specifications.
@@ -244,6 +244,7 @@ final class Spark4MaterializedViewPlanner extends SparkMaterializedViewPlanner {
   }
 
   private def qualifySource(
+      spark: SparkSession,
       plan: LogicalPlan,
       catalog: String,
       namespace: Seq[String],
@@ -251,7 +252,7 @@ final class Spark4MaterializedViewPlanner extends SparkMaterializedViewPlanner {
       cteNames: Seq[String],
       sources: mutable.ArrayBuffer[Seq[String]]): LogicalPlan = {
     def qualify(child: LogicalPlan, visible: Seq[String] = cteNames): LogicalPlan =
-      qualifySource(child, catalog, namespace, resolver, visible, sources)
+      qualifySource(spark, child, catalog, namespace, resolver, visible, sources)
 
     def qualifyChildren(node: LogicalPlan): LogicalPlan =
       node.withNewChildren(node.children.map(qualify(_)))
@@ -294,11 +295,7 @@ final class Spark4MaterializedViewPlanner extends SparkMaterializedViewPlanner {
         if (parts.size == 1 && cteNames.exists(resolver(_, parts.head))) {
           return relation
         }
-        val qualified = parts.size match {
-          case 1 => Seq(catalog) ++ namespace ++ parts
-          case 2 => catalog +: parts
-          case _ => parts
-        }
+        val qualified = PaimonUtils.qualifyTableName(spark, catalog, namespace, parts)
         sources += qualified
         relation.copy(multipartIdentifier = qualified)
       case _ => throw new IllegalArgumentException(SelectRequirement)

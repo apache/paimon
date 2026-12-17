@@ -110,7 +110,7 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
       parse(sqlTextAfterSubstitution)(parser => astBuilder.visit(parser.singleStatement()))
         .asInstanceOf[LogicalPlan]
     } else {
-      var plan =
+      val plan =
         try {
           delegateParse(sqlText)
         } catch {
@@ -120,14 +120,12 @@ abstract class AbstractPaimonSparkSqlExtensionsParser(val delegate: ParserInterf
             parse(sqlTextAfterSubstitution)(parser => builder.visit(parser.singleStatement()))
               .asInstanceOf[LogicalPlan]
         }
-      val sparkSession = PaimonSparkSession.active
-      parserRules(sparkSession).foreach(
-        rule => {
-          plan = rule.apply(plan)
-        })
-      plan
+      applyParserRules(plan)
     }
   }
+
+  private[sql] def applyParserRules(plan: LogicalPlan): LogicalPlan =
+    parserRules(PaimonSparkSession.active).foldLeft(plan)((p, rule) => rule.apply(p))
 
   private def parserRules(sparkSession: SparkSession): Seq[Rule[LogicalPlan]] = {
     Seq(

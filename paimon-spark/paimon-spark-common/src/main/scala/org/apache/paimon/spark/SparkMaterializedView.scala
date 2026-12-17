@@ -31,7 +31,7 @@ import org.apache.paimon.table.materialized.{DataEvolutionMaterializedDistinctRe
 import org.apache.paimon.table.materialized.DataEvolutionMaterializedTableRefresh.Projection
 import org.apache.paimon.types.{DataType, DataTypeChecks, DataTypeRoot, RowType}
 
-import org.apache.spark.sql.{PaimonUtils, SparkSession}
+import org.apache.spark.sql.{PaimonUtils, PaimonViewSql, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry, Resolver, TableAlreadyExistsException, UnresolvedFunction, UnresolvedHaving, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, BinaryComparison, EqualTo, Expression, In, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, Predicate, SubqueryExpression, Unevaluable, UnsafeProjection, UserDefinedExpression}
@@ -81,6 +81,15 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     }
 
     val query = bind(spark, catalog, identifier, definition, creating = true)
+    val stored = catalog match {
+      case c: SparkCatalog if c.supportsNestedNamespaces() =>
+        PaimonViewSql.bind(
+          spark,
+          catalog.name() +: identifier.namespace().toSeq,
+          definition,
+          materialized = true)
+      case _ => PaimonViewSql.Definition(definition)
+    }
     require(
       !query.output.fieldNames.exists(MaterializedTableFields.isInternalColumn),
       s"Column names starting with ${MaterializedTableFields.INTERNAL_COLUMN_PREFIX} " +
@@ -104,8 +113,8 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       ROW_TRACKING_ENABLED.key() -> "true",
       DATA_EVOLUTION_ENABLED.key() -> "true",
       DELETION_VECTORS_ENABLED.key() -> "true",
-      MATERIALIZED_TABLE_DEFINITION_QUERY.key() -> definition
-    )
+      MATERIALIZED_TABLE_DEFINITION_QUERY.key() -> stored.sql
+    ) ++ stored.properties
     val staged =
       try {
         catalog.stageCreate(identifier, query.backingSchema, partitions, properties.asJava)
@@ -125,6 +134,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       identifier: Identifier,
       target: SparkMaterializedViewTable): Unit = {
     val targetTable = target.table
+    PaimonViewSql.checkCatalogs(
+      spark,
+      Option(targetTable.options().get(PaimonViewSql.RequiredCatalogs)))
     val definition = targetTable.options().get(MATERIALIZED_TABLE_DEFINITION_QUERY.key())
 
     def refreshCache(): Unit = {
@@ -170,12 +182,12 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     val backingPlan = compoundPlanner.map(_.withAggregateState(plan)).getOrElse(plan)
     val appendSource = hasOrdinaryAppendSource(plan)
     def compound(): BoundDefinition = compoundPlanner match {
-      case Some(planner) if appendSource || plan.subqueriesAll.nonEmpty || plan.exists {
+      case Some(planner) if appendSource || plan.subqueriesAll.nonEmpty || plan.find {
             case _: Union | _: SetOperation | _: Generate | _: Expand | _: Join | _: Aggregate |
                 _: Window | _: GlobalLimit =>
               true
             case _ => false
-          } =>
+          }.isDefined =>
         BoundDefinition(
           outputSchema(plan.output),
           planner.bind(spark, backingPlan, catalog, identifier, creating),
@@ -249,10 +261,10 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     }
   }
 
-  def hasOrdinaryAppendSource(plan: LogicalPlan): Boolean = plan.exists {
+  def hasOrdinaryAppendSource(plan: LogicalPlan): Boolean = plan.find {
     case relation: DataSourceV2Relation => isOrdinaryAppendSource(relation.table)
     case _ => false
-  }
+  }.isDefined
 
   def isOrdinaryAppendSource(table: Table): Boolean = table match {
     case SparkTable(source: AppendOnlyFileStoreTable) =>
@@ -266,34 +278,35 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       namespace: Seq[String],
       query: LogicalPlan): (LogicalPlan, Seq[Seq[String]]) = {
     def qualifyAggregate(aggregate: Aggregate): (Aggregate, Seq[Seq[String]]) = {
-      val (child, names) = qualifySource(aggregate.child, catalog, namespace)
+      val (child, names) = qualifySource(spark, aggregate.child, catalog, namespace)
       (aggregate.copy(child = child), names)
     }
     val (parsed, sourceNames) = query match {
       case distinct @ Distinct(select: Project) =>
-        val (child, names) = qualifySource(select.child, catalog, namespace)
+        val (child, names) = qualifySource(spark, select.child, catalog, namespace)
         (distinct.copy(child = select.copy(child = child)), names)
       case select: Project =>
-        val (child, name) = qualifySource(select.child, catalog, namespace)
+        val (child, name) = qualifySource(spark, select.child, catalog, namespace)
         (select.copy(child = child), name)
       case aggregate: Aggregate => qualifyAggregate(aggregate)
       case having @ UnresolvedHaving(_, aggregate: Aggregate) =>
         val (child, names) = qualifyAggregate(aggregate)
         (having.copy(child = child), names)
       case having @ UnresolvedHaving(_, select: Project) =>
-        val (child, names) = qualifySource(select.child, catalog, namespace)
+        val (child, names) = qualifySource(spark, select.child, catalog, namespace)
         (having.copy(child = select.copy(child = child)), names)
       case _ => throw new IllegalArgumentException(SelectRequirement)
     }
-    require(
-      !parsed.exists(_.expressions.exists(_.exists(_.isInstanceOf[SubqueryExpression]))),
-      SelectRequirement)
+    // TreeNode.exists was added in Spark 3.3.
+    def containsExpression(predicate: Expression => Boolean): Boolean =
+      parsed.find(_.expressions.exists(_.find(predicate).isDefined)).isDefined
+    require(!containsExpression(_.isInstanceOf[SubqueryExpression]), SelectRequirement)
     // Some catalog functions read other tables and become literals during analysis.
     require(
-      !parsed.exists(_.expressions.exists(_.exists {
+      !containsExpression {
         case function: UnresolvedFunction => !isBuiltin(function.nameParts)
         case _ => false
-      })),
+      },
       "The materialized table definition requires Spark built-in functions."
     )
     val analyzed = PaimonUtils.createDataset(spark, parsed).queryExecution.analyzed
@@ -520,11 +533,11 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     val expressions = projects ++ filter.toSeq
     validateExpressions(expressions)
     require(
-      expressions.forall(!_.exists {
+      expressions.forall(_.find {
         case _: AttributeReference => false
         case _: Unevaluable => true
         case _ => false
-      }),
+      }.isEmpty),
       "The materialized table definition uses an expression that requires Spark plan execution."
     )
     val references = expressions.flatMap(_.references.iterator.map(_.exprId)).toSet
@@ -671,7 +684,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     supportsNativeComparison(dataType) && dataType != StringType
 
   private def canPruneWith(filter: Expression, partitionKeys: Set[String]): Boolean =
-    !filter.exists {
+    filter.find {
       case attribute: AttributeReference =>
         !supportsFileComparison(attribute.dataType) &&
         !(attribute.dataType == StringType && partitionKeys.contains(attribute.name))
@@ -680,7 +693,7 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
           _: Literal =>
         false
       case _ => true
-    }
+    }.isEmpty
 
   private def outputSchema(projects: Seq[NamedExpression]): StructType =
     StructType(projects.map(e => StructField(e.name, e.dataType, e.nullable)))
@@ -724,12 +737,12 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
         expression =>
           expression.deterministic && !expression.containsPattern(CURRENT_LIKE) &&
             !VariableReferencePattern.exists(expression.containsPattern(_)) &&
-            !expression.exists {
+            expression.find {
               case subquery: SubqueryExpression => !allowedSubqueries.contains(subquery)
               case _: UserDefinedExpression => true
               // AES encryption can generate a random IV even though Catalyst marks it deterministic.
               case node => node.prettyName == "aes_encrypt"
-            }),
+            }.isEmpty),
       "The materialized table definition requires deterministic built-in expressions over source columns."
     )
   }
@@ -750,26 +763,23 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
   }
 
   private def qualifySource(
+      spark: SparkSession,
       plan: LogicalPlan,
       catalog: String,
       namespace: Seq[String]): (LogicalPlan, Seq[Seq[String]]) = plan match {
     case filter: Filter =>
-      val (child, name) = qualifySource(filter.child, catalog, namespace)
+      val (child, name) = qualifySource(spark, filter.child, catalog, namespace)
       (filter.copy(child = child), name)
     case alias: SubqueryAlias =>
-      val (child, name) = qualifySource(alias.child, catalog, namespace)
+      val (child, name) = qualifySource(spark, alias.child, catalog, namespace)
       (alias.copy(child = child), name)
     case join: Join if JoinTypes.contains(join.joinType) =>
-      val (left, leftNames) = qualifySource(join.left, catalog, namespace)
-      val (right, rightNames) = qualifySource(join.right, catalog, namespace)
+      val (left, leftNames) = qualifySource(spark, join.left, catalog, namespace)
+      val (right, rightNames) = qualifySource(spark, join.right, catalog, namespace)
       (join.copy(left = left, right = right), leftNames ++ rightNames)
     case relation: UnresolvedRelation if !relation.isStreaming && relation.options.isEmpty =>
       val parts = relation.multipartIdentifier
-      val qualified = parts.size match {
-        case 1 => Seq(catalog) ++ namespace ++ parts
-        case 2 => catalog +: parts
-        case _ => parts
-      }
+      val qualified = PaimonUtils.qualifyTableName(spark, catalog, namespace, parts)
       (relation.copy(multipartIdentifier = qualified), Seq(qualified))
     case _ => throw new IllegalArgumentException(SelectRequirement)
   }

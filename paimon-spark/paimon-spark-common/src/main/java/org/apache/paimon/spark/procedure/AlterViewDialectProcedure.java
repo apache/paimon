@@ -20,9 +20,10 @@ package org.apache.paimon.spark.procedure;
 
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.spark.SparkCatalog;
 import org.apache.paimon.spark.catalog.SupportView;
 import org.apache.paimon.spark.catalog.WithPaimonCatalog;
-import org.apache.paimon.spark.utils.CatalogUtils;
+import org.apache.paimon.spark.catalyst.analysis.PaimonViewResolver$;
 import org.apache.paimon.utils.StringUtils;
 import org.apache.paimon.view.ViewChange;
 
@@ -35,6 +36,8 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+
+import java.util.List;
 
 import static org.apache.spark.sql.types.DataTypes.StringType;
 
@@ -90,47 +93,51 @@ public class AlterViewDialectProcedure extends BaseProcedure {
 
     @Override
     public InternalRow[] call(InternalRow args) {
-        Catalog paimonCatalog = ((WithPaimonCatalog) tableCatalog()).paimonCatalog();
-        String paimonCatalogName = ((WithPaimonCatalog) tableCatalog()).paimonCatalogName();
+        WithPaimonCatalog sparkCatalog = (WithPaimonCatalog) tableCatalog();
+        Catalog paimonCatalog = sparkCatalog.paimonCatalog();
         org.apache.spark.sql.connector.catalog.Identifier ident =
                 toIdentifier(args.getString(0), PARAMETERS[0].name());
-        Identifier view = CatalogUtils.toIdentifier(ident, paimonCatalogName);
-        ViewChange viewChange;
+        Identifier view = sparkCatalog.toPaimonIdentifier(ident);
         String dialect =
                 ((GenericInternalRow) args).genericGet(2) == null
                                 || StringUtils.isNullOrWhitespaceOnly(args.getString(2))
                         ? SupportView.DIALECT
                         : args.getString(2);
         String query = ((GenericInternalRow) args).genericGet(3) == null ? null : args.getString(3);
-        switch (args.getString(1)) {
+        String action = args.getString(1);
+        switch (action) {
             case "add":
-                {
-                    if (StringUtils.isNullOrWhitespaceOnly(query)) {
-                        throw new IllegalArgumentException("query is required for add action.");
-                    }
-                    viewChange = ViewChange.addDialect(dialect, query);
-                    break;
-                }
             case "update":
-                {
-                    if (StringUtils.isNullOrWhitespaceOnly(query)) {
-                        throw new IllegalArgumentException("query is required for update action.");
-                    }
-                    viewChange = ViewChange.updateDialect(dialect, query);
-                    break;
+                if (StringUtils.isNullOrWhitespaceOnly(query)) {
+                    throw new IllegalArgumentException(
+                            "query is required for " + action + " action.");
                 }
+                break;
             case "drop":
-                {
-                    viewChange = ViewChange.dropDialect(dialect);
-                    break;
-                }
+                break;
             default:
                 {
-                    throw new IllegalArgumentException("Unsupported action: " + args.getString(1));
+                    throw new IllegalArgumentException("Unsupported action: " + action);
                 }
         }
+        List<ViewChange> changes;
+        if (SupportView.DIALECT.equals(dialect)
+                && sparkCatalog instanceof SparkCatalog
+                && ((SparkCatalog) sparkCatalog).supportsNestedNamespaces()) {
+            changes =
+                    PaimonViewResolver$.MODULE$.dialectChanges(
+                            spark(), (SparkCatalog) sparkCatalog, ident, query, action);
+        } else if ("drop".equals(action)) {
+            changes = ImmutableList.of(ViewChange.dropDialect(dialect));
+        } else {
+            changes =
+                    ImmutableList.of(
+                            "add".equals(action)
+                                    ? ViewChange.addDialect(dialect, query)
+                                    : ViewChange.updateDialect(dialect, query));
+        }
         try {
-            paimonCatalog.alterView(view, ImmutableList.of(viewChange), false);
+            paimonCatalog.alterView(view, changes, false);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

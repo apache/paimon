@@ -170,6 +170,114 @@ spark-sql ... \
 USE paimon.default;
 ```
 
+#### Nested namespaces
+
+Spark resolves multi-level namespaces automatically for REST catalogs. The REST
+service must accept dots in database names. Other catalog types continue to use
+a single database name between the catalog and the table.
+
+```sql
+CREATE NAMESPACE paimon.sales.cn;
+CREATE TABLE paimon.sales.cn.orders (id INT) USING paimon;
+SHOW NAMESPACES IN paimon.sales;  -- sales.cn
+USE paimon.sales.cn;
+ALTER TABLE orders RENAME TO recent_orders;
+SELECT * FROM paimon.sales.cn.recent_orders;
+```
+
+Spark sends the database name `sales.cn` and the table name `recent_orders` as separate
+fields. The REST service supplies the table location, which can be a UUID-based path.
+Existing dotted database names work without a migration. Both
+`paimon.sales.cn.recent_orders` and `` paimon.`sales.cn`.recent_orders `` refer
+to the same table. [PyPaimon](../pypaimon/catalogs#nested-namespaces) uses the
+same database and table names.
+
+Table-specific Spark settings use the same naming rules. Quote a table name
+that contains a literal dot with backticks. These settings select different
+snapshots for two separate tables.
+
+```scala
+spark.conf.set("spark.paimon.paimon.sales.cn.orders.scan.snapshot-id", "1")
+spark.conf.set("spark.paimon.paimon.sales.`cn.orders`.scan.snapshot-id", "2")
+```
+
+In Java, use `Identifier.create("sales.cn", "orders")` when the two names are available,
+or `Identifier.fromString("sales.cn.orders", true)` for a multi-level string. The
+single-argument parser keeps the first dot as the boundary so that existing object
+names containing dots still work. Use `table.identifier()` to retrieve the original
+identifier from a loaded table.
+
+The REST catalog uses the same boundary for `blob-descriptor.source-table`.
+For example, `media.cn.images` selects table `images` in `media.cn`, while
+`` media.`cn.images` `` selects table `cn.images` in `media`.
+
+Table-valued functions use the full current namespace for an unqualified table.
+After `USE paimon.sales.cn`, the arguments `'orders'`, `'sales.cn.orders'` and
+`'paimon.sales.cn.orders'` select the same table in `paimon_incremental_query`.
+The cleanup procedures `remove_orphan_files` and `remove_orphan_blobs` accept
+both `'sales.cn.*'` and `'paimon.sales.cn.*'`. In these arguments, two parts
+always mean `database.table` or `database.*`, even if the database name matches
+a catalog. With three or more parts, a registered catalog takes precedence.
+If that catalog fails to load, the operation fails. To select a local database
+whose first component matches a catalog, quote the full database name or include
+the catalog explicitly.
+
+Spark uses the current catalog and namespace when you create or replace a REST
+catalog view, or add or update its Spark query with `sys.alter_view_dialect`.
+Spark records the source tables, persistent Paimon functions and their table
+arguments, including functions in `LATERAL VIEW`, time travel queries and
+constant table and function names in `IDENTIFIER(...)`. For example, after
+`USE paimon.sales.cn`, a view using `IDENTIFIER('sys.max_pt')('orders')`
+keeps reading `paimon.sales.cn.orders` when the reader switches databases.
+File references such as
+`` parquet.`/data/orders` `` keep their original paths. A persistent view cannot
+depend on a temporary function, a session temporary view or a global temporary view.
+This also applies when a temporary function overrides a Spark built-in. Queries
+against an existing view keep using the original built-in.
+
+`SHOW CREATE TABLE` includes the qualified view name, query and any properties
+needed to replay the DDL after switching catalogs. Spark quotes generated
+identifiers so namespace components such as `order` also work when ANSI
+reserved keywords are enforced. Keep these properties when
+recreating the view. New views and materialized views keep their source tables
+even if a catalog with the same name as a namespace is registered later.
+Register each source catalog under its original name in the reading or refreshing
+session. This includes the view's own catalog when the query references a local
+table, even if you access the view through another alias for the same REST
+warehouse. A missing source catalog causes the query or refresh to fail.
+Older definitions without recorded dependencies still
+use the catalogs registered in the reader's session. For views with no recorded
+creation context, Spark resolves unqualified tables relative to the view.
+
+Materialized views and Spark 4.2 semantic views resolve unqualified sources
+relative to the view itself. Ossie semantic views only accept sources in their
+own catalog. In a model in `paimon.sales.cn`, the source names `orders`,
+`sales.cn.orders` and `paimon.sales.cn.orders` all refer to the same table,
+even if the reader has registered another catalog named `sales`.
+
+`SHOW NAMESPACES` lists immediate children. A parent such as `sales` is visible even
+if only `sales.cn` exists. You can use `USE` and `SHOW NAMESPACES` on this implicit
+parent. The parent has no tables, views or functions of its own.
+
+To store tables directly in `sales`, run `CREATE NAMESPACE IF NOT EXISTS paimon.sales`.
+This preserves its children and skips creation if the database already exists.
+Keep `PaimonSparkSessionExtensions` enabled for `SHOW VIEWS` and for creating a
+database from an implicit parent. Without the extension, Spark treats the parent
+as an existing database and skips `CREATE NAMESPACE IF NOT EXISTS`.
+Drop child namespaces first, even when using `CASCADE`.
+
+When moving a table with `RENAME TO`, use an existing database in the same catalog.
+If the first part of a namespace is also a registered catalog, include the catalog
+name explicitly, for example `RENAME TO paimon.paimon.sales.orders`. A target
+without a namespace keeps the table in its current database. Enable
+`PaimonSparkSessionExtensions` to resolve catalog-qualified rename targets.
+Without the extension, SparkCatalog rejects ambiguous targets. You can also
+quote an entire dotted database name, as in `` RENAME TO `sales.cn`.orders ``.
+
+Blob views that reference a dotted database use version 2 of `BlobViewStruct`.
+Upgrade readers before writing these references. References to single-level databases
+continue to use version 1, including when the table name contains dots.
+
 ## SparkGenericCatalog
 
 When starting `spark-sql`, use the following command to register Paimon's Spark Generic catalog to replace Spark

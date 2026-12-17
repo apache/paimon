@@ -440,6 +440,22 @@ class BlobTest(unittest.TestCase):
         self.assertFalse(blob.is_resolved())
         self.assertEqual(blob.view_struct, view_struct)
 
+    def test_blob_view_struct_nested_database(self):
+        from pypaimon.common.identifier import Identifier
+
+        legacy = BlobViewStruct(Identifier("sales", "cn.orders.v1"), 7, 42)
+        nested = BlobViewStruct(Identifier("sales.cn", "orders.v1"), 7, 42)
+        self.assertEqual(legacy.serialize()[0], 1)
+        self.assertEqual(BlobViewStruct.deserialize(legacy.serialize()), legacy)
+        literal = BlobViewStruct(Identifier("sales", "we`ird.v1"), 7, 42)
+        self.assertEqual(BlobViewStruct.deserialize(literal.serialize()), literal)
+        data = nested.serialize()
+        self.assertEqual(data[0], 2)
+        self.assertEqual(BlobViewStruct.deserialize(data), nested)
+        self.assertEqual(Blob.from_bytes(data).view_struct, nested)
+        with self.assertRaises(ValueError):
+            BlobViewStruct.deserialize(data[:-1])
+
     def test_blob_view_struct_construct_by_field_name(self):
         from types import SimpleNamespace
         from pypaimon.common.identifier import Identifier

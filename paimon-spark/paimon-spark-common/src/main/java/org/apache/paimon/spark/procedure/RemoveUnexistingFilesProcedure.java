@@ -86,14 +86,14 @@ public class RemoveUnexistingFilesProcedure extends BaseProcedure {
                 tableId != null && !tableId.isEmpty(),
                 "Cannot handle an empty tableId for argument %s",
                 PARAMETERS[0].name());
+        WithPaimonCatalog sparkCatalog = (WithPaimonCatalog) tableCatalog();
         org.apache.paimon.catalog.Identifier identifier =
-                org.apache.paimon.catalog.Identifier.fromString(
-                        toIdentifier(args.getString(0), PARAMETERS[0].name()).toString());
+                sparkCatalog.toPaimonIdentifier(toIdentifier(tableId, PARAMETERS[0].name()));
         LOG.info("identifier is {}.", identifier);
 
         String[] result =
                 SparkRemoveUnexistingFiles.execute(
-                        ((WithPaimonCatalog) tableCatalog()).paimonCatalog(),
+                        sparkCatalog.paimonCatalog(),
                         identifier.getDatabaseName(),
                         identifier.getTableName(),
                         !args.isNullAt(1) && args.getBoolean(1),

@@ -19,3 +19,5 @@
 package org.apache.paimon.spark.sql
 
 class PaimonViewTest extends PaimonViewTestBase {}
+
+class RestViewCompatibilityTest extends RestViewCompatibilityTestBase
