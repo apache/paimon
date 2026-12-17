@@ -180,10 +180,13 @@ class PartitionMarkDoneTriggerTest {
                         toEpochMillis("2025-03-01"),
                         false);
 
+        // 1) legacyPartitionName = true, default __DEFAULT_PARTITION__
         assertThat(trigger.extractDateTime("dt=20148/"))
                 .contains(LocalDate.of(2025, 3, 1).atStartOfDay());
         assertThat(trigger.extractDateTime("dt=-1/"))
                 .contains(LocalDate.of(1969, 12, 31).atStartOfDay());
+        assertThat(trigger.extractDateTime("dt=0/"))
+                .contains(LocalDate.of(1970, 1, 1).atStartOfDay());
         assertThat(trigger.extractDateTime("dt=2025-03-01/"))
                 .contains(LocalDate.of(2025, 3, 1).atStartOfDay());
         assertThat(trigger.extractDateTime("dt=__DEFAULT_PARTITION__/")).isEmpty();
@@ -223,12 +226,14 @@ class PartitionMarkDoneTriggerTest {
         assertThat(compositeTrigger.donePartitions(false, compositeTriggerTime))
                 .containsOnly("dt=20148/hr=12/");
 
+        // 2) legacyPartitionName = true, numeric defaultPartitionName = "0"
         PartitionMarkDoneTrigger customDefaultTrigger =
                 new PartitionMarkDoneTrigger(
                         state,
                         extractor,
                         partitionType,
                         "0",
+                        true,
                         timeInterval,
                         idleTime,
                         toEpochMillis("2025-03-01"),
@@ -236,13 +241,16 @@ class PartitionMarkDoneTriggerTest {
         assertThat(customDefaultTrigger.extractDateTime("dt=0/")).isEmpty();
         assertThat(customDefaultTrigger.extractDateTime("dt=-1/"))
                 .contains(LocalDate.of(1969, 12, 31).atStartOfDay());
+        assertThat(customDefaultTrigger.extractDateTime("dt=20148/"))
+                .contains(LocalDate.of(2025, 3, 1).atStartOfDay());
         customDefaultTrigger.notifyPartition("dt=0/", toEpochMillis("2025-03-01"));
-        customDefaultTrigger.notifyPartition("dt=2025-03-01/", toEpochMillis("2025-03-01"));
+        customDefaultTrigger.notifyPartition("dt=20148/", toEpochMillis("2025-03-01"));
         assertThat(
                         customDefaultTrigger.donePartitions(
                                 false, toEpochMillis("2025-03-02") + idleTime.toMillis() + 1))
-                .containsOnly("dt=2025-03-01/");
+                .containsOnly("dt=20148/");
 
+        // 3) legacyPartitionName = false, numeric defaultPartitionName = "0" (via create)
         Options options = new Options();
         options.set(CoreOptions.PARTITION_DEFAULT_NAME, "0");
         options.set(CoreOptions.PARTITION_GENERATE_LEGACY_NAME, false);
@@ -258,12 +266,38 @@ class PartitionMarkDoneTriggerTest {
                         false,
                         new OperatorBackendStateStore(new MockOperatorStateStore()));
         assertThat(createdTrigger.extractDateTime("dt=0/")).isEmpty();
-        assertThat(createdTrigger.extractDateTime("dt=-1/"))
-                .contains(LocalDate.of(1969, 12, 31).atStartOfDay());
+        assertThat(createdTrigger.extractDateTime("dt=2025-03-01/"))
+                .contains(LocalDate.of(2025, 3, 1).atStartOfDay());
         createdTrigger.notifyPartition("dt=0/", toEpochMillis("2025-03-01"));
         createdTrigger.notifyPartition("dt=2025-03-01/", toEpochMillis("2025-03-01"));
         assertThat(
                         createdTrigger.donePartitions(
+                                false, toEpochMillis("2025-03-02") + idleTime.toMillis() + 1))
+                .containsOnly("dt=2025-03-01/");
+
+        // 4) legacyPartitionName = false, default __DEFAULT_PARTITION__
+        PartitionMarkDoneTrigger nonLegacyTrigger =
+                new PartitionMarkDoneTrigger(
+                        state,
+                        extractor,
+                        partitionType,
+                        CoreOptions.PARTITION_DEFAULT_NAME.defaultValue(),
+                        false,
+                        timeInterval,
+                        idleTime,
+                        toEpochMillis("2025-03-01"),
+                        false);
+        assertThat(nonLegacyTrigger.extractDateTime("dt=12345/")).isEmpty();
+        assertThat(nonLegacyTrigger.extractDateTime("dt=0/")).isEmpty();
+        assertThat(nonLegacyTrigger.extractDateTime("dt=-1/")).isEmpty();
+        assertThat(nonLegacyTrigger.extractDateTime("dt=2025-03-01/"))
+                .contains(LocalDate.of(2025, 3, 1).atStartOfDay());
+        nonLegacyTrigger.notifyPartition("dt=12345/", toEpochMillis("2025-03-01"));
+        nonLegacyTrigger.notifyPartition("dt=0/", toEpochMillis("2025-03-01"));
+        nonLegacyTrigger.notifyPartition("dt=-1/", toEpochMillis("2025-03-01"));
+        nonLegacyTrigger.notifyPartition("dt=2025-03-01/", toEpochMillis("2025-03-01"));
+        assertThat(
+                        nonLegacyTrigger.donePartitions(
                                 false, toEpochMillis("2025-03-02") + idleTime.toMillis() + 1))
                 .containsOnly("dt=2025-03-01/");
     }
