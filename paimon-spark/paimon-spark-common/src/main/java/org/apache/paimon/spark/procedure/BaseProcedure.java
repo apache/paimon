@@ -63,6 +63,13 @@ abstract class BaseProcedure implements Procedure {
         return catalogAndIdentifier.identifier();
     }
 
+    /** Resolve a database wildcard using the same catalog rules as a single table. */
+    protected Identifier toIdentifierOrWildcard(String name, String argName) {
+        // Spark's multipart identifier parser requires a quoted star.
+        return toIdentifier(
+                name.endsWith(".*") ? name.substring(0, name.length() - 1) + "`*`" : name, argName);
+    }
+
     protected SparkUtils.CatalogAndIdentifier toCatalogAndIdentifier(
             String identifierAsString, String argName, CatalogPlugin catalog) {
         Preconditions.checkArgument(

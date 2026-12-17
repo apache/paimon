@@ -71,11 +71,14 @@ public class DeleteBranchProcedure extends BaseProcedure {
                             InternalRow outputRow = newInternalRow(true);
                             return new InternalRow[] {outputRow};
                         });
-        ((WithPaimonCatalog) tableCatalog())
+        WithPaimonCatalog sparkCatalog = (WithPaimonCatalog) tableCatalog();
+        sparkCatalog
                 .paimonCatalog()
                 .invalidateTable(
                         new org.apache.paimon.catalog.Identifier(
-                                tableIdent.namespace()[0], tableIdent.name(), branchStr));
+                                sparkCatalog.getDatabaseNameFromNamespace(tableIdent.namespace()),
+                                tableIdent.name(),
+                                branchStr));
         return result;
     }
 
