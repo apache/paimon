@@ -266,6 +266,12 @@ class SnapshotManagerWatermarkTest(unittest.TestCase):
         self.assertEqual(manager.later_or_equal_watermark(10).id, 1)
         self.assertIsNone(manager.later_or_equal_watermark(25))
 
+    def test_no_snapshot_returns_none(self):
+        manager = _build_manager(Mock())
+        manager.get_latest_snapshot = lambda: None
+
+        self.assertIsNone(manager.later_or_equal_watermark(0))
+
     def test_catalog_latest_snapshot_bounds_the_search(self):
         snap1 = _create_mock_snapshot_with_watermark(1, 10)
         snap2 = _create_mock_snapshot_with_watermark(2, 20)
