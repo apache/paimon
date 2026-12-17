@@ -26,7 +26,6 @@ import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
-import org.apache.paimon.table.source.DataEvolutionChangePlanner;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;

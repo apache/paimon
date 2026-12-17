@@ -638,16 +638,6 @@ abstract class AbstractDataTableScan implements DataTableScan {
 
     private StartingScanner createIncrementalStartingScanner(SnapshotManager snapshotManager) {
         Options conf = options.toConfiguration();
-        boolean rowDiff =
-                options.incrementalBetweenScanMode()
-                        == CoreOptions.IncrementalBetweenScanMode.ROW_DIFF;
-        if (rowDiff) {
-            checkArgument(
-                    options.dataEvolutionEnabled(), "row-diff requires a Data Evolution table.");
-            checkArgument(
-                    conf.contains(CoreOptions.INCREMENTAL_BETWEEN),
-                    "row-diff requires incremental-between with two snapshot IDs or tags.");
-        }
 
         if (conf.contains(CoreOptions.INCREMENTAL_BETWEEN)) {
             Pair<String, String> incrementalBetween = options.incrementalBetween();
@@ -662,8 +652,6 @@ abstract class AbstractDataTableScan implements DataTableScan {
 
             if (startTag.isPresent() && endTag.isPresent()) {
                 if (options.incrementalBetweenTagToSnapshot()) {
-                    checkArgument(
-                            !rowDiff, "row-diff does not support converting tags to snapshot IDs.");
                     CoreOptions.IncrementalBetweenScanMode scanMode =
                             options.incrementalBetweenScanMode();
                     return IncrementalDeltaStartingScanner.betweenSnapshotIds(
@@ -671,11 +659,15 @@ abstract class AbstractDataTableScan implements DataTableScan {
                             endTag.get().id(),
                             snapshotManager,
                             toSnapshotScanMode(scanMode));
-                } else if (rowDiff) {
-                    // Keep the resolved tags for the change planner.
-                    return new IncrementalDiffStartingScanner(
-                            snapshotManager, startTag.get(), endTag.get());
                 } else {
+                    if (options.dataEvolutionEnabled()
+                            && startTag.get().id() == endTag.get().id()
+                            && !startTag.get()
+                                    .trimToSnapshot()
+                                    .equals(endTag.get().trimToSnapshot())) {
+                        throw new IllegalStateException(
+                                "Tags refer to different snapshots with the same ID.");
+                    }
                     return IncrementalDiffStartingScanner.betweenTags(
                             startTag.get(), endTag.get(), snapshotManager, incrementalBetween);
                 }
@@ -697,11 +689,6 @@ abstract class AbstractDataTableScan implements DataTableScan {
                         "Ending snapshotId should >= starting snapshotId %s.",
                         endId,
                         startId);
-
-                if (rowDiff) {
-                    return IncrementalDiffStartingScanner.betweenSnapshotIds(
-                            startId, endId, snapshotManager);
-                }
 
                 if (snapshotManager.earliestSnapshot() == null) {
                     LOG.warn("There is currently no snapshot. Waiting for snapshot generation.");

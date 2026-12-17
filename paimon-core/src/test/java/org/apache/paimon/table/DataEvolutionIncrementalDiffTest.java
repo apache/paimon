@@ -25,11 +25,14 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobData;
+import org.apache.paimon.data.BlobViewStruct;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.VideoFrameDescriptor;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
@@ -81,12 +84,14 @@ import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RangeHelper;
 import org.apache.paimon.utils.RowRangeIndex;
+import org.apache.paimon.utils.UriReader;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -175,9 +180,8 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"diff", "row-diff"})
-    void testPartialUpdatesReconstructUntouchedColumns(String mode) throws Exception {
+    @Test
+    void testPartialUpdatesReconstructUntouchedColumns() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "old-0", "base-0"), row(1, "old-1", "base-1"));
         update(
@@ -192,17 +196,17 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 0,
                 GenericRow.of(text("name-0")),
                 GenericRow.of(text("name-1")));
-        assertThat(collect(incremental(table, "1,3", mode)))
+        assertThat(collect(diff(table, "1,3")))
                 .containsExactly(row(0, "name-0", "new-0"), row(1, "name-1", null));
-        assertThat(collect(incremental(table, "2,3", mode)))
+        assertThat(collect(diff(table, "2,3")))
                 .containsExactly(row(0, "name-0", "new-0"), row(1, "name-1", null));
-        assertThat(collect(incremental(table, "1,3", mode).withProjection(new int[] {0})))
+        assertThat(collect(diff(table, "1,3").withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(0), GenericRow.of(1));
 
         RowType tracking = SpecialFields.rowTypeWithRowTracking(table.rowType());
         List<InternalRow> projected =
                 collect(
-                        incremental(table, "2,3", mode)
+                        diff(table, "2,3")
                                 .withReadType(
                                         tracking.project(
                                                 Arrays.asList(
@@ -289,8 +293,6 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 2,
                 GenericRow.of(new BlobData(new byte[] {102})),
                 GenericRow.of(new BlobData(new byte[] {103})));
-        assertThat(collect(rowDiff(table, "1,3").withProjection(new int[] {0})))
-                .containsExactly(GenericRow.of(3));
         List<InternalRow> rows = collect(diff(table, "1,3"));
         assertThat(rows).hasSize(1);
         assertThat(rows.get(0).getInt(0)).isEqualTo(3);
@@ -689,7 +691,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                         .plan()
                         .splits();
         assertThat(projectedSplits).hasSize(1);
-        assertThat(((IndexedSplit) projectedSplits.get(0)).dataSplit().dataFiles()).hasSize(1);
+        assertThat(((IndexedSplit) projectedSplits.get(0)).dataSplit().dataFiles()).hasSize(2);
         assertThat(
                         ((Gauge<?>)
                                         metrics.getMetrics()
@@ -698,9 +700,8 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .isEqualTo(0L);
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"diff", "row-diff"})
-    void testProjectionAndFilterDoNotChangeEventDiscovery(String mode) throws Exception {
+    @Test
+    void testProjectionAndFilterDoNotChangeEventDiscovery() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "old"), row(1, "b", "old"));
         write(table, row(2, "untouched", "match"));
@@ -710,7 +711,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 0,
                 GenericRow.of(text("match")),
                 GenericRow.of(text("other")));
-        ReadBuilder builder = incremental(table, "2,3", mode);
+        ReadBuilder builder = diff(table, "2,3");
         builder.withFilter(new PredicateBuilder(table.rowType()).equal(2, text("match")));
         builder.withProjection(new int[] {0, 1});
         assertThat(collect(builder)).containsExactly(GenericRow.of(0, text("a")));
@@ -730,9 +731,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         table = table.copy(options);
         List<Split> splits = diff(table, "2,5").newScan().plan().splits();
         assertThat(splits).hasSize(2);
-        assertThat(splits)
-                .anySatisfy(split -> assertThat(split.mergedRowCount()).isEmpty())
-                .anySatisfy(split -> assertThat(split.mergedRowCount()).hasValue(1));
+        assertThat(splits).allSatisfy(split -> assertThat(split.mergedRowCount()).isEmpty());
         assertThat(collect(diff(table, "2,5").withLimit(1))).containsExactly(row(1, "b", "new"));
     }
 
@@ -751,9 +750,6 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                     (FileStoreTable) catalog.getTable(identifier("control" + primaryKey));
             write(table, GenericRow.of(1, text("old")));
             write(table, GenericRow.of(primaryKey ? 1 : 2, text("new")));
-            assertThatThrownBy(() -> rowDiff(table, "1,2").newScan().plan())
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("Data Evolution");
             List<InternalRow> rows = collect(diff(table, "1,2"));
             assertThat(rows).hasSize(1);
             assertThat(rows.get(0).getString(1).toString()).isEqualTo("new");
@@ -762,17 +758,17 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
 
     @ParameterizedTest
     @ValueSource(strings = {"1,1", "1,2"})
-    void testRowDiffEndOfScan(String between) throws Exception {
+    void testDiffEndOfScan(String between) throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "base"));
         write(table, row(1, "b", "new"));
 
-        TableScan scan = rowDiff(table, between).newScan();
+        TableScan scan = diff(table, between).newScan();
         assertThat(scan.plan().splits()).hasSize(between.equals("1,1") ? 0 : 1);
         assertThatThrownBy(scan::plan).isInstanceOf(EndOfScanException.class);
 
         TableScan filtered =
-                rowDiff(table, between)
+                diff(table, between)
                         .withRowRanges(Collections.singletonList(new Range(0, 0)))
                         .newScan();
         assertThat(filtered.plan().splits()).isEmpty();
@@ -780,15 +776,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     @Test
-    void testRowDiffRequiresSnapshotEndpoints() throws Exception {
-        FileStoreTable table = create();
-        assertThatThrownBy(() -> rowDiff(table, "100,105").newScan().plan())
-                .isInstanceOf(RuntimeException.class)
-                .hasMessageContaining("snapshot-100");
-    }
-
-    @Test
-    void testRowDiffProtectsBothSnapshotsUntilRead() throws Exception {
+    void testDiffProtectsBothSnapshotsUntilRead() throws Exception {
         FileStoreTable table =
                 create().copy(
                                 Collections.singletonMap(
@@ -805,7 +793,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 GenericRow.of(text("old")));
         deleteRows(table, 1, 2);
 
-        ReadBuilder builder = rowDiff(table, "2,4");
+        ReadBuilder builder = diff(table, "2,4");
         DataEvolutionBatchScan scan = (DataEvolutionBatchScan) builder.newScan();
         List<Split> splits = scan.plan().splits();
         assertThat(collect(builder, splits)).containsExactly(row(0, "a", "new"));
@@ -829,7 +817,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     @Test
-    void testRowDiffUsesRetainedTagsAfterSnapshotExpiry() throws Exception {
+    void testDiffUsesRetainedTagsAfterSnapshotExpiry() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "base"));
         table.createTag("base", 1);
@@ -841,23 +829,53 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
                 .expire();
         assertThat(table.snapshotManager().snapshotExists(2)).isFalse();
-        assertThat(collect(rowDiff(table, "start,end"))).containsExactly(row(2, "c", "new"));
+        assertThat(collect(diff(table, "start,end"))).containsExactly(row(2, "c", "new"));
 
         deleteRows(table, 0);
         table.newExpireSnapshots()
                 .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
                 .expire();
         assertThat(table.snapshotManager().snapshotExists(3)).isFalse();
-        assertThat(collect(rowDiff(table, "start,end"))).containsExactly(row(2, "c", "new"));
+        assertThat(collect(diff(table, "start,end"))).containsExactly(row(2, "c", "new"));
 
-        // The tag interval cannot replace a missing intermediate snapshot.
-        assertThatThrownBy(() -> rowDiff(table, "base,end").newScan().plan())
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("Rebuild the baseline");
+        assertThat(collect(diff(table, "base,end")))
+                .containsExactlyInAnyOrder(row(1, "b", "before"), row(2, "c", "new"));
     }
 
     @Test
-    void testNumericRowDiffIgnoresTagConversion() throws Exception {
+    void testDiffWithoutIntermediateSnapshot() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        table.createTag("start", 1);
+        long start = table.snapshotManager().snapshot(1).timeMillis();
+        while (System.currentTimeMillis() <= start) {
+            Thread.sleep(1);
+        }
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("new")),
+                GenericRow.of(text("old")));
+        write(table, row(2, "c", "new"));
+        table.createTag("end", 3);
+        Map<String, String> options = new HashMap<>();
+        options.put(
+                "incremental-between-timestamp",
+                start + "," + table.snapshotManager().snapshot(3).timeMillis());
+        options.put("incremental-between-scan-mode", "diff");
+        assertThat(collect(table.copy(options).newReadBuilder()))
+                .containsExactlyInAnyOrder(row(0, "a", "new"), row(2, "c", "new"));
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(2)).isFalse();
+        assertThat(collect(diff(table, "start,end")))
+                .containsExactlyInAnyOrder(row(0, "a", "new"), row(2, "c", "new"));
+    }
+
+    @Test
+    void testNumericDiffIgnoresTagConversion() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "base"));
         write(table, row(1, "b", "new"));
@@ -865,11 +883,11 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 table.copy(
                         Collections.singletonMap(
                                 CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT.key(), "true"));
-        assertThat(collect(rowDiff(configured, "1,2"))).containsExactly(row(1, "b", "new"));
+        assertThat(collect(diff(configured, "1,2"))).containsExactly(row(1, "b", "new"));
     }
 
     @Test
-    void testRowDiffRejectsConflictingTags() throws Exception {
+    void testDiffRejectsConflictingTags() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "base"));
         write(table, row(1, "b", "old"));
@@ -878,12 +896,12 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         write(table, row(1, "c", "new"));
         table.tagManager().createTag(old, "old", null, Collections.emptyList(), false);
         table.createTag("current", 2);
-        assertThatThrownBy(() -> rowDiff(table, "old,current").newScan().plan())
+        assertThatThrownBy(() -> diff(table, "old,current").newScan().plan())
                 .isInstanceOf(IllegalStateException.class);
     }
 
     @Test
-    void testRowDiffSkipsCopiedRowsInPartialUpdate() throws Exception {
+    void testDiffSkipsCopiedRowsInPartialUpdate() throws Exception {
         FileStoreTable table = create();
         InternalRow[] original = new InternalRow[1000];
         InternalRow[] updates = new InternalRow[1000];
@@ -893,7 +911,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         }
         write(table, original);
         update(table, new String[] {"f2"}, 0, updates);
-        ReadBuilder builder = rowDiff(table, "1,2").withProjection(new int[] {0});
+        ReadBuilder builder = diff(table, "1,2").withProjection(new int[] {0});
         List<Split> splits = new ArrayList<>();
         for (Split split : builder.newScan().plan().splits()) {
             Split restored = SplitSerializer.deserialize(SplitSerializer.serialize(split));
@@ -903,12 +921,11 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         assertThat(collect(builder, splits))
                 .extracting(r -> r.getInt(0))
                 .containsExactly(0, 100, 200, 300, 400, 500, 600, 700, 800, 900);
-        assertThat(collect(rowDiff(table, "1,2").withProjection(new int[0]))).hasSize(10);
+        assertThat(collect(diff(table, "1,2").withProjection(new int[0]))).hasSize(10);
 
         List<Range> ranges =
                 Arrays.asList(new Range(0, 1), new Range(300, 301), new Range(900, 901));
-        ReadBuilder sparse =
-                rowDiff(table, "1,2").withProjection(new int[] {0}).withRowRanges(ranges);
+        ReadBuilder sparse = diff(table, "1,2").withProjection(new int[] {0}).withRowRanges(ranges);
         List<Split> selected = sparse.newScan().plan().splits();
         assertThat(selected).hasSize(1);
         // Each extra range adds only its bounds in the start and end splits.
@@ -923,7 +940,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testRowDiffAfterDrop(boolean reuseName) throws Exception {
+    void testDiffAfterDrop(boolean reuseName) throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "old"), row(1, "b", "old"));
         update(
@@ -937,12 +954,12 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
             table.schemaManager().commitChanges(SchemaChange.addColumn("f2", DataTypes.INT()));
         }
         FileStoreTable latest = table.copyWithLatestSchema();
-        ReadBuilder builder = rowDiff(latest, "1,2").withProjection(new int[] {0});
+        ReadBuilder builder = diff(latest, "1,2").withProjection(new int[] {0});
         assertThat(collect(builder)).extracting(r -> r.getInt(0)).containsExactly(0);
     }
 
     @Test
-    void testRowDiffIgnoresLaterFieldOptions() throws Exception {
+    void testDiffIgnoresLaterFieldOptions() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "old"), row(1, "b", "old"));
         update(
@@ -953,28 +970,28 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 GenericRow.of(text("old")));
         table.schemaManager().commitChanges(SchemaChange.addColumn("extra", DataTypes.INT()));
         table.schemaManager()
-                .commitChanges(SchemaChange.setOption("fields.extra.stats-mode", "full"));
+                .commitChanges(
+                        SchemaChange.setOption("fields.extra.stats-mode", "full"),
+                        SchemaChange.setOption("file-index.bitmap.columns", "extra"),
+                        SchemaChange.setOption("file-index.bitmap.extra.test", "true"));
         FileStoreTable latest = table.copyWithLatestSchema();
-        assertThat(collect(rowDiff(latest, "1,2").withProjection(new int[] {0})))
+        assertThat(collect(diff(latest, "1,2").withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(0));
     }
 
     @Test
-    void testRowDiffAfterAddingBlob() throws Exception {
+    void testDiffAfterAddingBlob() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "old"));
         update(table, new String[] {"f2"}, 0, GenericRow.of(text("new")));
         table.schemaManager()
                 .commitChanges(SchemaChange.addColumn("extra", DataTypes.BYTES(), "__BLOB_FIELD"));
-        assertThat(
-                        collect(
-                                rowDiff(table.copyWithLatestSchema(), "1,2")
-                                        .withProjection(new int[] {0})))
+        assertThat(collect(diff(table.copyWithLatestSchema(), "1,2").withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(0));
     }
 
     @Test
-    void testRowDiffComparesEndpoints() throws Exception {
+    void testDiffComparesEndpoints() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "old"), row(1, "b", null), row(2, "c", "same"));
         update(
@@ -991,12 +1008,12 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 GenericRow.of(text("old")),
                 GenericRow.of(text("new")),
                 GenericRow.of(text("same")));
-        assertThat(collect(rowDiff(table, "1,3"))).containsExactly(row(1, "b", "new"));
-        assertThat(collect(rowDiff(table, "2,3"))).containsExactly(row(0, "a", "old"));
+        assertThat(collect(diff(table, "1,3"))).containsExactly(row(1, "b", "new"));
+        assertThat(collect(diff(table, "2,3"))).containsExactly(row(0, "a", "old"));
     }
 
     @Test
-    void testRowDiffAcrossFilesAndDeletes() throws Exception {
+    void testDiffAcrossFilesAndDeletes() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "old"), row(1, "b", "old"));
         write(table, row(2, "c", "old"), row(3, "d", "old"));
@@ -1014,18 +1031,18 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 GenericRow.of(text("changed")),
                 GenericRow.of(text("d")));
         write(table, row(4, "added", "new"));
-        assertThat(collect(rowDiff(table, "2,6").withProjection(new int[] {0})))
+        assertThat(collect(diff(table, "2,6").withProjection(new int[] {0})))
                 .containsExactlyInAnyOrder(GenericRow.of(2), GenericRow.of(4));
         assertThat(
                         collect(
-                                rowDiff(table, "2,6")
+                                diff(table, "2,6")
                                         .withRowRanges(
                                                 Arrays.asList(new Range(0, 0), new Range(3, 3)))))
                 .isEmpty();
     }
 
     @Test
-    void testRowDiffComparesUnprojectedMultisetCounts() throws Exception {
+    void testDiffComparesUnprojectedMultisetCounts() throws Exception {
         catalog.createTable(
                 identifier(),
                 Schema.newBuilder()
@@ -1043,12 +1060,52 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         write(table, GenericRow.of(0, once), GenericRow.of(1, once));
         update(table, new String[] {"items"}, 0, GenericRow.of(once), GenericRow.of(twice));
 
-        assertThat(collect(rowDiff(table, "1,2").withProjection(new int[] {0})))
+        assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(1));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testDiffComparesVideoFramesAndUnresolvedViews(boolean video) throws Exception {
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("payload", DataTypes.BLOB())
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.WRITE_ONLY.key(), "true");
+        if (video) {
+            schema.option(CoreOptions.VIDEO_FRAME_FIELD.key(), "payload");
+        } else {
+            schema.option(CoreOptions.BLOB_FIELD.key(), "payload")
+                    .option(CoreOptions.BLOB_VIEW_FIELD.key(), "payload")
+                    .option(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED.key(), "false");
+        }
+        catalog.createTable(identifier(), schema.build(), false);
+        FileStoreTable table = getTableDefault();
+        Blob first;
+        Blob second;
+        if (video) {
+            String uri =
+                    Files.write(tempPath.resolve("source.mp4"), new byte[] {1, 2, 3})
+                            .toUri()
+                            .toString();
+            UriReader reader = UriReader.fromFile(table.fileIO());
+            first = Blob.fromDescriptor(reader, new VideoFrameDescriptor(uri, 0, 3, 0));
+            second = Blob.fromDescriptor(reader, new VideoFrameDescriptor(uri, 0, 3, 1));
+        } else {
+            first = Blob.fromView(new BlobViewStruct(identifier("upstream"), 1, 0L));
+            second = Blob.fromView(new BlobViewStruct(identifier("upstream"), 1, 1L));
+        }
+        write(table, GenericRow.of(0, first), GenericRow.of(1, second));
+        update(table, new String[] {"payload"}, 0, GenericRow.of(second), GenericRow.of(second));
+        assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(0));
+    }
+
     @Test
-    void testRowDiffComparesBlobContents() throws Exception {
+    void testDiffComparesBlobContents() throws Exception {
         FileStoreTable table =
                 create().copy(
                                 Collections.singletonMap(
@@ -1063,13 +1120,13 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 0,
                 GenericRow.of(new BlobData(new byte[] {1})),
                 GenericRow.of(new BlobData(new byte[] {3})));
-        assertThat(collect(rowDiff(table, "1,2").withProjection(new int[] {0})))
+        assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(1));
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testRowDiffNestedBlobContents(boolean map) throws Exception {
+    void testDiffNestedBlobContents(boolean map) throws Exception {
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -1098,22 +1155,19 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                         : new GenericArray(new Object[] {second, null});
         write(table, GenericRow.of(0, original), GenericRow.of(1, original));
         update(table, new String[] {"payload"}, 0, GenericRow.of(original), GenericRow.of(changed));
-        assertThat(collect(rowDiff(table, "1,2").withProjection(new int[] {0})))
+        assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(1));
 
         table.schemaManager().commitChanges(SchemaChange.dropColumn("payload"));
         assertThat(
                         collect(
-                                rowDiff(
-                                                (FileStoreTable)
-                                                        catalog.getTable(identifier("nested")),
-                                                "1,2")
+                                diff((FileStoreTable) catalog.getTable(identifier("nested")), "1,2")
                                         .withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(1));
     }
 
     @Test
-    void testRowDiffComparesNestedValues() throws Exception {
+    void testDiffComparesNestedValues() throws Exception {
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -1135,12 +1189,12 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                         Collections.singletonMap(text("k"), new GenericArray(new int[] {1, 3})));
         write(table, GenericRow.of(0, original), GenericRow.of(1, original));
         update(table, new String[] {"metrics"}, 0, GenericRow.of(original), GenericRow.of(changed));
-        assertThat(collect(rowDiff(table, "1,2").withProjection(new int[] {0})))
+        assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
                 .containsExactly(GenericRow.of(1));
     }
 
     @Test
-    void testRowDiffNetChanges() throws Exception {
+    void testDiffNetChanges() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "base"));
         write(table, row(1, "b", "base"));
@@ -1152,21 +1206,17 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         table.createTag("end", 6);
         write(table, row(4, "e", "later"));
 
-        assertThat(collect(rowDiff(table, "2,6")))
+        assertThat(collect(diff(table, "2,6")))
                 .containsExactlyInAnyOrder(row(0, "a", "last"), row(2, "c", "new"));
-        assertThat(collect(rowDiff(table, "start,end").withProjection(new int[] {0})))
+        assertThat(collect(diff(table, "start,end").withProjection(new int[] {0})))
                 .containsExactlyInAnyOrder(GenericRow.of(0), GenericRow.of(2));
         assertThat(
                         collect(
-                                rowDiff(table, "2,6")
+                                diff(table, "2,6")
                                         .withRowRanges(Collections.singletonList(new Range(1, 3)))))
                 .containsExactly(row(2, "c", "new"));
-        assertThat(collect(rowDiff(table, "5,6"))).isEmpty();
-        assertThat(collect(rowDiff(table, "6,6"))).isEmpty();
-    }
-
-    private ReadBuilder rowDiff(FileStoreTable table, String between) {
-        return incremental(table, between, "row-diff");
+        assertThat(collect(diff(table, "5,6"))).isEmpty();
+        assertThat(collect(diff(table, "6,6"))).isEmpty();
     }
 
     private FileStoreTable create() throws Exception {
@@ -1175,13 +1225,9 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     private ReadBuilder diff(FileStoreTable table, String between) {
-        return incremental(table, between, "diff");
-    }
-
-    private ReadBuilder incremental(FileStoreTable table, String between, String mode) {
         Map<String, String> options = new HashMap<>();
         options.put("incremental-between", between);
-        options.put("incremental-between-scan-mode", mode);
+        options.put("incremental-between-scan-mode", "diff");
         return table.copy(options).newReadBuilder();
     }
 

@@ -5845,10 +5845,7 @@ public class CoreOptions implements Serializable {
                 "Scan changelog files for the table which produces changelog files. Otherwise, scan newly changed files."),
         DELTA("delta", "Scan newly changed files between snapshots."),
         CHANGELOG("changelog", "Scan changelog files between snapshots."),
-        DIFF("diff", "Get diff by comparing data of end snapshot with data of start snapshot."),
-        ROW_DIFF(
-                "row-diff",
-                "Read rows added or changed between two Data Evolution snapshots, excluding deletions.");
+        DIFF("diff", "Get diff by comparing data of end snapshot with data of start snapshot.");
 
         private final String value;
         private final String description;

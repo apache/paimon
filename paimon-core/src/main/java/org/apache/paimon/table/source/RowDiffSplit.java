@@ -18,11 +18,12 @@
 
 package org.apache.paimon.table.source;
 
-import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobRef;
+import org.apache.paimon.data.BlobView;
 import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.globalindex.DataEvolutionBatchScan;
+import org.apache.paimon.data.VideoFrameDescriptor;
+import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataOutputView;
@@ -42,17 +43,14 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.OptionalLong;
-import java.util.Set;
 import java.util.TreeMap;
-import java.util.stream.IntStream;
-
-import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** End-snapshot candidates with the matching start-snapshot files for worker-side comparison. */
 public final class RowDiffSplit extends IndexedSplit {
@@ -90,63 +88,27 @@ public final class RowDiffSplit extends IndexedSplit {
         return OptionalLong.empty();
     }
 
-    private static TableScan.Plan scan(
-            FileStoreTable table, Snapshot snapshot, List<Range> ranges) {
-        RowRangeIndex index = RowRangeIndex.create(ranges);
-        List<Split> splits =
-                table.newSnapshotReader()
-                        .withMode(ScanMode.ALL)
-                        .withSnapshot(snapshot)
-                        .withRowRangeIndex(index)
-                        .read()
-                        .splits();
-        return DataEvolutionBatchScan.wrapToIndexSplits(splits, index, null);
-    }
-
-    // The planner rejects schema changes inside the interval. Later DDL must not change
-    // which columns are compared, even if the output projection no longer includes them.
-    private static FileStoreTable comparisonTable(FileStoreTable table, long schemaId) {
-        return table.schema().id() == schemaId ? table : table.copyWithHistoricalSchema(schemaId);
-    }
-
-    /** Pair each end split with the overlapping start files for comparison. */
-    public static TableScan.Plan attach(
-            FileStoreTable table,
-            Snapshot start,
-            List<Range> candidates,
-            Set<Integer> fields,
-            TableScan.Plan end) {
-        if (fields.isEmpty() || end.splits().isEmpty()) {
-            return end;
-        }
-        checkState(
-                !table.coreOptions().queryAuthEnabled(),
-                "Row diff cannot compare masked columns with query authorization.");
-        table = comparisonTable(table, start.schemaId());
-        RowType type = table.rowType();
-        int[] projection =
-                IntStream.range(0, type.getFieldCount())
-                        .filter(i -> fields.contains(type.getFields().get(i).id()))
-                        .toArray();
-        // Compaction can change file boundaries. Match intervals by row ID, not by file name.
+    /** Pair the two endpoint inventories by row ID even if compaction changed file boundaries. */
+    public static List<Split> attach(
+            List<DataSplit> start, List<Split> end, long schemaId, int[] projection) {
         NavigableMap<Range, DataSplit> starts =
                 new TreeMap<>(Comparator.comparingLong(range -> range.from));
-        for (Split split : scan(table, start, candidates).splits()) {
-            IndexedSplit indexed = (IndexedSplit) split;
-            for (Range r : indexed.rowRanges()) {
-                starts.put(r, indexed.dataSplit());
+        for (DataSplit split : start) {
+            for (Range range :
+                    GlobalIndexBuilderUtils.calcRowRanges(Collections.singletonList(split))) {
+                starts.put(range, split);
             }
         }
         List<Split> result = new ArrayList<>();
-        for (Split split : end.splits()) {
+        for (Split split : end) {
             IndexedSplit indexed = (IndexedSplit) split;
             List<Split> before = matchingSplits(starts, indexed.rowRanges());
             result.add(
                     before.isEmpty()
                             ? indexed
-                            : new RowDiffSplit(indexed, before, start.schemaId(), projection));
+                            : new RowDiffSplit(indexed, before, schemaId, projection));
         }
-        return () -> result;
+        return result;
     }
 
     private static List<Split> matchingSplits(
@@ -194,7 +156,11 @@ public final class RowDiffSplit extends IndexedSplit {
     IndexedSplit refine(FileStoreTable table) {
         RoaringNavigableMap64 keep = new RoaringNavigableMap64();
         rowRanges().forEach(keep::addRange);
-        keep.andNot(unchanged(comparisonTable(table, schemaId)));
+        keep.andNot(
+                unchanged(
+                        table.schema().id() == schemaId
+                                ? table
+                                : table.copyWithHistoricalSchema(schemaId)));
         return new IndexedSplit(dataSplit(), keep.toRangeList(), null);
     }
 
@@ -243,6 +209,19 @@ public final class RowDiffSplit extends IndexedSplit {
     }
 
     private static boolean equalBlobs(Blob left, Blob right) {
+        if ((left instanceof BlobView && !((BlobView) left).isResolved())
+                || (right instanceof BlobView && !((BlobView) right).isResolved())) {
+            return left instanceof BlobView
+                    && right instanceof BlobView
+                    && ((BlobView) left).viewStruct().equals(((BlobView) right).viewStruct());
+        }
+        VideoFrameDescriptor aFrame = VideoFrameDescriptor.fromBlob(left);
+        VideoFrameDescriptor bFrame = VideoFrameDescriptor.fromBlob(right);
+        if (aFrame != null || bFrame != null) {
+            if (aFrame == null || bFrame == null || aFrame.frameIndex() != bFrame.frameIndex()) {
+                return false;
+            }
+        }
         if (left.equals(right)) {
             return true;
         }

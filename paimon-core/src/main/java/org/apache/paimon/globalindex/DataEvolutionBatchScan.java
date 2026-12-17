@@ -42,20 +42,14 @@ import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.AbstractBatchTableScan;
 import org.apache.paimon.table.source.AppendBatchTableScan;
-import org.apache.paimon.table.source.DataEvolutionChangePlanner;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DataTableScan;
 import org.apache.paimon.table.source.InnerTableScan;
 import org.apache.paimon.table.source.PlanImpl;
 import org.apache.paimon.table.source.QueryAuthSplit;
-import org.apache.paimon.table.source.RowDiffSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
-import org.apache.paimon.table.source.snapshot.EmptyResultStartingScanner;
-import org.apache.paimon.table.source.snapshot.IncrementalDiffStartingScanner;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
-import org.apache.paimon.table.source.snapshot.StartingScanner;
-import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.Preconditions;
@@ -70,7 +64,6 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
@@ -102,7 +95,6 @@ public class DataEvolutionBatchScan implements DataTableScan {
     private boolean rowIdFilterDeferred;
     private RowRangeIndex pushedRowRangeIndex;
     private GlobalIndexResult globalIndexResult;
-    @Nullable private String startReadProtectionTag;
 
     public DataEvolutionBatchScan(FileStoreTable wrapped, AppendBatchTableScan batchScan) {
         this.table = wrapped;
@@ -338,57 +330,11 @@ public class DataEvolutionBatchScan implements DataTableScan {
 
     @Override
     public Plan plan() {
-        CoreOptions options = table.coreOptions();
-        if (options.startupMode() == CoreOptions.StartupMode.INCREMENTAL
-                && options.incrementalBetweenScanMode()
-                        == CoreOptions.IncrementalBetweenScanMode.ROW_DIFF) {
-            return planRowDiff();
-        }
         return table.coreOptions()
                         .toConfiguration()
                         .get(CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED)
                 ? planWithIndexQuery()
                 : planEager();
-    }
-
-    private Plan planRowDiff() {
-        Preconditions.checkArgument(
-                globalIndexResult == null,
-                "Cannot use an external global-index result for row-diff.");
-        StartingScanner scanner = batchScan.prepareStartingScanner();
-        if (scanner instanceof EmptyResultStartingScanner) {
-            return batchScan.plan();
-        }
-        Preconditions.checkState(
-                scanner instanceof IncrementalDiffStartingScanner,
-                "row-diff requires an incremental snapshot interval.");
-        IncrementalDiffStartingScanner diff = (IncrementalDiffStartingScanner) scanner;
-        Set<Integer> fields = new HashSet<>();
-        List<Range> changes =
-                new DataEvolutionChangePlanner(table)
-                        .candidateRanges(diff.start(), diff.end(), fields);
-        if (pushedRowRangeIndex != null) {
-            changes = Range.and(changes, pushedRowRangeIndex.ranges());
-        }
-        if (changes.isEmpty()) {
-            return batchScan.planEmpty();
-        }
-
-        batchScan.withStartingSnapshot(diff.end());
-        // Keep comparison columns even when the caller projects only a key.
-        if (!fields.isEmpty()) {
-            batchScan.withReadType(null);
-        }
-        withRowRanges(changes);
-        Plan end = planEager();
-        // The batch scan protects the end. Comparisons also read start files on workers.
-        Duration retention = table.coreOptions().scanPlanAutoTagTimeRetained();
-        if (retention != null && !fields.isEmpty() && !end.splits().isEmpty()) {
-            startReadProtectionTag =
-                    new BatchReadTagCreator(table.tagManager(), table.snapshotManager(), retention)
-                            .createReadTag(diff.start());
-        }
-        return RowDiffSplit.attach(table, diff.start(), changes, fields, end);
     }
 
     private Plan planEager() {
@@ -644,11 +590,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
 
     @Override
     public List<String> readProtectionTagNames() {
-        List<String> tags = new ArrayList<>(batchScan.readProtectionTagNames());
-        if (startReadProtectionTag != null) {
-            tags.add(startReadProtectionTag);
-        }
-        return tags;
+        return batchScan.readProtectionTagNames();
     }
 
     private static boolean supportsIndexQuery(CoreOptions options) {

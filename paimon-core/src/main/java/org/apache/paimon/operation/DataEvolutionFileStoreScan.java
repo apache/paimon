@@ -59,6 +59,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.manifest.ManifestFileMeta.allContainsRowId;
@@ -245,7 +246,7 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
 
             return splitByRowId.stream()
                     .filter(group -> inputFilter == null || filterByStats(group))
-                    .flatMap(group -> pruneByReadType(group).stream())
+                    .flatMap(group -> pruneByReadType(group, Collections.emptySet()).stream())
                     .map(entry -> dropStats ? dropStats(entry) : entry)
                     .collect(Collectors.toList());
         } else if (dropStats) {
@@ -268,8 +269,13 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
     }
 
     /** Prunes a complete dependency group after identifying the changed RowIDs. */
-    public List<ManifestEntry> pruneIncrementalDiffDependencies(List<ManifestEntry> group) {
-        List<ManifestEntry> dependencies = pruneByReadType(group);
+    public List<ManifestEntry> pruneIncrementalDiffDependencies(
+            List<ManifestEntry> group, Set<Integer> comparison) {
+        List<ManifestEntry> dependencies =
+                readType != null && readType.containsField(SpecialFields.SEQUENCE_NUMBER.name())
+                        // The newest file can supply the sequence number without projected columns.
+                        ? group
+                        : pruneByReadType(group, comparison);
         return dropStats && (inputFilter != null || manifestEntryFilter != null)
                 ? dependencies.stream().map(this::dropStats).collect(Collectors.toList())
                 : dependencies;
@@ -290,18 +296,16 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
      * still kept when the kept files are all blob/vector-store files, which may cover only part of
      * the group's row-id range.
      */
-    private List<ManifestEntry> pruneByReadType(List<ManifestEntry> group) {
-        // The latest sequence number may come from a file with no projected user columns.
-        if (readType == null
-                || group.size() <= 1
-                || readType.containsField(SpecialFields.SEQUENCE_NUMBER.name())) {
+    private List<ManifestEntry> pruneByReadType(
+            List<ManifestEntry> group, Set<Integer> comparison) {
+        if (readType == null || group.size() <= 1) {
             return group;
         }
-        Set<Integer> filterFieldIds = Collections.emptySet();
+        Set<Integer> filterFieldIds = comparison;
         if (inputFilter != null) {
             // executeFilter may need columns absent from the output projection. Keep their latest
             // files too, otherwise widening the reader could see an older value or a null.
-            filterFieldIds = new HashSet<>();
+            filterFieldIds = new HashSet<>(comparison);
             Set<String> filterFields = PredicateVisitor.collectFieldNames(inputFilter);
             for (DataField field : schema.fields()) {
                 if (filterFields.contains(field.name())) {
@@ -370,7 +374,14 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         return isBlobFile(file.fileName()) || isVectorStoreFile(file.fileName());
     }
 
-    private Set<Integer> fileFieldIdsForEntry(ManifestEntry entry) {
+    public int[] comparisonProjection(long schemaId, Set<Integer> fields) {
+        List<DataField> schemaFields = scanTableSchema(schemaId).fields();
+        return IntStream.range(0, schemaFields.size())
+                .filter(i -> fields.contains(schemaFields.get(i).id()))
+                .toArray();
+    }
+
+    public Set<Integer> fileFieldIdsForEntry(ManifestEntry entry) {
         return fileFieldIdsCache.computeIfAbsent(
                 Pair.of(entry.file().schemaId(), entry.file().writeCols()),
                 pair -> {

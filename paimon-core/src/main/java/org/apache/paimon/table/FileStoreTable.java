@@ -24,6 +24,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fileindex.FileIndexOptions;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.io.cache.FileReadCache;
@@ -58,6 +59,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 /**
  * An abstraction layer above {@link FileStore} to provide reading and writing of {@link
@@ -183,13 +185,20 @@ public interface FileStoreTable extends DataTable {
         Map<String, String> merged =
                 AbstractFileStoreTable.excludeCurrentSchemaFieldOptions(
                         historical, Options.fromMap(options()), Collections.emptySet());
-        String prefix = CoreOptions.FIELDS_PREFIX + ".";
-        merged.keySet().removeIf(key -> key.startsWith(prefix));
+        // File index declarations and per-column settings follow the historical schema.
+        // Runtime switches such as file-index.read.enabled still apply.
+        Predicate<String> fieldOption =
+                key ->
+                        key.startsWith(CoreOptions.FIELDS_PREFIX + ".")
+                                || (key.startsWith(FileIndexOptions.FILE_INDEX + ".")
+                                        && (key.endsWith("." + FileIndexOptions.COLUMNS)
+                                                || key.split("\\.").length == 4));
+        merged.keySet().removeIf(fieldOption);
         historical
                 .options()
                 .forEach(
                         (key, value) -> {
-                            if (key.startsWith(prefix)) {
+                            if (fieldOption.test(key)) {
                                 merged.put(key, value);
                             }
                         });

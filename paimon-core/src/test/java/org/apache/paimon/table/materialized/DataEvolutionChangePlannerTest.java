@@ -28,7 +28,6 @@ import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
-import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
@@ -48,7 +47,6 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
-import org.apache.paimon.table.source.DataEvolutionChangePlanner;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataTypes;
@@ -62,14 +60,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -96,39 +91,6 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
                 .hasValue(Collections.singletonList(new Range(2, 2)));
         assertThat(plan(source, unrelated, appended, "value"))
                 .hasValue(Collections.singletonList(new Range(0, 2)));
-    }
-
-    @Test
-    public void testPrefetchesDeltasInParallel() throws Exception {
-        FileStoreTable source = createUnpartitionedSource();
-        Snapshot start = append(source, GenericRow.of(10, 100));
-        Snapshot first = append(source, GenericRow.of(11, 110));
-        Snapshot end = append(source, GenericRow.of(12, 120));
-
-        CountDownLatch secondOpened = new CountDownLatch(1);
-        TraceableFileIO io =
-                new TraceableFileIO() {
-                    @Override
-                    public SeekableInputStream newInputStream(Path path) throws IOException {
-                        if (path.getName().equals(first.deltaManifestList())) {
-                            try {
-                                assertThat(secondOpened.await(30, TimeUnit.SECONDS)).isTrue();
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                throw new IOException(e);
-                            }
-                        } else if (path.getName().equals(end.deltaManifestList())) {
-                            secondOpened.countDown();
-                        }
-                        return super.newInputStream(path);
-                    }
-                };
-        FileStoreTable observed =
-                FileStoreTableFactory.create(io, source.location())
-                        .copy(
-                                Collections.singletonMap(
-                                        CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "3"));
-        assertThat(plan(observed, start, end)).hasValue(Collections.singletonList(new Range(1, 2)));
     }
 
     @Test
@@ -241,59 +203,10 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         Snapshot compacted = latest(source);
         assertThat(compacted.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
         assertThat(plan(source, before, compacted, "value")).hasValue(Collections.emptyList());
-        assertThat(rowDiffSplits(source, before, compacted)).isEmpty();
-        List<Split> changes = rowDiffSplits(source, initial, compacted);
-        assertThat(changes).hasSize(1);
-        assertThat(((IndexedSplit) changes.get(0)).rowRanges()).containsExactly(new Range(0, 0));
-    }
-
-    @Test
-    public void testRejectsReusedSnapshotIdAfterRollback() throws Exception {
-        FileStoreTable source = createUnpartitionedSource();
-        Snapshot start = append(source, GenericRow.of(10, 100));
-        Snapshot old = append(source, GenericRow.of(11, 110));
-        source.rollbackTo(start.id());
-        Snapshot replacement = append(source, GenericRow.of(12, 120));
-        Snapshot end = append(source, GenericRow.of(13, 130));
-        assertThat(replacement.id()).isEqualTo(old.id());
-
-        DataEvolutionChangePlanner planner = new DataEvolutionChangePlanner(source);
-        assertThatThrownBy(() -> planner.candidateRanges(old, end, new HashSet<>()))
-                .isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(() -> planner.candidateRanges(start, old, new HashSet<>()))
-                .isInstanceOf(IllegalStateException.class);
-        assertThat(planner.candidateRanges(replacement, end, new HashSet<>()))
-                .containsExactly(new Range(2, 2));
-    }
-
-    @Test
-    public void testRollbackDrainsOnlyCurrentPrefetchBatch() throws Exception {
-        FileStoreTable source = createUnpartitionedSource();
-        Snapshot start = append(source, GenericRow.of(10, 100));
-        Snapshot old = append(source, GenericRow.of(11, 110));
-        source.rollbackTo(start.id());
-        append(source, GenericRow.of(12, 120));
-        Snapshot prefetched = append(source, GenericRow.of(13, 130));
-        Snapshot end = append(source, GenericRow.of(14, 140));
-
-        Set<String> opened = ConcurrentHashMap.newKeySet();
-        TraceableFileIO io =
-                new TraceableFileIO() {
-                    @Override
-                    public SeekableInputStream newInputStream(Path path) throws IOException {
-                        opened.add(path.getName());
-                        return super.newInputStream(path);
-                    }
-                };
-        FileStoreTable observed =
-                FileStoreTableFactory.create(io, source.location())
-                        .copy(
-                                Collections.singletonMap(
-                                        CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "2"));
-        assertThat(plan(observed, old, end)).isEmpty();
-        assertThat(opened)
-                .contains(prefetched.deltaManifestList())
-                .doesNotContain(end.deltaManifestList());
+        assertThat(read(diff(source, before, compacted))).isEmpty();
+        assertThat(read(diff(source, initial, compacted)))
+                .extracting(row -> row.getInt(0))
+                .containsExactly(20);
     }
 
     @Test
@@ -305,12 +218,6 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         source.snapshotManager().deleteSnapshot(intermediate.id());
 
         assertThat(plan(source, initial, end, "value")).isEmpty();
-        assertThatThrownBy(
-                        () ->
-                                new DataEvolutionChangePlanner(source)
-                                        .candidateRanges(initial, end, new HashSet<>()))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("Rebuild the baseline");
     }
 
     @Test
@@ -345,18 +252,21 @@ public class DataEvolutionChangePlannerTest extends TableTestBase {
         Snapshot before = append(source, GenericRow.of(7, 11));
         assertThat(new DataEvolutionRowIdReassigner(source).reassign().reassigned).isTrue();
         Snapshot end = append(source, GenericRow.of(9, 21));
-        assertThatThrownBy(() -> rowDiffSplits(source, before, end))
+        assertThat(plan(source, before, end, "value")).isEmpty();
+        assertThatThrownBy(() -> diff(source, before, end).newReadBuilder().newScan().plan())
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("row ID reassignment");
-
-        assertThat(plan(source, before, latest(source), "value")).isEmpty();
+        source.snapshotManager().deleteSnapshot(end.id() - 1);
+        assertThatThrownBy(() -> diff(source, before, end).newReadBuilder().newScan().plan())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("row ID reassignment");
     }
 
-    private List<Split> rowDiffSplits(FileStoreTable source, Snapshot start, Snapshot end) {
+    private static FileStoreTable diff(FileStoreTable source, Snapshot before, Snapshot end) {
         Map<String, String> options = new HashMap<>();
-        options.put("incremental-between", start.id() + "," + end.id());
-        options.put("incremental-between-scan-mode", "row-diff");
-        return source.copy(options).newReadBuilder().newScan().plan().splits();
+        options.put("incremental-between", before.id() + "," + end.id());
+        options.put("incremental-between-scan-mode", "diff");
+        return source.copy(options);
     }
 
     private FileStoreTable createUnpartitionedSource() throws Exception {
