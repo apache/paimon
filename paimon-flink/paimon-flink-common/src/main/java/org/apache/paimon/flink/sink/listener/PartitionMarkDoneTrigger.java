@@ -350,17 +350,26 @@ public class PartitionMarkDoneTrigger {
 
     @VisibleForTesting
     Optional<LocalDateTime> extractDateTime(String partition) {
+        LinkedHashMap<String, String> spec = extractPartitionSpecFromPath(new Path(partition));
+        boolean hasNullDateKey = !datePartitionKeys.isEmpty() && normalizeDatePartitionValues(spec);
+        if (timeExtractor == null) {
+            throw new NullPointerException("timeExtractor must not be null");
+        }
         try {
-            LinkedHashMap<String, String> spec = extractPartitionSpecFromPath(new Path(partition));
-            if (legacyPartitionName && !datePartitionKeys.isEmpty()) {
-                normalizeDatePartitionValues(spec);
-            }
             return Optional.of(timeExtractor.extract(spec));
         } catch (DateTimeParseException e) {
             LOG.warn(
                     "Can't extract datetime from partition {}, please check configuration items 'partition.timestamp-formatter' and 'partition.timestamp-pattern'.",
                     partition);
             return Optional.empty();
+        } catch (NullPointerException e) {
+            if (hasNullDateKey) {
+                LOG.debug(
+                        "Can't extract datetime from partition {} because a DATE partition key used for time extraction has default/null value.",
+                        partition);
+                return Optional.empty();
+            }
+            throw e;
         }
     }
 
@@ -377,19 +386,29 @@ public class PartitionMarkDoneTrigger {
         return dateKeys.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(dateKeys);
     }
 
-    private void normalizeDatePartitionValues(LinkedHashMap<String, String> spec) {
+    private boolean normalizeDatePartitionValues(LinkedHashMap<String, String> spec) {
+        boolean hasNullDateKey = false;
         for (String dateKey : datePartitionKeys) {
+            if (!spec.containsKey(dateKey)) {
+                continue;
+            }
             String value = spec.get(dateKey);
             if (value == null || value.equals(defaultPartitionName)) {
+                spec.put(dateKey, null);
+                hasNullDateKey = true;
+                continue;
+            }
+            if (!legacyPartitionName) {
                 continue;
             }
             try {
                 spec.put(dateKey, LocalDate.ofEpochDay(Integer.parseInt(value)).toString());
             } catch (NumberFormatException ignored) {
-                // Leave non-numeric values (e.g. yyyy-MM-dd when partition.legacy-name=false,
-                // or default/invalid partition values) untouched.
+                // Leave non-numeric values (e.g. yyyy-MM-dd from non-legacy partition paths)
+                // untouched.
             }
         }
+        return hasNullDateKey;
     }
 
     public void snapshotState() throws Exception {

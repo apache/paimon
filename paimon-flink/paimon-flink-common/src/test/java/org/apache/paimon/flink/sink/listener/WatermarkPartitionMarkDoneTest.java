@@ -227,6 +227,74 @@ public class WatermarkPartitionMarkDoneTest extends TableTestBase {
         committer.close();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testWaterMarkDateNullPartitionWithParseableDefaultNotMarkedDone(
+            boolean legacyPartitionName) throws Exception {
+        Identifier identifier = identifier("T_DATE_NULL_" + legacyPartitionName);
+        Schema schema =
+                Schema.newBuilder()
+                        .column("dt", DataTypes.DATE())
+                        .column("v", DataTypes.INT())
+                        .partitionKeys("dt")
+                        .option(PARTITION_MARK_DONE_ACTION.key(), "success-file")
+                        .option(FILE_FORMAT.key(), CoreOptions.FILE_FORMAT_AVRO)
+                        .option(FlinkConnectorOptions.PARTITION_MARK_DONE_MODE.key(), "watermark")
+                        .option(FlinkConnectorOptions.PARTITION_TIME_INTERVAL.key(), "1 d")
+                        .option(FlinkConnectorOptions.PARTITION_IDLE_TIME_TO_DONE.key(), "15 min")
+                        .option(CoreOptions.PARTITION_TIMESTAMP_PATTERN.key(), "$dt")
+                        .option(CoreOptions.PARTITION_TIMESTAMP_FORMATTER.key(), "yyyy-MM-dd")
+                        .option(CoreOptions.PARTITION_DEFAULT_NAME.key(), "2000-01-01")
+                        .option(
+                                CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key(),
+                                String.valueOf(legacyPartitionName))
+                        .build();
+        catalog.createTable(identifier, schema, true);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+
+        TableWriteImpl<?> write = table.newWrite("user1");
+        TableCommitImpl commit = table.newCommit("user1");
+        StoreCommitter committer =
+                new StoreCommitter(table, commit, createMockContext(true, false));
+
+        int day1 = (int) LocalDate.of(2025, 3, 1).toEpochDay();
+        int day2 = (int) LocalDate.of(2025, 3, 3).toEpochDay();
+        String day1Dir = legacyPartitionName ? "20148" : "2025-03-01";
+        String day2Dir = legacyPartitionName ? String.valueOf(day2) : "2025-03-03";
+
+        write.write(GenericRow.of(null, 1));
+        write.write(GenericRow.of(day1, 2));
+        ManifestCommittable committable1 =
+                new ManifestCommittable(
+                        1L,
+                        LocalDateTime.parse("2025-03-01T12:00:00.00")
+                                .atZone(ZoneId.of("UTC"))
+                                .toInstant()
+                                .toEpochMilli());
+        write.prepareCommit(true, 1L).forEach(committable1::addFileCommittable);
+        committer.commit(Collections.singletonList(committable1));
+
+        write.write(GenericRow.of(day2, 3));
+        ManifestCommittable committable2 =
+                new ManifestCommittable(
+                        2L,
+                        LocalDateTime.parse("2025-03-03T00:00:00.00")
+                                .atZone(ZoneId.of("UTC"))
+                                .toInstant()
+                                .toEpochMilli());
+        write.prepareCommit(true, 2L).forEach(committable2::addFileCommittable);
+        committer.commit(Collections.singletonList(committable2));
+
+        validatePartitions(
+                table,
+                "dt",
+                Collections.singletonList(day1Dir),
+                Arrays.asList("2000-01-01", day2Dir));
+
+        write.close();
+        committer.close();
+    }
+
     private void validatePartitions(
             FileStoreTable table, List<String> donePartitions, List<String> pendingPartitions)
             throws Exception {

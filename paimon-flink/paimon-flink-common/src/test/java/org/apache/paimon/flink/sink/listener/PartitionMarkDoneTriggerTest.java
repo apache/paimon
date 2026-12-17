@@ -300,6 +300,142 @@ class PartitionMarkDoneTriggerTest {
                         nonLegacyTrigger.donePartitions(
                                 false, toEpochMillis("2025-03-02") + idleTime.toMillis() + 1))
                 .containsOnly("dt=2025-03-01/");
+
+        // 5) legacyPartitionName = true, parseable defaultPartitionName = "2000-01-01"
+        PartitionMarkDoneTrigger parseableDefaultLegacyTrigger =
+                new PartitionMarkDoneTrigger(
+                        state,
+                        extractor,
+                        partitionType,
+                        "2000-01-01",
+                        true,
+                        timeInterval,
+                        idleTime,
+                        toEpochMillis("2025-03-01"),
+                        false);
+        assertThat(parseableDefaultLegacyTrigger.extractDateTime("dt=2000-01-01/")).isEmpty();
+        int y2kEpochDay = (int) LocalDate.of(2000, 1, 1).toEpochDay();
+        assertThat(parseableDefaultLegacyTrigger.extractDateTime("dt=" + y2kEpochDay + "/"))
+                .contains(LocalDate.of(2000, 1, 1).atStartOfDay());
+        parseableDefaultLegacyTrigger.notifyPartition(
+                "dt=2000-01-01/", toEpochMillis("2025-03-01"));
+        parseableDefaultLegacyTrigger.notifyPartition(
+                "dt=" + y2kEpochDay + "/", toEpochMillis("2025-03-01"));
+        assertThat(parseableDefaultLegacyTrigger.donePartitions(false, toEpochMillis("2025-03-03")))
+                .containsOnly("dt=" + y2kEpochDay + "/");
+
+        // 6) legacyPartitionName = false, parseable defaultPartitionName = "2000-01-01"
+        PartitionMarkDoneTrigger parseableDefaultNonLegacyTrigger =
+                new PartitionMarkDoneTrigger(
+                        state,
+                        extractor,
+                        partitionType,
+                        "2000-01-01",
+                        false,
+                        timeInterval,
+                        idleTime,
+                        toEpochMillis("2025-03-01"),
+                        false);
+        assertThat(parseableDefaultNonLegacyTrigger.extractDateTime("dt=2000-01-01/")).isEmpty();
+        assertThat(parseableDefaultNonLegacyTrigger.extractDateTime("dt=2025-03-01/"))
+                .contains(LocalDate.of(2025, 3, 1).atStartOfDay());
+        parseableDefaultNonLegacyTrigger.notifyPartition(
+                "dt=2000-01-01/", toEpochMillis("2025-03-01"));
+        parseableDefaultNonLegacyTrigger.notifyPartition(
+                "dt=2025-03-01/", toEpochMillis("2025-03-01"));
+        assertThat(
+                        parseableDefaultNonLegacyTrigger.donePartitions(
+                                false, toEpochMillis("2025-03-03")))
+                .containsOnly("dt=2025-03-01/");
+
+        // 7) null pattern/formatter (uses first partition key) with parseable default
+        PartitionMarkDoneTrigger defaultPatternTrigger =
+                new PartitionMarkDoneTrigger(
+                        state,
+                        new PartitionTimeExtractor(null, null),
+                        partitionType,
+                        "2000-01-01",
+                        true,
+                        timeInterval,
+                        idleTime,
+                        toEpochMillis("2025-03-01"),
+                        false);
+        assertThat(defaultPatternTrigger.extractDateTime("dt=2000-01-01/")).isEmpty();
+        assertThat(defaultPatternTrigger.extractDateTime("dt=20148/"))
+                .contains(LocalDate.of(2025, 3, 1).atStartOfDay());
+
+        // 8) composite DATE keys: default marker on an UNUSED DATE key must not block extraction,
+        // while default marker on the USED DATE key returns empty
+        RowType twoDatePartitionType =
+                RowType.of(
+                        new DataType[] {DataTypes.DATE(), DataTypes.DATE()},
+                        new String[] {"dt", "extra_dt"});
+        PartitionMarkDoneTrigger twoDateTrigger =
+                new PartitionMarkDoneTrigger(
+                        state,
+                        extractor,
+                        twoDatePartitionType,
+                        "2000-01-01",
+                        true,
+                        timeInterval,
+                        idleTime,
+                        toEpochMillis("2025-03-01"),
+                        false);
+        assertThat(twoDateTrigger.extractDateTime("dt=20148/extra_dt=2000-01-01/"))
+                .contains(LocalDate.of(2025, 3, 1).atStartOfDay());
+        assertThat(twoDateTrigger.extractDateTime("dt=2000-01-01/extra_dt=20148/")).isEmpty();
+
+        // 9) prefix-colliding DATE keys ($dt1 vs dt)
+        RowType prefixDatePartitionType =
+                RowType.of(
+                        new DataType[] {DataTypes.DATE(), DataTypes.DATE()},
+                        new String[] {"dt", "dt1"});
+        PartitionMarkDoneTrigger prefixDateTrigger =
+                new PartitionMarkDoneTrigger(
+                        state,
+                        new PartitionTimeExtractor("$dt1", "yyyy-MM-dd"),
+                        prefixDatePartitionType,
+                        "2000-01-01",
+                        true,
+                        timeInterval,
+                        idleTime,
+                        toEpochMillis("2025-03-01"),
+                        false);
+        assertThat(prefixDateTrigger.extractDateTime("dt=2000-01-01/dt1=20148/"))
+                .contains(LocalDate.of(2025, 3, 1).atStartOfDay());
+        assertThat(prefixDateTrigger.extractDateTime("dt=20148/dt1=2000-01-01/")).isEmpty();
+
+        // 10) URL-escaped parseable default marker (e.g. timestamp default with colons)
+        PartitionMarkDoneTrigger escapedDefaultTrigger =
+                new PartitionMarkDoneTrigger(
+                        state,
+                        new PartitionTimeExtractor("$dt", "yyyy-MM-dd HH:mm:ss"),
+                        partitionType,
+                        "2000-01-01 00:00:00",
+                        true,
+                        timeInterval,
+                        idleTime,
+                        toEpochMillis("2025-03-01"),
+                        false);
+        assertThat(escapedDefaultTrigger.extractDateTime("dt=2000-01-01 00%3A00%3A00/")).isEmpty();
+
+        // 11) negative numeric defaultPartitionName = "-1"
+        PartitionMarkDoneTrigger negativeDefaultTrigger =
+                new PartitionMarkDoneTrigger(
+                        state,
+                        extractor,
+                        partitionType,
+                        "-1",
+                        true,
+                        timeInterval,
+                        idleTime,
+                        toEpochMillis("2025-03-01"),
+                        false);
+        assertThat(negativeDefaultTrigger.extractDateTime("dt=-1/")).isEmpty();
+        assertThat(negativeDefaultTrigger.extractDateTime("dt=-2/"))
+                .contains(LocalDate.of(1969, 12, 30).atStartOfDay());
+        assertThat(negativeDefaultTrigger.extractDateTime("dt=0/"))
+                .contains(LocalDate.of(1970, 1, 1).atStartOfDay());
     }
 
     private long toEpochMillis(String dt) {
