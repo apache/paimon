@@ -23,6 +23,7 @@ import org.apache.paimon.data.BlobArrayPlaceholder;
 import org.apache.paimon.data.BlobConsumer;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.data.BlobFetchMetricReporter;
+import org.apache.paimon.data.BlobViewStruct;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
@@ -173,7 +174,10 @@ final class ArrayBlobElementSerializer implements BlobElementSerializer {
         }
 
         @Override
-        public Object read(long payloadPosition, long payloadLength) {
+        public Object read(
+                long payloadPosition,
+                long payloadLength,
+                @Nullable BlobViewStruct accessLogReference) {
             SeekableInputStream in = inputStream();
             if (payloadPosition < 0
                     || payloadLength < MIN_PAYLOAD_LENGTH
@@ -270,7 +274,7 @@ final class ArrayBlobElementSerializer implements BlobElementSerializer {
                     if (elementLength == NULL_ELEMENT_LENGTH) {
                         blobs[i] = null;
                     } else {
-                        blobs[i] = readBlob(elementOffset, elementLength);
+                        blobs[i] = readBlob(elementOffset, elementLength, accessLogReference);
                         elementOffset += elementLength;
                     }
                 }

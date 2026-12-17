@@ -46,7 +46,7 @@ class BlobInlineReadOverflowTest {
 
         BlobElementSerializer.Reader reader = inlineReader(new byte[16]);
 
-        assertThatThrownBy(() -> reader.read(0, declaredLength))
+        assertThatThrownBy(() -> reader.read(0, declaredLength, null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Inline BLOB is too large")
                 .hasMessageContaining("blob-as-descriptor");
@@ -61,7 +61,7 @@ class BlobInlineReadOverflowTest {
 
         BlobElementSerializer.Reader reader = inlineReader(onDisk);
 
-        Blob blob = (Blob) reader.read(0, onDisk.length);
+        Blob blob = (Blob) reader.read(0, onDisk.length, null);
         assertThat(blob.toData()).isEqualTo(onDisk);
     }
 }

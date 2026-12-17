@@ -19,8 +19,10 @@
 package org.apache.paimon.format.blob;
 
 import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.BlobAccessLogger;
 import org.apache.paimon.data.BlobDescriptor;
 import org.apache.paimon.data.BlobRef;
+import org.apache.paimon.data.BlobViewStruct;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
@@ -59,11 +61,17 @@ abstract class AbstractBlobElementReader implements BlobElementSerializer.Reader
         return blobAsDescriptor;
     }
 
-    protected final Blob readBlob(long position, long length) {
+    protected final Blob readBlob(
+            long position, long length, @Nullable BlobViewStruct accessLogReference) {
         if (blobAsDescriptor) {
-            return new BlobRef(uriReader, new BlobDescriptor(filePath, position, length));
+            return new BlobRef(
+                    uriReader, new BlobDescriptor(filePath, position, length), accessLogReference);
         }
-        return Blob.fromData(readInlineBlob(position, length));
+        byte[] data = readInlineBlob(position, length);
+        if (accessLogReference != null) {
+            BlobAccessLogger.logContent(accessLogReference);
+        }
+        return Blob.fromData(data);
     }
 
     protected final byte[] readInlineBlob(long position, long length) {
