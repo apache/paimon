@@ -23,6 +23,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
@@ -55,8 +56,11 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.metrics.Gauge;
 import org.apache.paimon.metrics.MetricGroupImpl;
+import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.operation.metrics.ScanMetrics;
 import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.FieldTransform;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.RecordReader;
@@ -81,6 +85,7 @@ import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RangeHelper;
 import org.apache.paimon.utils.RowRangeIndex;
@@ -90,6 +95,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -1231,6 +1237,102 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .containsExactly(row(2, "c", "new"));
         assertThat(collect(diff(table, "5,6"))).isEmpty();
         assertThat(collect(diff(table, "6,6"))).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDiffRestoresRowsAfterRollback(boolean deleted) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        Snapshot original = table.latestSnapshot().get();
+        if (deleted) {
+            deleteRows(table, 0);
+        } else {
+            update(
+                    table,
+                    new String[] {"f2"},
+                    0,
+                    GenericRow.of(text("new")),
+                    GenericRow.of(text("old")));
+        }
+        try (FileStoreCommit commit = table.store().newCommit("restore", table)) {
+            assertThat(commit.rollbackToAsLatest(original)).isTrue();
+        }
+        assertThat(collect(diff(table, "2,3").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(0));
+        assertThat(collect(diff(table, "1,3"))).isEmpty();
+        write(table, row(2, "c", "new"));
+        assertThat(collect(diff(table, "2,4")))
+                .containsExactlyInAnyOrder(row(0, "a", "old"), row(2, "c", "new"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"allow", "filter", "mask", "deny"})
+    void testDiffQueryAuth(String rule) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"), row(2, "c", "old"));
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("new")),
+                GenericRow.of(text("new")),
+                GenericRow.of(text("old")));
+        TableQueryAuthResult result =
+                new TableQueryAuthResult(
+                        rule.equals("filter")
+                                ? Collections.singletonList(
+                                        JsonSerdeUtil.toFlatJson(
+                                                new PredicateBuilder(table.rowType()).equal(0, 1)))
+                                : null,
+                        rule.equals("mask")
+                                ? Collections.singletonMap(
+                                        "f2",
+                                        JsonSerdeUtil.toFlatJson(
+                                                new FieldTransform(
+                                                        new FieldRef(1, "f1", DataTypes.STRING()))))
+                                : null);
+        Catalog authCatalog = Mockito.mock(Catalog.class);
+        Mockito.when(authCatalog.authTableQuery(Mockito.any(), Mockito.any()))
+                .thenAnswer(
+                        call -> {
+                            List<String> selected = call.getArgument(1);
+                            if (rule.equals("deny")
+                                    && (selected == null || selected.contains("f2"))) {
+                                throw new IllegalArgumentException("Denied f2");
+                            }
+                            return rule.equals("mask")
+                                            && selected != null
+                                            && !selected.contains("f2")
+                                    ? new TableQueryAuthResult(null, null)
+                                    : result;
+                        });
+        Mockito.when(authCatalog.loadSnapshot(Mockito.any()))
+                .thenThrow(new UnsupportedOperationException());
+        CatalogEnvironment environment =
+                new CatalogEnvironment(
+                        identifier(), null, () -> authCatalog, null, null, null, false, false);
+        Map<String, String> options = new HashMap<>(table.options());
+        options.put("query-auth.enabled", "true");
+        FileStoreTable authorized =
+                FileStoreTableFactory.create(
+                        table.fileIO(),
+                        table.location(),
+                        table.schema().copy(options),
+                        environment);
+        if (rule.equals("deny")) {
+            assertThatThrownBy(() -> collect(diff(authorized, "1,2").withProjection(new int[] {0})))
+                    .hasRootCauseMessage("Denied f2");
+            return;
+        }
+        List<InternalRow> rows = collect(diff(authorized, "1,2").withProjection(new int[] {0}));
+        if (rule.equals("mask")) {
+            assertThat(rows).isEmpty();
+        } else if (rule.equals("filter")) {
+            assertThat(rows).containsExactly(GenericRow.of(1));
+        } else {
+            assertThat(rows).containsExactly(GenericRow.of(0), GenericRow.of(1));
+        }
     }
 
     private FileStoreTable create() throws Exception {

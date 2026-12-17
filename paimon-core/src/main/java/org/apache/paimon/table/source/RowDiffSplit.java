@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.source;
 
+import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobRef;
 import org.apache.paimon.data.BlobView;
@@ -28,6 +29,8 @@ import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataInputView;
 import org.apache.paimon.io.DataOutputView;
+import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.RowType;
@@ -38,6 +41,8 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.apache.paimon.utils.RowRangeIndex;
 
 import org.apache.paimon.shade.guava30.com.google.common.io.ByteStreams;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -183,31 +188,59 @@ public final class RowDiffSplit extends IndexedSplit {
                 : data.filterDataFile(file -> !comparisonOnly.contains(file.fileName())).get();
     }
 
-    IndexedSplit refine(FileStoreTable table) {
+    List<String> comparisonFields(TableSchema schema, SchemaManager manager) {
+        RowType current = schema.logicalRowType();
+        RowType historical =
+                schema.id() == schemaId ? current : manager.schema(schemaId).logicalRowType();
+        RowType compared = historical.project(projection);
+        for (String name : compared.getFieldNames()) {
+            if (!current.containsField(name)
+                    || historical.getField(name).id() != current.getField(name).id()) {
+                throw new IllegalArgumentException(
+                        "Cannot authorize historical DIFF column " + name);
+            }
+        }
+        return compared.getFieldNames();
+    }
+
+    IndexedSplit refine(FileStoreTable table, @Nullable TableQueryAuthResult auth) {
         RoaringNavigableMap64 keep = new RoaringNavigableMap64();
         rowRanges().forEach(keep::addRange);
-        keep.andNot(
-                unchanged(
-                        table.schema().id() == schemaId
-                                ? table
-                                : table.copyWithHistoricalSchema(schemaId)));
+        FileStoreTable comparison = table;
+        if (table.schema().id() != schemaId) {
+            comparison = table.copyWithHistoricalSchema(schemaId);
+            if (auth != null) {
+                auth.validateReadableWithoutRename(table.rowType(), comparison.rowType());
+            }
+        }
+        keep.andNot(unchanged(comparison, auth));
         return new IndexedSplit(outputSplit(dataSplit(), comparisonOnly), keep.toRangeList(), null);
     }
 
-    private RoaringNavigableMap64 unchanged(FileStoreTable table) {
+    private RoaringNavigableMap64 unchanged(
+            FileStoreTable table, @Nullable TableQueryAuthResult auth) {
         RowType readType = SpecialFields.rowTypeWithRowId(table.rowType().project(projection));
         int id = readType.getFieldCount() - 1;
         RoaringNavigableMap64 same = new RoaringNavigableMap64();
+        List<Split> leftSplits = before;
+        Split rightSplit = new IndexedSplit(dataSplit(), rowRanges(), null);
+        if (auth != null) {
+            if (auth.extractColumnMasking().containsKey(SpecialFields.ROW_ID.name())) {
+                throw new IllegalArgumentException("DIFF requires an unmasked _ROW_ID.");
+            }
+            leftSplits = auth.convertPlan(() -> before).splits();
+            rightSplit = new QueryAuthSplit(rightSplit, auth);
+        }
         // The streams can differ due to inserts and deletion vectors. Compare only matching IDs.
         try (CloseableIterator<InternalRow> left =
                         table.newRead()
                                 .withReadType(readType)
-                                .createReader(before)
+                                .createReader(leftSplits)
                                 .toCloseableIterator();
                 CloseableIterator<InternalRow> right =
                         table.newRead()
                                 .withReadType(readType)
-                                .createReader(new IndexedSplit(dataSplit(), rowRanges(), null))
+                                .createReader(rightSplit)
                                 .toCloseableIterator()) {
             InternalRow old = left.hasNext() ? left.next() : null;
             while (old != null && right.hasNext()) {
