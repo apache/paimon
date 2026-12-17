@@ -268,12 +268,11 @@ public class FilteredRowIdReaderTest extends TableTestBase {
         FileStoreTable configured =
                 base.copy(Collections.singletonMap(CoreOptions.GLOBAL_INDEX_THREAD_NUM.key(), "4"));
 
-        List<Split> splits = configured.newReadBuilder().newScan().plan().splits();
-        assertThat(splits).hasSize(4);
-        String blockedFileName = ((DataSplit) splits.get(0)).dataFiles().get(0).fileName();
-        String failingFileName = ((DataSplit) splits.get(1)).dataFiles().get(0).fileName();
-
+        Thread callerThread = Thread.currentThread();
+        AtomicBoolean callerWaitedOnce = new AtomicBoolean(false);
         AtomicBoolean blockedOnce = new AtomicBoolean(false);
+        AtomicBoolean failingOnce = new AtomicBoolean(false);
+        CountDownLatch twoBackgroundActive = new CountDownLatch(2);
         CountDownLatch blockedStarted = new CountDownLatch(1);
         CountDownLatch blockedInterrupted = new CountDownLatch(1);
         CountDownLatch unblock = new CountDownLatch(1);
@@ -282,19 +281,27 @@ public class FilteredRowIdReaderTest extends TableTestBase {
         doAnswer(
                         invocation -> {
                             Path path = invocation.getArgument(0);
-                            if (path.getName().equals(blockedFileName)
-                                    && blockedOnce.compareAndSet(false, true)) {
-                                blockedStarted.countDown();
-                                try {
-                                    unblock.await(15, TimeUnit.SECONDS);
-                                } catch (InterruptedException e) {
-                                    blockedInterrupted.countDown();
-                                    Thread.currentThread().interrupt();
-                                    throw new IOException("blocked split interrupted", e);
+                            if (path.getName().startsWith("data-")) {
+                                if (Thread.currentThread() == callerThread) {
+                                    if (callerWaitedOnce.compareAndSet(false, true)) {
+                                        assertThat(twoBackgroundActive.await(10, TimeUnit.SECONDS))
+                                                .isTrue();
+                                    }
+                                } else if (blockedOnce.compareAndSet(false, true)) {
+                                    blockedStarted.countDown();
+                                    twoBackgroundActive.countDown();
+                                    try {
+                                        unblock.await(15, TimeUnit.SECONDS);
+                                    } catch (InterruptedException e) {
+                                        blockedInterrupted.countDown();
+                                        Thread.currentThread().interrupt();
+                                        throw new IOException("blocked split interrupted", e);
+                                    }
+                                } else if (failingOnce.compareAndSet(false, true)) {
+                                    twoBackgroundActive.countDown();
+                                    assertThat(blockedStarted.await(10, TimeUnit.SECONDS)).isTrue();
+                                    throw new IOException("fast failure");
                                 }
-                            } else if (path.getName().equals(failingFileName)) {
-                                assertThat(blockedStarted.await(10, TimeUnit.SECONDS)).isTrue();
-                                throw new IOException("fast failure");
                             }
                             return invocation.callRealMethod();
                         })
@@ -316,12 +323,13 @@ public class FilteredRowIdReaderTest extends TableTestBase {
         RoaringNavigableMap64 candidates = new RoaringNavigableMap64();
         candidates.addRange(new Range(0, 15));
 
+        ExecutorService pool = Executors.newFixedThreadPool(3);
         long startNanos = System.nanoTime();
         try {
             assertThatThrownBy(
                             () ->
                                     new FilteredRowIdReader(table, snapshot, null, filter)
-                                            .matchingRowIds(candidates))
+                                            .matchingRowIds(candidates, null, pool))
                     .isInstanceOf(RuntimeException.class)
                     .hasMessage("Failed to evaluate the row filter on table data.")
                     .hasCauseInstanceOf(IOException.class)
@@ -332,6 +340,67 @@ public class FilteredRowIdReaderTest extends TableTestBase {
             assertThat(blockedInterrupted.await(5, TimeUnit.SECONDS)).isTrue();
         } finally {
             unblock.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void testExternalCallerInterruptPreservedWhenWorkerFails() throws Exception {
+        FileStoreTable base = createMultiSplitTable("preserve_caller_interrupt", 4, 4);
+        FileStoreTable configured =
+                base.copy(Collections.singletonMap(CoreOptions.GLOBAL_INDEX_THREAD_NUM.key(), "3"));
+
+        Thread callerThread = Thread.currentThread();
+        AtomicBoolean callerOpened = new AtomicBoolean(false);
+        AtomicBoolean workerOpened = new AtomicBoolean(false);
+        CountDownLatch workerFailing = new CountDownLatch(1);
+
+        FileIO spyFileIO = spy(configured.fileIO());
+        doAnswer(
+                        invocation -> {
+                            Path path = invocation.getArgument(0);
+                            if (path.getName().startsWith("data-")) {
+                                if (Thread.currentThread() == callerThread
+                                        && callerOpened.compareAndSet(false, true)) {
+                                    assertThat(workerFailing.await(10, TimeUnit.SECONDS)).isTrue();
+                                    Thread.currentThread().interrupt();
+                                } else if (Thread.currentThread() != callerThread
+                                        && workerOpened.compareAndSet(false, true)) {
+                                    workerFailing.countDown();
+                                    throw new IOException("worker failure");
+                                }
+                            }
+                            return invocation.callRealMethod();
+                        })
+                .when(spyFileIO)
+                .newInputStream(any(Path.class));
+
+        FileStoreTable table =
+                new AppendOnlyFileStoreTable(
+                                spyFileIO,
+                                base.location(),
+                                base.schema(),
+                                base.catalogEnvironment())
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.GLOBAL_INDEX_THREAD_NUM.key(), "3"));
+        Snapshot snapshot = table.latestSnapshot().get();
+        Predicate filter =
+                new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("target"));
+        RoaringNavigableMap64 candidates = new RoaringNavigableMap64();
+        candidates.addRange(new Range(0, 15));
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            assertThatThrownBy(
+                            () ->
+                                    new FilteredRowIdReader(table, snapshot, null, filter)
+                                            .matchingRowIds(candidates, null, pool))
+                    .isInstanceOf(RuntimeException.class);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+            pool.shutdownNow();
         }
     }
 
