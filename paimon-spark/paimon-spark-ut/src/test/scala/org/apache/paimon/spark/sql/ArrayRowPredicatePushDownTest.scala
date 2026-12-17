@@ -23,6 +23,7 @@ import org.apache.paimon.data.{BinaryString, GenericArray, GenericRow, Timestamp
 import org.apache.paimon.predicate.{ArrayContains, ArrayContainsAll, ArraysOverlap, LeafPredicate, PredicateBuilder}
 import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestBase
+import org.apache.paimon.spark.catalyst.optimizer.{PaimonArrayContains, PaimonArrayExists, PaimonArraysOverlap}
 import org.apache.paimon.types.{DataField, DataTypes}
 
 import org.apache.spark.sql.Row
@@ -289,14 +290,13 @@ class ArrayRowPredicatePushDownTest extends PaimonSparkTestBase {
     }
   }
 
-  test("do not push down array predicates with floating-point zero literals") {
-    withTable("fp_zero_arr") {
+  test("push down array predicates with single-digit integer literals") {
+    withTable("single_digit_arr") {
       sql("""
-            |CREATE TABLE fp_zero_arr (
+            |CREATE TABLE single_digit_arr (
             |  id INT,
-            |  dscores ARRAY<DOUBLE>,
-            |  fscores ARRAY<FLOAT>,
-            |  tags ARRAY<STRUCT<dscore: DOUBLE, fscore: FLOAT>>
+            |  nums ARRAY<INT>,
+            |  tags ARRAY<STRUCT<k: INT, tag_key: STRING>>
             |) TBLPROPERTIES (
             |  'bucket' = '-1',
             |  'row-tracking.enabled' = 'true',
@@ -305,14 +305,91 @@ class ArrayRowPredicatePushDownTest extends PaimonSparkTestBase {
             |""".stripMargin)
 
       sql("""
-            |INSERT INTO fp_zero_arr VALUES
-            |  (1, array(CAST(-0.0 AS DOUBLE)), array(CAST(-0.0 AS FLOAT)),
-            |      array(named_struct('dscore', CAST(-0.0 AS DOUBLE), 'fscore', CAST(-0.0 AS FLOAT)))),
-            |  (2, array(CAST(0.0 AS DOUBLE)), array(CAST(0.0 AS FLOAT)),
-            |      array(named_struct('dscore', CAST(0.0 AS DOUBLE), 'fscore', CAST(0.0 AS FLOAT)))),
-            |  (3, array(CAST(2.5 AS DOUBLE)), array(CAST(1.5 AS FLOAT)),
-            |      array(named_struct('dscore', CAST(2.5 AS DOUBLE), 'fscore', CAST(1.5 AS FLOAT))))
+            |INSERT INTO single_digit_arr VALUES
+            |  (1, array(0, 1), array(named_struct('k', 1, 'tag_key', 'room'))),
+            |  (2, array(2, 9), array(named_struct('k', 0, 'tag_key', 'scene'), named_struct('k', 9, 'tag_key', 'room'))),
+            |  (3, array(10), array(named_struct('k', 10, 'tag_key', 'room')))
             |""".stripMargin)
+
+      val builder = new PredicateBuilder(loadTable("single_digit_arr").rowType())
+      val room = BinaryString.fromString("room")
+
+      val qExists1 = "SELECT id FROM single_digit_arr WHERE exists(tags, x -> x.k = 1) ORDER BY id"
+      assert(getPaimonScan(qExists1).pushedDataFilters.contains(builder.arrayContains("tags.k", 1)))
+      assert(sql(s"EXPLAIN EXTENDED $qExists1").collect().nonEmpty)
+      checkAnswer(sql(qExists1), Seq(Row(1)))
+
+      val qExists0 = "SELECT id FROM single_digit_arr WHERE exists(tags, x -> x.k = 0) ORDER BY id"
+      assert(getPaimonScan(qExists0).pushedDataFilters.contains(builder.arrayContains("tags.k", 0)))
+      assert(sql(s"EXPLAIN EXTENDED $qExists0").collect().nonEmpty)
+      checkAnswer(sql(qExists0), Seq(Row(2)))
+
+      val qContainsField =
+        "SELECT id FROM single_digit_arr WHERE array_contains(tags.k, 1) ORDER BY id"
+      assert(
+        getPaimonScan(qContainsField).pushedDataFilters
+          .contains(builder.arrayContains("tags.k", 1)))
+      assert(sql(s"EXPLAIN EXTENDED $qContainsField").collect().nonEmpty)
+      checkAnswer(sql(qContainsField), Seq(Row(1)))
+
+      val qContainsScalar =
+        "SELECT id FROM single_digit_arr WHERE array_contains(nums, 1) ORDER BY id"
+      assert(getPaimonScan(qContainsScalar).pushedDataFilters.contains(builder.arrayContains(1, 1)))
+      assert(sql(s"EXPLAIN EXTENDED $qContainsScalar").collect().nonEmpty)
+      checkAnswer(sql(qContainsScalar), Seq(Row(1)))
+
+      val qConjunctive =
+        "SELECT id FROM single_digit_arr WHERE exists(tags, x -> x.k = 1 AND x.tag_key = 'room') ORDER BY id"
+      val conjFilters = getPaimonScan(qConjunctive).pushedDataFilters
+      assert(conjFilters.contains(builder.arrayContains("tags.k", 1)))
+      assert(conjFilters.contains(builder.arrayContains("tags.tag_key", room)))
+      assert(sql(s"EXPLAIN EXTENDED $qConjunctive").collect().nonEmpty)
+      checkAnswer(sql(qConjunctive), Seq(Row(1)))
+
+      val qExistsIn =
+        "SELECT id FROM single_digit_arr WHERE exists(tags, x -> x.k IN (1, 9)) ORDER BY id"
+      assert(
+        getPaimonScan(qExistsIn).pushedDataFilters.contains(
+          builder.arraysOverlap("tags.k", Seq[Object](Int.box(1), Int.box(9)).asJava)))
+      assert(sql(s"EXPLAIN EXTENDED $qExistsIn").collect().nonEmpty)
+      checkAnswer(sql(qExistsIn), Seq(Row(1), Row(2)))
+    }
+  }
+
+  test("do not push down array predicates with floating-point zero literals") {
+    withTable("fp_zero_arr") {
+      sql("""
+            |CREATE TABLE fp_zero_arr (
+            |  id INT,
+            |  dscores ARRAY<DOUBLE>,
+            |  fscores ARRAY<FLOAT>,
+            |  tags ARRAY<STRUCT<dscore: DOUBLE, fscore: FLOAT, tag_id: BIGINT, ok: BOOLEAN>>
+            |) TBLPROPERTIES (
+            |  'bucket' = '-1',
+            |  'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true'
+            |)
+            |""".stripMargin)
+
+      // Use quoted '-0.0' so the negative sign survives SQL literal parsing.
+      sql("""
+            |INSERT INTO fp_zero_arr VALUES
+            |  (1, array(CAST('-0.0' AS DOUBLE)), array(CAST('-0.0' AS FLOAT)),
+            |      array(named_struct('dscore', CAST('-0.0' AS DOUBLE), 'fscore', CAST('-0.0' AS FLOAT), 'tag_id', 10L, 'ok', true))),
+            |  (2, array(CAST(0.0 AS DOUBLE)), array(CAST(0.0 AS FLOAT)),
+            |      array(named_struct('dscore', CAST(0.0 AS DOUBLE), 'fscore', CAST(0.0 AS FLOAT), 'tag_id', 20L, 'ok', true))),
+            |  (3, array(CAST(2.5 AS DOUBLE)), array(CAST(1.5 AS FLOAT)),
+            |      array(named_struct('dscore', CAST(2.5 AS DOUBLE), 'fscore', CAST(1.5 AS FLOAT), 'tag_id', 30L, 'ok', true)))
+            |""".stripMargin)
+
+      // Verify row 1 actually persisted negative zero bits.
+      val row1Dscore =
+        sql("SELECT tags[0].dscore FROM fp_zero_arr WHERE id = 1").head().getDouble(0)
+      assert(
+        java.lang.Double.doubleToRawLongBits(row1Dscore) ==
+          java.lang.Double.doubleToRawLongBits(-0.0d))
+
+      val builder = new PredicateBuilder(loadTable("fp_zero_arr").rowType())
 
       def hasArrayPushDown(query: String): Boolean = {
         getPaimonScan(query).pushedDataFilters.exists {
@@ -323,44 +400,90 @@ class ArrayRowPredicatePushDownTest extends PaimonSparkTestBase {
         }
       }
 
-      // Floating-point zero literals (+0.0 / -0.0, FLOAT / DOUBLE) must not be pushed down
-      // because Spark treats -0.0 and +0.0 as equal whereas multivalue index keys do not.
+      def hasPaimonArrayWrapper(query: String): Boolean = {
+        sql(query).queryExecution.optimizedPlan
+          .find(_.expressions.exists(_.find {
+            case _: PaimonArrayContains | _: PaimonArraysOverlap | _: PaimonArrayExists => true
+            case _ => false
+          }.isDefined))
+          .isDefined
+      }
+
+      // Floating-point zero literals (+0.0 / -0.0, FLOAT / DOUBLE) must not be rewritten or
+      // pushed down because Spark's IN/EqualTo treats -0.0 and +0.0 as equal whereas
+      // ArraysOverlap and multivalue index keys do not.
       Seq(
         (
           "SELECT id FROM fp_zero_arr WHERE array_contains(dscores, CAST(0.0 AS DOUBLE)) ORDER BY id",
           Seq(Row(1), Row(2))),
         (
-          "SELECT id FROM fp_zero_arr WHERE array_contains(dscores, CAST(-0.0 AS DOUBLE)) ORDER BY id",
+          "SELECT id FROM fp_zero_arr WHERE array_contains(dscores, CAST('-0.0' AS DOUBLE)) ORDER BY id",
           Seq(Row(1), Row(2))),
         (
           "SELECT id FROM fp_zero_arr WHERE arrays_overlap(dscores, array(CAST(0.0 AS DOUBLE), CAST(2.5 AS DOUBLE))) ORDER BY id",
-          Seq(Row(1), Row(2), Row(3))),
+          Seq(Row(2), Row(3))),
         (
           "SELECT id FROM fp_zero_arr WHERE array_contains(fscores, CAST(0.0 AS FLOAT)) ORDER BY id",
           Seq(Row(1), Row(2))),
         (
-          "SELECT id FROM fp_zero_arr WHERE array_contains(fscores, CAST(-0.0 AS FLOAT)) ORDER BY id",
+          "SELECT id FROM fp_zero_arr WHERE array_contains(fscores, CAST('-0.0' AS FLOAT)) ORDER BY id",
           Seq(Row(1), Row(2))),
         (
           "SELECT id FROM fp_zero_arr WHERE array_contains(tags.dscore, CAST(0.0 AS DOUBLE)) ORDER BY id",
           Seq(Row(1), Row(2))),
         (
-          "SELECT id FROM fp_zero_arr WHERE array_contains(tags.dscore, CAST(-0.0 AS DOUBLE)) ORDER BY id",
+          "SELECT id FROM fp_zero_arr WHERE array_contains(tags.dscore, CAST('-0.0' AS DOUBLE)) ORDER BY id",
           Seq(Row(1), Row(2))),
         (
-          "SELECT id FROM fp_zero_arr WHERE arrays_overlap(tags.dscore, array(CAST(-0.0 AS DOUBLE), CAST(2.5 AS DOUBLE))) ORDER BY id",
-          Seq(Row(1), Row(2), Row(3))),
+          "SELECT id FROM fp_zero_arr WHERE arrays_overlap(tags.dscore, array(CAST('-0.0' AS DOUBLE), CAST(2.5 AS DOUBLE))) ORDER BY id",
+          Seq(Row(1), Row(3))),
         (
           "SELECT id FROM fp_zero_arr WHERE exists(tags, x -> x.dscore = CAST(0.0 AS DOUBLE)) ORDER BY id",
           Seq(Row(1), Row(2))),
         (
-          "SELECT id FROM fp_zero_arr WHERE exists(tags, x -> x.fscore = CAST(-0.0 AS FLOAT)) ORDER BY id",
-          Seq(Row(1), Row(2)))
+          "SELECT id FROM fp_zero_arr WHERE exists(tags, x -> x.fscore = CAST('-0.0' AS FLOAT)) ORDER BY id",
+          Seq(Row(1), Row(2))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE exists(tags, x -> x.dscore IN (0D, 2.5D) AND x.ok) ORDER BY id",
+          Seq(Row(1), Row(2), Row(3))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE exists(tags, x -> x.dscore IN (0D, 1D, 2D, 3D, 4D, 5D, 6D, 7D, 8D, 9D, 10D, 11D) AND x.ok) ORDER BY id",
+          Seq(Row(1), Row(2))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE exists(tags, x -> x.dscore = 0D AND x.ok) ORDER BY id",
+          Seq(Row(1), Row(2))),
+        (
+          "SELECT id FROM fp_zero_arr WHERE exists(tags, x -> x.fscore IN (CAST('-0.0' AS FLOAT), CAST(1.5 AS FLOAT)) AND x.ok) ORDER BY id",
+          Seq(Row(1), Row(2), Row(3)))
       ).foreach {
         case (query, expected) =>
+          assert(
+            !hasPaimonArrayWrapper(query),
+            s"Unexpected Paimon array wrapper for floating-point zero: $query")
           assert(!hasArrayPushDown(query), s"Unexpected pushdown for floating-point zero: $query")
           checkAnswer(sql(query), expected)
       }
+
+      // Conjunctive exists with a floating-point zero IN atom plus a pushable sibling atom should
+      // skip only the floating-point zero candidate and still push down the sibling atom.
+      val qConjMixed =
+        "SELECT id FROM fp_zero_arr WHERE exists(tags, x -> x.dscore IN (0D, 2.5D) AND x.tag_id = 10L) ORDER BY id"
+      assert(
+        sql(qConjMixed).queryExecution.optimizedPlan
+          .find(_.expressions.exists(_.find {
+            case _: PaimonArraysOverlap => true
+            case _ => false
+          }.isDefined))
+          .isEmpty)
+      val mixedFilters = getPaimonScan(qConjMixed).pushedDataFilters
+      assert(mixedFilters.contains(builder.arrayContains("tags.tag_id", 10L)))
+      assert(mixedFilters.count {
+        case leaf: LeafPredicate =>
+          leaf.function() == ArrayContains.INSTANCE ||
+          leaf.function() == ArraysOverlap.INSTANCE
+        case _ => false
+      } == 1)
+      checkAnswer(sql(qConjMixed), Seq(Row(1)))
 
       // Non-zero floating-point literals should still push down cleanly.
       Seq(

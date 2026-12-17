@@ -26,13 +26,22 @@ import org.apache.spark.sql.catalyst.expressions.{And, ArrayContains, ArrayExist
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback, ExprCode}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.util.GenericArrayData
-import org.apache.spark.sql.types.{ArrayType => SparkArrayType, DataType, MapType, StructField, StructType, UserDefinedType}
+import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData}
+import org.apache.spark.sql.types.{ArrayType => SparkArrayType, DataType, DoubleType, FloatType, MapType, StructField, StructType, UserDefinedType}
 
 import scala.collection.mutable
 
 /** Makes literal array predicates visible to Spark's V2 predicate translator for Paimon scans. */
 object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
+
+  /**
+   * V2 predicate symbol used by Paimon's array membership wrappers. Spark's
+   * [[org.apache.spark.sql.connector.util.V2ExpressionSQLBuilder]] formats `"&"` generically via
+   * `visitBinaryArithmetic` without assuming quoted string literals (unlike `"CONTAINS"`, whose
+   * `visitContains` strips quotes with `substring(1, length - 1)` and fails on single-character
+   * literals such as single-digit integers).
+   */
+  private[spark] val ARRAY_MEMBERSHIP_SYMBOL: String = "&"
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan.transformUp {
     case filter @ Filter(condition, child) if PaimonRelation.isPaimonTable(child) =>
@@ -71,19 +80,22 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
 
   private def rewriteExpression(expr: Expression, outputSet: AttributeSet): Expression = {
     expr.transformDown {
-      case ArrayContains(array, literal: Literal) if literal.value != null =>
+      case ArrayContains(array, literal: Literal)
+          if literal.value != null && !containsFloatingPointZero(literal) =>
         extractPushableArray(array, outputSet) match {
           case Some(target) => PaimonArrayContains(target, literal)
           case None => ArrayContains(array, literal)
         }
 
-      case ArraysOverlap(array, literal: Literal) if literal.value != null =>
+      case ArraysOverlap(array, literal: Literal)
+          if literal.value != null && !containsFloatingPointZero(literal) =>
         extractPushableArray(array, outputSet) match {
           case Some(target) => PaimonArraysOverlap(target, literal)
           case None => ArraysOverlap(array, literal)
         }
 
-      case ArraysOverlap(literal: Literal, array) if literal.value != null =>
+      case ArraysOverlap(literal: Literal, array)
+          if literal.value != null && !containsFloatingPointZero(literal) =>
         extractPushableArray(array, outputSet) match {
           case Some(target) => PaimonArraysOverlap(target, literal)
           case None => ArraysOverlap(literal, array)
@@ -152,6 +164,28 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
     case _ => true
   }
 
+  private def isFloatingPointZero(value: Any): Boolean = value match {
+    case f: java.lang.Float => f == 0.0f
+    case d: java.lang.Double => d == 0.0d
+    case _ => false
+  }
+
+  private def containsFloatingPointZero(literal: Literal): Boolean = {
+    if (literal.value == null) {
+      false
+    } else {
+      (literal.dataType, literal.value) match {
+        case (FloatType, v) => isFloatingPointZero(v)
+        case (DoubleType, v) => isFloatingPointZero(v)
+        case (SparkArrayType(FloatType, _), arr: ArrayData) =>
+          (0 until arr.numElements()).exists(i => !arr.isNullAt(i) && arr.getFloat(i) == 0.0f)
+        case (SparkArrayType(DoubleType, _), arr: ArrayData) =>
+          (0 until arr.numElements()).exists(i => !arr.isNullAt(i) && arr.getDouble(i) == 0.0d)
+        case _ => false
+      }
+    }
+  }
+
   private def buildArrayField(attr: Attribute, ordinal: Int): Option[PaimonArrayField] = {
     attr.dataType match {
       case SparkArrayType(st: StructType, arrayContainsNull)
@@ -190,12 +224,12 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
       attr: Attribute,
       lv: NamedLambdaVariable,
       atom: Expression): Option[(Expression, Literal, Boolean)] = atom match {
-    case EqualTo(left, lit: Literal) if lit.value != null =>
+    case EqualTo(left, lit: Literal) if lit.value != null && !isFloatingPointZero(lit.value) =>
       extractLambdaTarget(attr, lv, left).collect {
         case (target, elemType) if lit.dataType == elemType => (target, lit, false)
       }
 
-    case EqualTo(lit: Literal, right) if lit.value != null =>
+    case EqualTo(lit: Literal, right) if lit.value != null && !isFloatingPointZero(lit.value) =>
       extractLambdaTarget(attr, lv, right).collect {
         case (target, elemType) if lit.dataType == elemType => (target, lit, false)
       }
@@ -206,7 +240,7 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
           val literals = list.asInstanceOf[Seq[Literal]]
           if (literals.forall(_.dataType == elemType)) {
             val nonNullValues = literals.collect { case l if l.value != null => l.value }
-            if (nonNullValues.nonEmpty) {
+            if (nonNullValues.nonEmpty && !nonNullValues.exists(isFloatingPointZero)) {
               Some(
                 (
                   target,
@@ -226,7 +260,7 @@ object PushDownArrayPredicates extends Rule[LogicalPlan] with PredicateHelper {
       extractLambdaTarget(attr, lv, value).flatMap {
         case (target, elemType) =>
           val nonNullValues = hset.filter(_ != null).toArray
-          if (nonNullValues.nonEmpty) {
+          if (nonNullValues.nonEmpty && !nonNullValues.exists(isFloatingPointZero)) {
             Some(
               (
                 target,
@@ -297,9 +331,7 @@ private[spark] case class PaimonArrayContains(left: Expression, right: Expressio
   private def original: ArrayContains =
     ArrayContains(PushDownArrayPredicates.unwrapArrayExpr(left), right)
 
-  // Use a V2 predicate name understood by Spark's SQL renderer. The Paimon converter
-  // distinguishes string and array CONTAINS predicates from the transform output type.
-  override def symbol: String = "CONTAINS"
+  override def symbol: String = PushDownArrayPredicates.ARRAY_MEMBERSHIP_SYMBOL
 
   override def nullable: Boolean = original.nullable
 
@@ -325,7 +357,7 @@ private[spark] case class PaimonArraysOverlap(left: Expression, right: Expressio
   private def original: ArraysOverlap =
     ArraysOverlap(PushDownArrayPredicates.unwrapArrayExpr(left), right)
 
-  override def symbol: String = "CONTAINS"
+  override def symbol: String = PushDownArrayPredicates.ARRAY_MEMBERSHIP_SYMBOL
 
   override def nullable: Boolean = original.nullable
 
@@ -364,7 +396,7 @@ private[spark] case class PaimonArrayExists(
     ArrayExists(arrayExpr, originalFunction, followThreeValuedLogic)
   }
 
-  override def symbol: String = "CONTAINS"
+  override def symbol: String = PushDownArrayPredicates.ARRAY_MEMBERSHIP_SYMBOL
 
   override def nullable: Boolean = original.nullable
 

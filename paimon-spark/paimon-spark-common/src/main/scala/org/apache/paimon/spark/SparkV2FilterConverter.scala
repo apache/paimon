@@ -20,6 +20,7 @@ package org.apache.paimon.spark
 
 import org.apache.paimon.data.Timestamp
 import org.apache.paimon.predicate.{FieldTransform, NestedFieldTransform, Predicate, PredicateBuilder, Transform}
+import org.apache.paimon.spark.catalyst.optimizer.PushDownArrayPredicates
 import org.apache.paimon.spark.util.SparkExpressionConverter.{toPaimonArrayLiteral, toPaimonArrayTransform, toPaimonLiteral, toPaimonTransform}
 import org.apache.paimon.types.{ArrayType, DataType, DataTypeChecks, DataTypeFamily, MapType, RowType, VariantType}
 
@@ -195,6 +196,20 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
             throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
         }
 
+      case ARRAY_MEMBERSHIP =>
+        sparkPredicate match {
+          case ArrayLiteralPredicate(transform, literals)
+              if !exceedsSparkArrayTimestampPrecision(transform) &&
+                !literals.exists(isFloatingPointZero) =>
+            builder.arraysOverlap(transform, literals.asJava)
+          case ArrayElementPredicate(transform, literal)
+              if !exceedsSparkArrayTimestampPrecision(transform) &&
+                !isFloatingPointZero(literal) =>
+            builder.arrayContains(transform, literal)
+          case _ =>
+            throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
+        }
+
       case STRING_CONTAINS =>
         sparkPredicate match {
           case ArrayLiteralPredicate(transform, literals)
@@ -352,6 +367,7 @@ object SparkV2FilterConverter extends Logging {
   private val STRING_START_WITH = "STARTS_WITH"
   private val STRING_END_WITH = "ENDS_WITH"
   private val STRING_CONTAINS = "CONTAINS"
+  private val ARRAY_MEMBERSHIP = PushDownArrayPredicates.ARRAY_MEMBERSHIP_SYMBOL
   private val ALWAYS_TRUE = "ALWAYS_TRUE"
   private val ALWAYS_FALSE = "ALWAYS_FALSE"
 
