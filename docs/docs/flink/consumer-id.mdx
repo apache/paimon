@@ -58,6 +58,23 @@ SET 'execution.checkpointing.interval' = '10 s';
 SELECT * FROM t /*+ OPTIONS('consumer-id' = 'myid') */;
 ```
 
+## Snapshot and Changelog Retention
+
+By default, an active consumer prevents expiration of its next snapshot and later snapshots.
+Set `consumer.changelog-only` to `true` on the table to let snapshots expire while the
+consumer protects the changelogs it needs to resume.
+
+For [`expire_snapshots`](./procedures/snapshots#expire_snapshots), this works only when
+changelogs outlive snapshots under **both** the target branch's stored settings and the
+effective settings of the procedure call. A longer retention time or a higher minimum or
+maximum count for changelogs qualifies. Changing only the procedure arguments cannot
+make a reader use changelogs for recovery.
+
+For example, suppose a table has snapshots 1 through 6 and a consumer needs snapshot 2.
+The table sets `consumer.changelog-only` to `true` but uses the same retention settings for
+snapshots and changelogs. Calling `expire_snapshots` with `retain_max => 1` still keeps
+snapshots 2 through 6, even though the call requests only the latest snapshot.
+
 ## Ignore Progress
 
 Set `consumer.ignore-progress = true` when the consumer should protect the reader's required
