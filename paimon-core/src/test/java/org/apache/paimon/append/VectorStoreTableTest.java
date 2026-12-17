@@ -23,6 +23,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactCoordinator;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactTask;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactionCommitPreparation;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BinaryVector;
 import org.apache.paimon.data.BlobData;
@@ -68,7 +69,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1099,6 +1102,79 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                         "null@" + (base + 1),
                         "null@" + (base + 1));
         assertThat(opens.get(ignoredBlob)).isEqualTo(1);
+
+        // Aligning BLOB versions by row ID also handles projecting the BLOB column itself when a
+        // newer partial BLOB file is ignored and only emits synthetic gap rows.
+        RowType blobReadType =
+                RowType.of(
+                        table.rowType().getField("b"),
+                        SpecialFields.ROW_ID,
+                        SpecialFields.SEQUENCE_NUMBER);
+        ReadBuilder blobRead =
+                incrementalRead(tableWithFailure, base, base + 3).withReadType(blobReadType);
+        assertThat(
+                        readProjected(
+                                blobRead,
+                                row ->
+                                        (row.isNullAt(0)
+                                                        ? "null"
+                                                        : new String(
+                                                                row.getBlob(0).toData(),
+                                                                StandardCharsets.UTF_8))
+                                                + "@"
+                                                + row.getLong(1)
+                                                + "@"
+                                                + row.getLong(2)))
+                .containsExactly(
+                        "old0@0@" + (base + 2),
+                        "old1@1@" + (base + 2),
+                        "old2@2@" + (base + 1),
+                        "old3@3@" + (base + 1));
+
+        // Projecting BLOB without _ROW_ID must also inject _ROW_ID internally for alignment.
+        ReadBuilder blobOnlyRead =
+                incrementalRead(tableWithFailure, base, base + 3)
+                        .withReadType(RowType.of(table.rowType().getField("b")));
+        assertThat(
+                        readProjected(
+                                blobOnlyRead,
+                                row -> new String(row.getBlob(0).toData(), StandardCharsets.UTF_8)))
+                .containsExactly("old0", "old1", "old2", "old3");
+
+        // Also cover ignoring the older full-range BLOB file while the newer partial file survives.
+        String olderBlob =
+                ((DataSplit) splits.get(0))
+                        .dataFiles().stream()
+                                .filter(
+                                        file ->
+                                                isBlobFile(file.fileName())
+                                                        && file.maxSequenceNumber() == base + 1)
+                                .findFirst()
+                                .get()
+                                .fileName();
+        Map<String, Integer> olderOpens = new HashMap<>();
+        FileStoreTable tableWithMissingOldBlob =
+                withUnreadableFile(table, olderBlob, corrupt, olderOpens);
+        ReadBuilder olderMissingRead =
+                incrementalRead(tableWithMissingOldBlob, base, base + 3).withReadType(blobReadType);
+        assertThat(
+                        readProjected(
+                                olderMissingRead,
+                                row ->
+                                        (row.isNullAt(0)
+                                                        ? "null"
+                                                        : new String(
+                                                                row.getBlob(0).toData(),
+                                                                StandardCharsets.UTF_8))
+                                                + "@"
+                                                + row.getLong(1)
+                                                + "@"
+                                                + row.getLong(2)))
+                .containsExactly(
+                        "null@0@" + (base + 2),
+                        "new1@1@" + (base + 3),
+                        "new2@2@" + (base + 3),
+                        "null@3@-1");
     }
 
     @ParameterizedTest
@@ -1440,7 +1516,90 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
         assertFileMetadata(singleFile.withProjection(new int[0]));
 
         updateVectors(0, Collections.singletonList("u"), vectors(20, 4));
-        assertFileMetadata(incrementalRead(table, base, base + 2).withProjection(new int[0]));
+        ReadBuilder twoUpdates = incrementalRead(table, base, base + 2);
+        DataSplit twoUpdatesSplit = (DataSplit) twoUpdates.newScan().plan().splits().get(0);
+        String secondFullFile =
+                twoUpdatesSplit.dataFiles().stream()
+                        .filter(file -> file.maxSequenceNumber() == base + 2)
+                        .findFirst()
+                        .get()
+                        .fileName();
+        assertFileMetadata(twoUpdates.withProjection(new int[0]));
+        assertFilePositions(
+                twoUpdates.withProjection(new int[] {0}),
+                twoUpdatesSplit,
+                secondFullFile,
+                0L,
+                1L,
+                2L,
+                3L);
+
+        // Newer vector file covers only [0, 1] while the older file covers [0, 3]. Selecting [0, 1]
+        // still preserves physical file positions from the covering newer file, and selecting
+        // [2, 3] on the unpruned split preserves positions from the older covering file.
+        updateVectors(0, Collections.singletonList("u"), vectors(30, 2));
+        ReadBuilder partialUpdate = incrementalRead(table, base, base + 3);
+        DataSplit unprunedSplit = (DataSplit) partialUpdate.newScan().plan().splits().get(0);
+        assertThat(unprunedSplit.dataFiles()).hasSize(3);
+        String partialNewerFile =
+                unprunedSplit.dataFiles().stream()
+                        .filter(file -> file.maxSequenceNumber() == base + 3)
+                        .findFirst()
+                        .get()
+                        .fileName();
+        IndexedSplit prefixSplit =
+                new IndexedSplit(unprunedSplit, Collections.singletonList(new Range(0, 1)), null);
+        assertFilePositions(
+                partialUpdate.withProjection(new int[0]), prefixSplit, partialNewerFile, 0L, 1L);
+        assertFilePositions(
+                partialUpdate.withProjection(new int[] {0}), prefixSplit, partialNewerFile, 0L, 1L);
+        IndexedSplit suffixSplit =
+                new IndexedSplit(unprunedSplit, Collections.singletonList(new Range(2, 3)), null);
+        assertFilePositions(
+                partialUpdate.withProjection(new int[0]), suffixSplit, secondFullFile, 2L, 3L);
+        assertFilePositions(
+                partialUpdate.withProjection(new int[] {0}), suffixSplit, secondFullFile, 2L, 3L);
+
+        // When file skipping is enabled on a multi-file group, do not drop rows by delegating
+        // exclusively to an unreadable unprojected vector file.
+        Map<String, Integer> opens = new HashMap<>();
+        FileStoreTable tableWithLostVector =
+                withUnreadableFile(table, secondFullFile, false, opens);
+        ReadBuilder lostTwoUpdates = incrementalRead(tableWithLostVector, base, base + 2);
+        assertThat(readProjected(lostTwoUpdates.withProjection(new int[0]), row -> true))
+                .hasSize(4);
+        assertThat(
+                        readProjected(
+                                lostTwoUpdates.withReadType(
+                                        RowType.of(
+                                                table.rowType().getField("id"),
+                                                SpecialFields.ROW_ID)),
+                                row -> row.getLong(1)))
+                .containsExactly(0L, 1L, 2L, 3L);
+        assertThat(opens).doesNotContainKey(secondFullFile);
+    }
+
+    private static void assertFilePositions(
+            ReadBuilder builder, Split split, String expectedFileName, Long... expectedPositions)
+            throws IOException {
+        List<Long> positions = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = builder.newRead().createReader(split)) {
+            RecordReader.RecordIterator<InternalRow> batch;
+            while ((batch = reader.readBatch()) != null) {
+                try {
+                    assertThat(batch).isInstanceOf(FileRecordIterator.class);
+                    FileRecordIterator<InternalRow> fileBatch =
+                            (FileRecordIterator<InternalRow>) batch;
+                    assertThat(fileBatch.filePath().getName()).isEqualTo(expectedFileName);
+                    while (fileBatch.next() != null) {
+                        positions.add(fileBatch.returnedPosition());
+                    }
+                } finally {
+                    batch.releaseBatch();
+                }
+            }
+        }
+        assertThat(positions).containsExactly(expectedPositions);
     }
 
     private static void assertFileMetadata(ReadBuilder builder) throws IOException {
@@ -1573,6 +1732,263 @@ public class VectorStoreTableTest extends DataEvolutionTestBase {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("id")
                 .hasMessageContaining("is not null but can't find any file contains it");
+    }
+
+    @Test
+    public void testJsonIgnoreParseErrorsAlignsBlobAndVectorByRowId() throws Exception {
+        createTableWithBlobAndVector();
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("u"), vectors(10, 4));
+        updateVectors(2, Collections.singletonList("b"), blobs("b2", "b3"));
+
+        // Corrupt the second JSON line (row 1) of the vector file.
+        List<Split> splits =
+                incrementalBlobAndVectorRead(table, base, base + 2).newScan().plan().splits();
+        assertThat(splits).hasSize(1);
+        DataFileMeta vectorFile =
+                ((DataSplit) splits.get(0))
+                        .dataFiles().stream()
+                                .filter(file -> !isBlobFile(file.fileName()))
+                                .findFirst()
+                                .get();
+        Path vectorPath =
+                table.store()
+                        .pathFactory()
+                        .createDataFilePathFactory(BinaryRow.EMPTY_ROW, 0)
+                        .toPath(vectorFile);
+        List<String> lines = new ArrayList<>();
+        try (BufferedReader reader =
+                new BufferedReader(
+                        new InputStreamReader(
+                                table.fileIO().newInputStream(vectorPath),
+                                StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                lines.add(line);
+            }
+        }
+        assertThat(lines).hasSize(4);
+        lines.set(1, "{not-valid-json");
+        table.fileIO().overwriteFileUtf8(vectorPath, String.join("\n", lines) + "\n");
+
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.INCREMENTAL_BETWEEN.key(), base + "," + (base + 2));
+        options.put("json.ignore-parse-errors", "true");
+        FileStoreTable ignoreParseTable = table.copy(options);
+
+        ReadBuilder readBuilder =
+                ignoreParseTable
+                        .newReadBuilder()
+                        .withReadType(
+                                RowType.of(
+                                        table.rowType().getField("b"),
+                                        table.rowType().getField("u"),
+                                        SpecialFields.ROW_ID));
+        assertBlobAndVectorRows(
+                readBuilder.newRead().createReader(readBuilder.newScan().plan()),
+                "null@10.0@0",
+                "b2@12.0@2",
+                "b3@13.0@3");
+
+        ReadBuilder withSequence =
+                ignoreParseTable
+                        .newReadBuilder()
+                        .withReadType(
+                                RowType.of(
+                                        table.rowType().getField("b"),
+                                        table.rowType().getField("u"),
+                                        SpecialFields.SEQUENCE_NUMBER));
+        assertThat(
+                        readProjected(
+                                withSequence,
+                                row ->
+                                        (row.isNullAt(0)
+                                                        ? "null"
+                                                        : new String(
+                                                                row.getBlob(0).toData(),
+                                                                StandardCharsets.UTF_8))
+                                                + "@"
+                                                + row.getVector(1).toFloatArray()[0]
+                                                + "@"
+                                                + row.getLong(2)))
+                .containsExactly(
+                        "null@10.0@" + (base + 1),
+                        "b2@12.0@" + (base + 2),
+                        "b3@13.0@" + (base + 2));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSingleFileMissingRequiredFieldDeferredWhenIgnoringUnreadableFile(
+            boolean corrupt) throws Exception {
+        createTableWithBlobAndVector(false, true);
+        updateVectors(0, Collections.singletonList("b"), blobs("init0", "init1", "init2", "init3"));
+        FileStoreTable table = getTableDefault();
+        long base = table.latestSnapshot().get().id();
+        updateVectors(0, Collections.singletonList("u"), vectors(10, 4));
+        updateVectors(2, Collections.singletonList("b"), blobs("b2", "b3"));
+
+        List<Split> splits =
+                incrementalBlobAndVectorRead(table, base, base + 2).newScan().plan().splits();
+        assertThat(splits).hasSize(1);
+        String vectorFile =
+                ((DataSplit) splits.get(0))
+                        .dataFiles().stream()
+                                .filter(file -> !isBlobFile(file.fileName()))
+                                .findFirst()
+                                .get()
+                                .fileName();
+
+        Map<String, Integer> opens = new HashMap<>();
+        FileStoreTable tableWithFailure = withUnreadableFile(table, vectorFile, corrupt, opens);
+        ReadBuilder fullRead = incrementalBlobAndVectorRead(tableWithFailure, base, base + 2);
+        assertThat(readProjected(fullRead, row -> row.getLong(2))).isEmpty();
+
+        // Range(0, 1) prunes the BLOB file and leaves only the unreadable vector file.
+        ReadBuilder prefixRead = fullRead.withRowRanges(Collections.singletonList(new Range(0, 1)));
+        List<Split> prefixSplits = prefixRead.newScan().plan().splits();
+        assertThat(prefixSplits).hasSize(1);
+        DataSplit prefixDataSplit =
+                prefixSplits.get(0) instanceof IndexedSplit
+                        ? ((IndexedSplit) prefixSplits.get(0)).dataSplit()
+                        : (DataSplit) prefixSplits.get(0);
+        assertThat(prefixDataSplit.dataFiles()).hasSize(1);
+        opens.clear();
+        assertThat(readProjected(prefixRead, row -> row.getLong(2))).isEmpty();
+        assertThat(opens.get(vectorFile)).isEqualTo(1);
+
+        // A readable single vector file with file skipping enabled must still reject the missing
+        // NOT NULL BLOB field once a physical row survives.
+        FileStoreTable ignoreEnabledReadable =
+                table.copy(
+                        Collections.singletonMap(
+                                (corrupt
+                                                ? CoreOptions.SCAN_IGNORE_CORRUPT_FILE
+                                                : CoreOptions.SCAN_IGNORE_LOST_FILE)
+                                        .key(),
+                                "true"));
+        ReadBuilder readablePrefix =
+                incrementalBlobAndVectorRead(ignoreEnabledReadable, base, base + 2)
+                        .withRowRanges(Collections.singletonList(new Range(0, 1)));
+        assertThatThrownBy(() -> readProjected(readablePrefix, row -> row.getLong(2)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("is not null but can't find any file contains it");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testNormalGroupIgnoredBlobVersionsKeepColumnsAligned(boolean corrupt)
+            throws Exception {
+        createTableWithBlobAndVector();
+        updateVectors(0, Collections.singletonList("b"), blobs("old0", "old1", "old2", "old3"));
+        // Commit [0, 1] and [2, 3] in the same snapshot so they share one max_seq group with no
+        // synthetic gap over [0, 1]. Losing both old [0, 3] and new [0, 1] then leaves the BLOB
+        // reader emitting only row IDs [2, 3] alongside the normal file's [0, 3].
+        FileStoreTable writeTable = getTableDefault();
+        BatchWriteBuilder builder = writeTable.newBatchWriteBuilder();
+        List<CommitMessage> sameSeqMessages = new ArrayList<>();
+        try (BatchTableWrite write1 =
+                        builder.newWrite()
+                                .withWriteType(
+                                        writeTable
+                                                .rowType()
+                                                .project(Collections.singletonList("b")));
+                BatchTableWrite write2 =
+                        builder.newWrite()
+                                .withWriteType(
+                                        writeTable
+                                                .rowType()
+                                                .project(Collections.singletonList("b")));
+                BatchTableCommit commit = builder.newCommit()) {
+            for (InternalRow row : blobs("new0", "new1")) {
+                write1.write(row);
+            }
+            for (InternalRow row : blobs("new2", "new3")) {
+                write2.write(row);
+            }
+            long readSnapshotId = writeTable.latestSnapshot().get().id();
+            List<CommitMessage> part1 = write1.prepareCommit();
+            List<CommitMessage> part2 = write2.prepareCommit();
+            setFirstRowId(part1, 0L);
+            setFirstRowId(part2, 2L);
+            sameSeqMessages.addAll(part1);
+            sameSeqMessages.addAll(part2);
+            commit.commit(
+                    sameSeqMessages.stream()
+                            .map(
+                                    message ->
+                                            ((CommitMessageImpl) message)
+                                                    .withCheckFromSnapshot(readSnapshotId))
+                            .collect(Collectors.toList()));
+        }
+
+        FileStoreTable table = getTableDefault();
+        RowType readType =
+                RowType.of(table.rowType().getField("id"), table.rowType().getField("b"));
+        List<Split> splits =
+                table.newReadBuilder().withReadType(readType).newScan().plan().splits();
+        assertThat(splits).hasSize(1);
+        List<DataFileMeta> dataFiles = ((DataSplit) splits.get(0)).dataFiles();
+        String oldBlob =
+                dataFiles.stream()
+                        .filter(
+                                file ->
+                                        isBlobFile(file.fileName())
+                                                && file.nonNullFirstRowId() == 0
+                                                && file.rowCount() == 4)
+                        .findFirst()
+                        .get()
+                        .fileName();
+        String newFirstBlob =
+                dataFiles.stream()
+                        .filter(
+                                file ->
+                                        isBlobFile(file.fileName())
+                                                && file.nonNullFirstRowId() == 0
+                                                && file.rowCount() == 2)
+                        .findFirst()
+                        .get()
+                        .fileName();
+
+        LocalFileIO fileIO =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        String name = path.getName();
+                        if (name.equals(oldBlob) || name.equals(newFirstBlob)) {
+                            throw new IOException("Cannot open " + name);
+                        }
+                        return super.newInputStream(path);
+                    }
+
+                    @Override
+                    public boolean exists(Path path) throws IOException {
+                        String name = path.getName();
+                        return (corrupt || (!name.equals(oldBlob) && !name.equals(newFirstBlob)))
+                                && super.exists(path);
+                    }
+                };
+        FileStoreTable tableWithFailures =
+                FileStoreTableFactory.create(fileIO, table.location(), table.schema())
+                        .copy(
+                                Collections.singletonMap(
+                                        (corrupt
+                                                        ? CoreOptions.SCAN_IGNORE_CORRUPT_FILE
+                                                        : CoreOptions.SCAN_IGNORE_LOST_FILE)
+                                                .key(),
+                                        "true"));
+        ReadBuilder read = tableWithFailures.newReadBuilder().withReadType(readType);
+        assertThat(
+                        readProjected(
+                                read,
+                                row ->
+                                        row.getInt(0)
+                                                + "@"
+                                                + new String(
+                                                        row.getBlob(1).toData(),
+                                                        StandardCharsets.UTF_8)))
+                .containsExactly("2@new2", "3@new3");
     }
 
     private static <T> List<T> readProjected(ReadBuilder builder, Function<InternalRow, T> project)

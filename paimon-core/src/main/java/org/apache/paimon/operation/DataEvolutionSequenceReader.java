@@ -91,7 +91,12 @@ final class DataEvolutionSequenceReader implements RecordReader<InternalRow> {
         this.outputProjection = IntStream.range(0, outputFieldCount).toArray();
         this.outputProjection[sequenceIndex] = projectedType.getFieldCount();
         this.vectorSequences = vectorSequences;
-        this.blobFiles = new ArrayList<>(blobFiles);
+        this.blobFiles = new ArrayList<>();
+        for (DataFileMeta file : blobFiles) {
+            if (file.rowCount() > 0) {
+                this.blobFiles.add(file);
+            }
+        }
         this.blobFiles.sort(comparingLong(DataFileMeta::nonNullFirstRowId));
         this.fileIO = fileIO;
         this.pathFactory = pathFactory;

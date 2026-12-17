@@ -173,8 +173,7 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
 
     private static boolean skipIfLost(FileIO fileIO, Path filePath, boolean ignoreLostFiles)
             throws IOException {
-        Path actualPath =
-                CompactedChangelogPathResolver.resolveCompactedChangelogPath(filePath);
+        Path actualPath = CompactedChangelogPathResolver.resolveCompactedChangelogPath(filePath);
         if (fileIO.exists(actualPath)) {
             return false;
         }

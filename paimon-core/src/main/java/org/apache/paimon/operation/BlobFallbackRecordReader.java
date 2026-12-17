@@ -39,6 +39,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -66,6 +67,7 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
     private final int rowIdIndex;
     private final Object blobPlaceholder;
     private final InternalRow.FieldGetter blobGetter;
+    private final boolean alignByRowId;
     private boolean returned;
 
     BlobFallbackRecordReader(
@@ -78,8 +80,35 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
             int blobIndex,
             boolean keepPlaceholders)
             throws IOException {
+        this(
+                files,
+                readerFactory,
+                readerWrapper,
+                logicalRange,
+                rowRanges,
+                readRowType,
+                blobIndex,
+                keepPlaceholders,
+                false);
+    }
+
+    BlobFallbackRecordReader(
+            List<DataFileMeta> files,
+            BlobFileReaderFactory readerFactory,
+            ReaderWrapper readerWrapper,
+            Range logicalRange,
+            List<Range> rowRanges,
+            RowType readRowType,
+            int blobIndex,
+            boolean keepPlaceholders,
+            boolean alignByRowId)
+            throws IOException {
         this.nullBlobRow = new GenericRow(readRowType.getFieldCount());
         this.rowIdIndex = readRowType.getFieldIndex(SpecialFields.ROW_ID.name());
+        this.alignByRowId = alignByRowId;
+        checkArgument(
+                !alignByRowId || rowIdIndex >= 0,
+                "Row ID must be projected when aligning BLOB versions by row ID.");
         int seqNumIndex = readRowType.getFieldIndex(SpecialFields.SEQUENCE_NUMBER.name());
         // Set seq num as -1 to mark this row as an all-placeholder row.
         if (seqNumIndex >= 0) {
@@ -184,10 +213,14 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
         returned = true;
 
         // all readers are forced returning single batch
+        boolean hasAnyIterator = false;
         RecordIterator<InternalRow>[] iterators = new RecordIterator[groupReaders.size()];
         for (int i = 0; i < groupReaders.size(); i++) {
             RecordIterator<InternalRow> iterator = groupReaders.get(i).readBatch();
             if (iterator == null) {
+                if (alignByRowId) {
+                    continue;
+                }
                 if (i != 0) {
                     throw new IllegalStateException("All readers should be a single batch reader.");
                 }
@@ -200,6 +233,13 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
                 return null;
             }
             iterators[i] = iterator;
+            hasAnyIterator = true;
+        }
+        if (!hasAnyIterator) {
+            return null;
+        }
+        if (alignByRowId) {
+            return createRowIdAlignedIterator(iterators);
         }
 
         return new RecordIterator<InternalRow>() {
@@ -254,6 +294,68 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
             public void releaseBatch() {
                 for (RecordIterator<InternalRow> iterator : iterators) {
                     iterator.releaseBatch();
+                }
+            }
+        };
+    }
+
+    private RecordIterator<InternalRow> createRowIdAlignedIterator(
+            RecordIterator<InternalRow>[] iterators) {
+        InternalRow[] currentRows = new InternalRow[iterators.length];
+        long[] currentRowIds = new long[iterators.length];
+        boolean[] needAdvance = new boolean[iterators.length];
+        Arrays.fill(needAdvance, true);
+
+        return new RecordIterator<InternalRow>() {
+            @Nullable
+            @Override
+            public InternalRow next() throws IOException {
+                long targetRowId = Long.MAX_VALUE;
+                boolean hasRow = false;
+                for (int i = 0; i < iterators.length; i++) {
+                    if (iterators[i] == null) {
+                        continue;
+                    }
+                    if (needAdvance[i]) {
+                        InternalRow row = iterators[i].next();
+                        currentRows[i] = row;
+                        needAdvance[i] = false;
+                        if (row == null) {
+                            currentRowIds[i] = Long.MAX_VALUE;
+                            continue;
+                        }
+                        currentRowIds[i] = row.getLong(rowIdIndex);
+                    } else if (currentRows[i] == null) {
+                        continue;
+                    }
+                    if (!hasRow || currentRowIds[i] < targetRowId) {
+                        targetRowId = currentRowIds[i];
+                        hasRow = true;
+                    }
+                }
+                if (!hasRow) {
+                    return null;
+                }
+
+                InternalRow result = null;
+                for (int i = 0; i < iterators.length; i++) {
+                    if (currentRows[i] == null || currentRowIds[i] != targetRowId) {
+                        continue;
+                    }
+                    needAdvance[i] = true;
+                    if (result == null && !isPlaceHolder(currentRows[i])) {
+                        result = currentRows[i];
+                    }
+                }
+                return result == null ? nullBlobRow(targetRowId) : result;
+            }
+
+            @Override
+            public void releaseBatch() {
+                for (RecordIterator<InternalRow> iterator : iterators) {
+                    if (iterator != null) {
+                        iterator.releaseBatch();
+                    }
                 }
             }
         };

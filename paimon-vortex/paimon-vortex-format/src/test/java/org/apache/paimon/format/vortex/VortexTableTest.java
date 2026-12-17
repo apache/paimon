@@ -18,6 +18,7 @@
 
 package org.apache.paimon.format.vortex;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.append.AppendCompactCoordinator;
 import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.catalog.Catalog;
@@ -26,6 +27,8 @@ import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.BinaryVector;
+import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
@@ -54,11 +57,13 @@ import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -410,6 +415,119 @@ class VortexTableTest {
             }
         }
         assertThat(filteredRows).containsExactly("1:44:1", "2:66:2");
+    }
+
+    @Test
+    void testSingleVortexVectorStoreFileUsesPhysicalSchema() throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "de_vortex_blob_vector",
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT())
+                                .column("b", DataTypes.BLOB())
+                                .column("u", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                                .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                                .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                                .option(CoreOptions.VECTOR_FILE_FORMAT.key(), "vortex")
+                                .build());
+
+        BatchWriteBuilder seedBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write =
+                        seedBuilder
+                                .newWrite()
+                                .withWriteType(
+                                        table.rowType().project(Collections.singletonList("id")));
+                BatchTableCommit commit = seedBuilder.newCommit()) {
+            for (int i = 0; i < 4; i++) {
+                write.write(GenericRow.of(i));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        long base = table.latestSnapshot().get().id();
+
+        BatchWriteBuilder vectorWriteBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write =
+                        vectorWriteBuilder
+                                .newWrite()
+                                .withWriteType(
+                                        table.rowType().project(Collections.singletonList("u")));
+                BatchTableCommit commit = vectorWriteBuilder.newCommit()) {
+            for (int i = 0; i < 4; i++) {
+                write.write(
+                        GenericRow.of(BinaryVector.fromPrimitiveArray(new float[] {10 + i, i})));
+            }
+            List<CommitMessage> messages = write.prepareCommit();
+            reassignFirstRowId(messages, 0L);
+            commit.commit(messages);
+        }
+
+        BatchWriteBuilder blobWriteBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write =
+                        blobWriteBuilder
+                                .newWrite()
+                                .withWriteType(
+                                        table.rowType().project(Collections.singletonList("b")));
+                BatchTableCommit commit = blobWriteBuilder.newCommit()) {
+            write.write(GenericRow.of(new BlobData("b2".getBytes(StandardCharsets.UTF_8))));
+            write.write(GenericRow.of(new BlobData("b3".getBytes(StandardCharsets.UTF_8))));
+            List<CommitMessage> messages = write.prepareCommit();
+            reassignFirstRowId(messages, 2L);
+            commit.commit(messages);
+        }
+
+        FileStoreTable incremental =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.INCREMENTAL_BETWEEN.key(), base + "," + (base + 2)));
+        DataField blobField = table.rowType().getField("b");
+        DataField vectorField = table.rowType().getField("u");
+
+        // Full range merges the Vortex vector file and the BLOB file.
+        ReadBuilder fullRead =
+                incremental
+                        .newReadBuilder()
+                        .withReadType(RowType.of(blobField, vectorField, SpecialFields.ROW_ID));
+        assertThat(readBlobVectorRows(fullRead))
+                .containsExactly("null@10.0@0", "null@11.0@1", "b2@12.0@2", "b3@13.0@3");
+
+        // Range(0, 1) prunes the BLOB file, leaving a single Vortex vector-store file.
+        ReadBuilder prefixRead = fullRead.withRowRanges(Collections.singletonList(new Range(0, 1)));
+        assertThat(readBlobVectorRows(prefixRead)).containsExactly("null@10.0@0", "null@11.0@1");
+
+        // Projecting only the BLOB column on that single Vortex vector file must not pass BLOB to
+        // Vortex's Arrow schema converter.
+        ReadBuilder blobOnlyPrefix =
+                incremental
+                        .newReadBuilder()
+                        .withReadType(RowType.of(blobField, SpecialFields.ROW_ID))
+                        .withRowRanges(Collections.singletonList(new Range(0, 1)));
+        List<String> blobOnlyRows = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                        blobOnlyPrefix.newRead().createReader(blobOnlyPrefix.newScan().plan());
+                RecordReaderIterator<InternalRow> iterator = new RecordReaderIterator<>(reader)) {
+            while (iterator.hasNext()) {
+                InternalRow row = iterator.next();
+                blobOnlyRows.add((row.isNullAt(0) ? "null" : "blob") + "@" + row.getLong(1));
+            }
+        }
+        assertThat(blobOnlyRows).containsExactly("null@0", "null@1");
+    }
+
+    private static List<String> readBlobVectorRows(ReadBuilder builder) throws Exception {
+        List<String> rows = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                        builder.newRead().createReader(builder.newScan().plan());
+                RecordReaderIterator<InternalRow> iterator = new RecordReaderIterator<>(reader)) {
+            while (iterator.hasNext()) {
+                InternalRow row = iterator.next();
+                String blob =
+                        row.isNullAt(0)
+                                ? "null"
+                                : new String(row.getBlob(0).toData(), StandardCharsets.UTF_8);
+                rows.add(blob + "@" + row.getVector(1).toFloatArray()[0] + "@" + row.getLong(2));
+            }
+        }
+        return rows;
     }
 
     private static List<String> readPayloadAndTracking(FileStoreTable table, RowType readType)
