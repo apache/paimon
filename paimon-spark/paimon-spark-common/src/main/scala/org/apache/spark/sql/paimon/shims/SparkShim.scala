@@ -30,10 +30,11 @@ import org.apache.paimon.types.{DataType, RowType}
 import org.apache.spark.sql.{SparkSession, SparkSessionExtensions}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.analysis.ResolvedNamespace
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.parser.ParserInterface
-import org.apache.spark.sql.catalyst.plans.logical.{Assignment, CTERelationRef, InsertAction, LogicalPlan, MergeAction, MergeIntoTable, SubqueryAlias, TableSpec, UnresolvedWith, UpdateAction}
+import org.apache.spark.sql.catalyst.plans.logical.{Assignment, CreateNamespace, CTERelationRef, InsertAction, LogicalPlan, MergeAction, MergeIntoTable, SubqueryAlias, TableSpec, UnresolvedWith, UpdateAction}
 import org.apache.spark.sql.catalyst.plans.physical.Distribution
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.ArrayData
@@ -67,6 +68,18 @@ trait SparkShim {
   def createSparkParser(delegate: ParserInterface): ParserInterface
 
   def createCustomResolution(spark: SparkSession): Rule[LogicalPlan]
+
+  // Spark 3.2 stores (catalog, namespace, ...) directly. Spark 3.3+ stores the
+  // resolved namespace as the first argument. Calling CreateNamespace.name
+  // would fail to link on 3.2, even for non-Paimon catalogs.
+  def createNamespaceTarget(command: CreateNamespace): Option[(CatalogPlugin, Seq[String])] = {
+    command.productElement(0) match {
+      case ns: ResolvedNamespace => Some((ns.catalog, ns.namespace))
+      case catalog: CatalogPlugin =>
+        Some((catalog, command.productElement(1).asInstanceOf[Seq[String]]))
+      case _ => None
+    }
+  }
 
   // Spark 4 can invalidate metadata values when a row is updated. Spark 3 preserves them.
   def resolveUpdateMetadata(assignments: Seq[Assignment]): Seq[Assignment] = assignments

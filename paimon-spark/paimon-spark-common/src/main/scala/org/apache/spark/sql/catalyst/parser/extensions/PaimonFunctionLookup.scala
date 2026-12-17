@@ -33,6 +33,14 @@ import org.apache.spark.sql.connector.catalog.{CatalogManager, CatalogPlugin, Lo
 /** Resolves Paimon function identifiers in parser-stage plans. */
 case class PaimonFunctionLookup(catalogManager: CatalogManager) extends LookupCatalog {
 
+  // Spark parses a two-part generator name as database.function, even if the database
+  // has the same name as a catalog.
+  def generatorNameParts(name: FunctionIdentifier): Seq[String] =
+    name.database
+      .map(
+        db => Seq(name.catalog.getOrElse(catalogManager.currentCatalog.name()), db, name.funcName))
+      .getOrElse(name.nameParts)
+
   object CatalogAndFunctionIdentifier {
 
     def unapply(unresolved: LogicalPlan): Option[(CatalogPlugin, FunctionIdentifier, Boolean)] =
@@ -63,9 +71,10 @@ case class PaimonFunctionLookup(catalogManager: CatalogManager) extends LookupCa
             v1FunctionCatalog,
             FunctionIdentifier(
               ident.name(),
-              Some(ident.namespace().last),
+              Some(v1FunctionCatalog.getDatabaseNameFromNamespace(ident.namespace())),
               Some(v1FunctionCatalog.name)),
-            false)
+            false
+          )
         case _ =>
           None
       }

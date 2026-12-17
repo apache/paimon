@@ -19,6 +19,7 @@
 package org.apache.spark.sql.paimon
 
 import org.apache.paimon.catalog.{DelegateCatalog, Identifier => PaimonIdentifier}
+import org.apache.paimon.catalog.Catalog.TableNotExistException
 import org.apache.paimon.rest.RESTCatalog
 import org.apache.paimon.rest.exceptions.NoSuchResourceException
 import org.apache.paimon.spark.SparkCatalog
@@ -32,7 +33,7 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Join, LateralJoin, LogicalPlan, SubqueryAlias}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.connector.catalog.PaimonLookupCatalog
+import org.apache.spark.sql.connector.catalog.{Identifier, PaimonLookupCatalog}
 import org.apache.spark.sql.execution.command.MetricViewHelper
 import org.apache.spark.sql.metricview.util.MetricViewPlanner
 
@@ -57,7 +58,7 @@ class PaimonSemanticViewResolver(spark: SparkSession)
           // An ordinary view expanded by the preceding rule may introduce unresolved source
           // tables after Spark's relation resolution has run. Leave those for the next iteration.
           case rest: RESTCatalog if !catalog.tableExists(ident) =>
-            val id = PaimonIdentifier.create(ident.namespace().head, ident.name())
+            val id = catalog.toPaimonIdentifier(ident)
             val definition = definitions.getOrElseUpdate(
               (rest, id),
               try {
@@ -80,17 +81,24 @@ class PaimonSemanticViewResolver(spark: SparkSession)
                     !isJoined(plan, u),
                     "Joins against Ossie Semantic Views are not supported yet")
                   val model = OssieModel.parse(definition)
-                  val source =
-                    spark.sessionState.sqlParser.parseMultipartIdentifier(model.source) match {
-                      case Seq(table) => Seq(catalog.name(), ident.namespace().head, table)
-                      case Seq(db, table) => Seq(catalog.name(), db, table)
-                      case Seq(cat, db, table) if cat == catalog.name() => Seq(cat, db, table)
-                      case _ =>
-                        throw new IllegalArgumentException(
-                          "Ossie source must be a table in the same Paimon catalog")
-                    }
+                  // Ossie models belong to one REST catalog. A namespace component must
+                  // not become a catalog just because a reader registered a plugin by that name.
+                  val input = spark.sessionState.sqlParser.parseMultipartIdentifier(model.source)
+                  val source = input match {
+                    case Seq(name) => (catalog.name() +: ident.namespace().toSeq) :+ name
+                    case _ if input.size >= 3 && input.head == catalog.name() => input
+                    case _ => catalog.name() +: input
+                  }
+                  val sourceId = Identifier.of(source.tail.init.toArray, source.last)
                   val table =
-                    catalog.paimonCatalog().getTable(PaimonIdentifier.create(source(1), source(2)))
+                    try {
+                      catalog.paimonCatalog().getTable(catalog.toPaimonIdentifier(sourceId))
+                    } catch {
+                      case e: TableNotExistException =>
+                        throw new IllegalArgumentException(
+                          s"Ossie source must be a table in the same Paimon catalog: ${model.source}",
+                          e)
+                    }
                   require(
                     table.isInstanceOf[FileStoreTable],
                     "Ossie source must be a physical Paimon table")
@@ -105,10 +113,8 @@ class PaimonSemanticViewResolver(spark: SparkSession)
                     analyzed,
                     conversion.dateTruncOrigins)
                   val metadata = CatalogTable(
-                    identifier = TableIdentifier(
-                      ident.name(),
-                      Some(ident.namespace().head),
-                      Some(catalog.name())),
+                    identifier =
+                      TableIdentifier(ident.name(), Some(id.getDatabaseName), Some(catalog.name())),
                     tableType = CatalogTableType.VIEW,
                     storage = CatalogStorageFormat.empty,
                     schema = analyzed.schema,

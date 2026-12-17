@@ -19,10 +19,10 @@
 package org.apache.spark.sql.catalyst.parser.extensions
 
 import org.apache.paimon.spark.catalog.SupportView
-import org.apache.paimon.spark.catalyst.plans.logical.{CreatePaimonView, DropPaimonView, ResolvedIdentifier, ShowPaimonViews}
+import org.apache.paimon.spark.catalyst.plans.logical.{CreatePaimonView, DropPaimonView, ResolvedIdentifier}
 
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, ResolvedNamespace, UnresolvedView}
+import org.apache.spark.sql.{PaimonViewSql, SparkSession}
+import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, UnresolvedView}
 import org.apache.spark.sql.catalyst.analysis.SimpleAnalyzer.ResolveNamespace
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -46,10 +46,11 @@ case class RewritePaimonViewCommands(spark: SparkSession)
           allowExisting,
           replace,
           _) =>
+      PaimonViewSql.checkCatalogs(spark, properties.get(PaimonViewSql.RequiredCatalogs))
       CreatePaimonView(
         child = resolved,
         queryText = originalText,
-        query = CTESubstitution.apply(child),
+        query = PaimonViewSql.restoreGenerators(CTESubstitution(child), properties),
         columnAliases = userSpecifiedColumns.map(_._1),
         columnComments = userSpecifiedColumns.map(_._2.orElse(Option.empty)),
         comment = comment,
@@ -61,13 +62,8 @@ case class RewritePaimonViewCommands(spark: SparkSession)
     case DropView(ResolvedIdent(resolved), ifExists: Boolean) =>
       DropPaimonView(resolved, ifExists)
 
-    case ShowViews(namespace, pattern, output)
-        if catalogManager.currentCatalog.isInstanceOf[SupportView] =>
-      val resolvedNamespace = ResolveNamespace(catalogManager)(namespace).transform {
-        case r: ResolvedNamespace if r.namespace.isEmpty =>
-          r.copy(namespace = catalogManager.currentNamespace)
-      }
-      ShowPaimonViews(resolvedNamespace, pattern, output)
+    case show: ShowViews =>
+      RewriteShowViews(show, catalogManager, ResolveNamespace(catalogManager)(show.namespace))
   }
 
   private def isTempView(nameParts: Seq[String]): Boolean = {
