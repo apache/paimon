@@ -69,6 +69,7 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.TraceableFileIO;
 
 import org.junit.jupiter.api.Test;
@@ -615,11 +616,18 @@ class NestedAggregationReadTest extends TableTestBase {
         assertThat(readValues(historical, elementType(historical)))
                 .containsExactlyInAnyOrder(expected);
 
-        // The original IDs survive both a full configuration copy and a switch back to latest.
+        // Rebuilding a table from a schema with runtime options must survive serialization.
         Map<String, String> copied =
                 new HashMap<>(current.schemaManager().latest().get().options());
-        assertThat(readValues(atSnapshot(current.copy(copied), 3), onlyValue))
-                .containsExactlyInAnyOrder(expected);
+        FileStoreTable decorated = current.copy(Collections.singletonMap("read.batch-size", "128"));
+        FileStoreTable rebuilt =
+                FileStoreTableFactory.create(
+                        current.fileIO(), current.location(), decorated.schema());
+        for (FileStoreTable source :
+                Arrays.asList(current, rebuilt, InstantiationUtil.clone(rebuilt))) {
+            assertThat(readValues(atSnapshot(source.copy(copied), 3), onlyValue))
+                    .containsExactlyInAnyOrder(expected);
+        }
         copied.put("scan.snapshot-id", "3");
         FileStoreTable viaCopy = current.copy(copied);
         assertThat(readValues(viaCopy, onlyValue)).containsExactlyInAnyOrder(expected);
@@ -635,14 +643,13 @@ class NestedAggregationReadTest extends TableTestBase {
         assertThat(readValues(repeated, onlyValue)).containsExactly(20);
         assertThat(readValues(atSnapshot(repeated, 3), onlyValue)).containsExactly(20);
 
-        if (renamed.equals("spare")) {
-            // Supplying the merge engine again does not turn a partial override into a full copy.
-            Map<String, String> partial = new HashMap<>();
-            partial.put("merge-engine", "aggregation");
-            partial.put(option, "spare");
-            FileStoreTable configured = current.copy(current.options()).copy(partial);
-            assertThat(readValues(atSnapshot(configured, 3), onlyValue)).containsExactly(20);
-        }
+        // Repeating the same dependency keeps its binding, regardless of other options.
+        Map<String, String> partial = new HashMap<>();
+        partial.put("merge-engine", "aggregation");
+        partial.put(option, renamed);
+        FileStoreTable configured = current.copy(current.options()).copy(partial);
+        assertThat(readValues(atSnapshot(configured, 3), onlyValue))
+                .containsExactlyInAnyOrder(expected);
 
         Map<String, String> options = new HashMap<>();
         options.put("scan.snapshot-id", null);
@@ -709,9 +716,16 @@ class NestedAggregationReadTest extends TableTestBase {
         Map<String, String> saved = new HashMap<>(middle.options());
         saved.put("scan.snapshot-id", "2");
         assertThat(readValues(middle.copy(saved), onlyValue)).containsExactlyInAnyOrder(10, 20);
-        // All three schemas have the same option keys but the nested key has three names.
-        assertThat(readValues(atSnapshot(current, 3).copy(copied), onlyValue))
+        FileStoreTable previous = atSnapshot(current, 3);
+        assertThat(readValues(atSnapshot(previous, 2), onlyValue))
                 .containsExactlyInAnyOrder(10, 20);
+        // Changing middle to spare explicitly selects the old spare field in snapshot 2.
+        assertThat(readValues(previous.copy(copied), onlyValue)).containsExactly(20);
+        catalog.alterTable(
+                identifier(),
+                Collections.singletonList(SchemaChange.setOption("read.batch-size", "128")),
+                false);
+        assertThat(readValues(previous.copy(copied), onlyValue)).containsExactly(20);
         // An explicit sequence override does not change an inherited key.
         Map<String, String> overrides = new HashMap<>();
         overrides.put("scan.snapshot-id", "2");
@@ -721,7 +735,7 @@ class NestedAggregationReadTest extends TableTestBase {
     }
 
     @Test
-    void testReusePersistedNestedOptions() throws Exception {
+    void testCopyNestedOptionsDoesNotReadSchema() throws Exception {
         catalog.createTable(
                 identifier(),
                 aggregationSchema(pair(), "nested_update")
@@ -736,9 +750,11 @@ class NestedAggregationReadTest extends TableTestBase {
         FileStoreTable configured =
                 current.copy(Collections.singletonMap("read.batch-size", "128"));
         assertThat(io.schemaOpens).isZero();
-        configured.copy(persisted).copy(persisted);
-        configured.copy(persisted);
-        assertThat(io.schemaOpens).isLessThanOrEqualTo(1);
+        for (FileStoreTable source :
+                Arrays.asList(configured, InstantiationUtil.clone(configured))) {
+            source.copy(persisted).copy(persisted);
+            assertThat(((CountingFileIO) source.fileIO()).schemaOpens).isZero();
+        }
     }
 
     @ParameterizedTest

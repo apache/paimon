@@ -57,6 +57,9 @@ import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.table.source.snapshot.SnapshotReaderImpl;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.tag.TagAutoManager;
+import org.apache.paimon.types.ArrayType;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.BranchManager;
 import org.apache.paimon.utils.BranchMergeHandler;
@@ -82,7 +85,6 @@ import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -93,6 +95,7 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.function.BiConsumer;
 import java.util.function.LongConsumer;
+import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PATH;
@@ -467,22 +470,25 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         // set dynamic options with default values
         CoreOptions.setDefaultValues(newOptions);
 
+        // copy a new table schema to contain dynamic options
+        TableSchema newTableSchema = tableSchema.copy(newOptions.toMap());
+
         Set<String> mergedDynamicOptionKeys = new HashSet<>(dynamicOptions.keySet());
+        if (!tableSchema.primaryKeys().isEmpty()
+                && newOptions.get(CoreOptions.MERGE_ENGINE) == CoreOptions.MergeEngine.AGGREGATE) {
+            // Repeating a nested dependency does not change its binding to this schema.
+            mergedDynamicOptionKeys.removeIf(
+                    key -> isUnchangedNestedDependency(key, dynamicOptions.get(key)));
+        }
         if (appliedDynamicOptionKeys != null) {
             mergedDynamicOptionKeys.addAll(appliedDynamicOptionKeys);
         }
 
-        Optional<TableSchema> historical =
-                tryTimeTravel ? tryTimeTravel(newOptions) : Optional.empty();
-        TableSchema newTableSchema =
-                copySchemaWithOptions(
-                        historical.orElse(tableSchema),
-                        historical.isPresent()
-                                ? excludeCurrentSchemaFieldOptions(
-                                        historical.get(), newOptions, mergedDynamicOptionKeys)
-                                : newOptions.toMap(),
-                        mergedDynamicOptionKeys,
-                        dynamicOptions);
+        if (tryTimeTravel) {
+            // see if merged options contain time travel option
+            newTableSchema =
+                    tryTimeTravel(newOptions, mergedDynamicOptionKeys).orElse(newTableSchema);
+        }
 
         if (new CoreOptions(tableSchema.options())
                         .toConfiguration()
@@ -508,14 +514,9 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             TableSchema latestSchema = optionalLatestSchema.get();
             Map<String, String> mergedOptions = new HashMap<>(latestSchema.options());
             mergedOptions.putAll(tableSchema.options());
-            return copy(
-                    copySchemaWithOptions(
-                            latestSchema,
-                            mergedOptions,
-                            appliedDynamicOptionKeys == null
-                                    ? Collections.emptySet()
-                                    : appliedDynamicOptionKeys,
-                            Collections.emptyMap()));
+            bindNestedDependencies(latestSchema, mergedOptions, appliedDynamicOptionKeys);
+            TableSchema newTableSchema = latestSchema.copy(mergedOptions);
+            return copy(newTableSchema);
         } else {
             return this;
         }
@@ -687,7 +688,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         return snapshotExpire;
     }
 
-    private Optional<TableSchema> tryTimeTravel(Options options) {
+    private Optional<TableSchema> tryTimeTravel(Options options, Set<String> dynamicOptionKeys) {
         Snapshot snapshot;
         try {
             snapshot =
@@ -699,20 +700,85 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         if (snapshot == null) {
             return Optional.empty();
         }
-        return Optional.of(schemaManager().schema(snapshot.schemaId()));
+        TableSchema historicalSchema = schemaManager().schema(snapshot.schemaId());
+        Map<String, String> historicalOptions =
+                excludeCurrentSchemaFieldOptions(historicalSchema, options, dynamicOptionKeys);
+        bindNestedDependencies(historicalSchema, historicalOptions, dynamicOptionKeys);
+        return Optional.of(historicalSchema.copy(historicalOptions));
     }
 
-    protected boolean isDynamicOption(String key) {
-        return appliedDynamicOptionKeys != null && appliedDynamicOptionKeys.contains(key);
+    private boolean isUnchangedNestedDependency(String key, @Nullable String value) {
+        if (value == null
+                || !key.startsWith(CoreOptions.FIELDS_PREFIX + ".")
+                || !(key.endsWith("." + CoreOptions.NESTED_KEY)
+                        || key.endsWith("." + CoreOptions.NESTED_SEQUENCE_FIELD))) {
+            return false;
+        }
+        String current = tableSchema.options().get(key);
+        return current != null && nestedNames(current).equals(nestedNames(value));
     }
 
-    /** Rebind schema-dependent options before building a store for another schema. */
-    protected TableSchema copySchemaWithOptions(
-            TableSchema target,
-            Map<String, String> options,
-            Set<String> overrides,
-            Map<String, String> dynamicOptions) {
-        return target.copy(options);
+    /** Use the target schema's spelling only for renamed aggregate keys and sequence fields. */
+    private void bindNestedDependencies(
+            TableSchema target, Map<String, String> options, @Nullable Set<String> overrides) {
+        if (target.id() == tableSchema.id()
+                || tableSchema.primaryKeys().isEmpty()
+                || CoreOptions.fromMap(options).mergeEngine()
+                        != CoreOptions.MergeEngine.AGGREGATE) {
+            return;
+        }
+        RowType source = tableSchema.logicalRowType();
+        for (DataField field : target.fields()) {
+            if (!(field.type() instanceof ArrayType) || !source.containsField(field.id())) {
+                continue;
+            }
+            DataField original = source.getField(field.id());
+            if (!field.name().equals(original.name()) || !(original.type() instanceof ArrayType)) {
+                continue;
+            }
+            DataType from = ((ArrayType) original.type()).getElementType();
+            DataType to = ((ArrayType) field.type()).getElementType();
+            if (!(from instanceof RowType) || !(to instanceof RowType)) {
+                continue;
+            }
+            for (String suffix :
+                    Arrays.asList(CoreOptions.NESTED_KEY, CoreOptions.NESTED_SEQUENCE_FIELD)) {
+                String key = CoreOptions.FIELDS_PREFIX + "." + field.name() + "." + suffix;
+                String value = options.get(key);
+                String declared = target.options().get(key);
+                if (value == null
+                        || declared == null
+                        || value.equals(declared)
+                        || (overrides != null && overrides.contains(key))) {
+                    continue;
+                }
+                if (sameNestedFields(
+                        (RowType) from, nestedNames(value), (RowType) to, nestedNames(declared))) {
+                    options.put(key, declared);
+                }
+            }
+        }
+    }
+
+    private static boolean sameNestedFields(
+            RowType from, List<String> names, RowType to, List<String> renamed) {
+        if (names.size() != renamed.size()) {
+            return false;
+        }
+        for (int i = 0; i < names.size(); i++) {
+            String name = names.get(i);
+            String other = renamed.get(i);
+            if (!from.containsField(name)
+                    || !to.containsField(other)
+                    || from.getField(name).id() != to.getField(other).id()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static List<String> nestedNames(String value) {
+        return Arrays.stream(value.split(",")).map(String::trim).collect(Collectors.toList());
     }
 
     /** Prevents current column declarations from overriding a historical schema's field options. */

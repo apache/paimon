@@ -42,9 +42,6 @@ import org.apache.paimon.table.source.KeyValueTableRead;
 import org.apache.paimon.table.source.MergeTreeSplitGenerator;
 import org.apache.paimon.table.source.PrimaryKeyBatchScan;
 import org.apache.paimon.table.source.SplitGenerator;
-import org.apache.paimon.types.ArrayType;
-import org.apache.paimon.types.DataField;
-import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.ChainTableUtils;
 import org.apache.paimon.utils.RowKindFilter;
@@ -52,11 +49,7 @@ import org.apache.paimon.utils.RowKindFilter;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
@@ -70,9 +63,6 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
 
     private static final long serialVersionUID = 1L;
 
-    // Options before applying dynamic overrides. Never reuse across schemas or branches.
-    @Nullable private transient volatile Map<String, String> persistedOptions;
-
     @VisibleForTesting
     PrimaryKeyFileStoreTable(FileIO fileIO, Path path, TableSchema tableSchema) {
         this(fileIO, path, tableSchema, CatalogEnvironment.empty());
@@ -84,9 +74,6 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
             TableSchema tableSchema,
             CatalogEnvironment catalogEnvironment) {
         super(fileIO, path, tableSchema, catalogEnvironment);
-        // The factory has already read the requested branch's schema. The branch option
-        // itself may only be applied by the subsequent copy.
-        this.persistedOptions = tableSchema.options();
     }
 
     @Override
@@ -141,150 +128,6 @@ public class PrimaryKeyFileStoreTable extends AbstractFileStoreTable {
                 mfFactory,
                 identifier(),
                 catalogEnvironment);
-    }
-
-    @Override
-    public FileStoreTable copy(TableSchema schema) {
-        FileStoreTable copy = super.copy(schema);
-        if (copy instanceof PrimaryKeyFileStoreTable) {
-            PrimaryKeyFileStoreTable primary = (PrimaryKeyFileStoreTable) copy;
-            primary.persistedOptions =
-                    schema.id() == tableSchema.id()
-                                    && currentBranch().equals(primary.currentBranch())
-                            ? persistedOptions
-                            : null;
-        }
-        return copy;
-    }
-
-    @Override
-    protected TableSchema copySchemaWithOptions(
-            TableSchema target,
-            Map<String, String> options,
-            Set<String> overrides,
-            Map<String, String> dynamicOptions) {
-        // Only a single call with the complete set of persisted options can be a copy.
-        boolean mayBeCopy =
-                dynamicOptions.containsKey(CoreOptions.MERGE_ENGINE.key())
-                        && dynamicOptions.keySet().stream()
-                                .anyMatch(PrimaryKeyFileStoreTable::isNestedDependency);
-        if ((target == tableSchema && !mayBeCopy)
-                || CoreOptions.fromMap(options).mergeEngine()
-                        != CoreOptions.MergeEngine.AGGREGATE) {
-            return target.copy(options);
-        }
-        if (mayBeCopy && persistedOptions == null) {
-            persistedOptions = schemaManager().schema(tableSchema.id()).options();
-        }
-        TableSchema latest = null;
-        RowType current = tableSchema.logicalRowType();
-        for (DataField field : target.fields()) {
-            RowType to = arrayRow(field.type());
-            if (to == null) {
-                continue;
-            }
-            String prefix = CoreOptions.FIELDS_PREFIX + "." + field.name() + ".";
-            for (String suffix :
-                    Arrays.asList(CoreOptions.NESTED_KEY, CoreOptions.NESTED_SEQUENCE_FIELD)) {
-                String key = prefix + suffix;
-                String value = options.get(key);
-                if (value == null) {
-                    continue;
-                }
-                RowType source = current;
-                if (overrides.contains(key)) {
-                    if (!mayBeCopy || !dynamicOptions.containsKey(key)) {
-                        continue;
-                    }
-                    // Copying this table's effective options preserves explicit overrides,
-                    // even if the same name occurs in a different schema.
-                    if (isDynamicOption(key)
-                            && names(value).equals(names(tableSchema.options().get(key)))) {
-                        continue;
-                    }
-                    if (!isCopiedDependency(dynamicOptions, persistedOptions, key)) {
-                        // The latest options can also be applied to a historical snapshot.
-                        if (target == tableSchema) {
-                            continue;
-                        }
-                        if (latest == null) {
-                            latest = schemaManager().latest().orElse(tableSchema);
-                        }
-                        if (!isCopiedDependency(dynamicOptions, latest.options(), key)) {
-                            continue;
-                        }
-                        source = latest.logicalRowType();
-                    }
-                    overrides.remove(key);
-                }
-                if (!source.containsField(field.id())) {
-                    continue;
-                }
-                DataField original = source.getField(field.id());
-                RowType from = arrayRow(original.type());
-                if (from != null && original.name().equals(field.name()) && !from.equals(to)) {
-                    options.put(key, mapNestedNames(from, to, value, target.options().get(key)));
-                }
-            }
-        }
-        return target.copy(options);
-    }
-
-    private static boolean isCopiedDependency(
-            Map<String, String> supplied, Map<String, String> persisted, String key) {
-        return names(supplied.get(key)).equals(names(persisted.get(key)))
-                && persisted.keySet().stream()
-                        .allMatch(
-                                option ->
-                                        supplied.containsKey(option)
-                                                || option.equals(CoreOptions.PATH.key())
-                                                || option.equals(CoreOptions.BRANCH.key()));
-    }
-
-    private static boolean isNestedDependency(String key) {
-        return key.startsWith(CoreOptions.FIELDS_PREFIX + ".")
-                && (key.endsWith("." + CoreOptions.NESTED_KEY)
-                        || key.endsWith("." + CoreOptions.NESTED_SEQUENCE_FIELD));
-    }
-
-    @Nullable
-    private static RowType arrayRow(DataType type) {
-        if (type instanceof ArrayType) {
-            DataType element = ((ArrayType) type).getElementType();
-            if (element instanceof RowType) {
-                return (RowType) element;
-            }
-        }
-        return null;
-    }
-
-    private static List<String> names(@Nullable String value) {
-        return value == null
-                ? Collections.emptyList()
-                : Arrays.stream(value.split(",")).map(String::trim).collect(Collectors.toList());
-    }
-
-    private static String mapNestedNames(
-            RowType source, RowType target, String value, @Nullable String previous) {
-        List<String> configured = names(value);
-        List<String> original = names(previous);
-        if (configured.equals(original)) {
-            return value;
-        }
-        List<String> mapped = new ArrayList<>();
-        for (String name : configured) {
-            if (!source.containsField(name) || !target.containsField(source.getField(name).id())) {
-                return previous == null ? value : previous;
-            }
-            mapped.add(target.getField(source.getField(name).id()).name());
-        }
-        // A different column can take over an old key's name. Never mix parts of two groups.
-        for (String name : original) {
-            if (configured.contains(name) && !mapped.contains(name)) {
-                return previous;
-            }
-        }
-        return String.join(",", mapped);
     }
 
     @Override
