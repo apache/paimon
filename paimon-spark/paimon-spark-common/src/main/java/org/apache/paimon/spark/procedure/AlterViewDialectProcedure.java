@@ -22,7 +22,6 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.spark.catalog.SupportView;
 import org.apache.paimon.spark.catalog.WithPaimonCatalog;
-import org.apache.paimon.spark.utils.CatalogUtils;
 import org.apache.paimon.utils.StringUtils;
 import org.apache.paimon.view.ViewChange;
 
@@ -90,11 +89,11 @@ public class AlterViewDialectProcedure extends BaseProcedure {
 
     @Override
     public InternalRow[] call(InternalRow args) {
-        Catalog paimonCatalog = ((WithPaimonCatalog) tableCatalog()).paimonCatalog();
-        String paimonCatalogName = ((WithPaimonCatalog) tableCatalog()).paimonCatalogName();
+        WithPaimonCatalog sparkCatalog = (WithPaimonCatalog) tableCatalog();
+        Catalog paimonCatalog = sparkCatalog.paimonCatalog();
         org.apache.spark.sql.connector.catalog.Identifier ident =
                 toIdentifier(args.getString(0), PARAMETERS[0].name());
-        Identifier view = CatalogUtils.toIdentifier(ident, paimonCatalogName);
+        Identifier view = sparkCatalog.toPaimonIdentifier(ident);
         ViewChange viewChange;
         String dialect =
                 ((GenericInternalRow) args).genericGet(2) == null

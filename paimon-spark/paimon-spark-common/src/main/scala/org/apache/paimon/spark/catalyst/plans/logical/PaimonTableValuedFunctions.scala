@@ -21,7 +21,7 @@ package org.apache.paimon.spark.catalyst.plans.logical
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.globalindex.HybridSearchRanker
 import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, HybridSearchRoute, Predicate, VectorDistanceRange, VectorSearch}
-import org.apache.paimon.spark.{SparkTable, SparkTypeUtils, SparkV2FilterConverter}
+import org.apache.paimon.spark.{SparkTable, SparkTypeUtils, SparkUtils, SparkV2FilterConverter}
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionUtils.normalizeVectorSearchFilters
 import org.apache.paimon.spark.catalyst.plans.logical.PaimonTableValuedFunctions._
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
@@ -168,22 +168,13 @@ object PaimonTableValuedFunctions {
       tvf: PaimonTableValueFunction): LogicalPlan = {
     val args = tvf.expressions
 
-    val sessionState = spark.sessionState
-    val catalogManager = sessionState.catalogManager
-
     val identifier = args.head.eval().toString
-    val (catalogName, dbName, tableName) = {
-      sessionState.sqlParser.parseMultipartIdentifier(identifier) match {
-        case Seq(table) =>
-          (catalogManager.currentCatalog.name(), catalogManager.currentNamespace.head, table)
-        case Seq(db, table) => (catalogManager.currentCatalog.name(), db, table)
-        case Seq(catalog, db, table) => (catalog, db, table)
-        case _ => throw new RuntimeException(s"Invalid table identifier: $identifier")
-      }
-    }
-
-    val sparkCatalog = catalogManager.catalog(catalogName).asInstanceOf[TableCatalog]
-    val ident: Identifier = Identifier.of(Array(dbName), tableName)
+    val resolved = SparkUtils.catalogAndIdentifier(
+      spark,
+      identifier,
+      spark.sessionState.catalogManager.currentCatalog)
+    val sparkCatalog = resolved.catalog().asInstanceOf[TableCatalog]
+    val ident = resolved.identifier()
     val sparkTable = sparkCatalog.loadTable(ident)
 
     // Handle search table-valued functions specially.
