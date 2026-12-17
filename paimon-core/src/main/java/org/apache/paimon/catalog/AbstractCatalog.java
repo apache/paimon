@@ -35,6 +35,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.rest.responses.GetTagResponse;
+import org.apache.paimon.schema.ColumnDirectiveUtils;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -566,13 +567,20 @@ public abstract class AbstractCatalog implements Catalog {
         String strategy = DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
         SchemaValidation.validateExternalPathStrategyChange(
                 existing.options().get(strategy), newSchema.options().get(strategy));
-        TableSchema latest = ((FileStoreTable) existing).schema();
-        SchemaValidation.validateTableSchema(TableSchema.create(latest.id() + 1, newSchema));
-        replaceTableImpl(identifier, (FileStoreTable) existing, newSchema);
+        FileStoreTable existingTable = (FileStoreTable) existing;
+        TableSchema latest = existingTable.schema();
+        existingTable
+                .schemaManager()
+                .validateSchema(TableSchema.create(latest.id() + 1, newSchema));
+        replaceTableImpl(identifier, existingTable, newSchema);
     }
 
     private void dropAndCreateTable(Identifier identifier, Schema newSchema)
             throws TableNotExistException {
+        if (Options.fromMap(newSchema.options()).get(TYPE) == TableType.TABLE) {
+            SchemaValidation.validateCreateTableSchema(
+                    TableSchema.create(0, ColumnDirectiveUtils.applyDirectives(newSchema)));
+        }
         dropTable(identifier, false);
         try {
             createTable(identifier, newSchema, false);

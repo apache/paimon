@@ -305,7 +305,8 @@ public class FileSystemSchemaManager implements SchemaManager {
         return fileIO.tryToWriteAtomic(schemaPath, newSchema.toString());
     }
 
-    private void validateSchema(TableSchema newSchema) {
+    @Override
+    public void validateSchema(TableSchema newSchema) {
         Optional<TableSchema> previous = latest();
         if (previous.isPresent()) {
             String strategy = CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
@@ -313,8 +314,7 @@ public class FileSystemSchemaManager implements SchemaManager {
                     previous.get().options().get(strategy), newSchema.options().get(strategy));
             SchemaValidation.validateGeneratedColumnEvolution(previous.get(), newSchema);
         }
-        SchemaValidation.validateTableSchema(newSchema);
-        SchemaValidation.validateAggregationFunctionTypes(newSchema);
+        SchemaValidation.validateNewTableSchema(newSchema);
         SchemaValidation.validateHistoricalIcebergTypes(
                 this::listAll, new CoreOptions(newSchema.options()));
         SchemaValidation.validateFallbackBranch(this, newSchema);

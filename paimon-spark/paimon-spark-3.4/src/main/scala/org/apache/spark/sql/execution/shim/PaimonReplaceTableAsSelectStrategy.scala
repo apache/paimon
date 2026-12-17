@@ -26,7 +26,7 @@ import org.apache.paimon.spark.write.PaimonWriteOptions
 import org.apache.spark.sql.{SparkSession, Strategy}
 import org.apache.spark.sql.catalyst.analysis.ResolvedIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, ReplaceTable, ReplaceTableAsSelect, TableSpec}
-import org.apache.spark.sql.connector.catalog.{Identifier, StagingTableCatalog, Table, TableCatalog}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, StagingTableCatalog, Table, TableCatalog}
 import org.apache.spark.sql.execution.{PaimonTableAsSelectHelper, SparkPlan}
 import org.apache.spark.sql.execution.PaimonTableAsSelectHelper._
 import org.apache.spark.sql.execution.datasources.v2.{AtomicReplaceTableAsSelectExec, PaimonTableAsSelectWriteExec, ReplaceTableAsSelectExec}
@@ -96,6 +96,14 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession)
           )) :: Nil
       } else {
         checkNonAtomicSelfReference(catalog, ident, analyzedQuery.get)
+        catalog match {
+          case sparkCatalog: SparkCatalog if orCreate || sparkCatalog.tableExists(ident) =>
+            sparkCatalog.validateTargetSchemaForDropAndCreate(
+              analyzedQuery.get.schema,
+              parts.toArray,
+              CatalogV2Util.convertTableProperties(qualifiedSpec).asJava)
+          case _ =>
+        }
         PaimonTableAsSelectWriteExec.prepare(
           ReplaceTableAsSelectExec(
             catalog,
@@ -146,6 +154,14 @@ case class PaimonReplaceTableStrategy(spark: SparkSession)
           qualifiedSpec,
           orCreate = orCreate) :: Nil
       } else {
+        catalog match {
+          case sparkCatalog: SparkCatalog if orCreate || sparkCatalog.tableExists(ident) =>
+            sparkCatalog.validateTargetSchemaForDropAndCreate(
+              replace.tableSchema,
+              parts.toArray,
+              CatalogV2Util.convertTableProperties(qualifiedSpec).asJava)
+          case _ =>
+        }
         SparkShimLoader.shim.createReplaceTableExec(
           catalog,
           ident,

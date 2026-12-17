@@ -403,6 +403,79 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
       }
       checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
       Assertions.assertEquals(oldSnapshotId, loadTable("t").snapshotManager().latestSnapshotId())
+
+      if (gteqSpark3_4) {
+        val collectError = intercept[IllegalArgumentException] {
+          sql("""
+                |REPLACE TABLE t (id INT, v INT)
+                |TBLPROPERTIES (
+                |  'primary-key' = 'id',
+                |  'bucket' = '1',
+                |  'merge-engine' = 'aggregation',
+                |  'fields.v.aggregate-function' = 'collect'
+                |)
+                |""".stripMargin)
+        }
+        Assertions.assertTrue(
+          collectError.getMessage.contains(
+            "Data type for collect column must be 'Array' but was 'INT'"))
+        Assertions.assertTrue(spark.catalog.tableExists("t"))
+        checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
+        Assertions.assertEquals(oldSnapshotId, loadTable("t").snapshotManager().latestSnapshotId())
+
+        val dropCreateCollectError = intercept[IllegalArgumentException] {
+          sql("""
+                |REPLACE TABLE t (id INT, v INT, pt STRING)
+                |PARTITIONED BY (pt)
+                |TBLPROPERTIES (
+                |  'primary-key' = 'id,pt',
+                |  'bucket' = '1',
+                |  'merge-engine' = 'aggregation',
+                |  'fields.v.aggregate-function' = 'collect'
+                |)
+                |""".stripMargin)
+        }
+        Assertions.assertTrue(
+          dropCreateCollectError.getMessage.contains(
+            "Data type for collect column must be 'Array' but was 'INT'"))
+        Assertions.assertTrue(spark.catalog.tableExists("t"))
+        checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
+        Assertions.assertEquals(oldSnapshotId, loadTable("t").snapshotManager().latestSnapshotId())
+
+        val fallbackBranchError = intercept[IllegalArgumentException] {
+          sql("""
+                |REPLACE TABLE t (id INT, pt STRING)
+                |PARTITIONED BY (pt)
+                |TBLPROPERTIES (
+                |  'scan.fallback-branch' = 'non_existent_branch'
+                |)
+                |""".stripMargin)
+        }
+        Assertions.assertTrue(fallbackBranchError.getMessage.contains(
+          "Cannot set 'scan.fallback-branch' = 'non_existent_branch' because the branch 'non_existent_branch' does not exist."))
+        Assertions.assertTrue(spark.catalog.tableExists("t"))
+        checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
+        Assertions.assertEquals(oldSnapshotId, loadTable("t").snapshotManager().latestSnapshotId())
+
+        withTable("non_existent_t") {
+          val missingError = intercept[AnalysisException] {
+            sql("""
+                  |REPLACE TABLE non_existent_t (id INT, v INT, pt STRING)
+                  |PARTITIONED BY (pt)
+                  |TBLPROPERTIES (
+                  |  'primary-key' = 'id,pt',
+                  |  'bucket' = '1',
+                  |  'merge-engine' = 'aggregation',
+                  |  'fields.v.aggregate-function' = 'collect'
+                  |)
+                  |""".stripMargin)
+          }.getMessage
+          Assertions.assertTrue(
+            missingError.contains("TABLE_OR_VIEW_NOT_FOUND") ||
+              missingError.contains("cannot be found") ||
+              missingError.contains("not found"))
+        }
+      }
     }
   }
 

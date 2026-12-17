@@ -26,7 +26,7 @@ import org.apache.paimon.spark.write.PaimonWriteOptions
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.ResolvedIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, ReplaceTable, ReplaceTableAsSelect, TableSpec}
-import org.apache.spark.sql.connector.catalog.StagingTableCatalog
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, StagingTableCatalog}
 import org.apache.spark.sql.execution.{PaimonTableAsSelectHelper, SparkPlan, SparkStrategy}
 import org.apache.spark.sql.execution.PaimonTableAsSelectHelper._
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
@@ -85,6 +85,14 @@ case class PaimonReplaceTableAsSelectStrategy(spark: SparkSession)
           orCreate = orCreate) :: Nil
       } else {
         checkNonAtomicSelfReference(catalog, ident, query)
+        catalog match {
+          case sparkCatalog: SparkCatalog if orCreate || sparkCatalog.tableExists(ident) =>
+            sparkCatalog.validateTargetSchemaForDropAndCreate(
+              query.schema,
+              parts.toArray,
+              CatalogV2Util.convertTableProperties(qualifiedSpec).asJava)
+          case _ =>
+        }
         SparkShimLoader.shim.createReplaceTableAsSelectExec(
           catalog,
           ident,
@@ -126,6 +134,14 @@ case class PaimonReplaceTableStrategy(spark: SparkSession)
           qualifiedSpec,
           orCreate = orCreate) :: Nil
       } else {
+        catalog match {
+          case sparkCatalog: SparkCatalog if orCreate || sparkCatalog.tableExists(ident) =>
+            sparkCatalog.validateTargetSchemaForDropAndCreate(
+              replace.tableSchema,
+              parts.toArray,
+              CatalogV2Util.convertTableProperties(qualifiedSpec).asJava)
+          case _ =>
+        }
         SparkShimLoader.shim.createReplaceTableExec(
           catalog,
           ident,

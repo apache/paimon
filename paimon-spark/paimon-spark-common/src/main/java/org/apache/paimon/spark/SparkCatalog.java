@@ -29,6 +29,7 @@ import org.apache.paimon.function.Function;
 import org.apache.paimon.function.FunctionDefinition;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.rest.RESTCatalog;
+import org.apache.paimon.schema.ColumnDirectiveUtils;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaValidation;
@@ -593,12 +594,22 @@ public class SparkCatalog extends SparkBaseCatalog
         }
     }
 
+    public void validateTargetSchemaForDropAndCreate(
+            StructType schema, Transform[] partitions, Map<String, String> properties) {
+        validateTargetSchemaForDropAndCreate(toInitialSchema(schema, partitions, properties));
+    }
+
+    private void validateTargetSchemaForDropAndCreate(Schema targetSchema) {
+        if (Options.fromMap(targetSchema.options()).get(CoreOptions.TYPE) == TableType.TABLE) {
+            SchemaValidation.validateCreateTableSchema(
+                    TableSchema.create(0, ColumnDirectiveUtils.applyDirectives(targetSchema)));
+        }
+    }
+
     private StagedTable stageReplaceByDropAndCreate(
             Identifier ident, org.apache.paimon.catalog.Identifier tableIdent, Schema targetSchema)
             throws NoSuchTableException, NoSuchNamespaceException {
-        if (Options.fromMap(targetSchema.options()).get(CoreOptions.TYPE) == TableType.TABLE) {
-            SchemaValidation.validateTableSchema(TableSchema.create(0, targetSchema));
-        }
+        validateTargetSchemaForDropAndCreate(targetSchema);
         try {
             catalog.dropTable(tableIdent, false);
         } catch (Catalog.TableNotExistException e) {
