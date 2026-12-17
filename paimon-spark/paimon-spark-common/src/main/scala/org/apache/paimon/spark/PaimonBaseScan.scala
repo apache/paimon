@@ -94,6 +94,15 @@ abstract class PaimonBaseScan(table: InnerTable)
       .orElse(pushedFullTextSearch.map(_ => evalFullTextSearch()))
   }
 
+  override protected def parquetPrefetchDepth: Int = {
+    val option = SparkConnectorOptions.READ_PARQUET_PREFETCH
+    val depth = OptionUtils.getOptionString(option).toInt
+    require(depth >= 0, s"spark.paimon.${option.key()} must be non-negative")
+    if (depth > 0 && PaimonAppendScan.isSimple(this) && readTableRowType.getFieldCount > 0)
+      math.min(depth, 3)
+    else 0
+  }
+
   override def filterAttributes(): Array[NamedReference] = {
     if (postponeMergeOnRead.enabled) Array.empty else super.filterAttributes()
   }

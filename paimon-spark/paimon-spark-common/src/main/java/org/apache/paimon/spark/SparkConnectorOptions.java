@@ -212,6 +212,22 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "Whether to allow full scan when reading a partitioned table.");
 
+    public static final ConfigOption<Integer> READ_PARQUET_PREFETCH =
+            key("read.parquet.prefetch")
+                    .intType()
+                    .defaultValue(0)
+                    .withDescription(
+                            "Number of subsequent Parquet files to prefetch per task for append tables. Values "
+                                    + "above three are capped at three. Zero disables prefetching.");
+
+    public static final ConfigOption<Integer> READ_PARQUET_PREFETCH_THREADS =
+            key("read.parquet.prefetch-threads")
+                    .intType()
+                    .defaultValue(32)
+                    .withDescription(
+                            "Maximum number of prefetch threads shared by tasks in each executor. Set a "
+                                    + "positive value in the Spark application configuration before startup.");
+
     public static final ConfigOption<Boolean> READ_REPARTITION_LARGE_BLOB_SCAN_ENABLED =
             key("read.repartition-large-blob-scan.enabled")
                     .booleanType()
