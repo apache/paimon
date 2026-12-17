@@ -24,17 +24,18 @@ import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.flink.utils.BoundedTwoInputOperator;
 import org.apache.paimon.flink.utils.RuntimeContextUtils;
-import org.apache.paimon.flink.utils.TableWriteCleanup;
 import org.apache.paimon.operation.FileSystemWriteRestore;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PostponeUtils.CompactBucket;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.FixedBucketRowKeyExtractor;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Pair;
 
 import org.apache.flink.streaming.api.operators.InputSelection;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
+import org.apache.flink.streaming.runtime.tasks.StreamTask;
 
 import java.util.LinkedHashSet;
 import java.util.Set;
@@ -123,8 +124,11 @@ public class PostponeBucketCompactOperator
     public void close() throws Exception {
         try (AutoCloseable closeOperator = super::close;
                 IOManagerImpl spillManager = ioManager) {
-            if (write != null) {
-                TableWriteCleanup.close(getContainingTask(), write);
+            StreamTask<?, ?> task = getContainingTask();
+            if (task != null && (task.isFailing() || task.isCanceled())) {
+                IOUtils.closeQuietly(write);
+            } else if (write != null) {
+                write.close();
             }
         }
     }

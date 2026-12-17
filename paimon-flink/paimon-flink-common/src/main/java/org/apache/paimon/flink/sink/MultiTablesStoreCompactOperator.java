@@ -29,7 +29,6 @@ import org.apache.paimon.io.DataFileMetaSerializer;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.ChannelComputer;
-import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Preconditions;
 
 import org.apache.flink.runtime.state.StateInitializationContext;
@@ -211,9 +210,16 @@ public class MultiTablesStoreCompactOperator
 
     @Override
     public void close() throws Exception {
-        Catalog catalogToClose = catalog;
-        catalog = null;
-        IOUtils.closeAll(super::close, () -> closeStoreSinkWrites(writes), catalogToClose);
+        super.close();
+        if (writes != null) {
+            for (StoreSinkWrite write : writes.values()) {
+                closeWrite(write);
+            }
+        }
+        if (catalog != null) {
+            catalog.close();
+            catalog = null;
+        }
     }
 
     private FileStoreTable getTable(Identifier tableId) throws InterruptedException {

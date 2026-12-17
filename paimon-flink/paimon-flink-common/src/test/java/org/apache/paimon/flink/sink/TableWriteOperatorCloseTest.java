@@ -18,7 +18,6 @@
 
 package org.apache.paimon.flink.sink;
 
-import org.apache.paimon.flink.utils.TableWriteCleanup;
 import org.apache.paimon.table.FileStoreTable;
 
 import org.apache.flink.configuration.Configuration;
@@ -78,21 +77,6 @@ class TableWriteOperatorCloseTest {
         } else {
             assertThat(thrown).isSameAs(failure);
         }
-    }
-
-    @Test
-    void missingTaskStillPropagatesOriginalFailure() {
-        Exception failure = new IOException("writer cleanup failed");
-
-        assertThat(
-                        catchThrowable(
-                                () ->
-                                        TableWriteCleanup.close(
-                                                null,
-                                                () -> {
-                                                    throw failure;
-                                                })))
-                .isSameAs(failure);
     }
 
     @SuppressWarnings("unchecked")

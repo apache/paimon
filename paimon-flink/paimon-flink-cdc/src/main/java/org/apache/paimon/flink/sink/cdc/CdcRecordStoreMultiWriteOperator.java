@@ -35,7 +35,6 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.ExecutorThreadFactory;
-import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Preconditions;
 
 import org.apache.flink.runtime.state.StateInitializationContext;
@@ -266,13 +265,21 @@ public class CdcRecordStoreMultiWriteOperator
 
     @Override
     public void close() throws Exception {
-        Catalog catalogToClose = catalog;
-        catalog = null;
-        IOUtils.closeAll(
-                super::close,
-                () -> closeStoreSinkWrites(writes),
-                compactExecutor == null ? null : compactExecutor::shutdownNow,
-                catalogToClose);
+        super.close();
+        // initializeState may have failed before these were assigned, and Flink still closes the
+        // operator. Do not mask the original failure with a NullPointerException.
+        if (writes != null) {
+            for (StoreSinkWrite write : writes.values()) {
+                closeWrite(write);
+            }
+        }
+        if (compactExecutor != null) {
+            compactExecutor.shutdownNow();
+        }
+        if (catalog != null) {
+            catalog.close();
+            catalog = null;
+        }
     }
 
     @Override
