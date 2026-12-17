@@ -161,7 +161,7 @@ class TableScanModeTest(unittest.TestCase):
                          StartupMode.FROM_CREATION_TIMESTAMP)
         _scan(values)._validate_scan_mode()
 
-    def test_creation_time_modes_reject_data_evolution(self):
+    def test_creation_time_modes_allow_data_evolution(self):
         for mode, option in (
                 (StartupMode.FROM_FILE_CREATION_TIME,
                  CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS),
@@ -174,8 +174,7 @@ class TableScanModeTest(unittest.TestCase):
                     CoreOptions.DATA_EVOLUTION_ENABLED.key(): "true",
                 })
 
-                with self.assertRaisesRegex(ValueError, "Data Evolution"):
-                    scan._validate_scan_mode()
+                scan._validate_scan_mode()
 
     def test_creation_timestamp_skips_expired_boundary_snapshot(self):
         from pypaimon.execution.python.read.table_scan import (

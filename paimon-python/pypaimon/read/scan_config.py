@@ -35,16 +35,6 @@ def _validate_scan_mode(table):
     mode = core_options.startup_mode()
     options = core_options.options
 
-    if (mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.FROM_CREATION_TIMESTAMP)
-            and core_options.data_evolution_enabled()):
-        # A Data Evolution row may need column files written before the cutoff
-        # to reconstruct all its values, so dropping them by creation time
-        # would silently return NULL columns.
-        raise ValueError(
-            f"scan.mode '{mode.value}' is not supported for Data Evolution tables "
-            "in pypaimon."
-        )
-
     has_snapshot_id = options.contains(CoreOptions.SCAN_SNAPSHOT_ID)
     has_tag_name = options.contains(CoreOptions.SCAN_TAG_NAME)
     has_version = options.contains(CoreOptions.SCAN_VERSION)

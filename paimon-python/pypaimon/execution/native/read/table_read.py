@@ -124,8 +124,8 @@ class NativeTableRead:
             return self._fallback(str(e), e, log=True)
         rust_splits = []
         for split in splits:
-            # An incremental split may contain only the changed columns. A snapshot
-            # still needs a normal file covering each group of dedicated updates.
+            # Incremental and creation-time scans can select dedicated column
+            # files without the normal file covering their row IDs.
             if (read.table.options.data_evolution_enabled() and not getattr(split, 'is_streaming', False)
                     and any(map(is_dedicated, split.files))):
                 if len(split.files) == 1:
@@ -133,7 +133,8 @@ class NativeTableRead:
                                    or any(f.id == SpecialFields.SEQUENCE_NUMBER.id for f in read._scan_read_type))
                 else:
                     needs_merge = any(all(map(is_dedicated, group)) for group in row_id_groups(split.files))
-                if needs_merge:
+                if (needs_merge and read.table.options.scan_file_creation_time_millis() is None
+                        and read.table.options.scan_creation_time_millis() is None):
                     return self._fallback("unanchored BLOB or vector updates require the Python reader")
             if not self._split_files_supported(split):
                 return self._fallback(
