@@ -965,6 +965,29 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     @Test
+    void testRowDiffComparesUnprojectedMultisetCounts() throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("items", DataTypes.MULTISET(DataTypes.STRING()))
+                        .option(CoreOptions.BUCKET.key(), "-1")
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.WRITE_ONLY.key(), "true")
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        GenericMap once = new GenericMap(Collections.singletonMap(text("a"), 1));
+        GenericMap twice = new GenericMap(Collections.singletonMap(text("a"), 2));
+        write(table, GenericRow.of(0, once), GenericRow.of(1, once));
+        update(table, new String[] {"items"}, 0, GenericRow.of(once), GenericRow.of(twice));
+
+        assertThat(collect(rowDiff(table, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(1));
+    }
+
+    @Test
     void testRowDiffComparesBlobContents() throws Exception {
         FileStoreTable table =
                 create().copy(

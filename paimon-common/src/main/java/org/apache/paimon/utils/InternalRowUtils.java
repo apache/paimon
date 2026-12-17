@@ -99,7 +99,11 @@ public class InternalRowUtils {
                 if (((InternalMap) data1).size() != ((InternalMap) data2).size()) {
                     return false;
                 }
-                MapType mapType = (MapType) dataType;
+                MapType mapType =
+                        dataType instanceof MultisetType
+                                ? new MapType(
+                                        ((MultisetType) dataType).getElementType(), new IntType())
+                                : (MapType) dataType;
                 // Decide per operand. One MapType is represented by GenericMap, BinaryMap or
                 // ColumnarMap interchangeably -- which is why the conversion below exists at all --
                 // so gating data2's cast on data1's concrete class threw ClassCastException
