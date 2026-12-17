@@ -490,6 +490,24 @@ Caused by: org.apache.http.conn.ConnectionPoolTimeoutException: Timeout waiting 
 ```
 Try to configure this in catalog options: `fs.s3a.connection.maximum=1000`.
 
+#### Create performance mode
+
+Paimon enables S3A's create performance mode (`fs.s3a.create.performance=true`) by default.
+In this mode `S3AFileSystem` skips the `HEAD` and `LIST` requests it otherwise sends before each
+upload to check that the target does not exist and is not a directory. This saves requests and
+latency for every data file, manifest and temporary metadata file written.
+
+This is safe for Paimon: data files, manifests and index files are written under unique
+(UUID-based) names, and files whose existence matters, such as snapshots and schemas, are
+published through `rename`, which still checks the destination. Reads, `rename`, `exists` and
+`delete` are not affected.
+
+To restore the default S3A behaviour, set in catalog options:
+
+```yaml
+s3.create.performance: false
+```
+
 ## Google Cloud Storage
 
 <Stable>
