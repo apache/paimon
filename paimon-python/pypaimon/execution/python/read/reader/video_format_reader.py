@@ -168,6 +168,21 @@ class VideoFileMeta:
         reference = self.references[run]
         return self.moov_offsets[reference], self.moov_lengths[reference]
 
+    def frame_ranges(self, file_path, start, stop):
+        """Yield (first frame descriptor, count) per run in a file-local [start, stop)."""
+        if self.selected_positions is not None:
+            raise ValueError("Video run ranges require an unfiltered file index.")
+        if not 0 <= start <= stop <= self.row_count:
+            raise IndexError("Video range outside the file index.")
+        while start < stop:
+            run = bisect.bisect_right(self.run_ends, start)
+            end = min(self.run_ends[run], stop)
+            frame = self.frame(start)
+            if not isinstance(frame, tuple):
+                raise ValueError("Expected video frames throughout the selected range.")
+            yield VideoFrameDescriptor(file_path, *frame, *self.moov_range(start)), end - start
+            start = end
+
     def frame(self, returned_row: int):
         logical = self.logical_position(returned_row)
         run = bisect.bisect_left(self.run_ends, logical + 1)
@@ -182,6 +197,37 @@ class VideoFileMeta:
             self.physical_lengths[reference],
             self.first_frames[run] + logical - run_start,
         )
+
+
+class VideoColumnIndex:
+    """Map physical row IDs to runs. Open only the indexes touched by selected rows."""
+
+    def __init__(self, file_io, files):
+        self.file_io = file_io
+        self.files = sorted(files, key=lambda f: f.first_row_id)
+        self.starts = [f.first_row_id for f in self.files]
+        self._current = None
+        self._meta = None
+
+    def frame_ranges(self, start, stop):
+        """Yield descriptor/count pairs covering the physical row IDs in [start, stop)."""
+        if stop < start:
+            raise ValueError("Invalid video row range.")
+        while start < stop:
+            i = bisect.bisect_right(self.starts, start) - 1
+            if i < 0 or start >= self.starts[i] + self.files[i].row_count:
+                raise ValueError("Missing video rows in the requested range.")
+            file = self.files[i]
+            path = file.physical_path()
+            if i != self._current:
+                with self.file_io.new_input_stream(path) as stream:
+                    meta = VideoFileMeta(stream, file.file_size)
+                if meta.row_count != file.row_count:
+                    raise ValueError("Video row count does not match the file index.")
+                self._meta, self._current = meta, i
+            end = min(stop, self.starts[i] + file.row_count)
+            yield from self._meta.frame_ranges(path, start - self.starts[i], end - self.starts[i])
+            start = end
 
 
 class VideoFrameRecordIterator:
