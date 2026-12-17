@@ -991,6 +991,29 @@ public class JdbcCatalogTest extends CatalogTestBase {
     }
 
     @Test
+    public void testRenameTableKeepsMetadataWhenFileRenameReturnsFalse() throws Exception {
+        String database = "rename_false_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier target = Identifier.create(database, "target_table");
+        catalog.createDatabase(database, false);
+        catalog.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+
+        // A regular file at the target location makes the local file system refuse the directory
+        // rename and report the failure as "false" instead of throwing.
+        Path targetPath = ((JdbcCatalog) catalog).getTableLocation(target);
+        fileIO.mkdirs(targetPath.getParent());
+        fileIO.newOutputStream(targetPath, false).close();
+
+        assertThatThrownBy(() -> catalog.renameTable(source, target, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Failed to rename table");
+        assertDoesNotThrow(() -> catalog.getTable(source));
+        assertThatThrownBy(() -> catalog.getTable(target))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+        assertThat(fileIO.exists(((JdbcCatalog) catalog).getTableLocation(source))).isTrue();
+    }
+
+    @Test
     public void testRenameTableRejectsMissingTargetDatabase() throws Exception {
         String sourceDatabase = "source_rename_table_db";
         Identifier source = Identifier.create(sourceDatabase, "table_name");

@@ -676,7 +676,30 @@ public class JdbcCatalog extends AbstractCatalog {
 
     @Override
     protected void renameTableImpl(Identifier fromTable, Identifier toTable) {
+        Path fromPath = getTableLocation(fromTable);
+        Path toPath = getTableLocation(toTable);
+        boolean renamedPath = false;
         try {
+            if (!new FileSystemSchemaManager(fileIO, fromPath).listAllIds().isEmpty()) {
+                // Rename the file system's table directory before updating catalog metadata, so a
+                // failed move leaves the catalog unchanged.
+                try {
+                    if (!fileIO.rename(fromPath, toPath)) {
+                        throw new RuntimeException(
+                                "Failed to rename changes of table "
+                                        + toTable.getFullName()
+                                        + " to underlying files.");
+                    }
+                } catch (IOException e) {
+                    throw new RuntimeException(
+                            "Failed to rename changes of table "
+                                    + toTable.getFullName()
+                                    + " to underlying files.",
+                            e);
+                }
+                renamedPath = true;
+            }
+
             // update table metadata info
             updateTable(connections, catalogKey, fromTable, toTable);
             if (syncTableProperties()) {
@@ -689,23 +712,21 @@ public class JdbcCatalog extends AbstractCatalog {
                         fromTable.getDatabaseName(),
                         fromTable.getObjectName());
             }
-
-            Path fromPath = getTableLocation(fromTable);
-            if (!new FileSystemSchemaManager(fileIO, fromPath).listAllIds().isEmpty()) {
-                // Rename the file system's table directory. Maintain consistency between tables in
-                // the file system and tables in the Hive Metastore.
-                Path toPath = getTableLocation(toTable);
+        } catch (Exception e) {
+            if (renamedPath) {
                 try {
-                    fileIO.rename(fromPath, toPath);
-                } catch (IOException e) {
-                    throw new RuntimeException(
-                            "Failed to rename changes of table "
-                                    + toTable.getFullName()
-                                    + " to underlying files.",
-                            e);
+                    if (!fileIO.rename(toPath, fromPath)) {
+                        e.addSuppressed(
+                                new IOException(
+                                        "Failed to restore table directory from "
+                                                + toPath
+                                                + " to "
+                                                + fromPath));
+                    }
+                } catch (IOException renameBack) {
+                    e.addSuppressed(renameBack);
                 }
             }
-        } catch (Exception e) {
             throw new RuntimeException("Failed to rename table " + fromTable.getFullName(), e);
         }
     }

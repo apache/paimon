@@ -232,6 +232,21 @@ class JdbcCatalogTest(unittest.TestCase):
         self.assertEqual(catalog.list_tables("test_db"), ["test_table"])
         self.assertTrue(os.path.exists(os.path.join(self.warehouse, "test_db.db", "test_table")))
 
+    def test_rename_table_keeps_metadata_when_file_move_returns_false(self):
+        fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
+        catalog = CatalogFactory.create(self.options)
+        catalog.create_database("test_db", False)
+        catalog.create_table("test_db.test_table", Schema(fields=fields), False)
+
+        catalog.file_io.rename = lambda source, target: False
+        with self.assertRaisesRegex(RuntimeError, "Failed to rename table"):
+            catalog.rename_table("test_db.test_table", "test_db.renamed_table")
+
+        self.assertEqual(catalog.list_tables("test_db"), ["test_table"])
+        self.assertTrue(os.path.exists(os.path.join(self.warehouse, "test_db.db", "test_table")))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.warehouse, "test_db.db", "renamed_table")))
+
     def test_drop_database_requires_cascade_for_non_empty_database(self):
         fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
         catalog = CatalogFactory.create(self.options)
