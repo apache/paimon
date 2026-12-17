@@ -318,7 +318,7 @@ class FileStoreWrite:
         fallback merge semantics that discard input values.
 
         Partial-update with out-of-scope options (sequence-group,
-        per-field aggregator, ignore-delete, remove-record-on-*) does
+        per-field aggregator, ignore-delete, remove-record-on-sequence-group) does
         **not** fall back: ``partial_update_unsupported_options`` sees
         the configured keys and re-raises, so the first
         ``write_arrow`` call (where ``_create_data_writer`` first runs)
