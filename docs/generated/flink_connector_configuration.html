@@ -387,6 +387,12 @@ under the License.
             <td>If true, the writer coordinator eagerly reads all data manifests of the latest snapshot during refresh to warm the in-Job-Manager manifest cache. This avoids many concurrent cold manifest reads when high-parallelism writers restore at the same time, reducing Job Manager heap pressure at the cost of one full manifest read per refresh.</td>
         </tr>
         <tr>
+            <td><h5>sink.writer-coordinator.task-cache-memory</h5></td>
+            <td style="word-wrap: break-word;">0 bytes</td>
+            <td>MemorySize</td>
+            <td>Maximum serialized size of restore requests and responses cached per writer or compaction subtask on the TaskManager. Requires the writer coordinator. Each reuse validates the snapshot UUID with the coordinator. Zero disables the cache.</td>
+        </tr>
+        <tr>
             <td><h5>sink.writer-cpu</h5></td>
             <td style="word-wrap: break-word;">1.0</td>
             <td>Double</td>

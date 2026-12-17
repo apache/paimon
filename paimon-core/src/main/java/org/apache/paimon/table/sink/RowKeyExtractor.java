@@ -22,16 +22,10 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.schema.TableSchema;
 
-import java.io.Serializable;
-
 /** {@link KeyAndBucketExtractor} for {@link InternalRow}. */
-public abstract class RowKeyExtractor implements KeyAndBucketExtractor<InternalRow>, Serializable {
+public abstract class RowKeyExtractor implements KeyAndBucketExtractor<InternalRow> {
 
-    private static final long serialVersionUID = 1L;
-
-    private transient RowPartitionKeyExtractor partitionKeyExtractor;
-
-    protected final TableSchema schema;
+    private final RowPartitionKeyExtractor partitionKeyExtractor;
 
     protected InternalRow record;
 
@@ -39,7 +33,7 @@ public abstract class RowKeyExtractor implements KeyAndBucketExtractor<InternalR
     private BinaryRow trimmedPrimaryKey;
 
     public RowKeyExtractor(TableSchema schema) {
-        this.schema = schema;
+        this.partitionKeyExtractor = new RowPartitionKeyExtractor(schema);
     }
 
     @Override
@@ -52,7 +46,7 @@ public abstract class RowKeyExtractor implements KeyAndBucketExtractor<InternalR
     @Override
     public BinaryRow partition() {
         if (partition == null) {
-            partition = partitionKeyExtractor().partition(record);
+            partition = partitionKeyExtractor.partition(record);
         }
         return partition;
     }
@@ -60,15 +54,8 @@ public abstract class RowKeyExtractor implements KeyAndBucketExtractor<InternalR
     @Override
     public BinaryRow trimmedPrimaryKey() {
         if (trimmedPrimaryKey == null) {
-            trimmedPrimaryKey = partitionKeyExtractor().trimmedPrimaryKey(record);
+            trimmedPrimaryKey = partitionKeyExtractor.trimmedPrimaryKey(record);
         }
         return trimmedPrimaryKey;
-    }
-
-    private RowPartitionKeyExtractor partitionKeyExtractor() {
-        if (partitionKeyExtractor == null) {
-            partitionKeyExtractor = new RowPartitionKeyExtractor(schema);
-        }
-        return partitionKeyExtractor;
     }
 }
