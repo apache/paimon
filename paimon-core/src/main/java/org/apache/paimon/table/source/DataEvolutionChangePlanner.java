@@ -73,6 +73,7 @@ public final class DataEvolutionChangePlanner {
 
     private final FileStoreTable table;
     private final SnapshotManager snapshots;
+    private final Map<Long, Snapshot> taggedSnapshots;
     private final ManifestList manifestList;
     private final ManifestFile.Factory manifestFileFactory;
     private final IndexFileHandler indexFileHandler;
@@ -83,6 +84,11 @@ public final class DataEvolutionChangePlanner {
     private Map<String, Pair<BinaryRow, DeletionFile>> lastDeletionFiles = Collections.emptyMap();
 
     public DataEvolutionChangePlanner(FileStoreTable table) {
+        this(table, Collections.emptyMap());
+    }
+
+    DataEvolutionChangePlanner(FileStoreTable table, Map<Long, Snapshot> taggedSnapshots) {
+        this.taggedSnapshots = taggedSnapshots;
         this.table = table;
         this.snapshots = table.snapshotManager();
         this.manifestList = table.store().manifestListFactory().create();
@@ -298,7 +304,11 @@ public final class DataEvolutionChangePlanner {
             // A rollback can reuse a snapshot ID, including a cached intermediate snapshot.
             snapshot = SnapshotManager.tryFromPath(snapshots.fileIO(), snapshots.snapshotPath(id));
         } catch (FileNotFoundException e) {
-            throw new UncheckedIOException(e);
+            // Only a retained tag can supply an expired endpoint.
+            snapshot = taggedSnapshots.get(id);
+            if (snapshot == null) {
+                throw new UncheckedIOException(e);
+            }
         }
         if (id == startId) {
             return Pair.of(snapshot, Collections.emptyList());

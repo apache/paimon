@@ -31,7 +31,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.LocalDateTime;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -45,13 +48,28 @@ public class IncrementalDiffStartingScanner extends AbstractStartingScanner {
 
     private final Snapshot start;
     private final Snapshot end;
+    private final Map<Long, Snapshot> taggedSnapshots;
 
     public IncrementalDiffStartingScanner(
             SnapshotManager snapshotManager, Snapshot start, Snapshot end) {
+        this(snapshotManager, start, end, Collections.emptyMap());
+    }
+
+    private IncrementalDiffStartingScanner(
+            SnapshotManager snapshotManager,
+            Snapshot start,
+            Snapshot end,
+            Map<Long, Snapshot> taggedSnapshots) {
         super(snapshotManager);
+        this.taggedSnapshots = taggedSnapshots;
         this.start = start;
         this.end = end;
         this.startingSnapshotId = start.id();
+    }
+
+    /** Endpoints retained by tags even after the snapshot files expire. */
+    public Map<Long, Snapshot> taggedSnapshots() {
+        return taggedSnapshots;
     }
 
     public Snapshot start() {
@@ -99,7 +117,11 @@ public class IncrementalDiffStartingScanner extends AbstractStartingScanner {
             return new EmptyResultStartingScanner(snapshotManager);
         }
 
-        return new IncrementalDiffStartingScanner(snapshotManager, start, end);
+        Map<Long, Snapshot> tagged = new HashMap<>();
+        tagged.put(start.id(), start);
+        tagged.put(end.id(), end);
+        return new IncrementalDiffStartingScanner(
+                snapshotManager, start, end, Collections.unmodifiableMap(tagged));
     }
 
     public static StartingScanner betweenSnapshotIds(

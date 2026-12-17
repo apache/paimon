@@ -53,6 +53,7 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.metrics.Gauge;
 import org.apache.paimon.metrics.MetricGroupImpl;
 import org.apache.paimon.operation.metrics.ScanMetrics;
+import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.RecordReader;
@@ -784,6 +785,34 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         assertThatThrownBy(() -> rowDiff(table, "100,105").newScan().plan())
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("snapshot-100");
+    }
+
+    @Test
+    void testRowDiffUsesRetainedTagsAfterSnapshotExpiry() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "base"));
+        table.createTag("base", 1);
+        write(table, row(1, "b", "before"));
+        table.createTag("start", 2);
+        write(table, row(2, "c", "new"));
+        table.createTag("end", 3);
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(2)).isFalse();
+        assertThat(collect(rowDiff(table, "start,end"))).containsExactly(row(2, "c", "new"));
+
+        write(table, row(3, "d", "later"));
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(3)).isFalse();
+        assertThat(collect(rowDiff(table, "start,end"))).containsExactly(row(2, "c", "new"));
+
+        // The tag interval cannot replace a missing intermediate snapshot.
+        assertThatThrownBy(() -> rowDiff(table, "base,end").newScan().plan())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Rebuild the baseline");
     }
 
     @Test

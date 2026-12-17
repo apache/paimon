@@ -212,7 +212,7 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         IncrementalDiffStartingScanner diff = (IncrementalDiffStartingScanner) scanner;
         Set<Integer> fields = new HashSet<>();
         List<Range> changes =
-                new DataEvolutionChangePlanner(table)
+                new DataEvolutionChangePlanner(table, diff.taggedSnapshots())
                         .candidateRanges(diff.start(), diff.end(), fields);
         if (selection != null) {
             changes = Range.and(changes, selection.ranges());
