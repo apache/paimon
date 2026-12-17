@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import pyarrow as pa
 
 from pypaimon.schema.arrow_schema import read_arrow_schema
+from pypaimon.common.options.core_options import StartupMode
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.multimodal.blob_read import fetch_blob_bodies
 from pypaimon.schema.data_types import is_array_blob_type, is_blob_type, is_map_blob_type
@@ -29,6 +30,15 @@ from pypaimon.table.special_fields import SpecialFields
 
 def _select_arrow_columns(batch, columns):
     return batch.select(columns)
+
+
+def _reject_latest_delta_vector_search(table):
+    if (table.options.startup_mode() == StartupMode.LATEST_DELTA
+            and table.options.data_evolution_enabled()):
+        raise ValueError(
+            "scan.mode 'latest-delta' is not supported for Data Evolution "
+            "vector search: vector planning ranks against a full snapshot, "
+            "while the mode limits reads to the latest delta.")
 
 
 class ScanQuery:
@@ -746,6 +756,10 @@ class VectorQuery(_PreFilterQuery):
         super().__init__(
             table, result_factory=self._execute_vector, pre_filter=pre_filter)
 
+    def _for_execution(self):
+        _reject_latest_delta_vector_search(self._table)
+        return super()._for_execution()
+
     def to_arrow(self, *, execution="local", concurrency=None, ray_remote_args=None):
         """Execute a vector query locally or on Ray workers, returning an Arrow table.
 
@@ -872,6 +886,10 @@ class HybridQuery(_RayTextQuery):
         super().__init__(
             table, result_factory=self._execute_hybrid, pre_filter=pre_filter)
 
+    def _for_execution(self):
+        _reject_latest_delta_vector_search(self._table)
+        return super()._for_execution()
+
     def rerank(self, ranker):
         self._ranker = ranker
         return self
@@ -927,6 +945,10 @@ class BatchVectorQuery(_PreFilterQuery):
         self._vector_column = vector_column
         self._vector_options = dict(vector_options or {})
         super().__init__(table, pre_filter=pre_filter)
+
+    def _for_execution(self):
+        _reject_latest_delta_vector_search(self._table)
+        return super()._for_execution()
 
     def to_arrow(self, *, execution="local", concurrency=None, ray_remote_args=None):
         """Return one Arrow table per query, optionally searching splits on Ray.

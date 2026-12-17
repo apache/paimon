@@ -53,6 +53,12 @@ def _create(table, entrypoint):
     return entrypoint(table)
 
 
+@pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
+def test_latest_delta_is_rejected_for_streaming_scans(table, entrypoint):
+    with pytest.raises(ValueError, match="latest-delta"):
+        _create(table.copy({'scan.mode': 'latest-delta'}), entrypoint)
+
+
 @pytest.mark.parametrize('public,execution', [
     (AsyncStreamingTableScan, PythonStreamScan), (StreamTableScan, NativeStreamScan),
 ])
