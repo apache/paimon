@@ -75,8 +75,11 @@ def read_arrow_schema(fields):
     overflow. ROW fields, ARRAY elements and MAP values therefore stay nullable
     in read results, including declared NOT NULL children.
     """
-    return pa.schema([pa.field(field.name, PyarrowFieldParser.from_paimon_type(runtime_read_type(field.type)))
-                      for field in fields])
+    return pa.schema([
+        pa.field(field.name, PyarrowFieldParser.from_paimon_type(
+            runtime_read_type(field.type), array_element_name='element'))
+        for field in fields
+    ])
 
 
 def _normalize_string_type(data_type, ignore_child_nullability=False):

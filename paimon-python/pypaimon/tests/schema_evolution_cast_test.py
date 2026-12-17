@@ -92,6 +92,8 @@ def test_read_schema_preserves_runtime_nulls_without_relaxing_write_constraints(
     schema = read_arrow_schema(fields)
     rows, amounts, variant = schema.field('rows'), schema.field('amounts'), schema.field('variant')
     assert rows.nullable and rows.type.value_field.nullable
+    assert rows.type.value_field.name == 'element'
+    assert schema.field('row_keys').type.item_type.value_field.name == 'element'
     assert rows.type.value_type.field('amount').nullable
     assert amounts.nullable and not amounts.type.key_field.nullable
     assert amounts.type.item_field.nullable and amounts.type.item_type.field('amount').nullable
@@ -112,6 +114,7 @@ def test_read_schema_preserves_runtime_nulls_without_relaxing_write_constraints(
     pa.array(maps, type=amounts.type).validate(full=True)
 
     write_schema = PyarrowFieldParser.from_paimon_schema(fields)
+    assert write_schema.field('rows').type.value_field.name == 'item'
     assert not write_schema.field('rows').nullable
     assert not write_schema.field('rows').type.value_field.nullable
     assert not write_schema.field('rows').type.value_type.field('amount').nullable
