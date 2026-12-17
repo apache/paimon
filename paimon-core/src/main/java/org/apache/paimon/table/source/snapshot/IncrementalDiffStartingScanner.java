@@ -52,18 +52,19 @@ public class IncrementalDiffStartingScanner extends AbstractStartingScanner {
 
     public IncrementalDiffStartingScanner(
             SnapshotManager snapshotManager, Snapshot start, Snapshot end) {
-        this(snapshotManager, start, end, Collections.emptyMap());
-    }
-
-    private IncrementalDiffStartingScanner(
-            SnapshotManager snapshotManager,
-            Snapshot start,
-            Snapshot end,
-            Map<Long, Snapshot> taggedSnapshots) {
         super(snapshotManager);
-        this.taggedSnapshots = taggedSnapshots;
-        this.start = start;
-        this.end = end;
+        if (start instanceof Tag && end instanceof Tag) {
+            this.start = ((Tag) start).trimToSnapshot();
+            this.end = ((Tag) end).trimToSnapshot();
+            Map<Long, Snapshot> tagged = new HashMap<>();
+            tagged.put(start.id(), this.start);
+            tagged.put(end.id(), this.end);
+            this.taggedSnapshots = Collections.unmodifiableMap(tagged);
+        } else {
+            this.start = start;
+            this.end = end;
+            this.taggedSnapshots = Collections.emptyMap();
+        }
         this.startingSnapshotId = start.id();
     }
 
@@ -96,8 +97,10 @@ public class IncrementalDiffStartingScanner extends AbstractStartingScanner {
             Tag endTag,
             SnapshotManager snapshotManager,
             Pair<String, String> incrementalBetween) {
-        Snapshot start = startTag.trimToSnapshot();
-        Snapshot end = endTag.trimToSnapshot();
+        IncrementalDiffStartingScanner scanner =
+                new IncrementalDiffStartingScanner(snapshotManager, startTag, endTag);
+        Snapshot start = scanner.start;
+        Snapshot end = scanner.end;
 
         LOG.info(
                 "{} start and end are parsed to tag with snapshot id {} to {}.",
@@ -116,12 +119,7 @@ public class IncrementalDiffStartingScanner extends AbstractStartingScanner {
         if (start.equals(end)) {
             return new EmptyResultStartingScanner(snapshotManager);
         }
-
-        Map<Long, Snapshot> tagged = new HashMap<>();
-        tagged.put(start.id(), start);
-        tagged.put(end.id(), end);
-        return new IncrementalDiffStartingScanner(
-                snapshotManager, start, end, Collections.unmodifiableMap(tagged));
+        return scanner;
     }
 
     public static StartingScanner betweenSnapshotIds(
