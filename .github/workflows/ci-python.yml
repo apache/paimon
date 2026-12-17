@@ -50,9 +50,10 @@ jobs:
         run: |
           fixes=(
             fe1050e1eb0da335127662ec58c21a9d17f3a8ea  # apache/paimon-rust#1699
-            f0adc554773a52fd8a99651bd9080d8442880726  # apache/paimon-rust#1700
+            b94a5a4e3c26628a88c1a4ec46c58c4b51ade911  # apache/paimon-rust#1700
             89ad1f007bcd96f66b20763f8c7b703885dd866f  # apache/paimon-rust#1701
           )
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git fetch --no-tags --depth=1 origin "${fixes[@]}"
           for fix in "${fixes[@]}"; do
             git diff HEAD "$fix" | git apply --index
