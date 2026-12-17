@@ -61,14 +61,6 @@ class GlobalIndexLiveRowFilter {
             return null;
         }
 
-        return snapshotRows(table, snapshot, partitionFilter, rowRanges);
-    }
-
-    static RoaringNavigableMap64 snapshotRows(
-            FileStoreTable table,
-            Snapshot snapshot,
-            @Nullable PartitionPredicate partitionFilter,
-            @Nullable List<Range> rowRanges) {
         SnapshotReader snapshotReader =
                 table.newSnapshotReader()
                         .withPartitionFilter(partitionFilter)
