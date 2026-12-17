@@ -39,6 +39,7 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
@@ -453,19 +454,24 @@ public class SortCompactActionForAppendTableITCase extends ActionITCaseBase {
                 SchemaChange.updateColumnPosition(SchemaChange.Move.first("b")),
                 false);
 
-        // log.scan is the legacy spelling of scan.mode.
-        List<String> extraConfigs =
-                legacyScanMode
-                        ? Lists.newArrayList("--table_conf", "log.scan=latest-full")
-                        : new ArrayList<>();
+        // A single sink writes both rows into one file.
+        List<String> extraConfigs = Lists.newArrayList("--table_conf", "sink.parallelism=1");
+        if (legacyScanMode) {
+            // log.scan is the legacy spelling of scan.mode.
+            extraConfigs.addAll(Arrays.asList("--table_conf", "log.scan=latest-full"));
+        }
         createAction("order", "size", Collections.singletonList("a"), extraConfigs).run();
 
-        List<String> rows = new ArrayList<>();
-        for (InternalRow row : getData(tableName)) {
-            rows.add(row.getInt(0) + "," + row.getInt(1));
-        }
+        // The reader reuses its row object, so convert each row inside the callback.
+        FileStoreTable table = getTable();
+        ReadBuilder readBuilder = table.newReadBuilder();
+        List<String> rows =
+                getResult(
+                        readBuilder.newRead(),
+                        readBuilder.newScan().plan().splits(),
+                        table.rowType());
         // Rows are (b, a) in the current schema.
-        Assertions.assertThat(rows).containsExactlyInAnyOrder("10,1", "20,2");
+        Assertions.assertThat(rows).containsExactlyInAnyOrder("+I[10, 1]", "+I[20, 2]");
     }
 
     @ParameterizedTest
