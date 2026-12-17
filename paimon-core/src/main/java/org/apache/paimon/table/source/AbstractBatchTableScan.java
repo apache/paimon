@@ -335,6 +335,10 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         SnapshotManager sm = snapshotReader.snapshotManager();
         TagManager tagMgr = new TagManager(sm.fileIO(), sm.tablePath(), sm.branch());
         BatchReadTagCreator creator = new BatchReadTagCreator(tagMgr, sm, timeRetained);
-        this.readProtectionTagName = creator.createReadTag(snapshotId);
+        Snapshot resolved = snapshotReader.specifiedSnapshot();
+        this.readProtectionTagName =
+                resolved != null && resolved.id() == snapshotId
+                        ? creator.createReadTag(resolved)
+                        : creator.createReadTag(snapshotId);
     }
 }

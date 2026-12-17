@@ -55,6 +55,7 @@ import org.apache.paimon.table.source.snapshot.EmptyResultStartingScanner;
 import org.apache.paimon.table.source.snapshot.IncrementalDiffStartingScanner;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.table.source.snapshot.StartingScanner;
+import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.Preconditions;
@@ -69,6 +70,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
@@ -100,6 +102,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
     private boolean rowIdFilterDeferred;
     private RowRangeIndex pushedRowRangeIndex;
     private GlobalIndexResult globalIndexResult;
+    @Nullable private String startReadProtectionTag;
 
     public DataEvolutionBatchScan(FileStoreTable wrapped, AppendBatchTableScan batchScan) {
         this.table = wrapped;
@@ -377,7 +380,15 @@ public class DataEvolutionBatchScan implements DataTableScan {
             batchScan.withReadType(null);
         }
         withRowRanges(changes);
-        return RowDiffSplit.attach(table, diff.start(), changes, fields, planEager());
+        Plan end = planEager();
+        // The batch scan protects the end. Comparisons also read start files on workers.
+        Duration retention = table.coreOptions().scanPlanAutoTagTimeRetained();
+        if (retention != null && !fields.isEmpty() && !end.splits().isEmpty()) {
+            startReadProtectionTag =
+                    new BatchReadTagCreator(table.tagManager(), table.snapshotManager(), retention)
+                            .createReadTag(diff.start());
+        }
+        return RowDiffSplit.attach(table, diff.start(), changes, fields, end);
     }
 
     private Plan planEager() {
@@ -629,6 +640,15 @@ public class DataEvolutionBatchScan implements DataTableScan {
     @Nullable
     public String readProtectionTagName() {
         return batchScan.readProtectionTagName();
+    }
+
+    @Override
+    public List<String> readProtectionTagNames() {
+        List<String> tags = new ArrayList<>(batchScan.readProtectionTagNames());
+        if (startReadProtectionTag != null) {
+            tags.add(startReadProtectionTag);
+        }
+        return tags;
     }
 
     private static boolean supportsIndexQuery(CoreOptions options) {

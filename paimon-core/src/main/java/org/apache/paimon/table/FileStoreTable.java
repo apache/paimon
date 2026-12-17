@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.FileStore;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
@@ -179,10 +180,20 @@ public interface FileStoreTable extends DataTable {
     /** Reuse runtime read options with the column storage declarations of a historical schema. */
     default FileStoreTable copyWithHistoricalSchema(long schemaId) {
         TableSchema historical = schemaManager().schema(schemaId);
-        return copy(
-                historical.copy(
-                        AbstractFileStoreTable.excludeCurrentSchemaFieldOptions(
-                                historical, Options.fromMap(options()), Collections.emptySet())));
+        Map<String, String> merged =
+                AbstractFileStoreTable.excludeCurrentSchemaFieldOptions(
+                        historical, Options.fromMap(options()), Collections.emptySet());
+        String prefix = CoreOptions.FIELDS_PREFIX + ".";
+        merged.keySet().removeIf(key -> key.startsWith(prefix));
+        historical
+                .options()
+                .forEach(
+                        (key, value) -> {
+                            if (key.startsWith(prefix)) {
+                                merged.put(key, value);
+                            }
+                        });
+        return copy(historical.copy(merged));
     }
 
     @Override

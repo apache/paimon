@@ -62,7 +62,7 @@ abstract class PaimonBaseScan(table: InnerTable)
       .withMetricRegistry(paimonMetricsRegistry)
 
     val plan = scan.plan()
-    registerReadProtectionTagCleanup(scan.readProtectionTagName)
+    scan.readProtectionTagNames().asScala.foreach(registerReadProtectionTagCleanup)
     plan.splits().asScala.toArray
   }
 

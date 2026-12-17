@@ -74,6 +74,7 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.SplitSerializer;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
+import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
@@ -787,6 +788,47 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     @Test
+    void testRowDiffProtectsBothSnapshotsUntilRead() throws Exception {
+        FileStoreTable table =
+                create().copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED.key(),
+                                        "1 h"));
+        write(table, row(0, "a", "old"), row(1, "b", "old"), row(2, "c", "old"));
+        deleteRows(table, 1);
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("new")),
+                GenericRow.of(text("old")),
+                GenericRow.of(text("old")));
+        deleteRows(table, 1, 2);
+
+        ReadBuilder builder = rowDiff(table, "2,4");
+        DataEvolutionBatchScan scan = (DataEvolutionBatchScan) builder.newScan();
+        List<Split> splits = scan.plan().splits();
+        assertThat(collect(builder, splits)).containsExactly(row(0, "a", "new"));
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(2)).isFalse();
+        assertThat(collect(builder, splits)).containsExactly(row(0, "a", "new"));
+
+        List<String> tags = scan.readProtectionTagNames();
+        assertThat(tags)
+                .extracting(name -> table.tagManager().getOrThrow(name).id())
+                .containsExactlyInAnyOrder(2L, 4L);
+        BatchReadTagCreator creator =
+                new BatchReadTagCreator(
+                        table.tagManager(),
+                        table.snapshotManager(),
+                        table.coreOptions().scanPlanAutoTagTimeRetained());
+        tags.forEach(creator::deleteReadTag);
+        assertThat(table.tagManager().tagCount()).isZero();
+    }
+
+    @Test
     void testRowDiffUsesRetainedTagsAfterSnapshotExpiry() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "base"));
@@ -897,6 +939,24 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         FileStoreTable latest = table.copyWithLatestSchema();
         ReadBuilder builder = rowDiff(latest, "1,2").withProjection(new int[] {0});
         assertThat(collect(builder)).extracting(r -> r.getInt(0)).containsExactly(0);
+    }
+
+    @Test
+    void testRowDiffIgnoresLaterFieldOptions() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("new")),
+                GenericRow.of(text("old")));
+        table.schemaManager().commitChanges(SchemaChange.addColumn("extra", DataTypes.INT()));
+        table.schemaManager()
+                .commitChanges(SchemaChange.setOption("fields.extra.stats-mode", "full"));
+        FileStoreTable latest = table.copyWithLatestSchema();
+        assertThat(collect(rowDiff(latest, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(0));
     }
 
     @Test
