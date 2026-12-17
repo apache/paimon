@@ -20,12 +20,16 @@ package org.apache.paimon.mergetree.compact.aggregate.factory;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.mergetree.compact.aggregate.FieldMergeMapWithKeyTimeAgg;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
 
 import javax.annotation.Nullable;
+
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -37,6 +41,35 @@ public class FieldMergeMapWithKeyTimeAggFactory implements FieldAggregatorFactor
     @Override
     public FieldMergeMapWithKeyTimeAgg create(
             DataType fieldType, CoreOptions options, String field) {
+        return createForRead(fieldType, fieldType, options, field);
+    }
+
+    @Override
+    public FieldMergeMapWithKeyTimeAgg createForRead(
+            DataType fieldType, DataType readType, CoreOptions options, String field) {
+        DataField ts = timestampField(fieldType, options, field);
+        MapType mapType = (MapType) readType;
+        RowType valueType = (RowType) mapType.getValueType();
+        int tsIndex = valueType.getFieldIndexByFieldId(ts.id());
+        return new FieldMergeMapWithKeyTimeAgg(
+                NAME, mapType, tsIndex, options.fieldMergeMapOverwriteOnEqualTs(field));
+    }
+
+    /** Add only the timestamp needed for the merge, keeping all other nested fields pruned. */
+    public static DataType adjustReadType(
+            DataType fieldType, MapType readType, CoreOptions options, String field) {
+        DataField ts = timestampField(fieldType, options, field);
+        RowType projected = (RowType) readType.getValueType();
+        if (projected.containsField(ts.id())) {
+            return readType;
+        }
+
+        List<DataField> fields = new ArrayList<>(projected.getFields());
+        fields.add(ts);
+        return readType.newKeyValueType(readType.getKeyType(), projected.copy(fields));
+    }
+
+    private static DataField timestampField(DataType fieldType, CoreOptions options, String field) {
         checkArgument(
                 fieldType instanceof MapType,
                 "Data type for field '%s' must be 'MAP' but was '%s'",
@@ -59,12 +92,11 @@ public class FieldMergeMapWithKeyTimeAggFactory implements FieldAggregatorFactor
                 field,
                 rowType.getFieldCount());
 
-        int tsFieldIndex = resolveTsFieldIndex(rowType, options, field);
-        return new FieldMergeMapWithKeyTimeAgg(
-                NAME, mapType, tsFieldIndex, options.fieldMergeMapOverwriteOnEqualTs(field));
+        return rowType.getFields().get(resolveTsFieldIndex(rowType, options, field));
     }
 
-    private int resolveTsFieldIndex(RowType rowType, CoreOptions options, @Nullable String field) {
+    private static int resolveTsFieldIndex(
+            RowType rowType, CoreOptions options, @Nullable String field) {
         String tsFieldName = options.fieldMergeMapTsField(field);
         int tsFieldIndex;
         if (tsFieldName == null) {

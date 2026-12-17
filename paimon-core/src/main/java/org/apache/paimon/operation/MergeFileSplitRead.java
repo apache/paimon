@@ -54,6 +54,7 @@ import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.NestedProjectedRow;
 import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.TypeUtils;
 import org.apache.paimon.utils.UserDefinedSeqComparator;
@@ -607,8 +608,19 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             @Nullable List<DeletionFile> deletionFiles,
             boolean onlyFilterKey)
             throws IOException {
+        // Without aggregation the file reader can prune hidden map timestamps directly.
+        boolean readOuterType =
+                outerReadType != null && options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
+        KeyValueFileReaderFactory.Builder builder = readerFactoryBuilder;
+        if (readOuterType) {
+            builder =
+                    readerFactoryBuilder
+                            .copyWithoutProjection()
+                            .withReadKeyType(readKeyType == null ? keyType : readKeyType)
+                            .withReadValueType(outerReadType);
+        }
         KeyValueFileReaderFactory readerFactory =
-                readerFactoryBuilder.build(
+                builder.build(
                         partition,
                         bucket,
                         DeletionVector.factory(fileIO, files, deletionFiles),
@@ -619,7 +631,8 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             suppliers.add(() -> readerFactory.createRecordReader(file));
         }
 
-        return projectOuter(ConcatRecordReader.create(suppliers));
+        RecordReader<KeyValue> reader = ConcatRecordReader.create(suppliers);
+        return readOuterType ? reader : projectOuter(reader);
     }
 
     /**
@@ -643,8 +656,13 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
 
     private RecordReader<KeyValue> projectOuter(RecordReader<KeyValue> reader) {
         if (outerReadType != null) {
-            ProjectedRow projectedRow = ProjectedRow.from(outerReadType, actualReadType());
-            reader = reader.transform(kv -> kv.replaceValue(projectedRow.replaceRow(kv.value())));
+            NestedProjectedRow projectedRow =
+                    NestedProjectedRow.create(actualReadType(), outerReadType);
+            if (projectedRow != null) {
+                reader =
+                        reader.transform(
+                                kv -> kv.replaceValue(projectedRow.replaceRow(kv.value())));
+            }
         }
         return reader;
     }
