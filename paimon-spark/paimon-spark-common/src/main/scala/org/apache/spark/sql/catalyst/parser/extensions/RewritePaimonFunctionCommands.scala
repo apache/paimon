@@ -137,17 +137,7 @@ case class RewritePaimonFunctionCommands(spark: SparkSession) extends Rule[Logic
               }
               .getOrElse(u)
           case u @ UnresolvedGenerator(name, arguments) =>
-            // Spark parses a two-part generator name as database.function. Qualify it before
-            // catalog lookup so a database with the same name as a catalog is not reinterpreted.
-            val nameParts = name.database
-              .map(
-                database =>
-                  Seq(
-                    name.catalog.getOrElse(catalogManager.currentCatalog.name()),
-                    database,
-                    name.funcName))
-              .getOrElse(name.nameParts)
-            lookupFunction(nameParts)
+            lookupFunction(lookup.generatorNameParts(name))
               .map {
                 case (funcIdent, function) =>
                   UnResolvedPaimonV1Generator(funcIdent, arguments, function)

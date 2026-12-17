@@ -21,7 +21,7 @@ package org.apache.spark.sql.catalyst.parser.extensions
 import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.catalyst.plans.logical.{CreatePaimonView, DropPaimonView, ResolvedIdentifier, ShowPaimonViews}
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{PaimonViewSql, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, ResolveCatalogs, ResolvedNamespace, UnresolvedIdentifier}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -42,6 +42,7 @@ case class RewritePaimonViewCommands(spark: SparkSession)
         .unapply(c.child)
         .map {
           resolved =>
+            PaimonViewSql.checkCatalogs(spark, c.properties.get(PaimonViewSql.RequiredCatalogs))
             CreatePaimonView(
               child = resolved,
               queryText = c.originalText.get,
@@ -59,13 +60,8 @@ case class RewritePaimonViewCommands(spark: SparkSession)
     case DropView(ResolvedIdent(resolved), ifExists: Boolean) =>
       DropPaimonView(resolved, ifExists)
 
-    case ShowViews(namespace, pattern, output)
-        if catalogManager.currentCatalog.isInstanceOf[SupportView] =>
-      val resolvedNamespace = new ResolveCatalogs(catalogManager)(namespace).transform {
-        case r: ResolvedNamespace if r.namespace.isEmpty =>
-          r.copy(namespace = catalogManager.currentNamespace)
-      }
-      ShowPaimonViews(resolvedNamespace, pattern, output)
+    case show: ShowViews =>
+      RewriteShowViews(show, catalogManager, new ResolveCatalogs(catalogManager)(show.namespace))
   }
 
   private def isTempView(nameParts: Seq[String]): Boolean = {
@@ -82,4 +78,21 @@ case class RewritePaimonViewCommands(spark: SparkSession)
         None
     }
   }
+}
+
+/** Use the target catalog of SHOW VIEWS IN catalog.db, even when USE selects another one. */
+private[extensions] object RewriteShowViews {
+  def apply(show: ShowViews, catalogManager: CatalogManager, resolved: LogicalPlan): LogicalPlan =
+    resolved match {
+      case r: ResolvedNamespace if r.catalog.isInstanceOf[SupportView] =>
+        val target = if (r.namespace.nonEmpty) {
+          r
+        } else if (r.catalog == catalogManager.currentCatalog) {
+          r.copy(namespace = catalogManager.currentNamespace)
+        } else {
+          r.copy(namespace = r.catalog.defaultNamespace().toSeq)
+        }
+        ShowPaimonViews(target, show.pattern, show.output)
+      case _ => show
+    }
 }

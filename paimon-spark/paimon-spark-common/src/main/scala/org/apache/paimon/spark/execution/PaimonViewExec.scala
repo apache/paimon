@@ -18,15 +18,16 @@
 
 package org.apache.paimon.spark.execution
 
+import org.apache.paimon.spark.SparkCatalog
 import org.apache.paimon.spark.catalog.SupportView
-import org.apache.paimon.spark.catalyst.analysis.PaimonViewDependencyChecker
+import org.apache.paimon.spark.catalyst.analysis.PaimonViewResolver
 import org.apache.paimon.spark.leafnode.PaimonLeafV2CommandExec
 import org.apache.paimon.view.View
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, GenericInternalRow}
-import org.apache.spark.sql.catalyst.util.{escapeSingleQuotedString, quoteIfNeeded, StringUtils}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, GenericInternalRow, Literal}
+import org.apache.spark.sql.catalyst.util.{quoteIdentifier, quoteIfNeeded, StringUtils}
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.types.{StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -65,19 +66,25 @@ case class CreatePaimonViewExec(
     // Apply column aliases and comments to the view schema
     val finalSchema = applyColumnAliasesAndComments(viewSchema, columnAliases, columnComments)
 
+    val definition = PaimonViewResolver.prepareDefinition(
+      spark,
+      catalog,
+      ident,
+      queryText,
+      validate = replace,
+      properties = properties)
+
     // Note: for replace just drop then create, this operation is non-atomic.
     if (replace) {
-      // The analyzed plan has already expanded referenced views, so validate the original SQL text.
-      new PaimonViewDependencyChecker(spark).validate(catalog, ident, queryText)
       catalog.dropView(ident, true)
     }
 
     catalog.createView(
       ident,
       finalSchema,
-      queryText,
+      definition.sql,
       comment.orNull,
-      properties.asJava,
+      definition.properties.asJava,
       allowExisting)
 
     Nil
@@ -162,11 +169,21 @@ case class ShowPaimonViewsExec(
 case class ShowCreatePaimonViewExec(output: Seq[Attribute], catalog: SupportView, ident: Identifier)
   extends PaimonLeafV2CommandExec {
 
+  private def nestedNamespaces: Boolean = catalog match {
+    case c: SparkCatalog => c.supportsNestedNamespaces()
+    case _ => false
+  }
+
   override protected def run(): Seq[InternalRow] = {
     val view = catalog.loadView(ident)
 
     val builder = new StringBuilder
-    builder ++= s"CREATE VIEW ${view.fullName()} "
+    val name = if (nestedNamespaces) {
+      (Seq(catalog.paimonCatalogName()) ++ ident.namespace() :+ ident.name())
+        .map(quoteIdentifier)
+        .mkString(".")
+    } else view.fullName()
+    builder ++= s"CREATE VIEW $name "
     showDataColumns(view, builder)
     showComment(view, builder)
     showProperties(view, builder)
@@ -179,9 +196,11 @@ case class ShowCreatePaimonViewExec(output: Seq[Attribute], catalog: SupportView
     if (view.rowType().getFields.size() > 0) {
       val viewColumns = view.rowType().getFields.asScala.map {
         f =>
-          val comment = if (f.description() != null) s" COMMENT '${f.description()}'" else ""
+          val comment =
+            if (f.description() != null) s" COMMENT ${Literal(f.description()).sql}" else ""
+          val name = if (nestedNamespaces) quoteIdentifier(f.name) else quoteIfNeeded(f.name)
           // view columns shouldn't have data type info
-          s"${quoteIfNeeded(f.name)}$comment"
+          s"$name$comment"
       }
       builder ++= concatByMultiLines(viewColumns)
     }
@@ -189,15 +208,20 @@ case class ShowCreatePaimonViewExec(output: Seq[Attribute], catalog: SupportView
 
   private def showComment(view: View, builder: StringBuilder): Unit = {
     if (view.comment().isPresent) {
-      builder ++= s"COMMENT '${view.comment().get()}'\n"
+      builder ++= s"COMMENT ${Literal(view.comment().get()).sql}\n"
     }
   }
 
   private def showProperties(view: View, builder: StringBuilder): Unit = {
-    if (!view.options().isEmpty) {
-      val props = view.options().asScala.toSeq.sortBy(_._1).map {
+    val visible = PaimonViewResolver
+      .definitionOf(view)
+      .properties
+      .toSeq
+      .filterNot(_._1 == PaimonViewResolver.ViewContext)
+    if (visible.nonEmpty) {
+      val props = visible.sortBy(_._1).map {
         case (key, value) =>
-          s"'${escapeSingleQuotedString(key)}' = '${escapeSingleQuotedString(value)}'"
+          s"${Literal(key).sql} = ${Literal(value).sql}"
       }
       builder ++= s"TBLPROPERTIES ${concatByMultiLines(props)}"
     }
@@ -251,14 +275,16 @@ case class DescribePaimonViewExec(
       "")
     rows += row(
       "View Properties",
-      view
-        .options()
-        .asScala
+      PaimonViewResolver
+        .definitionOf(view)
+        .properties
         .toSeq
+        .filterNot(_._1 == PaimonViewResolver.ViewContext)
         .sortBy(_._1)
         .map { case (k, v) => s"$k=$v" }
         .mkString("[", ", ", "]"),
-      "")
+      ""
+    )
   }
 
   private def row(s1: String, s2: String, s3: String): InternalRow = {

@@ -25,16 +25,23 @@ import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
-import org.apache.spark.unsafe.types.UTF8String;
 
 import java.io.Serializable;
 
 /** Spark scalar function that constructs a serialized {@link BlobViewStruct} by field id. */
 public class BlobViewFieldIdSparkFunction implements ScalarFunction<byte[]>, Serializable {
 
+    private final Identifier identifier;
+    private final int fieldId;
+
+    public BlobViewFieldIdSparkFunction(Identifier identifier, int fieldId) {
+        this.identifier = identifier;
+        this.fieldId = fieldId;
+    }
+
     @Override
     public DataType[] inputTypes() {
-        return new DataType[] {DataTypes.StringType, DataTypes.IntegerType, DataTypes.LongType};
+        return new DataType[] {DataTypes.LongType};
     }
 
     @Override
@@ -42,24 +49,13 @@ public class BlobViewFieldIdSparkFunction implements ScalarFunction<byte[]>, Ser
         return DataTypes.BinaryType;
     }
 
-    public byte[] invoke(UTF8String identifier, int fieldId, long rowId) {
-        if (identifier == null) {
-            return null;
-        }
-        return blobViewStruct(identifier, fieldId, rowId);
+    public byte[] invoke(long rowId) {
+        return new BlobViewStruct(identifier, fieldId, rowId).serialize();
     }
 
     @Override
     public byte[] produceResult(InternalRow input) {
-        if (input.isNullAt(0) || input.isNullAt(1) || input.isNullAt(2)) {
-            return null;
-        }
-        return blobViewStruct(input.getUTF8String(0), input.getInt(1), input.getLong(2));
-    }
-
-    private byte[] blobViewStruct(UTF8String identifier, int fieldId, long rowId) {
-        return new BlobViewStruct(Identifier.fromString(identifier.toString()), fieldId, rowId)
-                .serialize();
+        return input.isNullAt(0) ? null : invoke(input.getLong(0));
     }
 
     @Override
