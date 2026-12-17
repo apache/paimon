@@ -78,22 +78,23 @@ public class AppendOnlyFileStore extends AbstractFileStore<InternalRow> {
     @Override
     public RawFileSplitRead newRead() {
         return new RawFileSplitRead(
-                fileIO,
-                schemaManager,
-                schema,
-                rowType,
-                dataSchema -> {
-                    if (options.rowTrackingEnabled()) {
-                        // The row id and sequence number may be in the manifest entry.
-                        return SpecialFields.rowTypeWithRowTracking(
-                                        dataSchema.logicalRowType(), true, true)
-                                .getFields();
-                    }
-                    return dataSchema.fields();
-                },
-                FileFormatDiscover.of(options),
-                pathFactory(),
-                options);
+                        fileIO,
+                        schemaManager,
+                        schema,
+                        rowType,
+                        dataSchema -> {
+                            if (options.rowTrackingEnabled()) {
+                                // The row id and sequence number may be in the manifest entry.
+                                return SpecialFields.rowTypeWithRowTracking(
+                                                dataSchema.logicalRowType(), true, true)
+                                        .getFields();
+                            }
+                            return dataSchema.fields();
+                        },
+                        FileFormatDiscover.of(options),
+                        pathFactory(),
+                        options)
+                .withFileFormatMetadataCache(fileFormatMetadataCache);
     }
 
     public DataEvolutionSplitRead newDataEvolutionRead() {
@@ -102,7 +103,8 @@ public class AppendOnlyFileStore extends AbstractFileStore<InternalRow> {
                     "Field merge read is only supported when data-evolution.enabled is true.");
         }
         return new DataEvolutionSplitRead(
-                fileIO, schemaManager, schema, rowType, options, pathFactory());
+                        fileIO, schemaManager, schema, rowType, options, pathFactory())
+                .withFileFormatMetadataCache(fileFormatMetadataCache);
     }
 
     @Override

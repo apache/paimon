@@ -191,6 +191,9 @@ class Spark3Shim extends SparkShim {
   }
 
   private def invalidateCache(tableCatalog: TableCatalog, table: Table, ident: Identifier): Unit = {
+    val spark = SparkSession.active
+    val v2Relation = DataSourceV2Relation.create(table, Some(tableCatalog), Some(ident))
+    classicApi.uncacheQuery(spark, v2Relation, cascade = true)
     tableCatalog.invalidateTable(ident)
   }
 

@@ -108,6 +108,10 @@ class SystemTable(Table):
     def _build_arrow_table(self) -> "pyarrow.Table":
         """Return the entire table contents as a PyArrow Table."""
 
+    def _with_scan_filter(self, predicate: Predicate) -> "SystemTable":
+        """Optionally prune metadata for this scan. The reader still applies the full filter."""
+        return self
+
     def new_read_builder(self) -> "SystemReadBuilder":
         return SystemReadBuilder(self)
 
@@ -175,7 +179,10 @@ class SystemReadBuilder:
 
     def new_scan(self) -> "SystemTableScan":
         from pypaimon.table.system.system_table_scan import SystemTableScan
-        return SystemTableScan(self.system_table)
+        table = self.system_table
+        if isinstance(self._predicate, Predicate):
+            table = table._with_scan_filter(self._predicate)
+        return SystemTableScan(table)
 
     def new_read(self) -> "SystemTableRead":
         from pypaimon.table.system.system_table_read import SystemTableRead

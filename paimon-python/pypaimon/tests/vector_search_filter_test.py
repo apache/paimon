@@ -527,6 +527,28 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
 class VectorReaderFactoryTest(unittest.TestCase):
     """Vector reader factory compatibility."""
 
+    def test_empty_row_id_filter_skips_vector_index_load(self):
+        from pypaimon.execution.native.read.vindex_reader import NativeVindexVectorGlobalIndexReader
+        from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
+            LuminaVectorGlobalIndexReader,
+        )
+        from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
+            PythonVindexVectorGlobalIndexReader,
+        )
+        from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+        from pypaimon.globalindex.vindex_reader import VindexVectorGlobalIndexReader
+
+        args = (mock.Mock(), "/indexes", [GlobalIndexIOMeta("vec.index", 1)])
+        batch = BatchVectorSearch([[1., 0.], [0., 1.]], 1, "embedding", include_row_ids=RoaringBitmap64())
+        for reader in (VindexVectorGlobalIndexReader(*args),
+                       PythonVindexVectorGlobalIndexReader(*args),
+                       NativeVindexVectorGlobalIndexReader(*args, None, mock.Mock()),
+                       LuminaVectorGlobalIndexReader(*args)):
+            with self.subTest(reader=type(reader).__name__), reader, mock.patch.object(
+                    reader, "_ensure_loaded", side_effect=AssertionError("Unexpected index load")):
+                self.assertIsNone(reader.visit_vector_search(batch.for_index(0)).result())
+                self.assertEqual([None, None], reader.visit_batch_vector_search(batch).result())
+
     def test_lumina_reader_accepts_new_and_legacy_identifiers(self):
         from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
             LUMINA_IDENTIFIERS,

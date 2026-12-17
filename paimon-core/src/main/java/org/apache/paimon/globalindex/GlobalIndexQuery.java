@@ -23,6 +23,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner.IndexMetaFileGroup;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator.Evaluation;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.btree.CompositeBTreePredicate;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
@@ -193,6 +194,15 @@ class GlobalIndexQuery {
             }
         }
 
+        // A deferred lookup opens a reader per child. Batch bitmap lookups only after
+        // composite planning, leaving other index definitions their original comparisons.
+        GlobalIndexEvaluator.combineInPredicates(
+                compound.function(),
+                predicates,
+                field -> {
+                    List<IndexGroup> indexed = groups.get(rowType.getField(field.name()).id());
+                    return indexed != null && indexed.stream().allMatch(IndexGroup::isBitmap);
+                });
         for (int i = 0; i < predicates.size(); i++) {
             Predicate child = predicates.get(i);
             GlobalIndexQuery query = null;
@@ -526,12 +536,16 @@ class GlobalIndexQuery {
             throws IOException {
         ExecutorService executor =
                 GlobalIndexReadThreadPool.getExecutorService(options.get(GLOBAL_INDEX_THREAD_NUM));
-        return evaluateWithExecutor(fileIO, options, ranges, executor, false, null).get().result();
+        return evaluateWithExecutor(fileIO, options, ranges, executor, false, null, null)
+                .get()
+                .result();
     }
 
     /** Retain candidates wherever a child predicate cannot be evaluated by an index. */
     Optional<GlobalIndexResult> evaluateCandidates(
             FileIO fileIO, Options options, List<Range> ranges) throws IOException {
+        // Deferred splits must reopen the planned files on recovery. A catalog cache hit
+        // could otherwise hide a missing index before the reader skips checkpointed records.
         if (ranges.isEmpty()) {
             return Optional.of(GlobalIndexResult.createEmpty());
         }
@@ -591,9 +605,19 @@ class GlobalIndexQuery {
             List<Range> ranges,
             @Nullable RoaringNavigableMap64 eligibleRows)
             throws IOException {
+        return evaluateWithCoverage(fileIO, options, ranges, eligibleRows, null);
+    }
+
+    Optional<Evaluation> evaluateWithCoverage(
+            FileIO fileIO,
+            Options options,
+            List<Range> ranges,
+            @Nullable RoaringNavigableMap64 eligibleRows,
+            @Nullable GlobalIndexCache cache)
+            throws IOException {
         ExecutorService executor =
                 GlobalIndexReadThreadPool.getExecutorService(options.get(GLOBAL_INDEX_THREAD_NUM));
-        return evaluateWithExecutor(fileIO, options, ranges, executor, true, eligibleRows);
+        return evaluateWithExecutor(fileIO, options, ranges, executor, true, eligibleRows, cache);
     }
 
     private Optional<Evaluation> evaluateWithExecutor(
@@ -602,7 +626,8 @@ class GlobalIndexQuery {
             List<Range> ranges,
             ExecutorService executor,
             boolean allowUnsupported,
-            @Nullable RoaringNavigableMap64 eligibleRows)
+            @Nullable RoaringNavigableMap64 eligibleRows,
+            @Nullable GlobalIndexCache cache)
             throws IOException {
         if (predicate == null) {
             GlobalIndexResult result = null;
@@ -613,7 +638,13 @@ class GlobalIndexQuery {
             for (GlobalIndexQuery child : children) {
                 Optional<Evaluation> evaluation =
                         child.evaluateWithExecutor(
-                                fileIO, options, ranges, executor, allowUnsupported, eligibleRows);
+                                fileIO,
+                                options,
+                                ranges,
+                                executor,
+                                allowUnsupported,
+                                eligibleRows,
+                                cache);
                 if (!evaluation.isPresent()) {
                     if (union) {
                         return Optional.empty();
@@ -655,7 +686,7 @@ class GlobalIndexQuery {
                             new Evaluation(
                                     result, fields, coverage, complete, evaluatedPredicates));
         }
-        GlobalIndexResult result = GlobalIndexResult.createEmpty();
+        RoaringNavigableMap64 result = new RoaringNavigableMap64();
         Set<Integer> fields = new HashSet<>();
         List<Range> coverage = new ArrayList<>();
         boolean evaluated = false;
@@ -692,7 +723,8 @@ class GlobalIndexQuery {
                             group.readerFiles(),
                             group.range.count(),
                             readerRanges,
-                            executor)) {
+                            executor,
+                            cache)) {
                 Optional<GlobalIndexResult> matches = query.apply(reader).get();
                 if (!matches.isPresent()
                         && predicate instanceof CompoundPredicate
@@ -718,8 +750,8 @@ class GlobalIndexQuery {
                 evaluated = true;
                 fields.addAll(collectFieldIds(new RowType(group.indexFields()), predicate));
                 coverage.add(group.range);
-                // Clip in index-local coordinates before offset() iterates the retained rows.
-                result = result.or(splitRows.and(matches.get()).offset(group.range.from));
+                // Clip in index-local coordinates and add the shifted rows to the shared bitmap.
+                result.orWithOffset(splitRows.and(matches.get()).results(), group.range.from);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while evaluating index query split", e);
@@ -734,13 +766,13 @@ class GlobalIndexQuery {
         return evaluated || !declined
                 ? Optional.of(
                         new Evaluation(
-                                result,
+                                GlobalIndexResult.create(result),
                                 fields,
                                 Range.and(
                                         Range.sortAndMergeOverlap(coverage, true),
                                         Range.sortAndMergeOverlap(ranges, true)),
                                 complete,
-                                result.results().isEmpty()
+                                result.isEmpty()
                                         ? Collections.emptyList()
                                         : Collections.singletonList(predicate)))
                 : Optional.empty();
@@ -961,6 +993,10 @@ class GlobalIndexQuery {
 
         private boolean isCompositeBTree() {
             return "btree".equals(type) && !extraFields.isEmpty();
+        }
+
+        private boolean isBitmap() {
+            return BitmapGlobalIndexerFactory.IDENTIFIER.equals(type);
         }
 
         private boolean routed() {

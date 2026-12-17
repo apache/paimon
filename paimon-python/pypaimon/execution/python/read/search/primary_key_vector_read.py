@@ -31,6 +31,7 @@ from pypaimon.execution.python.read.search.vector_search_read import (
 from pypaimon.read.split import DataSplit
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 _UNSET = object()
@@ -72,8 +73,7 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         else:
             indexed_candidates = _top_k(indexed_candidates, self._limit)
         exact_candidates = []
-        if (self._table.options.vector_index_search_mode()
-                != GlobalIndexSearchMode.FAST):
+        if self._prepare_exact_search(plan):
             exact_candidates = self._search_exact_candidates(plan)
         candidates = _top_k(
             (candidate
@@ -91,10 +91,12 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
             active_files = _active_file_names(split)
             for payload in split.payloads:
                 source_meta = PrimaryKeyIndexSourceMeta.from_index_file(payload)
-                row_count = sum(source.row_count for source in source_meta.source_files)
                 include_row_ids = _include_row_ids(
                     split, source_meta.source_files, deleted_positions,
                     active_files=active_files)
+                if include_row_ids is not None and include_row_ids.is_empty():
+                    continue
+                row_count = sum(source.row_count for source in source_meta.source_files)
                 future = self._eval(
                     0, row_count - 1, [payload], self._query_vector,
                     indexed_limit, include_row_ids)
@@ -109,6 +111,29 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
                     active_files=context[2])
 
         return _top_k(indexed_candidate_iter(), indexed_limit)
+
+    def _prepare_exact_search(self, plan):
+        if self._table.options.vector_index_search_mode() == GlobalIndexSearchMode.FAST:
+            return False
+        raw_ranges = (split.row_ranges_by_file.get(name)
+                      for split in plan.splits() for name in split.uncovered_data_files)
+        if not any(ranges is None or ranges for ranges in raw_ranges):
+            return False
+        if self._index_metric is None:
+            # All indexed payloads may have been filtered out, even in a different
+            # bucket from the raw rows. Validate their persisted metrics before scoring.
+            indexes = [IndexVectorSearchSplit(0, payload.row_count - 1, [payload])
+                       for split in plan.splits() for payload in split.payloads]
+            if indexes:
+                if not any(_has_live_raw_rows(self._table, split) for split in plan.splits()):
+                    return False
+                self._load_raw_search_metrics(indexes)
+        return True
+
+    def _load_raw_search_metrics(self, splits):
+        # Match local PK index search and avoid creating a thread pool just to read metrics.
+        for split in splits:
+            self._load_index_metric(split)
 
     def _search_exact_candidates(self, plan):
         return _top_k(self._raw_candidates(plan), self._limit)
@@ -271,6 +296,34 @@ def _localize(source_files, local_row_id):
             return source, local_row_id - offset
         offset = end
     raise ValueError("Vector index returned out-of-range local row id %s." % local_row_id)
+
+
+def _has_live_raw_rows(table, split):
+    if not split.uncovered_data_files:
+        return False
+    uncovered = set(split.uncovered_data_files)
+    deletions = split.data_split.data_deletion_files or []
+    for i, data_file in enumerate(split.data_split.files):
+        if data_file.file_name not in uncovered or not data_file.row_count:
+            continue
+        ranges = split.row_ranges_by_file.get(data_file.file_name)
+        if ranges is not None and not ranges:
+            continue
+        deletion = deletions[i] if i < len(deletions) else None
+        if deletion is None or deletion.cardinality == 0:
+            return True
+        if deletion.cardinality == data_file.row_count:
+            continue
+        if ranges is None and deletion.cardinality is not None:
+            return True
+        # Only a partial range or a missing cardinality requires the bitmap.
+        deleted = DeletionVector.read(table.file_io, deletion).bit_map()
+        if ranges is None:
+            if len(deleted) < data_file.row_count:
+                return True
+        elif any(deleted.range_cardinality(r.from_, r.to) < r.count() for r in ranges):
+            return True
+    return False
 
 
 def _live_position_iter(table, row_count, deletion_file):

@@ -57,13 +57,6 @@ public final class FMGlobalIndexOptions {
                     .defaultValue(1)
                     .withDescription("Compression level used by codecs which support levels.");
 
-    public static final ConfigOption<MemorySize> READ_CACHE_SIZE =
-            ConfigOptions.key("fm-index.read-cache-size")
-                    .memoryType()
-                    .defaultValue(MemorySize.ofMebiBytes(64))
-                    .withDescription(
-                            "Maximum decoded FM rank and sample block cache size per indexer.");
-
     public static final ConfigOption<MemorySize> DEMAND_PAGE_SIZE =
             ConfigOptions.key("fm-index.demand-page-size")
                     .memoryType()

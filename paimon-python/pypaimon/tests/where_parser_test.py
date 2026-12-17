@@ -164,6 +164,15 @@ class WhereParserParseTest(unittest.TestCase):
         result = parse_where_clause('   ', self.fields)
         self.assertIsNone(result)
 
+    def test_boolean_constants(self):
+        self.assertIs(parse_where_clause('(TrUe OR FALSE) AND FALSE', []).constant_value(), False)
+        self.assertEqual(parse_where_clause('FALSE OR id = 2', self.fields), Predicate('equal', 0, 'id', [2]))
+        fields = self.fields + [DataField(6, 'TRUE', AtomicType('INT'))]
+        self.assertEqual(parse_where_clause('TRUE = 1', fields).field, 'TRUE')
+        for clause in ('FALSE AND missing = 1', 'TRUE OR age >', 'TRUE FALSE', 'FALSE OR', "TRUE '", 'FALSE !'):
+            with self.subTest(clause=clause), self.assertRaises(ValueError):
+                parse_where_clause(clause, self.fields)
+
     def test_equal_int(self):
         predicate = parse_where_clause("id = 1", self.fields)
         self.assertIsNotNone(predicate)
@@ -242,6 +251,11 @@ class WhereParserParseTest(unittest.TestCase):
         self.assertEqual(predicate.method, 'in')
         self.assertEqual(predicate.field, 'city')
         self.assertEqual(predicate.literals, ['Beijing', 'Shanghai'])
+
+    def test_in_string_list_with_doubled_quote(self):
+        predicate = parse_where_clause("city IN ('it''s', 'Shanghai')", self.fields)
+        self.assertEqual(predicate.method, 'in')
+        self.assertEqual(predicate.literals, ["it's", 'Shanghai'])
 
     def test_not_in(self):
         predicate = parse_where_clause("id NOT IN (4, 5)", self.fields)

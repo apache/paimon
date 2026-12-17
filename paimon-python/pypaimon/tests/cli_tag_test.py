@@ -29,6 +29,7 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.cli.cli import main
+from pypaimon.tests.cli_test_helpers import assert_invalid_table_identifiers
 
 
 class CliTagTest(unittest.TestCase):
@@ -253,9 +254,22 @@ class CliTagTest(unittest.TestCase):
     # -- bad input -----------------------------------------------------------
 
     def test_invalid_identifier(self):
-        _, err, code = self._run('tag', 'create', 'nodot', 'v1')
-        self.assertEqual(1, code)
-        self.assertIn("Invalid table identifier", err)
+        commands = (
+            lambda ident: ('tag', 'create', ident, 'v1'),
+            lambda ident: ('tag', 'list', ident),
+            lambda ident: ('tag', 'get', ident, 'v1'),
+            lambda ident: ('tag', 'delete', ident, 'v1'),
+            lambda ident: ('tag', 'rename', ident, 'v1', 'v2'),
+            lambda ident: ('tag', 'replace', ident, 'v1'),
+        )
+        assert_invalid_table_identifiers(self, self._run, commands)
+
+    def test_quoted_identifier(self):
+        _, err, code = self._run('tag', 'create', '`db`.`t`', 'v1')
+        self.assertEqual((0, ''), (code, err))
+        out, err, code = self._run('tag', 'list', '`db`.`t`')
+        self.assertEqual((0, ''), (code, err))
+        self.assertIn('v1', out)
 
 
 if __name__ == "__main__":

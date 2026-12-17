@@ -83,12 +83,7 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
             throws IOException {
         this(
                 tableRowType,
-                openFile(
-                        context.fileIO(),
-                        context.filePath(),
-                        ignoreCorruptFiles,
-                        ignoreLostFiles,
-                        () -> readerFactory.createReader(context)),
+                createReader(readerFactory, context, ignoreCorruptFiles, ignoreLostFiles),
                 ignoreCorruptFiles,
                 ignoreLostFiles,
                 indexMapping,
@@ -130,6 +125,28 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
         this.filePath = filePath;
     }
 
+    private static FileRecordReader<InternalRow> createReader(
+            FormatReaderFactory readerFactory,
+            FormatReaderFactory.Context context,
+            boolean ignoreCorruptFiles,
+            boolean ignoreLostFiles)
+            throws IOException {
+        // Cached metadata can defer opening the file until readBatch or skip it entirely.
+        // Only the ignore options need to distinguish a lost file from a corrupt one up front.
+        if ((ignoreLostFiles || ignoreCorruptFiles)
+                && context.metadataCache() != null
+                && context.metadataCache().maxBytes() > 0
+                && skipIfLost(context.fileIO(), context.filePath(), ignoreLostFiles)) {
+            return null;
+        }
+        return openFile(
+                context.fileIO(),
+                context.filePath(),
+                ignoreCorruptFiles,
+                ignoreLostFiles,
+                () -> readerFactory.createReader(context));
+    }
+
     /** Opens a data file or its metadata with the scan's missing and corrupt file policy. */
     @Nullable
     public static <T> T openFile(
@@ -143,25 +160,29 @@ public class DataFileRecordReader implements FileRecordReader<InternalRow> {
             return opener.get();
         } catch (Exception | InternalError e) {
             rethrowIfNotIgnorable(e, ignoreCorruptFiles);
-            Path actualPath =
-                    CompactedChangelogPathResolver.resolveCompactedChangelogPath(filePath);
-            boolean exists = fileIO.exists(actualPath);
-            if (!exists) {
-                if (ignoreLostFiles) {
-                    LOG.warn("Failed to open data file: {}, file lost", actualPath);
-                    return null;
-                } else {
-                    throw FileUtils.newFileNotFoundException(actualPath);
-                }
-            } else {
-                if (ignoreCorruptException(e, ignoreCorruptFiles)) {
-                    LOG.warn("Failed to open data file: {}, ignore exception", filePath, e);
-                    return null;
-                } else {
-                    throw new IOException("Failed to open data file: " + filePath, e);
-                }
+            if (skipIfLost(fileIO, filePath, ignoreLostFiles)) {
+                return null;
             }
+            if (ignoreCorruptException(e, ignoreCorruptFiles)) {
+                LOG.warn("Failed to open data file: {}, ignore exception", filePath, e);
+                return null;
+            }
+            throw new IOException("Failed to open data file: " + filePath, e);
         }
+    }
+
+    private static boolean skipIfLost(FileIO fileIO, Path filePath, boolean ignoreLostFiles)
+            throws IOException {
+        Path actualPath =
+                CompactedChangelogPathResolver.resolveCompactedChangelogPath(filePath);
+        if (fileIO.exists(actualPath)) {
+            return false;
+        }
+        if (!ignoreLostFiles) {
+            throw FileUtils.newFileNotFoundException(actualPath);
+        }
+        LOG.warn("Failed to open data file: {}, file lost", actualPath);
+        return true;
     }
 
     @Nullable

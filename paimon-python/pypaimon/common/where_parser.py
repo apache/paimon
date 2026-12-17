@@ -28,7 +28,7 @@ Supported operators:
   LIKE '...', NOT LIKE '...'
 
 Supported connectors: AND, OR (AND has higher precedence than OR).
-Parenthesized grouping is supported.
+Parenthesized grouping and the constant predicates TRUE and FALSE are supported.
 
 Examples:
   "age > 18"
@@ -37,6 +37,7 @@ Examples:
   "score BETWEEN 60 AND 100"
   "name LIKE 'A%'"
   "deleted_at IS NULL"
+  "FALSE"
   "age > 18 OR (name = 'Bob' AND status = 'active')"
 """
 
@@ -213,7 +214,7 @@ def _cast_literal(value_str: str, type_name: str) -> Any:
 
 _TOKEN_PATTERN = re.compile(
     r"""
-      '(?:[^'\\]|\\.)*'       # single-quoted string
+      '(?:[^'\\]|\\.|'')*'    # single-quoted string ('' is an escaped quote)
     | "(?:[^"\\]|\\.)*"        # double-quoted string
     | <=                       # <=
     | >=                       # >=
@@ -222,6 +223,7 @@ _TOKEN_PATTERN = re.compile(
     | [=<>]                    # single-char operators
     | [(),]                    # punctuation
     | [^\s,()=<>!'"]+          # unquoted word / number
+    | (?P<invalid>\S)          # unmatched quote or operator
     """,
     re.VERBOSE,
 )
@@ -229,7 +231,12 @@ _TOKEN_PATTERN = re.compile(
 
 def _tokenize(expression: str) -> List[str]:
     """Tokenize a WHERE clause string."""
-    return _TOKEN_PATTERN.findall(expression)
+    tokens = []
+    for match in _TOKEN_PATTERN.finditer(expression):
+        if match.lastgroup == 'invalid':
+            raise ValueError(f"Unexpected character {match.group()!r} in WHERE clause")
+        tokens.append(match.group())
+    return tokens
 
 
 def _parse_or_expression(
@@ -290,9 +297,13 @@ def _parse_primary(
         tokens = tokens[1:]  # consume ')'
         return predicate, tokens
 
-    # Must be a condition starting with a field name
     field_name = tokens[0]
     tokens = tokens[1:]
+
+    # A comparison can still reference a column named TRUE or FALSE.
+    keyword = field_name.upper()
+    if keyword in ('TRUE', 'FALSE') and (not tokens or tokens[0].upper() in ('AND', 'OR', ')')):
+        return (builder.always_true() if keyword == 'TRUE' else builder.always_false()), tokens
 
     if not tokens:
         raise ValueError(f"Unexpected end after field name '{field_name}'")
@@ -453,8 +464,9 @@ def _consume_literal(tokens: List[str]) -> (str, List[str]):
     tokens = tokens[1:]
 
     # Strip surrounding quotes from string literals
-    if (token.startswith("'") and token.endswith("'")) or \
-       (token.startswith('"') and token.endswith('"')):
+    if len(token) >= 2 and token[0] == "'" and token[-1] == "'":
+        return token[1:-1].replace("''", "'"), tokens
+    if (token.startswith('"') and token.endswith('"')):
         return token[1:-1], tokens
 
     return token, tokens

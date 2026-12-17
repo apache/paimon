@@ -79,6 +79,7 @@ class StartupMode(str, Enum):
     LATEST_FULL = "latest-full"
     FULL = "full"
     LATEST = "latest"
+    LATEST_DELTA = "latest-delta"
     COMPACTED_FULL = "compacted-full"
     FROM_TIMESTAMP = "from-timestamp"
     FROM_SNAPSHOT = "from-snapshot"
@@ -580,6 +581,7 @@ class CoreOptions:
             "'default' resolves the actual mode from other scan options. "
             "'latest-full' reads the latest snapshot then streams changes. "
             "'latest' only streams changes without an initial snapshot. "
+            "'latest-delta' reads newly changed files from the latest snapshot. "
             "'from-timestamp' reads from a specific timestamp. "
             "'from-snapshot' reads from a specific snapshot. "
             "'incremental' reads incremental changes between two snapshots/tags."
@@ -1687,6 +1689,12 @@ class CoreOptions:
 
     def scan_watermark(self, default=None):
         return self.options.get(CoreOptions.SCAN_WATERMARK, default)
+
+    def scan_file_creation_time_millis(self, default=None):
+        return self.options.get(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS, default)
+
+    def scan_creation_time_millis(self, default=None):
+        return self.options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS, default)
 
     def source_split_target_size(self, default=None):
         return self.options.get(CoreOptions.SOURCE_SPLIT_TARGET_SIZE, default).get_bytes()

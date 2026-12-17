@@ -37,7 +37,6 @@ import org.apache.paimon.fileindex.FileIndexResult;
 import org.apache.paimon.fileindex.bitmap.ApplyBitmapIndexRecordReader;
 import org.apache.paimon.fileindex.bitmap.BitmapIndexResult;
 import org.apache.paimon.format.FileFormatDiscover;
-import org.apache.paimon.format.FileMetadataCache;
 import org.apache.paimon.format.FormatKey;
 import org.apache.paimon.format.FormatReaderContext;
 import org.apache.paimon.fs.FileIO;
@@ -48,7 +47,9 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.DataFileRecordReader;
 import org.apache.paimon.io.FileIndexEvaluator;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.mergetree.compact.ConcatRecordReader;
+import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.partition.PartitionUtils;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.DataEvolutionFileReader;
@@ -165,6 +166,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
     protected RowType readRowType;
     @Nullable private List<Predicate> filters;
     @Nullable private ReadBatchSizer readBatchSizer;
+    @Nullable private FileReadCache fileFormatMetadataCache;
     private boolean keepBlobPlaceholders;
 
     public DataEvolutionSplitRead(
@@ -221,6 +223,11 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             singleFileReaderMappings.clear();
             candidateReaderMappings.clear();
         }
+        return this;
+    }
+
+    public DataEvolutionSplitRead withFileFormatMetadataCache(@Nullable FileReadCache cache) {
+        this.fileFormatMetadataCache = cache;
         return this;
     }
 
@@ -384,7 +391,16 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                 groupSelection =
                                         buildGroupSelection(needMergeFiles, fileIndexResults);
                             }
-                            FileMetadataCache metadataCache = new FileMetadataCache();
+                            // Without a catalog cache, keep footers only for this group's
+                            // candidate pruning and subsequent data read.
+                            FileReadCache metadataCache =
+                                    fileFormatMetadataCache == null
+                                            ? new FileReadCache(
+                                                    CatalogOptions
+                                                            .CACHE_FILE_FORMAT_METADATA_MAX_SIZE
+                                                            .defaultValue()
+                                                            .getBytes())
+                                            : fileFormatMetadataCache;
                             List<Range> candidates =
                                     candidateRanges(
                                             filters,
@@ -541,7 +557,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileMetadataCache metadataCache)
+            @Nullable FileReadCache metadataCache)
             throws IOException {
         Range groupRowRange = groupRowRangeWithoutNormalFile(needMergeFiles);
         if (groupRowRange == null) {
@@ -654,7 +670,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileMetadataCache metadataCache,
+            @Nullable FileReadCache metadataCache,
             @Nullable Range groupRowRange,
             boolean readSequences)
             throws IOException {
@@ -768,7 +784,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileMetadataCache metadataCache,
+            @Nullable FileReadCache metadataCache,
             @Nullable Range groupRowRange,
             @Nullable RecordReader<InternalRow> sequenceReader)
             throws IOException {
@@ -967,7 +983,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileMetadataCache metadataCache)
+            @Nullable FileReadCache metadataCache)
             throws IOException {
         DataFileMeta firstFile = bunch.files().get(0);
         FileReadTarget readTarget =
@@ -1064,7 +1080,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileMetadataCache metadataCache,
+            @Nullable FileReadCache metadataCache,
             boolean dedicatedGroup)
             throws IOException {
         if (bunch instanceof DataBunch) {
@@ -1291,7 +1307,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileMetadataCache metadataCache)
+            @Nullable FileReadCache metadataCache)
             throws IOException {
         return createFileReader(
                 partition,
@@ -1314,7 +1330,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             FileReadTarget readTarget,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable FileIndexResult fileIndexResult,
-            @Nullable FileMetadataCache metadataCache)
+            @Nullable FileReadCache metadataCache)
             throws IOException {
         RoaringBitmap32 selection = readTarget.selection;
         BitmapIndexResult bitmapIndexResult =
@@ -1336,7 +1352,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                         readTarget.fileSize,
                         selection,
                         readBatchSizer,
-                        metadataCache);
+                        metadataCache == null ? fileFormatMetadataCache : metadataCache);
         if (file.firstRowId() != null) {
             formatReaderContext.withFallbackFields(SpecialFields.ROW_TRACKING_FIELD_NAMES);
         }
@@ -1565,7 +1581,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             @Nullable List<Predicate> filters,
             List<DataFileMeta> files,
             DataFilePathFactory dataFilePathFactory,
-            FileMetadataCache metadataCache) {
+            FileReadCache metadataCache) {
         try {
             return computeCandidateRanges(filters, files, dataFilePathFactory, metadataCache);
         } catch (Exception e) {
@@ -1585,7 +1601,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             @Nullable List<Predicate> filters,
             List<DataFileMeta> files,
             DataFilePathFactory dataFilePathFactory,
-            FileMetadataCache metadataCache)
+            FileReadCache metadataCache)
             throws IOException {
         if (!statsPushDownEnabled
                 || isNullOrEmpty(filters)

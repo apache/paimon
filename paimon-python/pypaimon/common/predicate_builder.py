@@ -143,18 +143,23 @@ class PredicateBuilder:
         return self._build_predicate('notLike', field, [pattern_literal])
 
     @staticmethod
+    def always_true() -> Predicate:
+        """Create a predicate that matches every row."""
+        return Predicate('alwaysTrue', None, None, [])
+
+    @staticmethod
+    def always_false() -> Predicate:
+        """Create a predicate that matches no rows."""
+        return Predicate('alwaysFalse', None, None, [])
+
+    @staticmethod
     def and_predicates(predicates: List[Predicate]) -> Optional[Predicate]:
         """Create an AND predicate from multiple predicates."""
         if len(predicates) == 0:
             return None
         if len(predicates) == 1:
             return predicates[0]
-        return Predicate(
-            method='and',
-            index=None,
-            field=None,
-            literals=predicates
-        )
+        return _fold_constants(Predicate('and', None, None, predicates))
 
     @staticmethod
     def or_predicates(predicates: List[Predicate]) -> Optional[Predicate]:
@@ -163,9 +168,41 @@ class PredicateBuilder:
             return None
         if len(predicates) == 1:
             return predicates[0]
-        return Predicate(
-            method='or',
-            index=None,
-            field=None,
-            literals=predicates
-        )
+        return _fold_constants(Predicate('or', None, None, predicates))
+
+
+def _validate_compound_children(predicate: Predicate) -> None:
+    stack = [(predicate, None)]
+    while stack:
+        node, parent = stack.pop()
+        if node.method in ('and', 'or'):
+            children = node._compound_children()
+            if not children and parent is not None and node.method != parent:
+                raise ValueError(f"Empty {node.method.upper()} cannot be used inside {parent.upper()}.")
+            stack.extend((child, node.method) for child in children)
+
+
+def _fold_constants(predicate: Predicate, recursive: bool = False) -> Predicate:
+    if predicate.method not in ('and', 'or'):
+        return predicate
+    # FALSE decides an AND, TRUE decides an OR.
+    decisive = predicate.method == 'or'
+    children = []
+    unchanged = True
+    for child in predicate._compound_children():
+        folded = _fold_constants(child, recursive=True) if recursive else child
+        value = folded.constant_value()
+        if value is decisive:
+            # Check all branches before a constant can hide a malformed delete predicate.
+            _validate_compound_children(predicate)
+            return folded
+        if value is None:
+            children.append(folded)
+        unchanged = unchanged and folded is child and value is None
+    if not children:
+        return PredicateBuilder.always_false() if decisive else PredicateBuilder.always_true()
+    if unchanged:
+        return predicate
+    if len(children) == 1:
+        return children[0]
+    return predicate.new_literals(children)
